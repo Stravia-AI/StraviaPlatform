@@ -25,14 +25,11 @@ struct InferenceEnvelope<'a> {
     request_id: AgentRequestId<'a>,
 }
 
-enum AgentRequestId<'a> {
-    Dispatch {
-        cascade_id: &'a str,
-        timestamp_ms: i64,
-        trajectory_id: uuid::Uuid,
-        steps: u64,
-    },
-    Fallback(uuid::Uuid),
+struct AgentRequestId<'a> {
+    cascade_id: &'a str,
+    timestamp_ms: i64,
+    trajectory_id: uuid::Uuid,
+    steps: u64,
 }
 
 // `body` 已经投影并排除了下游 labels；仅添加本次请求可以证实的元数据。
@@ -45,16 +42,14 @@ struct InferenceBody<'a> {
 
 #[derive(serde::Serialize)]
 struct RequestLabels<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    request_id: Option<String>,
+    request_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_enum: Option<&'a str>,
     cascade_id: String,
     root_cascade_id: String,
     trajectory_id: uuid::Uuid,
     trajectory_source: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_step_index: Option<String>,
+    last_step_index: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_execution_id: Option<String>,
     used_claude: String,
@@ -71,7 +66,7 @@ impl<'a> RequestLabels<'a> {
             cascade_id: labels.cascade_id,
             trajectory_id: labels.trajectory_id,
             trajectory_source: "CORTEX_TRAJECTORY_SOURCE_CLI",
-            last_step_index: labels.last_step_index.map(|n| n.to_string()),
+            last_step_index: labels.last_step_index.to_string(),
             last_execution_id: labels.last_execution_id,
             used_claude: labels.used_claude.to_string(),
             used_claude_conservative: labels.used_claude_conservative.to_string(),
@@ -84,17 +79,10 @@ fn serialize_agent_request_id<S: serde::Serializer>(
     id: &AgentRequestId<'_>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    match id {
-        AgentRequestId::Dispatch {
-            cascade_id,
-            timestamp_ms,
-            trajectory_id,
-            steps,
-        } => serializer.collect_str(&format_args!(
-            "agent/{cascade_id}/{timestamp_ms}/{trajectory_id}/{steps}"
-        )),
-        AgentRequestId::Fallback(id) => serializer.collect_str(&format_args!("agent/{id}")),
-    }
+    serializer.collect_str(&format_args!(
+        "agent/{}/{}/{}/{}",
+        id.cascade_id, id.timestamp_ms, id.trajectory_id, id.steps
+    ))
 }
 
 // CLI 1.3.5 codeassistclient.getSessionID hashes the complete source bytes
@@ -333,6 +321,7 @@ pub(crate) fn infer(
         }
     }
     sanitize_request(&mut body)?;
+    align_model_thought_signatures(&mut body);
     if imported_tool_history {
         gemini::prepare_imported_tool_history(&mut body);
     }
@@ -350,23 +339,18 @@ pub(crate) fn infer(
     let headers = client::headers(&provider)?;
     host.emit_started()?;
     let (reservation, lifecycle_labels) = crate::lifecycle::Reservation::begin(lifecycle_input)?;
-    let steps = lifecycle_labels
-        .last_step_index
-        .and_then(|n| n.checked_add(1));
+    let steps = lifecycle_labels.last_step_index.saturating_add(1);
     let request = InferenceBody {
         body: &body,
         labels: RequestLabels::new(lifecycle_labels, model_enum),
     };
     // agy 1.5.11 StreamGenerateContent samples the wall clock on each dispatch,
-    // not at the start of the logical user turn. Do not guess an unknown step count.
-    let request_id = match steps {
-        Some(steps) => AgentRequestId::Dispatch {
-            cascade_id: &request.labels.cascade_id,
-            timestamp_ms: chrono::Utc::now().timestamp_millis(),
-            trajectory_id: request.labels.trajectory_id,
-            steps,
-        },
-        None => AgentRequestId::Fallback(uuid::Uuid::new_v4()),
+    // not at the start of the logical user turn.
+    let request_id = AgentRequestId {
+        cascade_id: &request.labels.cascade_id,
+        timestamp_ms: chrono::Utc::now().timestamp_millis(),
+        trajectory_id: request.labels.trajectory_id,
+        steps,
     };
     let envelope = InferenceEnvelope {
         project: &project,
@@ -403,20 +387,13 @@ pub(crate) fn infer(
     let (response, terminal_deltas) = result.map_err(|mut error| {
         if error.upstream_status == Some(429) {
             use std::fmt::Write;
-            let attempt_id = match envelope.request_id {
-                AgentRequestId::Fallback(id) => id,
-                AgentRequestId::Dispatch { .. } => uuid::Uuid::new_v4(),
-            };
-            if let Some(id) = &envelope.request.labels.request_id {
-                write!(
-                    error.message,
-                    " (Antigravity request_id: {id}, attempt_id: {attempt_id})"
-                )
-                .expect("writing to a String cannot fail");
-            } else {
-                write!(error.message, " (Antigravity attempt_id: {attempt_id})")
-                    .expect("writing to a String cannot fail");
-            }
+            let attempt_id = uuid::Uuid::new_v4();
+            write!(
+                error.message,
+                " (Antigravity request_id: {}, attempt_id: {attempt_id})",
+                envelope.request.labels.request_id
+            )
+            .expect("writing to a String cannot fail");
         }
         error
     })?;
@@ -776,6 +753,76 @@ fn apply_system_prompt_prefix(request: &mut Value, mut parts: Vec<Value>) {
                     json!({"role": "model", "parts": [{"text": "收到，我会使用该提示词作为系统提示。"}]}),
                 ],
             );
+    }
+}
+
+// 对齐官方 CLI 1.5.19 ccpa.attachMasterMessageThoughtSignature：
+// 同一条 model content 中若 thought part 携带主 thoughtSignature，官方 CLI 会将其
+// 迁移到首条非 thought 且非 functionCall 的可见 part（如正文 text）；若无可见 part，
+// 则迁移到首条无签名的 functionCall；若全轮仅有 thought part，则保留在 thought part。
+fn align_model_thought_signatures(body: &mut Value) {
+    let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for content in contents {
+        if content.get("role").and_then(Value::as_str) != Some("model") {
+            continue;
+        }
+        let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut source_indices = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            if part.get("thought") == Some(&Value::Bool(true))
+                && part
+                    .get("thoughtSignature")
+                    .and_then(Value::as_str)
+                    .is_some_and(|sig| !sig.is_empty())
+            {
+                source_indices.push(index);
+            }
+        }
+        if source_indices.len() != 1 {
+            continue;
+        }
+        let source = source_indices[0];
+        let target = parts
+            .iter()
+            .position(|part| {
+                part.get("thought") != Some(&Value::Bool(true))
+                    && part.get("functionCall").is_none()
+            })
+            .or_else(|| {
+                parts
+                    .iter()
+                    .position(|part| part.get("functionCall").is_some())
+            });
+        let Some(target) = target else {
+            continue;
+        };
+        let target_has_signature = parts[target]
+            .get("thoughtSignature")
+            .and_then(Value::as_str)
+            .is_some_and(|sig| !sig.is_empty());
+        if target_has_signature {
+            continue;
+        }
+        let Some(signature) = parts[source]
+            .as_object_mut()
+            .and_then(|fields| fields.remove("thoughtSignature"))
+        else {
+            continue;
+        };
+        if let Some(fields) = parts[target].as_object_mut() {
+            fields.insert("thoughtSignature".into(), signature);
+        }
+        if parts[source].as_object().is_some_and(|fields| {
+            fields.len() == 2
+                && fields.get("thought") == Some(&Value::Bool(true))
+                && fields.get("text").and_then(Value::as_str) == Some("")
+        }) {
+            parts.remove(source);
+        }
     }
 }
 
@@ -1384,14 +1431,14 @@ mod tests {
         let id = uuid::Uuid::parse_str("00112233-4455-4677-8899-aabbccddeeff").unwrap();
         let labels = RequestLabels::new(
             crate::lifecycle::Labels {
-                request_id: None,
+                request_id: format!("{id}-0"),
                 cascade_id: "conversation".into(),
                 trajectory_id: id,
-                last_step_index: None,
+                last_step_index: 0,
                 last_execution_id: None,
                 used_claude: false,
-                used_claude_conservative: true,
-                used_non_gemini_model: true,
+                used_claude_conservative: false,
+                used_non_gemini_model: false,
             },
             None,
         );
@@ -1405,19 +1452,26 @@ mod tests {
             request: &request,
             user_agent: "antigravity",
             request_type: "agent",
-            request_id: AgentRequestId::Fallback(id),
+            request_id: AgentRequestId {
+                cascade_id: &request.labels.cascade_id,
+                timestamp_ms: 1_700_000_000_000,
+                trajectory_id: id,
+                steps: 1,
+            },
         })
         .unwrap();
         assert_eq!(
             envelope["requestId"],
-            "agent/00112233-4455-4677-8899-aabbccddeeff"
+            "agent/conversation/1700000000000/00112233-4455-4677-8899-aabbccddeeff/1"
         );
         assert_eq!(
             envelope["request"]["labels"],
             json!({
+                "request_id": format!("{id}-0"),
                 "cascade_id": "conversation", "root_cascade_id": "conversation", "trajectory_id": id,
                 "trajectory_source": "CORTEX_TRAJECTORY_SOURCE_CLI",
-                "used_claude": "false", "used_claude_conservative": "true", "used_non_gemini_model": "true"
+                "last_step_index": "0",
+                "used_claude": "false", "used_claude_conservative": "false", "used_non_gemini_model": "false"
             })
         );
     }
@@ -1611,6 +1665,94 @@ mod tests {
                 json!({"googleSearch": {}}),
                 json!({"urlContext": {}}),
             ]
+        );
+    }
+
+    #[test]
+    fn align_model_thought_signatures_matches_official_cli_placement() {
+        let mut body = json!({
+            "contents": [
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Thinking with sig.", "thought": true, "thoughtSignature": "SIG_TEXT"},
+                        {"text": "Visible answer."}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Claude tool thinking.", "thought": true, "thoughtSignature": "SIG_CLAUDE"},
+                        {"text": "Calling tool."},
+                        {"functionCall": {"id": "c1", "name": "read", "args": {}}}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Direct tool thinking.", "thought": true, "thoughtSignature": "SIG_FC"},
+                        {"functionCall": {"id": "c2", "name": "read", "args": {}}},
+                        {"functionCall": {"id": "c3", "name": "read", "args": {}}}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Pure thought.", "thought": true, "thoughtSignature": "SIG_ONLY"}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Plan.", "thought": true, "thoughtSignature": "SIG_THOUGHT"},
+                        {"functionCall": {"id": "c4", "name": "read", "args": {}}, "thoughtSignature": "SIG_EXISTING"}
+                    ]
+                }
+            ]
+        });
+
+        align_model_thought_signatures(&mut body);
+
+        assert_eq!(
+            body["contents"],
+            json!([
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Thinking with sig.", "thought": true},
+                        {"text": "Visible answer.", "thoughtSignature": "SIG_TEXT"}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Claude tool thinking.", "thought": true},
+                        {"text": "Calling tool.", "thoughtSignature": "SIG_CLAUDE"},
+                        {"functionCall": {"id": "c1", "name": "read", "args": {}}}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Direct tool thinking.", "thought": true},
+                        {"functionCall": {"id": "c2", "name": "read", "args": {}}, "thoughtSignature": "SIG_FC"},
+                        {"functionCall": {"id": "c3", "name": "read", "args": {}}}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Pure thought.", "thought": true, "thoughtSignature": "SIG_ONLY"}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Plan.", "thought": true, "thoughtSignature": "SIG_THOUGHT"},
+                        {"functionCall": {"id": "c4", "name": "read", "args": {}}, "thoughtSignature": "SIG_EXISTING"}
+                    ]
+                }
+            ])
         );
     }
 }

@@ -382,10 +382,21 @@ fn decode_content(
                 thought,
                 thought_signature,
             } => {
-                if thought.unwrap_or(false) || thought_signature.is_some() {
+                if thought.unwrap_or(false) {
                     blocks.push(ContentBlock::Thinking {
                         thinking: text,
                         signature: thought_signature,
+                    });
+                } else if let Some(signature) = thought_signature {
+                    if !text.is_empty() {
+                        blocks.push(ContentBlock::Text {
+                            text: text.into(),
+                            cache_control: None,
+                        });
+                    }
+                    blocks.push(ContentBlock::Thinking {
+                        thinking: String::new(),
+                        signature: Some(signature),
                     });
                 } else {
                     blocks.push(ContentBlock::Text {

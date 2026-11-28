@@ -525,7 +525,7 @@ const IMAGE_POLICY_MESSAGE: &str = "Unable to show the generated image. The imag
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires task build:vendors:all"]
-async fn trusted_model_turn_gap_marks_lifecycle_counts_unknown() {
+async fn trusted_model_turn_gap_preserves_five_segment_dispatch_and_conservative_flags() {
     let fixture = Arc::new(Fixture::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let services = Arc::new(Services {
@@ -662,11 +662,21 @@ async fn trusted_model_turn_gap_marks_lifecycle_counts_unknown() {
     assert_eq!(dispatch[3], first_labels["trajectory_id"].as_str().unwrap());
     assert_eq!(dispatch[4], "1");
     let labels = &last["request"]["labels"];
-    assert!(labels.get("request_id").is_none());
-    assert!(labels.get("last_step_index").is_none());
+    assert_eq!(
+        labels["request_id"],
+        format!("{}-1", first_labels["trajectory_id"].as_str().unwrap())
+    );
+    assert_eq!(labels["last_step_index"], "2");
     assert_eq!(labels["trajectory_source"], "CORTEX_TRAJECTORY_SOURCE_CLI");
     assert_eq!(labels["used_claude_conservative"], "true");
     assert_eq!(labels["used_non_gemini_model"], "true");
+    let last_dispatch: Vec<_> = last["requestId"].as_str().unwrap().split('/').collect();
+    assert_eq!(last_dispatch.len(), 5);
+    assert_eq!(last_dispatch[0], "agent");
+    assert_eq!(last_dispatch[1], labels["cascade_id"].as_str().unwrap());
+    assert!(last_dispatch[2].parse::<i64>().unwrap() > 0);
+    assert_eq!(last_dispatch[3], labels["trajectory_id"].as_str().unwrap());
+    assert_eq!(last_dispatch[4], "3");
     server.abort();
 }
 
@@ -1255,8 +1265,16 @@ async fn imported_tool_history_continues_without_replacing_native_signatures() {
         assert_eq!(envelope["model"], selector.unwrap_or(model));
         assert_eq!(envelope["request"]["contents"], expected);
         let labels = &envelope["request"]["labels"];
-        assert!(labels.get("request_id").is_none());
-        assert!(labels.get("last_step_index").is_none());
+        let trajectory = labels["trajectory_id"].as_str().unwrap();
+        assert_eq!(labels["request_id"], format!("{trajectory}-0"));
+        assert_eq!(labels["last_step_index"], "0");
+        let dispatch: Vec<_> = envelope["requestId"].as_str().unwrap().split('/').collect();
+        assert_eq!(dispatch.len(), 5);
+        assert_eq!(dispatch[0], "agent");
+        assert_eq!(dispatch[1], labels["cascade_id"].as_str().unwrap());
+        assert!(dispatch[2].parse::<i64>().unwrap() > 0);
+        assert_eq!(dispatch[3], trajectory);
+        assert_eq!(dispatch[4], "1");
         assert_eq!(labels["used_claude"], "false");
         assert_eq!(labels["used_claude_conservative"], "true");
         assert_eq!(labels["used_non_gemini_model"], "true");
@@ -2847,5 +2865,175 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
     println!(
         "Antigravity Wasm + loopback HTTP: OAuth PKCE/state/manual exchange/refresh; async project; Agent-only families; default/low/medium/high request IDs; unsupported effort rejected before HTTP; shared quota 30%; strict wire filter; SSE text/tool signature; truncated/429 errors: OK"
     );
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
+async fn multiturn_assistant_contents_and_thought_signatures_match_official_cli() {
+    use stravia_runtime_contract::protocol::ir::request::{
+        AiItem, AiRequest, MessageContent, Role, ToolCall,
+    };
+
+    let fixture = Arc::new(Fixture::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app = Router::new()
+        .fallback(upstream)
+        .with_state(Arc::clone(&fixture));
+    let services = Arc::new(Services {
+        root: format!("http://{}", listener.local_addr().unwrap()),
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        state: Mutex::new(None),
+        conversation: Arc::new(FixtureCell(Mutex::new(StateSnapshot {
+            revision: 0,
+            payload: None,
+        }))),
+        fail_conversation: AtomicBool::new(false),
+        deltas: Mutex::new(Vec::new()),
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (runtime, plugin) = load_plugin().await;
+    let mut provider = provider();
+    provider.model = Some("gemini-4-carbon-high".into());
+    provider.model_metadata = Some(stravia_vendor_sdk::ModelMetadata {
+        extensions: BTreeMap::from([(
+            "antigravity".into(),
+            json!({"default":"gemini-4-carbon-high","variants":[{"id":"gemini-4-carbon-high","metadata":{"modelProvider":4,"apiProvider":1}}]}),
+        )]),
+        ..Default::default()
+    });
+    provider.credentials = BTreeMap::from([
+        ("access_token".into(), json!("test-token")),
+        ("project_id".into(), json!("test-project")),
+    ]);
+    provider
+        .options
+        .insert("system_prompt_prefix".into(), json!(false));
+
+    let request = AiRequest::new(
+        "gemini-4-carbon-high",
+        vec![
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text("Turn 1".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            // Split assistant history (from history_marker expansion of late text signature)
+            AiItem::output_text("Direct answer."),
+            AiItem::thinking("", Some("SIG_LATE_TEXT".into())),
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text("Turn 2".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            // Signed thought + visible text (official CLI relocates master signature to visible text)
+            AiItem::thinking("Signed reasoning.", Some("SIG_ON_THOUGHT".into())),
+            AiItem::output_text("Answer after signed thought."),
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text("Turn 3a".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            // Consecutive user turns stay unmerged (matches CLI resume/system_message)
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text("Turn 3b".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            // Signed thought + parallel function calls (official CLI moves signature to first call,
+            // preventing prepare_imported_tool_history from injecting skip_thought_signature_validator)
+            AiItem::thinking("Direct tool thinking.", Some("SIG_DIRECT_FC".into())),
+            AiItem::function_call(ToolCall {
+                id: "call_1".into(),
+                name: "lookup".into(),
+                arguments: r#"{"key":"A"}"#.into(),
+            }),
+            AiItem::function_call(ToolCall {
+                id: "call_2".into(),
+                name: "lookup".into(),
+                arguments: r#"{"key":"B"}"#.into(),
+            }),
+            AiItem {
+                role: Role::Tool,
+                content: MessageContent::Text("res A".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: Some("call_1".into()),
+                meta: None,
+            },
+            AiItem {
+                role: Role::Tool,
+                content: MessageContent::Text("res B".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: Some("call_2".into()),
+                meta: None,
+            },
+        ],
+    );
+
+    let OperationOutput::Infer(output) = run(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Infer { provider, request },
+    )
+    .await
+    .unwrap() else {
+        panic!("inference output")
+    };
+    assert_eq!(output.output_text(), "真实 HTTP 冒烟");
+    let received = fixture.received.lock();
+    let (_, _, bytes) = received
+        .iter()
+        .rev()
+        .find(|(url, _, _)| url.starts_with("/v1internal:streamGenerateContent"))
+        .unwrap();
+    let envelope: Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(
+        envelope["request"]["contents"],
+        json!([
+            {"role": "user", "parts": [{"text": "Turn 1"}]},
+            {"role": "model", "parts": [{"text": "Direct answer.", "thoughtSignature": "SIG_LATE_TEXT"}]},
+            {"role": "user", "parts": [{"text": "Turn 2"}]},
+            {"role": "model", "parts": [
+                {"text": "Signed reasoning.", "thought": true},
+                {"text": "Answer after signed thought.", "thoughtSignature": "SIG_ON_THOUGHT"}
+            ]},
+            {"role": "user", "parts": [{"text": "Turn 3a"}]},
+            {"role": "user", "parts": [{"text": "Turn 3b"}]},
+            {"role": "model", "parts": [
+                {"text": "Direct tool thinking.", "thought": true},
+                {"functionCall": {"id": "call_1", "name": "lookup", "args": {"key": "A"}}, "thoughtSignature": "SIG_DIRECT_FC"},
+                {"functionCall": {"id": "call_2", "name": "lookup", "args": {"key": "B"}}}
+            ]},
+            {"role": "user", "parts": [
+                {"functionResponse": {"id": "call_1", "name": "lookup", "response": {"result": "res A"}}},
+                {"functionResponse": {"id": "call_2", "name": "lookup", "response": {"result": "res B"}}}
+            ]}
+        ])
+    );
+    let labels = &envelope["request"]["labels"];
+    let trajectory = labels["trajectory_id"].as_str().unwrap();
+    assert_eq!(labels["request_id"], format!("{trajectory}-0"));
+    assert_eq!(labels["last_step_index"], "0");
+    assert_eq!(labels["used_claude"], "false");
+    assert_eq!(labels["used_claude_conservative"], "false");
+    assert_eq!(labels["used_non_gemini_model"], "false");
+    let dispatch: Vec<_> = envelope["requestId"].as_str().unwrap().split('/').collect();
+    assert_eq!(dispatch.len(), 5);
+    assert_eq!(dispatch[0], "agent");
+    assert_eq!(dispatch[1], labels["cascade_id"].as_str().unwrap());
+    assert!(dispatch[2].parse::<i64>().unwrap() > 0);
+    assert_eq!(dispatch[3], trajectory);
+    assert_eq!(dispatch[4], "1");
     server.abort();
 }

@@ -18,12 +18,21 @@ struct PendingTool {
     generation: String,
 }
 
+fn deserialize_u64_or_default<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u64>::deserialize(deserializer)?.unwrap_or(0))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Generation {
     id: String,
     host_index: u64,
-    ordinal: Option<u64>,
-    input_step: Option<u64>,
+    #[serde(deserialize_with = "deserialize_u64_or_default")]
+    ordinal: u64,
+    #[serde(deserialize_with = "deserialize_u64_or_default")]
+    input_step: u64,
     finished: bool,
 }
 
@@ -35,8 +44,10 @@ struct State {
     window_id: String,
     logical_turn_id: String,
     last_execution_id: Option<String>,
-    generations: Option<u64>,
-    step: Option<u64>,
+    #[serde(deserialize_with = "deserialize_u64_or_default")]
+    generations: u64,
+    #[serde(deserialize_with = "deserialize_u64_or_default")]
+    step: u64,
     used_claude: bool,
     used_claude_conservative: bool,
     used_non_gemini_model: bool,
@@ -49,7 +60,6 @@ pub(crate) struct Input {
     window: String,
     logical: String,
     turn: String,
-    fresh: bool,
     host_index: u64,
     mixed_providers: bool,
     result_counts: std::collections::BTreeMap<String, usize>,
@@ -59,10 +69,10 @@ pub(crate) struct Input {
 }
 
 pub(crate) struct Labels {
-    pub request_id: Option<String>,
+    pub request_id: String,
     pub cascade_id: String,
     pub trajectory_id: uuid::Uuid,
-    pub last_step_index: Option<u64>,
+    pub last_step_index: u64,
     pub last_execution_id: Option<String>,
     pub used_claude: bool,
     pub used_claude_conservative: bool,
@@ -102,57 +112,6 @@ impl Input {
             .ok_or_else(|| {
                 crate::wire::invalid("Antigravity requires trusted lifecycle metadata")
             })?;
-        let window_index = meta.get("context_window_index").and_then(Value::as_u64);
-        let prompt_index = meta.get("user_prompt_index").and_then(Value::as_u64);
-        // 与宿主准入的 prompt 计数一致：首轮可拆成多个 user 项，
-        // 但元数据必须证明这些项就是完整的用户输入，不能把缺失历史当成首轮。
-        let fresh = host_index == 0
-            && window_index == Some(0)
-            && prompt_index.is_some_and(|index| {
-                index > 0
-                    && usize::try_from(index).ok()
-                        == Some(
-                            request
-                                .items
-                                .iter()
-                                .filter(|item| {
-                                    item.role == Role::User
-                                        && match &item.content {
-                                            MessageContent::Text(_) => true,
-                                            MessageContent::Blocks(blocks) => {
-                                                blocks.iter().any(|block| {
-                                                    matches!(
-                                                        block,
-                                                        ContentBlock::Text { .. }
-                                                            | ContentBlock::Image { .. }
-                                                            | ContentBlock::Audio { .. }
-                                                            | ContentBlock::File { .. }
-                                                            | ContentBlock::Video { .. }
-                                                    )
-                                                })
-                                            }
-                                        }
-                                })
-                                .count(),
-                        )
-            })
-            && request.items.iter().all(|item| {
-                !matches!(item.role, Role::Assistant | Role::Tool)
-                    && item.tool_call_id.is_none()
-                    && item.tool_calls.as_ref().is_none_or(Vec::is_empty)
-                    && match &item.content {
-                        MessageContent::Blocks(blocks) => !blocks.iter().any(|b| {
-                            matches!(
-                                b,
-                                ContentBlock::ToolUse { .. }
-                                    | ContentBlock::ToolResult { .. }
-                                    | ContentBlock::ServerToolUse { .. }
-                                    | ContentBlock::ServerToolResult { .. }
-                            )
-                        }),
-                        _ => true,
-                    }
-            });
         let mut result_counts = std::collections::BTreeMap::new();
         for item in &request.items {
             if let Some(id) = &item.tool_call_id {
@@ -174,7 +133,6 @@ impl Input {
             window,
             logical,
             turn,
-            fresh,
             host_index,
             mixed_providers,
             result_counts,
@@ -191,7 +149,6 @@ impl Input {
 
 impl State {
     fn new(input: &Input, trajectory_id: uuid::Uuid) -> Self {
-        let fresh = input.fresh && input.host_index == 0 && !input.mixed_providers;
         Self {
             version: 1,
             trajectory_id,
@@ -199,11 +156,11 @@ impl State {
             window_id: input.window.clone(),
             logical_turn_id: input.logical.clone(),
             last_execution_id: None,
-            generations: fresh.then_some(0),
-            step: fresh.then_some(0),
+            generations: 0,
+            step: 0,
             used_claude: false,
-            used_claude_conservative: !fresh,
-            used_non_gemini_model: !fresh,
+            used_claude_conservative: false,
+            used_non_gemini_model: false,
             current: None,
             pending_tools: Vec::new(),
         }
@@ -237,13 +194,7 @@ impl State {
             ));
         }
         if input.mixed_providers {
-            self.generations = None;
-            self.step = None;
             self.pending_tools.clear();
-            if let Some(generation) = &mut self.current {
-                generation.ordinal = None;
-                generation.input_step = None;
-            }
         }
         if !retry {
             let gap = self
@@ -251,43 +202,43 @@ impl State {
                 .as_ref()
                 .is_some_and(|g| g.host_index.checked_add(1) != Some(input.host_index));
             if gap {
-                self.generations = None;
-                self.step = None;
+                self.pending_tools.clear();
                 self.used_claude_conservative = true;
                 self.used_non_gemini_model = true;
             }
-            if self.current.as_ref().is_some_and(|g| !g.finished) {
-                self.step = None;
+            if let Some(previous) = &self.current
+                && !previous.finished
+            {
+                self.step = self.step.max(previous.input_step.saturating_add(1));
+                self.pending_tools.clear();
             }
             if self.window_id != input.window {
                 self.window_id = input.window.clone();
-                self.step = None;
+                self.pending_tools.clear();
             }
             if self.logical_turn_id != input.logical {
                 let previous = std::mem::replace(&mut self.logical_turn_id, input.logical.clone());
                 self.last_execution_id = if gap { None } else { Some(previous) };
-                self.step = self.step.and_then(|n| n.checked_add(1));
+                self.step = self.step.saturating_add(1);
             }
             // Each outstanding emitted call can consume at most one new matching result.
-            for pending in &mut self.pending_tools {
-                if self.step.is_none() {
-                    break;
-                }
-                let count = input.result_counts.get(&pending.id).copied().unwrap_or(0);
-                if count < pending.history_results {
-                    self.step = None;
-                } else if count > pending.prior_results {
-                    self.step = self.step.and_then(|n| n.checked_add(1));
-                    pending.prior_results = usize::MAX;
-                }
-            }
-            if self.step.is_none() {
+            let tool_history_dropped = self.pending_tools.iter().any(|pending| {
+                input.result_counts.get(&pending.id).copied().unwrap_or(0) < pending.history_results
+            });
+            if tool_history_dropped {
                 self.pending_tools.clear();
             } else {
+                for pending in &mut self.pending_tools {
+                    let count = input.result_counts.get(&pending.id).copied().unwrap_or(0);
+                    if count > pending.prior_results {
+                        self.step = self.step.saturating_add(1);
+                        pending.prior_results = usize::MAX;
+                    }
+                }
                 self.pending_tools.retain(|p| p.prior_results != usize::MAX);
             }
             let ordinal = self.generations;
-            self.generations = self.generations.and_then(|n| n.checked_add(1));
+            self.generations = self.generations.saturating_add(1);
             self.current = Some(Generation {
                 id: input.turn.clone(),
                 host_index: input.host_index,
@@ -304,9 +255,7 @@ impl State {
         self.used_non_gemini_model |= !input.google || input.mixed_providers;
         let generation = self.current.as_ref().expect("generation exists");
         Ok(Labels {
-            request_id: generation
-                .ordinal
-                .map(|n| format!("{}-{n}", self.trajectory_id)),
+            request_id: format!("{}-{}", self.trajectory_id, generation.ordinal),
             cascade_id: self.cascade_id.clone(),
             trajectory_id: self.trajectory_id,
             last_step_index: generation.input_step,
@@ -329,53 +278,49 @@ impl State {
             .ok_or_else(|| {
                 crate::wire::invalid("Antigravity lifecycle generation changed during inference")
             })?;
-        self.step = generation.input_step.and_then(|n| n.checked_add(1));
+        self.step = generation.input_step.saturating_add(1);
         generation.finished = true;
         self.pending_tools.retain(|p| p.generation != turn);
-        if self.step.is_some() {
-            if let Some(response) = response {
-                // Keep occurrence offsets only for emitted IDs, not the full input history.
-                let mut baselines = std::collections::BTreeMap::<String, usize>::new();
-                let mut record = |id: &str| {
-                    let history_results = result_counts.get(id).copied().unwrap_or(0);
-                    let baseline = baselines.entry(id.to_owned()).or_insert(history_results);
-                    self.pending_tools.push(PendingTool {
-                        id: id.to_owned(),
-                        prior_results: *baseline,
-                        history_results,
-                        generation: turn.to_owned(),
-                    });
-                    *baseline += 1;
-                };
-                for item in &response.items {
-                    if item.role != Role::Assistant {
-                        continue;
+        if let Some(response) = response {
+            // Keep occurrence offsets only for emitted IDs, not the full input history.
+            let mut baselines = std::collections::BTreeMap::<String, usize>::new();
+            let mut record = |id: &str| {
+                let history_results = result_counts.get(id).copied().unwrap_or(0);
+                let baseline = baselines.entry(id.to_owned()).or_insert(history_results);
+                self.pending_tools.push(PendingTool {
+                    id: id.to_owned(),
+                    prior_results: *baseline,
+                    history_results,
+                    generation: turn.to_owned(),
+                });
+                *baseline += 1;
+            };
+            for item in &response.items {
+                if item.role != Role::Assistant {
+                    continue;
+                }
+                if let Some(calls) = &item.tool_calls {
+                    for call in calls {
+                        record(call.id.as_str());
                     }
-                    if let Some(calls) = &item.tool_calls {
-                        for call in calls {
-                            record(call.id.as_str());
-                        }
-                    }
-                    if let MessageContent::Blocks(blocks) = &item.content {
-                        for block in blocks {
-                            if let ContentBlock::ToolUse { id, .. }
-                            | ContentBlock::ServerToolUse { id, .. } = block
+                }
+                if let MessageContent::Blocks(blocks) = &item.content {
+                    for block in blocks {
+                        if let ContentBlock::ToolUse { id, .. }
+                        | ContentBlock::ServerToolUse { id, .. } = block
+                        {
+                            // Canonical items may expose the same call in both forms.
+                            if !item
+                                .tool_calls
+                                .as_ref()
+                                .is_some_and(|calls| calls.iter().any(|call| call.id == *id))
                             {
-                                // Canonical items may expose the same call in both forms.
-                                if !item
-                                    .tool_calls
-                                    .as_ref()
-                                    .is_some_and(|calls| calls.iter().any(|call| call.id == *id))
-                                {
-                                    record(id.as_str());
-                                }
+                                record(id.as_str());
                             }
                         }
                     }
                 }
             }
-        } else {
-            self.pending_tools.clear();
         }
         Ok(())
     }
@@ -450,7 +395,6 @@ mod tests {
             window: "window".into(),
             logical: logical.into(),
             turn: turn.into(),
-            fresh: true,
             host_index: match turn {
                 "a" => 0,
                 "b" => 1,
@@ -490,24 +434,24 @@ mod tests {
         let a = input("a", "first");
         let mut state = new_state(&a);
         let first = state.begin(&a).unwrap();
-        assert_eq!(first.request_id, Some(format!("{}-0", uuid::Uuid::nil())));
-        assert_eq!(first.last_step_index, Some(0));
+        assert_eq!(first.request_id, format!("{}-0", uuid::Uuid::nil()));
+        assert_eq!(first.last_step_index, 0);
         assert!(
             !first.used_claude && !first.used_claude_conservative && !first.used_non_gemini_model
         );
         state.finish("a", &a.result_counts, None).unwrap();
         let retry = state.begin(&a).unwrap();
         assert_eq!(retry.request_id, first.request_id);
-        assert_eq!(retry.last_step_index, Some(0));
+        assert_eq!(retry.last_step_index, 0);
         done(&mut state, &a, &[]);
         let b = input("b", "second");
         let second = state.begin(&b).unwrap();
-        assert_eq!(second.last_step_index, Some(2));
+        assert_eq!(second.last_step_index, 2);
         assert_eq!(second.last_execution_id.as_deref(), Some("first"));
         done(&mut state, &b, &[]);
         let c = input("c", "second");
         let continuation = state.begin(&c).unwrap();
-        assert_eq!(continuation.last_step_index, Some(3));
+        assert_eq!(continuation.last_step_index, 3);
         assert_eq!(continuation.last_execution_id.as_deref(), Some("first"));
     }
 
@@ -544,8 +488,8 @@ mod tests {
 
         let c = input("c", "first");
         let labels = state.begin(&c).unwrap();
-        assert_eq!(labels.request_id, Some(format!("{}-2", uuid::Uuid::nil())));
-        assert_eq!(labels.last_step_index, Some(2));
+        assert_eq!(labels.request_id, format!("{}-2", uuid::Uuid::nil()));
+        assert_eq!(labels.last_step_index, 2);
         assert!(
             labels.used_claude && labels.used_claude_conservative && labels.used_non_gemini_model
         );
@@ -559,8 +503,8 @@ mod tests {
         state.finish("a", &a.result_counts, None).unwrap();
         let b = input("b", "first");
         let labels = state.begin(&b).unwrap();
-        assert_eq!(labels.request_id, Some(format!("{}-1", uuid::Uuid::nil())));
-        assert_eq!(labels.last_step_index, Some(1));
+        assert_eq!(labels.request_id, format!("{}-1", uuid::Uuid::nil()));
+        assert_eq!(labels.last_step_index, 1);
     }
 
     #[test]
@@ -572,16 +516,16 @@ mod tests {
         let mut b = input("b", "first");
         b.result_counts.insert("x".into(), 1);
         b.result_counts.insert("y".into(), 1);
-        assert_eq!(state.begin(&b).unwrap().last_step_index, Some(3));
+        assert_eq!(state.begin(&b).unwrap().last_step_index, 3);
         done(&mut state, &b, &["x"]);
         let mut c = input("c", "first");
         c.result_counts = b.result_counts.clone();
-        assert_eq!(state.begin(&c).unwrap().last_step_index, Some(4));
+        assert_eq!(state.begin(&c).unwrap().last_step_index, 4);
         done(&mut state, &c, &[]);
         let mut d = input("d", "first");
         d.result_counts = b.result_counts.clone();
         d.result_counts.insert("x".into(), 2);
-        assert_eq!(state.begin(&d).unwrap().last_step_index, Some(6));
+        assert_eq!(state.begin(&d).unwrap().last_step_index, 6);
     }
 
     #[test]
@@ -597,7 +541,7 @@ mod tests {
         assert_eq!(state.pending_tools.len(), 1);
         let mut b = input("b", "first");
         b.result_counts.insert("x".into(), 1);
-        assert_eq!(state.begin(&b).unwrap().last_step_index, Some(2));
+        assert_eq!(state.begin(&b).unwrap().last_step_index, 2);
     }
 
     #[test]
@@ -625,21 +569,23 @@ mod tests {
             }
         })).unwrap();
         let input = Input::new(&provider, &request, None, Some(&serde_json::json!(4))).unwrap();
-        assert!(!input.fresh);
         assert_eq!(input.result_counts.get("x"), Some(&1));
         assert_eq!(input.result_counts.get("y"), Some(&1));
         request.items[0].content = MessageContent::Text("hello".to_owned().into());
         provider.operation_metadata.remove("user_prompt_index");
         provider.operation_metadata.remove("context_window_index");
         let input = Input::new(&provider, &request, None, Some(&serde_json::json!(4))).unwrap();
-        assert!(!input.fresh);
         let mut state = new_state(&input);
         let labels = state.begin(&input).unwrap();
-        assert!(labels.request_id.is_none() && labels.last_step_index.is_none());
+        assert_eq!(labels.request_id, format!("{}-0", uuid::Uuid::nil()));
+        assert_eq!(labels.last_step_index, 0);
+        assert!(
+            !labels.used_claude && labels.used_claude_conservative && !labels.used_non_gemini_model
+        );
     }
 
     #[test]
-    fn fresh_user_items_require_matching_trusted_prompt_count() {
+    fn imported_and_prefix_rewritten_history_starts_clean_trajectory_without_fallback() {
         use serde_json::json;
         use stravia_protocol_codec::transform::ProtocolTransform;
         use stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24;
@@ -652,13 +598,8 @@ mod tests {
                 "input": [
                     {"role":"developer","content":"Answer briefly."},
                     {"role":"user","content":"First context."},
-                    {"role":"user","content":"Second context."},
-                    {"role":"user","content":"Third context."},
-                    {"role":"user","content":"Fourth context."},
-                    {"role":"user","content":[
-                        {"type":"input_text","text":"Final context."},
-                        {"type":"input_text","text":"Reply OK."}
-                    ]}
+                    {"role":"assistant","content":"Prior answer."},
+                    {"role":"user","content":"Follow-up prompt."}
                 ]
             }))
             .unwrap();
@@ -667,145 +608,35 @@ mod tests {
             "protocol":"google-gemini", "operation_metadata":{
                 "client_conversation_id":"root", "context_window_id":"window",
                 "logical_turn_id":"logical", "model_turn_id":"turn",
-                "model_turn_index":0, "model_turn_mixed_providers":false,
-                "context_window_index":0, "user_prompt_index":5
+                "model_turn_index":0, "model_turn_mixed_providers":false
             }
         }))
         .unwrap();
 
-        for (name, key, value, role, empty_user, expected_fresh) in [
-            (
-                "multiple user items",
-                "user_prompt_index",
-                json!(5),
-                Role::User,
-                false,
-                true,
-            ),
-            (
-                "empty blocks are not a prompt",
-                "user_prompt_index",
-                json!(4),
-                Role::User,
-                true,
-                true,
-            ),
-            (
-                "missing prompt index",
-                "user_prompt_index",
-                Value::Null,
-                Role::User,
-                false,
-                false,
-            ),
-            (
-                "zero prompts",
-                "user_prompt_index",
-                json!(0),
-                Role::User,
-                false,
-                false,
-            ),
-            (
-                "underreported prompts",
-                "user_prompt_index",
-                json!(1),
-                Role::User,
-                false,
-                false,
-            ),
-            (
-                "missing history",
-                "user_prompt_index",
-                json!(6),
-                Role::User,
-                false,
-                false,
-            ),
-            (
-                "empty blocks overcounted",
-                "user_prompt_index",
-                json!(5),
-                Role::User,
-                true,
-                false,
-            ),
-            (
-                "later model turn",
-                "model_turn_index",
-                json!(1),
-                Role::User,
-                false,
-                false,
-            ),
-            (
-                "later window",
-                "context_window_index",
-                json!(1),
-                Role::User,
-                false,
-                false,
-            ),
-            (
-                "missing window",
-                "context_window_index",
-                Value::Null,
-                Role::User,
-                false,
-                false,
-            ),
-            (
-                "mixed providers",
-                "model_turn_mixed_providers",
-                json!(true),
-                Role::User,
-                false,
-                false,
-            ),
-            (
-                "assistant history",
-                "user_prompt_index",
-                json!(4),
-                Role::Assistant,
-                false,
-                false,
-            ),
-            (
-                "tool history",
-                "user_prompt_index",
-                json!(4),
-                Role::Tool,
-                false,
-                false,
-            ),
-        ] {
-            let mut provider = provider.clone();
-            provider.operation_metadata.insert(key.into(), value);
-            let mut request = request.clone();
-            request.items[1].role = role;
-            if empty_user {
-                request.items[1].content = MessageContent::Blocks(Vec::new());
-            }
-            let input = Input::new(&provider, &request, Some(&json!(1)), Some(&json!(4))).unwrap();
-            let labels = new_state(&input).begin(&input).unwrap();
-            assert_eq!(
-                labels.request_id,
-                expected_fresh.then(|| format!("{}-0", uuid::Uuid::nil())),
-                "{name}"
-            );
-            assert_eq!(
-                labels.last_step_index,
-                expected_fresh.then_some(0),
-                "{name}"
-            );
-            assert!(!labels.used_claude, "{name}");
-            assert_eq!(labels.used_claude_conservative, !expected_fresh, "{name}");
-            assert_eq!(labels.used_non_gemini_model, !expected_fresh, "{name}");
-        }
+        let input = Input::new(&provider, &request, Some(&json!(1)), Some(&json!(4))).unwrap();
+        let labels = new_state(&input).begin(&input).unwrap();
+        assert_eq!(labels.request_id, format!("{}-0", uuid::Uuid::nil()));
+        assert_eq!(labels.last_step_index, 0);
+        assert!(
+            !labels.used_claude && !labels.used_claude_conservative && !labels.used_non_gemini_model
+        );
+
+        let mut mixed_provider = provider.clone();
+        mixed_provider
+            .operation_metadata
+            .insert("model_turn_mixed_providers".into(), json!(true));
+        let mixed =
+            Input::new(&mixed_provider, &request, Some(&json!(1)), Some(&json!(4))).unwrap();
+        let labels = new_state(&mixed).begin(&mixed).unwrap();
+        assert_eq!(labels.request_id, format!("{}-0", uuid::Uuid::nil()));
+        assert_eq!(labels.last_step_index, 0);
+        assert!(
+            !labels.used_claude && labels.used_claude_conservative && labels.used_non_gemini_model
+        );
     }
 
     #[test]
-    fn host_cursor_gaps_and_mixed_provider_retries_are_conservative() {
+    fn host_cursor_gaps_and_mixed_provider_retries_keep_monotonic_counters() {
         let a = input("a", "first");
         let mut state = new_state(&a);
         state.begin(&a).unwrap();
@@ -813,7 +644,8 @@ mod tests {
         let mut skipped = input("b", "second");
         skipped.host_index = 2;
         let labels = state.begin(&skipped).unwrap();
-        assert!(labels.request_id.is_none() && labels.last_step_index.is_none());
+        assert_eq!(labels.request_id, format!("{}-1", uuid::Uuid::nil()));
+        assert_eq!(labels.last_step_index, 2);
         assert!(labels.last_execution_id.is_none());
         assert!(
             !labels.used_claude && labels.used_claude_conservative && labels.used_non_gemini_model
@@ -822,7 +654,8 @@ mod tests {
         let mut following = input("c", "third");
         following.host_index = 3;
         let labels = state.begin(&following).unwrap();
-        assert!(labels.request_id.is_none() && labels.last_step_index.is_none());
+        assert_eq!(labels.request_id, format!("{}-2", uuid::Uuid::nil()));
+        assert_eq!(labels.last_step_index, 4);
         assert_eq!(labels.last_execution_id.as_deref(), Some("second"));
 
         let mut state = new_state(&a);
@@ -831,7 +664,8 @@ mod tests {
         let mut mixed_retry = input("a", "first");
         mixed_retry.mixed_providers = true;
         let labels = state.begin(&mixed_retry).unwrap();
-        assert!(labels.request_id.is_none() && labels.last_step_index.is_none());
+        assert_eq!(labels.request_id, format!("{}-0", uuid::Uuid::nil()));
+        assert_eq!(labels.last_step_index, 0);
         assert!(state.pending_tools.is_empty());
         assert!(
             !labels.used_claude && labels.used_claude_conservative && labels.used_non_gemini_model
@@ -843,17 +677,21 @@ mod tests {
         imported.host_index = 7;
         let mut state = new_state(&imported);
         let labels = state.begin(&imported).unwrap();
-        assert!(labels.request_id.is_none() && labels.last_step_index.is_none());
-        assert!(labels.used_claude_conservative && labels.used_non_gemini_model);
+        assert_eq!(labels.request_id, format!("{}-0", uuid::Uuid::nil()));
+        assert_eq!(labels.last_step_index, 0);
+        assert!(
+            !labels.used_claude && !labels.used_claude_conservative && !labels.used_non_gemini_model
+        );
     }
 
     #[test]
-    fn mixed_provider_history_invalidates_counts_without_a_cursor_gap() {
+    fn mixed_provider_history_clears_pending_tools_without_dropping_counters() {
         let mut first_mixed = input("a", "first");
         first_mixed.mixed_providers = true;
         let mut state = new_state(&first_mixed);
         let labels = state.begin(&first_mixed).unwrap();
-        assert!(labels.request_id.is_none() && labels.last_step_index.is_none());
+        assert_eq!(labels.request_id, format!("{}-0", uuid::Uuid::nil()));
+        assert_eq!(labels.last_step_index, 0);
         assert!(labels.used_claude_conservative && labels.used_non_gemini_model);
 
         let mut a = input("a", "first");
@@ -865,16 +703,20 @@ mod tests {
         let mut b = input("b", "second");
         b.mixed_providers = true;
         let labels = state.begin(&b).unwrap();
-        assert!(labels.request_id.is_none() && labels.last_step_index.is_none());
+        assert_eq!(labels.request_id, format!("{}-1", uuid::Uuid::nil()));
+        assert_eq!(labels.last_step_index, 2);
         assert_eq!(labels.last_execution_id.as_deref(), Some("first"));
         assert!(
             labels.used_claude && labels.used_claude_conservative && labels.used_non_gemini_model
         );
-        done(&mut state, &b, &["discarded"]);
-        assert!(state.pending_tools.is_empty());
-        let c = input("c", "second");
+        done(&mut state, &b, &["kept"]);
+        assert_eq!(state.pending_tools.len(), 1);
+        let mut c = input("c", "second");
+        c.mixed_providers = true;
         let labels = state.begin(&c).unwrap();
-        assert!(labels.request_id.is_none() && labels.last_step_index.is_none());
+        assert_eq!(labels.request_id, format!("{}-2", uuid::Uuid::nil()));
+        assert_eq!(labels.last_step_index, 3);
+        assert!(state.pending_tools.is_empty());
         assert_eq!(labels.last_execution_id.as_deref(), Some("first"));
         assert!(
             labels.used_claude && labels.used_claude_conservative && labels.used_non_gemini_model
@@ -882,15 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_interrupted_window_and_model_evidence() {
-        let mut imported = input("a", "first");
-        imported.fresh = false;
-        let mut state = new_state(&imported);
-        let labels = state.begin(&imported).unwrap();
-        assert!(labels.request_id.is_none() && labels.last_step_index.is_none());
-        assert!(
-            !labels.used_claude && labels.used_claude_conservative && labels.used_non_gemini_model
-        );
+    fn interrupted_window_change_and_legacy_null_state_stay_monotonic() {
         let mut first = input("a", "first");
         first.claude = true;
         first.google = false;
@@ -902,22 +736,56 @@ mod tests {
         assert!(
             labels.used_claude && labels.used_claude_conservative && labels.used_non_gemini_model
         );
+        assert_eq!(labels.last_step_index, 1);
+        // Simulate interrupted generation `b` (never finished) followed by logical turn `second`.
         let after_interruption = input("c", "second");
         let labels = state.begin(&after_interruption).unwrap();
-        assert!(labels.last_step_index.is_none());
+        assert_eq!(labels.request_id, format!("{}-2", uuid::Uuid::nil()));
+        assert_eq!(labels.last_step_index, 3);
         assert_eq!(labels.last_execution_id.as_deref(), Some("first"));
+
         let mut first = input("a", "first");
         first.google = false;
         let mut state = new_state(&first);
         state.begin(&first).unwrap();
-        done(&mut state, &first, &[]);
+        done(&mut state, &first, &["stale"]);
         let mut next = input("b", "first");
         next.window = "replacement".into();
         let labels = state.begin(&next).unwrap();
         assert!(
             !labels.used_claude && !labels.used_claude_conservative && labels.used_non_gemini_model
         );
-        assert!(labels.last_step_index.is_none());
-        assert_eq!(labels.request_id, Some(format!("{}-1", uuid::Uuid::nil())));
+        assert_eq!(labels.last_step_index, 1);
+        assert_eq!(labels.request_id, format!("{}-1", uuid::Uuid::nil()));
+        assert!(state.pending_tools.is_empty());
+
+        // Legacy v1 persisted state with null counters deserializes cleanly and advances monotonically.
+        let legacy: State = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "trajectory_id": uuid::Uuid::nil(),
+            "cascade_id": "cascade",
+            "window_id": "window",
+            "logical_turn_id": "first",
+            "last_execution_id": null,
+            "generations": null,
+            "step": null,
+            "used_claude": false,
+            "used_claude_conservative": true,
+            "used_non_gemini_model": true,
+            "current": {
+                "id": "a",
+                "host_index": 0,
+                "ordinal": null,
+                "input_step": null,
+                "finished": true
+            },
+            "pending_tools": []
+        }))
+        .unwrap();
+        let mut state = legacy;
+        let b = input("b", "second");
+        let labels = state.begin(&b).unwrap();
+        assert_eq!(labels.request_id, format!("{}-0", uuid::Uuid::nil()));
+        assert_eq!(labels.last_step_index, 1);
     }
 }

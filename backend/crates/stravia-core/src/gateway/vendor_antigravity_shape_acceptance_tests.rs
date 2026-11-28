@@ -674,24 +674,24 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
     assert_eq!(first_labels["last_step_index"], "0");
     assert_eq!(first_labels["used_claude_conservative"], "false");
     assert_eq!(first_labels["used_non_gemini_model"], "false");
-    let assert_mixed = |request: &Value| {
-        let request_id = request["requestId"].as_str().unwrap();
-        let fallback = uuid::Uuid::parse_str(request_id.strip_prefix("agent/").unwrap()).unwrap();
-        assert_eq!(fallback.get_version_num(), 4);
+    let assert_mixed = |request: &Value, expected_step: &str, expected_steps: &str, expected_request_id: &str| {
+        assert_dispatch_id(request, expected_steps);
         let labels = &request["request"]["labels"];
-        assert!(
-            labels.get("request_id").is_none(),
-            "mixed provider generation count must be unknown: {labels}"
-        );
-        assert!(
-            labels.get("last_step_index").is_none(),
-            "mixed provider step count must be unknown: {labels}"
-        );
+        assert_eq!(labels["request_id"], expected_request_id);
+        assert_eq!(labels["last_step_index"], expected_step);
         assert_eq!(labels["used_claude"], "false");
         assert_eq!(labels["used_claude_conservative"], "true");
         assert_eq!(labels["used_non_gemini_model"], "true");
     };
-    assert_mixed(&mixed_second);
+    let fallback_trajectory = mixed_second["request"]["labels"]["trajectory_id"]
+        .as_str()
+        .context("mixed fallback trajectory")?;
+    assert_mixed(
+        &mixed_second,
+        "0",
+        "1",
+        &format!("{fallback_trajectory}-0"),
+    );
     let mixed_id = mixed["id"].as_str().context("mixed response id")?;
     lifecycle_response(
         &gateway,
@@ -702,7 +702,7 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
         .await?
         .context("return to first provider")?;
     assert_eq!(mixed_return["model"], model);
-    assert_mixed(&mixed_return);
+    assert_mixed(&mixed_return, "2", "3", &format!("{trajectory}-1"));
     server.abort();
     Ok(())
 }
