@@ -99,7 +99,7 @@ pub fn render_history_marker(marker: &HistoryMarker) -> String {
 }
 
 pub(crate) fn render_history_marker_reference(reference: &str) -> String {
-    format!("{HISTORY_MARKER_PREFIX}{reference}{HISTORY_MARKER_SUFFIX}\n")
+    render_history_marker_token(reference)
 }
 
 /// Responses `reasoning.encrypted_content` is the one reasoning slot that stateless clients
@@ -407,6 +407,10 @@ fn strip_markers(text: &str) -> (String, Vec<String>) {
         }
     }
     (cleaned.trim_matches('\n').to_owned(), references)
+}
+
+pub(crate) fn strip_markers_text(text: &str) -> String {
+    strip_markers(text).0
 }
 
 fn private_references(text: &str, include_projections: bool) -> Vec<String> {
@@ -1274,9 +1278,14 @@ mod tests {
             activity: "Searching the web".into(),
         };
         let rendered = render_history_marker(&marker);
-        assert_eq!(rendered, "<!--sh:abcdefghijklmnopqrstuvwxyzab-->\n");
+        assert_eq!(rendered, "<!--sh:abcdefghijklmnopqrstuvwxyzab-->");
         assert_eq!(
             strip_markers(&rendered),
+            (String::new(), vec![REFERENCE.into()])
+        );
+        // Legacy outputs carried a trailing newline; stripping stays backward-compatible.
+        assert_eq!(
+            strip_markers(&format!("{rendered}\n")),
             (String::new(), vec![REFERENCE.into()])
         );
     }

@@ -469,6 +469,7 @@ async fn failed_parent_delete_restores_children_and_usage(
         "UPDATE interaction_observations SET last_active_at=0 WHERE id='atomic-retention';
 INSERT INTO observation_events (sequence,occurred_at,interaction_id,run_id,kind,attrs) VALUES (900000,0,'atomic-retention','atomic-retention','fixture',{payload});
 INSERT INTO observation_pending_tools (principal,tool_id,run_id,interaction_id,expires_at) VALUES ('owner','atomic-tool','atomic-retention','atomic-retention',0);
+INSERT INTO observation_delivered_markers (principal,marker_reference,run_id,interaction_id,expires_at) VALUES ('owner','abcdefghijklmnopqrstuvwxyzab','atomic-retention','atomic-retention',0);
 INSERT INTO observation_tail_sources (run_id,interaction_id,principal,last_unit_hash,expires_at) VALUES ('atomic-retention','atomic-retention','owner','fixture',0);"
     ))
     .await?;
@@ -486,6 +487,7 @@ INSERT INTO observation_tail_sources (run_id,interaction_id,principal,last_unit_
         "SELECT COUNT(*) FROM target_attempt_observations WHERE id='atomic-retention'",
         "SELECT COUNT(*) FROM observation_events WHERE interaction_id='atomic-retention'",
         "SELECT COUNT(*) FROM observation_pending_tools WHERE interaction_id='atomic-retention'",
+        "SELECT COUNT(*) FROM observation_delivered_markers WHERE interaction_id='atomic-retention'",
         "SELECT COUNT(*) FROM observation_tail_sources WHERE interaction_id='atomic-retention'",
     ] {
         assert_eq!(db.scalar(sql).await?, 1);
@@ -505,6 +507,7 @@ INSERT INTO observation_tail_sources (run_id,interaction_id,principal,last_unit_
     for sql in [
         "SELECT COUNT(*) FROM observation_events WHERE interaction_id='atomic-retention'",
         "SELECT COUNT(*) FROM observation_pending_tools WHERE interaction_id='atomic-retention'",
+        "SELECT COUNT(*) FROM observation_delivered_markers WHERE interaction_id='atomic-retention'",
         "SELECT COUNT(*) FROM observation_tail_sources WHERE interaction_id='atomic-retention'",
         "SELECT COUNT(*) FROM stats_usage_checkpoints WHERE source_id='atomic-retention'",
     ] {

@@ -9,7 +9,7 @@ const SQLITE_NEXT_EXPIRED: &str = "SELECT id FROM interaction_observations WHERE
 const SQLITE_EXPIRED_CONTENT_IDS: &str = "SELECT content_id FROM observation_event_contents WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=?1) UNION SELECT content_id FROM observation_tool_results WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=?1)";
 /// 删除交互 `?1` 时改写的表，以及选出被删行的谓词；新增被删表时与删除语句一起更新。
 /// observation_blocks 不在删除语句里：它随 observation_events 的外键级联删除。
-const SQLITE_PURGED_ROWS: [(&str, &str); 13] = [
+const SQLITE_PURGED_ROWS: [(&str, &str); 14] = [
     ("history_search_segments", "interaction_id=?1"),
     ("history_search_progress", "interaction_id=?1"),
     (
@@ -27,6 +27,7 @@ const SQLITE_PURGED_ROWS: [(&str, &str); 13] = [
     ("observation_events", "interaction_id=?1"),
     ("credential_mapping_reuses", "interaction_id=?1"),
     ("observation_pending_tools", "interaction_id=?1"),
+    ("observation_delivered_markers", "interaction_id=?1"),
     ("observation_tail_sources", "interaction_id=?1"),
     ("target_attempt_observations", "interaction_id=?1"),
     ("model_turn_observations", "interaction_id=?1"),
@@ -91,6 +92,7 @@ impl ObservationStore {
                         "DELETE FROM observation_events WHERE interaction_id=?",
                         "DELETE FROM credential_mapping_reuses WHERE interaction_id=?",
                         "DELETE FROM observation_pending_tools WHERE interaction_id=?",
+                        "DELETE FROM observation_delivered_markers WHERE interaction_id=?",
                         "DELETE FROM observation_tail_sources WHERE interaction_id=?",
                         "DELETE FROM target_attempt_observations WHERE interaction_id=?",
                         "DELETE FROM model_turn_observations WHERE interaction_id=?",
@@ -139,6 +141,7 @@ impl ObservationStore {
                         "DELETE FROM observation_events WHERE interaction_id=$1",
                         "DELETE FROM credential_mapping_reuses WHERE interaction_id=$1",
                         "DELETE FROM observation_pending_tools WHERE interaction_id=$1",
+                        "DELETE FROM observation_delivered_markers WHERE interaction_id=$1",
                         "DELETE FROM observation_tail_sources WHERE interaction_id=$1",
                         "DELETE FROM target_attempt_observations WHERE interaction_id=$1",
                         "DELETE FROM model_turn_observations WHERE interaction_id=$1",

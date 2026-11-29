@@ -1322,11 +1322,7 @@ impl RunObserver {
             return;
         };
         self.inner.queued_text.lock().take();
-        let window = tail::Window::capture(input).and_then(|mut window| {
-            window
-                .append(tail::Window::capture(output)?)
-                .then_some(window)
-        });
+        let window = tail::Window::capture_delivered(input, output);
         let writer = permit.send(WriterCommand::ClientCompletion {
             run_id: self.inner.run_id.clone(),
             principal: self.inner.principal.clone(),

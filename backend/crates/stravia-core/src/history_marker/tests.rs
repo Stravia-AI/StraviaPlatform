@@ -679,8 +679,7 @@ async fn resolver_removes_unknown_and_unauthorized_private_markers() {
 
     assert_eq!(summary.restored_platform_segments, 0);
     assert_eq!(summary.restored_thinking_segments, 0);
-    assert_eq!(request.items.len(), 1);
-    assert_eq!(request.items[0].output_text_ref(), Some("\n"));
+    assert!(request.items.is_empty());
 }
 
 #[tokio::test]

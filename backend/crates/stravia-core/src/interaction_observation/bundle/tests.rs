@@ -732,3 +732,78 @@ async fn bundle_exports_full_visible_output_and_expands_content_refs() -> anyhow
     pool.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn bundle_status_completes_when_retried_attempt_folds_into_model_turn_finished()
+-> anyhow::Result<()> {
+    let (_directory, pool, observation) = fixture().await?;
+    let run = admit(&observation, "retry-run", None);
+    run.record(RunEvent::ModelTurnStarted {
+        retention_detached: false,
+        model_turn_id: "turn-retry".into(),
+        route_id: "route".into(),
+        model_display_name: None,
+        estimated_input_tokens: None,
+    });
+    run.record(RunEvent::TargetAttemptStarted {
+        model_turn_id: "turn-retry".into(),
+        attempt_id: "attempt-1".into(),
+        target_id: "target".into(),
+        provider_id: "provider".into(),
+        provider_name: "Provider".into(),
+        upstream_model: "model".into(),
+        protocol: "responses".into(),
+        upstream_url: "http://127.0.0.1".into(),
+        cost_basis: None,
+    });
+    run.record(RunEvent::TargetAttemptFinished {
+        model_turn_id: "turn-retry".into(),
+        attempt_id: "attempt-1".into(),
+        status: "failed".into(),
+        status_code: Some(502),
+        error_code: Some("upstream_error".into()),
+        error: None,
+        duration_ms: 10,
+        first_token_ms: None,
+        usage: None,
+        amounts: None,
+    });
+    run.record(RunEvent::TargetAttemptStarted {
+        model_turn_id: "turn-retry".into(),
+        attempt_id: "attempt-2".into(),
+        target_id: "target".into(),
+        provider_id: "provider".into(),
+        provider_name: "Provider".into(),
+        upstream_model: "model".into(),
+        protocol: "responses".into(),
+        upstream_url: "http://127.0.0.1".into(),
+        cost_basis: None,
+    });
+    run.record(RunEvent::TargetAttemptFinished {
+        model_turn_id: "turn-retry".into(),
+        attempt_id: "attempt-2".into(),
+        status: "completed".into(),
+        status_code: Some(200),
+        error_code: None,
+        error: None,
+        duration_ms: 12,
+        first_token_ms: Some(2),
+        usage: None,
+        amounts: None,
+    });
+    run.record(RunEvent::ModelTurnFinished {
+        retention_detached: false,
+        model_turn_id: "turn-retry".into(),
+        status: "completed".into(),
+    });
+    finish(&run, "completed", None);
+    let issued = ticket(&observation).await?;
+    let (manifest, summary) = download(&observation, &issued).await?;
+
+    assert_eq!(manifest["status"], "completed");
+    assert_eq!(summary["status"], "completed");
+    drop(run);
+    observation.shutdown().await;
+    pool.close().await;
+    Ok(())
+}

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Added
+
+- Added delivered History Marker diagnostic attribution (`observation_delivered_markers`, via SQLite/PostgreSQL migration `0063_observation_delivered_markers.sql`) and `SoftLineageIndex` marker fallback so multi-turn clients that strip per-turn user context blocks and return short answers still chain Interactions and preserve soft lineage without fabricating `generation_parent_id`.
+- Added trailing-whitespace diagnostic normalization, omitted-reasoning skipping on source replay, and unique long-answer (`>= 256` bytes) line-prefix user fallback in `history_tail::TailIndex` (keeping `generation_chain` prefix proofs and `received_items` byte-exact).
+
+### Changed
+
+- Removed the trailing newline from newly emitted History Marker tokens (`<!--sh:...-->`) while retaining backward-compatible parsing of legacy `<!--sh:...-->\n` markers so clients trimming trailing whitespace no longer break marker equality.
+
+### Fixed
+
+- Fixed Interaction Debug Bundle projection (`BundleProjection::replay`) to clear the folded final `attempt_id` on `model_turn_finished` so retried runs that completed do not report `running` in exported bundles.
+
 ## [0.7.9] - 2026-11-29
 
 ### Verification

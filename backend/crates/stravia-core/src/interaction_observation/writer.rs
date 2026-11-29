@@ -1731,12 +1731,17 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         .as_ref()
                         .and_then(super::tail::Window::pending_tool_ids)
                         .unwrap_or_default();
+                    let delivered_markers = window
+                        .as_ref()
+                        .map(|window| window.delivered_markers().to_vec())
+                        .unwrap_or_default();
                     let tail = window
                         .as_ref()
                         .and_then(super::tail::Window::last_hash_hex)
                         .map(|last_unit_hash| PendingTail {
                             last_unit_hash,
                             pending_tool_ids,
+                            delivered_markers,
                             expires_at: expiry,
                         });
                     phases.completions.insert(
@@ -2740,6 +2745,7 @@ struct PendingCompletion {
 struct PendingTail {
     last_unit_hash: String,
     pending_tool_ids: Vec<String>,
+    delivered_markers: Vec<String>,
     expires_at: i64,
 }
 
@@ -2752,6 +2758,7 @@ impl PendingCompletion {
                 principal: &self.principal,
                 last_unit_hash: &tail.last_unit_hash,
                 pending_tool_ids: &tail.pending_tool_ids,
+                delivered_markers: &tail.delivered_markers,
                 expires_at: tail.expires_at,
             }),
         }

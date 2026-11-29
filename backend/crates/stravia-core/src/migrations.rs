@@ -135,10 +135,11 @@ fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> 
     // 60 仅增删 providers/web_providers 的非外键列与触发器并更新 settings，不重建表、不改动外键，保持外键约束开启。
     // 61 仅给 model_backends 新增非外键列 config_mode、更新存量分歧标记与契约触发器，不重建表、不改动外键，保持外键约束开启。
     // 62 仅给 vendor_atomic_checkpoints 与 vendor_atomic_lineages 新增非外键列 fork_count、branched，不重建表、不改动外键，保持外键约束开启。
+    // 63 仅新增 observation_delivered_markers 叶子表与索引，不重建任何父表，保持外键约束开启。
     // 新迁移须审查后显式登记；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if !matches!(
         migration.version,
-        1 | 3..=6 | 9..=11 | 13..=23 | 25..=31 | 34..=36 | 39 | 41..=62
+        1 | 3..=6 | 9..=11 | 13..=23 | 25..=31 | 34..=36 | 39 | 41..=63
     ) {
         return false;
     }
@@ -4191,5 +4192,83 @@ mod tests {
             }
             panic!("0061 Postgres migration test panicked: {error}");
         }
+    }
+
+    #[tokio::test]
+    async fn sqlite_0063_adds_observation_delivered_markers_and_keeps_fk_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = sqlite_file_pool(directory.path()).await;
+        let migration_63 = super::SQLITE_MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 63)
+            .expect("0063 SQLite migration");
+        assert!(
+            super::sqlite_migration_keeps_foreign_keys(migration_63),
+            "0063 must keep SQLite PRAGMA foreign_keys = ON"
+        );
+
+        let mut to_0062 = super::unlocked_runner(&super::SQLITE_MIGRATOR);
+        to_0062
+            .migrations
+            .to_mut()
+            .retain(|migration| migration.version <= 62);
+        super::run_sqlite_migrator(&pool, &to_0062, None)
+            .await
+            .expect("migrate through 0062");
+
+        let started = std::time::Instant::now();
+        migrate_sqlite(&pool, None)
+            .await
+            .expect("upgrade 0062 -> 0063");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed.as_secs() < 5,
+            "0063 upgrade unexpectedly slow: {elapsed:?}"
+        );
+
+        let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(fk, 1);
+
+        // Verify foreign key cascade on run/interaction deletion.
+        sqlx::query(
+            "INSERT INTO interaction_observations (id, principal, root_id, root_run_id, first_route_id, status, started_at, last_active_at) \
+             VALUES ('int-63', 'owner', 'int-63', 'run-63', 'route-63', 'completed', 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO inference_run_observations (id, interaction_id, ingress_protocol, route_id, status, debug_enabled, started_at, last_active_at) \
+             VALUES ('run-63', 'int-63', 'chat_completions', 'route-63', 'completed', 0, 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO observation_delivered_markers (principal, marker_reference, run_id, interaction_id, expires_at) \
+             VALUES ('owner', 'abcdefghijklmnopqrstuvwxyzab', 'run-63', 'int-63', 100)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM inference_run_observations WHERE id = 'run-63'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM observation_delivered_markers WHERE run_id = 'run-63'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(remaining, 0);
+
+        migrate_sqlite(&pool, None)
+            .await
+            .expect("idempotent re-run at 0063");
+        pool.close().await;
     }
 }

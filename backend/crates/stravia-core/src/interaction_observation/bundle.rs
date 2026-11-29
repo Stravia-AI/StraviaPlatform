@@ -445,6 +445,16 @@ impl BundleProjection {
                     if let Some(id) = event.payload[field].as_str() {
                         active.remove(&(run, kind, id));
                     }
+                    // ADR-0077 将重试后的最终尝试折叠在 model_turn_finished 内，不再发独立
+                    // target_attempt_finished；必须一并清除对应的活动 attempt。
+                    if event.kind == "model_turn_finished"
+                        && let Some(id) = event
+                            .payload
+                            .get("attempt")
+                            .and_then(|attempt| attempt["attempt_id"].as_str())
+                    {
+                        active.remove(&(run, "attempt", id));
+                    }
                 }
                 _ => {}
             }

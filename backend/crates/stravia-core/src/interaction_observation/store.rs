@@ -630,6 +630,54 @@ impl ObservationStore {
         })
     }
 
+    pub(super) async fn delivered_marker_sources(
+        &self,
+        principal: &str,
+        excluding: &str,
+        marker_references: &[String],
+        now: i64,
+    ) -> anyhow::Result<Vec<(String, String, String)>> {
+        if marker_references.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(match self {
+            Self::Sqlite(pool, _) => sqlite_read!(pool, |conn| {
+                let mut builder = sqlx::QueryBuilder::new(
+                    "SELECT marker_reference,run_id,interaction_id FROM observation_delivered_markers WHERE principal=",
+                );
+                builder.push_bind(principal);
+                builder.push(" AND run_id<>");
+                builder.push_bind(excluding);
+                builder.push(" AND expires_at>");
+                builder.push_bind(now);
+                builder.push(" AND marker_reference IN (");
+                let mut separated = builder.separated(", ");
+                for reference in marker_references {
+                    separated.push_bind(reference);
+                }
+                separated.push_unseparated(")");
+                builder.build_query_as().fetch_all(conn).await?
+            }),
+            Self::Postgres(pool, _) => {
+                let mut builder = sqlx::QueryBuilder::new(
+                    "SELECT marker_reference,run_id,interaction_id FROM observation_delivered_markers WHERE principal=",
+                );
+                builder.push_bind(principal);
+                builder.push(" AND run_id<>");
+                builder.push_bind(excluding);
+                builder.push(" AND expires_at>");
+                builder.push_bind(now);
+                builder.push(" AND marker_reference IN (");
+                let mut separated = builder.separated(", ");
+                for reference in marker_references {
+                    separated.push_bind(reference);
+                }
+                separated.push_unseparated(")");
+                builder.build_query_as().fetch_all(pool).await?
+            }
+        })
+    }
+
     pub(super) async fn client_tool_result_sources(
         &self,
         principal: &str,
@@ -3791,16 +3839,19 @@ async fn apply_client_completion_postgres(
     Ok(Some((status, recorded_at)))
 }
 
-/// 尾源与其待回传工具 ID；随客户端交付事务一起落盘。
+/// 尾源、待回传工具 ID 与已交付 History Marker；随客户端交付事务一起落盘。
 pub(super) struct TailSource<'a> {
     pub principal: &'a str,
     pub last_unit_hash: &'a str,
     pub pending_tool_ids: &'a [String],
+    pub delivered_markers: &'a [String],
     pub expires_at: i64,
 }
 
 const INSERT_PENDING_TOOLS: &str =
     "INSERT INTO observation_pending_tools (principal,tool_id,run_id,interaction_id,expires_at) ";
+const INSERT_DELIVERED_MARKERS: &str =
+    "INSERT INTO observation_delivered_markers (principal,marker_reference,run_id,interaction_id,expires_at) ";
 // 五列一组，给 SQLite 旧版本的 999 个绑定参数上限留余量。
 const PENDING_TOOLS_BATCH_SIZE: usize = 180;
 
@@ -3833,6 +3884,21 @@ async fn write_tail_source_sqlite(
         });
         insert.build().execute(&mut *tx).await?;
     }
+    sqlx::query("DELETE FROM observation_delivered_markers WHERE run_id=?")
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+    for markers in tail.delivered_markers.chunks(PENDING_TOOLS_BATCH_SIZE) {
+        let mut insert = sqlx::QueryBuilder::<sqlx::Sqlite>::new(INSERT_DELIVERED_MARKERS);
+        insert.push_values(markers, |mut row, marker_reference| {
+            row.push_bind(tail.principal)
+                .push_bind(marker_reference)
+                .push_bind(run_id)
+                .push_bind(interaction_id)
+                .push_bind(tail.expires_at);
+        });
+        insert.build().execute(&mut *tx).await?;
+    }
     Ok(())
 }
 
@@ -3859,6 +3925,21 @@ async fn write_tail_source_postgres(
         insert.push_values(tools, |mut row, tool_id| {
             row.push_bind(tail.principal)
                 .push_bind(tool_id)
+                .push_bind(run_id)
+                .push_bind(interaction_id)
+                .push_bind(tail.expires_at);
+        });
+        insert.build().execute(&mut *tx).await?;
+    }
+    sqlx::query("DELETE FROM observation_delivered_markers WHERE run_id=$1")
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+    for markers in tail.delivered_markers.chunks(PENDING_TOOLS_BATCH_SIZE) {
+        let mut insert = sqlx::QueryBuilder::<sqlx::Postgres>::new(INSERT_DELIVERED_MARKERS);
+        insert.push_values(markers, |mut row, marker_reference| {
+            row.push_bind(tail.principal)
+                .push_bind(marker_reference)
                 .push_bind(run_id)
                 .push_bind(interaction_id)
                 .push_bind(tail.expires_at);
@@ -5038,12 +5119,13 @@ mod tests {
     }
 
     /// 尾源随客户端交付事务落盘；这里的 Run 以 `run_id` 同名的交互承载。
-    async fn persist_tail(
+    async fn persist_tail_with_markers(
         store: &ObservationStore,
         run: &str,
         principal: &str,
         hash: &str,
         pending: &[String],
+        markers: &[String],
     ) -> anyhow::Result<()> {
         store
             .persist_client_completion(
@@ -5055,10 +5137,102 @@ mod tests {
                     principal,
                     last_unit_hash: hash,
                     pending_tool_ids: pending,
+                    delivered_markers: markers,
                     expires_at: 10,
                 }),
             )
             .await?;
+        Ok(())
+    }
+
+    async fn persist_tail(
+        store: &ObservationStore,
+        run: &str,
+        principal: &str,
+        hash: &str,
+        pending: &[String],
+    ) -> anyhow::Result<()> {
+        persist_tail_with_markers(store, run, principal, hash, pending, &[]).await
+    }
+
+    async fn delivered_markers_replacement_scenario(store: &ObservationStore) -> anyhow::Result<()> {
+        admit_tool_run(store, "marker-root", None, "alice").await?;
+        admit_tool_run(store, "marker-foreign", None, "bob").await?;
+        let markers: Vec<String> = (0..367)
+            .map(|index| format!("markerref{index:019}"))
+            .collect();
+        persist_tail_with_markers(store, "marker-root", "alice", "m-first", &[], &markers).await?;
+        persist_tail_with_markers(
+            store,
+            "marker-foreign",
+            "bob",
+            "m-foreign",
+            &[],
+            &markers[..1],
+        )
+        .await?;
+        let mut actual = store
+            .delivered_marker_sources("alice", "next-run", &markers, 9)
+            .await?;
+        actual.sort();
+        assert_eq!(
+            actual,
+            markers
+                .iter()
+                .map(|m| (m.clone(), "marker-root".into(), "marker-root".into()))
+                .collect::<Vec<_>>()
+        );
+        // Self run must be excluded.
+        assert!(
+            store
+                .delivered_marker_sources("alice", "marker-root", &markers, 9)
+                .await?
+                .is_empty()
+        );
+        // Overwrite shrinks set atomically and rejects duplicate PK without corrupting previous rows.
+        persist_tail_with_markers(
+            store,
+            "marker-root",
+            "alice",
+            "m-second",
+            &[],
+            &markers[359..],
+        )
+        .await?;
+        let duplicate = vec!["duplicatemarkerrefaaaaaaaaaa".to_owned(); 2];
+        assert!(
+            persist_tail_with_markers(store, "marker-root", "alice", "m-failed", &[], &duplicate)
+                .await
+                .is_err()
+        );
+        let mut remaining = store
+            .delivered_marker_sources("alice", "next-run", &markers, 9)
+            .await?;
+        remaining.sort();
+        assert_eq!(
+            remaining,
+            markers[359..]
+                .iter()
+                .map(|m| (m.clone(), "marker-root".into(), "marker-root".into()))
+                .collect::<Vec<_>>()
+        );
+        // Expiry boundary & principal isolation.
+        assert!(
+            store
+                .delivered_marker_sources("alice", "next-run", &markers, 10)
+                .await?
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .delivered_marker_sources("bob", "next-run", &markers, 9)
+                .await?,
+            [(
+                markers[0].clone(),
+                "marker-foreign".into(),
+                "marker-foreign".into()
+            )]
+        );
         Ok(())
     }
 
@@ -5133,6 +5307,7 @@ mod tests {
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
         );
         pending_tools_replacement_scenario(&store).await?;
+        delivered_markers_replacement_scenario(&store).await?;
         pool.close().await;
         Ok(())
     }
@@ -6756,7 +6931,8 @@ mod tests {
                     Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
                 );
                 interleaved_batch_scenario(&store).await?;
-                pending_tools_replacement_scenario(&store).await
+                pending_tools_replacement_scenario(&store).await?;
+                delivered_markers_replacement_scenario(&store).await
             }
             .await;
             pool.close().await;

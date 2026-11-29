@@ -378,6 +378,15 @@ CREATE TABLE observation_blocks (
     envelope BLOB
 );
 
+CREATE TABLE observation_delivered_markers (
+    principal TEXT NOT NULL,
+    marker_reference TEXT NOT NULL,
+    run_id TEXT NOT NULL REFERENCES inference_run_observations(id) ON DELETE CASCADE,
+    interaction_id TEXT NOT NULL REFERENCES interaction_observations(id) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (principal, marker_reference, run_id)
+);
+
 CREATE TABLE observation_event_contents (
     sequence BIGINT NOT NULL REFERENCES observation_events(sequence) ON DELETE CASCADE,
     ordinal BIGINT NOT NULL CHECK(ordinal >= 0),
@@ -1050,6 +1059,15 @@ CREATE INDEX observation_blocks_channel_idx
     ON observation_blocks(interaction_id, channel, sequence DESC);
 
 CREATE INDEX observation_blocks_run_idx ON observation_blocks(run_id);
+
+CREATE INDEX observation_delivered_markers_expiry_idx
+    ON observation_delivered_markers(expires_at);
+
+CREATE INDEX observation_delivered_markers_interaction_idx
+    ON observation_delivered_markers(interaction_id);
+
+CREATE INDEX observation_delivered_markers_run_idx
+    ON observation_delivered_markers(run_id);
 
 CREATE INDEX observation_event_contents_content_idx ON observation_event_contents(content_id);
 

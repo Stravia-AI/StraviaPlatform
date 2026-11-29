@@ -14,6 +14,17 @@ const MIN_MATCH_BYTES: usize = 256;
 const MIN_ANSWER_BYTES: usize = 64;
 
 #[derive(Clone)]
+pub(crate) struct LastAssistantMarkers {
+    pub(crate) references: Vec<String>,
+    pub(crate) visible_text_hash: [u8; 32],
+    pub(crate) visible_text_bytes: usize,
+    pub(crate) input_start: usize,
+    pub(crate) matched_units: usize,
+    pub(crate) has_user_after: bool,
+    pub(crate) has_suffix_after: bool,
+}
+
+#[derive(Clone)]
 pub(crate) struct Window {
     units: Vec<Unit>,
     bytes: usize,
@@ -24,6 +35,14 @@ pub(crate) struct Window {
     /// ancestors retain server-output provenance, not client-replay provenance.
     /// Absent whenever a complete input cannot fit the capture limits.
     received_items: Option<Vec<ReceivedItem>>,
+    /// Deduplicated `<!--sh:REF-->` references delivered by this run's output.
+    delivered_markers: Vec<String>,
+    /// Digest and UTF-8 length of marker-stripped, right-trimmed visible
+    /// assistant text delivered by this run's output.
+    delivered_visible_text: Option<([u8; 32], usize)>,
+    /// Markers and visible-text digest extracted from the last contiguous
+    /// `Role::Assistant` turn in this window.
+    last_assistant_markers: Option<LastAssistantMarkers>,
 }
 
 /// 一条客户端输入项的身份证据。`hash` 覆盖整项规范内容；`input` 只在该项是用户输入
@@ -43,6 +62,11 @@ struct Unit {
     value: Value,
     hash: [u8; 32],
     bytes: usize,
+    /// True when projected from a model reasoning/thinking block (never
+    /// compaction, text, or tool calls). Lets diagnostic tail matching skip
+    /// client-omitted `reasoning_content` on the source side without tolerating
+    /// modified or unverified thinking when present on input.
+    omittable_thinking: bool,
 }
 
 /// Hash the exact JSON bytes without retaining a second serialized copy.
@@ -157,6 +181,154 @@ fn unadorned_text_exceeds_budget(item: &AiItem, budget: usize) -> bool {
     }
 }
 
+fn is_thinking_unit(value: &Value) -> bool {
+    value.get("role").and_then(Value::as_str) == Some("assistant")
+        && matches!(
+            value.pointer("/content/type").and_then(Value::as_str),
+            Some("reasoning" | "thinking" | "redacted_thinking")
+        )
+}
+
+/// 仅用于尾部诊断匹配：忽略文本单元末尾空白，避免客户端 `.trim()` / `.trimEnd()`
+/// 裁掉换行后破坏 `last_unit_hash`；不影响 `GenerationChain` 精确哈希与 `received_items`。
+fn normalize_diagnostic_text_unit(value: &mut Value) {
+    match value.get("role").and_then(Value::as_str) {
+        Some("assistant") => {
+            if value.pointer("/content/type").and_then(Value::as_str) == Some("text")
+                && let Some(text) = value
+                    .get("content")
+                    .and_then(|content| content.get("text"))
+                    .and_then(Value::as_str)
+            {
+                let trimmed = text.trim_end();
+                if trimmed.len() != text.len() {
+                    let trimmed = trimmed.to_owned();
+                    value["content"]["text"] = Value::String(trimmed);
+                }
+            }
+        }
+        Some("user") => {
+            if let Some(blocks) = value.get_mut("content").and_then(Value::as_array_mut)
+                && let Some(last) = blocks.last_mut()
+                && last.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(text) = last.get("text").and_then(Value::as_str)
+            {
+                let trimmed = text.trim_end();
+                if trimmed.len() != text.len() {
+                    let trimmed = trimmed.to_owned();
+                    last["text"] = Value::String(trimmed);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn dedup_preserve_order(items: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        if seen.insert(item.clone()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn assistant_visible_text_digest<T: std::borrow::Borrow<AiItem>>(
+    items: &[T],
+) -> Option<([u8; 32], usize)> {
+    let mut joined = String::new();
+    for item in items {
+        let item: &AiItem = item.borrow();
+        if item.role != stravia_runtime_contract::protocol::ir::Role::Assistant {
+            continue;
+        }
+        match &item.content {
+            MessageContent::Text(text) => {
+                if joined.len().saturating_add(text.len()) > MAX_WINDOW_BYTES {
+                    return None;
+                }
+                joined.push_str(text);
+            }
+            MessageContent::Blocks(blocks) => {
+                for block in blocks {
+                    if let ContentBlock::Text { text, .. } = block {
+                        if joined.len().saturating_add(text.len()) > MAX_WINDOW_BYTES {
+                            return None;
+                        }
+                        joined.push_str(text);
+                    }
+                }
+            }
+        }
+    }
+    let stripped = crate::history_marker::strip_markers_text(&joined);
+    let trimmed = stripped.trim_end();
+    let mut digest = Sha256Context::new(&SHA256);
+    digest.update(b"stravia.delivered-marker-text.v1");
+    digest.update(trimmed.as_bytes());
+    let final_digest: [u8; 32] = digest
+        .finish()
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 digest is 32 bytes");
+    Some((final_digest, trimmed.len()))
+}
+
+fn capture_last_assistant_markers<T: std::borrow::Borrow<AiItem>>(
+    items: &[T],
+    units: &[Unit],
+) -> Option<LastAssistantMarkers> {
+    let last_item_end = items.iter().rposition(|item| {
+        item.borrow().role == stravia_runtime_contract::protocol::ir::Role::Assistant
+    })?;
+    let mut last_item_start = last_item_end;
+    while last_item_start > 0
+        && items[last_item_start - 1].borrow().role
+            == stravia_runtime_contract::protocol::ir::Role::Assistant
+    {
+        last_item_start -= 1;
+    }
+    let assistant_slice = &items[last_item_start..=last_item_end];
+    let references = dedup_preserve_order(crate::history_marker::history_marker_references_iter(
+        assistant_slice.iter().map(std::borrow::Borrow::borrow),
+    ));
+    if references.is_empty() {
+        return None;
+    }
+    let (visible_text_hash, visible_text_bytes) = assistant_visible_text_digest(assistant_slice)?;
+    let tail_start = units
+        .iter()
+        .rposition(|unit| unit.value.get("role").and_then(Value::as_str) == Some("assistant"))
+        .map_or(units.len(), |index| index + 1);
+    let mut unit_start = tail_start;
+    while unit_start > 0
+        && units[unit_start - 1]
+            .value
+            .get("role")
+            .and_then(Value::as_str)
+            == Some("assistant")
+    {
+        unit_start -= 1;
+    }
+    let has_user_after = units
+        .get(tail_start..)
+        .into_iter()
+        .flatten()
+        .any(|unit| unit.value.get("role").and_then(Value::as_str) == Some("user"));
+    let has_suffix_after = tail_start < units.len();
+    Some(LastAssistantMarkers {
+        references,
+        visible_text_hash,
+        visible_text_bytes,
+        input_start: unit_start,
+        matched_units: tail_start.saturating_sub(unit_start),
+        has_user_after,
+        has_suffix_after,
+    })
+}
+
 impl Window {
     /// Existing bounded capture length, not an allocation/heap measurement.
     pub(crate) fn logical_bytes(&self) -> usize {
@@ -187,49 +359,89 @@ impl Window {
             // cannot be smaller than its text. Decide the existing suffix
             // limit before copying it; private controls still use projection.
             if unadorned_text_exceeds_budget(item, MAX_WINDOW_BYTES - bytes) {
-                return Self::overflow_window(units, bytes);
+                return Self::overflow_window(items, units, bytes);
             }
             let Value::Array(values) = canonical::item_value(item) else {
                 return None;
             };
             for mut value in values.into_iter().rev() {
                 if units.len() == MAX_UNITS {
-                    return Self::overflow_window(units, bytes);
+                    return Self::overflow_window(items, units, bytes);
                 }
+                let omittable_thinking = is_thinking_unit(&value);
                 if private_control(&value) && !public_thinking_projection(&value) {
                     value = private_unit(&value);
+                } else {
+                    normalize_diagnostic_text_unit(&mut value);
                 }
                 let Some((hash, unit_bytes)) = hash_json(&value, MAX_WINDOW_BYTES - bytes).ok()?
                 else {
-                    return Self::overflow_window(units, bytes);
+                    return Self::overflow_window(items, units, bytes);
                 };
                 bytes += unit_bytes;
                 units.push(Unit {
                     hash,
                     bytes: unit_bytes,
                     value,
+                    omittable_thinking,
                 });
             }
         }
         units.reverse();
+        let last_assistant_markers = capture_last_assistant_markers(items, &units);
         Some(Self {
             units,
             bytes,
             complete: true,
             received_items: None,
+            delivered_markers: Vec::new(),
+            delivered_visible_text: None,
+            last_assistant_markers,
         })
     }
 
-    fn overflow_window(mut units: Vec<Unit>, bytes: usize) -> Option<Self> {
+    pub(crate) fn capture_delivered<I, O>(input: &[I], output: &[O]) -> Option<Self>
+    where
+        I: std::borrow::Borrow<AiItem>,
+        O: std::borrow::Borrow<AiItem>,
+    {
+        let out = Self::capture(output)?;
+        let mut window = if let Some(mut window) = Self::capture(input) {
+            if window.append(out.clone()) {
+                window
+            } else {
+                out
+            }
+        } else {
+            out
+        };
+        window.delivered_markers = dedup_preserve_order(
+            crate::history_marker::history_marker_references_iter(
+                output.iter().map(std::borrow::Borrow::borrow),
+            ),
+        );
+        window.delivered_visible_text = assistant_visible_text_digest(output);
+        Some(window)
+    }
+
+    fn overflow_window<T: std::borrow::Borrow<AiItem>>(
+        items: &[T],
+        mut units: Vec<Unit>,
+        bytes: usize,
+    ) -> Option<Self> {
         if units.is_empty() {
             return None;
         }
         units.reverse();
+        let last_assistant_markers = capture_last_assistant_markers(items, &units);
         Some(Self {
             units,
             bytes,
             complete: false,
             received_items: None,
+            delivered_markers: Vec::new(),
+            delivered_visible_text: None,
+            last_assistant_markers,
         })
     }
 
@@ -349,12 +561,44 @@ impl Window {
             + self.received_items.as_ref().map_or(0, |items| {
                 items.capacity() * std::mem::size_of::<ReceivedItem>()
             })
+            + self
+                .delivered_markers
+                .iter()
+                .map(|m| std::mem::size_of::<String>() + m.capacity())
+                .sum::<usize>()
+            + self.last_assistant_markers.as_ref().map_or(0, |markers| {
+                std::mem::size_of::<LastAssistantMarkers>()
+                    + markers
+                        .references
+                        .iter()
+                        .map(|m| std::mem::size_of::<String>() + m.capacity())
+                        .sum::<usize>()
+            })
+    }
+
+    pub(crate) fn delivered_markers(&self) -> &[String] {
+        &self.delivered_markers
+    }
+
+    pub(crate) fn delivered_visible_text_hash(&self) -> Option<[u8; 32]> {
+        self.delivered_visible_text
+            .map(|(hash, _)| hash)
+            .or_else(|| {
+                self.last_assistant_markers
+                    .as_ref()
+                    .map(|markers| markers.visible_text_hash)
+            })
+    }
+
+    pub(crate) fn last_assistant_markers(&self) -> Option<&LastAssistantMarkers> {
+        self.last_assistant_markers.as_ref()
     }
 
     pub(crate) fn append(&mut self, mut output: Self) -> bool {
         // A delivered input+output tail is never a received-input proof.
         self.received_items = None;
         self.complete = false;
+        self.last_assistant_markers = output.last_assistant_markers.take();
         output.received_items = None;
         output.complete = false;
         while !self.units.is_empty()
@@ -490,6 +734,7 @@ pub(crate) struct TailIndex {
     principals: HashMap<String, String>,
     last_hashes: HashMap<String, Vec<String>>,
     pending_tools: HashMap<String, Vec<String>>,
+    delivered_markers: HashMap<String, Vec<String>>,
     expiries: HashMap<String, i64>,
     bytes: usize,
 }
@@ -509,6 +754,10 @@ impl TailIndex {
             !runs.is_empty()
         });
         self.pending_tools.retain(|_, runs| {
+            runs.retain(|id| self.expiries.contains_key(id));
+            !runs.is_empty()
+        });
+        self.delivered_markers.retain(|_, runs| {
             runs.retain(|id| self.expiries.contains_key(id));
             !runs.is_empty()
         });
@@ -573,6 +822,10 @@ impl TailIndex {
                     runs.retain(|run| run != &oldest);
                     !runs.is_empty()
                 });
+                self.delivered_markers.retain(|_, runs| {
+                    runs.retain(|run| run != &oldest);
+                    !runs.is_empty()
+                });
             }
         }
         self.bytes += window.retained_bytes();
@@ -614,6 +867,12 @@ impl TailIndex {
                 }
             }
         }
+        for reference in window.delivered_markers() {
+            let runs = self.delivered_markers.entry(reference.clone()).or_default();
+            if !runs.iter().any(|existing| existing == &run) {
+                runs.push(run.clone());
+            }
+        }
         self.expiries.insert(run.clone(), expires_at);
         self.principals.insert(run.clone(), principal.into());
         self.interactions.insert(run.clone(), interaction_id.into());
@@ -651,6 +910,26 @@ impl TailIndex {
     ) -> Vec<(String, String)> {
         self.pending_tools
             .get(tool_id)
+            .into_iter()
+            .flatten()
+            .filter(|run| self.expiries.get(*run).is_some_and(|expiry| *expiry > now))
+            .filter(|run| self.principals.get(*run).map(String::as_str) == Some(principal))
+            .filter_map(|run| {
+                self.interactions
+                    .get(run)
+                    .map(|interaction| (run.clone(), interaction.clone()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn marker_runs(
+        &self,
+        reference: &str,
+        principal: &str,
+        now: i64,
+    ) -> Vec<(String, String)> {
+        self.delivered_markers
+            .get(reference)
             .into_iter()
             .flatten()
             .filter(|run| self.expiries.get(*run).is_some_and(|expiry| *expiry > now))
@@ -716,32 +995,46 @@ impl TailIndex {
             };
             let mut best = None;
             // 压缩后的回放是一条线性历史：同一来源只取输入中最晚结束的强匹配，
-            // 该位置之后才是本次续接；同一结束位置内取最长匹配。
+            // 该位置之后才是本次续接；同一结束位置内精确匹配优先，其次取最长匹配。
             for &end in positions.get(&last.hash).into_iter().flatten().rev() {
-                let mut length = 0;
-                while length < old.units.len() && length <= end {
+                let mut left_idx = old.units.len();
+                let mut right_idx = end + 1;
+                let mut matched_input_len = 0usize;
+                while left_idx > 0 && right_idx > 0 {
                     comparisons += 1;
                     if comparisons > MAX_COMPARISONS {
                         return result("resource_limit", None, 0, 0, 0, None);
                     }
-                    let left = &old.units[old.units.len() - 1 - length];
-                    let right = &input.units[end - length];
-                    if left.hash != right.hash {
+                    let left = &old.units[left_idx - 1];
+                    let right = &input.units[right_idx - 1];
+                    if left.hash == right.hash {
+                        verified_bytes += left.bytes;
+                        if verified_bytes > MAX_VERIFIED_BYTES {
+                            return result("resource_limit", None, 0, 0, 0, None);
+                        }
+                        if left.value == right.value {
+                            left_idx -= 1;
+                            right_idx -= 1;
+                            matched_input_len += 1;
+                            continue;
+                        }
                         break;
                     }
-                    verified_bytes += left.bytes;
-                    if verified_bytes > MAX_VERIFIED_BYTES {
-                        return result("resource_limit", None, 0, 0, 0, None);
+                    // Chat 客户端常省略 `reasoning_content`：仅当来源侧是思考投影单元且
+                    // 输入对应位置未携带思考单元时跳过；输入携带了思考但被改写仍中断匹配。
+                    if matched_input_len > 0
+                        && left.omittable_thinking
+                        && !right.omittable_thinking
+                    {
+                        left_idx -= 1;
+                        continue;
                     }
-                    if left.value != right.value {
-                        break;
-                    }
-                    length += 1;
+                    break;
                 }
-                if length == 0 {
+                if matched_input_len == 0 {
                     continue;
                 }
-                let start = end + 1 - length;
+                let start = end + 1 - matched_input_len;
                 let mut bytes: usize = input.units[start..=end]
                     .iter()
                     .filter(|unit| evidence(unit))
@@ -757,7 +1050,7 @@ impl TailIndex {
                         return result("resource_limit", None, 0, 0, 0, None);
                     }
                     if strong(&input.units[begin..=end], bytes) {
-                        best = Some((end, units, bytes, begin));
+                        best = Some((end, true, units, bytes, begin));
                         break;
                     }
                     if evidence(&input.units[begin]) {
@@ -766,6 +1059,33 @@ impl TailIndex {
                 }
                 if best.is_some() {
                     break;
+                }
+                // 无 Marker 模型的长回复（>= 256 B）：客户端回放历史时若仅剥离了紧邻
+                // 前一条 user 末尾附加的换行上下文块（如每轮注入的 `<studio_*_context>`），
+                // 允许用该严格行前缀 user 补齐 `user + answer` 证据；仍要求跨候选唯一。
+                if left_idx > 0
+                    && right_idx > 0
+                    && has_long_assistant_answer(&input.units[start..=end])
+                    && user_stripped_appended_context(
+                        &old.units[left_idx - 1],
+                        &input.units[right_idx - 1],
+                    )
+                {
+                    let begin = right_idx - 1;
+                    let units = end + 1 - begin;
+                    let total_bytes: usize = input.units[begin..=end]
+                        .iter()
+                        .filter(|unit| evidence(unit))
+                        .map(|unit| unit.bytes)
+                        .sum();
+                    comparisons += units;
+                    if comparisons > MAX_COMPARISONS {
+                        return result("resource_limit", None, 0, 0, 0, None);
+                    }
+                    if strong(&input.units[begin..=end], total_bytes) {
+                        best = Some((end, false, units, total_bytes, begin));
+                        break;
+                    }
                 }
             }
             if let Some(best) = best {
@@ -776,22 +1096,27 @@ impl TailIndex {
         // matched_bytes 只计可比对的公开证据。
         match accepted.as_slice() {
             [] => result("no_match", None, 0, 0, 0, None),
-            [(source, (_, units, bytes, start))] => {
+            [(source, (_, _, units, bytes, start))] => {
                 let pair = (source.0.clone(), source.1.clone());
                 result("inferred", Some(&pair), 1, *units, *bytes, Some(*start))
             }
             _ => {
-                // 结束位置更晚的来源是线性回放中更近的祖先；更早结束的匹配必然是其前缀历史。
-                let Some((source, (end, units, bytes, start))) = accepted
+                // 结束位置更晚的来源是线性回放中更近的祖先；同位置精确匹配优先于行前缀补齐。
+                let Some((source, (end, exact, units, bytes, start))) = accepted
                     .iter()
-                    .max_by_key(|(_, (end, units, bytes, _))| (*end, *units, *bytes))
+                    .max_by_key(|(_, (end, exact, units, bytes, _))| {
+                        (*end, *exact, *units, *bytes)
+                    })
                 else {
                     return result("ambiguous", None, accepted.len(), 0, 0, None);
                 };
                 if accepted
                     .iter()
-                    .filter(|(_, (match_end, match_units, match_bytes, _))| {
-                        *match_end == *end && *match_units == *units && *match_bytes == *bytes
+                    .filter(|(_, (match_end, match_exact, match_units, match_bytes, _))| {
+                        *match_end == *end
+                            && *match_exact == *exact
+                            && *match_units == *units
+                            && *match_bytes == *bytes
                     })
                     .count()
                     == 1
@@ -908,6 +1233,54 @@ fn private_unit(value: &Value) -> Value {
 /// 私有摘要只证明连续，不计入匹配强度、语义单元数或字节数。
 fn evidence(unit: &Unit) -> bool {
     unit.value.get(PRIVATE_DIGEST).is_none()
+}
+
+fn has_long_assistant_answer(units: &[Unit]) -> bool {
+    units.iter().any(|unit| {
+        unit.value.get("role").and_then(Value::as_str) == Some("assistant")
+            && unit.value.pointer("/content/type").and_then(Value::as_str) == Some("text")
+            && unit
+                .value
+                .pointer("/content/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| {
+                    crate::history_marker::strip_markers_text(text)
+                        .trim_end()
+                        .len()
+                        >= MIN_MATCH_BYTES
+                })
+    })
+}
+
+fn plain_user_text(value: &Value) -> Option<&str> {
+    if value.get("role").and_then(Value::as_str) != Some("user")
+        || !value.get("tool_calls").is_some_and(Value::is_null)
+        || !value.get("tool_call_id").is_some_and(Value::is_null)
+        || !value.get("artifact_references").is_some_and(Value::is_null)
+    {
+        return None;
+    }
+    let blocks = value.get("content")?.as_array()?;
+    if blocks.len() != 1 {
+        return None;
+    }
+    let block = &blocks[0];
+    (block.get("type").and_then(Value::as_str) == Some("text"))
+        .then(|| block.get("text").and_then(Value::as_str))
+        .flatten()
+        .filter(|text| !text.is_empty())
+}
+
+fn user_stripped_appended_context(old_unit: &Unit, input_unit: &Unit) -> bool {
+    let (Some(old_text), Some(input_text)) = (
+        plain_user_text(&old_unit.value),
+        plain_user_text(&input_unit.value),
+    ) else {
+        return false;
+    };
+    old_text
+        .strip_prefix(input_text)
+        .is_some_and(|rest| rest.starts_with('\n'))
 }
 
 fn strong(units: &[Unit], bytes: usize) -> bool {
@@ -1653,5 +2026,170 @@ mod tests {
             window.pending_tool_ids().as_deref(),
             Some(["call-tail".to_owned()].as_slice())
         );
+    }
+
+    #[test]
+    fn diagnostic_tail_tolerates_trimmed_trailing_whitespace_without_weakening_received_proof() {
+        let question = long_user("trim");
+        let delivered = AiItem::output_text(format!("{}\n\n", "助手回复内容。".repeat(16)));
+        let trimmed = AiItem::output_text("助手回复内容。".repeat(16));
+        let source = Window::capture_delivered(
+            std::slice::from_ref(&question),
+            std::slice::from_ref(&delivered),
+        )
+        .unwrap();
+        let input = Window::capture(&[question.clone(), trimmed.clone(), long_user("next")]).unwrap();
+        let mut index = TailIndex::default();
+        index.insert("run-1".into(), source, i64::MAX, "principal", "int-1");
+        assert!(matches!(
+            associate(&index, Some(&input), &[("run-1".into(), "int-1".into())]),
+            TailAssociation {
+                status,
+                source_interaction_id: Some(source),
+                ..
+            } if status == "inferred" && source == "int-1"
+        ));
+
+        // Strict received-item prefix proof remains byte-exact.
+        let old_received = Window::capture_received_input(&[AiItem::output_text("exact\n")]).unwrap();
+        let new_received =
+            Window::capture_received_input(&[AiItem::output_text("exact"), user("next")]).unwrap();
+        assert!(!old_received.is_received_prefix_with_only_new_users(&new_received));
+    }
+
+    #[test]
+    fn omitted_reasoning_in_client_replay_links_regular_and_tool_turns() {
+        let reference = "abcdefghijklmnopqrstuvwxyzab";
+        let projected = format!(
+            "{}{}",
+            crate::history_marker::render_preview_projection_span(reference, 0, "隐藏思维"),
+            crate::history_marker::render_history_marker_reference(reference),
+        );
+        let question = long_user("tool-turn");
+        let call = AiItem::function_call(stravia_runtime_contract::protocol::ir::ToolCall {
+            id: "call-1".into(),
+            name: "search".into(),
+            arguments: r#"{"q":"vultr dmit"}"#.into(),
+        });
+        let result = AiItem::function_call_output("call-1", serde_json::json!({"ok": true}));
+        let answer = long_answer("final-after-tool");
+        let source = Window::capture_delivered(
+            &[question.clone(), call.clone(), result.clone()],
+            &[
+                AiItem::thinking(projected, None),
+                AiItem::thinking("隐藏思考", Some("opaque-sig".into())),
+                answer.clone(),
+            ],
+        )
+        .unwrap();
+        // Client replays tool history and final answer but drops `reasoning_content`.
+        let input =
+            Window::capture(&[question, call, result, answer, long_user("follow-up")]).unwrap();
+        let mut index = TailIndex::default();
+        index.insert("run-tool".into(), source, i64::MAX, "principal", "int-tool");
+        assert!(matches!(
+            associate(
+                &index,
+                Some(&input),
+                &[("run-tool".into(), "int-tool".into())]
+            ),
+            TailAssociation {
+                status,
+                source_interaction_id: Some(source),
+                ..
+            } if status == "inferred" && source == "int-tool"
+        ));
+    }
+
+    #[test]
+    fn stripped_per_turn_user_context_matches_only_unique_long_answers() {
+        let injected_user = user(
+            "介绍一下 Vultr 和 DMIT\n\n<studio_task_plan_context>\nCurrent turn context_id=\"abc\"\n</studio_task_plan_context>",
+        );
+        let stripped_user = user("介绍一下 Vultr 和 DMIT");
+        let long_reply = AiItem::output_text("Vultr 节点覆盖广、按小时计费灵活；DMIT 专注 CN2 GIA 等高质量回程线路。".repeat(6));
+        assert!(long_reply.output_text_ref().unwrap().len() >= MIN_MATCH_BYTES);
+
+        let source = Window::capture_delivered(
+            std::slice::from_ref(&injected_user),
+            std::slice::from_ref(&long_reply),
+        )
+        .unwrap();
+        let input = Window::capture(&[
+            stripped_user.clone(),
+            long_reply.clone(),
+            user("哪家更适合建站？\n\n<studio_task_plan_context>"),
+        ])
+        .unwrap();
+        let mut index = TailIndex::default();
+        index.insert("run-long".into(), source, i64::MAX, "principal", "int-long");
+        assert!(matches!(
+            associate(
+                &index,
+                Some(&input),
+                &[("run-long".into(), "int-long".into())]
+            ),
+            TailAssociation {
+                status,
+                source_interaction_id: Some(source),
+                matched_units: 2,
+                input_start: Some(0),
+                ..
+            } if status == "inferred" && source == "int-long"
+        ));
+
+        // Short answer without marker MUST NOT match when user context was stripped.
+        let short_reply = AiItem::output_text("你好！有什么我可以帮你的？");
+        let short_source = Window::capture_delivered(
+            &[user("你好\n\n<studio_task_plan_context>\nctx\n</studio_task_plan_context>")],
+            std::slice::from_ref(&short_reply),
+        )
+        .unwrap();
+        let short_input = Window::capture(&[user("你好"), short_reply, user("hello")]).unwrap();
+        let mut short_index = TailIndex::default();
+        short_index.insert(
+            "run-short".into(),
+            short_source,
+            i64::MAX,
+            "principal",
+            "int-short",
+        );
+        assert!(matches!(
+            associate(
+                &short_index,
+                Some(&short_input),
+                &[("run-short".into(), "int-short".into())]
+            ),
+            TailAssociation { status, .. } if status == "no_match"
+        ));
+
+        // Exact user match at the same end beats a prefix-stripped user fallback.
+        let exact_source = Window::capture_delivered(
+            std::slice::from_ref(&stripped_user),
+            std::slice::from_ref(&long_reply),
+        )
+        .unwrap();
+        index.insert(
+            "run-exact".into(),
+            exact_source,
+            i64::MAX,
+            "principal",
+            "int-exact",
+        );
+        assert!(matches!(
+            associate(
+                &index,
+                Some(&input),
+                &[
+                    ("run-long".into(), "int-long".into()),
+                    ("run-exact".into(), "int-exact".into()),
+                ]
+            ),
+            TailAssociation {
+                status,
+                source_interaction_id: Some(source),
+                ..
+            } if status == "inferred" && source == "int-exact"
+        ));
     }
 }

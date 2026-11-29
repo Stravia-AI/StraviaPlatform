@@ -158,6 +158,14 @@ pub(super) trait AttributionEvidence {
         now: i64,
     ) -> anyhow::Result<Vec<(String, String, String)>>;
 
+    async fn delivered_marker_sources(
+        &self,
+        principal: &str,
+        excluding: &str,
+        marker_references: &[String],
+        now: i64,
+    ) -> anyhow::Result<Vec<(String, String, String)>>;
+
     /// `(run_id, interaction_id, generation_node_id)` rows whose retained
     /// last-unit hash appears in the admitted window.
     async fn tail_sources_by_hashes(
@@ -230,6 +238,18 @@ impl AttributionEvidence for ObservationEvidence {
     ) -> anyhow::Result<Vec<(String, String, String)>> {
         self.store
             .pending_tool_sources(principal, tool_ids, now)
+            .await
+    }
+
+    async fn delivered_marker_sources(
+        &self,
+        principal: &str,
+        excluding: &str,
+        marker_references: &[String],
+        now: i64,
+    ) -> anyhow::Result<Vec<(String, String, String)>> {
+        self.store
+            .delivered_marker_sources(principal, excluding, marker_references, now)
             .await
     }
 
@@ -323,15 +343,10 @@ impl AttributionEvidence for ObservationEvidence {
                         if windows[last].is_some() {
                             return;
                         }
-                        let items = if received_input_only {
-                            &items[..input_end]
-                        } else {
-                            items
-                        };
                         let captured = if received_input_only {
-                            Window::capture_received_input(items)
+                            Window::capture_received_input(&items[..input_end])
                         } else {
-                            Window::capture(items)
+                            Window::capture_delivered(&items[..input_end], &items[input_end..])
                         }
                         .map(SourceWindow::Captured)
                         .unwrap_or(SourceWindow::ResourceLimit);
@@ -815,6 +830,21 @@ impl<E: AttributionEvidence> RunAttribution<E> {
             .map(|(run, interaction, window)| (run.clone(), interaction.clone(), window))
             .collect();
         let event = TailIndex::associate_loaded(Some(input), &refs);
+        if matches!(&event, RunEvent::RetainedTailAssociated { status, .. } if status == "no_match")
+            && let Some((diagnostic, marker_event)) = self
+                .delivered_marker_source(
+                    run_id,
+                    principal,
+                    generation_parent_id,
+                    input,
+                    ingress_received_at,
+                    now,
+                    workspace,
+                )
+                .await
+        {
+            return (diagnostic, Some(marker_event));
+        }
         let diagnostic = if generation_parent_id.is_none() {
             match &event {
                 RunEvent::RetainedTailAssociated {
@@ -845,6 +875,142 @@ impl<E: AttributionEvidence> RunAttribution<E> {
             None
         };
         (diagnostic, Some(event))
+    }
+
+    /// 末尾连续 Assistant 轮次携带的已交付高熵 History Marker 归属。
+    /// 仅在常规 `RetainedTail` 返回 `no_match` 时触发：要求同 Principal、全部 Marker
+    /// 唯一收敛到同一已交付来源、交付不晚于本次入口、且剥离 Marker 后的可见正文一致。
+    #[allow(clippy::too_many_arguments)]
+    async fn delivered_marker_source(
+        &self,
+        run_id: &str,
+        principal: &str,
+        generation_parent_id: Option<&str>,
+        input: &Window,
+        ingress_received_at: i64,
+        now: i64,
+        workspace: &mut Option<GenerationDiscoveryWorkspace>,
+    ) -> Option<(Option<DiagnosticSource>, RunEvent)> {
+        let markers = input.last_assistant_markers()?;
+        let rows = match self
+            .evidence
+            .delivered_marker_sources(principal, run_id, &markers.references, now)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(_) => {
+                return if generation_parent_id.is_some() {
+                    None
+                } else {
+                    Some((None, tail_status_event("index_unavailable")))
+                };
+            }
+        };
+        let mut resolved: Option<(String, String)> = None;
+        let mut distinct_candidates = HashSet::new();
+        for reference in &markers.references {
+            let mut matches = self.tail.marker_runs(reference, principal, now);
+            matches.retain(|(candidate, _)| candidate != run_id);
+            for (marker_ref, candidate_run, interaction) in &rows {
+                if marker_ref == reference
+                    && candidate_run != run_id
+                    && !matches.iter().any(|(existing, _)| existing == candidate_run)
+                {
+                    matches.push((candidate_run.clone(), interaction.clone()));
+                }
+            }
+            for (candidate_run, _) in &matches {
+                distinct_candidates.insert(candidate_run.clone());
+            }
+            match matches.as_slice() {
+                [] => return None,
+                [single] => match &resolved {
+                    None => resolved = Some(single.clone()),
+                    Some(existing) if existing.0 == single.0 => {}
+                    Some(_) => {
+                        return Some((
+                            None,
+                            RunEvent::RetainedTailAssociated {
+                                source_run_id: None,
+                                source_interaction_id: None,
+                                status: "ambiguous".into(),
+                                candidate_count: distinct_candidates.len(),
+                                matched_units: 0,
+                                matched_bytes: 0,
+                                input_start: None,
+                            },
+                        ));
+                    }
+                },
+                _ => {
+                    return Some((
+                        None,
+                        RunEvent::RetainedTailAssociated {
+                            source_run_id: None,
+                            source_interaction_id: None,
+                            status: "ambiguous".into(),
+                            candidate_count: distinct_candidates.len(),
+                            matched_units: 0,
+                            matched_bytes: 0,
+                            input_start: None,
+                        },
+                    ));
+                }
+            }
+        }
+        let (source_run_id, source_interaction_id) = resolved?;
+        let delivery_completed_at = match self.evidence.delivery_completed_at(&source_run_id).await {
+            Ok(Some(delivered_at)) if delivered_at <= ingress_received_at => delivered_at,
+            Ok(_) => return None,
+            Err(_) => {
+                return if generation_parent_id.is_some() {
+                    None
+                } else {
+                    Some((None, tail_status_event("index_unavailable")))
+                };
+            }
+        };
+        let source_window = if let Some(window) = self.tail.window(&source_run_id) {
+            window.clone()
+        } else {
+            let sources = [(source_run_id.as_str(), None)];
+            match self
+                .evidence
+                .source_windows(principal, &sources, generation_parent_id, false, workspace)
+                .await
+            {
+                Ok(mut windows) if windows.len() == 1 => match windows.pop().unwrap() {
+                    SourceWindow::Captured(window) => window,
+                    SourceWindow::Unavailable => {
+                        return Some((None, tail_status_event("index_unavailable")));
+                    }
+                    SourceWindow::ResourceLimit => {
+                        return Some((None, tail_status_event("resource_limit")));
+                    }
+                },
+                _ => return Some((None, tail_status_event("index_unavailable"))),
+            }
+        };
+        if source_window.delivered_visible_text_hash() != Some(markers.visible_text_hash) {
+            return None;
+        }
+        let event = RunEvent::RetainedTailAssociated {
+            source_run_id: Some(source_run_id.clone()),
+            source_interaction_id: Some(source_interaction_id.clone()),
+            status: "inferred".into(),
+            candidate_count: 1,
+            matched_units: markers.matched_units,
+            matched_bytes: markers.visible_text_bytes,
+            input_start: Some(markers.input_start),
+        };
+        let diagnostic = generation_parent_id.is_none().then(|| DiagnosticSource {
+            run_id: source_run_id,
+            interaction_id: source_interaction_id,
+            delivery_completed_at: Some(delivery_completed_at),
+            kind: DiagnosticKind::RetainedTail,
+            user_after_match: markers.has_user_after,
+        });
+        Some((diagnostic, event))
     }
 }
 
@@ -892,6 +1058,8 @@ mod tests {
         received_results: HashMap<String, (String, Vec<String>, Vec<AiItem>, i64)>,
         /// `(tool_id, run_id, interaction_id, principal)` pending-tool rows.
         pending_tools: Vec<(String, String, String, String)>,
+        /// `(marker_reference, run_id, interaction_id, principal)` delivered-marker rows.
+        delivered_markers: Vec<(String, String, String, String)>,
         /// `run_id -> tail source`.
         tail_sources: HashMap<String, TailSource>,
         delivered: HashMap<String, i64>,
@@ -935,6 +1103,27 @@ mod tests {
                 .filter(|(tool_id, _, _, _)| tool_ids.contains(tool_id))
                 .map(|(tool_id, run, interaction, _)| {
                     (tool_id.clone(), run.clone(), interaction.clone())
+                })
+                .collect())
+        }
+
+        async fn delivered_marker_sources(
+            &self,
+            principal: &str,
+            excluding: &str,
+            marker_references: &[String],
+            _now: i64,
+        ) -> anyhow::Result<Vec<(String, String, String)>> {
+            if self.fail_tail_sources {
+                anyhow::bail!("delivered marker query failed");
+            }
+            Ok(self
+                .delivered_markers
+                .iter()
+                .filter(|(_, run, _, owner)| owner == principal && run.as_str() != excluding)
+                .filter(|(reference, _, _, _)| marker_references.contains(reference))
+                .map(|(reference, run, interaction, _)| {
+                    (reference.clone(), run.clone(), interaction.clone())
                 })
                 .collect())
         }
@@ -2839,5 +3028,221 @@ mod tests {
             .await;
         assert_ne!(retry.interaction_id, first.interaction_id);
         assert!(!retry.inferred_retry);
+    }
+
+    #[tokio::test]
+    async fn delivered_history_marker_links_short_reply_after_stripped_user_context() {
+        let reference = "hbhhegswprvwdkzlnhfcvfczuegu";
+        let turn1_input = vec![user(
+            "你好\n\n<studio_task_plan_context>\nCurrent turn context_id=\"c1\"\n</studio_task_plan_context>",
+        )];
+        let turn1_output = vec![AiItem::output_text(format!(
+            "你好，有什么需要帮忙的？<!--sh:{reference}-->\n"
+        ))];
+        let turn2_input = vec![
+            user("你好"),
+            AiItem::output_text(format!("你好，有什么需要帮忙的？<!--sh:{reference}-->")),
+            user(
+                "hello\n\n<studio_task_plan_context>\nCurrent turn context_id=\"c2\"\n</studio_task_plan_context>",
+            ),
+        ];
+
+        // 1. Live in-memory path (same process).
+        let mut evidence = MemoryEvidence::default();
+        evidence.delivered.insert("run-1".into(), 10_000);
+        let mut attribution = RunAttribution::new(evidence);
+        let first = attribution
+            .admit(
+                &start("run-1"),
+                &mut facts(turn1_input.clone()).prepare("run-1"),
+                9_000,
+                9_000,
+            )
+            .await;
+        let delivered = Window::capture_delivered(&turn1_input, &turn1_output).unwrap();
+        attribution.insert_tail_source(
+            "run-1".into(),
+            delivered,
+            100_000,
+            "owner".into(),
+            first.interaction_id.clone(),
+        );
+        let mut second_facts = facts(turn2_input.clone());
+        second_facts.has_new_user = true;
+        let second = attribution
+            .admit(
+                &start("run-2"),
+                &mut second_facts.prepare("run-2"),
+                15_000,
+                15_000,
+            )
+            .await;
+        assert_ne!(second.interaction_id, first.interaction_id);
+        assert_eq!(
+            second.parent_interaction_id.as_deref(),
+            Some(first.interaction_id.as_str())
+        );
+        assert_eq!(second.parent_run_id.as_deref(), Some("run-1"));
+        assert_eq!(second.grouping_reason, "retained_tail_linked");
+        assert!(matches!(
+            &second.diagnostic_event,
+            Some(RunEvent::RetainedTailAssociated {
+                status,
+                source_run_id: Some(source_run),
+                source_interaction_id: Some(source_interaction),
+                ..
+            }) if status == "inferred"
+                && source_run == "run-1"
+                && source_interaction == &first.interaction_id
+        ));
+
+        // 2. Cold-restart persisted path (empty in-memory tail, DB marker + ancestor window).
+        let mut cold_evidence = MemoryEvidence::default();
+        cold_evidence.delivered.insert("run-1".into(), 10_000);
+        cold_evidence.delivered_markers.push((
+            reference.into(),
+            "run-1".into(),
+            "int-1".into(),
+            "owner".into(),
+        ));
+        let mut full_turn1 = turn1_input.clone();
+        full_turn1.extend(turn1_output.clone());
+        cold_evidence.add_tail_source(
+            "owner",
+            "run-1",
+            "int-1",
+            &full_turn1,
+            Some(full_turn1.clone()),
+        );
+        let mut cold_attribution = RunAttribution::new(cold_evidence);
+        let mut cold_facts = facts(turn2_input);
+        cold_facts.has_new_user = true;
+        let cold = cold_attribution
+            .admit(
+                &start("run-cold"),
+                &mut cold_facts.prepare("run-cold"),
+                16_000,
+                16_000,
+            )
+            .await;
+        assert_eq!(cold.parent_interaction_id.as_deref(), Some("int-1"));
+        assert_eq!(cold.parent_run_id.as_deref(), Some("run-1"));
+        assert_eq!(cold.grouping_reason, "retained_tail_linked");
+    }
+
+    #[tokio::test]
+    async fn delivered_history_marker_enforces_text_principal_ambiguity_and_last_turn_guards() {
+        let ref_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let ref_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mut evidence = MemoryEvidence::default();
+        evidence.delivered.insert("run-a".into(), 10_000);
+        evidence.delivered.insert("run-b".into(), 11_000);
+        let mut attribution = RunAttribution::new(evidence);
+        let win_a = Window::capture_delivered(
+            &[user("u1\n\n<ctx>")],
+            &[AiItem::output_text(format!("回复A<!--sh:{ref_a}-->"))],
+        )
+        .unwrap();
+        let win_b = Window::capture_delivered(
+            &[user("u2\n\n<ctx>")],
+            &[
+                AiItem::reasoning(Vec::new(), Vec::new(), Some(format!("<!--sh:{ref_b}-->"))),
+                AiItem::output_text("回复B"),
+            ],
+        )
+        .unwrap();
+        attribution.insert_tail_source(
+            "run-a".into(),
+            win_a,
+            100_000,
+            "owner".into(),
+            "int-a".into(),
+        );
+        attribution.insert_tail_source(
+            "run-b".into(),
+            win_b,
+            100_000,
+            "owner".into(),
+            "int-b".into(),
+        );
+
+        // Tampered visible text with stolen marker must be rejected.
+        let tampered = attribution
+            .admit(
+                &start("tampered"),
+                &mut facts(vec![
+                    user("u1"),
+                    AiItem::output_text(format!("被篡改的正文<!--sh:{ref_a}-->")),
+                    user("next"),
+                ])
+                .prepare("tampered"),
+                15_000,
+                15_000,
+            )
+            .await;
+        assert_eq!(tampered.parent_interaction_id, None);
+        assert_eq!(tampered.grouping_reason, "new_root");
+
+        // Foreign principal must not link.
+        let mut foreign_start = start("foreign");
+        foreign_start.principal = "other-owner".into();
+        let foreign = attribution
+            .admit(
+                &foreign_start,
+                &mut facts(vec![
+                    user("u1"),
+                    AiItem::output_text(format!("回复A<!--sh:{ref_a}-->")),
+                    user("next"),
+                ])
+                .prepare("foreign"),
+                15_000,
+                15_000,
+            )
+            .await;
+        assert_eq!(foreign.parent_interaction_id, None);
+
+        // Two markers from distinct runs mixed into last assistant turn -> ambiguous.
+        let mixed = attribution
+            .admit(
+                &start("mixed"),
+                &mut facts(vec![
+                    user("u1"),
+                    AiItem::output_text(format!("回复A<!--sh:{ref_a}--><!--sh:{ref_b}-->")),
+                    user("next"),
+                ])
+                .prepare("mixed"),
+                15_000,
+                15_000,
+            )
+            .await;
+        assert_eq!(mixed.parent_interaction_id, None);
+        assert!(matches!(
+            &mixed.diagnostic_event,
+            Some(RunEvent::RetainedTailAssociated { status, candidate_count: 2, .. })
+                if status == "ambiguous"
+        ));
+
+        // Multi-item Responses assistant turn (encrypted_content marker + text) matches ONLY last turn,
+        // ignoring earlier turn's marker.
+        let mut responses_facts = facts(vec![
+            user("u1"),
+            AiItem::output_text(format!("回复A<!--sh:{ref_a}-->")),
+            user("u2"),
+            AiItem::reasoning(Vec::new(), Vec::new(), Some(format!("<!--sh:{ref_b}-->"))),
+            AiItem::output_text("回复B"),
+            user("u3"),
+        ]);
+        responses_facts.has_new_user = true;
+        let responses = attribution
+            .admit(
+                &start("responses"),
+                &mut responses_facts.prepare("responses"),
+                15_000,
+                15_000,
+            )
+            .await;
+        assert_eq!(responses.parent_interaction_id.as_deref(), Some("int-b"));
+        assert_eq!(responses.parent_run_id.as_deref(), Some("run-b"));
+        assert_eq!(responses.grouping_reason, "retained_tail_linked");
     }
 }

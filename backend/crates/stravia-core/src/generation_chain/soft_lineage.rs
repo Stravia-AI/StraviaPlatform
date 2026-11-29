@@ -45,9 +45,7 @@ impl SoftLineageIndex {
         if output.is_empty() {
             return None;
         }
-        let mut window = Window::capture(input)?;
-        let out = Window::capture(output)?;
-        window.append(out).then_some(window)
+        Window::capture_delivered(input, output)
     }
 
     pub(super) fn insert_delivered(
@@ -148,25 +146,69 @@ impl SoftLineageIndex {
                 }
             }
         }
-        if candidates.is_empty() {
+        if !candidates.is_empty() {
+            let associated = TailIndex::associate_tail(Some(&input), &candidates);
+            if associated.status == "inferred"
+                && let Some(source_id) = associated.source_run_id
+                && let Some(start) = associated.input_start
+            {
+                // 纯重复旧交付尾段且无任何新增后缀不视为软续接。
+                if !input.has_suffix_after(start, associated.matched_units) {
+                    return None;
+                }
+                let user_after_match = input.user_after_match(start, associated.matched_units);
+                let entry = state.entries.get(&source_id)?.clone();
+                return Some(SoftLineageMatch {
+                    entry,
+                    via_tool_continuation: false,
+                    user_after_match,
+                });
+            }
+            if associated.status != "no_match" {
+                return None;
+            }
+        }
+
+        // 3. 末尾 Assistant 携带的已交付高熵 History Marker 锚点（应对客户端剥离旧 user
+        //    上下文块且回复较短的场景）；要求全部 marker 唯一收敛且可见正文一致。
+        let markers = input.last_assistant_markers()?;
+        if !markers.has_suffix_after {
             return None;
         }
-        let associated = TailIndex::associate_tail(Some(&input), &candidates);
-        if associated.status != "inferred" {
+        let mut resolved_run: Option<String> = None;
+        for reference in &markers.references {
+            let mut matches = state
+                .tail
+                .marker_runs(reference, principal, now_ms)
+                .into_iter()
+                .filter(|(run, _)| {
+                    state
+                        .entries
+                        .get(run)
+                        .is_some_and(|entry| entry.history_epoch == history_epoch)
+                });
+            let Some((run, _)) = matches.next() else {
+                return None;
+            };
+            if matches.next().is_some() {
+                return None;
+            }
+            match &resolved_run {
+                Some(existing) if existing != &run => return None,
+                None => resolved_run = Some(run),
+                _ => {}
+            }
+        }
+        let source_id = resolved_run?;
+        let source_window = state.tail.window(&source_id)?;
+        if source_window.delivered_visible_text_hash() != Some(markers.visible_text_hash) {
             return None;
         }
-        let source_id = associated.source_run_id?;
-        let start = associated.input_start?;
-        // 纯重复旧交付尾段且无任何新增后缀不视为软续接。
-        if !input.has_suffix_after(start, associated.matched_units) {
-            return None;
-        }
-        let user_after_match = input.user_after_match(start, associated.matched_units);
         let entry = state.entries.get(&source_id)?.clone();
         Some(SoftLineageMatch {
             entry,
             via_tool_continuation: false,
-            user_after_match,
+            user_after_match: markers.has_user_after,
         })
     }
 }
@@ -350,5 +392,75 @@ mod tests {
             .expect("tool continuation with trailing user must still recover lineage");
         assert!(m2.via_tool_continuation);
         assert!(m2.user_after_match);
+    }
+
+    #[test]
+    fn soft_lineage_recovers_short_turn_via_delivered_history_marker_with_guards() {
+        let index = SoftLineageIndex::default();
+        let ckpt = uuid::Uuid::from_u128(0x3003);
+        let reference = "hbhhegswprvwdkzlnhfcvfczuegu";
+        let delivered_in = vec![text(
+            Role::User,
+            "你好\n\n<studio_task_plan_context>\nCurrent turn context_id=\"ctx-1\"\n</studio_task_plan_context>",
+        )];
+        let delivered_out = vec![text(
+            Role::Assistant,
+            &format!("你好，有什么需要帮忙的？<!--sh:{reference}-->\n"),
+        )];
+        let window = SoftLineageIndex::capture_delivered(&delivered_in, &delivered_out).unwrap();
+        index.insert_delivered(
+            "principal-a",
+            "gen-marker".into(),
+            window,
+            sample_entry(1, ckpt),
+            30_000,
+        );
+
+        let next = vec![
+            text(Role::User, "你好"),
+            text(
+                Role::Assistant,
+                &format!("你好，有什么需要帮忙的？<!--sh:{reference}-->"),
+            ),
+            text(Role::User, "hello\n\n<studio_task_plan_context>"),
+        ];
+        let matched = index
+            .match_request("principal-a", &next, 1, 31_000)
+            .expect("delivered marker must recover soft lineage");
+        assert!(!matched.via_tool_continuation);
+        assert!(matched.user_after_match);
+        assert_eq!(matched.entry.atomic_checkpoint_id, ckpt);
+
+        // Tampered assistant text with copied marker must fail closed.
+        let tampered = vec![
+            text(Role::User, "你好"),
+            text(
+                Role::Assistant,
+                &format!("完全无关的篡改正文<!--sh:{reference}-->"),
+            ),
+            text(Role::User, "hello"),
+        ];
+        assert!(
+            index
+                .match_request("principal-a", &tampered, 1, 31_000)
+                .is_none()
+        );
+
+        // Principal, epoch, and pure-replay guards still hold.
+        assert!(
+            index
+                .match_request("principal-b", &next, 1, 31_000)
+                .is_none()
+        );
+        assert!(
+            index
+                .match_request("principal-a", &next, 2, 31_000)
+                .is_none()
+        );
+        assert!(
+            index
+                .match_request("principal-a", &next[..2], 1, 31_000)
+                .is_none()
+        );
     }
 }

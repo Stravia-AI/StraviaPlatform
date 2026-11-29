@@ -1824,6 +1824,19 @@ CREATE TABLE public.observation_blocks (
 
 
 --
+-- Name: observation_delivered_markers; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.observation_delivered_markers (
+    principal text NOT NULL,
+    marker_reference text NOT NULL,
+    run_id text NOT NULL,
+    interaction_id text NOT NULL,
+    expires_at bigint NOT NULL
+);
+
+
+--
 -- Name: observation_event_contents; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4073,6 +4086,14 @@ ALTER TABLE ONLY public.observation_blocks
 
 
 --
+-- Name: observation_delivered_markers observation_delivered_markers_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_delivered_markers
+    ADD CONSTRAINT observation_delivered_markers_pkey PRIMARY KEY (principal, marker_reference, run_id);
+
+
+--
 -- Name: observation_event_contents observation_event_contents_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4924,6 +4945,27 @@ CREATE INDEX observation_blocks_run_idx ON public.observation_blocks USING btree
 
 
 --
+-- Name: observation_delivered_markers_expiry_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX observation_delivered_markers_expiry_idx ON public.observation_delivered_markers USING btree (expires_at);
+
+
+--
+-- Name: observation_delivered_markers_interaction_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX observation_delivered_markers_interaction_idx ON public.observation_delivered_markers USING btree (interaction_id);
+
+
+--
+-- Name: observation_delivered_markers_run_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX observation_delivered_markers_run_idx ON public.observation_delivered_markers USING btree (run_id);
+
+
+--
 -- Name: observation_event_contents_content_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5706,6 +5748,22 @@ ALTER TABLE ONLY public.observation_blocks
 
 ALTER TABLE ONLY public.observation_blocks
     ADD CONSTRAINT observation_blocks_sequence_fkey FOREIGN KEY (sequence) REFERENCES public.observation_events(sequence) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_delivered_markers observation_delivered_markers_interaction_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_delivered_markers
+    ADD CONSTRAINT observation_delivered_markers_interaction_id_fkey FOREIGN KEY (interaction_id) REFERENCES public.interaction_observations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_delivered_markers observation_delivered_markers_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_delivered_markers
+    ADD CONSTRAINT observation_delivered_markers_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.inference_run_observations(id) ON DELETE CASCADE;
 
 
 --
