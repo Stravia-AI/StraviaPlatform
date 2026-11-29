@@ -971,3 +971,137 @@ fn verified_window_proof_is_deterministic_and_scoped() {
     assert_ne!(source.install(&owner, &boundary).unwrap(), first);
     assert!(first.install(&owner, &boundary).is_err());
 }
+
+#[tokio::test]
+async fn soft_lineage_recovers_conversation_and_atomic_checkpoint_without_forging_strict_parent() {
+    let pool = crate::test_support::migrated_sqlite_pool().await.unwrap();
+    let storage = crate::storage::SqliteStorage::from_pool(pool.clone());
+    let plugins = storage.vendor_plugins().clone();
+    let chain = GenerationChain::from_turn_chain(
+        Arc::new(crate::turn_chain::SqlTurnChainStore::sqlite(
+            pool,
+            crate::history_retention::HistoryRetention::for_tests(),
+        )),
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::history_retention::HistoryRetention::for_tests(),
+    )
+    .with_prompt_admissions(storage.prompt_admissions())
+    .with_atomic_state(plugins.clone());
+    let owner = principal("soft-lineage-e2e");
+
+    // Turn 1: establish root conversation + register model turn 0 in atomic lineage.
+    let u1 = user_message(
+        "Please inspect the entire backend workspace and summarize the crate layout in detail.",
+    );
+    let mut turn1 = chain
+        .begin(owner.clone(), responses_request(vec![u1.clone()]))
+        .await
+        .unwrap();
+    turn1.admit_user_prompt().await.unwrap();
+    let conv_id = turn1.user_prompt_metadata().unwrap().client_conversation_id;
+    let win1 = turn1.virtual_window().unwrap();
+    let ctx1 = turn1.atomic_conversation_context().unwrap();
+    let t1_reg = plugins
+        .register_model_turn(&ctx1, "turn-1", "prov-a", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        (t1_reg.index, t1_reg.mixed_providers, t1_reg.lineage_branched),
+        (0, false, false)
+    );
+
+    let a1_text = "I inspected backend crates including stravia-core, stravia-server, stravia-desktop, and all vendor plugins.";
+    let mut resp1 = AiResponse::new("upstream", "model");
+    resp1.push_output_text(a1_text);
+    assert!(turn1.stage(&mut resp1, &generation_source(), None));
+    turn1.persist().await.unwrap();
+
+    // Turn 2: client rewrites earlier prefix (breaks strict prefix discovery) while keeping
+    // the delivered tail + appending a new user prompt.
+    let mut turn2 = chain
+        .begin(
+            owner.clone(),
+            responses_request(vec![
+                user_message("[Client-side compacted summary of earlier turns]"),
+                u1.clone(),
+                AiItem::output_text(a1_text),
+                user_message("Now explain how fork_count interacts with trajectory rotation."),
+            ]),
+        )
+        .await
+        .unwrap();
+    turn2.admit_user_prompt().await.unwrap();
+
+    // Soft lineage must recover conversation_id, create a new VirtualWindow (index + 1),
+    // leave user_prompt_index unknown (None), inherit atomic state from turn1's checkpoint
+    // (next model_turn_index == 1, linear branched == false), and NOT forge a strict parent edge.
+    assert_eq!(turn2.parent.parent_id.as_deref(), None);
+    assert_eq!(turn2.user_prompt_index(), None);
+    let win2 = turn2.virtual_window().unwrap();
+    assert_eq!(win2.index, win1.index + 1);
+    assert_ne!(win2.id, win1.id);
+    assert_eq!(
+        turn2.client_conversation().map(|(id, _)| id),
+        Some(conv_id.as_str())
+    );
+    let ctx2 = turn2.atomic_conversation_context().unwrap();
+    let t2_reg = plugins
+        .register_model_turn(&ctx2, "turn-2", "prov-a", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        (t2_reg.index, t2_reg.mixed_providers, t2_reg.lineage_branched),
+        (1, false, false)
+    );
+
+    // A second soft-lineage continuation branching off the same turn1 checkpoint must
+    // inherit index == 1 and surface branched == true.
+    let mut turn2_branch = chain
+        .begin(
+            owner.clone(),
+            responses_request(vec![
+                user_message("[Client-side compacted summary of earlier turns]"),
+                u1,
+                AiItem::output_text(a1_text),
+                user_message("Actually compare alternative rewind designs instead."),
+            ]),
+        )
+        .await
+        .unwrap();
+    turn2_branch.admit_user_prompt().await.unwrap();
+    let ctx2_branch = turn2_branch.atomic_conversation_context().unwrap();
+    let t2b_reg = plugins
+        .register_model_turn(&ctx2_branch, "turn-2b", "prov-a", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            t2b_reg.index,
+            t2b_reg.mixed_providers,
+            t2b_reg.lineage_branched
+        ),
+        (1, false, true)
+    );
+
+    // Cross-principal request with identical compacted messages must NOT recover turn1's lineage.
+    let other = principal("soft-lineage-other");
+    let mut other_turn = chain
+        .begin(
+            other,
+            responses_request(vec![
+                user_message("[Client-side compacted summary of earlier turns]"),
+                user_message("Please inspect the entire backend workspace and summarize the crate layout in detail."),
+                AiItem::output_text(a1_text),
+                user_message("Now explain how fork_count interacts with trajectory rotation."),
+            ]),
+        )
+        .await
+        .unwrap();
+    other_turn.admit_user_prompt().await.unwrap();
+    assert_ne!(
+        other_turn.client_conversation().map(|(id, _)| id),
+        Some(conv_id.as_str())
+    );
+    assert_eq!(other_turn.virtual_window().unwrap().index, 0);
+}

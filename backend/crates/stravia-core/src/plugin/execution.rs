@@ -160,7 +160,7 @@ impl ModelTurnRegistration {
         &self,
         store: &PluginStore,
         provider_id: &str,
-    ) -> Result<(u64, bool), PluginStorageError> {
+    ) -> Result<(u64, bool, bool), PluginStorageError> {
         let mut state = self.state.lock().await;
         if let Some(lease) = &self.atomic_lease {
             lease.flush_pending_model_turns().await?;
@@ -169,7 +169,7 @@ impl ModelTurnRegistration {
             .register_model_turn(&self.atomic_state, &self.model_turn_id, provider_id, *state)
             .await?;
         *state = Some(cursor.index);
-        Ok((cursor.index, cursor.mixed_providers))
+        Ok((cursor.index, cursor.mixed_providers, cursor.lineage_branched))
     }
 }
 
@@ -800,6 +800,8 @@ impl Gateway {
                     | "model_turn_id"
                     | "model_turn_index"
                     | "model_turn_mixed_providers"
+                    | "atomic_lineage_branched"
+                    | "atomic_admission_id"
                     | CLIENT_INSTALLATION_ID
                     | "egress_protocol"
                     | "egress_base_url"
@@ -819,6 +821,8 @@ impl Gateway {
             "model_turn_id",
             "model_turn_index",
             "model_turn_mixed_providers",
+            "atomic_lineage_branched",
+            "atomic_admission_id",
         ] {
             prepared.provider.operation_metadata.remove(key);
         }
@@ -841,7 +845,7 @@ impl Gateway {
                     prepared.provider_id.clone(),
                 );
             } else {
-                let (index, mixed_providers) = tokio::select! {
+                let (index, mixed_providers, lineage_branched) = tokio::select! {
                     biased;
                     _ = context.cancellation.cancelled() => return Err(RuntimeError::Cancelled.into()),
                     () = context.deadline.wait() => return Err(RuntimeError::DeadlineExceeded.into()),
@@ -871,6 +875,14 @@ impl Gateway {
                 prepared.provider.operation_metadata.insert(
                     "model_turn_mixed_providers".into(),
                     Value::Bool(mixed_providers),
+                );
+                prepared.provider.operation_metadata.insert(
+                    "atomic_lineage_branched".into(),
+                    Value::Bool(lineage_branched),
+                );
+                prepared.provider.operation_metadata.insert(
+                    "atomic_admission_id".into(),
+                    Value::String(registration.atomic_state.admission_id.to_string()),
                 );
             }
         }
@@ -2014,15 +2026,18 @@ mod tests {
             .await?;
         let a = ModelTurnRegistration::new("turn-a".into(), context.clone());
         let b = ModelTurnRegistration::new("turn-b".into(), context);
-        assert_eq!(a.register(&store, "provider-a").await?, (0, false));
-        assert_eq!(b.register(&store, "provider-a").await?, (1, false));
-        assert_eq!(a.register(&store, "provider-a").await?, (0, false));
-        assert_eq!(a.register(&store, "provider-b").await?, (0, true));
-        assert_eq!(a.register(&store, "provider-a").await?, (0, true));
+        assert_eq!(a.register(&store, "provider-a").await?, (0, false, false));
+        assert_eq!(b.register(&store, "provider-a").await?, (1, false, false));
+        assert_eq!(a.register(&store, "provider-a").await?, (0, false, false));
+        assert_eq!(a.register(&store, "provider-b").await?, (0, true, false));
+        assert_eq!(a.register(&store, "provider-a").await?, (0, true, false));
         let c = ModelTurnRegistration::new("turn-c".into(), b.atomic_state.clone());
-        assert_eq!(c.register(&store, "provider-a").await?, (2, true));
+        assert_eq!(c.register(&store, "provider-a").await?, (2, true, false));
         let recreated = ModelTurnRegistration::new("turn-c".into(), b.atomic_state.clone());
-        assert_eq!(recreated.register(&store, "provider-a").await?, (2, true));
+        assert_eq!(
+            recreated.register(&store, "provider-a").await?,
+            (2, true, false)
+        );
 
         let second_context = AtomicConversationContext {
             principal: "same-turn-registration".into(),
@@ -2038,14 +2053,83 @@ mod tests {
             )
             .await?;
         let first = ModelTurnRegistration::new("first".into(), second_context.clone());
-        assert_eq!(first.register(&store, "provider-a").await?, (0, false));
-        assert_eq!(first.register(&store, "provider-b").await?, (0, true));
+        assert_eq!(first.register(&store, "provider-a").await?, (0, false, false));
+        assert_eq!(first.register(&store, "provider-b").await?, (0, true, false));
         let next = ModelTurnRegistration::new("next".into(), second_context.clone());
-        assert_eq!(next.register(&store, "provider-a").await?, (1, true));
+        assert_eq!(next.register(&store, "provider-a").await?, (1, true, false));
         let recreated_next = ModelTurnRegistration::new("next".into(), second_context);
         assert_eq!(
             recreated_next.register(&store, "provider-a").await?,
-            (1, true)
+            (1, true, false)
+        );
+
+        // Verify fork_count -> branched flag: first child is linear (false), second fork from
+        // the same parent checkpoint is branched (true).
+        let parent_admission = uuid::Uuid::new_v4();
+        let parent_lease = uuid::Uuid::new_v4();
+        store
+            .fork_atomic_state(
+                "fork-principal",
+                &parent_admission.to_string(),
+                None,
+                &parent_lease.to_string(),
+            )
+            .await?;
+        let checkpoint_id = uuid::Uuid::new_v4().to_string();
+        store
+            .checkpoint_atomic_state(
+                "fork-principal",
+                &parent_admission.to_string(),
+                &checkpoint_id,
+                &parent_lease.to_string(),
+            )
+            .await?;
+
+        let child1_admission = uuid::Uuid::new_v4();
+        let child1_lease = uuid::Uuid::new_v4();
+        store
+            .fork_atomic_state(
+                "fork-principal",
+                &child1_admission.to_string(),
+                Some(&checkpoint_id),
+                &child1_lease.to_string(),
+            )
+            .await?;
+        let child1 = ModelTurnRegistration::new(
+            "child1-turn".into(),
+            AtomicConversationContext {
+                principal: "fork-principal".into(),
+                admission_id: child1_admission,
+                atomic_lease_id: child1_lease,
+            },
+        );
+        assert_eq!(
+            child1.register(&store, "provider-a").await?,
+            (0, false, false)
+        );
+
+        // Second child from the same parent checkpoint marks lineage branched = true.
+        let child2_admission = uuid::Uuid::new_v4();
+        let child2_lease = uuid::Uuid::new_v4();
+        store
+            .fork_atomic_state(
+                "fork-principal",
+                &child2_admission.to_string(),
+                Some(&checkpoint_id),
+                &child2_lease.to_string(),
+            )
+            .await?;
+        let child2 = ModelTurnRegistration::new(
+            "child2-turn".into(),
+            AtomicConversationContext {
+                principal: "fork-principal".into(),
+                admission_id: child2_admission,
+                atomic_lease_id: child2_lease,
+            },
+        );
+        assert_eq!(
+            child2.register(&store, "provider-a").await?,
+            (0, false, true)
         );
         Ok(())
     }

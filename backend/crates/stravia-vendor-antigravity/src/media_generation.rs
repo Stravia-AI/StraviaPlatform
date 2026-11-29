@@ -16,6 +16,35 @@ const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENCODED_IMAGE_BYTES: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
 const MAX_RESPONSE_BYTES: usize = MAX_ENCODED_IMAGE_BYTES + 2 * 1024 * 1024;
 
+// 对齐 CLI 1.5.19 BuildImageGenerationRequest -> GenerateContent 的外层 JSON 键序与 4 段 requestId。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageGenerationEnvelope<'a> {
+    project: &'a str,
+    request_id: String,
+    request: &'a Value,
+    model: &'a str,
+    user_agent: &'static str,
+    request_type: &'static str,
+}
+
+fn build_envelope<'a>(
+    project: &'a str,
+    model: &'a str,
+    request: &'a Value,
+    timestamp_ms: i64,
+    trajectory_id: uuid::Uuid,
+) -> ImageGenerationEnvelope<'a> {
+    ImageGenerationEnvelope {
+        project,
+        request_id: format!("image_gen/{timestamp_ms}/{trajectory_id}/1"),
+        request,
+        model,
+        user_agent: "antigravity",
+        request_type: "image_gen",
+    }
+}
+
 pub(crate) fn generate(
     host: &GuestHost,
     provider: &ProviderSnapshot,
@@ -33,12 +62,13 @@ pub(crate) fn generate(
         .ok_or_else(|| invalid("Antigravity requires an upstream image model"))?;
     let body = build_request(&request)?;
     let project = client::project(host, provider)?;
-    let envelope = json!({
-        "project":project, "model":model, "request":body,
-        "requestType":"image_gen",
-        "requestId":format!("image_gen/{}/{}/1", chrono::Utc::now().timestamp_millis(), uuid::Uuid::new_v4()),
-        "userAgent":"antigravity"
-    });
+    let envelope = build_envelope(
+        &project,
+        model,
+        &body,
+        chrono::Utc::now().timestamp_millis(),
+        uuid::Uuid::new_v4(),
+    );
     let body = serde_json::to_vec(&envelope)
         .map_err(|_| invalid("Antigravity image request could not be encoded"))?;
     let headers = client::headers(provider)?;
@@ -364,5 +394,47 @@ mod tests {
         ] {
             assert!(decode_response(event, &stravia_vendor_sdk::net::Fields::new()).is_err());
         }
+    }
+
+    #[test]
+    fn image_envelope_matches_cli_1_5_19_shape_and_key_order() {
+        let body = build_request(&MediaImageRequest {
+            prompt: "a red cube".into(),
+            references: vec![MediaReference {
+                media_type: "image/png".into(),
+                bytes: png(),
+            }],
+            aspect_ratio: Some(MediaImageAspectRatio::Landscape),
+            resolution: None,
+        })
+        .unwrap();
+        let raw = serde_json::to_string(&build_envelope(
+            "synth-project",
+            "imagen-4",
+            &body,
+            1_795_888_326_901,
+            uuid::Uuid::nil(),
+        ))
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["userAgent"], "antigravity");
+        assert_eq!(parsed["requestType"], "image_gen");
+        assert_eq!(
+            parsed["requestId"],
+            format!("image_gen/1795888326901/{}/1", uuid::Uuid::nil())
+        );
+        let project_pos = raw.find("\"project\"").unwrap();
+        let req_id_pos = raw.find("\"requestId\"").unwrap();
+        let request_pos = raw.find("\"request\"").unwrap();
+        let model_pos = raw.find("\"model\"").unwrap();
+        let ua_pos = raw.find("\"userAgent\"").unwrap();
+        let type_pos = raw.find("\"requestType\"").unwrap();
+        assert!(
+            project_pos < req_id_pos
+                && req_id_pos < request_pos
+                && request_pos < model_pos
+                && model_pos < ua_pos
+                && ua_pos < type_pos
+        );
     }
 }

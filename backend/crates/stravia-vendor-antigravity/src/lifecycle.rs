@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use stravia_runtime_contract::protocol::ir::{
     AiRequest, AiResponse, ContentBlock, MessageContent, Role,
 };
@@ -9,6 +10,126 @@ use stravia_vendor_sdk::{
 };
 
 const KEY: &str = "antigravity-lifecycle-v1";
+const MAX_SIGNED_TURNS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SignedTurnDigest {
+    pub signature_hash: [u8; 32],
+    pub thinking_hash: Option<[u8; 32]>,
+    pub visible_hash: Option<[u8; 32]>,
+    pub calls_hash: Option<[u8; 32]>,
+}
+
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+pub(crate) fn hash_nonempty_text(text: &str) -> Option<[u8; 32]> {
+    (!text.is_empty()).then(|| sha256_bytes(text.as_bytes()))
+}
+
+pub(crate) fn hash_canonical_calls(calls: &[(String, Value)]) -> Option<[u8; 32]> {
+    if calls.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    for (name, args) in calls {
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        let mut normalized = args.clone();
+        normalized.sort_all_objects();
+        let encoded = serde_json::to_vec(&normalized).unwrap_or_default();
+        hasher.update((encoded.len() as u64).to_le_bytes());
+        hasher.update(&encoded);
+    }
+    Some(hasher.finalize().into())
+}
+
+fn response_signed_turn_digests(response: &AiResponse) -> Vec<SignedTurnDigest> {
+    let mut signatures = Vec::new();
+    let mut thinking_text = String::new();
+    let mut visible_text = String::new();
+    let mut calls: Vec<(String, Value)> = Vec::new();
+    let mut seen_call_ids = std::collections::BTreeSet::new();
+
+    for item in &response.items {
+        if item.role != Role::Assistant {
+            continue;
+        }
+        if let Some(tool_calls) = &item.tool_calls {
+            for call in tool_calls {
+                seen_call_ids.insert(call.id.as_str());
+                let args = serde_json::from_str::<Value>(&call.arguments)
+                    .unwrap_or_else(|_| serde_json::json!({}));
+                calls.push((call.name.clone(), args));
+            }
+        }
+        match &item.content {
+            MessageContent::Text(text) => visible_text.push_str(text),
+            MessageContent::Blocks(blocks) => {
+                for block in blocks {
+                    match block {
+                        ContentBlock::Text { text, .. } => visible_text.push_str(text),
+                        ContentBlock::Thinking {
+                            thinking,
+                            signature,
+                        } => {
+                            thinking_text.push_str(thinking);
+                            if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
+                                signatures.push(sig.to_owned());
+                            }
+                        }
+                        ContentBlock::Reasoning {
+                            summary,
+                            content,
+                            encrypted_content,
+                            ..
+                        } => {
+                            for part in summary.iter().chain(content.iter()) {
+                                thinking_text.push_str(part);
+                            }
+                            if let Some(sig) =
+                                encrypted_content.as_deref().filter(|s| !s.is_empty())
+                            {
+                                signatures.push(sig.to_owned());
+                            }
+                        }
+                        ContentBlock::ToolUse {
+                            id, name, input, ..
+                        }
+                        | ContentBlock::ServerToolUse {
+                            id, name, input, ..
+                        } if seen_call_ids.insert(id.as_str()) => {
+                            calls.push((name.clone(), input.clone()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if signatures.is_empty() {
+        return Vec::new();
+    }
+    let thinking_hash = hash_nonempty_text(&thinking_text);
+    let visible_hash = hash_nonempty_text(&visible_text);
+    let calls_hash = hash_canonical_calls(&calls);
+    let mut seen_sigs = std::collections::BTreeSet::new();
+    signatures
+        .into_iter()
+        .filter_map(|sig| {
+            let signature_hash = sha256_bytes(sig.as_bytes());
+            seen_sigs.insert(signature_hash).then_some(SignedTurnDigest {
+                signature_hash,
+                thinking_hash,
+                visible_hash,
+                calls_hash,
+            })
+        })
+        .collect()
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct PendingTool {
@@ -53,6 +174,10 @@ struct State {
     used_non_gemini_model: bool,
     current: Option<Generation>,
     pending_tools: Vec<PendingTool>,
+    #[serde(default)]
+    rotated_admission_id: Option<String>,
+    #[serde(default)]
+    signed_turns: Vec<SignedTurnDigest>,
 }
 
 pub(crate) struct Input {
@@ -62,6 +187,10 @@ pub(crate) struct Input {
     turn: String,
     host_index: u64,
     mixed_providers: bool,
+    branched: bool,
+    admission_id: Option<String>,
+    history_has_prior_turns: bool,
+    history_steps_hint: u64,
     result_counts: std::collections::BTreeMap<String, usize>,
     claude: bool,
     api_known: bool,
@@ -77,6 +206,7 @@ pub(crate) struct Labels {
     pub used_claude: bool,
     pub used_claude_conservative: bool,
     pub used_non_gemini_model: bool,
+    pub signed_turns: Vec<SignedTurnDigest>,
 }
 
 impl Input {
@@ -112,22 +242,70 @@ impl Input {
             .ok_or_else(|| {
                 crate::wire::invalid("Antigravity requires trusted lifecycle metadata")
             })?;
+        let branched = meta
+            .get("atomic_lineage_branched")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let admission_id = meta
+            .get("atomic_admission_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let mut result_counts = std::collections::BTreeMap::new();
+        let mut history_has_prior_turns = false;
+        let mut step_count = 0u64;
+        let mut in_assistant_turn = false;
         for item in &request.items {
+            let mut item_tool_results = 0u64;
+            let mut item_has_non_tool_content = false;
             if let Some(id) = &item.tool_call_id {
                 *result_counts.entry(id.to_string()).or_insert(0) += 1;
+                item_tool_results += 1;
             }
-            if let MessageContent::Blocks(blocks) = &item.content {
-                for block in blocks {
-                    if let ContentBlock::ToolResult { tool_use_id, .. }
-                    | ContentBlock::ServerToolResult { tool_use_id, .. } = block
-                        && item.tool_call_id.as_ref() != Some(tool_use_id)
-                    {
-                        *result_counts.entry(tool_use_id.to_string()).or_insert(0) += 1;
+            match &item.content {
+                MessageContent::Text(text) => {
+                    if !text.is_empty() && item.tool_call_id.is_none() {
+                        item_has_non_tool_content = true;
+                    }
+                }
+                MessageContent::Blocks(blocks) => {
+                    for block in blocks {
+                        if let ContentBlock::ToolResult { tool_use_id, .. }
+                        | ContentBlock::ServerToolResult { tool_use_id, .. } = block
+                        {
+                            if item.tool_call_id.as_ref() != Some(tool_use_id) {
+                                *result_counts.entry(tool_use_id.to_string()).or_insert(0) += 1;
+                                item_tool_results += 1;
+                            }
+                        } else {
+                            item_has_non_tool_content = true;
+                        }
+                    }
+                }
+            }
+            match item.role {
+                Role::System | Role::Developer => {}
+                Role::Assistant => {
+                    history_has_prior_turns = true;
+                    if !in_assistant_turn {
+                        step_count = step_count.saturating_add(1);
+                        in_assistant_turn = true;
+                    }
+                }
+                Role::Tool => {
+                    in_assistant_turn = false;
+                    step_count = step_count.saturating_add(item_tool_results.max(1));
+                }
+                Role::User => {
+                    in_assistant_turn = false;
+                    step_count = step_count.saturating_add(item_tool_results);
+                    if item_has_non_tool_content || item_tool_results == 0 {
+                        step_count = step_count.saturating_add(1);
                     }
                 }
             }
         }
+        let history_steps_hint = step_count.saturating_sub(1);
         Ok(Self {
             cascade,
             window,
@@ -135,6 +313,10 @@ impl Input {
             turn,
             host_index,
             mixed_providers,
+            branched,
+            admission_id,
+            history_has_prior_turns,
+            history_steps_hint,
             result_counts,
             api_known: api.is_some_and(|v| v.as_i64().is_some() || v.as_str().is_some()),
             claude: api.is_some_and(|v| {
@@ -157,15 +339,25 @@ impl State {
             logical_turn_id: input.logical.clone(),
             last_execution_id: None,
             generations: 0,
-            step: 0,
+            step: if input.history_has_prior_turns {
+                input.history_steps_hint
+            } else {
+                0
+            },
             used_claude: false,
-            used_claude_conservative: false,
-            used_non_gemini_model: false,
+            used_claude_conservative: input.history_has_prior_turns,
+            used_non_gemini_model: input.history_has_prior_turns,
             current: None,
             pending_tools: Vec::new(),
+            rotated_admission_id: input.branched.then(|| input.admission_id.clone()).flatten(),
+            signed_turns: Vec::new(),
         }
     }
-    fn begin(&mut self, input: &Input) -> Result<Labels, PluginError> {
+    fn begin_with_rotator(
+        &mut self,
+        input: &Input,
+        next_trajectory: &mut impl FnMut() -> uuid::Uuid,
+    ) -> Result<Labels, PluginError> {
         if self.version != 1 || self.cascade_id != input.cascade {
             return Err(crate::wire::invalid("invalid Antigravity lifecycle state"));
         }
@@ -197,6 +389,19 @@ impl State {
             self.pending_tools.clear();
         }
         if !retry {
+            // 官方 CLI 1.5.19 RevertExecutor.Execute -> Branch 总是生成新 trajectory_id，
+            // 同时保留 cascade_id 与回滚后的步数/生成计数；按 admission_id 去重避免目标重试重复轮换。
+            let already_rotated = input
+                .admission_id
+                .as_deref()
+                .is_some_and(|id| self.rotated_admission_id.as_deref() == Some(id));
+            if input.branched && !already_rotated {
+                self.trajectory_id = next_trajectory();
+                self.rotated_admission_id = input.admission_id.clone();
+                if self.logical_turn_id != input.logical {
+                    self.pending_tools.clear();
+                }
+            }
             let gap = self
                 .current
                 .as_ref()
@@ -263,6 +468,7 @@ impl State {
             used_claude: self.used_claude,
             used_claude_conservative: self.used_claude_conservative,
             used_non_gemini_model: self.used_non_gemini_model,
+            signed_turns: self.signed_turns.clone(),
         })
     }
     fn finish(
@@ -321,6 +527,15 @@ impl State {
                     }
                 }
             }
+            for digest in response_signed_turn_digests(response) {
+                self.signed_turns
+                    .retain(|existing| existing.signature_hash != digest.signature_hash);
+                self.signed_turns.push(digest);
+            }
+            if self.signed_turns.len() > MAX_SIGNED_TURNS {
+                let overflow = self.signed_turns.len() - MAX_SIGNED_TURNS;
+                self.signed_turns.drain(..overflow);
+            }
         }
         Ok(())
     }
@@ -358,11 +573,14 @@ impl Reservation {
     pub fn begin(input: Input) -> Result<(Self, Labels), PluginError> {
         let cell = state::open(Scope::Conversation, KEY).map_err(PluginError::from)?;
         let mut trajectory = None;
+        let mut rotated_trajectory = None;
         let labels = update(&cell, |state| {
             let mut state = state.unwrap_or_else(|| {
                 State::new(&input, *trajectory.get_or_insert_with(uuid::Uuid::new_v4))
             });
-            let labels = state.begin(&input)?;
+            let mut next_trajectory =
+                || *rotated_trajectory.get_or_insert_with(uuid::Uuid::new_v4);
+            let labels = state.begin_with_rotator(&input, &mut next_trajectory)?;
             Ok((state, labels))
         })?;
         Ok((
@@ -403,10 +621,19 @@ mod tests {
                 _ => panic!("unknown test turn"),
             },
             mixed_providers: false,
+            branched: false,
+            admission_id: None,
+            history_has_prior_turns: false,
+            history_steps_hint: 0,
             result_counts: Default::default(),
             claude: false,
             api_known: true,
             google: true,
+        }
+    }
+    impl State {
+        fn begin(&mut self, input: &Input) -> Result<Labels, PluginError> {
+            self.begin_with_rotator(input, &mut uuid::Uuid::new_v4)
         }
     }
     fn response(ids: &[&str]) -> AiResponse {
@@ -616,9 +843,11 @@ mod tests {
         let input = Input::new(&provider, &request, Some(&json!(1)), Some(&json!(4))).unwrap();
         let labels = new_state(&input).begin(&input).unwrap();
         assert_eq!(labels.request_id, format!("{}-0", uuid::Uuid::nil()));
-        assert_eq!(labels.last_step_index, 0);
+        // 冷启动携带已有对话历史（user + assistant + user = 3 步）时，校准 last_step_index=2
+        // 且保守置位 used_claude_conservative / used_non_gemini_model，避免上游看到多轮内容配 step=0。
+        assert_eq!(labels.last_step_index, 2);
         assert!(
-            !labels.used_claude && !labels.used_claude_conservative && !labels.used_non_gemini_model
+            !labels.used_claude && labels.used_claude_conservative && labels.used_non_gemini_model
         );
 
         let mut mixed_provider = provider.clone();
@@ -629,7 +858,7 @@ mod tests {
             Input::new(&mixed_provider, &request, Some(&json!(1)), Some(&json!(4))).unwrap();
         let labels = new_state(&mixed).begin(&mixed).unwrap();
         assert_eq!(labels.request_id, format!("{}-0", uuid::Uuid::nil()));
-        assert_eq!(labels.last_step_index, 0);
+        assert_eq!(labels.last_step_index, 2);
         assert!(
             !labels.used_claude && labels.used_claude_conservative && labels.used_non_gemini_model
         );
@@ -787,5 +1016,121 @@ mod tests {
         let labels = state.begin(&b).unwrap();
         assert_eq!(labels.request_id, format!("{}-0", uuid::Uuid::nil()));
         assert_eq!(labels.last_step_index, 1);
+    }
+
+    #[test]
+    fn rewind_branch_rotates_trajectory_id_once_and_preserves_cascade_and_counters() {
+        let a = input("a", "first");
+        let mut state = new_state(&a);
+        let first = state.begin(&a).unwrap();
+        done(&mut state, &a, &[]);
+        assert_eq!(first.trajectory_id, uuid::Uuid::nil());
+        assert_eq!(first.request_id, format!("{}-0", uuid::Uuid::nil()));
+
+        // Checkpoint state cloned for a branched rewind turn (fork_count > 1).
+        let mut rewind = input("b", "second-alt");
+        rewind.branched = true;
+        rewind.admission_id = Some("adm-branch-1".into());
+        let rotated_1 = uuid::Uuid::from_u128(0x1111_2222_3333_4444);
+        let rotated_2 = uuid::Uuid::from_u128(0xaaaa_bbbb_cccc_dddd);
+        let calls = std::cell::Cell::new(0usize);
+        let mut rotator = || {
+            let next = calls.get() + 1;
+            calls.set(next);
+            if next == 1 { rotated_1 } else { rotated_2 }
+        };
+        let branch_labels = state.begin_with_rotator(&rewind, &mut rotator).unwrap();
+        assert_eq!(branch_labels.cascade_id, "cascade");
+        assert_eq!(branch_labels.trajectory_id, rotated_1);
+        assert_eq!(branch_labels.request_id, format!("{rotated_1}-1"));
+        assert_eq!(branch_labels.last_step_index, 2);
+        assert_eq!(calls.get(), 1);
+
+        // Retry of the same branched model turn must keep the rotated trajectory_id.
+        state.finish("b", &rewind.result_counts, None).unwrap();
+        let retry_labels = state.begin_with_rotator(&rewind, &mut rotator).unwrap();
+        assert_eq!(retry_labels.trajectory_id, rotated_1);
+        assert_eq!(retry_labels.request_id, format!("{rotated_1}-1"));
+        assert_eq!(calls.get(), 1);
+
+        // Fallback leg in the same admission (new model_turn_id, same admission_id) must NOT re-rotate.
+        let mut fallback = input("c", "second-alt");
+        fallback.branched = true;
+        fallback.admission_id = Some("adm-branch-1".into());
+        let fallback_labels = state.begin_with_rotator(&fallback, &mut rotator).unwrap();
+        assert_eq!(fallback_labels.trajectory_id, rotated_1);
+        assert_eq!(fallback_labels.request_id, format!("{rotated_1}-2"));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn cold_start_multiturn_calibrates_step_and_conservative_flags() {
+        use stravia_runtime_contract::protocol::ir::{AiItem, MessageContent, Role};
+        let text_item = |role: Role, text: &str| AiItem {
+            role,
+            content: MessageContent::Text(std::sync::Arc::new(text.into())),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        };
+        let mut provider = ProviderSnapshot {
+            provider_id: "antigravity".into(),
+            channel: "oauth".into(),
+            base_url: "https://daily-cloudcode-pa.googleapis.com".into(),
+            protocol: "google-gemini".into(),
+            model: Some("gemini-3.5-pro".into()),
+            model_metadata: None,
+            credentials: Default::default(),
+            options: Default::default(),
+            client_headers: Vec::new(),
+            operation_metadata: std::collections::BTreeMap::from([
+                ("client_conversation_id".into(), serde_json::json!("c1")),
+                ("context_window_id".into(), serde_json::json!("w1")),
+                ("logical_turn_id".into(), serde_json::json!("l1")),
+                ("model_turn_id".into(), serde_json::json!("m1")),
+                ("model_turn_index".into(), serde_json::json!(0)),
+                ("model_turn_mixed_providers".into(), serde_json::json!(false)),
+            ]),
+        };
+        let fresh_req = AiRequest::new(
+            "gemini-3.5-pro",
+            vec![text_item(Role::System, "sys"), text_item(Role::User, "hi")],
+        );
+        let fresh_input = Input::new(
+            &provider,
+            &fresh_req,
+            Some(&serde_json::json!("API_PROVIDER_GOOGLE_GEMINI")),
+            Some(&serde_json::json!("MODEL_PROVIDER_GOOGLE")),
+        )
+        .unwrap();
+        let mut fresh_state = new_state(&fresh_input);
+        let fresh_labels = fresh_state.begin(&fresh_input).unwrap();
+        assert_eq!(fresh_labels.last_step_index, 0);
+        assert!(!fresh_labels.used_claude_conservative);
+        assert!(!fresh_labels.used_non_gemini_model);
+
+        let multiturn_req = AiRequest::new(
+            "gemini-3.5-pro",
+            vec![
+                text_item(Role::User, "u1"),
+                AiItem::output_text("a1"),
+                text_item(Role::User, "u2"),
+            ],
+        );
+        provider
+            .operation_metadata
+            .insert("model_turn_id".into(), serde_json::json!("m2"));
+        let multi_input = Input::new(
+            &provider,
+            &multiturn_req,
+            Some(&serde_json::json!("API_PROVIDER_GOOGLE_GEMINI")),
+            Some(&serde_json::json!("MODEL_PROVIDER_GOOGLE")),
+        )
+        .unwrap();
+        let mut multi_state = new_state(&multi_input);
+        let multi_labels = multi_state.begin(&multi_input).unwrap();
+        assert_eq!(multi_labels.last_step_index, 2);
+        assert!(multi_labels.used_claude_conservative);
+        assert!(multi_labels.used_non_gemini_model);
     }
 }

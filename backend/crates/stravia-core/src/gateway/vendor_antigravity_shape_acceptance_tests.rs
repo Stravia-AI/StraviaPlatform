@@ -72,7 +72,7 @@ async fn inference_listener() -> anyhow::Result<(
             !head
                 .split("\r\n")
                 .any(|line| line.to_ascii_lowercase().starts_with("transfer-encoding:")),
-            "unexpected Transfer-Encoding on 1.5.18 inference request"
+            "unexpected Transfer-Encoding on 1.5.19 inference request"
         );
         while request.len() - end < content_length {
             let count = stream.read(&mut buffer).await?;
@@ -268,7 +268,7 @@ async fn lifecycle_listener() -> anyhow::Result<(
                         stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
                         return Ok(());
                     }
-                    // CLI 1.5.18 sends buffered Content-Length HTTP/1.1 inference requests.
+                    // CLI 1.5.19 sends buffered Content-Length HTTP/1.1 inference requests.
                     let content_length = head
                         .split("\r\n")
                         .find_map(|line| {
@@ -494,9 +494,20 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
     let sibling = with_real_time_limit(captured.recv())
         .await?
         .context("sibling inference")?;
+    // Second fork off root_id is a rewind/branch: rotate trajectory_id while keeping cascade_id
+    // and rolled-back generation/step counters.
+    let sibling_trajectory = sibling["request"]["labels"]["trajectory_id"]
+        .as_str()
+        .context("sibling trajectory")?;
+    assert_ne!(sibling_trajectory, trajectory);
+    assert_eq!(
+        sibling["request"]["labels"]["cascade_id"],
+        resumed["request"]["labels"]["cascade_id"]
+    );
+    assert_dispatch_id(&sibling, "3");
     assert_eq!(
         sibling["request"]["labels"]["request_id"],
-        format!("{trajectory}-1")
+        format!("{sibling_trajectory}-1")
     );
     assert_eq!(sibling["request"]["labels"]["last_step_index"], "2");
     assert_eq!(

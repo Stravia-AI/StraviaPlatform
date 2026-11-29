@@ -436,6 +436,32 @@ impl GenerationChainWrite {
             )
             .map_err(PersistError::Store)?,
         };
+        let soft_lineage_record = match (
+            staged.effective_state.atomic_checkpoint_id,
+            self.admitted_history_epoch,
+            self.prompt_admission.as_ref(),
+        ) {
+            (Some(checkpoint_id), Some(history_epoch), Some(admission)) => {
+                super::soft_lineage::SoftLineageIndex::capture_delivered(
+                    &self.admission_input.items,
+                    &staged.response.items,
+                )
+                .map(|window| {
+                    (
+                        window,
+                        super::soft_lineage::SoftLineageEntry {
+                            history_epoch,
+                            conversation_id: admission.conversation_id.clone(),
+                            conversation_created_at_ms: admission.conversation_created_at_ms,
+                            atomic_checkpoint_id: checkpoint_id,
+                            virtual_window: self.virtual_window,
+                            logical_turn: self.logical_turn,
+                        },
+                    )
+                })
+            }
+            _ => None,
+        };
         let result = self
             .chain
             .store
@@ -465,6 +491,17 @@ impl GenerationChainWrite {
             if matches!(error, TurnCommitError::AtomicStateUnavailable) {
                 guard.record_external_failure(&crate::plugin::PluginStorageError::StaleOperation);
             }
+        }
+        if result.is_ok()
+            && let Some((window, entry)) = soft_lineage_record
+        {
+            self.chain.soft_lineage.insert_delivered(
+                &self.principal.continuation_key(),
+                self.id.clone(),
+                window,
+                entry,
+                chrono::Utc::now().timestamp_millis(),
+            );
         }
         result.map_err(PersistError::Store)
     }

@@ -816,11 +816,19 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
         let (path, headers, body) = received.last().unwrap();
         assert_eq!(path, "/v1internal:generateContent");
         assert_eq!(headers["authorization"], "Bearer test-token");
+        assert_eq!(
+            headers["user-agent"],
+            "antigravity/cli/1.5.19 (aidev_client; os_type=linux; arch=amd64; cl=1031513713; auth_method=consumer)"
+        );
+        assert_eq!(headers["accept-encoding"], "gzip");
+        assert!(!headers.contains_key("transfer-encoding"));
         assert!(!headers.contains_key("x-downstream-secret"));
         let envelope: Value = serde_json::from_slice(body).unwrap();
         assert_eq!(envelope["project"], "test-project");
         assert_eq!(envelope["model"], id);
+        assert_eq!(envelope["userAgent"], "antigravity");
         assert_eq!(envelope["requestType"], "web_search");
+        assert!(envelope.get("requestId").is_none());
         assert_eq!(envelope["request"]["contents"][0]["role"], "user");
         assert_eq!(
             envelope["request"]["contents"][0]["parts"][0]["text"],
@@ -1021,18 +1029,24 @@ async fn native_images_preserve_selected_model_and_references_at_real_http_bound
         let (url, headers, bytes) = received.last().unwrap();
         assert_eq!(url, "/v1internal:generateContent");
         assert_eq!(headers["authorization"], "Bearer test-token");
+        assert_eq!(
+            headers["user-agent"],
+            "antigravity/cli/1.5.19 (aidev_client; os_type=linux; arch=amd64; cl=1031513713; auth_method=consumer)"
+        );
+        assert_eq!(headers["accept-encoding"], "gzip");
         assert!(!headers.contains_key("transfer-encoding"));
         assert!(!headers.contains_key("x-downstream-secret"));
         let envelope: Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(envelope["model"], "account-image");
         assert_eq!(envelope["project"], "test-project");
+        assert_eq!(envelope["userAgent"], "antigravity");
         assert_eq!(envelope["requestType"], "image_gen");
-        assert!(
-            envelope["requestId"]
-                .as_str()
-                .unwrap()
-                .starts_with("image_gen/")
-        );
+        let req_id_parts: Vec<_> = envelope["requestId"].as_str().unwrap().split('/').collect();
+        assert_eq!(req_id_parts.len(), 4);
+        assert_eq!(req_id_parts[0], "image_gen");
+        assert!(req_id_parts[1].parse::<i64>().is_ok());
+        uuid::Uuid::parse_str(req_id_parts[2]).unwrap();
+        assert_eq!(req_id_parts[3], "1");
         assert!(envelope["request"].get("systemInstruction").is_none());
         assert_eq!(
             envelope["request"]["generationConfig"],
@@ -1267,14 +1281,14 @@ async fn imported_tool_history_continues_without_replacing_native_signatures() {
         let labels = &envelope["request"]["labels"];
         let trajectory = labels["trajectory_id"].as_str().unwrap();
         assert_eq!(labels["request_id"], format!("{trajectory}-0"));
-        assert_eq!(labels["last_step_index"], "0");
+        assert_eq!(labels["last_step_index"], "3");
         let dispatch: Vec<_> = envelope["requestId"].as_str().unwrap().split('/').collect();
         assert_eq!(dispatch.len(), 5);
         assert_eq!(dispatch[0], "agent");
         assert_eq!(dispatch[1], labels["cascade_id"].as_str().unwrap());
         assert!(dispatch[2].parse::<i64>().unwrap() > 0);
         assert_eq!(dispatch[3], trajectory);
-        assert_eq!(dispatch[4], "1");
+        assert_eq!(dispatch[4], "4");
         assert_eq!(labels["used_claude"], "false");
         assert_eq!(labels["used_claude_conservative"], "true");
         assert_eq!(labels["used_non_gemini_model"], "true");
@@ -2125,7 +2139,7 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
         assert_eq!(headers["accept-encoding"], "gzip");
         assert_eq!(
             headers["user-agent"],
-            "antigravity/cli/1.5.18 (aidev_client; os_type=linux; arch=amd64; cl=1030252320; auth_method=consumer)"
+            "antigravity/cli/1.5.19 (aidev_client; os_type=linux; arch=amd64; cl=1031513713; auth_method=consumer)"
         );
         let body: Value = serde_json::from_slice(body).unwrap();
         assert_eq!(body["project"], "test-project");
@@ -3024,16 +3038,17 @@ async fn multiturn_assistant_contents_and_thought_signatures_match_official_cli(
     let labels = &envelope["request"]["labels"];
     let trajectory = labels["trajectory_id"].as_str().unwrap();
     assert_eq!(labels["request_id"], format!("{trajectory}-0"));
-    assert_eq!(labels["last_step_index"], "0");
+    // 冷启动携带多轮导入历史（9 步）时，校准 last_step_index=8、派发 steps=9 并保守置位非 Gemini 标志。
+    assert_eq!(labels["last_step_index"], "8");
     assert_eq!(labels["used_claude"], "false");
-    assert_eq!(labels["used_claude_conservative"], "false");
-    assert_eq!(labels["used_non_gemini_model"], "false");
+    assert_eq!(labels["used_claude_conservative"], "true");
+    assert_eq!(labels["used_non_gemini_model"], "true");
     let dispatch: Vec<_> = envelope["requestId"].as_str().unwrap().split('/').collect();
     assert_eq!(dispatch.len(), 5);
     assert_eq!(dispatch[0], "agent");
     assert_eq!(dispatch[1], labels["cascade_id"].as_str().unwrap());
     assert!(dispatch[2].parse::<i64>().unwrap() > 0);
     assert_eq!(dispatch[3], trajectory);
-    assert_eq!(dispatch[4], "1");
+    assert_eq!(dispatch[4], "9");
     server.abort();
 }

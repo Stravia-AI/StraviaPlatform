@@ -16,6 +16,7 @@ pub(crate) mod generation_chain;
 pub mod history_marker;
 mod history_recall;
 pub(crate) mod history_retention;
+pub(crate) mod history_tail;
 pub mod hook;
 mod interaction_observation;
 pub mod logging;

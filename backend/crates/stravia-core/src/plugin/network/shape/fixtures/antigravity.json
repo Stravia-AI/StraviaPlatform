@@ -1,7 +1,7 @@
 {
   "provenance": {
     "client": "official Antigravity CLI",
-    "version": "1.5.18",
+    "version": "1.5.19",
     "os": "linux",
     "arch": "amd64",
     "mode": "print",
@@ -371,7 +371,7 @@
       },
       {
         "name": "User-Agent",
-        "value": "antigravity/cli/1.5.18 (aidev_client; os_type=linux; arch=amd64; cl=1030252320; auth_method=consumer)"
+        "value": "antigravity/cli/1.5.19 (aidev_client; os_type=linux; arch=amd64; cl=1031513713; auth_method=consumer)"
       },
       {
         "name": "Content-Length",
@@ -390,6 +390,6 @@
         "value": "gzip"
       }
     ],
-    "raw_head": "POST /v1internal:loadCodeAssist HTTP/1.1\r\nHost: <redacted>\r\nUser-Agent: antigravity/cli/1.5.18 (aidev_client; os_type=linux; arch=amd64; cl=1030252320; auth_method=consumer)\r\nContent-Length: <redacted>\r\nAuthorization: <redacted>\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n"
+    "raw_head": "POST /v1internal:loadCodeAssist HTTP/1.1\r\nHost: <redacted>\r\nUser-Agent: antigravity/cli/1.5.19 (aidev_client; os_type=linux; arch=amd64; cl=1031513713; auth_method=consumer)\r\nContent-Length: <redacted>\r\nAuthorization: <redacted>\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n"
   }
 }

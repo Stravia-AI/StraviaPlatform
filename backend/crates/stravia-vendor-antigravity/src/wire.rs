@@ -17,12 +17,12 @@ const MAX_EVENT: usize = 16 * 1024 * 1024;
 #[serde(rename_all = "camelCase")]
 struct InferenceEnvelope<'a> {
     project: &'a str,
-    model: &'a str,
-    request: &'a InferenceBody<'a>,
-    user_agent: &'static str,
-    request_type: &'static str,
     #[serde(serialize_with = "serialize_agent_request_id")]
     request_id: AgentRequestId<'a>,
+    request: &'a InferenceBody<'a>,
+    model: &'a str,
+    user_agent: &'static str,
+    request_type: &'static str,
 }
 
 struct AgentRequestId<'a> {
@@ -233,7 +233,7 @@ pub(crate) fn infer(
         thinking.insert(field.into(), json!(value));
     }
     // 同协议优先保留 raw 声明的 response schema 和原生工具；不重复添加 canonical 声明。
-    // CLI 1.5.18 ccpa.buildFunctionDeclarations 将全部 functionDeclarations 合并入单个工具对象。
+    // CLI 1.5.19 ccpa.buildFunctionDeclarations 将全部 functionDeclarations 合并入单个工具对象。
     if let Some(groups) = object.get_mut("tools").and_then(Value::as_array_mut)
         && groups.iter().any(|group| {
             group
@@ -321,6 +321,14 @@ pub(crate) fn infer(
         }
     }
     sanitize_request(&mut body)?;
+    validate_contents_ending(&body)?;
+    strip_malformed_thought_signatures(&mut body);
+    let project = client::project(host, &provider)?;
+    // CLI 1.5.19 ccpahttp.(*Transport).Stream 与 Unary 共用带 Content-Length 的 HTTP/1.1 缓冲请求。
+    let headers = client::headers(&provider)?;
+    host.emit_started()?;
+    let (reservation, lifecycle_labels) = crate::lifecycle::Reservation::begin(lifecycle_input)?;
+    strip_tampered_thought_signatures(&mut body, &lifecycle_labels.signed_turns);
     align_model_thought_signatures(&mut body);
     if imported_tool_history {
         gemini::prepare_imported_tool_history(&mut body);
@@ -334,11 +342,6 @@ pub(crate) fn infer(
             .expect("request was validated")
             .insert("sessionId".into(), json!(native_session_id(session)));
     }
-    let project = client::project(host, &provider)?;
-    // CLI 1.5.18 ccpahttp.(*Transport).Stream 与 Unary 共用带 Content-Length 的 HTTP/1.1 缓冲请求。
-    let headers = client::headers(&provider)?;
-    host.emit_started()?;
-    let (reservation, lifecycle_labels) = crate::lifecycle::Reservation::begin(lifecycle_input)?;
     let steps = lifecycle_labels.last_step_index.saturating_add(1);
     let request = InferenceBody {
         body: &body,
@@ -753,6 +756,159 @@ fn apply_system_prompt_prefix(request: &mut Value, mut parts: Vec<Value>) {
                     json!({"role": "model", "parts": [{"text": "收到，我会使用该提示词作为系统提示。"}]}),
                 ],
             );
+    }
+}
+
+// 官方 Antigravity CLI 所有推理请求都以 user 角色（用户输入或 functionResponse）结尾，
+// 绝不发出末条为 model 的 prefill/续写请求；在分配生命周期状态前即以 400 拦截。
+fn validate_contents_ending(body: &Value) -> Result<(), PluginError> {
+    let contents = body
+        .get("contents")
+        .and_then(Value::as_array)
+        .filter(|contents| !contents.is_empty())
+        .ok_or_else(|| invalid("Antigravity request requires non-empty contents"))?;
+    if contents
+        .last()
+        .and_then(|content| content.get("role"))
+        .and_then(Value::as_str)
+        == Some("model")
+    {
+        return Err(invalid("Antigravity requests must not end with a model turn"));
+    }
+    Ok(())
+}
+
+// 清除绝不可能由官方 CLI 发出的畸形/非法位置的 thoughtSignature：
+// 1. 非 model 角色（user / systemInstruction）绝不能携带 thought 或 thoughtSignature；
+// 2. 空串、含空白或控制字符的 thoughtSignature 必定无效。
+fn strip_malformed_thought_signatures(body: &mut Value) {
+    if let Some(system) = body.get_mut("systemInstruction")
+        && let Some(parts) = system.get_mut("parts").and_then(Value::as_array_mut)
+    {
+        for part in parts {
+            if let Some(fields) = part.as_object_mut() {
+                fields.remove("thought");
+                fields.remove("thoughtSignature");
+            }
+        }
+    }
+    let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for content in contents {
+        let is_model = content.get("role").and_then(Value::as_str) == Some("model");
+        let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts.iter_mut() {
+            let Some(fields) = part.as_object_mut() else {
+                continue;
+            };
+            if !is_model {
+                fields.remove("thought");
+                fields.remove("thoughtSignature");
+                continue;
+            }
+            let invalid_sig = match fields.get("thoughtSignature") {
+                None => false,
+                Some(Value::String(sig)) => {
+                    sig.is_empty()
+                        || sig
+                            .bytes()
+                            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                }
+                Some(_) => true,
+            };
+            if invalid_sig {
+                fields.remove("thoughtSignature");
+            }
+        }
+        parts.retain(|part| {
+            !part.as_object().is_some_and(|fields| {
+                fields.len() == 2
+                    && fields.get("thought") == Some(&Value::Bool(true))
+                    && fields.get("text").and_then(Value::as_str) == Some("")
+            })
+        });
+    }
+}
+
+// 若历史 model content 携带的 thoughtSignature 是本会话先前由 Antigravity 签发，
+// 但其正文、思考内容或工具调用已被客户端篡改，则在出站前剥离失效签名，避免上游 400。
+fn strip_tampered_thought_signatures(
+    body: &mut Value,
+    signed_turns: &[crate::lifecycle::SignedTurnDigest],
+) {
+    if signed_turns.is_empty() {
+        return;
+    }
+    let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for content in contents {
+        if content.get("role").and_then(Value::as_str) != Some("model") {
+            continue;
+        }
+        let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut thinking_text = String::new();
+        let mut visible_text = String::new();
+        let mut calls: Vec<(String, Value)> = Vec::new();
+        let mut signatures = Vec::new();
+        for part in parts.iter() {
+            if let Some(sig) = part
+                .get("thoughtSignature")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && *s != "skip_thought_signature_validator")
+            {
+                signatures.push(sig.to_owned());
+            }
+            if part.get("thought") == Some(&Value::Bool(true)) {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    thinking_text.push_str(text);
+                }
+            } else if let Some(text) = part.get("text").and_then(Value::as_str) {
+                visible_text.push_str(text);
+            }
+            if let Some(call) = part.get("functionCall")
+                && let Some(name) = call.get("name").and_then(Value::as_str)
+            {
+                let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                calls.push((name.to_owned(), args));
+            }
+        }
+        if signatures.is_empty() {
+            continue;
+        }
+        let thinking_hash = crate::lifecycle::hash_nonempty_text(&thinking_text);
+        let visible_hash = crate::lifecycle::hash_nonempty_text(&visible_text);
+        let calls_hash = crate::lifecycle::hash_canonical_calls(&calls);
+        let tampered = signatures.iter().any(|sig| {
+            let sig_hash = crate::lifecycle::sha256_bytes(sig.as_bytes());
+            signed_turns.iter().any(|recorded| {
+                recorded.signature_hash == sig_hash
+                    && (recorded.visible_hash != visible_hash
+                        || recorded.calls_hash != calls_hash
+                        || (recorded.thinking_hash.is_some()
+                            && thinking_hash.is_some()
+                            && recorded.thinking_hash != thinking_hash))
+            })
+        });
+        if tampered {
+            for part in parts.iter_mut() {
+                if let Some(fields) = part.as_object_mut() {
+                    fields.remove("thoughtSignature");
+                }
+            }
+            parts.retain(|part| {
+                !part.as_object().is_some_and(|fields| {
+                    fields.len() == 2
+                        && fields.get("thought") == Some(&Value::Bool(true))
+                        && fields.get("text").and_then(Value::as_str) == Some("")
+                })
+            });
+        }
     }
 }
 
@@ -1439,6 +1595,7 @@ mod tests {
                 used_claude: false,
                 used_claude_conservative: false,
                 used_non_gemini_model: false,
+                signed_turns: Vec::new(),
             },
             None,
         );
@@ -1754,5 +1911,105 @@ mod tests {
                 }
             ])
         );
+    }
+
+    #[test]
+    fn validate_contents_ending_rejects_empty_and_trailing_model() {
+        let empty = json!({"contents": []});
+        assert!(matches!(
+            validate_contents_ending(&empty),
+            Err(PluginError {
+                kind: ErrorKind::Invalid,
+                ..
+            })
+        ));
+        let trailing_model = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "hello"}]},
+                {"role": "model", "parts": [{"text": "partial answer"}]}
+            ]
+        });
+        assert!(matches!(
+            validate_contents_ending(&trailing_model),
+            Err(PluginError {
+                kind: ErrorKind::Invalid,
+                ..
+            })
+        ));
+        let valid = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "hello"}]},
+                {"role": "model", "parts": [{"text": "answer"}]},
+                {"role": "user", "parts": [{"text": "follow-up"}]}
+            ]
+        });
+        assert!(validate_contents_ending(&valid).is_ok());
+    }
+
+    #[test]
+    fn thought_signature_guards_strip_malformed_and_tampered_but_keep_intact() {
+        let mut malformed = json!({
+            "systemInstruction": {"role": "user", "parts": [{"text": "sys", "thoughtSignature": "BAD"}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": "hi", "thought": true, "thoughtSignature": "USER_SIG"}]},
+                {"role": "model", "parts": [
+                    {"text": "bad", "thoughtSignature": "has space"},
+                    {"text": "", "thought": true, "thoughtSignature": ""},
+                    {"text": "ok", "thoughtSignature": "VALID_SIG"}
+                ]}
+            ]
+        });
+        strip_malformed_thought_signatures(&mut malformed);
+        assert_eq!(
+            malformed,
+            json!({
+                "systemInstruction": {"role": "user", "parts": [{"text": "sys"}]},
+                "contents": [
+                    {"role": "user", "parts": [{"text": "hi"}]},
+                    {"role": "model", "parts": [
+                        {"text": "bad"},
+                        {"text": "ok", "thoughtSignature": "VALID_SIG"}
+                    ]}
+                ]
+            })
+        );
+
+        let recorded = vec![crate::lifecycle::SignedTurnDigest {
+            signature_hash: crate::lifecycle::sha256_bytes(b"SIG_ISSUED"),
+            thinking_hash: crate::lifecycle::hash_nonempty_text("original thought"),
+            visible_hash: crate::lifecycle::hash_nonempty_text("original answer"),
+            calls_hash: None,
+        }];
+        // Intact replay preserves signature.
+        let mut intact = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "q"}]},
+                {"role": "model", "parts": [
+                    {"text": "original thought", "thought": true},
+                    {"text": "original answer", "thoughtSignature": "SIG_ISSUED"}
+                ]},
+                {"role": "user", "parts": [{"text": "next"}]}
+            ]
+        });
+        strip_tampered_thought_signatures(&mut intact, &recorded);
+        assert_eq!(
+            intact["contents"][1]["parts"][1]["thoughtSignature"],
+            json!("SIG_ISSUED")
+        );
+
+        // Edited visible answer strips the now-corrupted signature.
+        let mut tampered = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "q"}]},
+                {"role": "model", "parts": [
+                    {"text": "original thought", "thought": true},
+                    {"text": "EDITED answer", "thoughtSignature": "SIG_ISSUED"}
+                ]},
+                {"role": "user", "parts": [{"text": "next"}]}
+            ]
+        });
+        strip_tampered_thought_signatures(&mut tampered, &recorded);
+        assert!(tampered["contents"][1]["parts"][1].get("thoughtSignature").is_none());
+        assert_eq!(tampered["contents"][1]["parts"][1]["text"], json!("EDITED answer"));
     }
 }

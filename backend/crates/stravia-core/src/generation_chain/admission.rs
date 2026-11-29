@@ -401,10 +401,29 @@ impl GenerationChainWrite {
                 count_user_turns(delta)?,
             )
         };
+        let soft_lineage = if !isolated
+            && !has_proven_parent
+            && parent.is_none()
+            && !ambiguous_prefix
+            && !explicit
+            && self.parent.compaction_input_range.is_none()
+            && self.chain.atomic_state.is_some()
+            && !self.admission_input.items.iter().any(AiItem::is_compaction)
+        {
+            self.chain.soft_lineage.match_request(
+                &principal,
+                &self.admission_input.items,
+                history_epoch,
+                chrono::Utc::now().timestamp_millis(),
+            )
+        } else {
+            None
+        };
         // A zero ordinal with absent turn counters is the durable representation of
         // an unproven ordinal, distinct from a proven history with no prompts.
         // A compacted suffix cannot establish how many prompts preceded it.
-        let ordinal_unknown = ambiguous_prefix
+        let ordinal_unknown = soft_lineage.is_some()
+            || ambiguous_prefix
             || (isolated
                 && (explicit
                     || self.parent.compaction_input_range.is_some()
@@ -452,7 +471,15 @@ impl GenerationChainWrite {
                     })
                 })
             });
-        let window = if self.window_proof_missing
+        let window = if let Some(soft) = soft_lineage.as_ref() {
+            VirtualWindow {
+                id: uuid::Uuid::new_v4(),
+                index: soft
+                    .entry
+                    .virtual_window
+                    .map_or(1, |window| window.index.saturating_add(1)),
+            }
+        } else if self.window_proof_missing
             || (has_proven_parent
                 && self.chain.atomic_state.is_some()
                 && self.parent.parent_atomic_checkpoint_id.is_none())
@@ -482,6 +509,10 @@ impl GenerationChainWrite {
         let created_at_ms = chrono::Utc::now().timestamp_millis();
         let inherited_turn = if isolated {
             None
+        } else if let Some(soft) = soft_lineage.as_ref() {
+            (soft.via_tool_continuation && !soft.user_after_match)
+                .then_some(soft.entry.logical_turn)
+                .flatten()
         } else if let Some(turn) = self.parent.parent_logical_turn {
             Some(turn)
         } else if let Some(entry) = parent.as_ref() {
@@ -497,7 +528,19 @@ impl GenerationChainWrite {
         } else {
             None
         };
-        let logical_turn = if increment != 0 {
+        let logical_turn = if let Some(soft) = soft_lineage.as_ref() {
+            if soft.via_tool_continuation && !soft.user_after_match {
+                inherited_turn.unwrap_or(LogicalTurn {
+                    id: admission_id,
+                    created_at_ms,
+                })
+            } else {
+                LogicalTurn {
+                    id: admission_id,
+                    created_at_ms,
+                }
+            }
+        } else if increment != 0 {
             LogicalTurn {
                 id: admission_id,
                 created_at_ms,
@@ -508,24 +551,33 @@ impl GenerationChainWrite {
                 created_at_ms,
             })
         };
-        let (conversation_id, conversation_created_at_ms) = base_metadata
-            .as_ref()
-            .map(|metadata| {
-                (
-                    metadata.client_conversation_id.clone(),
-                    metadata.client_conversation_created_at_ms,
-                )
-            })
-            .or_else(|| {
-                parent.as_ref().map(|entry| {
+        let (conversation_id, conversation_created_at_ms) = if let Some(soft) =
+            soft_lineage.as_ref()
+        {
+            (
+                soft.entry.conversation_id.clone(),
+                soft.entry.conversation_created_at_ms,
+            )
+        } else {
+            base_metadata
+                .as_ref()
+                .map(|metadata| {
                     (
-                        entry.conversation_id.clone(),
-                        entry.conversation_created_at_ms,
+                        metadata.client_conversation_id.clone(),
+                        metadata.client_conversation_created_at_ms,
                     )
                 })
-            })
-            .or_else(|| inherited_turn.map(|turn| (turn.id.to_string(), turn.created_at_ms)))
-            .unwrap_or_else(|| (id.clone(), created_at_ms));
+                .or_else(|| {
+                    parent.as_ref().map(|entry| {
+                        (
+                            entry.conversation_id.clone(),
+                            entry.conversation_created_at_ms,
+                        )
+                    })
+                })
+                .or_else(|| inherited_turn.map(|turn| (turn.id.to_string(), turn.created_at_ms)))
+                .unwrap_or_else(|| (id.clone(), created_at_ms))
+        };
         let (user_prompt_id, user_prompt_created_at_ms) = if ordinal == 0 {
             (None, None)
         } else if increment == 0 {
@@ -540,7 +592,10 @@ impl GenerationChainWrite {
             (Some(id.clone()), Some(created_at_ms))
         };
         let mut parent_guard = None;
-        let mut parent_checkpoint = self.parent.parent_atomic_checkpoint_id;
+        let mut parent_checkpoint = soft_lineage
+            .as_ref()
+            .map(|soft| soft.entry.atomic_checkpoint_id)
+            .or(self.parent.parent_atomic_checkpoint_id);
         if let Some(state) = &self.chain.atomic_state
             && parent_checkpoint.is_none()
             && self.parent.parent_id.is_none()
@@ -707,6 +762,7 @@ impl GenerationChainWrite {
         self.atomic_context = atomic_context;
         self.atomic_guard = atomic_guard;
         self.prompt_admission = Some(admission);
+        self.admitted_history_epoch = Some(history_epoch);
         self.logical_turn = Some(logical_turn);
         self.virtual_window = Some(window);
         Ok(())
