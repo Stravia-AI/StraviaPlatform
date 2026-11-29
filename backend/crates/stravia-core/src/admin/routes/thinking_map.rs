@@ -439,8 +439,7 @@ impl RouteModule<'_> {
                 let in_group = target.enabled == enabled
                     && target.priority == priority
                     && target.model().as_str() == model;
-                let selected =
-                    include_custom || target.config_mode == TargetConfigMode::Shared;
+                let selected = include_custom || target.config_mode == TargetConfigMode::Shared;
                 (in_group && selected).then_some(idx)
             })
             .collect();
@@ -469,11 +468,7 @@ impl RouteModule<'_> {
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("Provider Model not found"))?;
             let mut generated = generate_thinking_level_map(&provider_model.metadata);
-            hide_unwritable_generated_controls(
-                &provider,
-                &provider_model.metadata,
-                &mut generated,
-            );
+            hide_unwritable_generated_controls(&provider, &provider_model.metadata, &mut generated);
             member_specs.push((idx, provider, provider_model.metadata, generated));
         }
 

@@ -152,7 +152,11 @@ function handleConfigModeChange(edited: RouteTargetForm, mode: TargetConfigMode)
   edited.validationError = ''
 }
 
-function handleToggleEnabled(edited: RouteTargetForm, checked: boolean, summary: ProviderModelSummary | undefined): void {
+function handleToggleEnabled(
+  edited: RouteTargetForm,
+  checked: boolean,
+  summary: ProviderModelSummary | undefined,
+): void {
   if (!checked) {
     if (wasInitiallyEnabled && otherEnabledTargetCount === 0 && edited.enabled) return
     edited.enabled = false
@@ -219,7 +223,8 @@ function handleToggleEnabled(edited: RouteTargetForm, checked: boolean, summary:
       </Sheet.Header>
 
       <div class="route-overlay-body flex flex-col gap-5" aria-labelledby={`target-title-${target.key}`}>
-        <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/25 px-3 py-2.5">
+        <div
+          class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/25 px-3 py-2.5">
           <div class="min-w-0 flex-1">
             <label for={`target-enabled-${target.key}`} class="block text-sm font-medium text-foreground">
               {m.model_editor_target_enable_toggle()}
@@ -334,9 +339,7 @@ function handleToggleEnabled(edited: RouteTargetForm, checked: boolean, summary:
           <div
             class={[
               'flex flex-col gap-3 rounded-lg border p-3',
-              target.configMode === 'custom'
-                ? 'border-warning/40 bg-warning/[0.04]'
-                : 'border-border bg-muted/30',
+              target.configMode === 'custom' ? 'border-warning/40 bg-warning/[0.04]' : 'border-border bg-muted/30',
             ]}>
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span id={`target-config-mode-label-${target.key}`} class="text-sm font-medium text-foreground">
@@ -351,10 +354,7 @@ function handleToggleEnabled(edited: RouteTargetForm, checked: boolean, summary:
 
             {#if isInheritedReadOnly}
               <p class="text-xs text-muted-foreground">
-                {m.model_editor_config_mode_shared_help({
-                  model: currentModelName,
-                  count: groupMemberCount,
-                })}
+                {m.model_editor_config_mode_shared_help({ model: currentModelName, count: groupMemberCount })}
               </p>
 
               <div class="rounded-md border border-border bg-card p-3">
@@ -460,9 +460,7 @@ function handleToggleEnabled(edited: RouteTargetForm, checked: boolean, summary:
             </Field.Field>
 
             <Field.Field orientation="vertical" data-invalid={retryBudgetInvalid ? 'true' : undefined}>
-              <Field.Label
-                for={`target-retry-budget-${target.key}`}
-                hint={m.model_editor_target_retry_budget_help()}>
+              <Field.Label for={`target-retry-budget-${target.key}`} hint={m.model_editor_target_retry_budget_help()}>
                 {m.model_editor_target_retry_budget()}
               </Field.Label>
               <InputGroup.Root class="w-28">

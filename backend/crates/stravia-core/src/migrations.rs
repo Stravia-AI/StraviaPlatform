@@ -4016,7 +4016,10 @@ mod tests {
             .await
             .expect("upgrade 0060 -> 0061");
         let elapsed = started.elapsed();
-        assert!(elapsed.as_secs() < 5, "0061 upgrade unexpectedly slow: {elapsed:?}");
+        assert!(
+            elapsed.as_secs() < 5,
+            "0061 upgrade unexpectedly slow: {elapsed:?}"
+        );
 
         let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
             .fetch_one(&pool)
@@ -4047,12 +4050,10 @@ mod tests {
 
         // 契约触发器与 CHECK 拒绝非法 config_mode
         assert!(
-            sqlx::query(
-                "UPDATE model_backends SET config_mode = 'invalid' WHERE id = 'same-1'",
-            )
-            .execute(&pool)
-            .await
-            .is_err()
+            sqlx::query("UPDATE model_backends SET config_mode = 'invalid' WHERE id = 'same-1'",)
+                .execute(&pool)
+                .await
+                .is_err()
         );
         // 幂等再执行
         migrate_sqlite(&pool, None)

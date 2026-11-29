@@ -97,11 +97,7 @@ const providerEntries = $derived.by<ProviderEntry[]>(() => {
 
   const rows: ProviderEntry[] = []
   for (const provider of providers) {
-    if (
-      query &&
-      !provider.name.toLowerCase().includes(query) &&
-      !provider.id.toLowerCase().includes(query)
-    ) {
+    if (query && !provider.name.toLowerCase().includes(query) && !provider.id.toLowerCase().includes(query)) {
       continue
     }
     const alreadyInGroup = existingProviderIds.has(provider.id)
@@ -113,14 +109,7 @@ const providerEntries = $derived.by<ProviderEntry[]>(() => {
     const hasSyncedModel = Boolean(matched)
     const purposeMismatch = Boolean(purpose && matched && !matched.route_purposes?.includes(purpose))
     const selectable = !alreadyInGroup && !purposeMismatch
-    rows.push({
-      provider,
-      alreadyInGroup,
-      hasSyncedModel,
-      inventoryChecked,
-      purposeMismatch,
-      selectable,
-    })
+    rows.push({ provider, alreadyInGroup, hasSyncedModel, inventoryChecked, purposeMismatch, selectable })
   }
 
   return rows.toSorted((left, right) => {
@@ -233,8 +222,7 @@ function handleSubmit(): void {
                   id={checkboxId}
                   disabled={!entry.selectable}
                   bind:checked={
-                    () => entry.alreadyInGroup || checked,
-                    (value: boolean) => toggleProvider(entry.provider.id, value)
+                    () => entry.alreadyInGroup || checked, (value: boolean) => toggleProvider(entry.provider.id, value)
                   } />
                 <div class="min-w-0">
                   <span class="block truncate font-medium text-foreground">{entry.provider.name}</span>

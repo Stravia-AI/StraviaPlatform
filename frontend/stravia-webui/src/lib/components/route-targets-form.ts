@@ -1,8 +1,4 @@
-import {
-  effortCandidates,
-  thinkingControlWritable,
-  type ThinkingControlContext,
-} from '#lib/thinking-control.js'
+import { effortCandidates, thinkingControlWritable, type ThinkingControlContext } from '#lib/thinking-control.js'
 import type {
   CreateTarget,
   Provider,
@@ -56,9 +52,7 @@ export interface PriorityLaneMember {
 }
 
 export type RouteTargetInsertion =
-  | { position: 'top' }
-  | { position: 'bottom' }
-  | { position: 'between'; upperPriority: number; lowerPriority: number }
+  { position: 'top' } | { position: 'bottom' } | { position: 'between'; upperPriority: number; lowerPriority: number }
 
 export type RouteTargetGroupScope = { enabled: true; priority: number } | { enabled: false }
 
@@ -479,11 +473,7 @@ export function moveModelGroupToLane(
 }
 
 /** 整层互换两个相邻优先级层的 priority 值。 */
-export function swapAdjacentLanes(
-  targets: RouteTargetForm[],
-  upperPriority: number,
-  lowerPriority: number,
-): boolean {
+export function swapAdjacentLanes(targets: RouteTargetForm[], upperPriority: number, lowerPriority: number): boolean {
   if (upperPriority === lowerPriority) return false
   const upperTargets = targets.filter((candidate) => candidate.enabled && candidate.priority === upperPriority)
   const lowerTargets = targets.filter((candidate) => candidate.enabled && candidate.priority === lowerPriority)
@@ -736,11 +726,7 @@ export function checkGroupThinkingCompatibility(
       .filter((member) => !thinkingControlWritable(row.control, member.context))
       .map((member) => member.label)
     if (incompatibleMembers.length > 0) {
-      issues.push({
-        level: row.level,
-        effort: row.control.value,
-        incompatibleMembers,
-      })
+      issues.push({ level: row.level, effort: row.control.value, incompatibleMembers })
     }
   }
   return issues
@@ -750,11 +736,10 @@ export function checkGroupThinkingCompatibility(
 export function commonGroupEffortSupport(
   members: readonly { label: string; context: ThinkingControlContext }[],
 ): GroupEffortSupportSummary {
-  const declaredList = members.map((member) => ({
-    label: member.label,
-    candidates: effortCandidates(member.context),
-  }))
-  const constrained = declaredList.filter((item): item is { label: string; candidates: string[] } => item.candidates !== null)
+  const declaredList = members.map((member) => ({ label: member.label, candidates: effortCandidates(member.context) }))
+  const constrained = declaredList.filter(
+    (item): item is { label: string; candidates: string[] } => item.candidates !== null,
+  )
   if (constrained.length === 0) return { common: null, differences: [] }
 
   const union: string[] = []

@@ -601,14 +601,16 @@ impl<'a> RouteModule<'a> {
                 })
                 .await;
         };
-        let shared_peer = one_click.then(|| {
-            existing.targets.iter().find(|target| {
-                target.enabled
-                    && target.priority == priority
-                    && target.model().as_str() == provider_model_id
-                    && target.config_mode == TargetConfigMode::Shared
+        let shared_peer = one_click
+            .then(|| {
+                existing.targets.iter().find(|target| {
+                    target.enabled
+                        && target.priority == priority
+                        && target.model().as_str() == provider_model_id
+                        && target.config_mode == TargetConfigMode::Shared
+                })
             })
-        }).flatten();
+            .flatten();
         let mut targets = existing
             .targets
             .iter()
@@ -624,26 +626,30 @@ impl<'a> RouteModule<'a> {
                 thinking_level_map: target.thinking_level_map.clone(),
             })
             .collect::<Vec<_>>();
-        let (
-            bound_timeout_ms,
-            bound_retry_budget,
-            bound_cooldown_ms,
-            bound_thinking_map,
-        ) = if let Some(peer) = shared_peer {
-            let compatible = thinking_map::ensure_thinking_map_representable(
-                &provider,
-                &provider_model_id,
-                &provider_model.metadata,
-                &peer.thinking_level_map,
-            )
-            .is_ok();
-            if compatible {
-                (
-                    peer.first_token_timeout_ms,
-                    peer.target_retry_budget,
-                    peer.target_cooldown_ms,
-                    peer.thinking_level_map.clone(),
+        let (bound_timeout_ms, bound_retry_budget, bound_cooldown_ms, bound_thinking_map) =
+            if let Some(peer) = shared_peer {
+                let compatible = thinking_map::ensure_thinking_map_representable(
+                    &provider,
+                    &provider_model_id,
+                    &provider_model.metadata,
+                    &peer.thinking_level_map,
                 )
+                .is_ok();
+                if compatible {
+                    (
+                        peer.first_token_timeout_ms,
+                        peer.target_retry_budget,
+                        peer.target_cooldown_ms,
+                        peer.thinking_level_map.clone(),
+                    )
+                } else {
+                    (
+                        first_token_timeout_ms,
+                        target_retry_budget,
+                        target_cooldown_ms,
+                        Vec::new(),
+                    )
+                }
             } else {
                 (
                     first_token_timeout_ms,
@@ -651,15 +657,7 @@ impl<'a> RouteModule<'a> {
                     target_cooldown_ms,
                     Vec::new(),
                 )
-            }
-        } else {
-            (
-                first_token_timeout_ms,
-                target_retry_budget,
-                target_cooldown_ms,
-                Vec::new(),
-            )
-        };
+            };
         targets.push(CreateTarget {
             provider_id,
             model: provider_model_id,

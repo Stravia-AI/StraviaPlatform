@@ -773,7 +773,9 @@ fn validate_contents_ending(body: &Value) -> Result<(), PluginError> {
         .and_then(Value::as_str)
         == Some("model")
     {
-        return Err(invalid("Antigravity requests must not end with a model turn"));
+        return Err(invalid(
+            "Antigravity requests must not end with a model turn",
+        ));
     }
     Ok(())
 }
@@ -2009,7 +2011,14 @@ mod tests {
             ]
         });
         strip_tampered_thought_signatures(&mut tampered, &recorded);
-        assert!(tampered["contents"][1]["parts"][1].get("thoughtSignature").is_none());
-        assert_eq!(tampered["contents"][1]["parts"][1]["text"], json!("EDITED answer"));
+        assert!(
+            tampered["contents"][1]["parts"][1]
+                .get("thoughtSignature")
+                .is_none()
+        );
+        assert_eq!(
+            tampered["contents"][1]["parts"][1]["text"],
+            json!("EDITED answer")
+        );
     }
 }

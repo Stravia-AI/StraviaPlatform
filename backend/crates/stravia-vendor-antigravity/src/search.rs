@@ -539,6 +539,11 @@ mod tests {
         let model_pos = raw.find("\"model\"").unwrap();
         let ua_pos = raw.find("\"userAgent\"").unwrap();
         let type_pos = raw.find("\"requestType\"").unwrap();
-        assert!(project_pos < request_pos && request_pos < model_pos && model_pos < ua_pos && ua_pos < type_pos);
+        assert!(
+            project_pos < request_pos
+                && request_pos < model_pos
+                && model_pos < ua_pos
+                && ua_pos < type_pos
+        );
     }
 }

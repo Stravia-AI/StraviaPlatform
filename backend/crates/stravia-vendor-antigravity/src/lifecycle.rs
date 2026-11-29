@@ -121,12 +121,14 @@ fn response_signed_turn_digests(response: &AiResponse) -> Vec<SignedTurnDigest> 
         .into_iter()
         .filter_map(|sig| {
             let signature_hash = sha256_bytes(sig.as_bytes());
-            seen_sigs.insert(signature_hash).then_some(SignedTurnDigest {
-                signature_hash,
-                thinking_hash,
-                visible_hash,
-                calls_hash,
-            })
+            seen_sigs
+                .insert(signature_hash)
+                .then_some(SignedTurnDigest {
+                    signature_hash,
+                    thinking_hash,
+                    visible_hash,
+                    calls_hash,
+                })
         })
         .collect()
 }
@@ -578,8 +580,7 @@ impl Reservation {
             let mut state = state.unwrap_or_else(|| {
                 State::new(&input, *trajectory.get_or_insert_with(uuid::Uuid::new_v4))
             });
-            let mut next_trajectory =
-                || *rotated_trajectory.get_or_insert_with(uuid::Uuid::new_v4);
+            let mut next_trajectory = || *rotated_trajectory.get_or_insert_with(uuid::Uuid::new_v4);
             let labels = state.begin_with_rotator(&input, &mut next_trajectory)?;
             Ok((state, labels))
         })?;
@@ -909,7 +910,9 @@ mod tests {
         assert_eq!(labels.request_id, format!("{}-0", uuid::Uuid::nil()));
         assert_eq!(labels.last_step_index, 0);
         assert!(
-            !labels.used_claude && !labels.used_claude_conservative && !labels.used_non_gemini_model
+            !labels.used_claude
+                && !labels.used_claude_conservative
+                && !labels.used_non_gemini_model
         );
     }
 
@@ -1089,7 +1092,10 @@ mod tests {
                 ("logical_turn_id".into(), serde_json::json!("l1")),
                 ("model_turn_id".into(), serde_json::json!("m1")),
                 ("model_turn_index".into(), serde_json::json!(0)),
-                ("model_turn_mixed_providers".into(), serde_json::json!(false)),
+                (
+                    "model_turn_mixed_providers".into(),
+                    serde_json::json!(false),
+                ),
             ]),
         };
         let fresh_req = AiRequest::new(

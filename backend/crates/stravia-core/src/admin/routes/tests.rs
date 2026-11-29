@@ -2580,8 +2580,14 @@ async fn target_config_mode_round_trips_rejects_shared_conflicts_and_regenerates
     let provider_c = create_provider("Pool C (no max)").await?;
 
     for (pid, efforts) in [
-        (&provider_a.id, json!(["none", "low", "medium", "high", "max"])),
-        (&provider_b.id, json!(["none", "low", "medium", "high", "max"])),
+        (
+            &provider_a.id,
+            json!(["none", "low", "medium", "high", "max"]),
+        ),
+        (
+            &provider_b.id,
+            json!(["none", "low", "medium", "high", "max"]),
+        ),
         (&provider_c.id, json!(["none", "low", "medium", "high"])),
     ] {
         admin
@@ -2726,16 +2732,28 @@ async fn target_config_mode_round_trips_rejects_shared_conflicts_and_regenerates
         })
         .await?;
 
-    fn target_by<'a>(route: &'a crate::db::models::RouteConfig, pid: &str) -> &'a crate::db::models::TargetConfig {
+    fn target_by<'a>(
+        route: &'a crate::db::models::RouteConfig,
+        pid: &str,
+    ) -> &'a crate::db::models::TargetConfig {
         route
             .targets
             .iter()
             .find(|t| t.provider_id().as_str() == pid)
             .expect("target")
     }
-    assert_eq!(target_by(&route, &provider_a.id).config_mode, TargetConfigMode::Shared);
-    assert_eq!(target_by(&route, &provider_b.id).config_mode, TargetConfigMode::Custom);
-    assert_eq!(target_by(&route, &provider_c.id).config_mode, TargetConfigMode::Shared);
+    assert_eq!(
+        target_by(&route, &provider_a.id).config_mode,
+        TargetConfigMode::Shared
+    );
+    assert_eq!(
+        target_by(&route, &provider_b.id).config_mode,
+        TargetConfigMode::Custom
+    );
+    assert_eq!(
+        target_by(&route, &provider_c.id).config_mode,
+        TargetConfigMode::Shared
+    );
 
     // 组级重新生成（include_custom = false）：A 和 C 一起恢复为共同可写交集（含 high、不含 max），B 保持独立不受影响。
     let regenerated = admin
@@ -2754,11 +2772,19 @@ async fn target_config_mode_round_trips_rejects_shared_conflicts_and_regenerates
     let tc = target_by(&regenerated, &provider_c.id);
     assert_eq!(
         mapping_control(&ta.thinking_level_map, ThinkingLevel::High),
-        Some(&stravia_runtime_contract::thinking::TargetThinkingControl::Effort { value: "high".into() })
+        Some(
+            &stravia_runtime_contract::thinking::TargetThinkingControl::Effort {
+                value: "high".into()
+            }
+        )
     );
     assert_eq!(
         mapping_control(&tc.thinking_level_map, ThinkingLevel::High),
-        Some(&stravia_runtime_contract::thinking::TargetThinkingControl::Effort { value: "high".into() })
+        Some(
+            &stravia_runtime_contract::thinking::TargetThinkingControl::Effort {
+                value: "high".into()
+            }
+        )
     );
     // C 不支持 max，因此共享组的 max 回退为 Hidden，保证 A 与 C 一致。
     assert_eq!(
@@ -2795,7 +2821,11 @@ async fn target_config_mode_round_trips_rejects_shared_conflicts_and_regenerates
             &target_by(&reset_all, &provider_b.id).thinking_level_map,
             ThinkingLevel::High,
         ),
-        Some(&stravia_runtime_contract::thinking::TargetThinkingControl::Effort { value: "high".into() })
+        Some(
+            &stravia_runtime_contract::thinking::TargetThinkingControl::Effort {
+                value: "high".into()
+            }
+        )
     );
     Ok(())
 }

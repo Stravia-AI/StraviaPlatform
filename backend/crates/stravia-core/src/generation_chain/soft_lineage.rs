@@ -175,9 +175,7 @@ impl SoftLineageIndex {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use stravia_runtime_contract::protocol::ir::{
-        ContentBlock, MessageContent, Role, ToolCall,
-    };
+    use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent, Role, ToolCall};
 
     fn text(role: Role, s: &str) -> AiItem {
         AiItem {
@@ -280,7 +278,10 @@ mod tests {
                 Role::Assistant,
                 "Every schema migration updates both SQLite and PostgreSQL and exports docs/database/*.sql with dump-schema.",
             ),
-            text(Role::User, "Great, now check how rollback handles fork_count."),
+            text(
+                Role::User,
+                "Great, now check how rollback handles fork_count.",
+            ),
         ];
         let matched = index
             .match_request("principal-a", &compacted_next, 1, 12_000)

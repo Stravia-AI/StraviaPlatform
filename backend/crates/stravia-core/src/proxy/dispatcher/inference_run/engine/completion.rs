@@ -1302,9 +1302,7 @@ mod tests {
         };
         use std::sync::Arc;
         use stravia_protocol_codec::{
-            codec::open_responses::{
-                decoder::ResponsesDecoder, stream::ResponsesStreamFormatter,
-            },
+            codec::open_responses::{decoder::ResponsesDecoder, stream::ResponsesStreamFormatter},
             transform::ThinkingCarrierFacts,
         };
         use stravia_runtime_contract::protocol::ids::{
@@ -1349,11 +1347,8 @@ mod tests {
             authority: None,
             issued: Vec::new(),
         };
-        let mut projection = ClientProjectionSession::new(
-            markers.clone(),
-            owner.clone(),
-            OPEN_RESPONSES_2026_04_24,
-        );
+        let mut projection =
+            ClientProjectionSession::new(markers.clone(), owner.clone(), OPEN_RESPONSES_2026_04_24);
         let mut formatter = ResponsesStreamFormatter::new();
         let mut events = formatter.format_deltas(&[AiStreamDelta::MessageStart {
             id: turn1_id.clone(),

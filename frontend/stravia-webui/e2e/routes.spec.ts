@@ -1623,7 +1623,11 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
   await expect(page.getByLabel('Layer 1')).toBeVisible()
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(page.getByLabel('Destination 1 priority')).toHaveCount(0)
-  const savedGroup = page.locator('[data-slot="target-lane"]').first().locator('[data-slot="target-model-group"]').first()
+  const savedGroup = page
+    .locator('[data-slot="target-lane"]')
+    .first()
+    .locator('[data-slot="target-model-group"]')
+    .first()
   await expect(savedGroup).toContainText('Context 1.05M')
   await expect(savedGroup).toContainText('Image')
   await expect(savedGroup).toContainText('PDF')
@@ -2585,20 +2589,17 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
     name: 'Gemini 4 Neon',
     available: true,
     route_purposes: ['inference'],
-    specification: {
-      modalities: { input: ['text'], output: ['text'] },
-      reasoning_efforts: ['low', 'medium', 'high'],
-    },
+    specification: { modalities: { input: ['text'], output: ['text'] }, reasoning_efforts: ['low', 'medium', 'high'] },
   }
 
   let savedPayload:
-    | { targets?: Array<{ provider_id: string; model?: string; first_token_timeout_ms?: number; config_mode?: string }> }
+    | {
+        targets?: Array<{ provider_id: string; model?: string; first_token_timeout_ms?: number; config_mode?: string }>
+      }
     | undefined
   let regenPayload: Record<string, unknown> | undefined
   await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
-  await page.route('**/api/v1/providers/*/models', (route) =>
-    route.fulfill({ json: { data: { models: [summary] } } }),
-  )
+  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [summary] } } }))
   await page.route('**/api/v1/providers/*/model?*', (route) =>
     route.fulfill({
       json: {
@@ -2649,12 +2650,9 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
   const groupSheet = page.locator('[data-slot="group-config-sheet"]')
   await expect(groupSheet).toBeVisible()
   await groupSheet.getByRole('button', { name: 'Regenerate group map', exact: true }).click()
-  await expect.poll(() => regenPayload).toEqual({
-    enabled: true,
-    priority: 20,
-    model: 'gemini-4-neon',
-    include_custom: false,
-  })
+  await expect
+    .poll(() => regenPayload)
+    .toEqual({ enabled: true, priority: 20, model: 'gemini-4-neon', include_custom: false })
 
   await groupSheet.getByLabel('First token timeout').fill('180')
   await groupSheet.getByRole('button', { name: 'Apply to group', exact: true }).click()

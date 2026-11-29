@@ -106,10 +106,7 @@ const compatBasis = $derived(affectedMembers.length > 0 ? affectedMembers : memb
 const membersLoading = $derived(members.some((member) => member.loading))
 
 const memberContexts = $derived(
-  compatBasis.map((member) => ({
-    label: providerLabel(member),
-    context: thinkingContextFor(member),
-  })),
+  compatBasis.map((member) => ({ label: providerLabel(member), context: thinkingContextFor(member) })),
 )
 
 const effortSupport = $derived(commonGroupEffortSupport(memberContexts))
@@ -239,7 +236,9 @@ function handleApply(): void {
     closeLabel={m.common_close()}>
     <Sheet.Header class="border-b pr-12">
       <div class="flex flex-wrap items-center gap-2">
-        <Sheet.Title class="wrap-anywhere">{m.model_editor_group_config_title({ model: modelDisplayName })}</Sheet.Title>
+        <Sheet.Title class="wrap-anywhere">
+          {m.model_editor_group_config_title({ model: modelDisplayName })}
+        </Sheet.Title>
       </div>
       {#if showTechnicalModelId}
         <p class="truncate font-technical text-xs text-muted-foreground">{model}</p>
@@ -255,7 +254,9 @@ function handleApply(): void {
         <span>{m.model_editor_group_shared_count({ count: sharedMembers.length })}</span>
         {#if customMembers.length > 0}
           <span aria-hidden="true">·</span>
-          <span class="font-medium text-warning">{m.model_editor_group_custom_count({ count: customMembers.length })}</span>
+          <span class="font-medium text-warning">
+            {m.model_editor_group_custom_count({ count: customMembers.length })}
+          </span>
         {/if}
       </div>
     </Sheet.Header>

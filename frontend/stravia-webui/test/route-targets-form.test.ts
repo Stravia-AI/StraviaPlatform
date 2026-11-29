@@ -390,12 +390,7 @@ describe('route targets form', () => {
     expect(targets.map((target) => target.configMode)).toEqual(['shared', 'shared', 'shared', 'shared'])
     expect(targets[2].firstTokenTimeoutSeconds).toBe(240)
 
-    const added = createRouteTarget(targets, {
-      providerId: 'p5',
-      model: 'gemini-4-neon',
-      enabled: true,
-      priority: 10,
-    })
+    const added = createRouteTarget(targets, { providerId: 'p5', model: 'gemini-4-neon', enabled: true, priority: 10 })
     expect(inheritGroupConfigForNewTarget(targets, added, { enabled: true, priority: 10 })).toBe(true)
     expect(added.firstTokenTimeoutSeconds).toBe(240)
     expect(added.configMode).toBe('shared')
@@ -501,10 +496,7 @@ describe('route targets form', () => {
         label: 'Account A',
         context: { protocol: 'anthropic-messages', reasoningEfforts: ['low', 'medium', 'high', 'max'] },
       },
-      {
-        label: 'Account B',
-        context: { protocol: 'anthropic-messages', reasoningEfforts: ['low', 'medium', 'high'] },
-      },
+      { label: 'Account B', context: { protocol: 'anthropic-messages', reasoningEfforts: ['low', 'medium', 'high'] } },
     ]
     const support = commonGroupEffortSupport(members)
     expect(support.common).toEqual(['low', 'medium', 'high'])

@@ -169,7 +169,11 @@ impl ModelTurnRegistration {
             .register_model_turn(&self.atomic_state, &self.model_turn_id, provider_id, *state)
             .await?;
         *state = Some(cursor.index);
-        Ok((cursor.index, cursor.mixed_providers, cursor.lineage_branched))
+        Ok((
+            cursor.index,
+            cursor.mixed_providers,
+            cursor.lineage_branched,
+        ))
     }
 }
 
@@ -2053,8 +2057,14 @@ mod tests {
             )
             .await?;
         let first = ModelTurnRegistration::new("first".into(), second_context.clone());
-        assert_eq!(first.register(&store, "provider-a").await?, (0, false, false));
-        assert_eq!(first.register(&store, "provider-b").await?, (0, true, false));
+        assert_eq!(
+            first.register(&store, "provider-a").await?,
+            (0, false, false)
+        );
+        assert_eq!(
+            first.register(&store, "provider-b").await?,
+            (0, true, false)
+        );
         let next = ModelTurnRegistration::new("next".into(), second_context.clone());
         assert_eq!(next.register(&store, "provider-a").await?, (1, true, false));
         let recreated_next = ModelTurnRegistration::new("next".into(), second_context);

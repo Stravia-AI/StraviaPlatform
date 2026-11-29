@@ -113,10 +113,7 @@ interface Props {
 
 type BillingMode = 'none' | 'per_call' | 'per_token'
 
-type ActiveDrag =
-  | { kind: 'target'; key: string }
-  | { kind: 'group'; keys: string[]; model: string }
-  | null
+type ActiveDrag = { kind: 'target'; key: string } | { kind: 'group'; keys: string[]; model: string } | null
 
 interface GroupSheetState {
   open: boolean
@@ -186,19 +183,9 @@ let targetEditorIsNew = $state(false)
 let targetEditorInitiallyEnabled = $state(false)
 let targetEditorClosing = false
 
-let groupSheet = $state<GroupSheetState>({
-  open: false,
-  sessionId: 0,
-  scope: { enabled: false },
-  model: '',
-})
+let groupSheet = $state<GroupSheetState>({ open: false, sessionId: 0, scope: { enabled: false }, model: '' })
 
-let batchAddSheet = $state<BatchAddSheetState>({
-  open: false,
-  sessionId: 0,
-  scope: { enabled: false },
-  model: '',
-})
+let batchAddSheet = $state<BatchAddSheetState>({ open: false, sessionId: 0, scope: { enabled: false }, model: '' })
 
 let activeDrag = $state<ActiveDrag>(null)
 let leaveConfirmOpen = $state(false)
@@ -439,7 +426,9 @@ async function selectModel(target: RouteTargetForm, modelId: string): Promise<vo
   target.thinkingLevelMap = []
   const summary = selectedSummary(target)
   target.modelName = summary?.name.trim() || null
-  const scope: RouteTargetGroupScope = target.enabled ? { enabled: true, priority: target.priority } : { enabled: false }
+  const scope: RouteTargetGroupScope = target.enabled
+    ? { enabled: true, priority: target.priority }
+    : { enabled: false }
   const peers = targets.filter((candidate) => candidate.key !== target.key)
   const inherited = target.configMode === 'shared' && inheritGroupConfigForNewTarget(peers, target, scope)
   if (!inherited || target.thinkingLevelMap.length === 0) {
@@ -672,13 +661,11 @@ const targetEditorGroupPeers = $derived.by(() => {
     ? { enabled: true, priority: edited.priority }
     : { enabled: false }
   const peers = targets.filter(
-    (candidate) => candidate.key !== edited.key && matchesScope(candidate, scope) && candidate.model.trim() === normalized,
+    (candidate) =>
+      candidate.key !== edited.key && matchesScope(candidate, scope) && candidate.model.trim() === normalized,
   )
   const sharedPeer = peers.find((candidate) => candidate.configMode === 'shared')
-  return {
-    count: peers.length + 1,
-    sharedPeerConfig: sharedPeer ? extractTargetGroupConfig(sharedPeer) : undefined,
-  }
+  return { count: peers.length + 1, sharedPeerConfig: sharedPeer ? extractTargetGroupConfig(sharedPeer) : undefined }
 })
 
 // Derived state for GroupConfigSheet
@@ -726,12 +713,7 @@ function openGroupConfig(scope: RouteTargetGroupScope, modelId: string): void {
   targetEditorOpen = false
   targetEditorTarget = undefined
   batchAddSheet.open = false
-  groupSheet = {
-    open: true,
-    sessionId: groupSheet.sessionId + 1,
-    scope,
-    model: modelId,
-  }
+  groupSheet = { open: true, sessionId: groupSheet.sessionId + 1, scope, model: modelId }
 }
 
 function openBatchAdd(scope: RouteTargetGroupScope, modelId: string): void {
@@ -739,18 +721,11 @@ function openBatchAdd(scope: RouteTargetGroupScope, modelId: string): void {
   targetEditorOpen = false
   targetEditorTarget = undefined
   groupSheet.open = false
-  batchAddSheet = {
-    open: true,
-    sessionId: batchAddSheet.sessionId + 1,
-    scope,
-    model: modelId,
-  }
+  batchAddSheet = { open: true, sessionId: batchAddSheet.sessionId + 1, scope, model: modelId }
 }
 
 function handleApplyGroupConfig(nextConfig: TargetGroupConfig, overwriteCustom: boolean): void {
-  const result = updateModelGroupConfig(targets, groupSheet.scope, groupSheet.model, nextConfig, {
-    overwriteCustom,
-  })
+  const result = updateModelGroupConfig(targets, groupSheet.scope, groupSheet.model, nextConfig, { overwriteCustom })
   groupSheet.open = false
   if (result.updatedCount > 0) {
     toast.success(m.model_editor_group_updated_toast({ count: result.updatedCount }))
@@ -1108,11 +1083,7 @@ function handleDisableGroup(group: RouteTargetModelGroup): void {
   }
 }
 
-function insertionLabel(
-  insertion: RouteTargetInsertion,
-  upperLayer: number | null,
-  lowerLayer: number | null,
-): string {
+function insertionLabel(insertion: RouteTargetInsertion, upperLayer: number | null, lowerLayer: number | null): string {
   if (insertion.position === 'top') return m.model_editor_insert_higher_priority()
   if (insertion.position === 'bottom') return m.model_editor_insert_lower_priority()
   if (upperLayer !== null && lowerLayer !== null) {
@@ -1427,7 +1398,8 @@ async function saveModel(): Promise<void> {
           {targetProviderLabel(target)}
         </span>
         {#if isCustom}
-          <span class="inline-flex shrink-0 items-center rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warning">
+          <span
+            class="inline-flex shrink-0 items-center rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warning">
             {m.model_editor_custom_badge()}
           </span>
         {/if}
@@ -1731,7 +1703,8 @@ async function saveModel(): Promise<void> {
                         : 'border-border',
                     ]}
                     aria-label={m.model_editor_layer_value({ index: laneIndex + 1 })}>
-                    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-2.5 py-1">
+                    <div
+                      class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-2.5 py-1">
                       <div class="flex min-w-0 items-center gap-2">
                         <span
                           class={[
@@ -1953,7 +1926,8 @@ async function saveModel(): Promise<void> {
                               {@const issueLabels = targetIssueLabels(target, summary)}
                               {@const modelIdentity = targetModelIdentity(target, summary)}
                               {@const isCustom = target.configMode === 'custom'}
-                              {@const hasError = mismatch || Boolean(status?.credential_invalid) || issueLabels.length > 0}
+                              {@const hasError =
+                                mismatch || Boolean(status?.credential_invalid) || issueLabels.length > 0}
                               {@const timeoutDiffHint =
                                 isCustom &&
                                 target.firstTokenTimeoutSeconds !== group.sharedConfig.firstTokenTimeoutSeconds
@@ -2136,12 +2110,14 @@ async function saveModel(): Promise<void> {
         purpose={form.purpose}
         providers={availableProviders}
         allProviders={providers}
-        otherEnabledTargetCount={targets.filter((candidate) => candidate.enabled && candidate.key !== targetEditorTarget?.key)
-          .length}
+        otherEnabledTargetCount={targets.filter(
+          (candidate) => candidate.enabled && candidate.key !== targetEditorTarget?.key,
+        ).length}
         groupMemberCount={targetEditorGroupPeers.count}
         sharedPeerConfig={targetEditorGroupPeers.sharedPeerConfig}
         providerLabel={targetProviderLabel}
-        modelDisplayName={(candidate: RouteTargetForm) => targetModelIdentity(candidate, selectedSummary(candidate)).label}
+        modelDisplayName={(candidate: RouteTargetForm) =>
+          targetModelIdentity(candidate, selectedSummary(candidate)).label}
         {selectedSummary}
         {modelCandidates}
         thinkingContextFor={targetThinkingContext}
@@ -2187,7 +2163,8 @@ async function saveModel(): Promise<void> {
         specification={activeGroupSummary?.specification}
         {savedRouteId}
         providerLabel={targetProviderLabel}
-        thinkingContextFor={(candidate: RouteTargetForm) => targetThinkingContext(candidate, selectedSummary(candidate))}
+        thinkingContextFor={(candidate: RouteTargetForm) =>
+          targetThinkingContext(candidate, selectedSummary(candidate))}
         onClose={() => (groupSheet.open = false)}
         onApply={handleApplyGroupConfig}
         onInspectMember={(member: RouteTargetForm) => editTarget(member)}

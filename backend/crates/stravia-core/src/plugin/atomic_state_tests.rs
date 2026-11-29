@@ -1966,7 +1966,12 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
         )
         .await?;
     let branched_turn = store
-        .register_model_turn(&second_branch_context, "second-branch-turn", &provider_a, None)
+        .register_model_turn(
+            &second_branch_context,
+            "second-branch-turn",
+            &provider_a,
+            None,
+        )
         .await?;
     assert_eq!(
         (

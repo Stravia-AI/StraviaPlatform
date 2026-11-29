@@ -1007,7 +1007,11 @@ async fn soft_lineage_recovers_conversation_and_atomic_checkpoint_without_forgin
         .await
         .unwrap();
     assert_eq!(
-        (t1_reg.index, t1_reg.mixed_providers, t1_reg.lineage_branched),
+        (
+            t1_reg.index,
+            t1_reg.mixed_providers,
+            t1_reg.lineage_branched
+        ),
         (0, false, false)
     );
 
@@ -1051,7 +1055,11 @@ async fn soft_lineage_recovers_conversation_and_atomic_checkpoint_without_forgin
         .await
         .unwrap();
     assert_eq!(
-        (t2_reg.index, t2_reg.mixed_providers, t2_reg.lineage_branched),
+        (
+            t2_reg.index,
+            t2_reg.mixed_providers,
+            t2_reg.lineage_branched
+        ),
         (1, false, false)
     );
 
