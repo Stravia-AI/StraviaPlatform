@@ -327,7 +327,7 @@ function handleToggleEnabled(
           </div>
         {:else if summary}
           <div class="flex flex-wrap items-center gap-2 border-t pt-4">
-            <ModelSpecification specification={summary.specification} />
+            <ModelSpecification specification={summary.specification ?? {}} />
             <ModelDetailsDialog
               providerId={target.providerId}
               modelId={target.model ?? ''}

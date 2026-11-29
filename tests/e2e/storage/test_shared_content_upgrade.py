@@ -197,6 +197,59 @@ def gemini_content_parts(body: dict[str, Any]) -> list[dict[str, Any]]:
     return contents
 
 
+def _is_empty_thought_signature_carrier(part: dict[str, Any]) -> bool:
+    return (
+        set(part) == {"text", "thought", "thoughtSignature"}
+        and part["text"] == ""
+        and part["thought"] is True
+        and isinstance(part["thoughtSignature"], str)
+    )
+
+
+def _is_unsigned_non_thought_text(part: dict[str, Any]) -> bool:
+    return (
+        isinstance(part.get("text"), str)
+        and part.get("thought") is not True
+        and "thoughtSignature" not in part
+    )
+
+
+def expected_gemini_content_parts(body: dict[str, Any]) -> list[dict[str, Any]]:
+    """将录制于连续 model 合并之前的旧 fixture 期望投影到当前 Gemini wire 形态。
+
+    编码器会把同一轮连续的 `role: model` 合并为单个 content，并将紧随无签名正文之后的
+    空文本 thoughtSignature 载体吸附回前一条正文 part；对实际请求 `actual` 不做此合并，
+    以确保实际输出严格满足新 wire 契约。
+    """
+    merged: list[dict[str, Any]] = []
+    for content in gemini_content_parts(body):
+        if (
+            merged
+            and set(content) == {"role", "parts"}
+            and set(merged[-1]) == {"role", "parts"}
+            and content["role"] == "model"
+            and merged[-1]["role"] == "model"
+        ):
+            merged[-1]["parts"].extend(dict(part) for part in content["parts"])
+        elif content.get("role") == "model":
+            merged.append({**content, "parts": [dict(part) for part in content.get("parts", [])]})
+        else:
+            merged.append(content)
+
+    for content in merged:
+        if content.get("role") != "model":
+            continue
+        parts = content.get("parts", [])
+        index = 1
+        while index < len(parts):
+            if _is_empty_thought_signature_carrier(parts[index]) and _is_unsigned_non_thought_text(parts[index - 1]):
+                parts[index - 1]["thoughtSignature"] = parts[index]["thoughtSignature"]
+                del parts[index]
+            else:
+                index += 1
+    return merged
+
+
 def assert_turn_content_and_markers(env: dict[str, Any], fixture: dict[str, Any]) -> None:
     """Turn 内容与 Marker 回放：保留旧上游请求的内容、签名和顺序。"""
     expectations = fixture["expectations"]
@@ -208,7 +261,7 @@ def assert_turn_content_and_markers(env: dict[str, Any], fixture: dict[str, Any]
             assert {k: v for k, v in actual.items() if k != "contents"} == {
                 k: v for k, v in expected.items() if k != "contents"
             }
-            assert gemini_content_parts(actual) == gemini_content_parts(expected), scenario
+            assert gemini_content_parts(actual) == expected_gemini_content_parts(expected), scenario
             gemini = json.dumps(actual)
         else:
             assert actual == expected, scenario

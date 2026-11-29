@@ -6,12 +6,12 @@ import type { ModelSpecification } from '#lib/types.js'
 import ModalityIcons from '#lib/components/modality-icons.svelte'
 
 interface Props {
-  specification: ModelSpecification
+  specification?: ModelSpecification | null
   density?: 'compact' | 'target' | 'detail'
 }
 let { specification, density = 'compact' }: Props = $props()
-const context = $derived(specification.limit?.context)
-const efforts = $derived(specification.reasoning_efforts ?? [])
+const context = $derived(specification?.limit?.context)
+const efforts = $derived(specification?.reasoning_efforts ?? [])
 </script>
 
 {#if density === 'detail'}
@@ -33,11 +33,11 @@ const efforts = $derived(specification.reasoning_efforts ?? [])
       </div>
       <div>
         <dt class="text-xs text-muted-foreground">{m.model_specification_input_modalities()}</dt>
-        <dd class="mt-1 text-sm"><ModalityIcons values={specification.modalities?.input} /></dd>
+        <dd class="mt-1 text-sm"><ModalityIcons values={specification?.modalities?.input} /></dd>
       </div>
       <div>
         <dt class="text-xs text-muted-foreground">{m.model_specification_output_modalities()}</dt>
-        <dd class="mt-1 text-sm"><ModalityIcons values={specification.modalities?.output} /></dd>
+        <dd class="mt-1 text-sm"><ModalityIcons values={specification?.modalities?.output} /></dd>
       </div>
     </dl>
   </section>
@@ -52,11 +52,11 @@ const efforts = $derived(specification.reasoning_efforts ?? [])
     </span>
     <span class="inline-flex items-center gap-1">
       <span class="text-muted-foreground">{m.model_specification_input()}</span>
-      <ModalityIcons values={specification.modalities?.input} />
+      <ModalityIcons values={specification?.modalities?.input} />
     </span>
     <span class="inline-flex items-center gap-1">
       <span class="text-muted-foreground">{m.model_specification_output()}</span>
-      <ModalityIcons values={specification.modalities?.output} />
+      <ModalityIcons values={specification?.modalities?.output} />
     </span>
     {#if density !== 'target'}
       <span class="break-words">

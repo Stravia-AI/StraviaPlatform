@@ -1795,7 +1795,9 @@ async function saveModel(): Promise<void> {
                                   </span>
                                 {/if}
                                 {#if groupSummary}
-                                  <ModelSpecification specification={groupSummary.specification} density="target" />
+                                  <ModelSpecification
+                                    specification={groupSummary.specification ?? {}}
+                                    density="target" />
                                 {/if}
                                 {#if !showGroupMetaRow}
                                   <button
