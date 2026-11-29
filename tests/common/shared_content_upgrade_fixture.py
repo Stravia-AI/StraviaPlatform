@@ -144,6 +144,49 @@ def insert_sqlite(path: Path, fixture: dict[str, Any], now_ms: int) -> None:
             )
 
 
+def advance_postgres_serial_sequences(connection: Any) -> None:
+    """把当前 schema 下所有由列拥有的 SERIAL / IDENTITY 序列推进到 MAX(col) + 1。
+
+    直接查 ``pg_catalog`` 的依赖关系，避免把 ``pg_get_serial_sequence`` 放进
+    ``information_schema.columns`` 的 ``WHERE`` 条件：PostgreSQL 优化器可能先于
+    ``table_schema = current_schema()`` 求值该谓词，对 ``information_schema`` 等
+    其他 schema 的表名按当前 ``search_path`` 解析而触发 ``UndefinedTable``。
+    """
+    from psycopg import sql
+
+    serials = connection.execute(
+        "SELECT cn.nspname, c.relname, a.attname, format('%I.%I', sn.nspname, s.relname) "
+        "FROM pg_catalog.pg_class s "
+        "JOIN pg_catalog.pg_namespace sn ON sn.oid = s.relnamespace "
+        "JOIN pg_catalog.pg_depend d "
+        "  ON d.classid = 'pg_catalog.pg_class'::regclass "
+        " AND d.objid = s.oid "
+        " AND d.refclassid = 'pg_catalog.pg_class'::regclass "
+        " AND d.deptype IN ('a', 'i') "
+        "JOIN pg_catalog.pg_class c ON c.oid = d.refobjid "
+        "JOIN pg_catalog.pg_namespace cn ON cn.oid = c.relnamespace "
+        "JOIN pg_catalog.pg_attribute a "
+        "  ON a.attrelid = c.oid "
+        " AND a.attnum = d.refobjsubid "
+        " AND NOT a.attisdropped "
+        "WHERE s.relkind = 'S' "
+        "  AND c.relkind IN ('r', 'p') "
+        "  AND cn.nspname = current_schema() "
+        "ORDER BY c.relname, a.attname"
+    ).fetchall()
+    for schema, table, column, sequence in serials:
+        connection.execute(
+            sql.SQL(
+                "SELECT setval(%s::regclass, GREATEST(COALESCE((SELECT MAX({}) FROM {}.{}), 0), 0) + 1, false)"
+            ).format(
+                sql.Identifier(column),
+                sql.Identifier(schema),
+                sql.Identifier(table),
+            ),
+            (sequence,),
+        )
+
+
 def insert_postgres(dsn: str, fixture: dict[str, Any], now_ms: int) -> None:
     import psycopg
 
@@ -176,14 +219,4 @@ def insert_postgres(dsn: str, fixture: dict[str, Any], now_ms: int) -> None:
         connection.execute("SELECT setval('observation_event_sequence', (SELECT MAX(sequence) FROM observation_events))")
         # 同理：显式写入的自增主键（如 turn_scopes.id）也要把序列推到最大值之后，
         # 否则服务端升级时为新主体创建作用域会撞上已有主键。
-        serials = connection.execute(
-            "SELECT table_name, column_name FROM information_schema.columns "
-            "WHERE table_schema = current_schema() "
-            "AND pg_get_serial_sequence(quote_ident(table_name), column_name) IS NOT NULL"
-        ).fetchall()
-        for table, column in serials:
-            connection.execute(
-                f"SELECT setval(pg_get_serial_sequence(%s, %s), "
-                f"COALESCE((SELECT MAX({column}) FROM {table}), 0) + 1, false)",
-                (table, column),
-            )
+        advance_postgres_serial_sequences(connection)

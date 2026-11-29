@@ -33,7 +33,8 @@ from typing import Any
 import zstandard
 
 from tests.common.shared_content_upgrade_fixture import (
-    SETTINGS_KEYS, SQLITE_SINGLETON_TABLES, insert_postgres, insert_sqlite, load_fixture,
+    SETTINGS_KEYS, SQLITE_SINGLETON_TABLES, advance_postgres_serial_sequences, insert_postgres, insert_sqlite,
+    load_fixture,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -380,12 +381,7 @@ class PostgresSink:
 
     def finish(self) -> None:
         self.connection.execute("SELECT setval('observation_event_sequence', (SELECT MAX(sequence) FROM observation_events))")
-        for table, column in self.connection.execute(
-                "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = current_schema() "
-                "AND pg_get_serial_sequence(quote_ident(table_name), column_name) IS NOT NULL").fetchall():
-            self.connection.execute(
-                "SELECT setval(pg_get_serial_sequence(%s, %s), COALESCE((SELECT MAX(" + column + ") FROM " + table + "), 0) + 1, false)",
-                (table, column))
+        advance_postgres_serial_sequences(self.connection)
         self.connection.commit()
         self.connection.execute("ANALYZE")
         self.connection.commit()

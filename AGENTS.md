@@ -31,10 +31,10 @@ Stravia 是本地运行、可自托管的 Agent 基础设施（模型接入、�
 | 前端 UI 设计、实现、评审 | 根目录 `DESIGN.md` 全文 |
 | 修改已有设计 | `docs/design/` 下相关文档 |
 | 工具链或工作流 | `rust-toolchain.toml`、根 `package.json`、`uv.lock`、`Taskfile.yml`；版本号以它们为准，不复制到本文件 |
+| CI / Release Actions | 运行在 Forgejo `https://git.stravia.cn`（仓库 `Stravia/StraviaPlatform`，工作流见 `.github/workflows/`）；GitHub `Stravia-AI/StraviaPlatform` 仅作镜像与 Release / GHCR 发布，工作流在 `github.com` 上自动跳过 |
 | Linux 上执行 Windows E2E、交叉编译或 KVM 黄金镜像 | `docs/ci/windows-testing-without-windows.md` |
-| 数据库 schema、migration、升级钩子或启动数据转换 | 修改或评审前必须读取 [migration-startup skill](.agents/skills/migration-startup/SKILL.md)；schema 变更另见下方「数据库变更」 |
-| 专属 Vendor 插件对齐官方 CLI、隔离抓包或更新 egress shape | 修改或抓包前必须读取 [vendor-cli-alignment skill](.agents/skills/vendor-cli-alignment/SKILL.md) 与 `docs/design/vendor-plugins.md` |
-| 版本发布、Beta 版本号决策或 GitHub Release 核对 | 发布前必须读取 [releasing skill](.agents/skills/releasing/SKILL.md) 与 `docs/releasing.md` |
+| 专属 Vendor 插件与宿主网络边界 | `docs/design/vendor-plugins.md` |
+| 版本发布、签名密钥与更新清单 | `docs/releasing.md` |
 
 ## 约定
 
