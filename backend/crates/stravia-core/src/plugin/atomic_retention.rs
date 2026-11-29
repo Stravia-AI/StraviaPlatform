@@ -230,6 +230,7 @@ impl PluginStore {
                     let lineage = (principal, admission);
                     data.atomic_lineage_boundary_heads.remove(&lineage);
                     data.atomic_lineage_cursors.remove(&lineage);
+                    data.atomic_lineage_branched.remove(&lineage);
                     data.atomic_lineage_epochs.remove(&lineage);
                     deleted += u64::from(data.atomic_lineages.remove(&lineage).is_some());
                 }

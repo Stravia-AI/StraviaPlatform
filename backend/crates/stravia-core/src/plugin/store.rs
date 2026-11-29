@@ -70,6 +70,7 @@ struct MemoryPluginData {
     boundary_fact_candidates: BoundaryFactCandidates,
     atomic_lineage_boundary_heads: HashMap<(String, String), String>,
     atomic_lineage_cursors: HashMap<(String, String), ModelTurnCursor>,
+    atomic_lineage_branched: HashMap<(String, String), bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +80,8 @@ pub(crate) struct ModelTurnCursor {
     pub(crate) index: u64,
     first_provider_id: String,
     pub(crate) mixed_providers: bool,
+    #[serde(skip)]
+    pub(crate) lineage_branched: bool,
 }
 
 impl ModelTurnCursor {
@@ -99,6 +102,7 @@ impl ModelTurnCursor {
                     index: 0,
                     first_provider_id: provider_id.to_owned(),
                     mixed_providers: false,
+                    lineage_branched: false,
                 },
                 true,
             ));
@@ -135,6 +139,7 @@ struct MemoryAtomicCheckpoint {
     created_at_ms: i64,
     boundary_head: Option<String>,
     model_turn_cursor: Option<ModelTurnCursor>,
+    fork_count: i64,
     cells: Vec<((String, String, String), AtomicStateSnapshot)>,
 }
 
@@ -557,8 +562,21 @@ async fn mirror_memory_atomic(
         }
     }
     if create_lineage {
-        let inserted = sqlx::query("INSERT INTO vendor_atomic_lineages(principal,admission_id,created_at_ms,history_epoch,model_turn_cursor) VALUES($1,$2,$3,$4,(SELECT model_turn_cursor FROM vendor_atomic_checkpoints WHERE principal=$1 AND checkpoint_id=$5)) ON CONFLICT DO NOTHING")
-            .bind(principal).bind(admission).bind(created_at).bind(history_epoch).bind(parent.map(|p| p.0)).execute(&mut *tx).await.map_err(storage_error)?.rows_affected();
+        let branched = if let Some((parent, _, _)) = parent {
+            let fork_count: Option<i64> = sqlx::query_scalar(
+                "UPDATE vendor_atomic_checkpoints SET fork_count=fork_count+1 WHERE principal=$1 AND checkpoint_id=$2 RETURNING fork_count",
+            )
+            .bind(principal)
+            .bind(parent)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+            fork_count.ok_or(PluginStorageError::StaleOperation)? > 1
+        } else {
+            false
+        };
+        let inserted = sqlx::query("INSERT INTO vendor_atomic_lineages(principal,admission_id,created_at_ms,history_epoch,model_turn_cursor,branched) VALUES($1,$2,$3,$4,(SELECT model_turn_cursor FROM vendor_atomic_checkpoints WHERE principal=$1 AND checkpoint_id=$5),$6) ON CONFLICT DO NOTHING")
+            .bind(principal).bind(admission).bind(created_at).bind(history_epoch).bind(parent.map(|p| p.0)).bind(branched).execute(&mut *tx).await.map_err(storage_error)?.rows_affected();
         if inserted != 1 {
             return Err(PluginStorageError::StaleOperation);
         }
@@ -778,11 +796,12 @@ impl PluginStore {
                 if $pg {
                     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('lineage:' || $1),hashtext($2))").bind(principal).bind(&admission).execute(&mut *tx).await.map_err(storage_error)?;
                 }
-                let row: Option<(Option<String>,)> = sqlx::query_as("SELECT g.model_turn_cursor FROM vendor_atomic_lineages g JOIN vendor_atomic_leases l ON l.principal=g.principal AND l.admission_id=g.admission_id WHERE g.principal=$1 AND g.admission_id=$2 AND g.history_epoch=$3 AND l.lease_id=$4 AND l.expires_at_ms>$5")
+                let row: Option<(Option<String>, bool)> = sqlx::query_as("SELECT g.model_turn_cursor, g.branched FROM vendor_atomic_lineages g JOIN vendor_atomic_leases l ON l.principal=g.principal AND l.admission_id=g.admission_id WHERE g.principal=$1 AND g.admission_id=$2 AND g.history_epoch=$3 AND l.lease_id=$4 AND l.expires_at_ms>$5")
                     .bind(principal).bind(&admission).bind(epoch).bind(&lease).bind(chrono::Utc::now().timestamp_millis()).fetch_optional(&mut *tx).await.map_err(storage_error)?;
-                let encoded = row.ok_or(PluginStorageError::StaleOperation)?.0;
+                let (encoded, branched) = row.ok_or(PluginStorageError::StaleOperation)?;
                 let previous: Option<ModelTurnCursor> = encoded.as_deref().map(serde_json::from_str).transpose().map_err(|_| PluginStorageError::Storage)?;
                 let (mut cursor, changed) = ModelTurnCursor::register(previous, model_turn_id, provider_id, registered_index)?;
+                cursor.lineage_branched = branched;
                 let expected: Option<&ModelTurnCursor> = $expected;
                 if expected.is_some_and(|value| value != &cursor) {
                     return Err(PluginStorageError::Storage);
@@ -833,6 +852,11 @@ impl PluginStore {
                     provider_id,
                     registered_index,
                 )?;
+                cursor.lineage_branched = data
+                    .atomic_lineage_branched
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(false);
                 let pool = store
                     .history_pool
                     .read()
@@ -1972,16 +1996,20 @@ impl PluginStore {
                 if exists.is_none() {
                     let mut boundary_head: Option<String> = None;
                     let mut model_turn_cursor: Option<String> = None;
+                    let mut branched = false;
                     if let Some(parent) = parent_checkpoint {
-                        let found: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-                            "SELECT boundary_head, model_turn_cursor FROM vendor_atomic_checkpoints WHERE principal=$1 AND checkpoint_id=$2",
+                        let found: Option<(Option<String>, Option<String>, i64)> = sqlx::query_as(
+                            "UPDATE vendor_atomic_checkpoints SET fork_count=fork_count+1 WHERE principal=$1 AND checkpoint_id=$2 RETURNING boundary_head, model_turn_cursor, fork_count",
                         )
                         .bind(principal)
                         .bind(parent)
                         .fetch_optional(&mut *tx)
                         .await?;
-                        (boundary_head, model_turn_cursor) =
+                        let (head, cursor, fork_count) =
                             found.ok_or(PluginStorageError::StaleOperation)?;
+                        boundary_head = head;
+                        model_turn_cursor = cursor;
+                        branched = fork_count > 1;
                         sqlx::query(
                             "INSERT INTO vendor_atomic_cells(vendor_id,provider_id,principal,admission_id,cell_key,revision,payload,journal_head) SELECT vendor_id,provider_id,principal,$3,cell_key,revision,payload,journal_head FROM vendor_atomic_checkpoint_cells WHERE principal=$1 AND checkpoint_id=$2",
                         )
@@ -1992,7 +2020,7 @@ impl PluginStore {
                         .await?;
                     }
                     sqlx::query(
-                        "INSERT INTO vendor_atomic_lineages(principal,admission_id,created_at_ms,history_epoch,boundary_head,model_turn_cursor) VALUES($1,$2,$3,$4,$5,$6)",
+                        "INSERT INTO vendor_atomic_lineages(principal,admission_id,created_at_ms,history_epoch,boundary_head,model_turn_cursor,branched) VALUES($1,$2,$3,$4,$5,$6,$7)",
                     )
                     .bind(principal)
                     .bind(admission_id)
@@ -2000,6 +2028,7 @@ impl PluginStore {
                     .bind(current_epoch)
                     .bind(boundary_head)
                     .bind(model_turn_cursor)
+                    .bind(branched)
                     .execute(&mut *tx)
                     .await?;
                 } else {
@@ -2083,13 +2112,17 @@ impl PluginStore {
                 if exists.is_none() {
                     let mut boundary_head: Option<String> = None;
                     let mut model_turn_cursor: Option<String> = None;
+                    let mut branched = false;
                     if let Some(parent) = parent_checkpoint {
-                        let found: Option<(Option<String>, Option<String>)> = sqlx::query_as("SELECT boundary_head, model_turn_cursor FROM vendor_atomic_checkpoints WHERE principal=$1 AND checkpoint_id=$2").bind(principal).bind(parent).fetch_optional(&mut *tx).await.map_err(storage_error)?;
-                        (boundary_head, model_turn_cursor) = found.ok_or(PluginStorageError::StaleOperation)?;
+                        let found: Option<(Option<String>, Option<String>, i64)> = sqlx::query_as("UPDATE vendor_atomic_checkpoints SET fork_count=fork_count+1 WHERE principal=$1 AND checkpoint_id=$2 RETURNING boundary_head, model_turn_cursor, fork_count").bind(principal).bind(parent).fetch_optional(&mut *tx).await.map_err(storage_error)?;
+                        let (head, cursor, fork_count) = found.ok_or(PluginStorageError::StaleOperation)?;
+                        boundary_head = head;
+                        model_turn_cursor = cursor;
+                        branched = fork_count > 1;
                         sqlx::query("INSERT INTO vendor_atomic_cells(vendor_id,provider_id,principal,admission_id,cell_key,revision,payload,journal_head) SELECT vendor_id,provider_id,principal,$3,cell_key,revision,payload,journal_head FROM vendor_atomic_checkpoint_cells WHERE principal=$1 AND checkpoint_id=$2")
                             .bind(principal).bind(parent).bind(admission).execute(&mut *tx).await.map_err(storage_error)?;
                     }
-                    sqlx::query("INSERT INTO vendor_atomic_lineages(principal,admission_id,created_at_ms,history_epoch,boundary_head,model_turn_cursor) VALUES($1,$2,$3,$4,$5,$6)").bind(principal).bind(admission).bind(chrono::Utc::now().timestamp_millis()).bind(current_epoch).bind(boundary_head).bind(model_turn_cursor).execute(&mut *tx).await.map_err(storage_error)?;
+                    sqlx::query("INSERT INTO vendor_atomic_lineages(principal,admission_id,created_at_ms,history_epoch,boundary_head,model_turn_cursor,branched) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(principal).bind(admission).bind(chrono::Utc::now().timestamp_millis()).bind(current_epoch).bind(boundary_head).bind(model_turn_cursor).bind(branched).execute(&mut *tx).await.map_err(storage_error)?;
                 } else if expected_epoch.is_some() {
                     let lineage_epoch: i64 = sqlx::query_scalar("SELECT history_epoch FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2").bind(principal).bind(admission).fetch_one(&mut *tx).await.map_err(storage_error)?;
                     if lineage_epoch != current_epoch { return Err(PluginStorageError::StaleOperation); }
@@ -2130,15 +2163,26 @@ impl PluginStore {
                     })
                     .transpose()?;
                 let new_lineage = !data.atomic_lineages.contains_key(&lineage);
+                let mut incremented_parent: Option<(String, String)> = None;
                 if new_lineage {
+                    let mut branched = false;
                     if let Some(parent) = parent_checkpoint {
-                        let checkpoint = data
-                            .atomic_checkpoints
-                            .get(&(principal.to_owned(), parent.to_owned()))
-                            .ok_or(PluginStorageError::StaleOperation)?;
-                        let cells = checkpoint.cells.clone();
-                        let boundary_head = checkpoint.boundary_head.clone();
-                        let model_turn_cursor = checkpoint.model_turn_cursor.clone();
+                        let parent_key = (principal.to_owned(), parent.to_owned());
+                        let (cells, boundary_head, model_turn_cursor, fork_count) = {
+                            let checkpoint = data
+                                .atomic_checkpoints
+                                .get_mut(&parent_key)
+                                .ok_or(PluginStorageError::StaleOperation)?;
+                            checkpoint.fork_count = checkpoint.fork_count.saturating_add(1);
+                            (
+                                checkpoint.cells.clone(),
+                                checkpoint.boundary_head.clone(),
+                                checkpoint.model_turn_cursor.clone(),
+                                checkpoint.fork_count,
+                            )
+                        };
+                        incremented_parent = Some(parent_key);
+                        branched = fork_count > 1;
                         if let Some(cursor) = model_turn_cursor {
                             data.atomic_lineage_cursors.insert(lineage.clone(), cursor);
                         }
@@ -2167,6 +2211,8 @@ impl PluginStore {
                         .insert(lineage.clone(), chrono::Utc::now().timestamp_millis());
                     data.atomic_lineage_epochs
                         .insert(lineage.clone(), current_epoch);
+                    data.atomic_lineage_branched
+                        .insert(lineage.clone(), branched);
                 }
                 let lease_key = (principal.to_owned(), admission.to_owned(), lease.to_owned());
                 if data.atomic_leases.contains_key(&lease_key) {
@@ -2196,10 +2242,16 @@ impl PluginStore {
                 {
                     data.atomic_leases.remove(&lease_key);
                     if new_lineage {
+                        if let Some(parent_key) = incremented_parent
+                            && let Some(checkpoint) = data.atomic_checkpoints.get_mut(&parent_key)
+                        {
+                            checkpoint.fork_count = checkpoint.fork_count.saturating_sub(1);
+                        }
                         data.atomic_lineages.remove(&lineage);
                         data.atomic_lineage_epochs.remove(&lineage);
                         data.atomic_lineage_boundary_heads.remove(&lineage);
                         data.atomic_lineage_cursors.remove(&lineage);
+                        data.atomic_lineage_branched.remove(&lineage);
                         data.atomic_lineage_cells.remove(&lineage);
                         data.atomic_cells
                             .retain(|(_, _, p, a, _), _| p != principal || a != admission);
@@ -2298,6 +2350,7 @@ impl PluginStore {
                         created_at_ms: chrono::Utc::now().timestamp_millis(),
                         boundary_head,
                         model_turn_cursor,
+                        fork_count: 0,
                         cells,
                     },
                 );

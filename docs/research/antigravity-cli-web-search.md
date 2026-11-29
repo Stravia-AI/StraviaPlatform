@@ -110,7 +110,7 @@ objdump -d --start-address=0x94ee5a0 --stop-address=0x94ef740 antigravity
 ## 7. Stravia 完整搜索接入
 
 - [catalog.rs](../../backend/crates/stravia-vendor-antigravity/src/catalog.rs) 独立发现 `webSearchModelIds`，为真实搜索身份声明 `search`，不把搜索专用项加入推理清单。`antigravity_search` 扩展保存 `model_id` 与可选的原始 `api_provider`；同公开 ID 碰撞时保留唯一记录及原有推理 selector／档位表，搜索使用已保存的操作身份，不在执行时切换到目录首项。
-- [search.rs](../../backend/crates/stravia-vendor-antigravity/src/search.rs) 独立构造非流式搜索请求，不经过 Infer 白名单。复用 OAuth、project 和出站形态，按目录的 provider enum 选择已核验的工具对象。来源数量限制和输出语言通过搜索指令表达，域名通过 `site:` 提示；最终域名约束仍由宿主执行。
+- [search.rs](../../backend/crates/stravia-vendor-antigravity/src/search.rs) 独立构造非流式搜索请求，不经过 Infer 白名单。复用 OAuth、project 和出站形态，外层 envelope 按 CLI 1.5.19 隔离抓包对齐为 `project`、`request`、`model`、`userAgent: "antigravity"`、`requestType: "web_search"`（不携带 `requestId`），按目录的 provider enum 选择 `googleSearch` 或 `enterpriseWebSearch`。来源数量限制和输出语言通过搜索指令表达，域名通过 `site:` 提示；最终域名约束仍由宿主执行。
 - Adapter 只接受单个 `STOP` candidate，连接非 thought 文本，按原始 Part 的 UTF-8 字节半开区间插入 `[sc:<id>]`，对重复 URL／引用去重。缺 grounding、无来源、坏索引、非法字符边界、引用文本不匹配、空白摘要或非完整终态明确失败，不复制 CLI 的模糊文本查找 fallback，也不发布未验证摘要。用量复用 Gemini codec，缺失保持未知。
 - [宿主搜索适配](../../backend/crates/stravia-core/src/web_search/host.rs)仅解析精确 Google grounding 跳转 URL，复用执行成功时的 Vendor 代理快照、来源限额和同次去重，保留来源 ID 与引用。公网最终 URL 解析复用 [Fetch](../../backend/crates/stravia-web-access/src/fetch.rs) 的无正文重定向路径；直连校验全部 DNS 答案并固定连接，代理保留既有源站 DNS 信任语义。最终结果仍由完整报告 validator 执行公网 DNS 与允许域名校验。失败不忽略来源或发布原跳转 URL。
 - 更新宿主、重建并导入独立插件后重新同步模型，再将搜索模型绑定到 Route 并在 Web Search 选择外部 Route。已有绑定与开关不自动变化。不新增公开工具、WIT、配置字段或数据库 schema；实际账号资格、地域、额度和第三方 OAuth 条款风险保持不变。

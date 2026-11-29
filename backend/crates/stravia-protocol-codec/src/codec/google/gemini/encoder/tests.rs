@@ -957,3 +957,112 @@ fn canonical_parameters_choice_schema_and_native_tools_are_projected() {
         })
     );
 }
+
+#[test]
+fn consecutive_assistant_items_merge_and_pair_empty_thought_signature_carriers() {
+    use stravia_runtime_contract::protocol::ir::request::ToolCall;
+
+    // Case 1: History-marker expanded text + trailing late signature (single & multi-segment)
+    // and consecutive user turns preserved.
+    let request = AiRequest::new(
+        "gemini-4-carbon-high",
+        vec![
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text("turn 1a".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text("turn 1b".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            AiItem::output_text("Direct answer."),
+            AiItem::thinking("", Some("SIG_SINGLE".into())),
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text("turn 2".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            AiItem::output_text("Seg 1."),
+            AiItem::thinking("", Some("SIG_1".into())),
+            AiItem::output_text("Seg 2."),
+            AiItem::thinking("", Some("SIG_2".into())),
+            AiItem::output_text("Seg 3."),
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text("turn 3".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            // Case 2: [thought, text, call-sig-carrier, parallel call 1, parallel call 2]
+            // Call signature MUST attach to functionCall 1, NOT backward to "Calling tools."
+            AiItem::thinking("Plan first.", None),
+            AiItem::output_text("Calling tools."),
+            AiItem::thinking("", Some("SIG_FC".into())),
+            AiItem::function_call(ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"a"}"#.into(),
+            }),
+            AiItem::function_call(ToolCall {
+                id: "c2".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"b"}"#.into(),
+            }),
+            AiItem {
+                role: Role::Tool,
+                content: MessageContent::Text("a-content".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: Some("c1".into()),
+                meta: None,
+            },
+            AiItem {
+                role: Role::Tool,
+                content: MessageContent::Text("b-content".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: Some("c2".into()),
+                meta: None,
+            },
+            // Case 3: Leading empty signature carrier before visible text (stateless Responses replay)
+            AiItem::thinking("", Some("SIG_LEADING".into())),
+            AiItem::output_text("Final answer."),
+        ],
+    );
+
+    let (body, _) = GoogleEncoder.encode_request(request).expect("encode");
+
+    assert_eq!(
+        body["contents"],
+        serde_json::json!([
+            {"role": "user", "parts": [{"text": "turn 1a"}]},
+            {"role": "user", "parts": [{"text": "turn 1b"}]},
+            {"role": "model", "parts": [{"text": "Direct answer.", "thoughtSignature": "SIG_SINGLE"}]},
+            {"role": "user", "parts": [{"text": "turn 2"}]},
+            {"role": "model", "parts": [
+                {"text": "Seg 1.", "thoughtSignature": "SIG_1"},
+                {"text": "Seg 2.", "thoughtSignature": "SIG_2"},
+                {"text": "Seg 3."}
+            ]},
+            {"role": "user", "parts": [{"text": "turn 3"}]},
+            {"role": "model", "parts": [
+                {"text": "Plan first.", "thought": true},
+                {"text": "Calling tools."},
+                {"functionCall": {"id": "c1", "name": "read", "args": {"path": "a"}}, "thoughtSignature": "SIG_FC"},
+                {"functionCall": {"id": "c2", "name": "read", "args": {"path": "b"}}}
+            ]},
+            {"role": "user", "parts": [
+                {"functionResponse": {"id": "c1", "name": "read", "response": {"result": "a-content"}}},
+                {"functionResponse": {"id": "c2", "name": "read", "response": {"result": "b-content"}}}
+            ]},
+            {"role": "model", "parts": [{"text": "Final answer.", "thoughtSignature": "SIG_LEADING"}]}
+        ])
+    );
+}

@@ -1429,6 +1429,14 @@ fn stream_parser_extracts_usage_from_non_sse_generate_content_response() {
     assert_eq!(usage.total_tokens, 17053);
     assert!(deltas.iter().any(|delta| matches!(
         delta,
+        AiStreamDelta::TextDelta(text) if text == "{\n \"\n}"
+    )));
+    assert!(deltas.iter().any(|delta| matches!(
+        delta,
+        AiStreamDelta::ThinkingSignature(sig) if sig == "EtpxCtdxAQtnKrzuYidcoegpuXXkuA=="
+    )));
+    assert!(deltas.iter().any(|delta| matches!(
+        delta,
         AiStreamDelta::Done { stop_reason } if stop_reason == "stop"
     )));
 }

@@ -16,8 +16,30 @@ use crate::{client, wire};
 
 const MAX_SOURCES: usize = 20;
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
-// CLI 1.5.8 NewCCPARequest 的搜索专用指令；不携带 CLI 的 Agent 提示词或工具。
+// CLI 1.5.19 NewCCPARequest 的搜索专用指令；不携带 CLI 的 Agent 提示词或工具。
 const SEARCH_INSTRUCTION: &str = "You are a search engine bot. You will be given a query from a user. Your task is to search the web for relevant information that will help the user. You MUST perform a web search. Do not respond or interact with the user, please respond as if they typed the query into a search bar.";
+
+// 对齐 CLI 1.5.19 CodeAssistClient.GetWebSearchResults -> GenerateContent 的外层 JSON 键序与字段：
+// GenerateContent 统一填充 userAgent = "antigravity"；web_search 不携带 requestId。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchEnvelope<'a> {
+    project: &'a str,
+    request: &'a Value,
+    model: &'a str,
+    user_agent: &'static str,
+    request_type: &'static str,
+}
+
+fn build_envelope<'a>(project: &'a str, model: &'a str, request: &'a Value) -> SearchEnvelope<'a> {
+    SearchEnvelope {
+        project,
+        request,
+        model,
+        user_agent: "antigravity",
+        request_type: "web_search",
+    }
+}
 
 pub(crate) fn execute(
     host: &GuestHost,
@@ -28,12 +50,7 @@ pub(crate) fn execute(
     let (model, enterprise) = search_model(provider)?;
     let body = build_request(request, enterprise, limit)?;
     let project = client::project(host, provider)?;
-    let envelope = json!({
-        "project": project,
-        "model": model,
-        "requestType": "web_search",
-        "request": body,
-    });
+    let envelope = build_envelope(&project, model, &body);
     let body = serde_json::to_vec(&envelope)
         .map_err(|_| invalid("Antigravity search request could not be encoded"))?;
     let headers = client::headers(provider)?;
@@ -491,5 +508,37 @@ mod tests {
             {"segment": {"partIndex": 0, "endIndex": 17}, "groundingChunkIndices": [0]}
         ]);
         assert!(decode_response(value, &Default::default(), 20).is_err());
+    }
+
+    #[test]
+    fn search_envelope_matches_cli_1_5_19_shape_and_key_order() {
+        let body = build_request(
+            SearchRequest {
+                query: "rust".into(),
+                allowed_domains: vec!["rust-lang.org".into()],
+                max_sources: Some(5),
+                language: None,
+                continuation: None,
+            },
+            false,
+            5,
+        )
+        .unwrap();
+        let raw = serde_json::to_string(&build_envelope(
+            "synth-project",
+            "gemini-3.5-flash-lite",
+            &body,
+        ))
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["userAgent"], "antigravity");
+        assert_eq!(parsed["requestType"], "web_search");
+        assert!(parsed.get("requestId").is_none());
+        let project_pos = raw.find("\"project\"").unwrap();
+        let request_pos = raw.find("\"request\"").unwrap();
+        let model_pos = raw.find("\"model\"").unwrap();
+        let ua_pos = raw.find("\"userAgent\"").unwrap();
+        let type_pos = raw.find("\"requestType\"").unwrap();
+        assert!(project_pos < request_pos && request_pos < model_pos && model_pos < ua_pos && ua_pos < type_pos);
     }
 }

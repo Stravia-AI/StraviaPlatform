@@ -37,6 +37,11 @@ impl GoogleResponseParser {
                         if is_thought {
                             items
                                 .push(AiItem::thinking(text, thought_signature.map(str::to_owned)));
+                        } else if let Some(signature) = thought_signature {
+                            if !text.is_empty() {
+                                items.push(AiItem::output_text(text));
+                            }
+                            items.push(AiItem::thinking(String::new(), Some(signature.to_owned())));
                         } else {
                             items.push(AiItem::output_text(text));
                         }
@@ -445,7 +450,7 @@ fn parse_gemini_chunk(
                     if text.is_empty() && thought_signature.is_none() {
                         continue;
                     }
-                    if thought.unwrap_or(false) || thought_signature.is_some() {
+                    if thought.unwrap_or(false) {
                         cursor.begin(NativeStreamKind::Thinking, deltas);
                         if !text.is_empty() {
                             cursor.text.push_str(text);
@@ -457,6 +462,16 @@ fn parse_gemini_chunk(
                             deltas.push(AiStreamDelta::ThinkingSignature(signature.clone()));
                             cursor.close_text(deltas, Some(signature.clone()));
                         }
+                    } else if let Some(signature) = thought_signature {
+                        if !text.is_empty() {
+                            cursor.begin(NativeStreamKind::Text, deltas);
+                            cursor.text.push_str(text);
+                            deltas.push(AiStreamDelta::TextDelta(text.clone()));
+                        }
+                        cursor.begin(NativeStreamKind::Thinking, deltas);
+                        deltas.push(AiStreamDelta::ThinkingDelta(String::new()));
+                        deltas.push(AiStreamDelta::ThinkingSignature(signature.clone()));
+                        cursor.close_text(deltas, Some(signature.clone()));
                     } else if !text.is_empty() {
                         cursor.begin(NativeStreamKind::Text, deltas);
                         cursor.text.push_str(text);
@@ -971,7 +986,7 @@ fn google_parts_from_response(resp: &AiResponse) -> Vec<Value> {
             parts.push(raw.clone());
         }
     }
-    super::encoder::pair_call_signatures(&mut parts);
+    super::encoder::pair_thought_signatures(&mut parts);
     parts
 }
 
@@ -1084,11 +1099,7 @@ fn canonical_text_part(part: &Value) -> Option<(&str, bool, Option<&str>)> {
         Some(Value::String(signature)) => Some(signature.as_str()),
         Some(_) => return None,
     };
-    Some((
-        text,
-        thought || thought_signature.is_some(),
-        thought_signature,
-    ))
+    Some((text, thought, thought_signature))
 }
 
 fn canonical_function_call_part(part: &Value) -> Option<(&Map<String, Value>, Option<&str>)> {

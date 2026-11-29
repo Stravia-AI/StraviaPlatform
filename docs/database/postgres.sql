@@ -3531,7 +3531,8 @@ CREATE TABLE public.vendor_atomic_checkpoints (
     lease_id text NOT NULL,
     created_at_ms bigint NOT NULL,
     boundary_head text,
-    model_turn_cursor text
+    model_turn_cursor text,
+    fork_count bigint DEFAULT 0 NOT NULL
 );
 
 
@@ -3590,7 +3591,8 @@ CREATE TABLE public.vendor_atomic_lineages (
     created_at_ms bigint NOT NULL,
     history_epoch bigint DEFAULT 0 NOT NULL,
     boundary_head text,
-    model_turn_cursor text
+    model_turn_cursor text,
+    branched boolean DEFAULT false NOT NULL
 );
 
 

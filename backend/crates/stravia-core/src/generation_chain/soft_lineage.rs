@@ -1,0 +1,353 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use stravia_runtime_contract::protocol::ir::AiItem;
+
+use super::{LogicalTurn, VirtualWindow};
+use crate::history_tail::{MAX_CANDIDATES, TailIndex, Window};
+
+const SOFT_LINEAGE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+#[derive(Clone, Debug)]
+pub(super) struct SoftLineageEntry {
+    pub(super) history_epoch: i64,
+    pub(super) conversation_id: String,
+    pub(super) conversation_created_at_ms: i64,
+    pub(super) atomic_checkpoint_id: uuid::Uuid,
+    pub(super) virtual_window: Option<VirtualWindow>,
+    pub(super) logical_turn: Option<LogicalTurn>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SoftLineageMatch {
+    pub(super) entry: SoftLineageEntry,
+    pub(super) via_tool_continuation: bool,
+    pub(super) user_after_match: bool,
+}
+
+#[derive(Default)]
+struct SoftLineageState {
+    tail: TailIndex,
+    entries: HashMap<String, SoftLineageEntry>,
+}
+
+/// 同 Principal、同 `history_epoch` 内的有界软血缘索引，复用 `history_tail` 的
+/// 尾部匹配内核。只在严格前缀发现失败时用于恢复原子会话状态、
+/// `conversation_id` 与新 `VirtualWindow`，不修改严格 `turn_nodes` 父边。
+#[derive(Clone, Default)]
+pub(super) struct SoftLineageIndex {
+    inner: Arc<Mutex<SoftLineageState>>,
+}
+
+impl SoftLineageIndex {
+    pub(super) fn capture_delivered(input: &[AiItem], output: &[AiItem]) -> Option<Window> {
+        if output.is_empty() {
+            return None;
+        }
+        let mut window = Window::capture(input)?;
+        let out = Window::capture(output)?;
+        window.append(out).then_some(window)
+    }
+
+    pub(super) fn insert_delivered(
+        &self,
+        principal: &str,
+        generation_id: String,
+        window: Window,
+        entry: SoftLineageEntry,
+        now_ms: i64,
+    ) {
+        let mut guard = self.inner.lock();
+        let state = &mut *guard;
+        state.tail.sweep(now_ms);
+        state.tail.insert(
+            generation_id.clone(),
+            window,
+            now_ms.saturating_add(SOFT_LINEAGE_TTL_MS),
+            principal,
+            &generation_id,
+        );
+        state.entries.insert(generation_id, entry);
+        let tail = &state.tail;
+        state.entries.retain(|id, _| tail.has_run(id));
+    }
+
+    pub(super) fn match_request(
+        &self,
+        principal: &str,
+        items: &[AiItem],
+        history_epoch: i64,
+        now_ms: i64,
+    ) -> Option<SoftLineageMatch> {
+        let input = Window::capture(items)?;
+        let mut guard = self.inner.lock();
+        let state = &mut *guard;
+        state.tail.sweep(now_ms);
+        let tail = &state.tail;
+        state.entries.retain(|id, _| tail.has_run(id));
+
+        // 1. 当前末尾未完成工具调用续接：每个工具调用 ID 必须唯一收敛到同一源节点。
+        if let Some(tool_ids) = input.current_tail_tool_ids() {
+            let mut resolved_run: Option<String> = None;
+            let mut valid = true;
+            for tool_id in &tool_ids {
+                let mut matches = state
+                    .tail
+                    .pending_runs(tool_id, principal, now_ms)
+                    .into_iter()
+                    .filter(|(run, _)| {
+                        state
+                            .entries
+                            .get(run)
+                            .is_some_and(|entry| entry.history_epoch == history_epoch)
+                    });
+                let Some((run, _)) = matches.next() else {
+                    valid = false;
+                    break;
+                };
+                if matches.next().is_some() {
+                    valid = false;
+                    break;
+                }
+                match &resolved_run {
+                    Some(existing) if existing != &run => {
+                        valid = false;
+                        break;
+                    }
+                    None => resolved_run = Some(run),
+                    _ => {}
+                }
+            }
+            if valid
+                && let Some(run_id) = resolved_run
+                && let Some(entry) = state.entries.get(&run_id).cloned()
+            {
+                return Some(SoftLineageMatch {
+                    entry,
+                    via_tool_continuation: true,
+                    user_after_match: input.user_in_tail(),
+                });
+            }
+        }
+
+        // 2. 保留尾段最长后缀强匹配（如客户端压缩保留最近对话，或前段被改写/删图）。
+        let mut candidates = Vec::new();
+        for run_id in state.tail.fingerprint_runs(&input, principal) {
+            if state
+                .entries
+                .get(&run_id)
+                .is_none_or(|entry| entry.history_epoch != history_epoch)
+            {
+                continue;
+            }
+            if let Some(window) = state.tail.window(&run_id) {
+                candidates.push((run_id.clone(), run_id, window));
+                if candidates.len() > MAX_CANDIDATES {
+                    break;
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        let associated = TailIndex::associate_tail(Some(&input), &candidates);
+        if associated.status != "inferred" {
+            return None;
+        }
+        let source_id = associated.source_run_id?;
+        let start = associated.input_start?;
+        // 纯重复旧交付尾段且无任何新增后缀不视为软续接。
+        if !input.has_suffix_after(start, associated.matched_units) {
+            return None;
+        }
+        let user_after_match = input.user_after_match(start, associated.matched_units);
+        let entry = state.entries.get(&source_id)?.clone();
+        Some(SoftLineageMatch {
+            entry,
+            via_tool_continuation: false,
+            user_after_match,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use stravia_runtime_contract::protocol::ir::{
+        ContentBlock, MessageContent, Role, ToolCall,
+    };
+
+    fn text(role: Role, s: &str) -> AiItem {
+        AiItem {
+            role,
+            content: MessageContent::Text(Arc::new(s.into())),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }
+    }
+
+    fn assistant_tool_call(id: &str, name: &str) -> AiItem {
+        AiItem {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: name.into(),
+                input: serde_json::json!({"path": "Cargo.toml"}),
+                cache_control: None,
+            }]),
+            tool_calls: Some(vec![ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: "{\"path\":\"Cargo.toml\"}".into(),
+            }]),
+            tool_call_id: None,
+            meta: None,
+        }
+    }
+
+    fn tool_result(id: &str, out: &str) -> AiItem {
+        AiItem {
+            role: Role::Tool,
+            content: MessageContent::Text(Arc::new(out.into())),
+            tool_calls: None,
+            tool_call_id: Some(id.into()),
+            meta: None,
+        }
+    }
+
+    fn sample_entry(epoch: i64, ckpt: uuid::Uuid) -> SoftLineageEntry {
+        SoftLineageEntry {
+            conversation_id: "conv-1".into(),
+            conversation_created_at_ms: 1_000,
+            virtual_window: Some(VirtualWindow {
+                id: uuid::Uuid::from_u128(0x1001),
+                index: 0,
+            }),
+            logical_turn: Some(LogicalTurn {
+                id: uuid::Uuid::from_u128(0x2001),
+                created_at_ms: 1_500,
+            }),
+            atomic_checkpoint_id: ckpt,
+            history_epoch: epoch,
+        }
+    }
+
+    #[test]
+    fn soft_lineage_recovers_after_prefix_compaction_and_isolates_principal_and_epoch() {
+        let index = SoftLineageIndex::default();
+        let ckpt = uuid::Uuid::from_u128(0x3001);
+        let delivered_in = vec![
+            text(
+                Role::User,
+                "Please inspect the whole repository structure in detail.",
+            ),
+            text(
+                Role::Assistant,
+                "Sure, I checked backend crates and found core, server, desktop, and vendor plugins.",
+            ),
+            text(
+                Role::User,
+                "Now explain the exact migration startup contract and lock behavior.",
+            ),
+        ];
+        let delivered_out = vec![text(
+            Role::Assistant,
+            "Every schema migration updates both SQLite and PostgreSQL and exports docs/database/*.sql with dump-schema.",
+        )];
+        let window = SoftLineageIndex::capture_delivered(&delivered_in, &delivered_out).unwrap();
+        index.insert_delivered(
+            "principal-a",
+            "gen-1".into(),
+            window,
+            sample_entry(1, ckpt),
+            10_000,
+        );
+
+        // Client compacts away early messages (strict prefix broken) and adds a new user turn.
+        let compacted_next = vec![
+            text(
+                Role::User,
+                "[Summary of earlier turns about repository crates]",
+            ),
+            text(
+                Role::User,
+                "Now explain the exact migration startup contract and lock behavior.",
+            ),
+            text(
+                Role::Assistant,
+                "Every schema migration updates both SQLite and PostgreSQL and exports docs/database/*.sql with dump-schema.",
+            ),
+            text(Role::User, "Great, now check how rollback handles fork_count."),
+        ];
+        let matched = index
+            .match_request("principal-a", &compacted_next, 1, 12_000)
+            .expect("compacted continuation must soft-match same principal & epoch");
+        assert_eq!(matched.entry.conversation_id, "conv-1");
+        assert_eq!(matched.entry.atomic_checkpoint_id, ckpt);
+        assert!(!matched.via_tool_continuation);
+        assert!(matched.user_after_match);
+
+        // Cross-principal must NEVER match.
+        assert!(
+            index
+                .match_request("principal-b", &compacted_next, 1, 12_000)
+                .is_none()
+        );
+
+        // Stale history_epoch must NEVER match.
+        assert!(
+            index
+                .match_request("principal-a", &compacted_next, 2, 12_000)
+                .is_none()
+        );
+
+        // Pure replay with no new suffix after matched delivered tail must NOT soft-match.
+        let pure_replay = compacted_next[..compacted_next.len() - 1].to_vec();
+        assert!(
+            index
+                .match_request("principal-a", &pure_replay, 1, 12_000)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn soft_lineage_tool_continuation_tracks_trailing_user_presence() {
+        let index = SoftLineageIndex::default();
+        let ckpt = uuid::Uuid::from_u128(0x3002);
+        let delivered_in = vec![text(Role::User, "Read Cargo.toml for me.")];
+        let delivered_out = vec![assistant_tool_call("call-abc-1", "read_file")];
+        let window = SoftLineageIndex::capture_delivered(&delivered_in, &delivered_out).unwrap();
+        index.insert_delivered(
+            "principal-a",
+            "gen-tool".into(),
+            window,
+            sample_entry(1, ckpt),
+            20_000,
+        );
+
+        // Tool result only after edited earlier prefix -> via_tool_continuation=true, user_after_match=false.
+        let tool_only = vec![
+            text(Role::User, "Compacted summary before tool call."),
+            assistant_tool_call("call-abc-1", "read_file"),
+            tool_result("call-abc-1", "[package]\nname = \"stravia-core\""),
+        ];
+        let m1 = index
+            .match_request("principal-a", &tool_only, 1, 21_000)
+            .expect("tool continuation must match");
+        assert!(m1.via_tool_continuation);
+        assert!(!m1.user_after_match);
+        assert_eq!(m1.entry.atomic_checkpoint_id, ckpt);
+
+        // Tool result + trailing user turn -> user_after_match=true (admission starts new logical turn).
+        let mut with_user = tool_only;
+        with_user.push(text(Role::User, "Also check workspace members."));
+        let m2 = index
+            .match_request("principal-a", &with_user, 1, 22_000)
+            .expect("tool continuation with trailing user must still recover lineage");
+        assert!(m2.via_tool_continuation);
+        assert!(m2.user_after_match);
+    }
+}

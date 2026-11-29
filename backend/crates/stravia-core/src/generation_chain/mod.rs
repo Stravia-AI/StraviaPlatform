@@ -36,6 +36,7 @@ mod materialize;
 pub(crate) use materialize::PrefixRebuild;
 mod pending;
 mod project;
+mod soft_lineage;
 mod store;
 mod window;
 mod write;
@@ -213,6 +214,7 @@ pub(crate) struct GenerationChain {
     compaction: Option<crate::compaction::Compaction>,
     prompt_admissions: Option<Arc<dyn crate::storage::PromptAdmissionStore>>,
     atomic_state: Option<crate::plugin::PluginStore>,
+    soft_lineage: soft_lineage::SoftLineageIndex,
 }
 
 /// 发现阶段对不可变 `admission_input` 算出的 canonical 前缀摘要，避免
@@ -247,6 +249,7 @@ pub(crate) struct GenerationChainWrite {
     discovery_hash_cache: Option<DiscoveryHashCache>,
     admission_hash_cache: Option<AdmissionHashCache>,
     prompt_admission: Option<crate::storage::PromptAdmission>,
+    admitted_history_epoch: Option<i64>,
     atomic_context: Option<crate::plugin::execution::AtomicConversationContext>,
     atomic_guard: Option<crate::plugin::atomic_lease::AtomicLeaseGuard>,
     virtual_window: Option<VirtualWindow>,
@@ -280,6 +283,7 @@ impl Clone for GenerationChainWrite {
             discovery_hash_cache: self.discovery_hash_cache.clone(),
             admission_hash_cache: self.admission_hash_cache,
             prompt_admission: self.prompt_admission.clone(),
+            admitted_history_epoch: self.admitted_history_epoch,
             atomic_context: self.atomic_context.clone(),
             atomic_guard: self.atomic_guard.clone(),
             virtual_window: self.virtual_window,
@@ -534,6 +538,7 @@ impl GenerationChain {
             compaction: None,
             prompt_admissions: None,
             atomic_state: None,
+            soft_lineage: soft_lineage::SoftLineageIndex::default(),
         }
     }
 
@@ -556,6 +561,7 @@ impl GenerationChain {
             compaction: None,
             prompt_admissions: None,
             atomic_state: None,
+            soft_lineage: soft_lineage::SoftLineageIndex::default(),
         }
     }
 
@@ -1127,6 +1133,7 @@ impl GenerationChain {
             discovery_hash_cache,
             admission_hash_cache: None,
             prompt_admission: None,
+            admitted_history_epoch: None,
             atomic_context: None,
             atomic_guard: None,
             virtual_window: None,

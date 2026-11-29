@@ -463,7 +463,7 @@ To commit your changes, use the eval `commit` namespace (`d = await commit.draft
 
 ## 14. Neon 隐式缓存：原生 TUI、工具续接与 Stravia 现场对照
 
-> 下文的 Stravia 抓包早于外层 `requestId` 对齐。对齐时在同一 `agy` 1.5.11 ELF 核实：`StreamGenerateContent` 于 `0x925ef26` 取 `time.Now`、换算 Unix 毫秒后于 `0x925f027` 传入 `computeRequestID`。新的 CCPA continuation leg 也会通过 `0x929718e` 重新取时钟；重发同一已编码 HTTP 请求体则保留 ID。此证据不覆盖所有 HTTP 状态对应的重试分支。当前 Stravia 使用[五段式派发关联号](../design/vendor-plugins.md#antigravity--antigravity)，未知步骤时仍回退。此前缓存读数不代表这个改动能提高命中率。
+> 下文的 Stravia 抓包早于外层 `requestId` 对齐。对齐时在同一 `agy` 1.5.11 ELF 核实：`StreamGenerateContent` 于 `0x925ef26` 取 `time.Now`、换算 Unix 毫秒后于 `0x925f027` 传入 `computeRequestID`。新的 CCPA continuation leg 也会通过 `0x929718e` 重新取时钟；重发同一已编码 HTTP 请求体则保留 ID。此证据不覆盖所有 HTTP 状态对应的重试分支。当前 Stravia 统一使用[五段式派发关联号](../design/vendor-plugins.md#antigravity--antigravity)（已移除 2 段 `agent/<uuid>` 回退）。此前缓存读数不代表这个改动能提高命中率。
 
 现场是 OMP 18.22.2 经 `/v1/responses` 到 Stravia 的 `gemini-4-neon-medium`，不是原生 agy。附件中同一用户轮内进行五次完整推理，第六次请求中断、没有上游响应。前五次输入依次为 `11420 / 19236 / 36750 / 53576 / 60478`，上游缓存读数为 `0 / 0 / 19237 / 0 / 0`。只有第 3 次的 Google SSE `usageMetadata` 带 `cachedContentTokenCount`；其它完整 usage 省略的私有 proto3 标量按零解释，不能将第 6 次也计为零。各次的 Provider、Target、project、实际模型、`prompt_cache_key`、`sessionId`、cascade/root/trajectory、系统指令、工具和生成配置相同；上一请求的所有 `contents` 都逐项原样保留，包含工具参数、结果和签名，仅在尾部追加。附件已永久脱敏 Authorization，不能比较其原值。第 3→4 次派发相隔约 20 秒，且输入增加 16,826；这不是输入不够长、旧前缀被改写或可见选路变化的例子。
 
@@ -482,6 +482,39 @@ To commit your changes, use the eval `commit` namespace (`d = await commit.draft
 - **Stravia 内部亲和**：入站 `prompt_cache_key` 可用于 Conversation Affinity，不原样送给 Google；当没有会话身份时才可能使用 [canonical 前缀的 Cache Affinity](../../backend/crates/stravia-core/src/router/cache_affinity.rs#L63-L162) 偏好已成功处理前缀的 Target。其 20,000 输入阈值只影响 Stravia 选路，不决定 Google 是否命中；本次没有切 Target。
 
 [Gemini 公开缓存文档](https://ai.google.dev/gemini-api/docs/caching?generate-content=true)给 Neon 4,096 输入门槛及 Gemini 4 完整前缀复用的 2,050 新增输入条件，不保证隐式命中，也没有公开 Antigravity 私有服务的键、落盘状态、分片或失效原因。原生出现过续接未命中，且纯文本能稳定复用约 52k、工具续接也能命中；没有在原生探针复现现场“命中后连续归零”。现场最窄结论是上游没有报告重用保持不变的前缀；不能断言具体是未写入、淘汰、分片或某个请求形状差异。后续优先用同一合成并行工具 workload 隔离真实 Gateway 与原生路径的差异；复发时用第 3–5 次 SSE envelope 的 `traceId` 向 Google 核对 cache write / lookup。在因果证据前不改会话键、不重试补缓存，不将真实提示、追踪号或凭据写入此笔记。
+
+## 15. CLI 1.5.19 多轮 `contents` 与 `thoughtSignature` 对齐（2026-11-28）
+
+为核对多轮历史展开后 Stravia 发出连续 `model` content 与独立空 `{"text":"","thought":true,"thoughtSignature":"..."}` part 的行为，对官方 `antigravity-cli` `1.5.19` Linux x64 二进制（SHA-256 `1030610322de110757a2e4b811187ba06ff14a81a8f1cb10ac66935690250cbe`，UA `cl=1031513713`）执行离线隔离抓包与 Go pclntab 静态反汇编对照：
+
+- **抓包方式**：隔离 `HOME` / `XDG_*`、假 OAuth token 文件与本机进程内自签 CA，所有 HTTPS 请求由 loopback 合成代理终止（无外网流量、无真实凭据），通过 `--input-format stream-json --output-format stream-json` 与 `--conversation <id>` 驱动 9 组多轮场景，直接捕获次轮 `POST /v1internal:streamGenerateContent?alt=sse` 的 `request.contents`。
+- **静态核对**：`ccpa.BuildRequest`（`request.go:150-265`）与 `ccpa.attachMasterMessageThoughtSignature`（`request.go:507-527`）共同决定 `model` content 组装和主签名落位：
+  1. 优先挂到同条 `model` content 中首条 `!thought && functionCall == nil` 且尚无签名的可见 part；
+  2. 否则挂到首条尚无签名的 `functionCall` part；
+  3. 仅当整条 `model` content 只有 `thought` part 时回退保留在 `parts[0]`。
+
+| 离线捕获场景（官方 CLI 1.5.19） | Turn 1 合成 SSE `parts` | Turn 2/3 官方 CLI 实发 `request.contents` |
+| --- | --- | --- |
+| `thought_text_late_sig`（Gemini） | `thought` + 分段 `text` + 末帧 `{"text":"","thoughtSignature":"S"}` | 单条 `model`：`[{"text":"…","thought":true}, {"text":"…","thoughtSignature":"S"}]` |
+| `text_only_late_sig`（Gemini） | `text` + 末帧 `{"text":"","thoughtSignature":"S"}` | 单条 `model`：`[{"text":"…","thoughtSignature":"S"}]` |
+| `thought_text_late_thought_sig`（Gemini） | `text` + 末帧 `{"text":"","thought":true,"thoughtSignature":"S"}` | 单条 `model`：`[{"text":"…","thoughtSignature":"S"}]` |
+| `thought_sig_then_text` / `claude_thought_and_text` | `{"text":"…","thought":true,"thoughtSignature":"S"}` + `text` | 单条 `model`：`[{"text":"…","thought":true}, {"text":"…","thoughtSignature":"S"}]` |
+| `tool_call_and_followup`（Gemini） | `thought` + `text` + 并行 2 个 `functionCall`（首个带签名） | 单条 `model` 包含全部 4 个 parts（`functionCall[0]` 保留签名，无拆分） |
+| `claude_tool_call`（Claude） | `thought(sig)` + `text` + `functionCall` | 单条 `model`：`[thought, text(sig), functionCall]` |
+| `thought_sig_direct_fc`（Gemini / Claude） | `thought(sig)` + `functionCall`（无正文） | 单条 `model`：`[thought, functionCall(sig)]` |
+| `thought_only_sig`（Gemini） | 仅 `thought(sig)`（无正文、无调用） | 单条 `model`：`[thought(sig)]` |
+| `cross_process_resume`（Gemini） | 跨进程 `--conversation` 续接（含额外 `system_message`） | 连续两条 `role: "user"` 保留独立，不合并 |
+
+### Stravia 对齐改动
+
+- **`stravia-protocol-codec`（`google/gemini/encoder.rs`、`decoder.rs`、`stream.rs`）**：
+  - `GoogleEncoder::encode_request` 合并连续 `Role::Assistant` canonical items 到单条 `role: "model"` content（同步修复第 14 节记录的并行 `functionCall` 拆分，以及 History Marker 展开导致的连续 `model` 拆分）；连续 `Role::User` 维持不合并。
+  - 待连续 `model` parts 合并完成后统一执行 `pair_thought_signatures`：空文本签名载体（`{"text":"","thought":true,"thoughtSignature":"..."}`）优先挂回紧随的 `functionCall`，其余依次挂回紧邻的前置/后置无签名非 `thought` 正文 part 或无签名非空 `thought` part，并移除多余的空 `thought` 占位（同一 assistant 轮内多个真实签名保留在各自正文 part，不拼接破坏签名）。
+  - `GoogleDecoder` 与 `GoogleStreamParser`/`GoogleResponseParser` 不再把带 `thoughtSignature` 且 `thought != true` 的非空可见文本误判为 `Thinking`，拆分为可见文本 + 空文本签名载体以便无损往返。
+- **`stravia-vendor-antigravity`（`wire.rs`、`lifecycle.rs`）**：
+  - 在 `prepare_imported_tool_history` 之前新增 `align_model_thought_signatures`，按 `ccpa.attachMasterMessageThoughtSignature` 优先级将单条 `thought` part 上的主 `thoughtSignature` 迁移到首条可见非调用 part 或首条无签名 `functionCall`，避免把已有的真实签名留在 `thought` part 而触发 `skip_thought_signature_validator` 或偏离原生形态。
+  - 删除 2 段 `agent/<uuid>` `AgentRequestId::Fallback` 回退路径；`lifecycle::State` 始终维护非空、单调递增的 `generations` 与 `step`（兼容反序列化旧版 `null` CAS 状态），导入历史或前置改写导致的新 trajectory 在纯 Gemini 上保持 `used_claude_conservative="false"`、`used_non_gemini_model="false"`，仅在跨 Provider 或游标缺口时清除未决工具基线并标记保守模型使用标志。
+
 
 
 

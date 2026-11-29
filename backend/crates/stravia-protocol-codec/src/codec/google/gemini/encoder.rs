@@ -75,6 +75,11 @@ impl GoogleEncoder {
             let is_assistant = msg.role == Role::Assistant;
             let is_tool = msg.role == Role::Tool;
             let mut content = encode_content(msg, &call_names)?;
+            // 乐观回放可能让条目只剩 Gemini 承载不了的受保护载荷（如 redacted）：
+            // 编码后没有 part 的 model 条目整条跳过，不发出空 content，也不打断同轮合并。
+            if is_assistant && content["parts"].as_array().is_some_and(Vec::is_empty) {
+                continue;
+            }
             // Canonical 按调用隔离附件；Gemini 同一轮的并行结果仍放在同一个 content。
             if is_tool
                 && previous_was_tool
@@ -86,28 +91,31 @@ impl GoogleEncoder {
                 continue;
             }
             previous_was_tool = is_tool;
-            if previous_was_assistant
+            // Canonical 展开（History Marker、Open Responses 并行调用/推理/正文）会把同一轮
+            // assistant 输出拆成连续多条 Role::Assistant；Gemini wire 侧须合并进单个 model
+            // content 并重新配对空文本签名载体（functionCall 或正文 part）。
+            if is_assistant
+                && previous_was_assistant
                 && let Some(previous) = contents.last_mut()
                 && previous["role"] == "model"
                 && content["role"] == "model"
                 && let Some(parts) = previous["parts"].as_array_mut()
                 && let Some(next_parts) = content["parts"].as_array_mut()
-                && let (Some(last), Some(first)) = (parts.last_mut(), next_parts.first_mut())
-                && attach_call_signature(last, first)
             {
-                parts.pop();
-                if parts.is_empty() {
-                    contents.pop();
-                }
-            }
-            // 乐观回放可能让条目只剩 Gemini 承载不了的受保护载荷（如 redacted）：
-            // 编码后没有 part 的 model 条目整条跳过，不发出空 content。
-            if is_assistant && content["parts"].as_array().is_some_and(Vec::is_empty) {
-                previous_was_assistant = false;
+                parts.append(next_parts);
                 continue;
             }
             previous_was_assistant = is_assistant;
             contents.push(content);
+        }
+        // 等连续 Role::Assistant 条目全部合并进各自 model content 后再统一配对签名，
+        // 保证 `[text, carrier(fc_sig)] + [functionCall]` 不会在函数调用到来前被前文提前吸附。
+        for content in &mut contents {
+            if content["role"] == "model"
+                && let Some(parts) = content["parts"].as_array_mut()
+            {
+                pair_thought_signatures(parts);
+            }
         }
 
         let system_val = raw_system.or_else(|| {
@@ -543,36 +551,120 @@ fn encode_content(msg: AiItem, call_names: &HashMap<String, String>) -> Result<V
             parts.push(function_call(call.id.into_string(), call.name, args));
         }
     }
-    pair_call_signatures(&mut parts);
     Ok(object([
         ("role", Value::String(role.into())),
         ("parts", Value::Array(parts)),
     ]))
 }
 
+fn is_empty_thought_signature_carrier(part: &Value) -> bool {
+    part.as_object().is_some_and(|fields| {
+        fields.len() == 3
+            && fields.get("text").and_then(Value::as_str) == Some("")
+            && fields.get("thought") == Some(&Value::Bool(true))
+            && fields
+                .get("thoughtSignature")
+                .and_then(Value::as_str)
+                .is_some()
+    })
+}
+
+fn is_unsigned_non_thought_text(part: &Value) -> bool {
+    part.as_object().is_some_and(|fields| {
+        fields.get("text").is_some_and(Value::is_string)
+            && fields.get("thought") != Some(&Value::Bool(true))
+            && fields.get("thoughtSignature").is_none()
+    })
+}
+
+fn is_unsigned_non_empty_thought(part: &Value) -> bool {
+    part.as_object().is_some_and(|fields| {
+        fields.get("thought") == Some(&Value::Bool(true))
+            && fields
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty())
+            && fields.get("thoughtSignature").is_none()
+    })
+}
+
+fn move_signature(carrier: &mut Value, target: &mut Value) {
+    let signature = carrier
+        .as_object_mut()
+        .expect("thought signature carrier is an object")
+        .remove("thoughtSignature")
+        .expect("checked signature");
+    target["thoughtSignature"] = signature;
+}
+
 pub(super) fn attach_call_signature(carrier: &mut Value, call: &mut Value) -> bool {
-    if carrier["text"].as_str() != Some("")
-        || carrier["thought"] != true
-        || carrier["thoughtSignature"].as_str().is_none()
+    if !is_empty_thought_signature_carrier(carrier)
         || call.get("functionCall").is_none()
         || call.get("thoughtSignature").is_some()
     {
         return false;
     }
-    let signature = carrier
-        .as_object_mut()
-        .expect("thought part is an object")
-        .remove("thoughtSignature")
-        .expect("checked signature");
-    call["thoughtSignature"] = signature;
+    move_signature(carrier, call);
     true
 }
 
-pub(super) fn pair_call_signatures(parts: &mut Vec<Value>) {
+pub(super) fn pair_thought_signatures(parts: &mut Vec<Value>) {
+    // Pass 1: 空文本签名载体紧邻 functionCall 之前时，优先挂回该 functionCall，
+    // 防止 `[text, carrier(fc_sig), functionCall]` 错把调用签名吸附到前文。
     let mut index = 0;
     while index + 1 < parts.len() {
         let (before, after) = parts.split_at_mut(index + 1);
         if attach_call_signature(&mut before[index], &mut after[0]) {
+            parts.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+
+    // Pass 2: 尾随空文本签名载体（如 Gemini 3/4 正文末帧 `{"text":"","thoughtSignature":...}`）
+    // 挂回紧邻的前一条无签名非 thought 正文 part，避免发出多余的空 thought part。
+    let mut index = 1;
+    while index < parts.len() {
+        let (before, after) = parts.split_at_mut(index);
+        if is_empty_thought_signature_carrier(&after[0])
+            && is_unsigned_non_thought_text(&before[index - 1])
+        {
+            move_signature(&mut after[0], &mut before[index - 1]);
+            parts.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+
+    // Pass 3: 前置空文本签名载体（如无明文推理的 Responses reasoning + message 回放）
+    // 挂回紧邻的下一条无签名非 thought 正文 part。
+    let mut index = 0;
+    while index + 1 < parts.len() {
+        let (before, after) = parts.split_at_mut(index + 1);
+        if is_empty_thought_signature_carrier(&before[index])
+            && is_unsigned_non_thought_text(&after[0])
+        {
+            move_signature(&mut before[index], &mut after[0]);
+            parts.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+
+    // Pass 4: 若同轮只有无签名非空 thought part 紧邻空签名载体，将签名合并回该 thought part。
+    let mut index = 0;
+    while index < parts.len() {
+        if !is_empty_thought_signature_carrier(&parts[index]) {
+            index += 1;
+            continue;
+        }
+        if index > 0 && is_unsigned_non_empty_thought(&parts[index - 1]) {
+            let (before, after) = parts.split_at_mut(index);
+            move_signature(&mut after[0], &mut before[index - 1]);
+            parts.remove(index);
+        } else if index + 1 < parts.len() && is_unsigned_non_empty_thought(&parts[index + 1]) {
+            let (before, after) = parts.split_at_mut(index + 1);
+            move_signature(&mut before[index], &mut after[0]);
             parts.remove(index);
         } else {
             index += 1;

@@ -134,10 +134,11 @@ fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> 
     // 59 原地改写 model_backends.thinking_level_map JSON 列中的旧思考控制类型，不修改表结构与外键。
     // 60 仅增删 providers/web_providers 的非外键列与触发器并更新 settings，不重建表、不改动外键，保持外键约束开启。
     // 61 仅给 model_backends 新增非外键列 config_mode、更新存量分歧标记与契约触发器，不重建表、不改动外键，保持外键约束开启。
+    // 62 仅给 vendor_atomic_checkpoints 与 vendor_atomic_lineages 新增非外键列 fork_count、branched，不重建表、不改动外键，保持外键约束开启。
     // 新迁移须审查后显式登记；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if !matches!(
         migration.version,
-        1 | 3..=6 | 9..=11 | 13..=23 | 25..=31 | 34..=36 | 39 | 41..=61
+        1 | 3..=6 | 9..=11 | 13..=23 | 25..=31 | 34..=36 | 39 | 41..=62
     ) {
         return false;
     }

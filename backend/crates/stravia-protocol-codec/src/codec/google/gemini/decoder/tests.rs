@@ -625,3 +625,38 @@ fn unknown_thinking_level_is_rejected() {
             .contains("unsupported Gemini thinkingLevel")
     );
 }
+
+#[test]
+fn non_thought_text_with_thought_signature_round_trips_as_visible_text() {
+    let wire = serde_json::json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "question"}]},
+            {
+                "role": "model",
+                "parts": [
+                    {"text": "Step 1.", "thought": true},
+                    {"text": "Visible answer.", "thoughtSignature": "sig-on-text"}
+                ]
+            }
+        ]
+    });
+    let request = GoogleDecoder
+        .decode_request(wire.clone())
+        .expect("decode signed visible text");
+    let MessageContent::Blocks(blocks) = &request.items[1].content else {
+        panic!("expected model blocks");
+    };
+    assert!(matches!(
+        blocks.as_slice(),
+        [
+            ContentBlock::Thinking { thinking, signature: None },
+            ContentBlock::Text { text, .. },
+            ContentBlock::Thinking { thinking: carrier, signature: Some(sig) }
+        ] if thinking == "Step 1." && text.as_str() == "Visible answer." && carrier.is_empty() && sig == "sig-on-text"
+    ));
+
+    let (reencoded, _) = crate::codec::google::gemini::encoder::GoogleEncoder
+        .encode_request(request)
+        .expect("reencode signed visible text");
+    assert_eq!(reencoded["contents"], wire["contents"]);
+}

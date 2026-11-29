@@ -1929,15 +1929,64 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
     let inherited = store
         .register_model_turn(&branch_context, "turn-1", &provider_a, Some(0))
         .await?;
-    assert_eq!((inherited.index, inherited.mixed_providers), (0, true));
+    assert_eq!(
+        (
+            inherited.index,
+            inherited.mixed_providers,
+            inherited.lineage_branched
+        ),
+        (0, true, false)
+    );
     let advanced = store
         .register_model_turn(&branch_context, "branch-turn", &provider_b, None)
         .await?;
-    assert_eq!((advanced.index, advanced.mixed_providers), (1, true));
+    assert_eq!(
+        (
+            advanced.index,
+            advanced.mixed_providers,
+            advanced.lineage_branched
+        ),
+        (1, true, false)
+    );
+    // Second fork from the same checkpoint must mark the new lineage as branched = true
+    // across Memory, mirrored SQLite, SQLite, and PostgreSQL.
+    let second_branch = uuid::Uuid::new_v4();
+    let second_branch_lease = uuid::Uuid::new_v4();
+    let second_branch_context = AtomicConversationContext {
+        principal: "cursor-test".into(),
+        admission_id: second_branch,
+        atomic_lease_id: second_branch_lease,
+    };
+    store
+        .fork_atomic_state(
+            "cursor-test",
+            &second_branch.to_string(),
+            Some("cursor-checkpoint"),
+            &second_branch_lease.to_string(),
+        )
+        .await?;
+    let branched_turn = store
+        .register_model_turn(&second_branch_context, "second-branch-turn", &provider_a, None)
+        .await?;
+    assert_eq!(
+        (
+            branched_turn.index,
+            branched_turn.mixed_providers,
+            branched_turn.lineage_branched
+        ),
+        (1, true, true)
+    );
     let original = store
         .register_model_turn(&context, "turn-2", &provider_a, Some(1))
         .await?;
-    assert_eq!((original.index, original.mixed_providers), (1, true));
+    assert_eq!(
+        (
+            original.index,
+            original.mixed_providers,
+            original.lineage_branched
+        ),
+        (1, true, false)
+    );
     let fenced = AtomicConversationContext {
         atomic_lease_id: uuid::Uuid::new_v4(),
         ..context.clone()
