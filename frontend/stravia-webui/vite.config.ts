@@ -1,5 +1,5 @@
 import adapter from '@sveltejs/adapter-static'
-import { dirname, sep } from 'node:path'
+import { dirname, isAbsolute, relative, sep } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import tailwindcss from '@tailwindcss/vite'
@@ -8,6 +8,7 @@ import { defineConfig, loadEnv, searchForWorkspaceRoot, type Plugin } from 'vite
 
 const repositoryRoot = fileURLToPath(new URL('../..', import.meta.url))
 const webuiRootFile = fileURLToPath(new URL('./src/lib/extensions/index.ts', import.meta.url))
+const appCssFile = fileURLToPath(new URL('./src/app.css', import.meta.url))
 
 // 桌面测试包含 native smoke bridge，不能覆盖服务端验收使用的生产资源。
 const outputDirectory = process.env.STRAVIA_WEBUI_DIST ?? 'dist'
@@ -45,6 +46,31 @@ function extensionPackageFallbackPlugin(extDir: string, rootFile: string): Plugi
   }
 }
 
+/**
+ * Registers external WebUI extension directories as a Tailwind v4 `@source` inside
+ * `src/app.css` so extension utilities are compiled into the single CE `@layer utilities`.
+ * Emitting a second `@tailwind utilities` stylesheet from an extension breaks CSS cascade
+ * ordering (e.g., an extension `.hidden` overrides CE `@layer utilities` `.md:block`).
+ */
+function extensionTailwindSourcePlugin(extDir: string, appCssPath: string): Plugin {
+  const normalizedAppCss = appCssPath.replaceAll('\\', '/')
+  const rawRelativeSource = relative(dirname(appCssPath), extDir).replaceAll('\\', '/')
+  const normalizedSourcePath =
+    rawRelativeSource.startsWith('.') || isAbsolute(rawRelativeSource) ? rawRelativeSource : `./${rawRelativeSource}`
+  const sourceDirective = `@source ${JSON.stringify(normalizedSourcePath)};`
+
+  return {
+    name: 'stravia-extension-tailwind-source',
+    enforce: 'pre',
+    transform(code, id) {
+      const cleanId = id.split('?', 1)[0]?.replaceAll('\\', '/')
+      if (cleanId !== normalizedAppCss) return null
+      if (!/@import\s+['"]tailwindcss['"];/.test(code)) return null
+      return code.replace(/@import\s+['"]tailwindcss['"];/, (match) => `${match}\n${sourceDirective}`)
+    },
+  }
+}
+
 export default defineConfig(({ mode }) => {
   const { STRAVIA_PORT = '23471' } = loadEnv(mode, repositoryRoot, 'STRAVIA_')
   const backendPort = Number(STRAVIA_PORT)
@@ -62,7 +88,12 @@ export default defineConfig(({ mode }) => {
       },
     },
     plugins: [
-      ...(customExtensionsPath ? [extensionPackageFallbackPlugin(extensionsDir, webuiRootFile)] : []),
+      ...(customExtensionsPath
+        ? [
+            extensionPackageFallbackPlugin(extensionsDir, webuiRootFile),
+            extensionTailwindSourcePlugin(extensionsDir, appCssFile),
+          ]
+        : []),
       tailwindcss(),
       sveltekit({
         paths: { relative: false },
