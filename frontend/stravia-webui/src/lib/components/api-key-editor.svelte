@@ -45,6 +45,7 @@ interface KeyForm {
   mcpAccessEnabled: boolean
   transparentInjectionEnabled: boolean
   transparentInjections: TransparentInjection[]
+  allowAllModels: boolean
   modelIds: string[]
 }
 
@@ -86,7 +87,6 @@ let modelPickerOpen = $state(false)
 // 草稿离开保护：创建成功后密钥只读展示，不再是草稿。
 const baseline = new DraftBaseline(() => form)
 const guard = new DraftGuard({ dirty: () => !createdSecret && baseline.dirty, busy: () => saving })
-const allowAllModels = $derived(form.modelIds.length === 0)
 const spendLimitIssue = $derived.by(() => {
   const value = form.spendLimit.trim()
   if (!value) return ''
@@ -108,7 +108,8 @@ function keyForm(source: ApiKey | undefined = apiKey): KeyForm {
     mcpAccessEnabled: source?.mcp_access_enabled ?? false,
     transparentInjectionEnabled: source?.transparent_injection_enabled ?? false,
     transparentInjections: [...(source?.transparent_injections ?? [])],
-    modelIds: source?.model_ids ?? [],
+    allowAllModels: source?.allow_all_models ?? true,
+    modelIds: source ? [...source.model_ids] : [],
   }
 }
 
@@ -130,16 +131,21 @@ function setModelChecked(modelId: string, checked: boolean): void {
     if (!form.modelIds.includes(modelId)) form.modelIds = [...form.modelIds, modelId]
     return
   }
-  if (form.modelIds.length > 1) form.modelIds = form.modelIds.filter((id) => id !== modelId)
+  form.modelIds = form.modelIds.filter((id) => id !== modelId)
 }
 
 function setAllowAllModels(checked: boolean): void {
+  form.allowAllModels = checked
   if (checked) {
     form.modelIds = []
     modelPickerOpen = false
     return
   }
-  if (models.length > 0) form.modelIds = models.map((model) => model.id)
+  if (!apiKey) {
+    form.modelIds = []
+    return
+  }
+  form.modelIds = apiKey.allow_all_models ? models.map((model) => model.id) : [...apiKey.model_ids]
 }
 
 function setOpen(next: boolean): void {
@@ -209,7 +215,8 @@ async function saveKey(): Promise<void> {
       transparent_injection_enabled: form.transparentInjectionEnabled,
       transparent_injections: form.transparentInjections,
       expires_at: form.expiresAt ? new Date(form.expiresAt).toISOString() : undefined,
-      model_ids: form.modelIds,
+      allow_all_models: form.allowAllModels,
+      model_ids: form.allowAllModels ? [] : form.modelIds,
     }
     if (apiKey) {
       await admin.apiKeys.update(apiKey.id, { ...input, is_enabled: form.enabled })
@@ -366,12 +373,11 @@ async function saveKey(): Promise<void> {
           id="api-key-allow-all-models"
           aria-labelledby={titleId}
           aria-describedby={descriptionId}
-          checked={allowAllModels}
-          disabled={models.length === 0}
+          checked={form.allowAllModels}
           onCheckedChange={setAllowAllModels} />
       {/snippet}
     </SettingRow>
-    {#if !allowAllModels}
+    {#if !form.allowAllModels}
       <SettingRow title={m.api_key_editor_allowed_models()} layout="stacked" nested>
         <Popover.Root bind:open={modelPickerOpen}>
           <Popover.Trigger>
@@ -398,38 +404,43 @@ async function saveKey(): Promise<void> {
                 placeholder={m.api_key_editor_search_models()}
                 aria-label={m.api_key_editor_search_models()} />
               <Command.List>
-                <Command.Empty>{m.api_key_editor_no_models_found()}</Command.Empty>
-                <Command.Group heading={m.api_key_editor_allowed_models()}>
-                  {#each allowedModels as model (model.id)}
-                    <Command.Item
-                      value={model.id}
-                      keywords={[effectiveModelDisplayName(model), model.model_id]}
-                      data-checked
-                      disabled={allowedModels.length === 1}
-                      onSelect={() => setModelChecked(model.id, false)}>
-                      <span class="min-w-0 flex-1 truncate">{effectiveModelDisplayName(model)}</span>
-                      {#if logicalModelSecondaryId(model)}
-                        <span class="truncate font-technical text-xs text-muted-foreground">{model.model_id}</span>
-                      {/if}
-                    </Command.Item>
-                  {/each}
-                </Command.Group>
+                <Command.Empty forceMount={sortedModels.length === 0}>
+                  {m.api_key_editor_no_models_found()}
+                </Command.Empty>
+                {#if allowedModels.length > 0}
+                  <Command.Group heading={m.api_key_editor_allowed_models()}>
+                    {#each allowedModels as model (model.id)}
+                      <Command.Item
+                        value={model.id}
+                        keywords={[effectiveModelDisplayName(model), model.model_id]}
+                        data-checked
+                        onSelect={() => setModelChecked(model.id, false)}>
+                        <span class="min-w-0 flex-1 truncate">{effectiveModelDisplayName(model)}</span>
+                        {#if logicalModelSecondaryId(model)}
+                          <span class="truncate font-technical text-xs text-muted-foreground">{model.model_id}</span>
+                        {/if}
+                      </Command.Item>
+                    {/each}
+                  </Command.Group>
+                {/if}
                 {#if allowedModels.length > 0 && unallowedModels.length > 0}
                   <Command.Separator />
                 {/if}
-                <Command.Group heading={m.api_key_editor_unallowed_models()}>
-                  {#each unallowedModels as model (model.id)}
-                    <Command.Item
-                      value={model.id}
-                      keywords={[effectiveModelDisplayName(model), model.model_id]}
-                      onSelect={() => setModelChecked(model.id, true)}>
-                      <span class="min-w-0 flex-1 truncate">{effectiveModelDisplayName(model)}</span>
-                      {#if logicalModelSecondaryId(model)}
-                        <span class="truncate font-technical text-xs text-muted-foreground">{model.model_id}</span>
-                      {/if}
-                    </Command.Item>
-                  {/each}
-                </Command.Group>
+                {#if unallowedModels.length > 0}
+                  <Command.Group heading={m.api_key_editor_unallowed_models()}>
+                    {#each unallowedModels as model (model.id)}
+                      <Command.Item
+                        value={model.id}
+                        keywords={[effectiveModelDisplayName(model), model.model_id]}
+                        onSelect={() => setModelChecked(model.id, true)}>
+                        <span class="min-w-0 flex-1 truncate">{effectiveModelDisplayName(model)}</span>
+                        {#if logicalModelSecondaryId(model)}
+                          <span class="truncate font-technical text-xs text-muted-foreground">{model.model_id}</span>
+                        {/if}
+                      </Command.Item>
+                    {/each}
+                  </Command.Group>
+                {/if}
               </Command.List>
             </Command.Root>
           </Popover.Content>

@@ -78,12 +78,14 @@ test('console streaming and saved response expose the same interleaved blocks', 
 })
 
 function key(id = 'key-a', overrides: Partial<ConsoleApiKey> = {}): ConsoleApiKey {
+  const modelIds = overrides.model_ids ?? []
   return {
     id,
     name: id,
     is_enabled: true,
     expires_at: null,
-    model_ids: [],
+    allow_all_models: overrides.allow_all_models ?? modelIds.length === 0,
+    model_ids: modelIds,
     rpm_limit: null,
     mcp_access_enabled: false,
     transparent_injection_enabled: false,

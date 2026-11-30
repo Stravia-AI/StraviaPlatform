@@ -143,6 +143,7 @@ async fn antigravity_real_wasm_inference_matches_inference_capture() -> anyhow::
             mcp_access_enabled: false,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![route.id.into()],
             spend_limit: None,
         })

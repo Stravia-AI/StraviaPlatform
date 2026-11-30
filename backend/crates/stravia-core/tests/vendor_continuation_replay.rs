@@ -265,6 +265,7 @@ impl Harness {
                 mcp_access_enabled: false,
                 transparent_injection_enabled: false,
                 transparent_injections: Default::default(),
+                allow_all_models: None,
                 model_ids: vec![route.id.to_string()],
                 spend_limit: None,
             })

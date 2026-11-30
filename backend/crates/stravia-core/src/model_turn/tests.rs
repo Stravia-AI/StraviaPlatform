@@ -654,6 +654,7 @@ async fn gateway_with_captured_protocol(
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids,
             spend_limit: None,
         })
@@ -864,6 +865,7 @@ async fn first_token_timeout_fixture(
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![model.id.into()],
             spend_limit: None,
         })
@@ -1217,6 +1219,7 @@ async fn run_anthropic_reasoning_rejection(
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![model.id.into()],
             spend_limit: None,
         })
@@ -1352,6 +1355,7 @@ async fn request_scoped_http_errors_count_without_same_target_retries() {
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![model.id.into()],
             spend_limit: None,
         })
@@ -1791,6 +1795,7 @@ mod rpm_admission {
                 mcp_access_enabled: false,
                 transparent_injection_enabled: false,
                 transparent_injections: Default::default(),
+                allow_all_models: None,
                 model_ids: route_ids,
                 spend_limit: None,
             })
@@ -2794,6 +2799,7 @@ async fn execute_tools_without_model_capability_declarations() {
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![model.id.into()],
             spend_limit: None,
         })

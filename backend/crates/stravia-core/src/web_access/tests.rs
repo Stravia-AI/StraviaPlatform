@@ -278,6 +278,7 @@ async fn configured_adapters_observe_proxy_snapshot_empty_success_and_failover()
             transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
                 crate::db::models::TransparentInjection::WebSearch,
             ]),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })
@@ -621,6 +622,7 @@ async fn unavailable_factory_skips_offline_provider_while_retaining_available_so
             transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
                 crate::db::models::TransparentInjection::WebSearch,
             ]),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })
@@ -710,6 +712,7 @@ async fn legacy_switch_does_not_block_snapshots_and_source_changes_preserve_acti
             transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
                 crate::db::models::TransparentInjection::WebSearch,
             ]),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })
@@ -899,6 +902,7 @@ async fn configured_fetch_retries_only_failed_urls_on_secondary_provider() {
             transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
                 crate::db::models::TransparentInjection::WebSearch,
             ]),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })

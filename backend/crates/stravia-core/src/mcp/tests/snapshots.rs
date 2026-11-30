@@ -238,6 +238,7 @@ async fn cursor_validation_and_expiry_cannot_bypass_snapshot_ownership() {
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })

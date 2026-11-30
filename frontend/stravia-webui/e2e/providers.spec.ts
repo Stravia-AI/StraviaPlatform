@@ -2946,6 +2946,7 @@ test('dependency previews block referenced Provider deletion and explain Route d
             transparent_injections: [],
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
+            allow_all_models: false,
             model_ids: [routeModel.id],
           },
         ],

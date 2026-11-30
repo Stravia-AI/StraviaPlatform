@@ -159,6 +159,7 @@ async fn api_key_auth_projection_caches_reads_and_invalidates_immediately() -> a
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
             expires_at: None,
+            allow_all_models: Some(false),
             model_ids: vec![route_id.clone()],
         })
         .await?;
@@ -211,6 +212,7 @@ async fn api_key_auth_projection_caches_reads_and_invalidates_immediately() -> a
                 transparent_injection_enabled: None,
                 transparent_injections: None,
                 expires_at: None,
+                allow_all_models: None,
                 model_ids: None,
             },
         )
@@ -234,10 +236,11 @@ async fn api_key_auth_projection_caches_reads_and_invalidates_immediately() -> a
         .expect("key after currency conversion");
     assert_ne!(converted.spend_limit_nanos, Some(original_limit));
 
-    // Deleting the bound route cascades into api_key_models; cache must invalidate immediately.
+    // Deleting the bound route cascades into api_key_models; cache must invalidate immediately
+    // and restricted keys must remain restricted (never escalating to allow_all_models).
     config.routes().delete("route-a").await?;
     assert!(auth.list_bound_model_ids(&created.id).await?.is_empty());
-    assert!(auth.model_access_allowed(&created.id, "any-route").await?);
+    assert!(!auth.model_access_allowed(&created.id, "any-route").await?);
 
     // Deleting key must invalidate immediately across every lookup.
     api_keys.delete(&created.id).await?;

@@ -7,8 +7,6 @@
 //! Read-only model discovery endpoints that do not go through the proxy pipeline:
 //! `models_list` (`/v1/models`) and `codex_models_list` (`/codex/models`).
 
-use std::collections::HashSet;
-
 use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -25,22 +23,19 @@ use crate::proxy::security::{ClientCredential, Security};
 
 pub async fn models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Response {
     let credential = ClientCredential::from_inference_headers(&headers);
-    let accessible_route_ids = match Security::new(gw.storage.auth())
-        .visible_model_ids(&credential)
+    let visible_models = match Security::new(gw.storage.auth())
+        .visible_models(&credential)
         .await
     {
-        Ok(model_ids) => model_ids.into_iter().collect::<HashSet<_>>(),
+        Ok(visible) => visible,
         Err(error) => return error.render(None),
     };
-    let unrestricted_model_access = accessible_route_ids.is_empty();
 
     let cache = gw.model_cache.read().await;
     let mut models = cache
         .models
         .iter()
-        .filter(|model| {
-            unrestricted_model_access || accessible_route_ids.contains(model.id.as_str())
-        })
+        .filter(|model| visible_models.allows(model.id.as_str()))
         .filter(|model| model.purpose != Some(RoutePurpose::WebSearch))
         .filter(|model| !model.model_id.trim().is_empty())
         .map(|model| {
@@ -247,6 +242,7 @@ mod tests {
                 mcp_access_enabled: false,
                 transparent_injection_enabled: false,
                 transparent_injections: Default::default(),
+                allow_all_models: Some(false),
                 model_ids: vec![bound.id.clone().into()],
                 spend_limit: None,
             })
@@ -304,6 +300,41 @@ mod tests {
                     transparent_injection_enabled: None,
                     transparent_injections: None,
                     expires_at: None,
+                    allow_all_models: Some(false),
+                    model_ids: Some(Vec::new()),
+                    spend_limit: None,
+                },
+            )
+            .await
+            .expect("restrict to zero models");
+        assert!(matches!(
+            security
+                .authorize_principal_model(&principal, &bound)
+                .await,
+            Err(crate::error::GatewayError::Forbidden {
+                reason: crate::error::AccessDenial::ModelNotAllowed
+            })
+        ));
+        assert!(
+            listed_model_ids(models_list(State(gateway.clone()), valid_headers.clone()).await)
+                .await
+                .is_empty(),
+            "restricted key with zero bound models must see zero models"
+        );
+        gateway
+            .admin()
+            .update_api_key(
+                &key.id,
+                crate::db::models::UpdateApiKey {
+                    key: None,
+                    name: None,
+                    rpm_limit: None,
+                    is_enabled: None,
+                    mcp_access_enabled: None,
+                    transparent_injection_enabled: None,
+                    transparent_injections: None,
+                    expires_at: None,
+                    allow_all_models: Some(true),
                     model_ids: Some(Vec::new()),
                     spend_limit: None,
                 },
@@ -379,6 +410,7 @@ mod tests {
                     transparent_injection_enabled: None,
                     transparent_injections: None,
                     expires_at: None,
+                    allow_all_models: None,
                     model_ids: None,
                     spend_limit: None,
                 },
@@ -401,6 +433,7 @@ mod tests {
                     transparent_injection_enabled: None,
                     transparent_injections: None,
                     expires_at: Some(Some("2000-01-01T00:00:00Z".into())),
+                    allow_all_models: None,
                     model_ids: None,
                     spend_limit: None,
                 },
@@ -590,6 +623,7 @@ mod tests {
                 media_understanding
                     .then_some(crate::db::models::TransparentInjection::MediaUnderstanding),
             ),
+            allow_all_models: Some(false),
             model_ids: ["vision-route", "text-route", "image-route"]
                 .map(|model_id| routes[model_id].id.clone().into())
                 .to_vec(),

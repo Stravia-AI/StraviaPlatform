@@ -36,6 +36,7 @@ const key = {
   key: 'sk-console-test-only',
   is_enabled: true,
   expires_at: null,
+  allow_all_models: false,
   model_ids: ['console-model'],
   rpm_limit: null,
   mcp_access_enabled: false,
@@ -1259,7 +1260,10 @@ test('missing addresses recover and Chinese mobile users can send and stop from 
 
 test('keyboard selection determines the identity, model and reasoning used for a turn', async ({ page }) => {
   const catalog = await prepareChat(page)
-  catalog.keys = [key, { ...key, id: 'key-second', name: 'Second key', key: 'sk-second-only', model_ids: [] }]
+  catalog.keys = [
+    key,
+    { ...key, id: 'key-second', name: 'Second key', key: 'sk-second-only', allow_all_models: true, model_ids: [] },
+  ]
   catalog.models = [
     model,
     { ...model, id: 'second-model', model_id: 'second-model', display_name: 'Second model' },

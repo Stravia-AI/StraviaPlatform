@@ -1322,6 +1322,7 @@ CREATE TABLE public.api_keys (
     rpm_limit integer,
     spend_limit_nanos bigint,
     transparent_injections jsonb DEFAULT '[]'::jsonb NOT NULL,
+    allow_all_models boolean DEFAULT true NOT NULL,
     CONSTRAINT api_keys_rpm_limit_check CHECK (((rpm_limit IS NULL) OR (rpm_limit > 0))),
     CONSTRAINT api_keys_spend_limit_nanos_check CHECK (((spend_limit_nanos IS NULL) OR (spend_limit_nanos > 0))),
     CONSTRAINT api_keys_transparent_injections_check CHECK ((jsonb_typeof(transparent_injections) = 'array'::text))

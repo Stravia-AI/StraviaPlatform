@@ -622,9 +622,63 @@ async fn main() -> anyhow::Result<()> {
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
             expires_at: None,
+            allow_all_models: Some(false),
             model_ids: vec![route.id.clone().into()],
             spend_limit: None,
         })
+        .await?;
+
+    ensure!(
+        !api_key.allow_all_models && api_key.model_ids == vec![route.id.clone()],
+        "explicit model bindings start restricted"
+    );
+    let zero_model_key = admin
+        .create_api_key(CreateApiKey {
+            key: None,
+            name: format!("{backend}-zero-model-key"),
+            rpm_limit: None,
+            mcp_access_enabled: false,
+            transparent_injection_enabled: false,
+            transparent_injections: Default::default(),
+            expires_at: None,
+            allow_all_models: Some(false),
+            model_ids: Vec::new(),
+            spend_limit: None,
+        })
+        .await?;
+    ensure!(
+        !zero_model_key.allow_all_models && zero_model_key.model_ids.is_empty(),
+        "restricted empty model_ids must persist as allow_all_models=false"
+    );
+    let auth = gateway.storage.auth().context("auth store")?;
+    ensure!(
+        !auth
+            .model_access_allowed(&zero_model_key.id, &route.id)
+            .await?,
+        "restricted key with zero models must deny route access"
+    );
+    let widened_key = admin
+        .update_api_key(
+            &api_key.id,
+            serde_json::from_value(serde_json::json!({ "allow_all_models": true }))?,
+        )
+        .await?;
+    ensure!(
+        widened_key.allow_all_models && widened_key.model_ids.is_empty(),
+        "enabling allow_all_models clears explicit bindings"
+    );
+    ensure!(
+        auth.model_access_allowed(&api_key.id, &route.id).await?,
+        "allow_all_models grants route access"
+    );
+    admin
+        .update_api_key(
+            &api_key.id,
+            serde_json::from_value(serde_json::json!({
+                "allow_all_models": false,
+                "model_ids": [route.id]
+            }))?,
+        )
         .await?;
 
     ensure!(

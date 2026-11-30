@@ -49,6 +49,66 @@ pub(crate) struct MergedApiKeyUpdate {
     pub(crate) transparent_injection_enabled: bool,
     pub(crate) transparent_injections: crate::db::models::TransparentInjectionSet,
     pub(crate) expires_at: Option<String>,
+    pub(crate) allow_all_models: bool,
+    pub(crate) model_ids: Option<Vec<String>>,
+}
+
+pub(crate) fn resolve_create_model_scope(
+    allow_all_models: Option<bool>,
+    model_ids: &[String],
+) -> anyhow::Result<(bool, Vec<String>)> {
+    let normalized: Vec<String> = normalized_api_key_model_ids(model_ids)
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+    match allow_all_models {
+        Some(true) => {
+            if !normalized.is_empty() {
+                anyhow::bail!("allow_all_models cannot be combined with model_ids");
+            }
+            Ok((true, Vec::new()))
+        }
+        Some(false) => Ok((false, normalized)),
+        None => {
+            if normalized.is_empty() {
+                Ok((true, Vec::new()))
+            } else {
+                Ok((false, normalized))
+            }
+        }
+    }
+}
+
+pub(crate) fn resolve_update_model_scope(
+    current_allow_all: bool,
+    allow_all_models: Option<bool>,
+    model_ids: Option<&[String]>,
+) -> anyhow::Result<(bool, Option<Vec<String>>)> {
+    let normalized = model_ids.map(|ids| {
+        normalized_api_key_model_ids(ids)
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>()
+    });
+    match (allow_all_models, normalized) {
+        (None, None) => Ok((current_allow_all, None)),
+        (Some(true), None) => Ok((true, Some(Vec::new()))),
+        (Some(true), Some(ids)) => {
+            if !ids.is_empty() {
+                anyhow::bail!("allow_all_models cannot be combined with model_ids");
+            }
+            Ok((true, Some(Vec::new())))
+        }
+        (Some(false), None) => Ok((false, None)),
+        (Some(false), Some(ids)) => Ok((false, Some(ids))),
+        (None, Some(ids)) => {
+            if ids.is_empty() {
+                Ok((current_allow_all, Some(Vec::new())))
+            } else {
+                Ok((false, Some(ids)))
+            }
+        }
+    }
 }
 
 pub(crate) fn merge_api_key_update(
@@ -59,6 +119,11 @@ pub(crate) fn merge_api_key_update(
         Some(value) => crate::storage::money::parse_spend_limit(value.as_deref())?,
         None => current.spend_limit_nanos,
     };
+    let (allow_all_models, model_ids) = resolve_update_model_scope(
+        current.allow_all_models,
+        input.allow_all_models,
+        input.model_ids.as_deref(),
+    )?;
     Ok(MergedApiKeyUpdate {
         token: input.key.unwrap_or(current.token),
         name: input.name.unwrap_or(current.name),
@@ -75,6 +140,8 @@ pub(crate) fn merge_api_key_update(
             .transparent_injections
             .unwrap_or(current.transparent_injections),
         expires_at: input.expires_at.unwrap_or(current.expires_at),
+        allow_all_models,
+        model_ids,
     })
 }
 

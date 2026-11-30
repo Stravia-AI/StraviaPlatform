@@ -85,10 +85,13 @@ impl AuthAccessStore for RuntimeConfig {
         let generation = {
             let state = self.projection.0.lock();
             if state.trusted && state.mutations == 0 {
-                if state.values.auth_by_id.contains_key(api_key_id)
-                    && let Some(bound) = state.values.bound_models.get(api_key_id)
-                {
-                    return Ok(bound.is_empty() || bound.iter().any(|id| id == model_id));
+                if let Some(record) = state.values.auth_by_id.get(api_key_id) {
+                    if record.allow_all_models {
+                        return Ok(true);
+                    }
+                    if let Some(bound) = state.values.bound_models.get(api_key_id) {
+                        return Ok(bound.iter().any(|id| id == model_id));
+                    }
                 }
                 Some(state.generation)
             } else {
@@ -101,8 +104,11 @@ impl AuthAccessStore for RuntimeConfig {
         let Some(record) = self.find_api_key_by_id(api_key_id).await? else {
             return Ok(false);
         };
+        if record.allow_all_models {
+            return Ok(true);
+        }
         let bound = auth.list_bound_model_ids(&record.id).await?;
-        let allowed = bound.is_empty() || bound.iter().any(|id| id == model_id);
+        let allowed = bound.iter().any(|id| id == model_id);
         let unchanged = {
             let mut state = self.projection.0.lock();
             if state.trusted && state.mutations == 0 && state.generation == generation {

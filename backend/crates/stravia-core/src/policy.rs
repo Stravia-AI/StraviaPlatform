@@ -242,6 +242,7 @@ mod tests {
                 transparent_injection_enabled: false,
                 transparent_injections: crate::db::models::TransparentInjectionSet::default(),
                 expires_at: None,
+                allow_all_models: None,
                 model_ids: Vec::new(),
                 spend_limit: None,
             })

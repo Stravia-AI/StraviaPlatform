@@ -15,6 +15,7 @@ const apiKey = {
   expires_at: null,
   created_at: '2026-08-17T00:00:00Z',
   updated_at: '2026-08-17T00:00:00Z',
+  allow_all_models: true,
   model_ids: [],
 }
 

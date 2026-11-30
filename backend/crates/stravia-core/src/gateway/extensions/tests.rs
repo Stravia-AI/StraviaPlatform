@@ -79,6 +79,7 @@ async fn local_search_binding_survives_rename_and_cannot_use_a_public_name_colli
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: Vec::new(),
             spend_limit: None,
         })

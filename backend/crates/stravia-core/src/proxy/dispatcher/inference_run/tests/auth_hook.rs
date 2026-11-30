@@ -129,6 +129,7 @@ async fn expired_key_is_rejected_before_request_hook_model_rewrite() {
             mcp_access_enabled: false,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![final_route.id.into()],
             spend_limit: None,
         })
@@ -238,6 +239,7 @@ async fn hook_rewrite_checks_the_final_model_binding() {
             mcp_access_enabled: false,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![initial_model_id],
             spend_limit: None,
         })

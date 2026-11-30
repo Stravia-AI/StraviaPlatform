@@ -984,6 +984,7 @@ test('Model Route curl always includes the selected API Key', async ({ page }) =
             is_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: [],
+            allow_all_models: false,
             model_ids: ['model-gpt'],
           },
         ],

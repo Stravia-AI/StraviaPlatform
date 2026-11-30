@@ -67,7 +67,7 @@ CREATE TABLE api_keys (
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 , mcp_access_enabled INTEGER NOT NULL DEFAULT 0, transparent_injection_enabled INTEGER NOT NULL DEFAULT 0, rpm_limit INTEGER CHECK (rpm_limit IS NULL OR rpm_limit > 0), spend_limit_nanos INTEGER
     CHECK (spend_limit_nanos IS NULL OR spend_limit_nanos > 0), transparent_injections TEXT NOT NULL DEFAULT '[]'
-    CHECK (json_valid(transparent_injections) AND json_type(transparent_injections) = 'array'));
+    CHECK (json_valid(transparent_injections) AND json_type(transparent_injections) = 'array'), allow_all_models INTEGER NOT NULL DEFAULT 1);
 
 CREATE TABLE artifact_download_grants (
     token_hash TEXT PRIMARY KEY,
@@ -1757,12 +1757,14 @@ CREATE TRIGGER api_keys_boolean_insert BEFORE INSERT ON api_keys
 WHEN (typeof(NEW.is_enabled) <> 'integer' OR NEW.is_enabled NOT IN (0, 1))
   OR (typeof(NEW.mcp_access_enabled) <> 'integer' OR NEW.mcp_access_enabled NOT IN (0, 1))
   OR (typeof(NEW.transparent_injection_enabled) <> 'integer' OR NEW.transparent_injection_enabled NOT IN (0, 1))
+  OR (typeof(NEW.allow_all_models) <> 'integer' OR NEW.allow_all_models NOT IN (0, 1))
 BEGIN SELECT RAISE(ABORT, 'invalid boolean value'); END;
 
 CREATE TRIGGER api_keys_boolean_update BEFORE UPDATE ON api_keys
 WHEN (typeof(NEW.is_enabled) <> 'integer' OR NEW.is_enabled NOT IN (0, 1))
   OR (typeof(NEW.mcp_access_enabled) <> 'integer' OR NEW.mcp_access_enabled NOT IN (0, 1))
   OR (typeof(NEW.transparent_injection_enabled) <> 'integer' OR NEW.transparent_injection_enabled NOT IN (0, 1))
+  OR (typeof(NEW.allow_all_models) <> 'integer' OR NEW.allow_all_models NOT IN (0, 1))
 BEGIN SELECT RAISE(ABORT, 'invalid boolean value'); END;
 
 CREATE TRIGGER history_search_segments_delete AFTER DELETE ON history_search_segments BEGIN

@@ -329,7 +329,7 @@ export class ConsoleChatController {
   }
   private allowedModels(keyId: string | null): Route[] {
     const key = this.apiKeys.find((candidate) => candidate.id === keyId)
-    return key ? this.models.filter((model) => model.is_enabled && apiKeyAllowsModel(key.model_ids, model.id)) : []
+    return key ? this.models.filter((model) => model.is_enabled && apiKeyAllowsModel(key, model.id)) : []
   }
   readOnlyReasonFor(id: string): ConsoleReadOnlyReason | null {
     if (!this.catalogLoaded) return null
@@ -354,7 +354,7 @@ export class ConsoleChatController {
     )
     if (!connectableModels.length) return 'disabled-models'
     if (!this.apiKeys.length) return 'no-keys'
-    if (!this.keys().some((key) => connectableModels.some((model) => apiKeyAllowsModel(key.model_ids, model.id))))
+    if (!this.keys().some((key) => connectableModels.some((model) => apiKeyAllowsModel(key, model.id))))
       return 'unavailable-keys'
     return null
   }

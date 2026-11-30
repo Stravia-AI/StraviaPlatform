@@ -19,6 +19,7 @@ const model: Route = {
   targets: [],
 }
 function key(id: string, overrides: Partial<ApiKey> = {}): ApiKey {
+  const modelIds = overrides.model_ids ?? []
   return {
     id,
     name: id,
@@ -31,7 +32,8 @@ function key(id: string, overrides: Partial<ApiKey> = {}): ApiKey {
     expires_at: null,
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
-    model_ids: [],
+    allow_all_models: overrides.allow_all_models ?? modelIds.length === 0,
+    model_ids: modelIds,
     ...overrides,
   }
 }

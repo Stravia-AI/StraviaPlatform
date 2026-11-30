@@ -272,6 +272,7 @@ async fn provider_route_and_key(
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![route.id.into()],
             spend_limit: None,
         })
@@ -2968,6 +2969,7 @@ async fn manually_installed_devin_discovers_families_assigns_a_router_and_stream
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![route.id.into()],
             spend_limit: None,
         })

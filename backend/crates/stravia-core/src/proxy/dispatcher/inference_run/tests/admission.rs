@@ -348,6 +348,7 @@ async fn principal_rpm_atomic_burst_isolates_keys_and_retains_cancelled_admissio
             mcp_access_enabled: false,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: Vec::new(),
             spend_limit: None,
         })

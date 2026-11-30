@@ -28,6 +28,7 @@ async fn merged_full_read_scope_does_not_count_as_client_declaration() {
                 crate::db::models::TransparentInjection::MediaUnderstanding,
                 crate::db::models::TransparentInjection::HistoryRecall,
             ]),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })
@@ -103,6 +104,7 @@ async fn disabled_transparent_injection_does_not_expose_history_reader() {
             transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
                 crate::db::models::TransparentInjection::HistoryRecall,
             ]),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })
@@ -164,6 +166,7 @@ async fn internal_agent_reader_cannot_access_history_for_history_key() {
             transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
                 crate::db::models::TransparentInjection::HistoryRecall,
             ]),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })
@@ -221,6 +224,7 @@ async fn history_recall_injection_gates_history_paths_in_transparent_read() {
                 mcp_access_enabled: false,
                 transparent_injection_enabled: true,
                 transparent_injections: injections,
+                allow_all_models: None,
                 model_ids: vec![],
                 spend_limit: None,
             })

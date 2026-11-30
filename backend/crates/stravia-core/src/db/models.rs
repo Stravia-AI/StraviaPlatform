@@ -602,6 +602,7 @@ pub struct ApiKey {
     pub expires_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    pub allow_all_models: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -627,6 +628,7 @@ pub struct ApiKeyWithBindings {
     pub expires_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    pub allow_all_models: bool,
     pub model_ids: Vec<String>,
 }
 
@@ -865,6 +867,8 @@ pub struct CreateApiKey {
     #[serde(default)]
     pub transparent_injections: TransparentInjectionSet,
     #[serde(default)]
+    pub allow_all_models: Option<bool>,
+    #[serde(default)]
     pub model_ids: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -885,6 +889,7 @@ pub struct UpdateApiKey {
     pub transparent_injections: Option<TransparentInjectionSet>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub expires_at: Option<Option<String>>,
+    pub allow_all_models: Option<bool>,
     pub model_ids: Option<Vec<String>>,
 }
 

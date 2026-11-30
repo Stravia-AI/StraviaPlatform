@@ -158,6 +158,7 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
             transparent_injections: TransparentInjectionSet::from_items([
                 TransparentInjection::WebSearch,
             ]),
+            allow_all_models: None,
             model_ids: vec![route.id.into()],
             spend_limit: None,
         })
@@ -357,6 +358,7 @@ async fn deepseek_search_live_upstream_smoke() -> anyhow::Result<()> {
             transparent_injections: TransparentInjectionSet::from_items([
                 TransparentInjection::WebSearch,
             ]),
+            allow_all_models: None,
             model_ids: vec![route.id.into()],
             spend_limit: None,
         })

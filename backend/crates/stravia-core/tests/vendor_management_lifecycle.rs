@@ -422,6 +422,7 @@ async fn api_key(gateway: &Gateway, route_id: &str) -> anyhow::Result<String> {
             mcp_access_enabled: false,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![route_id.into()],
             spend_limit: None,
         })

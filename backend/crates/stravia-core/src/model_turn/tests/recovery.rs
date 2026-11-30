@@ -88,6 +88,7 @@ async fn execute_fails_over_before_canonical_output_and_returns_the_locked_targe
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![model.id.into()],
             spend_limit: None,
         })
@@ -182,6 +183,7 @@ async fn http_continuation_not_retained_by_zdr_replays_full_request_once() {
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![model.id.into()],
             spend_limit: None,
         })
@@ -309,6 +311,7 @@ async fn execute_does_not_fail_over_after_the_first_canonical_delta() {
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![model.id.into()],
             spend_limit: None,
         })
@@ -501,6 +504,7 @@ async fn clean_empty_stream_eof_caps_same_target_retries_and_fails_over() {
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![model.id.into()],
             spend_limit: None,
         })

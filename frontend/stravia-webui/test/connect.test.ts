@@ -4,9 +4,11 @@ import { apiKeyAllowsModel, buildCode, defineClientModel, maskApiKey } from '../
 import type { Route } from '../src/lib/types'
 
 describe('Connect clients', () => {
-  test('treats an empty API Key model scope as unrestricted', () => {
-    expect(apiKeyAllowsModel([], 'model-id')).toBe(true)
-    expect(apiKeyAllowsModel(['other-model-id'], 'model-id')).toBe(false)
+  test('respects explicit allow_all_models and allows empty restricted allowlists', () => {
+    expect(apiKeyAllowsModel({ allow_all_models: true, model_ids: [] }, 'model-id')).toBe(true)
+    expect(apiKeyAllowsModel({ allow_all_models: false, model_ids: [] }, 'model-id')).toBe(false)
+    expect(apiKeyAllowsModel({ allow_all_models: false, model_ids: ['model-id'] }, 'model-id')).toBe(true)
+    expect(apiKeyAllowsModel({ allow_all_models: false, model_ids: ['other-model-id'] }, 'model-id')).toBe(false)
   })
 
   test('masks API Keys consistently without exposing most of the prefix', () => {
