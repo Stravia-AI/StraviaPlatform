@@ -2407,6 +2407,9 @@
   "model_editor_group_move_to_layer": "Move to Layer {index}",
   "model_editor_group_split_layer": "Split into new layer",
   "model_editor_group_disable": "Disable group",
+  "model_editor_target_more_actions": "More actions for destination {index}",
+  "model_editor_target_disable": "Disable destination",
+  "model_editor_target_remove": "Remove destination",
   "model_editor_group_inherited_toast": "{provider} inherited the target model group's shared settings.",
   "model_editor_group_synced_toast": "Synced {count} shared accounts to the target model group's settings.",
   "model_editor_group_updated_toast": "Updated group settings for {count} accounts in draft.",
@@ -2430,13 +2433,25 @@
   "model_editor_batch_add_select_all": "Select all available",
   "model_editor_batch_add_deselect_all": "Clear selection",
   "model_editor_batch_add_already_in_group": "In group",
+  "model_editor_batch_add_in_other_scope": "In other layer / disabled",
   "model_editor_batch_add_synced_model": "Synced",
-  "model_editor_batch_add_not_in_synced_list": "Not in synced list",
   "model_editor_batch_add_selected_count": "{count} selected",
   "model_editor_batch_add_submit": "Add {count} accounts",
   "model_editor_batch_add_submit_single": "Add 1 account",
   "model_editor_batch_add_added_toast": "Added {count} accounts to the model group.",
   "model_editor_batch_add_empty": "No matching providers found.",
+  "model_editor_batch_add_all_added": "All accounts of this provider type with this model are already added.",
+  "model_editor_batch_add_no_other_with_model": "No other accounts of this provider type provide this model.",
+  "model_editor_batch_add_load_failed": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "Could not load the model list for 1 provider.",
+        "countPlural=other": "Could not load model lists for {count} providers."
+      }
+    }
+  ],
   "model_editor_batch_add_loading_inventory": "Checking provider model inventories…",
   "currency_custom_currency": "Custom currency",
   "currency_display_currency": "Display currency",

@@ -1,5 +1,40 @@
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+
+/// 计算路由目标分组使用的供应商类型键：
+/// 同一供应商类型下相同上游模型 ID 才聚合为一个模型组；
+/// `custom` 通用配置按线协议进一步区分，避免不同协议的自定义连接错误聚合。
+pub(super) fn target_group_provider_type(provider: &crate::db::models::Provider) -> String {
+    if let Some(vendor) = provider
+        .vendor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if vendor == "custom" {
+            let protocol = provider.protocol.trim();
+            return if protocol.is_empty() {
+                "custom".to_owned()
+            } else {
+                format!("custom:{protocol}")
+            };
+        }
+        return vendor.to_owned();
+    }
+    if let Some(preset) = provider
+        .preset_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return preset.to_owned();
+    }
+    let protocol = provider.protocol.trim();
+    if !protocol.is_empty() {
+        return protocol.to_owned();
+    }
+    format!("provider:{}", provider.id.trim())
+}
 
 #[derive(PartialEq, Eq, Clone)]
 struct EffectiveTargetProfile {
@@ -161,25 +196,49 @@ impl RouteModule<'_> {
         Ok(())
     }
 
-    /// 校验并解析同层同模型组内每个 Target 的 `config_mode`。
+    async fn resolve_provider_types<'a>(
+        &self,
+        provider_ids: impl IntoIterator<Item = &'a str>,
+    ) -> anyhow::Result<HashMap<String, String>> {
+        let mut types = HashMap::new();
+        for raw_id in provider_ids {
+            let provider_id = raw_id.trim();
+            if provider_id.is_empty() || types.contains_key(provider_id) {
+                continue;
+            }
+            let provider = self.get_provider(provider_id).await?;
+            types.insert(provider_id.to_owned(), target_group_provider_type(&provider));
+        }
+        Ok(types)
+    }
+
+    /// 校验并解析同层同供应商类型同模型组内每个 Target 的 `config_mode`。
     /// 显式声明为 `shared` 的同组成员必须拥有一致的超时、重试预算、冷却与思考映射控制；
     /// 省略 `config_mode` 的旧调用方按存量与组内一致性安全推导，避免静默覆写或破坏兼容。
-    pub(super) fn resolve_target_config_modes(
+    pub(super) async fn resolve_target_config_modes(
         &self,
         existing: &[TargetConfig],
         proposed: &mut [CreateTarget],
     ) -> anyhow::Result<()> {
-        let mut groups: BTreeMap<(bool, i32, String), Vec<usize>> = BTreeMap::new();
+        let provider_types = self
+            .resolve_provider_types(proposed.iter().map(|target| target.provider_id.as_str()))
+            .await?;
+        let mut groups: BTreeMap<(bool, i32, String, String), Vec<usize>> = BTreeMap::new();
         for (index, target) in proposed.iter().enumerate() {
+            let provider_type = provider_types
+                .get(target.provider_id.trim())
+                .cloned()
+                .unwrap_or_default();
             let key = (
                 target.enabled,
                 target.priority.unwrap_or(DEFAULT_TARGET_PRIORITY),
+                provider_type,
                 target.model.trim().to_owned(),
             );
             groups.entry(key).or_default().push(index);
         }
 
-        for ((enabled, priority, model), indices) in groups {
+        for ((enabled, priority, provider_type, model), indices) in groups {
             let profiles: Vec<EffectiveTargetProfile> = indices
                 .iter()
                 .map(|&idx| effective_create_target_profile(&proposed[idx]))
@@ -202,6 +261,7 @@ impl RouteModule<'_> {
                         "Shared targets in the same model group must have identical timeout, retry budget, cooldown, and thinking controls",
                         serde_json::json!({
                             "model": model,
+                            "provider_type": provider_type,
                             "enabled": enabled,
                             "priority": priority,
                         }),
@@ -319,6 +379,7 @@ impl RouteModule<'_> {
             input.enabled,
             input.priority,
             &input.model,
+            input.provider_type.as_deref(),
             Some(input.level),
             input.include_custom,
         )
@@ -335,6 +396,7 @@ impl RouteModule<'_> {
             input.enabled,
             input.priority,
             &input.model,
+            input.provider_type.as_deref(),
             None,
             input.include_custom,
         )
@@ -384,6 +446,7 @@ impl RouteModule<'_> {
         // 单目标重置/重新生成若导致其配置偏离同组其他共享成员，自动转为独立配置，保持共享组不变量。
         if targets[edited_index].config_mode == Some(TargetConfigMode::Shared) {
             let edited_profile = effective_create_target_profile(&targets[edited_index]);
+            let edited_provider_type = target_group_provider_type(&provider);
             let group_key = (
                 targets[edited_index].enabled,
                 targets[edited_index]
@@ -391,16 +454,25 @@ impl RouteModule<'_> {
                     .unwrap_or(DEFAULT_TARGET_PRIORITY),
                 targets[edited_index].model.trim().to_owned(),
             );
-            let conflicts_with_shared_peer = targets.iter().enumerate().any(|(idx, candidate)| {
-                idx != edited_index
-                    && candidate.config_mode == Some(TargetConfigMode::Shared)
-                    && (
+            let mut conflicts_with_shared_peer = false;
+            for (idx, candidate) in targets.iter().enumerate() {
+                if idx == edited_index
+                    || candidate.config_mode != Some(TargetConfigMode::Shared)
+                    || (
                         candidate.enabled,
                         candidate.priority.unwrap_or(DEFAULT_TARGET_PRIORITY),
                         candidate.model.trim(),
-                    ) == (group_key.0, group_key.1, group_key.2.as_str())
-                    && effective_create_target_profile(candidate) != edited_profile
-            });
+                    ) != (group_key.0, group_key.1, group_key.2.as_str())
+                    || effective_create_target_profile(candidate) == edited_profile
+                {
+                    continue;
+                }
+                let candidate_provider = self.get_provider(candidate.provider_id.trim()).await?;
+                if target_group_provider_type(&candidate_provider) == edited_provider_type {
+                    conflicts_with_shared_peer = true;
+                    break;
+                }
+            }
             if conflicts_with_shared_peer {
                 targets[edited_index].config_mode = Some(TargetConfigMode::Custom);
             }
@@ -417,32 +489,40 @@ impl RouteModule<'_> {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn replace_group_generated_thinking_rows(
         &self,
         route_id: &str,
         enabled: bool,
         priority: i32,
         model: &str,
+        provider_type: Option<&str>,
         only_level: Option<ThinkingLevel>,
         include_custom: bool,
     ) -> anyhow::Result<RouteConfig> {
         let _guard = self.gw.route_media_mutation.lock().await;
         let route = self.get(route_id).await?;
         let model = normalize_model_id(model)?;
+        let provider_type = provider_type.map(str::trim).filter(|value| !value.is_empty());
         let mut targets = route_targets_for_update(&route);
 
-        let matched_indices: Vec<usize> = route
-            .targets
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, target)| {
-                let in_group = target.enabled == enabled
-                    && target.priority == priority
-                    && target.model().as_str() == model;
-                let selected = include_custom || target.config_mode == TargetConfigMode::Shared;
-                (in_group && selected).then_some(idx)
-            })
-            .collect();
+        let mut matched_indices = Vec::new();
+        for (idx, target) in route.targets.iter().enumerate() {
+            let in_scope = target.enabled == enabled
+                && target.priority == priority
+                && target.model().as_str() == model;
+            let selected = include_custom || target.config_mode == TargetConfigMode::Shared;
+            if !in_scope || !selected {
+                continue;
+            }
+            if let Some(expected_type) = provider_type {
+                let target_provider = self.get_provider(target.provider_id().as_str()).await?;
+                if target_group_provider_type(&target_provider) != expected_type {
+                    continue;
+                }
+            }
+            matched_indices.push(idx);
+        }
         if matched_indices.is_empty() {
             return Err(coded_error(
                 "TARGET_GROUP_NOT_FOUND",
@@ -452,6 +532,7 @@ impl RouteModule<'_> {
                     "enabled": enabled,
                     "priority": priority,
                     "model": model,
+                    "provider_type": provider_type,
                 }),
             ));
         }
@@ -520,7 +601,8 @@ impl RouteModule<'_> {
 
         self.ensure_thinking_controls_representable(&targets)
             .await?;
-        self.resolve_target_config_modes(&route.targets, &mut targets)?;
+        self.resolve_target_config_modes(&route.targets, &mut targets)
+            .await?;
         self.change_record(
             route_id,
             UpdateRoute {

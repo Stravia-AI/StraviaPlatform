@@ -7,7 +7,9 @@ import {
   countDistinctTargetAccounts,
   createRouteTarget,
   createRouteTargetForms,
+  filterBatchAddCandidates,
   groupLaneTargetsByModel,
+  hasOtherSameTypeProvidersForModel,
   inheritGroupConfigForNewTarget,
   mergeLaneIntoUpper,
   millisecondsToSeconds,
@@ -22,17 +24,19 @@ import {
   priorityLanes,
   reorderRouteTargetBefore,
   routeSupportedThinkingLevels,
+  sameTypeProvidersForBatchAdd,
   secondsToMilliseconds,
   setTargetConfigMode,
   stepModelGroup,
   stepTargetSplitMerge,
   summarizeTargetGroupConfig,
   swapAdjacentLanes,
+  targetGroupProviderType,
   THINKING_LEVELS,
   updateModelGroupConfig,
   type RouteTargetForm,
 } from '../src/lib/components/route-targets-form'
-import type { Route, ThinkingLevel, ThinkingLevelMapping } from '../src/lib/types'
+import type { Provider, ProviderModelSummary, Route, ThinkingLevel, ThinkingLevelMapping } from '../src/lib/types'
 
 function routeWithTargets(): Route {
   return {
@@ -528,6 +532,220 @@ describe('route targets form', () => {
     targets.push(createRouteTarget(targets, { providerId: '   ', model: 'draft', enabled: false, priority: 0 }))
     expect(countDistinctTargetAccounts(targets)).toBe(2)
     expect(countDistinctTargetAccounts([])).toBe(0)
+  })
+
+  test('groups targets by provider type + model id and isolates config inheritance across provider types', () => {
+    const providers = [
+      { id: 'codex-1', vendor: 'openai-codex', preset_key: 'openai', protocol: 'openai-responses' },
+      { id: 'codex-2', vendor: 'openai-codex', preset_key: 'openai', protocol: 'openai-responses' },
+      { id: 'gateway-1', vendor: 'gateway', preset_key: 'openrouter', protocol: 'openai-compatible' },
+      { id: 'custom-anth', vendor: 'custom', preset_key: null, protocol: 'anthropic-messages' },
+      { id: 'custom-oai', vendor: 'custom', preset_key: null, protocol: 'openai-compatible' },
+    ] as const
+
+    expect(targetGroupProviderType(providers[0])).toBe('openai-codex')
+    expect(targetGroupProviderType(providers[2])).toBe('gateway')
+    expect(targetGroupProviderType(providers[3])).toBe('custom:anthropic-messages')
+    expect(targetGroupProviderType(providers[4])).toBe('custom:openai-compatible')
+
+    const targets: RouteTargetForm[] = []
+    const codexA = createRouteTarget(targets, {
+      providerId: 'codex-1',
+      model: 'gpt-5',
+      enabled: true,
+      priority: 0,
+      firstTokenTimeoutSeconds: 45,
+      configMode: 'shared',
+    })
+    targets.push(codexA)
+    const codexB = createRouteTarget(targets, {
+      providerId: 'codex-2',
+      model: 'gpt-5',
+      enabled: true,
+      priority: 0,
+      firstTokenTimeoutSeconds: 45,
+      configMode: 'shared',
+    })
+    targets.push(codexB)
+    const gatewayA = createRouteTarget(targets, {
+      providerId: 'gateway-1',
+      model: 'gpt-5',
+      enabled: true,
+      priority: 0,
+      firstTokenTimeoutSeconds: 120,
+      configMode: 'shared',
+    })
+    targets.push(gatewayA)
+    const customAnth = createRouteTarget(targets, {
+      providerId: 'custom-anth',
+      model: 'gpt-5',
+      enabled: true,
+      priority: 0,
+      firstTokenTimeoutSeconds: 90,
+      configMode: 'shared',
+    })
+    targets.push(customAnth)
+    const customOai = createRouteTarget(targets, {
+      providerId: 'custom-oai',
+      model: 'gpt-5',
+      enabled: true,
+      priority: 0,
+      firstTokenTimeoutSeconds: 60,
+      configMode: 'shared',
+    })
+    targets.push(customOai)
+
+    const groups = groupLaneTargetsByModel(targets, { enabled: true, priority: 0 }, providers)
+    expect(groups.map((group) => [group.providerType, group.model, group.targets.length])).toEqual([
+      ['openai-codex', 'gpt-5', 2],
+      ['gateway', 'gpt-5', 1],
+      ['custom:anthropic-messages', 'gpt-5', 1],
+      ['custom:openai-compatible', 'gpt-5', 1],
+    ])
+
+    // 更新 openai-codex 组配置不会波及同模型 ID 的 gateway 或 custom 组
+    const updated = updateModelGroupConfig(
+      targets,
+      { enabled: true, priority: 0 },
+      'gpt-5',
+      {
+        firstTokenTimeoutSeconds: 30,
+        targetRetryBudget: 4,
+        targetCooldownSeconds: 20,
+        thinkingLevelMap: [],
+      },
+      { providerType: 'openai-codex', providers },
+    )
+    expect(updated).toEqual({ updatedCount: 2, overwrittenCustomCount: 0 })
+    expect(codexA.firstTokenTimeoutSeconds).toBe(30)
+    expect(codexB.firstTokenTimeoutSeconds).toBe(30)
+    expect(gatewayA.firstTokenTimeoutSeconds).toBe(120)
+    expect(customAnth.firstTokenTimeoutSeconds).toBe(90)
+    expect(customOai.firstTokenTimeoutSeconds).toBe(60)
+
+    // 跨供应商类型加入同层时，不继承异类型共享组配置
+    const incomingGateway = createRouteTarget(targets, {
+      providerId: 'custom-oai',
+      model: 'gpt-5',
+      enabled: true,
+      priority: 10,
+      firstTokenTimeoutSeconds: 75,
+      configMode: 'shared',
+    })
+    targets.push(incomingGateway)
+    const inherited = inheritGroupConfigForNewTarget(
+      [codexA, codexB],
+      incomingGateway,
+      { enabled: true, priority: 0 },
+      providers,
+    )
+    expect(inherited).toBe(false)
+    expect(incomingGateway.firstTokenTimeoutSeconds).toBe(75)
+
+    // 合并下层进入上层时，仅与同供应商类型共享组同步
+    const lowerCustomAnth = createRouteTarget(targets, {
+      providerId: 'custom-anth',
+      model: 'gpt-5',
+      enabled: true,
+      priority: 10,
+      firstTokenTimeoutSeconds: 15,
+      configMode: 'shared',
+    })
+    targets.push(lowerCustomAnth)
+    const merged = mergeLaneIntoUpper(targets, 10, 0, providers)
+    expect(merged).toEqual({ moved: 2, syncedShared: 2 })
+    expect(incomingGateway.firstTokenTimeoutSeconds).toBe(60)
+    expect(lowerCustomAnth.firstTokenTimeoutSeconds).toBe(90)
+  })
+
+  test('filters batch-add candidates to same provider type with synced available matching-purpose model', () => {
+    const makeProvider = (overrides: Partial<Provider> & { id: string; name: string }): Provider => ({
+      protocol: 'openai-responses',
+      base_url: 'https://example.test',
+      proxy_mode: 'none',
+      is_enabled: true,
+      vendor: 'openai-codex',
+      preset_key: 'openai',
+      created_at: '2026-08-17T00:00:00Z',
+      updated_at: '2026-08-17T00:00:00Z',
+      ...overrides,
+    })
+    const makeModel = (
+      id: string,
+      opts: { available?: boolean; route_purposes?: ProviderModelSummary['route_purposes'] } = {},
+    ): ProviderModelSummary => ({
+      id,
+      name: id,
+      available: opts.available ?? true,
+      source_kind: 'discovered',
+      snapshot_state: { type: 'unregistered' },
+      selection_policy: 'auto',
+      specification: {},
+      revision: 1,
+      route_purposes: opts.route_purposes ?? ['inference'],
+    })
+
+    const providers: Provider[] = [
+      makeProvider({ id: 'codex-in-group', name: 'Codex In Group' }),
+      makeProvider({ id: 'codex-other-lane', name: 'Codex Other Lane' }),
+      makeProvider({ id: 'codex-eligible', name: 'Codex Eligible' }),
+      makeProvider({ id: 'codex-no-model', name: 'Codex Missing Model' }),
+      makeProvider({ id: 'codex-unavailable', name: 'Codex Unavailable Model' }),
+      makeProvider({ id: 'codex-wrong-purpose', name: 'Codex Image Gen Only' }),
+      makeProvider({ id: 'gateway-same-model', name: 'Gateway Same Model', vendor: 'gateway', protocol: 'openai-compatible' }),
+      makeProvider({ id: 'custom-other-proto', name: 'Custom Anthropic', vendor: 'custom', protocol: 'anthropic-messages' }),
+    ]
+
+    const inventories = new Map<string, ProviderModelSummary[] | null>([
+      ['codex-in-group', [makeModel('gpt-5')]],
+      ['codex-other-lane', [makeModel('gpt-5')]],
+      ['codex-eligible', [makeModel('gpt-5'), makeModel('gpt-5-mini')]],
+      ['codex-no-model', [makeModel('gpt-4.1')]],
+      ['codex-unavailable', [makeModel('gpt-5', { available: false })]],
+      ['codex-wrong-purpose', [makeModel('gpt-5', { route_purposes: ['image_generation'] })]],
+      ['gateway-same-model', [makeModel('gpt-5')]],
+      ['custom-other-proto', [makeModel('gpt-5')]],
+    ])
+
+    expect(sameTypeProvidersForBatchAdd(providers, 'openai-codex').map((p) => p.id)).toEqual([
+      'codex-in-group',
+      'codex-other-lane',
+      'codex-eligible',
+      'codex-no-model',
+      'codex-unavailable',
+      'codex-wrong-purpose',
+    ])
+
+    const candidates = filterBatchAddCandidates({
+      providers,
+      providerType: 'openai-codex',
+      model: 'gpt-5',
+      purpose: 'inference',
+      existingInGroupIds: new Set(['codex-in-group']),
+      existingInRouteIds: new Set(['codex-in-group', 'codex-other-lane']),
+      inventories,
+    })
+
+    expect(candidates.map((entry) => [entry.provider.id, entry.selectable, entry.alreadyInGroup, entry.alreadyInOtherScope])).toEqual([
+      ['codex-eligible', true, false, false],
+      ['codex-in-group', false, true, false],
+      ['codex-other-lane', false, false, true],
+    ])
+
+    expect(
+      hasOtherSameTypeProvidersForModel(
+        providers,
+        'openai-codex',
+        new Set(['codex-in-group', 'codex-other-lane']),
+      ),
+    ).toBe(true)
+    expect(
+      hasOtherSameTypeProvidersForModel(
+        providers,
+        'gateway',
+        new Set(['gateway-same-model']),
+      ),
+    ).toBe(false)
   })
 })
 

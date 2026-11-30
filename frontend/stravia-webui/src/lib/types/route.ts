@@ -114,6 +114,7 @@ export interface TargetGroupThinkingResetInput {
   enabled: boolean
   priority: number
   model: string
+  provider_type?: string
   level: ThinkingLevel
   include_custom?: boolean
 }
@@ -122,6 +123,7 @@ export interface TargetGroupThinkingRegenerateInput {
   enabled: boolean
   priority: number
   model: string
+  provider_type?: string
   include_custom?: boolean
 }
 

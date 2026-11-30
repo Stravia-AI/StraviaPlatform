@@ -41,6 +41,8 @@ pub struct TargetGroupThinkingResetInput {
     pub enabled: bool,
     pub priority: i32,
     pub model: String,
+    #[serde(default)]
+    pub provider_type: Option<String>,
     pub level: ThinkingLevel,
     #[serde(default)]
     pub include_custom: bool,
@@ -52,6 +54,8 @@ pub struct TargetGroupThinkingRegenerateInput {
     pub enabled: bool,
     pub priority: i32,
     pub model: String,
+    #[serde(default)]
+    pub provider_type: Option<String>,
     #[serde(default)]
     pub include_custom: bool,
 }
@@ -152,7 +156,8 @@ impl<'a> RouteModule<'a> {
         self.prepare_thinking_maps(&[], &mut input.targets).await?;
         self.ensure_thinking_controls_representable(&input.targets)
             .await?;
-        self.resolve_target_config_modes(&[], &mut input.targets)?;
+        self.resolve_target_config_modes(&[], &mut input.targets)
+            .await?;
         self.create_record(input).await
     }
 
@@ -222,7 +227,8 @@ impl<'a> RouteModule<'a> {
             self.prepare_thinking_maps(&current.targets, targets)
                 .await?;
             self.ensure_thinking_controls_representable(targets).await?;
-            self.resolve_target_config_modes(&current.targets, targets)?;
+            self.resolve_target_config_modes(&current.targets, targets)
+                .await?;
         }
         self.change_record(route_id, input).await
     }
@@ -601,16 +607,24 @@ impl<'a> RouteModule<'a> {
                 })
                 .await;
         };
-        let shared_peer = one_click
-            .then(|| {
-                existing.targets.iter().find(|target| {
-                    target.enabled
-                        && target.priority == priority
-                        && target.model().as_str() == provider_model_id
-                        && target.config_mode == TargetConfigMode::Shared
-                })
-            })
-            .flatten();
+        let provider_type = thinking_map::target_group_provider_type(&provider);
+        let mut shared_peer = None;
+        if one_click {
+            for target in &existing.targets {
+                if !target.enabled
+                    || target.priority != priority
+                    || target.model().as_str() != provider_model_id
+                    || target.config_mode != TargetConfigMode::Shared
+                {
+                    continue;
+                }
+                let peer_provider = self.get_provider(target.provider_id().as_str()).await?;
+                if thinking_map::target_group_provider_type(&peer_provider) == provider_type {
+                    shared_peer = Some(target);
+                    break;
+                }
+            }
+        }
         let mut targets = existing
             .targets
             .iter()

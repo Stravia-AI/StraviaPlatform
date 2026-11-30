@@ -57,10 +57,11 @@ interface Props {
   providers: Provider[]
   allProviders: Provider[]
   otherEnabledTargetCount: number
-  /** Total members in the edited target's current (scope, model) group (including this target). */
+  /** Total members in the edited target's current (scope, providerType, model) group (including this target). */
   groupMemberCount: number
-  /** Shared config of a peer in the same (scope, model) group, if one exists. */
+  /** Shared config of a peer in the same (scope, providerType, model) group, if one exists. */
   sharedPeerConfig: TargetGroupConfig | undefined
+  providerTypeLabel?: string
   providerLabel: (target: RouteTargetForm) => string
   modelDisplayName: (target: RouteTargetForm) => string
   selectedSummary: (target: RouteTargetForm) => ProviderModelSummary | undefined
@@ -91,6 +92,7 @@ let {
   otherEnabledTargetCount,
   groupMemberCount,
   sharedPeerConfig,
+  providerTypeLabel = '',
   providerLabel,
   modelDisplayName,
   selectedSummary,
@@ -211,6 +213,9 @@ function handleToggleEnabled(
           <Badge variant={target.enabled ? 'default' : 'secondary'}>
             {target.enabled ? m.model_editor_enabled() : m.model_editor_disabled()}
           </Badge>
+          {#if configured && providerTypeLabel}
+            <Badge variant="outline" data-slot="target-detail-provider-type">{providerTypeLabel}</Badge>
+          {/if}
           {#if target.configMode === 'custom'}
             <Badge variant="outline" class="border-warning/50 bg-warning/10 text-warning">
               {m.model_editor_custom_badge()}

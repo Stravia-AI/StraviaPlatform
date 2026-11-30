@@ -2552,7 +2552,8 @@ async fn regenerate_updates_derived_supported_levels() -> anyhow::Result<()> {
 #[tokio::test]
 async fn target_config_mode_round_trips_rejects_shared_conflicts_and_regenerates_group_atomically()
 -> anyhow::Result<()> {
-    let (_data_dir, gateway, provider_a) = route_fixture().await?;
+    let (_data_dir, gateway, provider_a) =
+        route_fixture_with_protocol("anthropic-messages").await?;
     let admin = gateway.admin();
     let create_provider = |name: &str| {
         let admin = admin.clone();
@@ -2763,6 +2764,7 @@ async fn target_config_mode_round_trips_rejects_shared_conflicts_and_regenerates
                 enabled: true,
                 priority: 0,
                 model: "gemini-4-neon".into(),
+                provider_type: Some("custom:anthropic-messages".into()),
                 include_custom: false,
             },
         )
@@ -2811,6 +2813,7 @@ async fn target_config_mode_round_trips_rejects_shared_conflicts_and_regenerates
                 enabled: true,
                 priority: 0,
                 model: "gemini-4-neon".into(),
+                provider_type: Some("custom:anthropic-messages".into()),
                 level: ThinkingLevel::High,
                 include_custom: true,
             },
@@ -2827,5 +2830,158 @@ async fn target_config_mode_round_trips_rejects_shared_conflicts_and_regenerates
             }
         )
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn target_groups_are_scoped_by_provider_type_and_model_id() -> anyhow::Result<()> {
+    let (_data_dir, gw, _initial) = route_fixture().await?;
+    let admin = gw.admin();
+
+    let create_custom_provider = |name: &str, protocol: &str| {
+        let admin = admin.clone();
+        let name = name.to_owned();
+        let protocol = protocol.to_owned();
+        async move {
+            admin
+                .create_provider(CreateProvider {
+                    name: Some(name),
+                    source: ProviderSourceInput::Custom {
+                        vendor: "custom".into(),
+                        channel: "default".into(),
+                        protocol: Some(protocol),
+                        base_url: "http://127.0.0.1:9".into(),
+                        models_source: None,
+                        static_models: None,
+                    },
+                    credential: ProviderCredentialInput::None,
+                    vendor_options: Default::default(),
+                    proxy_mode: "none".into(),
+                })
+                .await
+        }
+    };
+    let anth_a = create_custom_provider("Anthropic A", "anthropic-messages").await?;
+    let anth_b = create_custom_provider("Anthropic B", "anthropic-messages").await?;
+    let oai_a = create_custom_provider("OpenAI A", "openai-compatible").await?;
+
+    for pid in [&anth_a.id, &anth_b.id, &oai_a.id] {
+        admin
+            .create_manual_provider_model(
+                pid,
+                "shared-model-id",
+                CreateManualProviderModel {
+                    template_id: None,
+                    metadata: json!({
+                        "id": "shared-model-id",
+                        "modalities": {"input": ["text"], "output": ["text"]},
+                        "reasoning_efforts": ["low", "medium", "high"],
+                    }),
+                },
+            )
+            .await?;
+    }
+
+    let hidden_all: Vec<_> = ThinkingLevel::ALL
+        .into_iter()
+        .map(|level| crate::thinking::ThinkingLevelMapping {
+            level,
+            control: stravia_runtime_contract::thinking::TargetThinkingControl::Hidden,
+            source: ThinkingMappingSource::Overridden,
+        })
+        .collect();
+
+    // 同一层、同一 model ID，但不同 provider 类型（custom:anthropic-messages vs custom:openai-compatible）
+    // 可以各自独立保持 shared 且拥有不同超时，不触发 TARGET_GROUP_CONFIG_CONFLICT。
+    let route = admin
+        .create_model(CreateRoute {
+            purpose: crate::db::models::RoutePurpose::Inference,
+            model_id: "cross-provider-route".into(),
+            display_name: None,
+            balance: None,
+            targets: vec![
+                CreateTarget {
+                    provider_id: anth_a.id.clone(),
+                    model: "shared-model-id".into(),
+                    enabled: true,
+                    priority: Some(0),
+                    first_token_timeout_ms: Some(300_000),
+                    target_retry_budget: Some(5),
+                    target_cooldown_ms: Some(120_000),
+                    config_mode: Some(TargetConfigMode::Shared),
+                    thinking_level_map: hidden_all.clone(),
+                },
+                CreateTarget {
+                    provider_id: anth_b.id.clone(),
+                    model: "shared-model-id".into(),
+                    enabled: true,
+                    priority: Some(0),
+                    first_token_timeout_ms: Some(300_000),
+                    target_retry_budget: Some(5),
+                    target_cooldown_ms: Some(120_000),
+                    config_mode: Some(TargetConfigMode::Shared),
+                    thinking_level_map: hidden_all.clone(),
+                },
+                CreateTarget {
+                    provider_id: oai_a.id.clone(),
+                    model: "shared-model-id".into(),
+                    enabled: true,
+                    priority: Some(0),
+                    first_token_timeout_ms: Some(45_000),
+                    target_retry_budget: Some(2),
+                    target_cooldown_ms: Some(30_000),
+                    config_mode: Some(TargetConfigMode::Shared),
+                    thinking_level_map: hidden_all,
+                },
+            ],
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await?;
+
+    // 按 provider_type 触发组级重新生成时，只更新 anthropic-messages 组，不影响 openai-compatible 组。
+    let regenerated = admin
+        .regenerate_target_group_thinking_map(
+            &route.model_id,
+            TargetGroupThinkingRegenerateInput {
+                enabled: true,
+                priority: 0,
+                model: "shared-model-id".into(),
+                provider_type: Some("custom:anthropic-messages".into()),
+                include_custom: false,
+            },
+        )
+        .await?;
+
+    let target_by = |pid: &str| {
+        regenerated
+            .targets
+            .iter()
+            .find(|t| t.provider_id().as_str() == pid)
+            .expect("target")
+    };
+    assert_eq!(
+        mapping_control(&target_by(&anth_a.id).thinking_level_map, ThinkingLevel::High),
+        Some(
+            &stravia_runtime_contract::thinking::TargetThinkingControl::Effort {
+                value: "high".into()
+            }
+        )
+    );
+    assert_eq!(
+        mapping_control(&target_by(&anth_b.id).thinking_level_map, ThinkingLevel::High),
+        Some(
+            &stravia_runtime_contract::thinking::TargetThinkingControl::Effort {
+                value: "high".into()
+            }
+        )
+    );
+    assert_eq!(
+        mapping_control(&target_by(&oai_a.id).thinking_level_map, ThinkingLevel::High),
+        Some(&stravia_runtime_contract::thinking::TargetThinkingControl::Hidden)
+    );
+    assert_eq!(target_by(&oai_a.id).first_token_timeout_ms, 45_000);
+    assert_eq!(target_by(&oai_a.id).config_mode, TargetConfigMode::Shared);
+
     Ok(())
 }

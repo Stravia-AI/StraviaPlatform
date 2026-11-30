@@ -2652,7 +2652,13 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
   await groupSheet.getByRole('button', { name: 'Regenerate group map', exact: true }).click()
   await expect
     .poll(() => regenPayload)
-    .toEqual({ enabled: true, priority: 20, model: 'gemini-4-neon', include_custom: false })
+    .toEqual({
+      enabled: true,
+      priority: 20,
+      model: 'gemini-4-neon',
+      provider_type: 'openai-compatible',
+      include_custom: false,
+    })
 
   await groupSheet.getByLabel('First token timeout').fill('180')
   await groupSheet.getByRole('button', { name: 'Apply to group', exact: true }).click()
@@ -2763,3 +2769,347 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await expect(lanes.nth(2).locator('[data-slot="target-lane-stats"]')).toHaveText(zh ? '1 账号' : '1 account')
   })
 }
+
+test('Model editor separates same model across different provider types into independent groups', async ({ page }) => {
+  const providers = [
+    geometryProvider('ag-a', 'Antigravity A', ['inference'], { vendor: 'antigravity', protocol: 'google-gemini' }),
+    geometryProvider('ag-b', 'Antigravity B', ['inference'], { vendor: 'antigravity', protocol: 'google-gemini' }),
+    geometryProvider('or-a', 'OpenRouter A', ['inference'], { vendor: 'openrouter', protocol: 'openai-compatible' }),
+  ]
+  const descriptors = [
+    { provider_id: 'antigravity', display_name: 'Antigravity' },
+    { provider_id: 'openrouter', display_name: 'OpenRouter' },
+  ]
+  const summary = {
+    id: 'gemini-2.5-pro',
+    name: 'Gemini 2.5 Pro',
+    available: true,
+    route_purposes: ['inference'],
+    specification: { context_window_tokens: 1_000_000, input_modalities: ['text', 'image'] },
+  }
+  const thinkingMap = (effort: string) => [
+    { level: 'off', source: 'default', control: { type: 'hidden' } },
+    { level: 'minimal', source: 'default', control: { type: 'hidden' } },
+    { level: 'low', source: 'default', control: { type: 'hidden' } },
+    { level: 'medium', source: 'default', control: { type: 'effort', value: effort } },
+    { level: 'high', source: 'default', control: { type: 'hidden' } },
+    { level: 'xhigh', source: 'default', control: { type: 'hidden' } },
+    { level: 'max', source: 'default', control: { type: 'hidden' } },
+  ]
+  const target = (id: string, provider_id: string, timeoutMs: number) => ({
+    id,
+    model_id: 'cross-type-route',
+    provider_id,
+    model: 'gemini-2.5-pro',
+    model_name: 'Gemini 2.5 Pro',
+    route_purposes: ['inference'],
+    enabled: true,
+    priority: 10,
+    first_token_timeout_ms: timeoutMs,
+    target_retry_budget: 5,
+    target_cooldown_ms: 120_000,
+    config_mode: 'shared',
+    created_at: '2026-08-17T00:00:00Z',
+    thinking_level_map: thinkingMap('medium'),
+  })
+  const saved = {
+    id: 'cross-type-route',
+    model_id: 'cross-type-route',
+    display_name: 'Cross Type Route',
+    balance: 'traffic_equalization',
+    purpose: 'inference',
+    image_generation_bound: false,
+    web_search_bound: false,
+    is_enabled: true,
+    supported_thinking_levels: ['medium'],
+    created_at: '2026-08-17T00:00:00Z',
+    targets: [target('t1', 'ag-a', 300_000), target('t2', 'ag-b', 300_000), target('t3', 'or-a', 120_000)],
+  }
+
+  let regenPayload: Record<string, unknown> | undefined
+  let savedPayload: { targets?: { provider_id: string; first_token_timeout_ms: number }[] } | undefined
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
+  await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: descriptors } }))
+  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [summary] } } }))
+  await page.route('**/api/v1/providers/*/model?*', (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          id: 'gemini-2.5-pro',
+          metadata: { reasoning_efforts: ['low', 'medium', 'high'] },
+          thinking_level_map: thinkingMap('medium'),
+        },
+      },
+    }),
+  )
+  await page.route('**/api/v1/models/cross-type-route', (route) => {
+    if (route.request().method() === 'PUT') {
+      savedPayload = route.request().postDataJSON()
+      return route.fulfill({ json: { data: saved } })
+    }
+    return route.fulfill({ json: { data: saved } })
+  })
+  await page.route('**/api/v1/models/cross-type-route/target-statuses', (route) =>
+    route.fulfill({ json: { data: [] } }),
+  )
+  await page.route('**/api/v1/models/cross-type-route/target-groups/thinking-map/regenerate', (route) => {
+    regenPayload = route.request().postDataJSON()
+    return route.fulfill({ json: { data: saved } })
+  })
+
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto('/models/cross-type-route')
+
+  const lane = page.locator('[data-slot="target-lane"]').first()
+  const modelGroups = lane.locator('[data-slot="target-model-group"][data-model="gemini-2.5-pro"]')
+  await expect(modelGroups).toHaveCount(2)
+
+  const agGroup = lane.locator('[data-slot="target-model-group"][data-provider-type="antigravity"]')
+  const orGroup = lane.locator('[data-slot="target-model-group"][data-provider-type="openrouter"]')
+  await expect(agGroup).toHaveAttribute('data-pooled', 'true')
+  await expect(agGroup.locator('[data-slot="target-card"]')).toHaveCount(2)
+  await expect(agGroup.locator('[data-slot="target-provider-type"]')).toHaveText('Antigravity')
+
+  await expect(orGroup).toHaveAttribute('data-pooled', 'false')
+  await expect(orGroup.locator('[data-slot="target-card"]')).toHaveCount(1)
+  await expect(orGroup.locator('[data-slot="target-provider-type"]')).toHaveText('OpenRouter')
+  await expect(orGroup.getByRole('button', { name: 'Group config', exact: true })).toHaveCount(0)
+
+  await agGroup.getByRole('button', { name: 'Group config', exact: true }).click()
+  const groupSheet = page.locator('[data-slot="group-config-sheet"]')
+  await expect(groupSheet).toBeVisible()
+  await expect(groupSheet.locator('[data-slot="group-provider-type"]')).toHaveText('Antigravity')
+  await groupSheet.getByRole('button', { name: 'Regenerate group map', exact: true }).click()
+  await expect
+    .poll(() => regenPayload)
+    .toEqual({
+      enabled: true,
+      priority: 10,
+      model: 'gemini-2.5-pro',
+      provider_type: 'antigravity',
+      include_custom: false,
+    })
+
+  await groupSheet.getByLabel('First token timeout').fill('210')
+  await groupSheet.getByRole('button', { name: 'Apply to group', exact: true }).click()
+  await expect(groupSheet).toHaveCount(0)
+  await expect(orGroup).toContainText('120s')
+
+  await page.getByRole('button', { name: 'Save model', exact: true }).click()
+  await expect.poll(() => savedPayload?.targets).toBeDefined()
+  const timeouts = Object.fromEntries(
+    (savedPayload?.targets ?? []).map((item) => [item.provider_id, item.first_token_timeout_ms]),
+  )
+  expect(timeouts['ag-a']).toBe(210_000)
+  expect(timeouts['ag-b']).toBe(210_000)
+  expect(timeouts['or-a']).toBe(120_000)
+})
+
+test('Batch add sheet filters strictly to same provider type accounts that have the target model', async ({ page }) => {
+  const providers = [
+    geometryProvider('ag-a', 'Antigravity A', ['inference'], { vendor: 'antigravity', protocol: 'google-gemini' }),
+    geometryProvider('ag-b', 'Antigravity B', ['inference'], { vendor: 'antigravity', protocol: 'google-gemini' }),
+    geometryProvider('ag-c', 'Antigravity C', ['inference'], { vendor: 'antigravity', protocol: 'google-gemini' }),
+    geometryProvider('or-d', 'OpenRouter D', ['inference'], { vendor: 'openrouter', protocol: 'openai-compatible' }),
+    geometryProvider('cc-e', 'Claude Code E', ['inference'], { vendor: 'claude-code', protocol: 'anthropic-messages' }),
+  ]
+  const descriptors = [
+    { provider_id: 'antigravity', display_name: 'Antigravity' },
+    { provider_id: 'openrouter', display_name: 'OpenRouter' },
+    { provider_id: 'claude-code', display_name: 'Claude Code' },
+  ]
+  const geminiPro = {
+    id: 'gemini-2.5-pro',
+    name: 'Gemini 2.5 Pro',
+    available: true,
+    route_purposes: ['inference'],
+  }
+  const geminiFlash = {
+    id: 'gemini-2.5-flash',
+    name: 'Gemini 2.5 Flash',
+    available: true,
+    route_purposes: ['inference'],
+  }
+  const inventories: Record<string, (typeof geminiPro)[]> = {
+    'ag-a': [geminiPro],
+    'ag-b': [geminiPro, geminiFlash],
+    'ag-c': [geminiFlash],
+    'or-d': [geminiPro],
+    'cc-e': [geminiPro],
+  }
+  const saved = {
+    id: 'batch-filter-route',
+    model_id: 'batch-filter-route',
+    display_name: 'Batch Filter Route',
+    balance: 'traffic_equalization',
+    purpose: 'inference',
+    image_generation_bound: false,
+    web_search_bound: false,
+    is_enabled: true,
+    supported_thinking_levels: [],
+    created_at: '2026-08-17T00:00:00Z',
+    targets: [
+      {
+        id: 't1',
+        model_id: 'batch-filter-route',
+        provider_id: 'ag-a',
+        model: 'gemini-2.5-pro',
+        model_name: 'Gemini 2.5 Pro',
+        route_purposes: ['inference'],
+        enabled: true,
+        priority: 10,
+        first_token_timeout_ms: 180_000,
+        target_retry_budget: 5,
+        target_cooldown_ms: 120_000,
+        config_mode: 'shared',
+        created_at: '2026-08-17T00:00:00Z',
+        thinking_level_map: [],
+      },
+      {
+        id: 't2',
+        model_id: 'batch-filter-route',
+        provider_id: 'or-d',
+        model: 'gemini-2.5-pro',
+        model_name: 'Gemini 2.5 Pro',
+        route_purposes: ['inference'],
+        enabled: true,
+        priority: 5,
+        first_token_timeout_ms: 120_000,
+        target_retry_budget: 5,
+        target_cooldown_ms: 120_000,
+        config_mode: 'shared',
+        created_at: '2026-08-17T00:00:00Z',
+        thinking_level_map: [],
+      },
+    ],
+  }
+
+  const fetchedModelProviderIds: string[] = []
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
+  await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: descriptors } }))
+  await page.route('**/api/v1/providers/*/models', (route) => {
+    const match = /\/api\/v1\/providers\/([^/]+)\/models/.exec(route.request().url())
+    const providerId = match?.[1] ?? ''
+    fetchedModelProviderIds.push(providerId)
+    return route.fulfill({ json: { data: { models: inventories[providerId] ?? [] } } })
+  })
+  await page.route('**/api/v1/models/batch-filter-route', (route) => route.fulfill({ json: { data: saved } }))
+  await page.route('**/api/v1/models/batch-filter-route/target-statuses', (route) =>
+    route.fulfill({ json: { data: [] } }),
+  )
+
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto('/models/batch-filter-route')
+
+  // OpenRouter D 是该供应商类型的唯一账号，不展示「加账号」按钮。
+  const orRow = page.locator('[data-slot="target-model-group"][data-provider-type="openrouter"]')
+  await expect(orRow.getByRole('button', { name: 'Add accounts', exact: true })).toHaveCount(0)
+
+  // 点击 Antigravity A 扁平行上的「加账号」，只拉取同类型待检供应商且只显示已有成员 A 与含该模型的 B。
+  const agRow = page.locator('[data-slot="target-model-group"][data-provider-type="antigravity"]')
+  await agRow.getByRole('button', { name: 'Add accounts', exact: true }).click()
+
+  const batchSheet = page.locator('[data-slot="batch-add-sheet"]')
+  await expect(batchSheet).toBeVisible()
+  await expect(batchSheet.locator('[data-slot="batch-add-provider-type"]')).toHaveText('Antigravity')
+  await expect(batchSheet).toContainText('Antigravity B')
+  await expect(batchSheet).toContainText('Antigravity A')
+  await expect(batchSheet).not.toContainText('Antigravity C')
+  await expect(batchSheet).not.toContainText('OpenRouter D')
+  await expect(batchSheet).not.toContainText('Claude Code E')
+  expect(fetchedModelProviderIds).toEqual(expect.arrayContaining(['ag-b', 'ag-c']))
+  expect(fetchedModelProviderIds).not.toContain('cc-e')
+})
+
+test('Single-account target renders as flat row and upgrades to pooled group when second same-type account is added', async ({
+  page,
+}) => {
+  const providers = [
+    geometryProvider('ag-1', 'Antigravity 1', ['inference'], { vendor: 'antigravity', protocol: 'google-gemini' }),
+    geometryProvider('ag-2', 'Antigravity 2', ['inference'], { vendor: 'antigravity', protocol: 'google-gemini' }),
+  ]
+  const descriptors = [{ provider_id: 'antigravity', display_name: 'Antigravity' }]
+  const summary = {
+    id: 'gemini-2.5-pro',
+    name: 'Gemini 2.5 Pro',
+    available: true,
+    route_purposes: ['inference'],
+    specification: { context_window_tokens: 1_000_000, input_modalities: ['text', 'image'] },
+  }
+  const saved = {
+    id: 'flat-to-pooled-route',
+    model_id: 'flat-to-pooled-route',
+    display_name: 'Flat to Pooled Route',
+    balance: 'traffic_equalization',
+    purpose: 'inference',
+    image_generation_bound: false,
+    web_search_bound: false,
+    is_enabled: true,
+    supported_thinking_levels: [],
+    created_at: '2026-08-17T00:00:00Z',
+    targets: [
+      {
+        id: 't1',
+        model_id: 'flat-to-pooled-route',
+        provider_id: 'ag-1',
+        model: 'gemini-2.5-pro',
+        model_name: 'Gemini 2.5 Pro',
+        route_purposes: ['inference'],
+        enabled: true,
+        priority: 10,
+        first_token_timeout_ms: 300_000,
+        target_retry_budget: 5,
+        target_cooldown_ms: 120_000,
+        config_mode: 'shared',
+        created_at: '2026-08-17T00:00:00Z',
+        thinking_level_map: [],
+      },
+    ],
+  }
+
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
+  await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: descriptors } }))
+  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [summary] } } }))
+  await page.route('**/api/v1/providers/*/model?*', (route) =>
+    route.fulfill({ json: { data: { id: 'gemini-2.5-pro', metadata: {}, thinking_level_map: [] } } }),
+  )
+  await page.route('**/api/v1/models/flat-to-pooled-route', (route) => route.fulfill({ json: { data: saved } }))
+  await page.route('**/api/v1/models/flat-to-pooled-route/target-statuses', (route) =>
+    route.fulfill({ json: { data: [] } }),
+  )
+
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto('/models/flat-to-pooled-route')
+
+  const group = page.locator('[data-slot="target-model-group"][data-model="gemini-2.5-pro"]')
+  await expect(group).toHaveAttribute('data-pooled', 'false')
+  await expect(group.locator('[data-slot="target-drag-handle"]')).toHaveCount(1)
+  await expect(group.locator('[data-slot="target-group-drag-handle"]')).toHaveCount(0)
+  await expect(group.getByRole('button', { name: 'Group config', exact: true })).toHaveCount(0)
+  await expect(group).toContainText('Gemini 2.5 Pro')
+  await expect(group).toContainText('Antigravity 1')
+  await expect(group).toContainText('300s')
+
+  // 无嵌套 button，点击主行可打开单目标详情抽屉。
+  const card = group.locator('[data-slot="target-card"]')
+  await expect(card.locator('button')).toHaveCount(0)
+  await card.click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  await page.getByRole('button', { name: 'Confirm', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+
+  // 通过加账号加入第 2 个同类型账号后，自动升级为多账号聚合组并继承 300s 配置。
+  await group.getByRole('button', { name: 'Add accounts', exact: true }).click()
+  const batchSheet = page.locator('[data-slot="batch-add-sheet"]')
+  await expect(batchSheet).toBeVisible()
+  await batchSheet.getByText('Antigravity 2').click()
+  await batchSheet.locator('button[type="button"]').filter({ hasText: /Add 1/ }).click()
+  await expect(batchSheet).toHaveCount(0)
+
+  await expect(group).toHaveAttribute('data-pooled', 'true')
+  await expect(group.locator('[data-slot="target-group-drag-handle"]')).toHaveCount(1)
+  await expect(group.locator('[data-slot="target-card"]')).toHaveCount(2)
+  await expect(group.getByRole('button', { name: 'Group config', exact: true })).toBeVisible()
+  await expect(group).toContainText('2 accounts')
+  await expect(group).toContainText('300s')
+})
