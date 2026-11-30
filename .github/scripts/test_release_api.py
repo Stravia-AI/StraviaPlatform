@@ -106,9 +106,31 @@ class ReleaseApiTests(unittest.TestCase):
         self.assertEqual(api.detect_platform("https://git.internal/api/v1"), "forgejo")
         self.assertEqual(api.detect_platform("http://127.0.0.1:8080/api/v1", "github"), "github")
 
-    def test_extract_changelog_section(self) -> None:
-        changelog = "# Changelog\n\n## [1.0.0] - 2026-11-22\n\n- Added unified CI\n\n## [0.9.0]\n\n- Old\n"
-        self.assertEqual(api.extract_changelog_section(changelog, "1.0.0"), "- Added unified CI")
+    def test_get_release_notes_and_preserve_draft_body(self) -> None:
+        client = api.ReleaseClient(self.api_url, "o/r", "ghp_tok", platform="github")
+        self.assertIsNone(api.get_release_notes(client, "v1.0.0"))
+
+        MockForgeHandler.state["release"] = {
+            "id": 42,
+            "tag_name": "v1.0.0",
+            "draft": True,
+            "body": "<!-- stravia-release-notes:v1 -->\ncustom draft notes",
+            "upload_url": f"http://127.0.0.1:{self.server.server_port}/uploads/42/assets{{?name,label}}",
+        }
+        self.assertEqual(
+            api.get_release_notes(client, "v1.0.0"),
+            "<!-- stravia-release-notes:v1 -->\ncustom draft notes",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            assets_dir = Path(tmp)
+            (assets_dir / "latest.json").write_text('{"ok":true}', encoding="utf-8")
+            api.sync_draft_release(client, "v1.0.0", "Stravia v1.0.0", None, False, assets_dir)
+
+        self.assertEqual(
+            MockForgeHandler.state["release"]["body"],
+            "<!-- stravia-release-notes:v1 -->\ncustom draft notes",
+        )
 
     def test_sync_draft_and_publish_forgejo(self) -> None:
         MockForgeHandler.state["assets"] = [

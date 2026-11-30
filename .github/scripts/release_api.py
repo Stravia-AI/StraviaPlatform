@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified GitHub & Forgejo Release API client and release notes composer.
+"""Unified GitHub & Forgejo Release API client.
 
 Uses only the Python standard library so release workflows run identically on
 both GitHub Actions and Forgejo Actions without `gh` or `tea` CLI dependencies.
@@ -12,7 +12,6 @@ import json
 import mimetypes
 import os
 import re
-import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -44,60 +43,6 @@ def detect_platform(api_url: str, override: str = "auto") -> str:
     if host == "api.github.com" or host.endswith(".github.com"):
         return "github"
     return "forgejo"
-
-
-def extract_changelog_section(changelog_text: str, version: str) -> str:
-    escaped = re.escape(version)
-    match = re.search(
-        rf"^## \[{escaped}\](?: - [^\n]+)?\n(?P<body>.*?)(?=^## |\Z)",
-        changelog_text,
-        flags=re.MULTILINE | re.DOTALL,
-    )
-    if match is None:
-        raise SystemExit(f"CHANGELOG.md has no section for {version}")
-    notes = match.group("body").strip()
-    if not notes:
-        raise SystemExit(f"CHANGELOG.md section for {version} is empty")
-    return notes
-
-
-def previous_release_tag(current_tag: str) -> str | None:
-    try:
-        tags = subprocess.check_output(
-            ["git", "tag", "--merged", f"{current_tag}^", "--sort=-v:refname", "v*"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).splitlines()
-    except subprocess.CalledProcessError:
-        return None
-    for tag in tags:
-        candidate = tag.strip()
-        if candidate and candidate != current_tag:
-            return candidate
-    return None
-
-
-def generate_commit_notes(current_tag: str, prev_tag: str | None) -> str:
-    rev_range = f"{prev_tag}..{current_tag}" if prev_tag else current_tag
-    try:
-        commits = subprocess.check_output(
-            ["git", "log", "--no-merges", "--pretty=format:- %s (%h)", rev_range],
-            text=True,
-        ).strip()
-    except subprocess.CalledProcessError:
-        commits = ""
-    header = (
-        f"## Commits since {prev_tag}"
-        if prev_tag
-        else f"## Commits in {current_tag}"
-    )
-    return f"{header}\n\n{commits}\n" if commits else f"{header}\n\n_No direct commits._\n"
-
-
-def compose_release_notes(changelog_path: Path, version: str, tag: str) -> str:
-    curated = extract_changelog_section(changelog_path.read_text(encoding="utf-8"), version)
-    generated = generate_commit_notes(tag, previous_release_tag(tag))
-    return f"{curated}\n\n---\n\n{generated}"
 
 
 class ReleaseClient:
@@ -263,16 +208,28 @@ class ReleaseClient:
             ) from err
 
 
+def get_release_notes(client: ReleaseClient, tag: str) -> str | None:
+    release = client.get_release_by_tag(tag)
+    if release is None:
+        return None
+    body = str(release.get("body") or "").strip()
+    return body or None
+
+
 def sync_draft_release(
     client: ReleaseClient,
     tag: str,
     title: str,
-    notes: str,
+    notes: str | None,
     prerelease: bool,
     assets_dir: Path,
 ) -> dict[str, Any]:
     release = client.get_release_by_tag(tag)
     if release is None:
+        if not notes or not notes.strip():
+            raise SystemExit(
+                f"Cannot create new draft release for {tag} without release notes"
+            )
         release = client.create_release(
             tag=tag, title=title, body=notes, draft=True, prerelease=prerelease
         )
@@ -326,13 +283,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    notes_cmd = sub.add_parser("compose-notes", help="Compose release notes markdown")
-    notes_cmd.add_argument("--changelog", required=True, type=Path)
-    notes_cmd.add_argument("--version", required=True)
-    notes_cmd.add_argument("--tag", required=True)
-    notes_cmd.add_argument("--output", required=True, type=Path)
-
-    for name in ("upsert-draft", "publish"):
+    for name in ("get-notes", "upsert-draft", "publish"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--api-url", default=os.environ.get("GITHUB_API_URL", ""))
         cmd.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""))
@@ -343,12 +294,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             default="auto",
         )
         cmd.add_argument("--tag", required=True)
-        cmd.add_argument("--prerelease", default="false")
-        if name == "upsert-draft":
+        if name == "get-notes":
+            cmd.add_argument("--output", required=True, type=Path)
+        elif name == "upsert-draft":
+            cmd.add_argument("--prerelease", default="false")
             cmd.add_argument("--title", required=True)
-            cmd.add_argument("--notes-file", required=True, type=Path)
+            cmd.add_argument("--notes-file", default=None, type=Path)
             cmd.add_argument("--assets-dir", required=True, type=Path)
         else:
+            cmd.add_argument("--prerelease", default="false")
             cmd.add_argument("--title", default=None)
             cmd.add_argument("--notes-file", default=None, type=Path)
 
@@ -357,11 +311,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.command == "compose-notes":
-        notes = compose_release_notes(args.changelog, args.version, args.tag)
-        args.output.write_text(notes, encoding="utf-8")
-        return 0
-
     if not args.api_url or not args.repository or not args.token:
         raise SystemExit(
             "api-url, repository, and token (GITHUB_API_URL/GITHUB_REPOSITORY/GITHUB_TOKEN) are required"
@@ -373,6 +322,14 @@ def main(argv: list[str] | None = None) -> int:
         args.token,
         platform=args.platform,
     )
+
+    if args.command == "get-notes":
+        existing = get_release_notes(client, args.tag)
+        if not existing:
+            return 1
+        args.output.write_text(existing + "\n", encoding="utf-8")
+        return 0
+
     notes = args.notes_file.read_text(encoding="utf-8") if args.notes_file else None
     prerelease = str(args.prerelease).lower() == "true"
 
@@ -381,7 +338,7 @@ def main(argv: list[str] | None = None) -> int:
             client=client,
             tag=args.tag,
             title=args.title,
-            notes=notes or "",
+            notes=notes,
             prerelease=prerelease,
             assets_dir=args.assets_dir,
         )

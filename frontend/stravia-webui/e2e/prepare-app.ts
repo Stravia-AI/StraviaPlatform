@@ -250,6 +250,19 @@ export async function prepareApp(page: Page): Promise<void> {
       await route.fulfill({ json: { data: updateStatus } })
       return
     }
+    if (path === '/updates/notes') {
+      await route.fulfill({
+        json: {
+          data: {
+            current_version: updateStatus.current_version,
+            target_version: updateStatus.available_update?.version ?? null,
+            channel: updateStatus.channel,
+            entries: [],
+          },
+        },
+      })
+      return
+    }
     if (path === '/updates/channel') {
       const channel = request.postDataJSON()?.channel as UpdateStatus['channel']
       updateStatus = {

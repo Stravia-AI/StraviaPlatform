@@ -395,6 +395,7 @@ fn create_router_inner(
             put(replace_provider_allowance_guards),
         )
         .route("/updates", get(get_updates))
+        .route("/updates/notes", get(get_update_notes))
         .route("/updates/check", post(check_updates))
         .route("/updates/channel", put(set_update_channel))
         .route("/updates/skipped-version", put(set_skipped_update_version))

@@ -30,6 +30,9 @@ const AVAILABLE_UPDATE_CACHE_TTL: chrono::Duration = chrono::Duration::hours(1);
 const FAILURE_RETRY_DELAY: chrono::Duration = chrono::Duration::hours(1);
 const MAX_RELEASE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MANIFEST_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_NOTES_RESPONSE_BYTES: usize = 512 * 1024;
+const RELEASE_NOTES_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_NOTES_CACHE_ENTRIES: usize = 8;
 const MAX_RELEASE_PAGES: usize = 10;
 const RELEASE_PAGE_SIZE: usize = 100;
 const REQUIRED_PLATFORMS: [&str; 6] = [
@@ -124,6 +127,68 @@ pub struct UpdateStatus {
     pub available_update: Option<AvailableUpdate>,
     pub skipped: bool,
     pub download_supported: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseNotesEntry {
+    pub version: Version,
+    pub tag_name: String,
+    pub prerelease: bool,
+    pub published_at: DateTime<Utc>,
+    pub release_url: String,
+    pub format: String,
+    pub default_locale: String,
+    pub locales: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateReleaseNotes {
+    pub current_version: Version,
+    pub target_version: Option<Version>,
+    pub channel: UpdateChannel,
+    pub entries: Vec<ReleaseNotesEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateNotesError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl UpdateNotesError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for UpdateNotesError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UpdateNotesError {}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RemoteReleaseNotesItem {
+    tag_name: String,
+    version: Version,
+    prerelease: bool,
+    published_at: DateTime<Utc>,
+    html_url: String,
+    format: String,
+    default_locale: String,
+    #[serde(default)]
+    locales: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RemoteChangelogResponse {
+    #[serde(default)]
+    items: Vec<RemoteReleaseNotesItem>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -250,6 +315,13 @@ impl SourceError {
 trait ReleaseSource: Send + Sync {
     async fn releases(&self) -> Result<Vec<RemoteRelease>, SourceError>;
     async fn manifest(&self, url: &str) -> Result<UpdateManifest, SourceError>;
+    async fn changelog_range(
+        &self,
+        channel: UpdateChannel,
+        from: &Version,
+        to: &Version,
+    ) -> Result<Vec<ReleaseNotesEntry>, SourceError>;
+    async fn release_notes(&self, tag: &str) -> Result<ReleaseNotesEntry, SourceError>;
     fn validate_manifest_source(&self, url: &str) -> Result<(), SourceError>;
 }
 
@@ -323,6 +395,43 @@ impl UpdaterBaseUrl {
         url.query_pairs_mut()
             .append_pair("per_page", &RELEASE_PAGE_SIZE.to_string())
             .append_pair("page", &page.to_string());
+        Ok(url)
+    }
+
+    fn changelog_range_url(
+        &self,
+        channel: UpdateChannel,
+        from: &Version,
+        to: &Version,
+    ) -> Result<Url, SourceError> {
+        let mut url = self.0.clone();
+        url.path_segments_mut()
+            .map_err(|_| {
+                SourceError::new(
+                    "UPDATE_SOURCE_INVALID",
+                    format!("{UPDATE_SOURCE_ENV} must be a hierarchical URL"),
+                )
+            })?
+            .pop_if_empty()
+            .extend(["api", "v1", "changelog"]);
+        url.query_pairs_mut()
+            .append_pair("channel", channel.as_str())
+            .append_pair("from", &from.to_string())
+            .append_pair("to", &to.to_string());
+        Ok(url)
+    }
+
+    fn release_notes_url(&self, tag: &str) -> Result<Url, SourceError> {
+        let mut url = self.0.clone();
+        url.path_segments_mut()
+            .map_err(|_| {
+                SourceError::new(
+                    "UPDATE_SOURCE_INVALID",
+                    format!("{UPDATE_SOURCE_ENV} must be a hierarchical URL"),
+                )
+            })?
+            .pop_if_empty()
+            .extend(["api", "v1", "releases", tag, "notes"]);
         Ok(url)
     }
 
@@ -493,10 +602,52 @@ impl ReleaseSource for UpdaterReleaseSource {
             .map_err(|error| SourceError::new("UPDATE_MANIFEST_INVALID", error.to_string()))
     }
 
+    async fn changelog_range(
+        &self,
+        channel: UpdateChannel,
+        from: &Version,
+        to: &Version,
+    ) -> Result<Vec<ReleaseNotesEntry>, SourceError> {
+        let base_url = UpdaterBaseUrl::parse(self.base_url.as_deref(), self.allows_http())?;
+        let client = self.client().await?;
+        let url = base_url.changelog_range_url(channel, from, to)?;
+        let bytes = self
+            .get_limited(&client, url.as_str(), MAX_NOTES_RESPONSE_BYTES)
+            .await
+            .map_err(map_notes_not_found)?;
+        let payload: RemoteChangelogResponse = serde_json::from_slice(&bytes)
+            .map_err(|error| SourceError::new("UPDATE_RESPONSE_INVALID", error.to_string()))?;
+        payload
+            .items
+            .into_iter()
+            .map(validate_release_notes_item)
+            .collect()
+    }
+
+    async fn release_notes(&self, tag: &str) -> Result<ReleaseNotesEntry, SourceError> {
+        let base_url = UpdaterBaseUrl::parse(self.base_url.as_deref(), self.allows_http())?;
+        let client = self.client().await?;
+        let url = base_url.release_notes_url(tag)?;
+        let bytes = self
+            .get_limited(&client, url.as_str(), MAX_NOTES_RESPONSE_BYTES)
+            .await
+            .map_err(map_notes_not_found)?;
+        let item: RemoteReleaseNotesItem = serde_json::from_slice(&bytes)
+            .map_err(|error| SourceError::new("UPDATE_RESPONSE_INVALID", error.to_string()))?;
+        validate_release_notes_item(item)
+    }
+
     fn validate_manifest_source(&self, url: &str) -> Result<(), SourceError> {
         UpdaterBaseUrl::parse(self.base_url.as_deref(), self.allows_http())?
             .validate_manifest_source(url)
     }
+}
+
+struct CachedReleaseNotes {
+    channel: UpdateChannel,
+    target_version: Version,
+    fetched_at: DateTime<Utc>,
+    notes: UpdateReleaseNotes,
 }
 
 pub(crate) struct UpdateService {
@@ -508,6 +659,7 @@ pub(crate) struct UpdateService {
     checks_enabled: bool,
     check_lock: tokio::sync::Mutex<()>,
     last_completed_at: tokio::sync::Mutex<Option<Instant>>,
+    notes_cache: tokio::sync::Mutex<Vec<CachedReleaseNotes>>,
 }
 
 impl UpdateService {
@@ -550,6 +702,7 @@ impl UpdateService {
             checks_enabled,
             check_lock: tokio::sync::Mutex::new(()),
             last_completed_at: tokio::sync::Mutex::new(None),
+            notes_cache: tokio::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -581,6 +734,7 @@ impl UpdateService {
                 }
             }
             *self.last_completed_at.lock().await = None;
+            self.notes_cache.lock().await.clear();
         }
         let state = self.load_state().await?;
         self.view(state, channel).await
@@ -677,7 +831,114 @@ impl UpdateService {
             }
         }
         self.save_state(&state).await?;
+        self.notes_cache.lock().await.clear();
         self.view(state, channel).await
+    }
+
+    pub(crate) async fn release_notes(
+        &self,
+        target_version: Option<&str>,
+    ) -> Result<UpdateReleaseNotes, UpdateNotesError> {
+        let channel = self.current_channel().await.map_err(|error| {
+            UpdateNotesError::new("UPDATE_SETTINGS_UNAVAILABLE", error.to_string())
+        })?;
+
+        let target = match target_version.map(str::trim).filter(|raw| !raw.is_empty()) {
+            Some(raw) => {
+                let normalized = raw.strip_prefix('v').unwrap_or(raw);
+                let parsed = Version::parse(normalized).map_err(|error| {
+                    UpdateNotesError::new(
+                        "UPDATE_VERSION_INVALID",
+                        format!("Invalid version '{raw}': {error}"),
+                    )
+                })?;
+                Some(parsed)
+            }
+            None => self
+                .status()
+                .await
+                .map_err(|error| {
+                    UpdateNotesError::new("UPDATE_STATE_UNAVAILABLE", error.to_string())
+                })?
+                .available_update
+                .map(|update| update.version),
+        };
+
+        let Some(target) = target else {
+            return Ok(UpdateReleaseNotes {
+                current_version: self.current_version.clone(),
+                target_version: None,
+                channel,
+                entries: Vec::new(),
+            });
+        };
+
+        if !self.checks_enabled {
+            return Err(UpdateNotesError::new(
+                "UPDATE_CHECK_DISABLED",
+                "Production update checks are disabled in debug and test builds",
+            ));
+        }
+
+        let now = self.clock.now();
+        let ttl = chrono::Duration::from_std(RELEASE_NOTES_CACHE_TTL)
+            .expect("release notes cache TTL fits chrono::Duration");
+        {
+            let cache = self.notes_cache.lock().await;
+            if let Some(entry) = cache.iter().find(|entry| {
+                entry.channel == channel
+                    && entry.target_version == target
+                    && now.signed_duration_since(entry.fetched_at) < ttl
+            }) {
+                return Ok(entry.notes.clone());
+            }
+        }
+
+        let tag = format!("v{target}");
+        let entries = if target > self.current_version {
+            let range = self
+                .source
+                .changelog_range(channel, &self.current_version, &target)
+                .await
+                .map_err(|error| UpdateNotesError::new(error.code, error.message))?;
+            if range.is_empty() {
+                match self.source.release_notes(&tag).await {
+                    Ok(single) => vec![single],
+                    Err(error) if error.code == "UPDATE_NOTES_UNAVAILABLE" => Vec::new(),
+                    Err(error) => return Err(UpdateNotesError::new(error.code, error.message)),
+                }
+            } else {
+                range
+            }
+        } else {
+            vec![
+                self.source
+                    .release_notes(&tag)
+                    .await
+                    .map_err(|error| UpdateNotesError::new(error.code, error.message))?,
+            ]
+        };
+
+        let notes = UpdateReleaseNotes {
+            current_version: self.current_version.clone(),
+            target_version: Some(target.clone()),
+            channel,
+            entries,
+        };
+
+        let mut cache = self.notes_cache.lock().await;
+        cache.retain(|entry| !(entry.channel == channel && entry.target_version == target));
+        if cache.len() >= MAX_NOTES_CACHE_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push(CachedReleaseNotes {
+            channel,
+            target_version: target,
+            fetched_at: now,
+            notes: notes.clone(),
+        });
+
+        Ok(notes)
     }
 
     async fn discover(
@@ -885,6 +1146,40 @@ impl AdminService {
     ) -> anyhow::Result<UpdateStatus> {
         self.gw.update_service.set_skipped_version(version).await
     }
+
+    pub async fn get_update_release_notes(
+        &self,
+        target_version: Option<&str>,
+    ) -> Result<UpdateReleaseNotes, UpdateNotesError> {
+        self.gw.update_service.release_notes(target_version).await
+    }
+}
+
+fn map_notes_not_found(error: SourceError) -> SourceError {
+    if error.code == "UPDATE_UPSTREAM_FAILED" && error.message.contains("404") {
+        SourceError::new(
+            "UPDATE_NOTES_UNAVAILABLE",
+            "Release notes are not available from the update source",
+        )
+    } else {
+        error
+    }
+}
+
+fn validate_release_notes_item(
+    item: RemoteReleaseNotesItem,
+) -> Result<ReleaseNotesEntry, SourceError> {
+    require_https(&item.html_url, "Release notes URL")?;
+    Ok(ReleaseNotesEntry {
+        version: item.version,
+        tag_name: item.tag_name,
+        prerelease: item.prerelease,
+        published_at: item.published_at,
+        release_url: item.html_url,
+        format: item.format,
+        default_locale: item.default_locale,
+        locales: item.locales,
+    })
 }
 
 fn select_release(
@@ -1057,6 +1352,10 @@ mod tests {
         replies: tokio::sync::Mutex<VecDeque<ReleaseReply>>,
         calls: AtomicUsize,
         manifest_calls: tokio::sync::Mutex<Vec<String>>,
+        changelog_calls: AtomicUsize,
+        single_note_calls: AtomicUsize,
+        changelog_entries: tokio::sync::Mutex<Vec<ReleaseNotesEntry>>,
+        single_note: tokio::sync::Mutex<Option<ReleaseNotesEntry>>,
         delay: Duration,
     }
 
@@ -1066,6 +1365,10 @@ mod tests {
                 replies: tokio::sync::Mutex::new(replies.into_iter().collect()),
                 calls: AtomicUsize::new(0),
                 manifest_calls: tokio::sync::Mutex::new(Vec::new()),
+                changelog_calls: AtomicUsize::new(0),
+                single_note_calls: AtomicUsize::new(0),
+                changelog_entries: tokio::sync::Mutex::new(Vec::new()),
+                single_note: tokio::sync::Mutex::new(None),
                 delay: Duration::ZERO,
             }
         }
@@ -1075,6 +1378,10 @@ mod tests {
                 replies: tokio::sync::Mutex::new(replies.into_iter().collect()),
                 calls: AtomicUsize::new(0),
                 manifest_calls: tokio::sync::Mutex::new(Vec::new()),
+                changelog_calls: AtomicUsize::new(0),
+                single_note_calls: AtomicUsize::new(0),
+                changelog_entries: tokio::sync::Mutex::new(Vec::new()),
+                single_note: tokio::sync::Mutex::new(None),
                 delay: Duration::from_millis(30),
             }
         }
@@ -1106,6 +1413,26 @@ mod tests {
                 return Ok(valid_manifest(version, &release_url));
             }
             Ok(valid_manifest("1.2.0", RELEASE_URL))
+        }
+
+        async fn changelog_range(
+            &self,
+            _channel: UpdateChannel,
+            _from: &Version,
+            _to: &Version,
+        ) -> Result<Vec<ReleaseNotesEntry>, SourceError> {
+            self.changelog_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.changelog_entries.lock().await.clone())
+        }
+
+        async fn release_notes(&self, tag: &str) -> Result<ReleaseNotesEntry, SourceError> {
+            self.single_note_calls.fetch_add(1, Ordering::SeqCst);
+            self.single_note.lock().await.clone().ok_or_else(|| {
+                SourceError::new(
+                    "UPDATE_NOTES_UNAVAILABLE",
+                    format!("No release notes for {tag}"),
+                )
+            })
         }
 
         fn validate_manifest_source(&self, url: &str) -> Result<(), SourceError> {
@@ -2149,5 +2476,143 @@ mod tests {
                 "{platform}"
             );
         }
+    }
+
+    fn sample_notes_entry(version: &str, zh: &str, en: &str) -> ReleaseNotesEntry {
+        let mut locales = BTreeMap::new();
+        locales.insert("zh-CN".to_string(), zh.to_string());
+        locales.insert("en".to_string(), en.to_string());
+        ReleaseNotesEntry {
+            version: Version::parse(version).unwrap(),
+            tag_name: format!("v{version}"),
+            prerelease: version.contains('-'),
+            published_at: DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            release_url: format!(
+                "https://github.com/Stravia-AI/StraviaPlatform/releases/tag/v{version}"
+            ),
+            format: "bilingual-v1".to_string(),
+            default_locale: "en".to_string(),
+            locales,
+        }
+    }
+
+    #[test]
+    fn updater_base_url_builds_notes_and_changelog_urls() {
+        let base = UpdaterBaseUrl::parse(Some("https://updater.stravia.cn/prefix"), false).unwrap();
+        let from = Version::parse("0.7.9").unwrap();
+        let to = Version::parse("0.8.0").unwrap();
+        assert_eq!(
+            base.changelog_range_url(UpdateChannel::Release, &from, &to)
+                .unwrap()
+                .as_str(),
+            "https://updater.stravia.cn/prefix/api/v1/changelog?channel=release&from=0.7.9&to=0.8.0"
+        );
+        assert_eq!(
+            base.release_notes_url("v0.8.0").unwrap().as_str(),
+            "https://updater.stravia.cn/prefix/api/v1/releases/v0.8.0/notes"
+        );
+    }
+
+    #[tokio::test]
+    async fn release_notes_fetches_range_caches_and_invalidates_on_channel_change() {
+        let source = Arc::new(FakeSource::new([ReleaseReply::Releases(vec![
+            versioned_release("1.2.0", false),
+        ])]));
+        *source.changelog_entries.lock().await = vec![
+            sample_notes_entry("1.2.0", "## 更新亮点\n- 新版", "## Highlights\n- New"),
+            sample_notes_entry("1.1.0", "## 更新亮点\n- 旧版", "## Highlights\n- Prev"),
+        ];
+        *source.single_note.lock().await = Some(sample_notes_entry(
+            "1.0.0",
+            "## 当前版本",
+            "## Current version",
+        ));
+        let clock = Arc::new(FakeClock::new("2026-12-01T00:00:00Z"));
+        let svc = service(Arc::clone(&source), Arc::clone(&clock), "1.0.0");
+
+        // Before an available update exists, default query returns empty without network calls.
+        let empty = svc.release_notes(None).await.unwrap();
+        assert!(empty.target_version.is_none());
+        assert!(empty.entries.is_empty());
+        assert_eq!(source.changelog_calls.load(Ordering::SeqCst), 0);
+
+        // Discover 1.2.0, then fetch notes twice within TTL -> only 1 upstream call.
+        svc.check(UpdateCheckMode::Manual).await.unwrap();
+        let first = svc.release_notes(None).await.unwrap();
+        assert_eq!(first.target_version, Some(Version::parse("1.2.0").unwrap()));
+        assert_eq!(first.entries.len(), 2);
+        assert_eq!(
+            first.entries[0].locales.get("zh-CN").map(String::as_str),
+            Some("## 更新亮点\n- 新版")
+        );
+        let second = svc.release_notes(None).await.unwrap();
+        assert_eq!(second, first);
+        assert_eq!(source.changelog_calls.load(Ordering::SeqCst), 1);
+
+        // Querying current version hits the single-tag endpoint instead of range.
+        let current = svc.release_notes(Some("v1.0.0")).await.unwrap();
+        assert_eq!(current.entries.len(), 1);
+        assert_eq!(current.entries[0].version, Version::parse("1.0.0").unwrap());
+        assert_eq!(source.single_note_calls.load(Ordering::SeqCst), 1);
+
+        // Switching channels clears cached notes.
+        svc.set_channel(UpdateChannel::Beta).await.unwrap();
+        let after_switch = svc.release_notes(Some("1.2.0")).await.unwrap();
+        assert_eq!(after_switch.channel, UpdateChannel::Beta);
+        assert_eq!(source.changelog_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn updater_http_source_parses_bilingual_changelog_and_maps_404() {
+        let router = Router::new()
+            .route(
+                "/api/v1/changelog",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "channel": "release",
+                        "from": "0.7.9",
+                        "to": "0.8.0",
+                        "items": [{
+                            "tag_name": "v0.8.0",
+                            "version": "0.8.0",
+                            "prerelease": false,
+                            "published_at": "2026-12-01T00:00:00Z",
+                            "html_url": "https://github.com/Stravia-AI/StraviaPlatform/releases/tag/v0.8.0",
+                            "format": "bilingual-v1",
+                            "default_locale": "en",
+                            "locales": {
+                                "zh-CN": "## 更新亮点\n\n- 中文更新说明",
+                                "en": "## Highlights\n\n- English release notes"
+                            }
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/releases/v0.7.0/notes",
+                get(|| async { (StatusCode::NOT_FOUND, "not found").into_response() }),
+            );
+        let (mut source, _client, base_url) = local_http_source(router).await;
+        source.base_url = Some(base_url);
+
+        let entries = source
+            .changelog_range(
+                UpdateChannel::Release,
+                &Version::parse("0.7.9").unwrap(),
+                &Version::parse("0.8.0").unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].format, "bilingual-v1");
+        assert_eq!(
+            entries[0].locales.get("zh-CN").map(String::as_str),
+            Some("## 更新亮点\n\n- 中文更新说明")
+        );
+
+        let missing = source.release_notes("v0.7.0").await.unwrap_err();
+        assert_eq!(missing.code, "UPDATE_NOTES_UNAVAILABLE");
     }
 }
