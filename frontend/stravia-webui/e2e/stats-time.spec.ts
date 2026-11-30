@@ -517,7 +517,7 @@ test.describe('statistics range dialog validation', () => {
     await expectWindow(requests, { start: LIVE_END - 24 * HOUR, end: LIVE_END })
     await page.getByRole('button', { name: 'Date and time range', exact: true }).click()
     const dialog = page.getByRole('dialog')
-    await expect(dialog.getByText(/quarter-hour/)).toHaveCount(1)
+    await expect(dialog.getByText(/15-minute marks/)).toHaveCount(1)
     await expect(dialog.getByRole('alert')).toHaveCount(0)
 
     const start = dialog.getByLabel('Start', { exact: true })
@@ -547,7 +547,7 @@ test.describe('statistics range dialog validation', () => {
     await start.fill('2026-10-01T00:00')
     await end.fill('2026-10-04T00:15')
     await expect(dialog.getByRole('alert')).toHaveCount(0)
-    await expect(dialog.getByText(/quarter-hour/)).toHaveCount(1)
+    await expect(dialog.getByText(/15-minute marks/)).toHaveCount(1)
     await expect(apply).toBeEnabled()
   })
 })

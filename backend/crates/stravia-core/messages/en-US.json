@@ -1,14 +1,14 @@
 {
-  "config_required": "Configuration field `{field}` is required",
-  "config_boolean": "Configuration field `{field}` must be a boolean",
-  "config_string": "Configuration field `{field}` must be a string",
-  "config_max_length": "Configuration field `{field}` exceeds its maximum length of {limit}",
-  "config_invalid_pattern": "Configuration field `{field}` declares an invalid pattern",
-  "config_pattern": "Configuration field `{field}` does not match the required pattern",
-  "config_integer": "Configuration field `{field}` must be an integer",
-  "config_decimal": "Configuration field `{field}` must be a decimal",
-  "config_enum_type": "Configuration field `{field}` must be a string enum value",
-  "config_enum_value": "Configuration field `{field}` has an unsupported enum value",
-  "config_minimum": "Configuration field `{field}` must be at least {limit}",
-  "config_maximum": "Configuration field `{field}` must be at most {limit}"
+  "config_required": "Field `{field}` is required",
+  "config_boolean": "Field `{field}` must be true or false",
+  "config_string": "Field `{field}` must be text",
+  "config_max_length": "Field `{field}` must be at most {limit} characters",
+  "config_invalid_pattern": "Field `{field}` defines an invalid format rule",
+  "config_pattern": "Field `{field}` does not match the required format",
+  "config_integer": "Field `{field}` must be a whole number",
+  "config_decimal": "Field `{field}` must be a valid number",
+  "config_enum_type": "Field `{field}` must be a valid option",
+  "config_enum_value": "Field `{field}` has an unsupported option",
+  "config_minimum": "Field `{field}` must be at least {limit}",
+  "config_maximum": "Field `{field}` must be at most {limit}"
 }

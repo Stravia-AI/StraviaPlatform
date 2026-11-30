@@ -186,7 +186,7 @@ test.describe('Setup', () => {
     await page.getByRole('button', { name: 'Continue', exact: true }).click()
     await expect(
       page.getByText(
-        'This setup token is invalid or has already been used. Use the token from the current Server process.',
+        'This setup token is invalid or has already been used. Use the token printed in the current Stravia Server startup logs.',
         { exact: true },
       ),
     ).toBeVisible()
@@ -256,7 +256,7 @@ test.describe('Setup', () => {
 
     // 非正整数的连接池值会在 Advanced 折叠后仍可见地阻止测试。
     await page.locator('#min-connections').fill('0')
-    const invalid = page.getByText('Connection pool values must be positive whole numbers.', { exact: true })
+    const invalid = page.getByText('Connection pool values must be whole numbers greater than 0.', { exact: true })
     await expect(invalid).toBeVisible()
     await expect(page.getByRole('button', { name: 'Test connection', exact: true })).toBeDisabled()
     await advanced.click()
@@ -565,7 +565,7 @@ test.describe('Server startup', () => {
       page,
     }) => {
       const chinese = locale === 'zh-CN'
-      const retentionLabel = chinese ? '正在转换依赖保留数据' : 'Converting dependency retention'
+      const retentionLabel = chinese ? '正在更新历史数据的保留关联' : 'Updating data retention links'
       const progress = {
         phase: 'retention_data',
         label: 'Converting dependency retention',
@@ -626,10 +626,10 @@ test.describe('Server startup', () => {
         }
 
         for (const [phase, label] of [
-          ['content_store', chinese ? '正在转换共享内容存储' : 'Converting shared content storage'],
+          ['content_store', chinese ? '正在更新本地媒体与文件存储' : 'Updating local media and file storage'],
           ['history_index', chinese ? '正在重建历史索引' : 'Rebuilding history index'],
           ['credential_cleanup', chinese ? '正在移除已停用的凭据规则' : 'Removing retired credential rules'],
-          ['model_pinning', chinese ? '正在转换已编辑的供应商模型快照' : 'Converting edited provider model snapshots'],
+          ['model_pinning', chinese ? '正在更新自定义供应商模型设置' : 'Updating customized provider model settings'],
           ['usage_backfill', chinese ? '正在更新用量记录' : 'Updating usage records'],
         ]) {
           progress.phase = phase

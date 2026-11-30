@@ -581,7 +581,7 @@ test('settings groups are links with history, current state, and a General fallb
   await expect(page).toHaveTitle('Network · Settings · Stravia')
   await expect(page.getByRole('heading', { level: 2 })).toHaveText(['Proxy'])
   await nav.getByRole('link', { name: 'Advanced' }).click()
-  await expect(page.getByRole('heading', { level: 2 })).toHaveText(['Upstream RPM queue', 'Diagnostics'])
+  await expect(page.getByRole('heading', { level: 2 })).toHaveText(['Rate-limit queueing (RPM)', 'Diagnostics'])
   await page.goBack()
   await expect(page).toHaveURL(/view=network$/)
   await expect(page.getByRole('heading', { level: 2, name: 'Proxy' })).toBeVisible()
@@ -1634,7 +1634,7 @@ for (const locale of ['en-US', 'zh-CN']) {
     )
     await page.goto('/web-search')
     const sources = page.locator('#web-search-sources')
-    await expect(sources).toContainText(zh ? '未安装 Web Provider 扩展' : 'No Web Provider extensions available')
+    await expect(sources).toContainText(zh ? '未安装联网搜索扩展' : 'No web search extensions available')
     await expect(sources.getByRole('button', { name: zh ? '连接服务' : 'Connect service', exact: true })).toHaveCount(0)
     await expect(
       sources.getByRole('button', { name: zh ? '连接第一个服务' : 'Connect first service', exact: true }),
@@ -1706,7 +1706,7 @@ test('unregistered legacy web providers cannot be enabled or edited but can be d
   const confirmDialog = page.getByRole('alertdialog')
   await confirmDialog.getByRole('button', { name: 'Delete', exact: true }).click()
   await expect.poll(() => deleted).toEqual(['source-legacy'])
-  await expect(sources).toContainText('No Web Provider extensions available')
+  await expect(sources).toContainText('No web search extensions available')
 })
 
 test('source load recovery blocks enabling an unavailable provider until available and allows unchecking when offline', async ({
@@ -2762,15 +2762,15 @@ for (const locale of ['en-US', 'zh-CN']) {
     )
     await expect(components.getByRole('listitem').filter({ hasText: 'Fixture credential 1' })).toContainText(
       zh
-        ? '前后 6 行内 · 主匹配为单行时，前后 200 字节内'
-        : 'Within 6 lines before or after · Within 200 bytes before or after a single-line primary match',
+        ? '前后 6 行内 · 当主规则匹配在同一行内时，前后 200 字节范围内'
+        : 'Within 6 lines before or after · Within 200 bytes before or after the main match when it stays on a single line',
     )
     await expect(components.getByRole('listitem').filter({ hasText: 'Fixture credential 1' })).toContainText(
       zh ? '可选' : 'Optional',
     )
     await inspector.getByRole('button', { name: zh ? '规则参数' : 'Rule parameters' }).click()
     await expect(
-      inspector.getByRole('definition').filter({ hasText: zh ? '仅作组合条件' : 'Component only' }),
+      inspector.getByRole('definition').filter({ hasText: zh ? '仅作组合条件' : 'Combined match only' }),
     ).toBeVisible()
     await page.keyboard.press('Escape')
     await expect(page.getByRole('dialog')).toHaveCount(0)

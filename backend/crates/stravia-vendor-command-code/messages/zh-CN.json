@@ -6,7 +6,7 @@
   "api_key": "API 密钥",
   "api_key_description": "Command Code API 密钥",
   "zdr": "零数据保留",
-  "zdr_description": "在初始化和推理请求中发送 x-cmd-zdr: 1",
-  "invalid_zdr_type": "零数据保留必须是布尔值",
-  "invalid_api_key": "Command Code API 密钥必须是非空字符串"
+  "zdr_description": "开启后会在请求中附带零数据保留标记（x-cmd-zdr: 1），告知供应商不保留请求数据",
+  "invalid_zdr_type": "零数据保留必须是开或关（true / false）",
+  "invalid_api_key": "请填写 Command Code API 密钥"
 }

@@ -2,7 +2,7 @@
   "channel_oauth": "Antigravity OAuth",
   "channel_description": "使用 Antigravity 订阅模型、网页搜索与账户额度监控。",
   "system_prompt_prefix": "Antigravity 系统提示词前缀",
-  "system_prompt_prefix_description": "默认开启，避免系统提示词触发 Antigravity 关键词检测导致 429。开启后系统区仅保留原生前缀，原系统/developer 指令移至前置对话；关闭则按原样发送。",
+  "system_prompt_prefix_description": "默认开启，避免系统提示词触发上游关键词限制而报 429 错误。开启后，系统区仅保留默认前缀，原系统指令会放到对话开头发送；关闭则按原样发送。",
   "authorization_code": "授权码",
   "authorization_description": "通过 Google 登录后，粘贴 Antigravity 回调页面显示的授权码。第三方 OAuth 接入可能违反 Google 条款并导致账号暂停。"
 }

@@ -356,7 +356,7 @@ test.describe('statistics request success chart', () => {
 
     await slider.focus()
     await expect(tooltip).toContainText('Final success rate')
-    await expect(tooltip).toContainText('0 failed of 10 terminal requests')
+    await expect(tooltip).toContainText('0 failed of 10 finished requests')
     await expect(tooltip).toContainText('1 recovered · +10 pp')
     await expect(tooltip).toContainText('Upstream attempts')
     await expect(tooltip).toContainText('0 upstream errors of 10 upstream requests')
@@ -367,7 +367,7 @@ test.describe('statistics request success chart', () => {
     await expect(slider).toHaveAttribute('aria-valuenow', '4')
     await expect(tooltip).toContainText('92.5%')
     await expect(tooltip).toContainText('80%')
-    await expect(tooltip).toContainText('3 failed of 40 terminal requests')
+    await expect(tooltip).toContainText('3 failed of 40 finished requests')
     await expect(tooltip).toContainText('5 recovered · +12.5 pp')
     await expect(tooltip).toContainText('7 upstream errors of 50 upstream requests')
     await expect(tooltip).toContainText('Per-attempt success: 86%')
@@ -481,7 +481,7 @@ test.describe('statistics request success chart', () => {
         })
         await slider.locator('circle').last().tap()
         await expect(page.locator('.lc-tooltip-root')).toContainText(
-          chinese ? '40 个已终结请求中 40 个失败' : '40 failed of 40 terminal requests',
+          chinese ? '40 个已结束请求中 40 个失败' : '40 failed of 40 finished requests',
         )
         await expect(slider).toHaveAttribute('aria-valuenow', '4')
       })
