@@ -308,9 +308,7 @@ mod tests {
             .await
             .expect("restrict to zero models");
         assert!(matches!(
-            security
-                .authorize_principal_model(&principal, &bound)
-                .await,
+            security.authorize_principal_model(&principal, &bound).await,
             Err(crate::error::GatewayError::Forbidden {
                 reason: crate::error::AccessDenial::ModelNotAllowed
             })

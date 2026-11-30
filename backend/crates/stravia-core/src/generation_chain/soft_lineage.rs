@@ -187,9 +187,7 @@ impl SoftLineageIndex {
                         .get(run)
                         .is_some_and(|entry| entry.history_epoch == history_epoch)
                 });
-            let Some((run, _)) = matches.next() else {
-                return None;
-            };
+            let (run, _) = matches.next()?;
             if matches.next().is_some() {
                 return None;
             }

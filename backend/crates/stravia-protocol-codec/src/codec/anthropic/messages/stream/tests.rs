@@ -1483,7 +1483,10 @@ fn formatter_emits_server_tool_use_web_search_result_and_usage_for_stream_and_re
     assert_eq!(formatted["content"][0]["id"], "srvtoolu_stravia_test");
     assert_eq!(formatted["content"][0]["input"]["query"], "rust 2026");
     assert_eq!(formatted["content"][1]["type"], "web_search_tool_result");
-    assert_eq!(formatted["content"][1]["tool_use_id"], "srvtoolu_stravia_test");
+    assert_eq!(
+        formatted["content"][1]["tool_use_id"],
+        "srvtoolu_stravia_test"
+    );
     assert_eq!(formatted["content"][2]["type"], "text");
     assert_eq!(
         formatted["usage"]["server_tool_use"],
@@ -1542,9 +1545,7 @@ fn formatter_emits_server_tool_use_web_search_result_and_usage_for_stream_and_re
             && body["content_block"]["content"][0]["url"] == "https://rust-lang.org"
     }));
     assert!(parsed.iter().any(|(ev, body)| {
-        ev == "content_block_start"
-            && body["index"] == 2
-            && body["content_block"]["type"] == "text"
+        ev == "content_block_start" && body["index"] == 2 && body["content_block"]["type"] == "text"
     }));
     assert!(parsed.iter().any(|(ev, body)| {
         ev == "message_delta"

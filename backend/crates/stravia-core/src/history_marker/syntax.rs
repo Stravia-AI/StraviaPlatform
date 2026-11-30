@@ -1049,7 +1049,11 @@ pub async fn resolve_request_markers(
     }
     request.items = resolved_items;
     if items_modified {
-        request.meta.vendor.ingress.remove("__anthropic_raw_messages");
+        request
+            .meta
+            .vendor
+            .ingress
+            .remove("__anthropic_raw_messages");
     }
     Ok(summary)
 }

@@ -86,7 +86,9 @@ async fn serve_external_search_upstream(url: String, title: String) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind external search upstream");
-    let address = listener.local_addr().expect("external search upstream addr");
+    let address = listener
+        .local_addr()
+        .expect("external search upstream addr");
     tokio::spawn(async move {
         axum::serve(listener, app)
             .await
@@ -165,10 +167,10 @@ fn parse_sse_events(raw: &str) -> Vec<(String, Value)> {
     for line in raw.lines() {
         if let Some(ev) = line.strip_prefix("event: ") {
             current_event = Some(ev.trim().to_owned());
-        } else if let Some(data) = line.strip_prefix("data: ") {
-            if let Ok(value) = serde_json::from_str::<Value>(data) {
-                events.push((current_event.take().unwrap_or_default(), value));
-            }
+        } else if let Some(data) = line.strip_prefix("data: ")
+            && let Ok(value) = serde_json::from_str::<Value>(data)
+        {
+            events.push((current_event.take().unwrap_or_default(), value));
         }
     }
     events
@@ -257,10 +259,12 @@ async fn setup_web_search_gateway(
 
 #[tokio::test]
 async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay() {
+    type QueuedTurn = (Vec<Value>, &'static str);
+
     #[derive(Clone)]
     struct AnthropicUpstream {
         requests: Arc<parking_lot::Mutex<Vec<Value>>>,
-        turns: Arc<parking_lot::Mutex<VecDeque<(Vec<Value>, &'static str)>>>,
+        turns: Arc<parking_lot::Mutex<VecDeque<QueuedTurn>>>,
     }
 
     async fn handle(
@@ -313,7 +317,9 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
             "end_turn",
         ),
         (
-            vec![json!({"type": "text", "text": "Follow-up confirmed using restored search context."})],
+            vec![
+                json!({"type": "text", "text": "Follow-up confirmed using restored search context."}),
+            ],
             "end_turn",
         ),
     ])));
@@ -457,7 +463,10 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
 
     // Strict Anthropic SSE framing: exactly one message_start / message_stop,
     // and sequential non-overlapping content_block_start -> content_block_stop indices.
-    let message_starts = events.iter().filter(|(ev, _)| ev == "message_start").count();
+    let message_starts = events
+        .iter()
+        .filter(|(ev, _)| ev == "message_start")
+        .count();
     let message_stops = events.iter().filter(|(ev, _)| ev == "message_stop").count();
     assert_eq!(
         message_starts, 1,
@@ -531,7 +540,10 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
             ev == "content_block_start" && data["content_block"]["type"] == "web_search_tool_result"
         })
         .expect("SSE must emit web_search_tool_result block");
-    assert_eq!(result_start.1["content_block"]["tool_use_id"], server_use_id);
+    assert_eq!(
+        result_start.1["content_block"]["tool_use_id"],
+        server_use_id
+    );
     assert_eq!(
         result_start.1["content_block"]["content"][0]["type"],
         "web_search_result"
@@ -553,14 +565,17 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
                 .is_some_and(|text| text.contains("Stravia v0.7.9 is the latest release."))
     }));
     assert!(events.iter().any(|(ev, data)| {
-        ev == "message_delta"
-            && data["usage"]["server_tool_use"]["web_search_requests"] == 1
+        ev == "message_delta" && data["usage"]["server_tool_use"]["web_search_requests"] == 1
     }));
 
     // Verify upstream round 0 & round 1 wire payloads.
     {
         let recorded = requests.lock();
-        assert_eq!(recorded.len(), 2, "expected hidden search round + visible answer round");
+        assert_eq!(
+            recorded.len(),
+            2,
+            "expected hidden search round + visible answer round"
+        );
         let round0_tools = recorded[0]["tools"].as_array().expect("round 0 tools");
         assert!(
             !round0_tools.iter().any(|tool| {
@@ -571,7 +586,9 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
             "upstream must NOT receive native web_search_20250305 declaration: {round0_tools:?}"
         );
         assert!(
-            round0_tools.iter().any(|tool| tool["name"] == "StraviaRead"),
+            round0_tools
+                .iter()
+                .any(|tool| tool["name"] == "StraviaRead"),
             "upstream must receive StraviaRead tool"
         );
         assert_eq!(
@@ -581,7 +598,9 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
 
         // Round 1 must have invalidated __anthropic_raw_messages so it includes the
         // hidden StraviaRead tool_use & tool_result, while keeping cache_control on user text.
-        let round1_msgs = recorded[1]["messages"].as_array().expect("round 1 messages");
+        let round1_msgs = recorded[1]["messages"]
+            .as_array()
+            .expect("round 1 messages");
         assert!(
             round1_msgs.len() >= 3,
             "round 1 must contain user + assistant tool_use + user tool_result: {round1_msgs:?}"
@@ -593,13 +612,14 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
         assert!(
             round1_msgs
                 .iter()
-                .any(|m| m["role"] == "assistant" && m.to_string().contains("toolu_stravia_search_1")),
+                .any(|m| m["role"] == "assistant"
+                    && m.to_string().contains("toolu_stravia_search_1")),
             "round 1 must include hidden StraviaRead tool_use: {round1_msgs:?}"
         );
         assert!(
-            round1_msgs
-                .iter()
-                .any(|m| m["role"] == "user" && m.to_string().contains("tool_result") && m.to_string().contains(stub_url)),
+            round1_msgs.iter().any(|m| m["role"] == "user"
+                && m.to_string().contains("tool_result")
+                && m.to_string().contains(stub_url)),
             "round 1 must include hidden StraviaRead search result: {round1_msgs:?}"
         );
         assert_eq!(recorded[1]["tool_choice"], json!({"type": "auto"}));
@@ -788,8 +808,7 @@ async fn anthropic_native_web_search_cross_protocol_openai_upstream_non_stream()
         .expect("cross-protocol Anthropic response must contain web_search_tool_result");
     assert_eq!(server_result["tool_use_id"], server_use_id);
     assert_eq!(
-        server_result["content"][0]["url"],
-        stub_url,
+        server_result["content"][0]["url"], stub_url,
         "unexpected server_result={server_result}"
     );
     assert_eq!(server_result["content"][0]["title"], stub_title);
@@ -799,7 +818,10 @@ async fn anthropic_native_web_search_cross_protocol_openai_upstream_non_stream()
                 .as_str()
                 .is_some_and(|t| t.contains("Answer grounded on allowed host."))
     }));
-    assert_eq!(payload["usage"]["server_tool_use"]["web_search_requests"], 1);
+    assert_eq!(
+        payload["usage"]["server_tool_use"]["web_search_requests"],
+        1
+    );
 
     // Upstream OpenAI request must NOT contain web_search_options, MUST contain StraviaRead,
     // and allowed_domains from native web_search_20260209 must have overwritten the model's value.

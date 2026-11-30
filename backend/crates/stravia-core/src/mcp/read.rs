@@ -74,7 +74,10 @@ impl SearchReadHandler for DefaultSearchReadHandler {
                 let value = serde_json::to_value(result).map_err(|_| {
                     PlatformToolError::new("Web Search result could not be encoded")
                 })?;
-                Ok(PlatformToolOutput::ok(value.clone()).with_metadata("stravia_web_search", value))
+                Ok(
+                    PlatformToolOutput::ok(value.clone())
+                        .with_metadata("stravia_web_search", value),
+                )
             }
             Err(error) => Ok(PlatformToolOutput::error(json!({ "error": error }))),
         }

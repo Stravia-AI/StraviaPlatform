@@ -638,7 +638,7 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     ensure!(
-        !api_key.allow_all_models && api_key.model_ids == vec![route.id.clone()],
+        !api_key.allow_all_models && api_key.model_ids == [&*route.id],
         "explicit model bindings start restricted"
     );
     let zero_model_key = admin
@@ -659,7 +659,7 @@ async fn main() -> anyhow::Result<()> {
         !zero_model_key.allow_all_models && zero_model_key.model_ids.is_empty(),
         "restricted empty model_ids must persist as allow_all_models=false"
     );
-    let auth = gateway.storage.auth().context("auth store")?;
+    let auth = gw.storage.auth().context("auth store")?;
     ensure!(
         !auth
             .model_access_allowed(&zero_model_key.id, &route.id)

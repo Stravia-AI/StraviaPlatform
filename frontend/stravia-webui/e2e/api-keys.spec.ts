@@ -340,9 +340,7 @@ test('API Key editor groups and filters allowed model selections', async ({ page
   })
   await page.route('**/api/v1/api-keys', async (route) => {
     await route.fulfill({
-      json: {
-        data: [{ ...apiKey, rpm_limit: rpmLimit, allow_all_models: allowAllModelsState, model_ids: modelIds }],
-      },
+      json: { data: [{ ...apiKey, rpm_limit: rpmLimit, allow_all_models: allowAllModelsState, model_ids: modelIds }] },
     })
   })
   await page.route('**/api/v1/api-keys/key-test', async (route) => {
@@ -351,9 +349,7 @@ test('API Key editor groups and filters allowed model selections', async ({ page
     modelIds = input.model_ids
     rpmLimit = input.rpm_limit
     await route.fulfill({
-      json: {
-        data: { ...apiKey, rpm_limit: rpmLimit, allow_all_models: allowAllModelsState, model_ids: modelIds },
-      },
+      json: { data: { ...apiKey, rpm_limit: rpmLimit, allow_all_models: allowAllModelsState, model_ids: modelIds } },
     })
   })
 
@@ -517,11 +513,7 @@ test('New API Key starts with zero models checked when Allow all models is turne
   await page.keyboard.press('Escape')
 
   await editor.getByRole('button', { name: 'Save API Key' }).click()
-  await expect.poll(() => createdInput).toMatchObject({
-    name: 'MCP only',
-    allow_all_models: false,
-    model_ids: [],
-  })
+  await expect.poll(() => createdInput).toMatchObject({ name: 'MCP only', allow_all_models: false, model_ids: [] })
   await editor.getByRole('button', { name: 'Done' }).click()
   await expect(editor).toBeHidden()
 
@@ -542,10 +534,7 @@ test('New API Key starts with zero models checked when Allow all models is turne
   await expect(editor.locator('#api-key-model-picker')).toContainText('Allowed: 0')
   await page.keyboard.press('Escape')
   await editor.getByRole('button', { name: 'Save API Key' }).click()
-  await expect.poll(() => updatedInput).toMatchObject({
-    allow_all_models: false,
-    model_ids: [],
-  })
+  await expect.poll(() => updatedInput).toMatchObject({ allow_all_models: false, model_ids: [] })
 })
 
 test('API Key direct page titles itself with the key name, falls back to its ID, and keeps recovery when missing', async ({

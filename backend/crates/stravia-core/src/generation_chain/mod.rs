@@ -46,12 +46,12 @@ pub(crate) use turn_lineage::{
     SealedTurnLineage, TurnLineage, TurnLineageError,
 };
 pub(crate) use window::{SourceHistoryProof, VirtualWindow};
+#[cfg(not(test))]
+use window::{history_boundary_candidate, project_history_boundaries};
 #[cfg(test)]
 pub(crate) use window::{
     history_boundary_candidate, project_history_boundaries, source_history_proof,
 };
-#[cfg(not(test))]
-use window::{history_boundary_candidate, project_history_boundaries};
 pub(crate) use write::apply_provider_reasoning;
 
 use materialize::*;

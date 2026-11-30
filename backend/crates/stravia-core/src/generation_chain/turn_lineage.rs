@@ -15,9 +15,7 @@ use crate::plugin::execution::{AtomicConversationContext, ModelTurnRegistration}
 use crate::router::GenerationParentTarget;
 use crate::storage::PromptAdmissionStore;
 
-use super::window::{
-    history_boundary_candidate, project_history_boundaries, source_history_proof,
-};
+use super::window::{history_boundary_candidate, project_history_boundaries, source_history_proof};
 use super::{
     GenerationChain, GenerationChainWrite, HistoryBoundaryCandidate, LogicalTurn,
     PreparedCompactionInput, SourceHistoryProof, UserPromptMetadata, VirtualWindow,
@@ -154,6 +152,16 @@ enum CompactionState {
     Resolved(Option<Arc<ResolvedCompaction>>),
 }
 
+enum EpochFence<'a> {
+    Expected {
+        epoch: i64,
+        mismatch_message: &'a str,
+    },
+    CaptureConfirmed {
+        mismatch_message: &'a str,
+    },
+}
+
 /// Epoch-fenced atomic lease admission shared by all standalone fork paths.
 async fn fork_lease_at_epoch(
     admissions: Option<&dyn PromptAdmissionStore>,
@@ -161,48 +169,55 @@ async fn fork_lease_at_epoch(
     principal: &Principal,
     admission_id: uuid::Uuid,
     parent_checkpoint_id: Option<uuid::Uuid>,
-    expected_epoch: Option<i64>,
-    double_check_epoch: bool,
-    epoch_mismatch_message: &str,
+    epoch_fence: EpochFence<'_>,
     cancellation: &CancellationToken,
 ) -> Result<AtomicAdmission, TurnLineageError> {
     let memory_guard = match admissions.and_then(|store| store.memory_history_lock()) {
         Some(lock) => Some(lock.read_owned().await),
         None => None,
     };
-    let epoch = match (expected_epoch, admissions) {
-        (Some(expected), Some(store)) => {
+    let epoch = match (epoch_fence, admissions) {
+        (
+            EpochFence::Expected {
+                epoch: expected,
+                mismatch_message,
+            },
+            Some(store),
+        ) => {
             let current = store
                 .history_epoch()
                 .await
                 .map_err(|error| TurnLineageError::AtomicStateUnavailable(error.to_string()))?;
             if current != expected {
                 return Err(TurnLineageError::AtomicStateUnavailable(
-                    epoch_mismatch_message.to_owned(),
+                    mismatch_message.to_owned(),
                 ));
             }
             expected
         }
-        (Some(expected), None) => expected,
-        (None, Some(store)) => {
+        (
+            EpochFence::Expected {
+                epoch: expected, ..
+            },
+            None,
+        ) => expected,
+        (EpochFence::CaptureConfirmed { mismatch_message }, Some(store)) => {
             let captured = store
                 .history_epoch()
                 .await
                 .map_err(|error| TurnLineageError::AtomicStateUnavailable(error.to_string()))?;
-            if double_check_epoch {
-                let confirmed = store
-                    .history_epoch()
-                    .await
-                    .map_err(|error| TurnLineageError::AtomicStateUnavailable(error.to_string()))?;
-                if confirmed != captured {
-                    return Err(TurnLineageError::AtomicStateUnavailable(
-                        epoch_mismatch_message.to_owned(),
-                    ));
-                }
+            let confirmed = store
+                .history_epoch()
+                .await
+                .map_err(|error| TurnLineageError::AtomicStateUnavailable(error.to_string()))?;
+            if confirmed != captured {
+                return Err(TurnLineageError::AtomicStateUnavailable(
+                    mismatch_message.to_owned(),
+                ));
             }
             captured
         }
-        (None, None) => {
+        (EpochFence::CaptureConfirmed { .. }, None) => {
             return Err(TurnLineageError::AtomicStateUnavailable(
                 "history epoch unavailable".into(),
             ));
@@ -333,8 +348,12 @@ impl TurnLineage {
         let boundary = write.and_then(|write| {
             let atomic = write.atomic_conversation_context()?;
             let window = write.virtual_window()?;
-            let candidate =
-                history_boundary_candidate(atomic.admission_id, window, request, history_boundary_gap)?;
+            let candidate = history_boundary_candidate(
+                atomic.admission_id,
+                window,
+                request,
+                history_boundary_gap,
+            )?;
             Some(BoundaryProvenance {
                 source: Arc::clone(request),
                 writer_source: write.request_snapshot(),
@@ -404,9 +423,10 @@ impl TurnLineage {
             principal,
             admission_id,
             parent_checkpoint_id,
-            Some(history_epoch),
-            false,
-            "History changed during compaction admission",
+            EpochFence::Expected {
+                epoch: history_epoch,
+                mismatch_message: "History changed during compaction admission",
+            },
             cancellation,
         )
         .await?;
@@ -476,9 +496,9 @@ impl TurnLineage {
                 principal,
                 admission_id,
                 None,
-                None,
-                true,
-                "history changed during capability admission",
+                EpochFence::CaptureConfirmed {
+                    mismatch_message: "history changed during capability admission",
+                },
                 &context.cancellation,
             )
             .await?;
@@ -685,12 +705,16 @@ impl TurnLineage {
 
     #[cfg(test)]
     pub(crate) fn user_prompt_index(&self) -> Option<u64> {
-        self.user_prompt.as_ref().map(|facts| facts.user_prompt_index)
+        self.user_prompt
+            .as_ref()
+            .map(|facts| facts.user_prompt_index)
     }
 
     #[cfg(test)]
     pub(crate) fn user_turn_index(&self) -> Option<u64> {
-        self.user_prompt.as_ref().and_then(|facts| facts.user_turn_index)
+        self.user_prompt
+            .as_ref()
+            .and_then(|facts| facts.user_turn_index)
     }
 
     #[cfg(test)]
@@ -738,9 +762,13 @@ impl TurnLineage {
     pub(crate) fn boundary_observation(
         &self,
     ) -> Option<(&HistoryBoundaryCandidate, &Arc<AiRequest>, &[usize])> {
-        self.boundary
-            .as_ref()
-            .map(|boundary| (&boundary.candidate, &boundary.source, boundary.gaps.as_slice()))
+        self.boundary.as_ref().map(|boundary| {
+            (
+                &boundary.candidate,
+                &boundary.source,
+                boundary.gaps.as_slice(),
+            )
+        })
     }
 }
 
@@ -782,9 +810,7 @@ impl AgentRunLineage {
     ) -> Result<Self, TurnLineageError> {
         let atomic = if let Some(store) = atomic_state_store {
             let expected_epoch = config.history_epoch.ok_or_else(|| {
-                TurnLineageError::AtomicStateUnavailable(
-                    "Agent history epoch unavailable".into(),
-                )
+                TurnLineageError::AtomicStateUnavailable("Agent history epoch unavailable".into())
             })?;
             Some(
                 fork_lease_at_epoch(
@@ -793,9 +819,10 @@ impl AgentRunLineage {
                     config.principal,
                     config.admission_id,
                     config.parent_checkpoint_id,
-                    Some(expected_epoch),
-                    false,
-                    "Agent history was cleared",
+                    EpochFence::Expected {
+                        epoch: expected_epoch,
+                        mismatch_message: "Agent history was cleared",
+                    },
                     cancellation,
                 )
                 .await?,
@@ -1241,7 +1268,11 @@ impl AttemptBoundaries {
 
     /// Snapshot the full pre-continuation map into `fallback` and project the
     /// active map onto the `Target Continuation` suffix.
-    pub(crate) fn trim_continuation_prefix(&mut self, full_items_len: usize, suffix_items_len: usize) {
+    pub(crate) fn trim_continuation_prefix(
+        &mut self,
+        full_items_len: usize,
+        suffix_items_len: usize,
+    ) {
         self.fallback = self.current.clone();
         if let Some(map) = &mut self.current {
             if let Some(start) = full_items_len.checked_sub(suffix_items_len) {
@@ -1605,7 +1636,10 @@ mod tests {
         // Vendor metadata projection emits all lineage keys and session_affinity.
         let mut metadata = BTreeMap::new();
         sealed.project_vendor_metadata(&mut metadata, &principal, "provider-1:model-1");
-        assert_eq!(metadata.get("user_prompt_index"), Some(&serde_json::json!(1)));
+        assert_eq!(
+            metadata.get("user_prompt_index"),
+            Some(&serde_json::json!(1))
+        );
         assert_eq!(metadata.get("user_turn_index"), Some(&serde_json::json!(1)));
         assert_eq!(
             metadata.get("context_window_id"),

@@ -2919,12 +2919,7 @@ test('Batch add sheet filters strictly to same provider type accounts that have 
     { provider_id: 'openrouter', display_name: 'OpenRouter' },
     { provider_id: 'claude-code', display_name: 'Claude Code' },
   ]
-  const geminiPro = {
-    id: 'gemini-2.5-pro',
-    name: 'Gemini 2.5 Pro',
-    available: true,
-    route_purposes: ['inference'],
-  }
+  const geminiPro = { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', available: true, route_purposes: ['inference'] }
   const geminiFlash = {
     id: 'gemini-2.5-flash',
     name: 'Gemini 2.5 Flash',

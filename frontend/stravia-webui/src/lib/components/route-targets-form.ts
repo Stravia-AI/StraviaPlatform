@@ -970,10 +970,7 @@ function hasSharedGroupPeerWithThinkingMap(
 export function buildRouteTargets(
   targets: RouteTargetForm[],
   providers?: readonly ProviderTypeDescriptor[],
-): {
-  targets: CreateTarget[]
-  error?: RouteTargetsValidationError
-} {
+): { targets: CreateTarget[]; error?: RouteTargetsValidationError } {
   if (targets.some((target) => !validInteger(target.priority, i32Minimum, i32Maximum)))
     return { targets: [], error: 'invalid-priority' }
   if (targets.some((target) => !validSeconds(target.firstTokenTimeoutSeconds)))

@@ -121,10 +121,7 @@ impl AgentRunner {
             crate::rpm::scope_root_request(
                 root_request,
                 crate::interaction_observation::scope::scope(observation.clone(), async move {
-                    let terminal = match runner
-                        .execute(input, &events, observation)
-                        .await
-                    {
+                    let terminal = match runner.execute(input, &events, observation).await {
                         Ok(result) if result.completion == AgentCompletion::Completed => {
                             AgentEvent::Completed(result)
                         }
@@ -297,7 +294,10 @@ impl AgentRunner {
         let user_prompt_created_at_ms = chrono::Utc::now().timestamp_millis();
         let (client_conversation_id, client_conversation_created_at_ms) = if root_turn_id.is_none()
         {
-            (Some(user_prompt_id.clone()), Some(user_prompt_created_at_ms))
+            (
+                Some(user_prompt_id.clone()),
+                Some(user_prompt_created_at_ms),
+            )
         } else {
             (parent_conversation_id, parent_conversation_created_at_ms)
         };
@@ -323,10 +323,12 @@ impl AgentRunner {
                 client_conversation: client_conversation_id
                     .clone()
                     .zip(client_conversation_created_at_ms)
-                    .map(|(id, created_at_ms)| crate::generation_chain::ClientConversation {
-                        id,
-                        created_at_ms,
-                    }),
+                    .map(
+                        |(id, created_at_ms)| crate::generation_chain::ClientConversation {
+                            id,
+                            created_at_ms,
+                        },
+                    ),
             },
             &cancellation,
         )

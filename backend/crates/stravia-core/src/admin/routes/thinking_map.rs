@@ -207,7 +207,10 @@ impl RouteModule<'_> {
                 continue;
             }
             let provider = self.get_provider(provider_id).await?;
-            types.insert(provider_id.to_owned(), target_group_provider_type(&provider));
+            types.insert(
+                provider_id.to_owned(),
+                target_group_provider_type(&provider),
+            );
         }
         Ok(types)
     }
@@ -501,7 +504,9 @@ impl RouteModule<'_> {
         let _guard = self.gw.route_media_mutation.lock().await;
         let route = self.get(route_id).await?;
         let model = normalize_model_id(model)?;
-        let provider_type = provider_type.map(str::trim).filter(|value| !value.is_empty());
+        let provider_type = provider_type
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
         let mut targets = route_targets_for_update(&route);
 
         let mut matched_indices = Vec::new();

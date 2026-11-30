@@ -422,11 +422,10 @@ impl Window {
         } else {
             out
         };
-        window.delivered_markers = dedup_preserve_order(
-            crate::history_marker::history_marker_references_iter(
+        window.delivered_markers =
+            dedup_preserve_order(crate::history_marker::history_marker_references_iter(
                 output.iter().map(std::borrow::Borrow::borrow),
-            ),
-        );
+            ));
         window.delivered_visible_text = assistant_visible_text_digest(output);
         Some(window)
     }
@@ -1029,9 +1028,7 @@ impl TailIndex {
                     }
                     // Chat 客户端常省略 `reasoning_content`：仅当来源侧是思考投影单元且
                     // 输入对应位置未携带思考单元时跳过；输入携带了思考但被改写仍中断匹配。
-                    if matched_input_len > 0
-                        && left.omittable_thinking
-                        && !right.omittable_thinking
+                    if matched_input_len > 0 && left.omittable_thinking && !right.omittable_thinking
                     {
                         left_idx -= 1;
                         continue;
@@ -1109,22 +1106,25 @@ impl TailIndex {
             }
             _ => {
                 // 结束位置更晚的来源是线性回放中更近的祖先；同位置精确匹配优先于行前缀补齐。
-                let Some((source, (end, exact, units, bytes, start))) = accepted
-                    .iter()
-                    .max_by_key(|(_, (end, exact, units, bytes, _))| {
-                        (*end, *exact, *units, *bytes)
-                    })
+                let Some((source, (end, exact, units, bytes, start))) =
+                    accepted
+                        .iter()
+                        .max_by_key(|(_, (end, exact, units, bytes, _))| {
+                            (*end, *exact, *units, *bytes)
+                        })
                 else {
                     return result("ambiguous", None, accepted.len(), 0, 0, None);
                 };
                 if accepted
                     .iter()
-                    .filter(|(_, (match_end, match_exact, match_units, match_bytes, _))| {
-                        *match_end == *end
-                            && *match_exact == *exact
-                            && *match_units == *units
-                            && *match_bytes == *bytes
-                    })
+                    .filter(
+                        |(_, (match_end, match_exact, match_units, match_bytes, _))| {
+                            *match_end == *end
+                                && *match_exact == *exact
+                                && *match_units == *units
+                                && *match_bytes == *bytes
+                        },
+                    )
                     .count()
                     == 1
                 {
@@ -2045,7 +2045,8 @@ mod tests {
             std::slice::from_ref(&delivered),
         )
         .unwrap();
-        let input = Window::capture(&[question.clone(), trimmed.clone(), long_user("next")]).unwrap();
+        let input =
+            Window::capture(&[question.clone(), trimmed.clone(), long_user("next")]).unwrap();
         let mut index = TailIndex::default();
         index.insert("run-1".into(), source, i64::MAX, "principal", "int-1");
         assert!(matches!(
@@ -2058,7 +2059,8 @@ mod tests {
         ));
 
         // Strict received-item prefix proof remains byte-exact.
-        let old_received = Window::capture_received_input(&[AiItem::output_text("exact\n")]).unwrap();
+        let old_received =
+            Window::capture_received_input(&[AiItem::output_text("exact\n")]).unwrap();
         let new_received =
             Window::capture_received_input(&[AiItem::output_text("exact"), user("next")]).unwrap();
         assert!(!old_received.is_received_prefix_with_only_new_users(&new_received));
@@ -2114,7 +2116,9 @@ mod tests {
             "介绍一下 Vultr 和 DMIT\n\n<studio_task_plan_context>\nCurrent turn context_id=\"abc\"\n</studio_task_plan_context>",
         );
         let stripped_user = user("介绍一下 Vultr 和 DMIT");
-        let long_reply = AiItem::output_text("Vultr 节点覆盖广、按小时计费灵活；DMIT 专注 CN2 GIA 等高质量回程线路。".repeat(6));
+        let long_reply = AiItem::output_text(
+            "Vultr 节点覆盖广、按小时计费灵活；DMIT 专注 CN2 GIA 等高质量回程线路。".repeat(6),
+        );
         assert!(long_reply.output_text_ref().unwrap().len() >= MIN_MATCH_BYTES);
 
         let source = Window::capture_delivered(
@@ -2148,7 +2152,9 @@ mod tests {
         // Short answer without marker MUST NOT match when user context was stripped.
         let short_reply = AiItem::output_text("你好！有什么我可以帮你的？");
         let short_source = Window::capture_delivered(
-            &[user("你好\n\n<studio_task_plan_context>\nctx\n</studio_task_plan_context>")],
+            &[user(
+                "你好\n\n<studio_task_plan_context>\nctx\n</studio_task_plan_context>",
+            )],
             std::slice::from_ref(&short_reply),
         )
         .unwrap();

@@ -133,7 +133,7 @@ pub(super) struct Attribution {
 /// Materialized tail evidence for one requested source.
 #[derive(Clone)]
 pub(super) enum SourceWindow {
-    Captured(Window),
+    Captured(Box<Window>),
     Unavailable,
     ResourceLimit,
 }
@@ -348,6 +348,7 @@ impl AttributionEvidence for ObservationEvidence {
                         } else {
                             Window::capture_delivered(&items[..input_end], &items[input_end..])
                         }
+                        .map(Box::new)
                         .map(SourceWindow::Captured)
                         .unwrap_or(SourceWindow::ResourceLimit);
                         for index in duplicates {
@@ -815,7 +816,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
             };
             for ((run, interaction, _), window) in unloaded.into_iter().zip(windows) {
                 match window {
-                    SourceWindow::Captured(window) => loaded.push((run, interaction, window)),
+                    SourceWindow::Captured(window) => loaded.push((run, interaction, *window)),
                     SourceWindow::Unavailable => {
                         return (None, Some(tail_status_event("index_unavailable")));
                     }
@@ -914,7 +915,9 @@ impl<E: AttributionEvidence> RunAttribution<E> {
             for (marker_ref, candidate_run, interaction) in &rows {
                 if marker_ref == reference
                     && candidate_run != run_id
-                    && !matches.iter().any(|(existing, _)| existing == candidate_run)
+                    && !matches
+                        .iter()
+                        .any(|(existing, _)| existing == candidate_run)
                 {
                     matches.push((candidate_run.clone(), interaction.clone()));
                 }
@@ -959,7 +962,8 @@ impl<E: AttributionEvidence> RunAttribution<E> {
             }
         }
         let (source_run_id, source_interaction_id) = resolved?;
-        let delivery_completed_at = match self.evidence.delivery_completed_at(&source_run_id).await {
+        let delivery_completed_at = match self.evidence.delivery_completed_at(&source_run_id).await
+        {
             Ok(Some(delivered_at)) if delivered_at <= ingress_received_at => delivered_at,
             Ok(_) => return None,
             Err(_) => {
@@ -980,7 +984,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
                 .await
             {
                 Ok(mut windows) if windows.len() == 1 => match windows.pop().unwrap() {
-                    SourceWindow::Captured(window) => window,
+                    SourceWindow::Captured(window) => *window,
                     SourceWindow::Unavailable => {
                         return Some((None, tail_status_event("index_unavailable")));
                     }
@@ -1003,7 +1007,7 @@ impl<E: AttributionEvidence> RunAttribution<E> {
             matched_bytes: markers.visible_text_bytes,
             input_start: Some(markers.input_start),
         };
-        let diagnostic = generation_parent_id.is_none().then(|| DiagnosticSource {
+        let diagnostic = generation_parent_id.is_none().then_some(DiagnosticSource {
             run_id: source_run_id,
             interaction_id: source_interaction_id,
             delivery_completed_at: Some(delivery_completed_at),
@@ -1181,6 +1185,7 @@ mod tests {
                         } else {
                             Window::capture(items)
                         }
+                        .map(Box::new)
                         .map(SourceWindow::Captured)
                         .unwrap_or(SourceWindow::ResourceLimit),
                         None => SourceWindow::Unavailable,

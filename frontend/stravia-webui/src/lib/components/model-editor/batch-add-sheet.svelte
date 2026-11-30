@@ -274,7 +274,8 @@ function handleSubmit(): void {
                     id={checkboxId}
                     disabled={!entry.selectable}
                     bind:checked={
-                      () => entry.alreadyInGroup || checked, (value: boolean) => toggleProvider(entry.provider.id, value)
+                      () => entry.alreadyInGroup || checked,
+                      (value: boolean) => toggleProvider(entry.provider.id, value)
                     } />
                   <div class="min-w-0">
                     <span class="block truncate font-medium text-foreground">{entry.provider.name}</span>
@@ -297,7 +298,8 @@ function handleSubmit(): void {
           </div>
 
           {#if !loadingInventories && selectableEntries.length === 0 && !search.trim() && failedInventoryCount === 0}
-            <p class="rounded-lg border border-dashed border-border px-3 py-2.5 text-center text-xs text-muted-foreground">
+            <p
+              class="rounded-lg border border-dashed border-border px-3 py-2.5 text-center text-xs text-muted-foreground">
               {emptyReason}
             </p>
           {/if}

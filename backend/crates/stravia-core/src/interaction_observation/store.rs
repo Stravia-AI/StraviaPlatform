@@ -3850,8 +3850,7 @@ pub(super) struct TailSource<'a> {
 
 const INSERT_PENDING_TOOLS: &str =
     "INSERT INTO observation_pending_tools (principal,tool_id,run_id,interaction_id,expires_at) ";
-const INSERT_DELIVERED_MARKERS: &str =
-    "INSERT INTO observation_delivered_markers (principal,marker_reference,run_id,interaction_id,expires_at) ";
+const INSERT_DELIVERED_MARKERS: &str = "INSERT INTO observation_delivered_markers (principal,marker_reference,run_id,interaction_id,expires_at) ";
 // 五列一组，给 SQLite 旧版本的 999 个绑定参数上限留余量。
 const PENDING_TOOLS_BATCH_SIZE: usize = 180;
 
@@ -5152,7 +5151,9 @@ mod tests {
         persist_tail_with_markers(store, run, principal, hash, pending, &[]).await
     }
 
-    async fn delivered_markers_replacement_scenario(store: &ObservationStore) -> anyhow::Result<()> {
+    async fn delivered_markers_replacement_scenario(
+        store: &ObservationStore,
+    ) -> anyhow::Result<()> {
         admit_tool_run(store, "marker-root", None, "alice").await?;
         admit_tool_run(store, "marker-foreign", None, "bob").await?;
         let markers: Vec<String> = (0..367)

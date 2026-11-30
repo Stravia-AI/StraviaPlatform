@@ -759,28 +759,28 @@ fn execute_inner(
             )
             .await
             {
-                    Ok(attempts) => attempts,
-                    Err(error)
-                        if last_error.is_some()
-                            && matches!(
-                                error.code.as_str(),
-                                "model_unavailable" | "provider_unavailable"
-                            ) =>
-                    {
-                        break;
-                    }
-                    Err(error)
-                        if matches!(
+                Ok(attempts) => attempts,
+                Err(error)
+                    if last_error.is_some()
+                        && matches!(
                             error.code.as_str(),
-                            "target_rpm_exceeded" | "deadline_exceeded"
-                        ) && last_error.as_ref().is_some_and(|failure| {
-                            failure.error.upstream_error_kind == Some(AiErrorKind::QuotaExceeded)
-                        }) =>
-                    {
-                        break;
-                    }
-                    Err(error) => return Err(error),
-                };
+                            "model_unavailable" | "provider_unavailable"
+                        ) =>
+                {
+                    break;
+                }
+                Err(error)
+                    if matches!(
+                        error.code.as_str(),
+                        "target_rpm_exceeded" | "deadline_exceeded"
+                    ) && last_error.as_ref().is_some_and(|failure| {
+                        failure.error.upstream_error_kind == Some(AiErrorKind::QuotaExceeded)
+                    }) =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
             let Some(target) = attempts.next_healthy() else {
                 break;
             };
@@ -2935,7 +2935,7 @@ fn strip_rejected_protected_reasoning_with_boundaries(
     request: &mut AiRequest,
     stage: &mut u8,
     source: &crate::history_marker::ThinkingSource,
-    mut boundaries: Option<&mut crate::generation_chain::AttemptBoundaries>,
+    boundaries: Option<&mut crate::generation_chain::AttemptBoundaries>,
 ) -> bool {
     if *stage != 0 || !has_untrusted_protected_reasoning(request, source) {
         return false;
@@ -2956,7 +2956,7 @@ fn strip_rejected_protected_reasoning_with_boundaries(
             }
         },
     );
-    if let Some(boundaries) = boundaries.as_deref_mut() {
+    if let Some(boundaries) = boundaries {
         boundaries.record_removed_items(&removed);
     }
     changed

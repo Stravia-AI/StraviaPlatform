@@ -1342,10 +1342,7 @@ async fn acquire_turn(input: AcquireTurnInput<'_>) -> Result<ModelTurn, RoundOut
     let effective_request = Arc::clone(request);
     use tracing::Instrument as _;
     let span = tracing::info_span!(target: "stravia::perf", "proxy.model_turn.acquire", status = tracing::field::Empty);
-    let first_attempt = executor
-        .execute(turn_input)
-        .instrument(span.clone())
-        .await;
+    let first_attempt = executor.execute(turn_input).instrument(span.clone()).await;
     span.record(
         "status",
         if first_attempt.is_ok() {

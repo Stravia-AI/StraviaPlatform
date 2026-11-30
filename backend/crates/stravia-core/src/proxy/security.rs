@@ -733,7 +733,11 @@ mod tests {
     #[tokio::test]
     async fn principal_model_authorization_allows_every_model_when_unrestricted() {
         let mut unrestricted = TestStore::valid();
-        unrestricted.key.as_mut().expect("test key").allow_all_models = true;
+        unrestricted
+            .key
+            .as_mut()
+            .expect("test key")
+            .allow_all_models = true;
         unrestricted.binding = false;
         unrestricted.visible_model_ids.clear();
 

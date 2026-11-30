@@ -415,7 +415,9 @@ where
         ReadTarget::Search(search) => Some(search.query),
         ReadTarget::Continuation(continuation) => {
             let turn_id = SearchTurnId::from_reference(&continuation.turn_path).ok()?;
-            is_search_turn(turn_id).await.then_some(continuation.question)
+            is_search_turn(turn_id)
+                .await
+                .then_some(continuation.question)
         }
         ReadTarget::Resource(_) | ReadTarget::ToolExecution(_) | ReadTarget::History(_) => None,
     }
@@ -1127,7 +1129,10 @@ mod tests {
         let [HookAction::PatchResponse(ResponsePatch::ReplaceItems(items))] =
             visible_batch.actions.as_slice()
         else {
-            panic!("expected ReplaceItems action, got {:?}", visible_batch.actions);
+            panic!(
+                "expected ReplaceItems action, got {:?}",
+                visible_batch.actions
+            );
         };
         assert_eq!(items.len(), 3);
         let tool_use_id = match &items[0].content {

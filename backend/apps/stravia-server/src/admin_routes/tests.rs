@@ -727,12 +727,10 @@ async fn automatic_callback_accepts_english_and_falls_back_for_an_invalid_locale
     for locale in ["en-US", "zh-TW"] {
         let body = automatic_callback_failure_body(locale).await?;
         assert!(body.contains("<html lang=\"en-US\">"));
-        assert!(body.contains("OAuth could not be completed"));
-        assert!(
-            body.contains(
-                "Authorization failed. Return to Stravia for details and retry guidance."
-            )
-        );
+        assert!(body.contains("Sign-in failed"));
+        assert!(body.contains(
+            "Authorization could not be completed. Return to Stravia for details and try again."
+        ));
     }
     Ok(())
 }
@@ -1273,11 +1271,10 @@ async fn automatic_callback_listener_is_loopback_only_and_returns_safe_html() ->
     assert!(!callback_body.contains("secret-value"));
     assert!(!callback_body.contains(session_id));
     assert!(callback_body.contains("<html lang=\"en-US\">"));
-    assert!(callback_body.contains("OAuth could not be completed"));
-    assert!(
-        callback_body
-            .contains("Authorization failed. Return to Stravia for details and retry guidance.")
-    );
+    assert!(callback_body.contains("Sign-in failed"));
+    assert!(callback_body.contains(
+        "Authorization could not be completed. Return to Stravia for details and try again."
+    ));
 
     let status_response = app
         .oneshot(
@@ -1329,8 +1326,8 @@ async fn automatic_callback_uses_the_requested_simplified_chinese_locale() -> an
     assert_eq!(callback.status(), StatusCode::BAD_REQUEST);
     let callback_body = callback.text().await?;
     assert!(callback_body.contains("<html lang=\"zh-CN\">"));
-    assert!(callback_body.contains("OAuth 无法完成"));
-    assert!(callback_body.contains("授权失败。请返回 Stravia 查看详情和重试指引。"));
+    assert!(callback_body.contains("登录授权失败"));
+    assert!(callback_body.contains("未能完成授权。请返回 Stravia 查看原因并重试。"));
 
     Ok(())
 }

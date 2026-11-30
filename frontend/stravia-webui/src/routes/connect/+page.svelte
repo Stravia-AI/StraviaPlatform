@@ -180,9 +180,7 @@ const selectedCodeKey = $derived(
 const selectedCliKey = $derived(
   cliKeys.find((key) => key.id === cliKeyId) ?? (cliKeys.length === 1 ? cliKeys[0] : undefined),
 )
-const cliModels = $derived(
-  selectedCliKey ? models.filter((model) => apiKeyAllowsModel(selectedCliKey, model.id)) : [],
-)
+const cliModels = $derived(selectedCliKey ? models.filter((model) => apiKeyAllowsModel(selectedCliKey, model.id)) : [])
 const selectedTool = $derived(CLI_TOOLS.find((tool) => tool.id === cliToolId) ?? CLI_TOOLS[0])
 const codeApiKey = $derived(selectedCodeKey?.key ?? emptyKey)
 const clientConfigModels = $derived(cliModels.map(defineClientModel))

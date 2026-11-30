@@ -158,7 +158,9 @@ impl SearchAdmin {
         config: &WebSearchConfig,
     ) -> Result<(), WebSearchConfigError> {
         let ResolvedWebSearchBackend::External { route_id } = resolve_enabled_config(config)
-            .map_err(|error| WebSearchConfigError::new("WEB_SEARCH_INVALID_CONFIG", error.message))?;
+            .map_err(|error| {
+                WebSearchConfigError::new("WEB_SEARCH_INVALID_CONFIG", error.message)
+            })?;
         self.host
             .validate_external_route(&route_id)
             .await

@@ -673,14 +673,11 @@ test('unconfigured web search requires selecting an External Route before enabli
   // 直接在页面行内选择路由，选中即保存，无需额外进入编辑抽屉。
   await routePicker.click()
   await page.getByRole('option', { name: 'External search' }).click()
-  await expect.poll(() => searchSaves).toEqual([
-    {
-      revision: 0,
-      enabled: false,
-      backend: { kind: 'external', route_id: 'external-search' },
-      updated_at: '',
-    },
-  ])
+  await expect
+    .poll(() => searchSaves)
+    .toEqual([
+      { revision: 0, enabled: false, backend: { kind: 'external', route_id: 'external-search' }, updated_at: '' },
+    ])
   await expect(routePicker).toHaveValue('External search')
   await expect(enable).not.toBeChecked()
   await expect(enable).toBeEnabled()
@@ -701,10 +698,9 @@ test('unconfigured web search requires selecting an External Route before enabli
   await page.getByRole('button', { name: 'Unlink search route', exact: true }).click()
   await unlinkSheet.getByRole('button', { name: 'Unlink route', exact: true }).click()
   await expect(unlinkSheet).toHaveCount(0)
-  await expect.poll(() => searchSaves.at(-1)).toMatchObject({
-    enabled: false,
-    backend: { kind: 'external', route_id: null },
-  })
+  await expect
+    .poll(() => searchSaves.at(-1))
+    .toMatchObject({ enabled: false, backend: { kind: 'external', route_id: null } })
   await expect(routePicker).toHaveValue('')
   await expect(enable).not.toBeChecked()
   await expect(enable).toBeDisabled()
@@ -817,14 +813,16 @@ test('advanced features keep separate media and web search surfaces', async ({ p
 
   await routePicker.click()
   await page.getByRole('option', { name: 'Second search' }).click()
-  await expect.poll(() => searchSaves).toEqual([
-    {
-      revision: 3,
-      enabled: true,
-      backend: { kind: 'external', route_id: 'second-search' },
-      updated_at: '2026-08-17T00:00:00Z',
-    },
-  ])
+  await expect
+    .poll(() => searchSaves)
+    .toEqual([
+      {
+        revision: 3,
+        enabled: true,
+        backend: { kind: 'external', route_id: 'second-search' },
+        updated_at: '2026-08-17T00:00:00Z',
+      },
+    ])
   await expect(routePicker).toHaveValue('Second search')
 })
 
@@ -1403,14 +1401,16 @@ test('search route selection recovers from revision conflicts after refreshing s
 
   await routePicker.click()
   await page.getByRole('option', { name: 'Second search' }).click()
-  await expect.poll(() => accepted).toEqual([
-    {
-      revision: 4,
-      enabled: false,
-      backend: { kind: 'external', route_id: 'second-search' },
-      updated_at: '2026-09-01T00:00:00Z',
-    },
-  ])
+  await expect
+    .poll(() => accepted)
+    .toEqual([
+      {
+        revision: 4,
+        enabled: false,
+        backend: { kind: 'external', route_id: 'second-search' },
+        updated_at: '2026-09-01T00:00:00Z',
+      },
+    ])
   await expect(routePicker).toHaveValue('Second search')
   await expect(page.getByRole('alert')).toHaveCount(0)
 })

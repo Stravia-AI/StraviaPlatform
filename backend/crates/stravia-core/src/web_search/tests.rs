@@ -195,7 +195,11 @@ async fn runner_emits_one_terminal_result_and_commits_the_search_turn() {
         panic!("expected completed Search");
     };
     let chain = turns
-        .materialize(&Principal::new("owner"), TurnNodeKind::WebSearch, &result.turn_id)
+        .materialize(
+            &Principal::new("owner"),
+            TurnNodeKind::WebSearch,
+            &result.turn_id,
+        )
         .await
         .expect("committed Search Turn");
     assert_eq!(chain.len(), 1);

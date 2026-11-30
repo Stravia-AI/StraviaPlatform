@@ -226,10 +226,18 @@ async fn media_only_injection_rejects_guessed_search_before_research_execution()
     let followup: serde_json::Value =
         serde_json::from_str(requests[1].split_once("\r\n\r\n").expect("HTTP body").1)
             .expect("provider request JSON");
-    assert!(followup["messages"].as_array().expect("messages").iter()
-        .any(|message| message["role"] == "tool" && message["tool_call_id"] == "guessed-search"
-            && message["content"].as_str().is_some_and(|text| text.contains("Networking was not exposed for this run"))),
-        "guessed platform call must return a tool result without executing research or being delegated to the client");
+    assert!(
+        followup["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .any(|message| message["role"] == "tool"
+                && message["tool_call_id"] == "guessed-search"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Networking was not exposed for this run"))),
+        "guessed platform call must return a tool result without executing research or being delegated to the client"
+    );
 }
 
 #[tokio::test]

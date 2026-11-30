@@ -210,7 +210,10 @@ fn decodes_anthropic_server_tool_blocks_and_suppresses_raw_snapshot_for_syntheti
     };
     assert!(matches!(
         &user_blocks[0],
-        ContentBlock::Text { cache_control: Some(_), .. }
+        ContentBlock::Text {
+            cache_control: Some(_),
+            ..
+        }
     ));
 
     let MessageContent::Blocks(assistant_blocks) = &request.items[1].content else {

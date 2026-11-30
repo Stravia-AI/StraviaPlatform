@@ -546,7 +546,12 @@ mod expiry_tests {
             .expect("create zero-model key");
         assert!(!zero_models.allow_all_models);
         assert!(zero_models.model_ids.is_empty());
-        assert!(!auth.model_access_allowed(&zero_models.id, "any-route").await.unwrap());
+        assert!(
+            !auth
+                .model_access_allowed(&zero_models.id, "any-route")
+                .await
+                .unwrap()
+        );
 
         let unrestricted = admin
             .create_api_key(
@@ -561,7 +566,11 @@ mod expiry_tests {
             .expect("create unrestricted key");
         assert!(unrestricted.allow_all_models);
         assert!(unrestricted.model_ids.is_empty());
-        assert!(auth.model_access_allowed(&unrestricted.id, "any-route").await.unwrap());
+        assert!(
+            auth.model_access_allowed(&unrestricted.id, "any-route")
+                .await
+                .unwrap()
+        );
 
         // Contradictory input is rejected on both create and update.
         assert!(
@@ -605,7 +614,12 @@ mod expiry_tests {
             .expect("narrow key");
         assert!(!narrowed.allow_all_models);
         assert!(narrowed.model_ids.is_empty());
-        assert!(!auth.model_access_allowed(&narrowed.id, "any-route").await.unwrap());
+        assert!(
+            !auth
+                .model_access_allowed(&narrowed.id, "any-route")
+                .await
+                .unwrap()
+        );
 
         // Sending model_ids=[] without allow_all_models on a restricted key must not escalate.
         let still_restricted = admin
@@ -616,7 +630,12 @@ mod expiry_tests {
             .await
             .expect("keep restricted");
         assert!(!still_restricted.allow_all_models);
-        assert!(!auth.model_access_allowed(&still_restricted.id, "any-route").await.unwrap());
+        assert!(
+            !auth
+                .model_access_allowed(&still_restricted.id, "any-route")
+                .await
+                .unwrap()
+        );
 
         // Switching back to allow_all_models=true restores unrestricted access.
         let widened = admin
@@ -628,6 +647,10 @@ mod expiry_tests {
             .expect("widen key");
         assert!(widened.allow_all_models);
         assert!(widened.model_ids.is_empty());
-        assert!(auth.model_access_allowed(&widened.id, "any-route").await.unwrap());
+        assert!(
+            auth.model_access_allowed(&widened.id, "any-route")
+                .await
+                .unwrap()
+        );
     }
 }

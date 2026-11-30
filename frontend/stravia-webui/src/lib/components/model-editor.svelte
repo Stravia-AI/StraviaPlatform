@@ -116,10 +116,7 @@ interface Props {
 
 type BillingMode = 'none' | 'per_call' | 'per_token'
 
-type ActiveDrag =
-  | { kind: 'target'; key: string }
-  | { kind: 'group'; key: string; keys: string[]; model: string }
-  | null
+type ActiveDrag = { kind: 'target'; key: string } | { kind: 'group'; key: string; keys: string[]; model: string } | null
 
 interface GroupSheetState {
   open: boolean
@@ -302,7 +299,9 @@ const providerDescriptorsQuery = createQuery(() => ({
 
 const providerDescriptorNames = $derived(
   new Map(
-    (providerDescriptorsQuery.data ?? []).map((descriptor) => [descriptor.provider_id, descriptor.display_name] as const),
+    (providerDescriptorsQuery.data ?? []).map(
+      (descriptor) => [descriptor.provider_id, descriptor.display_name] as const,
+    ),
   ),
 )
 
@@ -1985,7 +1984,8 @@ async function saveModel(): Promise<void> {
                           {@const isCustom = target.configMode === 'custom'}
                           {@const hasError = mismatch || Boolean(status?.credential_invalid) || issueLabels.length > 0}
                           {@const isSoloTopTarget = laneIndex === 0 && lane.targets.length === 1}
-                          {@const isSoloBottomTarget = laneIndex === targetLanes.length - 1 && lane.targets.length === 1}
+                          {@const isSoloBottomTarget =
+                            laneIndex === targetLanes.length - 1 && lane.targets.length === 1}
                           {@const disableTargetBlocked = enabledTargetCount <= 1}
                           <div
                             data-slot="target-model-group"
@@ -2089,7 +2089,9 @@ async function saveModel(): Promise<void> {
                                 size="icon-xs"
                                 class="size-6"
                                 disabled={isSoloTopTarget}
-                                aria-label={m.model_editor_move_destination_value_up({ index: targetIndex(target) + 1 })}
+                                aria-label={m.model_editor_move_destination_value_up({
+                                  index: targetIndex(target) + 1,
+                                })}
                                 title={m.model_editor_move_destination_value_up({ index: targetIndex(target) + 1 })}
                                 onclick={() => handleStepSingleTarget(target, 'up')}>
                                 <ArrowUpIcon />
@@ -2115,7 +2117,9 @@ async function saveModel(): Promise<void> {
                                       variant="ghost"
                                       size="icon-xs"
                                       class="size-6"
-                                      aria-label={m.model_editor_target_more_actions({ index: targetIndex(target) + 1 })}
+                                      aria-label={m.model_editor_target_more_actions({
+                                        index: targetIndex(target) + 1,
+                                      })}
                                       {...props}>
                                       <EllipsisIcon />
                                     </Button>

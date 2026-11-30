@@ -389,7 +389,10 @@ mod tests {
             eprintln!("skip PostgreSQL api key verification: DB_URL is not set");
             return Ok(());
         };
-        let admin = PgPoolOptions::new().max_connections(1).connect(&url).await?;
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await?;
         let schema = format!("stravia_api_key_test_{}", uuid::Uuid::new_v4().simple());
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)

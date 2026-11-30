@@ -608,12 +608,7 @@ describe('route targets form', () => {
       targets,
       { enabled: true, priority: 0 },
       'gpt-5',
-      {
-        firstTokenTimeoutSeconds: 30,
-        targetRetryBudget: 4,
-        targetCooldownSeconds: 20,
-        thinkingLevelMap: [],
-      },
+      { firstTokenTimeoutSeconds: 30, targetRetryBudget: 4, targetCooldownSeconds: 20, thinkingLevelMap: [] },
       { providerType: 'openai-codex', providers },
     )
     expect(updated).toEqual({ updatedCount: 2, overwrittenCustomCount: 0 })
@@ -692,8 +687,18 @@ describe('route targets form', () => {
       makeProvider({ id: 'codex-no-model', name: 'Codex Missing Model' }),
       makeProvider({ id: 'codex-unavailable', name: 'Codex Unavailable Model' }),
       makeProvider({ id: 'codex-wrong-purpose', name: 'Codex Image Gen Only' }),
-      makeProvider({ id: 'gateway-same-model', name: 'Gateway Same Model', vendor: 'gateway', protocol: 'openai-compatible' }),
-      makeProvider({ id: 'custom-other-proto', name: 'Custom Anthropic', vendor: 'custom', protocol: 'anthropic-messages' }),
+      makeProvider({
+        id: 'gateway-same-model',
+        name: 'Gateway Same Model',
+        vendor: 'gateway',
+        protocol: 'openai-compatible',
+      }),
+      makeProvider({
+        id: 'custom-other-proto',
+        name: 'Custom Anthropic',
+        vendor: 'custom',
+        protocol: 'anthropic-messages',
+      }),
     ]
 
     const inventories = new Map<string, ProviderModelSummary[] | null>([
@@ -726,26 +731,18 @@ describe('route targets form', () => {
       inventories,
     })
 
-    expect(candidates.map((entry) => [entry.provider.id, entry.selectable, entry.alreadyInGroup, entry.alreadyInOtherScope])).toEqual([
+    expect(
+      candidates.map((entry) => [entry.provider.id, entry.selectable, entry.alreadyInGroup, entry.alreadyInOtherScope]),
+    ).toEqual([
       ['codex-eligible', true, false, false],
       ['codex-in-group', false, true, false],
       ['codex-other-lane', false, false, true],
     ])
 
     expect(
-      hasOtherSameTypeProvidersForModel(
-        providers,
-        'openai-codex',
-        new Set(['codex-in-group', 'codex-other-lane']),
-      ),
+      hasOtherSameTypeProvidersForModel(providers, 'openai-codex', new Set(['codex-in-group', 'codex-other-lane'])),
     ).toBe(true)
-    expect(
-      hasOtherSameTypeProvidersForModel(
-        providers,
-        'gateway',
-        new Set(['gateway-same-model']),
-      ),
-    ).toBe(false)
+    expect(hasOtherSameTypeProvidersForModel(providers, 'gateway', new Set(['gateway-same-model']))).toBe(false)
   })
 })
 

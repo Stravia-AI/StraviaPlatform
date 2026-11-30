@@ -2961,7 +2961,10 @@ async fn target_groups_are_scoped_by_provider_type_and_model_id() -> anyhow::Res
             .expect("target")
     };
     assert_eq!(
-        mapping_control(&target_by(&anth_a.id).thinking_level_map, ThinkingLevel::High),
+        mapping_control(
+            &target_by(&anth_a.id).thinking_level_map,
+            ThinkingLevel::High
+        ),
         Some(
             &stravia_runtime_contract::thinking::TargetThinkingControl::Effort {
                 value: "high".into()
@@ -2969,7 +2972,10 @@ async fn target_groups_are_scoped_by_provider_type_and_model_id() -> anyhow::Res
         )
     );
     assert_eq!(
-        mapping_control(&target_by(&anth_b.id).thinking_level_map, ThinkingLevel::High),
+        mapping_control(
+            &target_by(&anth_b.id).thinking_level_map,
+            ThinkingLevel::High
+        ),
         Some(
             &stravia_runtime_contract::thinking::TargetThinkingControl::Effort {
                 value: "high".into()
@@ -2977,7 +2983,10 @@ async fn target_groups_are_scoped_by_provider_type_and_model_id() -> anyhow::Res
         )
     );
     assert_eq!(
-        mapping_control(&target_by(&oai_a.id).thinking_level_map, ThinkingLevel::High),
+        mapping_control(
+            &target_by(&oai_a.id).thinking_level_map,
+            ThinkingLevel::High
+        ),
         Some(&stravia_runtime_contract::thinking::TargetThinkingControl::Hidden)
     );
     assert_eq!(target_by(&oai_a.id).first_token_timeout_ms, 45_000);

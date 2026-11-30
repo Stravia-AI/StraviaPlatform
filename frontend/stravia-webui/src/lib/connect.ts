@@ -100,10 +100,7 @@ export function defineClientModel(model: Route): ClientModelDefinition {
   }
 }
 
-export function apiKeyAllowsModel(
-  key: Pick<ApiKey, 'allow_all_models' | 'model_ids'>,
-  modelId: string,
-): boolean {
+export function apiKeyAllowsModel(key: Pick<ApiKey, 'allow_all_models' | 'model_ids'>, modelId: string): boolean {
   return key.allow_all_models || key.model_ids.includes(modelId)
 }
 
