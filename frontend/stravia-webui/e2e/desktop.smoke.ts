@@ -1051,7 +1051,7 @@ describe('Stravia desktop smoke', () => {
     await $('button=Test matching').click()
     const result = await $('[aria-labelledby="test-results-title"] li button')
     await expect(result).toBeDisplayed()
-    await expect(result).toHaveText(expect.stringContaining('Line 2, column 1'))
+    await expect(result).toHaveText(expect.stringContaining('Line 2, col 1'))
     await result.click()
     expect(
       await browser.execute(() => {

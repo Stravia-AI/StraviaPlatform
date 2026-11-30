@@ -2,7 +2,7 @@
 import * as m from '#lib/paraglide/messages.js'
 import { onMount, tick, untrack } from 'svelte'
 import { SvelteSet } from 'svelte/reactivity'
-import { afterNavigate, goto, snapshot } from '$app/navigation'
+import { afterNavigate, beforeNavigate, goto, snapshot } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
@@ -228,6 +228,9 @@ let afterNavReady = false
 let pendingTabSync: ObservationTab | null = null
 let userTabSyncTarget: ObservationTab | null = null
 let userTabSyncSeq = 0
+let uiActionSeq = 0
+let lastSamePathLinkSeq = 0
+let lastUserTabChangeSeq = 0
 
 function flushSyncTabQuery(tab: ObservationTab): void {
   void Promise.resolve()
@@ -248,6 +251,14 @@ async function syncUserTabQuery(tab: ObservationTab): Promise<void> {
     }
   }
 }
+
+beforeNavigate(({ type, to, cancel }) => {
+  // SvelteKit 对 <a> 点击会延迟一帧（rAF + setTimeout）再启动 link 导航；
+  // 若用户已在其后切换页签，取消该过期的同路由 link 导航，避免把 activeTab 拉回默认页签。
+  if (type === 'link' && to?.url.pathname === page.url.pathname && lastUserTabChangeSeq > lastSamePathLinkSeq) {
+    cancel()
+  }
+})
 
 function scheduleSyncTabQuery(tab: ObservationTab): void {
   if (!afterNavReady) {
@@ -351,9 +362,26 @@ onMount(() => {
   storageReady = true
   workspaceStarted = true
   void ws.start()
+  const onDocumentClick = (event: MouseEvent): void => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+    const target = event.target instanceof Element ? event.target : null
+    const anchor = target?.closest('a[href]')
+    if (!(anchor instanceof HTMLAnchorElement)) return
+    if (anchor.target && anchor.target !== '_self') return
+    try {
+      const targetUrl = new URL(anchor.href, window.location.href)
+      if (targetUrl.origin === window.location.origin && targetUrl.pathname === page.url.pathname) {
+        lastSamePathLinkSeq = ++uiActionSeq
+      }
+    } catch {
+      // 无效 href 不会触发 SvelteKit 导航，直接忽略。
+    }
+  }
+  document.addEventListener('click', onDocumentClick, true)
   const clock = setInterval(() => ws.advanceClock(), 1000)
   return () => {
     disposed = true
+    document.removeEventListener('click', onDocumentClick, true)
     clearInterval(clock)
     ws.dispose()
     if (fullscreen && document.fullscreenElement === workspaceEl) {
@@ -404,6 +432,7 @@ $effect(() => {
 
 function handleTabChange(value: string): void {
   const tab = toObservationTab(value)
+  lastUserTabChangeSeq = ++uiActionSeq
   mountedTabs.add(tab)
   void ws.tabChanged(tab)
   void syncUserTabQuery(tab)
@@ -413,6 +442,7 @@ async function openErrorInteraction(kind: 'client' | 'upstream'): Promise<void> 
   if (kind === 'client') await ws.openClientErrorInteraction()
   else await ws.openUpstreamErrorInteraction()
   if (ws.activeTab === 'interactions') {
+    lastUserTabChangeSeq = ++uiActionSeq
     await syncUserTabQuery('interactions')
   }
 }

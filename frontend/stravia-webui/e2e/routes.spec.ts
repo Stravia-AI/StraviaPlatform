@@ -563,7 +563,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     const heading = dialog.getByRole('heading', { name: zh ? '思考等级映射' : 'Thinking Level Map' })
     await heading.locator('..').getByRole('button').click()
     await expect(page.locator('[data-slot="tooltip-content"]')).toContainText(
-      zh ? '客户端请求的每个思考等级' : 'thinking level a client requests',
+      zh ? '客户端请求的各个思考等级' : 'each level a client requests',
     )
     await kind.click()
     await expect(page.getByRole('option')).toHaveText([mapped, hidden])

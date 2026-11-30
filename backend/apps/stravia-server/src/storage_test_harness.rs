@@ -666,6 +666,7 @@ async fn main() -> anyhow::Result<()> {
             .await?,
         "restricted key with zero models must deny route access"
     );
+    admin.delete_api_key(&zero_model_key.id).await?;
     let widened_key = admin
         .update_api_key(
             &api_key.id,

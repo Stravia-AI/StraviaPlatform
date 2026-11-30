@@ -315,7 +315,7 @@ test.describe('Setup', () => {
     // 数据库说明属于可选解释，收进问号提示。
     const help = page.getByRole('button', { name: 'More about this field' }).first()
     await help.focus()
-    await expect(page.locator('[data-slot="tooltip-content"]')).toContainText('Choose SQLite')
+    await expect(page.locator('[data-slot="tooltip-content"]')).toContainText('Use the built-in local SQLite database')
   })
 })
 

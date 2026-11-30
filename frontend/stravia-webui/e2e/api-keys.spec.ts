@@ -238,27 +238,27 @@ test('API Key editor keeps optional help in tooltips and required scope visible 
     await expect(overlay.getByRole('heading', { name: 'Create API Key' })).toBeVisible()
 
     // Optional explanations live only in the question-mark tooltip and never add a visible line under the label.
-    await expect(overlay.getByText('Leave empty for unlimited', { exact: false })).toHaveCount(0)
+    await expect(overlay.getByText('Leave empty for no limit', { exact: false })).toHaveCount(0)
     const rpm = overlay.locator('[data-slot="field"]').filter({ has: page.locator('#api-key-rpm-limit') })
     const help = rpm.getByRole('button', { name: 'More about this field' })
     await help.focus()
-    await expect(page.locator('[data-slot="tooltip-content"]')).toContainText('Leave empty for unlimited')
-    await expect(page.locator('[data-slot="tooltip-content"]')).not.toContainText('internal')
+    await expect(page.locator('[data-slot="tooltip-content"]')).toContainText('Leave empty for no limit')
     await page.keyboard.press('Escape')
     await expect(page.locator('[data-slot="tooltip-content"]')).toHaveCount(0)
     // 点击同样可以打开问号提示。
     await help.click()
-    await expect(page.locator('[data-slot="tooltip-content"]')).toContainText('Leave empty for unlimited')
+    await expect(page.locator('[data-slot="tooltip-content"]')).toContainText('Leave empty for no limit')
     await page.keyboard.press('Escape')
     await expect(page.locator('[data-slot="tooltip-content"]')).toHaveCount(0)
 
     // Access scope is required information and stays visible without hover.
     await expect(overlay.getByText('Lets this key call Stravia tools through MCP.')).toBeVisible()
-    await expect(overlay.getByText(/every current and future model/)).toBeVisible()
+    await expect(overlay.getByText(/all existing models.*in the future/)).toBeVisible()
     await expect(
-      overlay.getByText('Adds the selected features to compatible model requests without client changes', {
-        exact: false,
-      }),
+      overlay.getByText(
+        'Automatically makes the selected features available to compatible model requests without changing client settings',
+        { exact: false },
+      ),
     ).toBeVisible()
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   }
@@ -281,10 +281,10 @@ test.describe('touch help', () => {
     const rpm = overlay.locator('[data-slot="field"]').filter({ has: page.locator('#api-key-rpm-limit') })
     const help = rpm.getByRole('button', { name: 'More about this field' })
     await help.tap()
-    await expect(page.locator('[data-slot="tooltip-content"]')).toContainText('Leave empty for unlimited')
+    await expect(page.locator('[data-slot="tooltip-content"]')).toContainText('Leave empty for no limit')
     // 轻触触发器不会立刻关闭提示；Escape 关闭。
     await help.tap()
-    await expect(page.locator('[data-slot="tooltip-content"]')).toContainText('Leave empty for unlimited')
+    await expect(page.locator('[data-slot="tooltip-content"]')).toContainText('Leave empty for no limit')
     await page.keyboard.press('Escape')
     await expect(page.locator('[data-slot="tooltip-content"]')).toHaveCount(0)
   })

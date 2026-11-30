@@ -115,6 +115,92 @@ test.describe('multi-tab state persistence', () => {
     await expect(page.getByRole('tab', { name: 'Client Errors', exact: true })).toHaveAttribute('aria-selected', 'true')
   })
 
+  test('logs keeps newly selected tab when a same-route sidebar link click resolves after tab change', async ({
+    page,
+  }) => {
+    await prepareApp(page)
+    await page.route('**/api/v1/observations/interactions**', (route) =>
+      route.fulfill({
+        json: {
+          data: {
+            anchor_at: Date.now(),
+            window_index: 0,
+            window_start: Date.now() - 900_000,
+            window_end: Date.now(),
+            roots: [],
+            root_total: 0,
+            next_cursor: null,
+            snapshot_sequence: 1,
+          },
+        },
+      }),
+    )
+    await page.route('**/api/v1/observations/client-errors**', (route) =>
+      route.fulfill({
+        json: {
+          data: {
+            items: [
+              {
+                request_id: 'rej-race-1',
+                id: 'rej-race-1',
+                kind: 'rejection',
+                type: 'rejected',
+                started_at: Date.now(),
+                duration_ms: 12,
+                api_key_id: null,
+                api_key_name: 'Race Key',
+                client: null,
+                model: 'race-rejected-model',
+                model_display_name: null,
+                services: [],
+                error: { source: 'platform', code: 'model_not_found', message: 'Not found', status_code: 404 },
+                interaction_id: null,
+                root_id: null,
+                run_id: null,
+                debug_status: 'none',
+                observation_gap: false,
+              },
+            ],
+            total: 1,
+            next_cursor: null,
+            snapshot_sequence: 1,
+          },
+        },
+      }),
+    )
+    await page.route('**/api/v1/observations/events**', (route) =>
+      route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' }),
+    )
+
+    await page.goto('/logs')
+    await expect(page.getByRole('tab', { name: 'Client Errors', exact: true })).toBeVisible()
+
+    // 在同一帧内先点当前路由侧栏链接，再立即切到 Client Errors：
+    // SvelteKit 延迟启动的 link 导航不得覆盖随后发生的页签切换。
+    await page.evaluate(() => {
+      const link = document.querySelector<HTMLAnchorElement>('a[href="/logs"]')
+      const tab = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(
+        (el) => el.textContent?.trim() === 'Client Errors',
+      )
+      link?.click()
+      tab?.click()
+    })
+
+    // 等过 SvelteKit 100ms fallback，确保延迟 link 导航不会把页签拉回 interactions。
+    await page.waitForTimeout(200)
+    await expect(page).toHaveURL(/\/logs\?tab=client-errors$/)
+    await expect(page.getByRole('tab', { name: 'Client Errors', exact: true })).toHaveAttribute('aria-selected', 'true')
+    await expect(page.locator('table[aria-label="Client Errors"]')).toContainText('race-rejected-model')
+
+    // 之后显式再次点击侧栏 /logs 仍应正常回到默认页签。
+    await page.locator('a[href="/logs"]').first().click()
+    await expect(page).toHaveURL(/\/logs$/)
+    await expect(page.getByRole('tab', { name: 'Interaction Chains', exact: true })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+  })
+
   test('logs remembers filter options and time window across reload and sidebar navigation', async ({ page }) => {
     await prepareApp(page)
     const forestRequests: URL[] = []

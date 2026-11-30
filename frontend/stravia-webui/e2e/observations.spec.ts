@@ -5080,7 +5080,7 @@ test.describe('Interaction Observation canvas', () => {
       const debugSwitch = page.getByRole('switch', { name: 'Debug' })
       await debugSwitch.click()
       const confirmation = page.getByRole('alertdialog', { name: 'Enable Debug' })
-      await expect(confirmation).toContainText('Confirm each time you turn it on.')
+      await expect(confirmation).toContainText('asks for confirmation each time you enable it.')
       await confirmation.getByRole('button', { name: 'Cancel' }).click()
       expect(fixture.debugWrites).toHaveLength(0)
 

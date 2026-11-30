@@ -431,6 +431,23 @@ export async function prepareApp(page: Page): Promise<void> {
       await route.fulfill({ json: { data: [] } })
       return
     }
+    if (path === '/web-search/config') {
+      await route.fulfill({
+        json: {
+          data: {
+            revision: 1,
+            enabled: false,
+            backend: { kind: 'external', route_id: null },
+            updated_at: '2026-08-20T14:01:40Z',
+          },
+        },
+      })
+      return
+    }
+    if (path === '/web-search/external-routes') {
+      await route.fulfill({ json: { data: [] } })
+      return
+    }
     if (path === '/currency') {
       await route.fulfill({ json: { data: { custom: null } } })
       return

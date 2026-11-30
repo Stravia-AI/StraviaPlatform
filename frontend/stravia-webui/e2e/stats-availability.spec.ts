@@ -312,11 +312,11 @@ test.describe('statistics request success chart', () => {
     const tooltip = page.locator('.lc-tooltip-root')
     await expect(tooltip).toContainText('Final success rate')
     await expect(tooltip).toContainText('First-pass success rate')
-    await expect(tooltip).toContainText('Recovery tracking is incomplete for this bucket')
+    await expect(tooltip).toContainText('Recovery tracking is incomplete for this time slot')
 
     await header.getByRole('button', { name: 'About request success', exact: true }).hover()
     await expect(page.locator('[data-slot="tooltip-content"][data-state$="open"]')).toContainText(
-      'recovery tracking is incomplete',
+      'recovery data is incomplete',
     )
   })
 
