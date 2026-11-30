@@ -5,6 +5,11 @@ use serde_json::{Map, Value, json};
 
 use super::request::ToolSpec;
 
+/// Prefix for Anthropic `server_tool_use` / `web_search_tool_result` block IDs
+/// synthesized by Stravia when fulfilling Anthropic native `web_search` via
+/// Platform Web Search. Stripped from outgoing upstream requests on replay.
+pub const STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX: &str = "srvtoolu_stravia_";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NativeTool {

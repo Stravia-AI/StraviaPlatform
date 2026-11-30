@@ -14,8 +14,8 @@ use stravia_runtime_contract::protocol::ir::request::Role;
 use stravia_runtime_contract::protocol::ir::request::ToolChoice;
 use stravia_runtime_contract::protocol::ir::request::ToolResultContentKind;
 use stravia_runtime_contract::protocol::ir::{
-    CacheRetention, NativeTool, NativeToolKind, ParameterReset, ReasoningSummary, ServiceTier,
-    native_tool_to_anthropic,
+    CacheControl, CacheRetention, CacheTtl, NativeTool, NativeToolKind, ParameterReset,
+    ReasoningSummary, ServiceTier, native_tool_to_anthropic,
 };
 
 pub struct AnthropicEncoder;
@@ -1098,7 +1098,7 @@ fn encode_content_block_for_anthropic_with_ids(
                 block["context"] = Value::String(context);
             }
             if let Some(cache_control) = cache_control {
-                block["cache_control"] = serde_json::to_value(cache_control).unwrap_or(Value::Null);
+                block["cache_control"] = encode_anthropic_cache_control(cache_control);
             }
             vec![block]
         }
@@ -1107,6 +1107,16 @@ fn encode_content_block_for_anthropic_with_ids(
             generated_tool_id_seq,
             supplied_tool_ids,
         )],
+    }
+}
+
+fn encode_anthropic_cache_control(cc: CacheControl) -> Value {
+    match cc.ttl {
+        CacheTtl::Ephemeral5m => object([("type", Value::String("ephemeral".into()))]),
+        CacheTtl::Ephemeral1h => object([
+            ("type", Value::String("ephemeral".into())),
+            ("ttl", Value::String("1h".into())),
+        ]),
     }
 }
 
@@ -1122,7 +1132,7 @@ fn encode_single_anthropic_content_block(
         } => {
             let mut block = text_block(Arc::unwrap_or_clone(text));
             if let Some(cc) = cache_control {
-                block["cache_control"] = serde_json::to_value(cc).unwrap_or(Value::Null);
+                block["cache_control"] = encode_anthropic_cache_control(cc);
             }
             block
         }
@@ -1148,7 +1158,7 @@ fn encode_single_anthropic_content_block(
             };
             let mut block = object([("type", Value::String("image".into())), ("source", src)]);
             if let Some(cc) = cache_control {
-                block["cache_control"] = serde_json::to_value(cc).unwrap_or(Value::Null);
+                block["cache_control"] = encode_anthropic_cache_control(cc);
             }
             block
         }
@@ -1172,7 +1182,7 @@ fn encode_single_anthropic_content_block(
                 ("input", input),
             ]);
             if let Some(cc) = cache_control {
-                block["cache_control"] = serde_json::to_value(cc).unwrap_or(Value::Null);
+                block["cache_control"] = encode_anthropic_cache_control(cc);
             }
             block
         }
@@ -1201,7 +1211,7 @@ fn encode_single_anthropic_content_block(
                 block["is_error"] = Value::Bool(err);
             }
             if let Some(cc) = cache_control {
-                block["cache_control"] = serde_json::to_value(cc).unwrap_or(Value::Null);
+                block["cache_control"] = encode_anthropic_cache_control(cc);
             }
             block
         }
@@ -1222,7 +1232,7 @@ fn encode_single_anthropic_content_block(
                 ("input", input),
             ]);
             if let Some(cache_control) = cache_control {
-                block["cache_control"] = serde_json::to_value(cache_control).unwrap_or(Value::Null);
+                block["cache_control"] = encode_anthropic_cache_control(cache_control);
             }
             block
         }
@@ -1242,7 +1252,7 @@ fn encode_single_anthropic_content_block(
                 ("content", content),
             ]);
             if let Some(cache_control) = cache_control {
-                block["cache_control"] = serde_json::to_value(cache_control).unwrap_or(Value::Null);
+                block["cache_control"] = encode_anthropic_cache_control(cache_control);
             }
             block
         }

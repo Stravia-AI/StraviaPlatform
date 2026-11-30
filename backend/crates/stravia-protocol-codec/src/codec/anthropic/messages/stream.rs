@@ -238,6 +238,7 @@ impl AnthropicResponseFormatter {
             return serde_json::json!({"type": "error", "error": {"type": "invalid_request_error", "message": "Anthropic compaction is unsupported"}});
         }
         let mut content = Vec::new();
+        let mut web_search_requests: u32 = 0;
 
         for item in &resp.items {
             if let MessageContent::Blocks(blocks) = &item.content {
@@ -252,6 +253,9 @@ impl AnthropicResponseFormatter {
                             server_type,
                             ..
                         } => {
+                            if name == "web_search" {
+                                web_search_requests = web_search_requests.saturating_add(1);
+                            }
                             content.push(serde_json::json!({
                                 "type": server_type.as_deref().unwrap_or("server_tool_use"),
                                 "id": id, "name": name, "input": input,
@@ -327,7 +331,7 @@ impl AnthropicResponseFormatter {
             "input_tokens": anthropic_input_tokens(&resp.usage),
             "output_tokens": resp.usage.completion_tokens,
         });
-        extend_usage_json(&mut usage, &resp.usage);
+        extend_usage_json_with_web_search(&mut usage, &resp.usage, web_search_requests);
 
         serde_json::json!({
             "id": resp.id,
@@ -648,6 +652,7 @@ pub struct AnthropicStreamFormatter {
     in_text_block: bool,
     in_tool_block: bool,
     message_started: bool,
+    emitted_web_search_requests: u32,
 }
 
 impl Default for AnthropicStreamFormatter {
@@ -667,6 +672,7 @@ impl AnthropicStreamFormatter {
             in_text_block: false,
             in_tool_block: false,
             message_started: false,
+            emitted_web_search_requests: 0,
         }
     }
 
@@ -746,27 +752,118 @@ impl AnthropicStreamFormatter {
                 AiStreamDelta::ItemDone { item, .. } => {
                     if let MessageContent::Blocks(blocks) = &item.content {
                         for block in blocks {
-                            if let ContentBlock::RedactedThinking { data } = block {
-                                self.ensure_message_start(&mut events);
-                                self.close_thinking_block_if_open(&mut events);
-                                self.close_text_block_if_open(&mut events);
-                                self.close_tool_block_if_open(&mut events);
-                                events.push(SseEvent::new(
-                                    Some("content_block_start"),
-                                    serde_json::json!({
-                                        "type": "content_block_start",
-                                        "index": self.block_index,
-                                        "content_block": {"type": "redacted_thinking", "data": data},
-                                    }).to_string(),
-                                ));
-                                events.push(SseEvent::new(
-                                    Some("content_block_stop"),
-                                    serde_json::json!({
-                                        "type": "content_block_stop", "index": self.block_index,
-                                    })
-                                    .to_string(),
-                                ));
-                                self.block_index += 1;
+                            match block {
+                                ContentBlock::RedactedThinking { data } => {
+                                    self.ensure_message_start(&mut events);
+                                    self.close_thinking_block_if_open(&mut events);
+                                    self.close_text_block_if_open(&mut events);
+                                    self.close_tool_block_if_open(&mut events);
+                                    events.push(SseEvent::new(
+                                        Some("content_block_start"),
+                                        serde_json::json!({
+                                            "type": "content_block_start",
+                                            "index": self.block_index,
+                                            "content_block": {"type": "redacted_thinking", "data": data},
+                                        })
+                                        .to_string(),
+                                    ));
+                                    events.push(SseEvent::new(
+                                        Some("content_block_stop"),
+                                        serde_json::json!({
+                                            "type": "content_block_stop",
+                                            "index": self.block_index,
+                                        })
+                                        .to_string(),
+                                    ));
+                                    self.block_index += 1;
+                                }
+                                ContentBlock::ServerToolUse {
+                                    id,
+                                    name,
+                                    input,
+                                    server_type,
+                                    ..
+                                } => {
+                                    self.ensure_message_start(&mut events);
+                                    self.close_thinking_block_if_open(&mut events);
+                                    self.close_text_block_if_open(&mut events);
+                                    self.close_tool_block_if_open(&mut events);
+                                    if name == "web_search" {
+                                        self.emitted_web_search_requests =
+                                            self.emitted_web_search_requests.saturating_add(1);
+                                    }
+                                    events.push(SseEvent::new(
+                                        Some("content_block_start"),
+                                        serde_json::json!({
+                                            "type": "content_block_start",
+                                            "index": self.block_index,
+                                            "content_block": {
+                                                "type": server_type.as_deref().unwrap_or("server_tool_use"),
+                                                "id": id,
+                                                "name": name,
+                                                "input": {},
+                                            },
+                                        })
+                                        .to_string(),
+                                    ));
+                                    if !input.is_null() {
+                                        events.push(SseEvent::new(
+                                            Some("content_block_delta"),
+                                            serde_json::json!({
+                                                "type": "content_block_delta",
+                                                "index": self.block_index,
+                                                "delta": {
+                                                    "type": "input_json_delta",
+                                                    "partial_json": input.to_string(),
+                                                },
+                                            })
+                                            .to_string(),
+                                        ));
+                                    }
+                                    events.push(SseEvent::new(
+                                        Some("content_block_stop"),
+                                        serde_json::json!({
+                                            "type": "content_block_stop",
+                                            "index": self.block_index,
+                                        })
+                                        .to_string(),
+                                    ));
+                                    self.block_index += 1;
+                                }
+                                ContentBlock::ServerToolResult {
+                                    tool_use_id,
+                                    content: result,
+                                    server_type: Some(kind),
+                                    ..
+                                } => {
+                                    self.ensure_message_start(&mut events);
+                                    self.close_thinking_block_if_open(&mut events);
+                                    self.close_text_block_if_open(&mut events);
+                                    self.close_tool_block_if_open(&mut events);
+                                    events.push(SseEvent::new(
+                                        Some("content_block_start"),
+                                        serde_json::json!({
+                                            "type": "content_block_start",
+                                            "index": self.block_index,
+                                            "content_block": {
+                                                "type": kind,
+                                                "tool_use_id": tool_use_id,
+                                                "content": result,
+                                            },
+                                        })
+                                        .to_string(),
+                                    ));
+                                    events.push(SseEvent::new(
+                                        Some("content_block_stop"),
+                                        serde_json::json!({
+                                            "type": "content_block_stop",
+                                            "index": self.block_index,
+                                        })
+                                        .to_string(),
+                                    ));
+                                    self.block_index += 1;
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -880,7 +977,11 @@ impl AnthropicStreamFormatter {
                         "input_tokens": anthropic_input_tokens(&self.usage),
                         "output_tokens": self.usage.completion_tokens
                     });
-                    extend_usage_json(&mut usage, &self.usage);
+                    extend_usage_json_with_web_search(
+                        &mut usage,
+                        &self.usage,
+                        self.emitted_web_search_requests,
+                    );
                     let msg_delta = serde_json::json!({
                         "type": "message_delta",
                         "delta": {"stop_reason": anthropic_reason},
@@ -1039,16 +1140,30 @@ fn anthropic_input_tokens(usage: &Usage) -> u32 {
 /// Append optional Anthropic-specific usage fields to an existing JSON usage object.
 /// Omits keys whose values are `None`.
 fn extend_usage_json(obj: &mut Value, u: &Usage) {
+    extend_usage_json_with_web_search(obj, u, 0);
+}
+
+fn extend_usage_json_with_web_search(obj: &mut Value, u: &Usage, emitted_web_search_requests: u32) {
     if let Some(v) = u.cache_read_tokens {
         obj["cache_read_input_tokens"] = v.into();
     }
     if let Some(v) = u.cache_creation_tokens {
         obj["cache_creation_input_tokens"] = v.into();
     }
-    if let Some(ref stu) = u.server_tool_use {
+    if let Some(stu) = &u.server_tool_use {
+        let web_search_requests = if stu.web_search_requests > 0 {
+            stu.web_search_requests
+        } else {
+            emitted_web_search_requests
+        };
         obj["server_tool_use"] = serde_json::json!({
-            "web_search_requests": stu.web_search_requests,
+            "web_search_requests": web_search_requests,
             "web_fetch_requests": stu.web_fetch_requests,
+        });
+    } else if emitted_web_search_requests > 0 {
+        obj["server_tool_use"] = serde_json::json!({
+            "web_search_requests": emitted_web_search_requests,
+            "web_fetch_requests": 0,
         });
     }
 }

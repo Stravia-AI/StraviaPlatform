@@ -1428,3 +1428,127 @@ fn stream_accumulator_keeps_redacted_thinking_in_block_order() {
         ])
     );
 }
+
+#[test]
+fn formatter_emits_server_tool_use_web_search_result_and_usage_for_stream_and_response() {
+    use stravia_runtime_contract::protocol::ir::{
+        AiItem, AiResponse, AiStreamDelta, ContentBlock, MessageContent, Role, usage::Usage,
+    };
+
+    let server_use = AiItem {
+        role: Role::Assistant,
+        content: MessageContent::Blocks(vec![ContentBlock::ServerToolUse {
+            id: "srvtoolu_stravia_test".into(),
+            name: "web_search".into(),
+            input: serde_json::json!({"query": "rust 2026"}),
+            server_type: Some("server_tool_use".into()),
+            cache_control: None,
+        }]),
+        tool_calls: None,
+        tool_call_id: None,
+        meta: None,
+    };
+    let server_result = AiItem {
+        role: Role::Assistant,
+        content: MessageContent::Blocks(vec![ContentBlock::ServerToolResult {
+            tool_use_id: "srvtoolu_stravia_test".into(),
+            content: serde_json::json!([{
+                "type": "web_search_result",
+                "url": "https://rust-lang.org",
+                "title": "Rust",
+                "encrypted_content": "",
+                "page_age": null
+            }]),
+            content_kind: None,
+            server_type: Some("web_search_tool_result".into()),
+            cache_control: None,
+        }]),
+        tool_calls: None,
+        tool_call_id: None,
+        meta: None,
+    };
+    let answer = AiItem::output_text("Found Rust info.");
+
+    let mut response = AiResponse::new("msg_1", "claude-sonnet-4-6");
+    response.items = vec![server_use.clone(), server_result.clone(), answer.clone()];
+    response.stop_reason = Some("stop".into());
+    response.usage = Usage {
+        prompt_tokens: 10,
+        completion_tokens: 5,
+        total_tokens: 15,
+        ..Usage::default()
+    };
+    let formatted = AnthropicResponseFormatter.format_response(&response);
+    assert_eq!(formatted["content"][0]["type"], "server_tool_use");
+    assert_eq!(formatted["content"][0]["id"], "srvtoolu_stravia_test");
+    assert_eq!(formatted["content"][0]["input"]["query"], "rust 2026");
+    assert_eq!(formatted["content"][1]["type"], "web_search_tool_result");
+    assert_eq!(formatted["content"][1]["tool_use_id"], "srvtoolu_stravia_test");
+    assert_eq!(formatted["content"][2]["type"], "text");
+    assert_eq!(
+        formatted["usage"]["server_tool_use"],
+        serde_json::json!({"web_search_requests": 1, "web_fetch_requests": 0})
+    );
+
+    let mut formatter = AnthropicStreamFormatter::new();
+    let events = formatter.format_deltas(&[
+        AiStreamDelta::ItemDone {
+            index: 0,
+            item: server_use,
+        },
+        AiStreamDelta::ItemDone {
+            index: 1,
+            item: server_result,
+        },
+        AiStreamDelta::TextDelta("Found Rust info.".into()),
+        AiStreamDelta::ItemDone {
+            index: 2,
+            item: answer,
+        },
+        AiStreamDelta::Usage(response.usage),
+        AiStreamDelta::Done {
+            stop_reason: "stop".into(),
+        },
+    ]);
+    let parsed: Vec<(String, serde_json::Value)> = events
+        .into_iter()
+        .map(|ev| {
+            (
+                ev.event.unwrap_or_default(),
+                serde_json::from_str(&ev.data).expect("valid SSE JSON"),
+            )
+        })
+        .collect();
+    assert!(parsed.iter().any(|(ev, body)| {
+        ev == "content_block_start"
+            && body["index"] == 0
+            && body["content_block"]["type"] == "server_tool_use"
+            && body["content_block"]["id"] == "srvtoolu_stravia_test"
+            && body["content_block"]["name"] == "web_search"
+    }));
+    assert!(parsed.iter().any(|(ev, body)| {
+        ev == "content_block_delta"
+            && body["index"] == 0
+            && body["delta"]["type"] == "input_json_delta"
+            && body["delta"]["partial_json"]
+                .as_str()
+                .is_some_and(|json| json.contains("\"query\":\"rust 2026\""))
+    }));
+    assert!(parsed.iter().any(|(ev, body)| {
+        ev == "content_block_start"
+            && body["index"] == 1
+            && body["content_block"]["type"] == "web_search_tool_result"
+            && body["content_block"]["tool_use_id"] == "srvtoolu_stravia_test"
+            && body["content_block"]["content"][0]["url"] == "https://rust-lang.org"
+    }));
+    assert!(parsed.iter().any(|(ev, body)| {
+        ev == "content_block_start"
+            && body["index"] == 2
+            && body["content_block"]["type"] == "text"
+    }));
+    assert!(parsed.iter().any(|(ev, body)| {
+        ev == "message_delta"
+            && body["usage"]["server_tool_use"]
+                == serde_json::json!({"web_search_requests": 1, "web_fetch_requests": 0})
+    }));
+}

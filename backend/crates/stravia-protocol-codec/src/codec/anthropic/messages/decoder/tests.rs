@@ -117,7 +117,7 @@ fn adaptive_without_effort_defaults_to_high_and_preserves_display() {
 }
 
 #[test]
-fn disabled_thinking_decodes_to_off_and_rejects_non_off_effort() {
+fn disabled_thinking_decodes_to_off_even_with_non_off_effort() {
     let disabled = AnthropicDecoder
         .decode_request(request_with(serde_json::json!({
             "thinking": {"type": "disabled"}
@@ -130,24 +130,109 @@ fn disabled_thinking_decodes_to_off_and_rejects_non_off_effort() {
     assert_eq!(disabled.reasoning.summary, Some(ReasoningSummary::None));
     assert!(!disabled.reasoning.is_enabled());
 
-    let disabled_none = AnthropicDecoder
-        .decode_request(request_with(serde_json::json!({
-            "thinking": {"type": "disabled"},
-            "output_config": {"effort": "none"}
-        })))
-        .expect("disabled with off effort");
-    assert_eq!(
-        disabled_none.reasoning.level,
-        Some(stravia_runtime_contract::thinking::ThinkingLevel::Off)
-    );
+    for effort in ["none", "low", "medium", "high", "xhigh", "max"] {
+        let disabled_with_effort = AnthropicDecoder
+            .decode_request(request_with(serde_json::json!({
+                "thinking": {"type": "disabled"},
+                "output_config": {"effort": effort}
+            })))
+            .expect("disabled with effort");
+        assert_eq!(
+            disabled_with_effort.reasoning.level,
+            Some(stravia_runtime_contract::thinking::ThinkingLevel::Off),
+            "effort={effort}"
+        );
+        assert_eq!(
+            disabled_with_effort.reasoning.summary,
+            Some(ReasoningSummary::None),
+            "effort={effort}"
+        );
+        assert!(!disabled_with_effort.reasoning.is_enabled());
+    }
+}
 
-    let err = AnthropicDecoder
-        .decode_request(request_with(serde_json::json!({
-            "thinking": {"type": "disabled"},
-            "output_config": {"effort": "high"}
-        })))
-        .expect_err("contradictory disabled + high effort must be rejected");
-    assert!(err.to_string().contains("disabled"));
+#[test]
+fn decodes_anthropic_server_tool_blocks_and_suppresses_raw_snapshot_for_synthetic_ids() {
+    let synthetic_id = format!(
+        "{}abc123",
+        stravia_runtime_contract::protocol::ir::STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX
+    );
+    let body = serde_json::json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 1024,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "search rust", "cache_control": {"type": "ephemeral"}}
+                ]
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "server_tool_use",
+                        "id": synthetic_id,
+                        "name": "web_search",
+                        "input": {"query": "rust 1.90"}
+                    },
+                    {
+                        "type": "web_search_tool_result",
+                        "tool_use_id": synthetic_id,
+                        "content": [{
+                            "type": "web_search_result",
+                            "url": "https://rust-lang.org",
+                            "title": "Rust",
+                            "encrypted_content": "",
+                            "page_age": null
+                        }]
+                    },
+                    {"type": "text", "text": "Rust released."}
+                ]
+            },
+            {"role": "user", "content": "tell me more"}
+        ]
+    });
+
+    let request = AnthropicDecoder
+        .decode_request(body)
+        .expect("decode request with synthetic server tool blocks");
+    assert!(
+        !request
+            .meta
+            .vendor
+            .ingress
+            .contains_key("__anthropic_raw_messages"),
+        "synthetic server blocks must bypass raw message passthrough so pruning strips them"
+    );
+    let MessageContent::Blocks(user_blocks) = &request.items[0].content else {
+        panic!("single text block with cache_control should retain block form");
+    };
+    assert!(matches!(
+        &user_blocks[0],
+        ContentBlock::Text { cache_control: Some(_), .. }
+    ));
+
+    let MessageContent::Blocks(assistant_blocks) = &request.items[1].content else {
+        panic!("assistant message should decode as blocks");
+    };
+    assert!(matches!(
+        &assistant_blocks[0],
+        ContentBlock::ServerToolUse {
+            id,
+            name,
+            server_type: Some(kind),
+            ..
+        } if id.as_str() == synthetic_id && name == "web_search" && kind == "server_tool_use"
+    ));
+    assert!(matches!(
+        &assistant_blocks[1],
+        ContentBlock::ServerToolResult {
+            tool_use_id,
+            server_type: Some(kind),
+            ..
+        } if tool_use_id.as_str() == synthetic_id && kind == "web_search_tool_result"
+    ));
 }
 
 #[test]

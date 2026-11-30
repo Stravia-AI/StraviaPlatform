@@ -10,7 +10,7 @@ status: accepted
 
 - **核心契约收敛**：`TargetThinkingControl` 仅保留 `Effort { value }` 与 `Hidden` 两种变体；`ReasoningConfig` 移除 `mode` 与 `budget_tokens`，仅保留 `level`、`summary`、`target_control`；删除 `ThinkingLevel::from_budget` 与 `MODEL_CAPABILITY_THINKING_TOGGLE` 及宿主中的 `toggle_declared` 授权旁路。
 - **入站 fail-closed 拒绝旧预算语法（显式偏离 ADR-0081 静默丢弃规则）**：
-  - Anthropic Messages 收到 `thinking.type = "enabled"` 或非空 `thinking.budget_tokens` 时返回 `400 Bad Request`，提示改用 `thinking: { "type": "adaptive" }` + `output_config.effort` 或 `thinking: { "type": "disabled" }`；省略 `output_config.effort` 的 `adaptive` 解码为 `high`；`disabled` 解码为 `off` 且拒绝搭配非关闭 `effort`。
+  - Anthropic Messages 收到 `thinking.type = "enabled"` 或非空 `thinking.budget_tokens` 时返回 `400 Bad Request`，提示改用 `thinking: { "type": "adaptive" }` + `output_config.effort` 或 `thinking: { "type": "disabled" }`；省略 `output_config.effort` 的 `adaptive` 解码为 `high`；`disabled` 解码为 `off`（显式 `disabled` 优先于同时存在的 `output_config.effort`，兼容 Claude Code 在设置 `ANTHROPIC_BASE_URL` 时随 `WebSearch` 附带会话 `effort` 的请求）。
   - Google Gemini 收到非空 `thinkingConfig.thinkingBudget` 时返回 `400 Bad Request`，提示改用 `thinkingConfig.thinkingLevel`。
   - 两协议中的显式 `null` 重置继续记录到 `ParameterReset`，不触发拒绝。
   - 选择 fail-closed 而非静默丢弃的原因：既符合 [ADR-0006](0006-own-protocol-conversion-behind-canonical-stages.md) 对废弃／非法输入显式报错的原则，也避免静默忽略 `thinkingBudget: 0` 等关闭思考指令导致意外产生高额思考开销。

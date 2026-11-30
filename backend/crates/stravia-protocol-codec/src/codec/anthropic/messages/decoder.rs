@@ -134,23 +134,33 @@ impl AnthropicDecoder {
         let req: AnthropicRequest = serde_json::from_value(body)?;
 
         // ── Cache-control / exotic-block detection (for raw preservation) ──────
-        let needs_raw_msgs = req.messages.iter().any(|m| {
+        let has_synthetic_stravia_server_block = req.messages.iter().any(|m| {
             if let AnthropicContent::Blocks(blocks) = &m.content {
-                blocks.iter().any(|b| {
-                    b.cache_control().is_some()
-                        || b.is_exotic()
-                        || matches!(
-                            b,
-                            AnthropicContentBlock::ToolResult {
-                                is_error: Some(_),
-                                ..
-                            }
-                        )
-                })
+                blocks
+                    .iter()
+                    .any(AnthropicContentBlock::is_stravia_synthetic_server_block)
             } else {
                 false
             }
         });
+        let needs_raw_msgs = !has_synthetic_stravia_server_block
+            && req.messages.iter().any(|m| {
+                if let AnthropicContent::Blocks(blocks) = &m.content {
+                    blocks.iter().any(|b| {
+                        b.cache_control().is_some()
+                            || b.is_exotic()
+                            || matches!(
+                                b,
+                                AnthropicContentBlock::ToolResult {
+                                    is_error: Some(_),
+                                    ..
+                                }
+                            )
+                    })
+                } else {
+                    false
+                }
+            });
 
         let needs_raw_system = match &req.system {
             Some(AnthropicSystem::Blocks(blocks)) => {
@@ -294,13 +304,10 @@ impl AnthropicDecoder {
                         }
                     }
                     "disabled" => {
-                        if let Some(effort) = output_effort.as_deref()
-                            && !stravia_runtime_contract::thinking::effort_is_off(effort)
-                        {
-                            anyhow::bail!(
-                                "Anthropic thinking.type = \"disabled\" cannot be combined with non-off output_config.effort ({effort}); omit output_config.effort or set it to \"none\""
-                            );
-                        }
+                        // Explicit `thinking.type = "disabled"` takes precedence over
+                        // concurrent `output_config.effort` (e.g. Claude Code's WebSearch
+                        // side-query inherits the session effort while disabling thinking).
+                        let _ = output_effort;
                         ReasoningConfig {
                             summary: Some(ReasoningSummary::None),
                             level: Some(stravia_runtime_contract::thinking::ThinkingLevel::Off),
@@ -503,6 +510,15 @@ fn decode_message(msg: AnthropicMessage) -> Result<Vec<AiItem>> {
                             cache_control: cache_control.as_ref().map(map_cache_control),
                         });
                     }
+                    AnthropicContentBlock::ServerToolUse { .. }
+                    | AnthropicContentBlock::WebSearchToolResult { .. }
+                    | AnthropicContentBlock::WebFetchToolResult { .. }
+                    | AnthropicContentBlock::CodeExecutionToolResult { .. }
+                    | AnthropicContentBlock::BashCodeExecutionToolResult { .. }
+                    | AnthropicContentBlock::TextEditorCodeExecutionToolResult { .. }
+                    | AnthropicContentBlock::ToolSearchToolResult { .. } => {
+                        content_blocks.push(decode_server_tool_block(block));
+                    }
                     AnthropicContentBlock::Document {
                         source,
                         title,
@@ -533,7 +549,10 @@ fn decode_message(msg: AnthropicMessage) -> Result<Vec<AiItem>> {
             let meta = build_reasoning_meta(&thinking_texts);
 
             if content_blocks.len() == 1
-                && let ContentBlock::Text { text, .. } = &content_blocks[0]
+                && let ContentBlock::Text {
+                    text,
+                    cache_control: None,
+                } = &content_blocks[0]
             {
                 return Ok(vec![AiItem {
                     role,
@@ -681,6 +700,15 @@ fn decode_user_blocks(blocks: Vec<AnthropicContentBlock>) -> Result<Vec<AiItem>>
                     cache_control: cache_control.as_ref().map(map_cache_control),
                 });
             }
+            AnthropicContentBlock::ServerToolUse { .. }
+            | AnthropicContentBlock::WebSearchToolResult { .. }
+            | AnthropicContentBlock::WebFetchToolResult { .. }
+            | AnthropicContentBlock::CodeExecutionToolResult { .. }
+            | AnthropicContentBlock::BashCodeExecutionToolResult { .. }
+            | AnthropicContentBlock::TextEditorCodeExecutionToolResult { .. }
+            | AnthropicContentBlock::ToolSearchToolResult { .. } => {
+                user_blocks.push(decode_server_tool_block(block));
+            }
             AnthropicContentBlock::Document {
                 source,
                 title,
@@ -703,7 +731,10 @@ fn decode_user_blocks(blocks: Vec<AnthropicContentBlock>) -> Result<Vec<AiItem>>
 
     if !user_blocks.is_empty() {
         let content = if user_blocks.len() == 1
-            && let ContentBlock::Text { text, .. } = &user_blocks[0]
+            && let ContentBlock::Text {
+                text,
+                cache_control: None,
+            } = &user_blocks[0]
         {
             MessageContent::Text(text.clone())
         } else {
@@ -722,6 +753,90 @@ fn decode_user_blocks(blocks: Vec<AnthropicContentBlock>) -> Result<Vec<AiItem>>
     }
 
     Ok(messages)
+}
+
+fn decode_server_tool_block(block: AnthropicContentBlock) -> ContentBlock {
+    match block {
+        AnthropicContentBlock::ServerToolUse {
+            id,
+            name,
+            input,
+            cache_control,
+        } => ContentBlock::ServerToolUse {
+            id: id.into(),
+            name,
+            input,
+            server_type: Some("server_tool_use".into()),
+            cache_control: cache_control.as_ref().map(map_cache_control),
+        },
+        AnthropicContentBlock::WebSearchToolResult {
+            tool_use_id,
+            content,
+            cache_control,
+        } => ContentBlock::ServerToolResult {
+            tool_use_id: tool_use_id.into(),
+            content,
+            content_kind: None,
+            server_type: Some("web_search_tool_result".into()),
+            cache_control: cache_control.as_ref().map(map_cache_control),
+        },
+        AnthropicContentBlock::WebFetchToolResult {
+            tool_use_id,
+            content,
+            cache_control,
+        } => ContentBlock::ServerToolResult {
+            tool_use_id: tool_use_id.into(),
+            content,
+            content_kind: None,
+            server_type: Some("web_fetch_tool_result".into()),
+            cache_control: cache_control.as_ref().map(map_cache_control),
+        },
+        AnthropicContentBlock::CodeExecutionToolResult {
+            tool_use_id,
+            content,
+            cache_control,
+        } => ContentBlock::ServerToolResult {
+            tool_use_id: tool_use_id.into(),
+            content,
+            content_kind: None,
+            server_type: Some("code_execution_tool_result".into()),
+            cache_control: cache_control.as_ref().map(map_cache_control),
+        },
+        AnthropicContentBlock::BashCodeExecutionToolResult {
+            tool_use_id,
+            content,
+            cache_control,
+        } => ContentBlock::ServerToolResult {
+            tool_use_id: tool_use_id.into(),
+            content,
+            content_kind: None,
+            server_type: Some("bash_code_execution_tool_result".into()),
+            cache_control: cache_control.as_ref().map(map_cache_control),
+        },
+        AnthropicContentBlock::TextEditorCodeExecutionToolResult {
+            tool_use_id,
+            content,
+            cache_control,
+        } => ContentBlock::ServerToolResult {
+            tool_use_id: tool_use_id.into(),
+            content,
+            content_kind: None,
+            server_type: Some("text_editor_code_execution_tool_result".into()),
+            cache_control: cache_control.as_ref().map(map_cache_control),
+        },
+        AnthropicContentBlock::ToolSearchToolResult {
+            tool_use_id,
+            content,
+            cache_control,
+        } => ContentBlock::ServerToolResult {
+            tool_use_id: tool_use_id.into(),
+            content,
+            content_kind: None,
+            server_type: Some("tool_search_tool_result".into()),
+            cache_control: cache_control.as_ref().map(map_cache_control),
+        },
+        _ => unreachable!("decode_server_tool_block only accepts server tool blocks"),
+    }
 }
 
 // ── Type-mapping helpers ──────────────────────────────────────────────────────

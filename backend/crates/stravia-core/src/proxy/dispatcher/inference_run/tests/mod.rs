@@ -4256,6 +4256,8 @@ impl stravia_runtime_contract::hook::HookSession for PostCommitFailureSession {
 #[cfg(test)]
 mod admission;
 #[cfg(test)]
+mod anthropic_web_search;
+#[cfg(test)]
 mod auth_hook;
 #[cfg(test)]
 mod continuation;

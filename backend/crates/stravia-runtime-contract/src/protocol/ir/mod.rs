@@ -37,10 +37,11 @@ pub use error::{AiError, AiErrorKind};
 use ext::ProtocolExt;
 pub use native_tools::{
     CodeExecutionTool, CustomTool, ImageGenerationTool, NamespaceMember, NativeTool,
-    NativeToolKind, SearchContextSize, ToolGrammar, ToolNamespace, ToolSearchTool, UserLocation,
-    WebSearchTool, native_tool_from_anthropic, native_tool_from_chat_web_search_options,
-    native_tool_from_gemini, native_tool_from_responses, native_tool_to_anthropic,
-    native_tool_to_chat_web_search_options, native_tool_to_gemini, native_tool_to_responses,
+    NativeToolKind, STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX, SearchContextSize,
+    ToolGrammar, ToolNamespace, ToolSearchTool, UserLocation, WebSearchTool,
+    native_tool_from_anthropic, native_tool_from_chat_web_search_options, native_tool_from_gemini,
+    native_tool_from_responses, native_tool_to_anthropic, native_tool_to_chat_web_search_options,
+    native_tool_to_gemini, native_tool_to_responses,
 };
 pub use parameters::{
     AudioOutput, CacheParameters, CacheRetention, CompactionControl, Continuation, Modality,
