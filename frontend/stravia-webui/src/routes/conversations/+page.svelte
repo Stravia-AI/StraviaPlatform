@@ -7,6 +7,7 @@ import type { ConsoleConversation } from '#lib/console-chat-types.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatLogTime, formatNumber } from '#lib/format.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
+import { isPlainObject, parseString, readViewState, writeViewState } from '#lib/view-state-storage.js'
 import * as m from '#lib/paraglide/messages.js'
 import ConsoleChatActions from '#lib/components/console-chat-actions.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
@@ -19,8 +20,27 @@ import {
   createDataTableColumnHelper,
   type DataTableCellContext,
 } from '#lib/components/ui/data-table/index.js'
+
+const CONVERSATIONS_VIEW_STATE_KEY = 'stravia:conversations:view-v1'
+
+interface ConversationsViewState {
+  query: string
+}
+
+function parseConversationsViewState(value: unknown): ConversationsViewState | undefined {
+  if (!isPlainObject(value)) return undefined
+  const query = parseString(value.query)
+  if (query === undefined) return undefined
+  return { query }
+}
+
 const chat = getConsoleChat()
-let query = $state('')
+const savedViewState = readViewState(CONVERSATIONS_VIEW_STATE_KEY, parseConversationsViewState)
+let query = $state(savedViewState?.query ?? '')
+
+$effect(() => {
+  writeViewState<ConversationsViewState>(CONVERSATIONS_VIEW_STATE_KEY, { query })
+})
 const snapshot = $derived(chat.snapshot)
 const conversations = $derived.by(() => {
   void snapshot.conversations
@@ -138,6 +158,7 @@ function lastModel(item: ConsoleConversation) {
               stickyHeader
               class="flex-1"
               ariaLabel={m.console_chat_all()}
+              stateKey="stravia:conversations:table-v1"
               getRowId={(item: ConsoleConversation) => item.id}
               onRowClick={({ original, event }: { original: ConsoleConversation; event: MouseEvent }) => {
                 if (!(event.target instanceof Element && event.target.closest('a,button,[role="button"]')))

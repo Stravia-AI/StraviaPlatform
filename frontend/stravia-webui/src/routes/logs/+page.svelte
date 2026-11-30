@@ -34,6 +34,15 @@ import {
 } from '#lib/observation-workspace.svelte.js'
 import { syncQueryParams } from '#lib/url-query-nav.js'
 import { parseEnumParam } from '#lib/url-query-state.js'
+import {
+  isPlainObject,
+  parseBoolean,
+  parseEnum,
+  parseFiniteNumber,
+  parseString,
+  readViewState,
+  writeViewState,
+} from '#lib/view-state-storage.js'
 import type {
   ClientErrorSummary,
   ClientErrorType,
@@ -88,10 +97,76 @@ const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.mo
 const keysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin.apiKeys.list }))
 
 const TAB_QUERY_DEFAULTS = { tab: 'interactions' } as const
+const LOGS_STORAGE_KEY = 'stravia:logs:workspace-v1'
+const OBSERVATION_STATUS_FILTERS = ['all', 'running', 'waiting_client', 'completed', 'interrupted'] as const
+const CLIENT_ERROR_TYPE_FILTERS = ['all', 'failed', 'rejected'] as const
+const UPSTREAM_ERROR_OUTCOME_FILTERS = ['all', 'recovered', 'caused_failure', 'in_progress', 'interrupted'] as const
+const OBSERVATION_PRESET_DURATIONS_MS = OBSERVATION_PRESET_MINUTES.map((minutes) => minutes * 60_000)
+
+type ObservationStatusFilter = (typeof OBSERVATION_STATUS_FILTERS)[number]
 
 interface LogsPageSnapshot {
   workspace: ObservationWorkspacePersistedState
   inspectorWidth: number
+}
+
+interface LogsPersistedViewState {
+  providerFilter?: string
+  modelFilter?: string
+  apiKeyFilter?: string
+  statusFilter?: ObservationStatusFilter
+  minTokenStop?: number
+  clientErrorTypeFilter?: ClientErrorType | 'all'
+  upstreamErrorOutcomeFilter?: UpstreamErrorOutcome | 'all'
+  durationMs?: number
+  customRange?: boolean
+  windowStart?: number
+  windowEnd?: number
+  inspectorWidth?: number
+}
+
+function parseLogsViewState(value: unknown): LogsPersistedViewState | undefined {
+  if (!isPlainObject(value)) return undefined
+  const parsed: LogsPersistedViewState = {}
+  const providerFilter = parseString(value.providerFilter)
+  if (providerFilter) parsed.providerFilter = providerFilter
+  const modelFilter = parseString(value.modelFilter)
+  if (modelFilter) parsed.modelFilter = modelFilter
+  const apiKeyFilter = parseString(value.apiKeyFilter)
+  if (apiKeyFilter) parsed.apiKeyFilter = apiKeyFilter
+  const statusFilter = parseEnum(value.statusFilter, OBSERVATION_STATUS_FILTERS)
+  if (statusFilter !== undefined) parsed.statusFilter = statusFilter
+  const minTokenStop = parseFiniteNumber(value.minTokenStop)
+  if (
+    minTokenStop !== undefined &&
+    Number.isInteger(minTokenStop) &&
+    minTokenStop >= 0 &&
+    minTokenStop < OBSERVATION_MIN_TOKEN_STOPS.length
+  ) {
+    parsed.minTokenStop = minTokenStop
+  }
+  const clientErrorTypeFilter = parseEnum(value.clientErrorTypeFilter, CLIENT_ERROR_TYPE_FILTERS)
+  if (clientErrorTypeFilter !== undefined) parsed.clientErrorTypeFilter = clientErrorTypeFilter
+  const upstreamErrorOutcomeFilter = parseEnum(value.upstreamErrorOutcomeFilter, UPSTREAM_ERROR_OUTCOME_FILTERS)
+  if (upstreamErrorOutcomeFilter !== undefined) parsed.upstreamErrorOutcomeFilter = upstreamErrorOutcomeFilter
+  const customRange = parseBoolean(value.customRange)
+  const durationMs = parseFiniteNumber(value.durationMs)
+  const windowStart = parseFiniteNumber(value.windowStart)
+  const windowEnd = parseFiniteNumber(value.windowEnd)
+  if (customRange === true) {
+    if (windowStart !== undefined && windowEnd !== undefined && isValidObservationRange(windowStart, windowEnd)) {
+      parsed.customRange = true
+      parsed.windowStart = windowStart
+      parsed.windowEnd = windowEnd
+      parsed.durationMs = windowEnd - windowStart
+    }
+  } else if (durationMs !== undefined && OBSERVATION_PRESET_DURATIONS_MS.includes(durationMs)) {
+    parsed.customRange = false
+    parsed.durationMs = durationMs
+  }
+  const width = parseFiniteNumber(value.inspectorWidth)
+  if (width !== undefined && width > 0) parsed.inspectorWidth = width
+  return parsed
 }
 
 function toObservationTab(value: string): ObservationTab {
@@ -146,6 +221,7 @@ $effect(() => {
 
 let snapshotRestored = false
 let lastRestoredSnapshotKey = ''
+let storageReady = $state(false)
 let workspaceStarted = false
 let disposed = false
 let afterNavReady = false
@@ -248,10 +324,31 @@ const validDraftRange = $derived(isValidObservationRange(draftStartMs, draftEndM
 onMount(() => {
   if (!snapshotRestored) {
     const urlTab = parseTabFromUrl(page.url.searchParams)
-    if (urlTab !== ws.activeTab) {
+    const stored = readViewState(LOGS_STORAGE_KEY, parseLogsViewState)
+    if (stored) {
+      if (stored.inspectorWidth !== undefined) {
+        inspectorWidth = stored.inspectorWidth
+      }
+      ws.restoreState({
+        activeTab: urlTab,
+        providerFilter: stored.providerFilter,
+        modelFilter: stored.modelFilter,
+        apiKeyFilter: stored.apiKeyFilter,
+        statusFilter: stored.statusFilter,
+        minTokenStop: stored.minTokenStop,
+        clientErrorTypeFilter: stored.clientErrorTypeFilter,
+        upstreamErrorOutcomeFilter: stored.upstreamErrorOutcomeFilter,
+        durationMs: stored.durationMs,
+        customRange: stored.customRange,
+        windowIndex: 0,
+        windowStart: stored.windowStart,
+        windowEnd: stored.windowEnd,
+      })
+    } else if (urlTab !== ws.activeTab) {
       ws.restoreState({ activeTab: urlTab })
     }
   }
+  storageReady = true
   workspaceStarted = true
   void ws.start()
   const clock = setInterval(() => ws.advanceClock(), 1000)
@@ -263,6 +360,24 @@ onMount(() => {
       void document.exitFullscreen().catch((error: unknown) => toast.error(localizeBackendErrorMessage(error)))
     }
   }
+})
+
+$effect(() => {
+  if (!storageReady || ws.durationMs <= 0) return
+  const customRange = ws.customRange
+  writeViewState<LogsPersistedViewState>(LOGS_STORAGE_KEY, {
+    providerFilter: ws.providerFilter,
+    modelFilter: ws.modelFilter,
+    apiKeyFilter: ws.apiKeyFilter,
+    statusFilter: parseEnum(ws.statusFilter, OBSERVATION_STATUS_FILTERS) ?? 'all',
+    minTokenStop: ws.minTokenStop,
+    clientErrorTypeFilter: ws.clientErrorTypeFilter,
+    upstreamErrorOutcomeFilter: ws.upstreamErrorOutcomeFilter,
+    durationMs: ws.durationMs,
+    customRange,
+    ...(customRange ? { windowStart: ws.windowStart, windowEnd: ws.windowEnd } : {}),
+    inspectorWidth,
+  })
 })
 
 $effect(() => {

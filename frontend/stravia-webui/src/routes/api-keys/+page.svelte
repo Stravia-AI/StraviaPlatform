@@ -320,6 +320,7 @@ async function deleteKey(): Promise<void> {
           stickyHeader
           sortMode="multiple"
           resizableColumns
+          stateKey="stravia:api-keys:table-v1"
           onRowClick={handleApiKeyTableRowClick} />
       </div>
       <div class="route-mobile-list">

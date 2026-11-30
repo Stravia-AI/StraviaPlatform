@@ -60,6 +60,7 @@ import * as Tabs from '#lib/components/ui/tabs/index.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 import AllowanceSuspension from '#lib/components/allowance-suspension.svelte'
 import { cn } from '#lib/utils.js'
+import { isPlainObject, parseEnum, parseString, readViewState, writeViewState } from '#lib/view-state-storage.js'
 
 interface VisibleProvider extends ProviderAllowanceReadEntry {
   allowances: Allowance[]
@@ -80,17 +81,42 @@ interface AllowancesSnapshot {
   expandedProviderIds: string[]
 }
 
+interface AllowancesPersistedFilters {
+  searchQuery: string
+  catalogFilter: string
+  conditionFilter: 'all' | AllowanceCondition
+  freshnessFilter: 'all' | ProviderAllowanceStatus
+}
+
 // 仅是本机展示偏好，不进入管理面配置
 const VALUE_MODE_STORAGE_KEY = 'stravia:allowances:value-mode'
+const FILTERS_STORAGE_KEY = 'stravia:allowances:filters-v1'
+const CONDITION_FILTERS = ['all', 'normal', 'tight', 'exhausted'] as const
+const FRESHNESS_FILTERS = ['all', 'fresh', 'stale', 'error'] as const
 const TIMELINE_PREVIEW_LIMIT = 10
 const TIMELINE_PREVIEW_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
 
+function parseAllowancesFilters(value: unknown): Partial<AllowancesPersistedFilters> | undefined {
+  if (!isPlainObject(value)) return undefined
+  const parsed: Partial<AllowancesPersistedFilters> = {}
+  const searchQuery = parseString(value.searchQuery)
+  if (searchQuery !== undefined) parsed.searchQuery = searchQuery
+  const catalogFilter = parseString(value.catalogFilter)
+  if (catalogFilter) parsed.catalogFilter = catalogFilter
+  const conditionFilter = parseEnum(value.conditionFilter, CONDITION_FILTERS)
+  if (conditionFilter !== undefined) parsed.conditionFilter = conditionFilter
+  const freshnessFilter = parseEnum(value.freshnessFilter, FRESHNESS_FILTERS)
+  if (freshnessFilter !== undefined) parsed.freshnessFilter = freshnessFilter
+  return parsed
+}
+
+const storedFilters = readViewState(FILTERS_STORAGE_KEY, parseAllowancesFilters)
 const reading = new ProviderAllowanceRead(useQueryClient(), { providers: admin.providers.list, ...admin.allowances })
 const readState = $derived(reading.snapshot)
-let searchQuery = $state('')
-let catalogFilter = $state('all')
-let conditionFilter = $state<'all' | AllowanceCondition>('all')
-let freshnessFilter = $state<'all' | ProviderAllowanceStatus>('all')
+let searchQuery = $state(storedFilters?.searchQuery ?? '')
+let catalogFilter = $state(storedFilters?.catalogFilter ?? 'all')
+let conditionFilter = $state<'all' | AllowanceCondition>(storedFilters?.conditionFilter ?? 'all')
+let freshnessFilter = $state<'all' | ProviderAllowanceStatus>(storedFilters?.freshnessFilter ?? 'all')
 let valueMode = $state<AllowanceValueMode>('remaining')
 const expandedProviderIds = new SvelteSet<string>()
 let timelineExpanded = $state(false)
@@ -118,6 +144,15 @@ snapshot<AllowancesSnapshot>({
       expandedProviderIds.add(providerId)
     }
   },
+})
+
+$effect(() => {
+  writeViewState<AllowancesPersistedFilters>(FILTERS_STORAGE_KEY, {
+    searchQuery,
+    catalogFilter,
+    conditionFilter,
+    freshnessFilter,
+  })
 })
 
 onMount(() => {

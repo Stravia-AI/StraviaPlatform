@@ -208,7 +208,7 @@ describe('provider connection draft', () => {
     expect(controller.snapshot.submitting).toBe(false)
   })
 
-  test('ready auto-submits once across duplicate reports and concurrent submit', async () => {
+  test('ready records oauth session without auto-submitting until explicit submit', async () => {
     const writeRequest = Promise.withResolvers<Provider>()
     const writeInvoked = Promise.withResolvers<void>()
     const { controller, calls, savedSignal } = createController({
@@ -219,11 +219,18 @@ describe('provider connection draft', () => {
     })
 
     controller.oauthStateChanged('oauth-1', true)
-    await writeInvoked.promise
     controller.oauthStateChanged('oauth-1', true)
+    expect(calls.writes).toHaveLength(0)
+    expect(controller.snapshot.oauthSessionId).toBe('oauth-1')
+    expect(controller.snapshot.oauthReady).toBe(true)
+    expect(controller.snapshot.submitting).toBe(false)
+
+    const submit = controller.submit()
+    await writeInvoked.promise
     expect(await controller.submit()).toBe('ignored')
     writeRequest.resolve(savedProvider)
     await savedSignal.promise
+    expect(await submit).toBe('saved')
 
     expect(calls.writes).toHaveLength(1)
     expect(calls.writes[0].sessionId).toBe('oauth-1')

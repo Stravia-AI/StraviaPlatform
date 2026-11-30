@@ -142,7 +142,7 @@ const formError = $derived([connectionError, submitMessage, previewIssueError].f
 const baseline = new DraftBaseline(() => draft.fields)
 const busy = $derived(draft.submitting)
 const dirty = $derived(baseline.dirty)
-const guard = new DraftGuard({ dirty: () => dirty, busy: () => busy })
+const guard = new DraftGuard({ dirty: () => dirty || (draft.oauthReady && !draft.partialSaveError), busy: () => busy })
 
 onDestroy(() => {
   invalidateConnectionCheck()

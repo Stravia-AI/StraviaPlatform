@@ -30,7 +30,7 @@ import * as Empty from '#lib/components/ui/empty/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 import * as InputGroup from '#lib/components/ui/input-group/index.js'
-import { renderSnippet } from '@tanstack/svelte-table'
+import { renderSnippet, type SortingState } from '@tanstack/svelte-table'
 import ListFilterIcon from '@lucide/svelte/icons/list-filter'
 import HistoryIcon from '@lucide/svelte/icons/history'
 import ScanTextIcon from '@lucide/svelte/icons/scan-text'
@@ -74,17 +74,104 @@ import { Switch } from '#lib/components/ui/switch/index.js'
 import { Textarea } from '#lib/components/ui/textarea/index.js'
 import { syncQueryParams } from '#lib/url-query-nav.js'
 import { parseEnumParam } from '#lib/url-query-state.js'
+import {
+  isPlainObject,
+  parseBoolean,
+  parseEnum,
+  parseFiniteNumber,
+  parseSortingState,
+  parseString,
+  readViewState,
+  writeViewState,
+} from '#lib/view-state-storage.js'
 
 const REDACTION_TABS = ['records', 'rules', 'test'] as const
 type RedactionTab = (typeof REDACTION_TABS)[number]
+
+const VIEW_STORAGE_KEY = 'stravia:reversible-redaction:view-v1'
+const HOUR_MS = 3_600_000
+const ORIGIN_FILTERS = ['all', 'builtin', 'custom'] as const
+type OriginFilter = (typeof ORIGIN_FILTERS)[number]
+const RULE_PAGE_SIZES = [10, 25, 50] as const
+type RulePageSize = (typeof RULE_PAGE_SIZES)[number]
+const RULE_SORT_IDS = ['rule', 'enabled'] as const
+const HIT_WINDOW_PRESET_SPANS = [6 * HOUR_MS, 24 * HOUR_MS, 72 * HOUR_MS, 168 * HOUR_MS] as const
 
 interface ReversibleRedactionSnapshot {
   originFilter: string
   ruleSearch: string
   pagination: { pageIndex: number; pageSize: number }
+  ruleSorting: SortingState
   hitWindow: HitWindow
   testInput: string
 }
+
+type PersistedHitWindow =
+  | { live: true; custom: false; spanMs: number }
+  | { live: false; custom: true; spanMs: number; startAt: number; endAt: number }
+
+interface ReversibleRedactionPersistedView {
+  originFilter: OriginFilter
+  ruleSearch: string
+  pageSize: RulePageSize
+  ruleSorting: SortingState
+  hitWindow: PersistedHitWindow
+}
+
+interface ReversibleRedactionRestoredView {
+  originFilter?: OriginFilter
+  ruleSearch?: string
+  pageSize?: RulePageSize
+  ruleSorting?: SortingState
+  hitWindow?: HitWindow
+}
+
+function parsePresetHitSpan(value: unknown): number | undefined {
+  const spanMs = parseFiniteNumber(value)
+  return spanMs !== undefined && (HIT_WINDOW_PRESET_SPANS as readonly number[]).includes(spanMs) ? spanMs : undefined
+}
+
+function parseHitWindow(value: unknown): HitWindow | undefined {
+  if (!isPlainObject(value)) return undefined
+  const live = parseBoolean(value.live)
+  const custom = parseBoolean(value.custom)
+  if (live === true) {
+    const spanMs = parsePresetHitSpan(value.spanMs)
+    return spanMs !== undefined ? { live: true, custom: false, spanMs } : undefined
+  }
+  if (custom === true) {
+    const startAt = parseFiniteNumber(value.startAt)
+    const endAt = parseFiniteNumber(value.endAt)
+    return startAt !== undefined && endAt !== undefined && isValidHitRange(startAt, endAt)
+      ? customHitWindow(startAt, endAt)
+      : undefined
+  }
+  if (live === false && custom === false) {
+    const spanMs = parsePresetHitSpan(value.spanMs)
+    return spanMs !== undefined ? { live: true, custom: false, spanMs } : undefined
+  }
+  return undefined
+}
+
+function parseReversibleRedactionView(value: unknown): ReversibleRedactionRestoredView | undefined {
+  if (!isPlainObject(value)) return undefined
+  const parsed: ReversibleRedactionRestoredView = {}
+  const originFilter = parseEnum(value.originFilter, ORIGIN_FILTERS)
+  if (originFilter !== undefined) parsed.originFilter = originFilter
+  const ruleSearch = parseString(value.ruleSearch)
+  if (ruleSearch !== undefined) parsed.ruleSearch = ruleSearch
+  const pageSize = parseFiniteNumber(value.pageSize)
+  if (pageSize !== undefined && (RULE_PAGE_SIZES as readonly number[]).includes(pageSize)) {
+    parsed.pageSize = pageSize as RulePageSize
+  }
+  const ruleSorting = parseSortingState(value.ruleSorting, RULE_SORT_IDS)
+  if (ruleSorting !== undefined) parsed.ruleSorting = ruleSorting
+  const hitWindow = parseHitWindow(value.hitWindow)
+  if (hitWindow !== undefined) parsed.hitWindow = hitWindow
+  return parsed
+}
+
+const storedView = readViewState(VIEW_STORAGE_KEY, parseReversibleRedactionView)
 
 const settingKey = 'reversible_redaction_enabled'
 const queryKey = ['setting', settingKey]
@@ -115,11 +202,13 @@ let ruleOpen = $state(false)
 let detailsOpen = $state(false)
 let selectedRule = $state.raw<CredentialRule>()
 let customSheet = $state<{ show: (rule: CustomCredentialRule | null) => void }>()
-let originFilter = $state('all')
+let originFilter = $state<string>(storedView?.originFilter ?? 'all')
 let savingRuleId = $state<string | null>(null)
 let ruleSaveError = $state('')
-let ruleSearch = $state('')
-let pagination = $state({ pageIndex: 0, pageSize: 25 })
+let ruleSearch = $state(storedView?.ruleSearch ?? '')
+let pagination = $state<{ pageIndex: number; pageSize: number }>({ pageIndex: 0, pageSize: storedView?.pageSize ?? 25 })
+let ruleSorting = $state.raw<SortingState>(storedView?.ruleSorting ?? [])
+const rulePageSize = $derived(pagination.pageSize)
 const rules = $derived(rulesQuery.data?.rules ?? [])
 const customRules = $derived(customRulesQuery.data ?? [])
 const ruleRows = $derived<RuleRow[]>([
@@ -200,7 +289,6 @@ function handleRuleRowClick({ event, original }: DataTableRowPointerEvent<RuleRo
   openRule(original)
 }
 
-const HOUR_MS = 3_600_000
 const windowPresets = $derived([
   { value: String(6 * HOUR_MS), label: m.stats_last_6h() },
   { value: String(24 * HOUR_MS), label: m.stats_last_24h() },
@@ -208,7 +296,7 @@ const windowPresets = $derived([
   { value: String(168 * HOUR_MS), label: m.stats_last_7d() },
 ])
 // 默认 7 天与观察记录的默认保留期一致，打开页面就能看到全部保留的命中。
-let hitWindow = $state.raw<HitWindow>({ live: true, custom: false, spanMs: 168 * HOUR_MS })
+let hitWindow = $state.raw<HitWindow>(storedView?.hitWindow ?? { live: true, custom: false, spanMs: 168 * HOUR_MS })
 let hitRecords = $state<{ reload: () => void }>()
 // 实时窗口的起点随时间推移，时间条每秒跟进一次；固定窗口不需要。
 let now = $state(Date.now())
@@ -269,6 +357,7 @@ snapshot<ReversibleRedactionSnapshot>({
     originFilter,
     ruleSearch,
     pagination: { pageIndex: pagination.pageIndex, pageSize: pagination.pageSize },
+    ruleSorting: ruleSorting.map((entry) => ({ id: entry.id, desc: entry.desc })),
     hitWindow: { ...hitWindow },
     testInput,
   }),
@@ -276,9 +365,27 @@ snapshot<ReversibleRedactionSnapshot>({
     originFilter = value.originFilter
     ruleSearch = value.ruleSearch
     pagination = { pageIndex: value.pagination.pageIndex, pageSize: value.pagination.pageSize }
+    ruleSorting = parseSortingState(value.ruleSorting, RULE_SORT_IDS) ?? []
     hitWindow = { ...value.hitWindow }
     testInput = value.testInput
   },
+})
+
+$effect(() => {
+  const pageSize: RulePageSize = (RULE_PAGE_SIZES as readonly number[]).includes(rulePageSize)
+    ? (rulePageSize as RulePageSize)
+    : 25
+  const persistedHitWindow: PersistedHitWindow =
+    !hitWindow.live && hitWindow.custom
+      ? { live: false, custom: true, spanMs: hitWindow.spanMs, startAt: hitWindow.startAt, endAt: hitWindow.endAt }
+      : { live: true, custom: false, spanMs: hitWindow.spanMs }
+  writeViewState<ReversibleRedactionPersistedView>(VIEW_STORAGE_KEY, {
+    originFilter: parseEnum(originFilter, ORIGIN_FILTERS) ?? 'all',
+    ruleSearch,
+    pageSize,
+    ruleSorting,
+    hitWindow: persistedHitWindow,
+  })
 })
 
 async function setEnabled(enabled: boolean): Promise<void> {
@@ -623,6 +730,7 @@ function selectMatch(match: CredentialMatch): void {
             loading={rulesQuery.isPending}
             loadingRows={8}
             paginator
+            bind:sorting={ruleSorting}
             bind:pagination
             pageSizeOptions={[10, 25, 50]}
             onRowClick={handleRuleRowClick}>

@@ -54,6 +54,7 @@ import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { syncQueryParams } from '#lib/url-query-nav.js'
 import { parseEnumParam } from '#lib/url-query-state.js'
 import { cn } from '#lib/utils.js'
+import { isPlainObject, parseString, readViewState, writeViewState } from '#lib/view-state-storage.js'
 
 const MAX_PLUGIN_BYTES = 64 * 1024 * 1024
 const queryClient = useQueryClient()
@@ -107,10 +108,23 @@ interface VendorPluginsSnapshot {
   sourceFilter: string
 }
 
+const VIEW_STORAGE_KEY = 'stravia:vendor-plugins:view-v1'
+
+function parseVendorPluginsView(value: unknown): Partial<VendorPluginsSnapshot> | undefined {
+  if (!isPlainObject(value)) return undefined
+  const parsed: Partial<VendorPluginsSnapshot> = {}
+  const search = parseString(value.search)
+  if (search !== undefined) parsed.search = search
+  const sourceFilter = parseString(value.sourceFilter)
+  if (sourceFilter !== undefined) parsed.sourceFilter = sourceFilter
+  return parsed
+}
+
+const storedView = readViewState(VIEW_STORAGE_KEY, parseVendorPluginsView)
 const marketQuery = createQuery(() => ({ queryKey: ['plugin-marketplace'], queryFn: admin.pluginMarketplace.get }))
 let sourceOpen = $state(false)
-let search = $state('')
-let sourceFilter = $state('')
+let search = $state(storedView?.search ?? '')
+let sourceFilter = $state(storedView?.sourceFilter ?? '')
 let tab = $derived<PluginTab>(parseEnumParam(page.url.searchParams, 'tab', PLUGIN_TABS, 'all'))
 
 function selectTab(next: string): void {
@@ -127,6 +141,10 @@ snapshot<VendorPluginsSnapshot>({
     search = value.search
     sourceFilter = value.sourceFilter
   },
+})
+
+$effect(() => {
+  writeViewState<VendorPluginsSnapshot>(VIEW_STORAGE_KEY, { search, sourceFilter })
 })
 let detailKey = $state<string>()
 let preparing = $state(false)

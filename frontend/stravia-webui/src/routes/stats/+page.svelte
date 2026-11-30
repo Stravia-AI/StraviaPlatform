@@ -6,6 +6,15 @@ import {
   parseLocalStatsDateTime,
   statsPresentationBucket,
 } from '#lib/stats-window.js'
+import {
+  isPlainObject,
+  parseBoolean,
+  parseEnum,
+  parseFiniteNumber,
+  parseSortingState,
+  readViewState,
+  writeViewState,
+} from '#lib/view-state-storage.js'
 import type { StatsFilter, StatsWindow } from '#lib/types/stats.js'
 import * as Dialog from '#lib/components/ui/dialog/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
@@ -56,11 +65,115 @@ import { DataTable, createDataTableColumnHelper, type DataTableCell } from '#lib
 import TimeWindowControls from '#lib/components/time-window-controls.svelte'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
-let hours = $state('24')
+const STATS_STORAGE_KEY = 'stravia:stats:view-v1'
 const HOUR_MS = 3_600_000
-let spanMs = $state(24 * HOUR_MS)
-let live = $state(true)
-let window = $state.raw<StatsWindow>(liveStatsWindow(24 * HOUR_MS))
+const STATS_PRESET_HOURS = ['6', '24', '72', '168'] as const
+type StatsPresetHours = (typeof STATS_PRESET_HOURS)[number]
+type StatsHours = StatsPresetHours | ''
+const PROVIDER_SORT_IDS = [
+  'provider',
+  'upstream_request_count',
+  'upstream_error_count',
+  'errorRate',
+  'avg_output_tps',
+  'allocated_cost',
+] as const
+const API_KEY_SORT_IDS = [
+  'apiKey',
+  'request_count',
+  'total_input_tokens',
+  'total_output_tokens',
+  'cache_read_tokens',
+  'cache_write_tokens',
+  'last_used_at',
+] as const
+
+interface StatsPersistedViewState {
+  hours: StatsHours
+  spanMs: number
+  live: boolean
+  window?: StatsWindow
+  providerSorting: SortingState
+  apiKeySorting: SortingState
+  showAllProviders: boolean
+  showAllApiKeys: boolean
+}
+
+interface StatsRestoredViewState {
+  hours: StatsHours
+  spanMs: number
+  live: boolean
+  window: StatsWindow
+  providerSorting?: SortingState
+  apiKeySorting?: SortingState
+  showAllProviders?: boolean
+  showAllApiKeys?: boolean
+}
+
+function parseStatsViewState(value: unknown): StatsRestoredViewState | undefined {
+  if (!isPlainObject(value)) return undefined
+  const presetHours = parseEnum(value.hours, STATS_PRESET_HOURS)
+  const savedLive = parseBoolean(value.live)
+  const savedSpanMs = parseFiniteNumber(value.spanMs)
+
+  let restoredHours: StatsHours = '24'
+  let restoredSpanMs = 24 * HOUR_MS
+  let restoredLive = true
+  let restoredWindow = liveStatsWindow(restoredSpanMs)
+
+  let restoredFixed = false
+  if (savedLive === false && isPlainObject(value.window)) {
+    const startAt = parseFiniteNumber(value.window.start_at)
+    const endAt = parseFiniteNumber(value.window.end_at)
+    if (startAt !== undefined && endAt !== undefined && startAt < endAt) {
+      const rangeSpanMs = endAt - startAt
+      if (Number.isFinite(rangeSpanMs) && rangeSpanMs > 0 && endAt <= liveStatsWindow(rangeSpanMs).end_at) {
+        restoredHours = presetHours && Number(presetHours) * HOUR_MS === rangeSpanMs ? presetHours : ''
+        restoredSpanMs = rangeSpanMs
+        restoredLive = false
+        restoredWindow = { start_at: startAt, end_at: endAt }
+        restoredFixed = true
+      }
+    }
+  }
+
+  if (!restoredFixed) {
+    if (presetHours !== undefined) {
+      restoredHours = presetHours
+      restoredSpanMs = Number(presetHours) * HOUR_MS
+      restoredLive = true
+      restoredWindow = liveStatsWindow(restoredSpanMs)
+    } else if (
+      savedLive === true &&
+      value.hours === '' &&
+      savedSpanMs !== undefined &&
+      savedSpanMs > 0 &&
+      liveStatsWindow(savedSpanMs).start_at > 0
+    ) {
+      restoredHours = ''
+      restoredSpanMs = savedSpanMs
+      restoredLive = true
+      restoredWindow = liveStatsWindow(restoredSpanMs)
+    }
+  }
+
+  return {
+    hours: restoredHours,
+    spanMs: restoredSpanMs,
+    live: restoredLive,
+    window: restoredWindow,
+    providerSorting: parseSortingState(value.providerSorting, PROVIDER_SORT_IDS),
+    apiKeySorting: parseSortingState(value.apiKeySorting, API_KEY_SORT_IDS),
+    showAllProviders: parseBoolean(value.showAllProviders),
+    showAllApiKeys: parseBoolean(value.showAllApiKeys),
+  }
+}
+
+const storedView = readViewState(STATS_STORAGE_KEY, parseStatsViewState)
+let hours = $state<StatsHours>(storedView?.hours ?? '24')
+let spanMs = $state(storedView?.spanMs ?? 24 * HOUR_MS)
+let live = $state(storedView?.live ?? true)
+let window = $state.raw<StatsWindow>(storedView?.window ?? liveStatsWindow(24 * HOUR_MS))
 let rangeOpen = $state(false)
 let draftStart = $state('')
 let draftEnd = $state('')
@@ -264,8 +377,10 @@ onMount(() => {
   }
 })
 function selectPreset(value: string): void {
-  hours = value
-  spanMs = Number(value) * HOUR_MS
+  const preset = parseEnum(value, STATS_PRESET_HOURS)
+  if (!preset) return
+  hours = preset
+  spanMs = Number(preset) * HOUR_MS
   live = true
   window = liveStatsWindow(spanMs)
 }
@@ -343,10 +458,24 @@ function apiKeyLabel(apiKey: ApiKeyStats): string {
 }
 
 // 排序作用于完整集合，再取前 N 项；表格只展示结果，不自行排序。
-let providerSorting = $state.raw<SortingState>([])
-let apiKeySorting = $state.raw<SortingState>([])
-let showAllProviders = $state(false)
-let showAllApiKeys = $state(false)
+let providerSorting = $state.raw<SortingState>(storedView?.providerSorting ?? [])
+let apiKeySorting = $state.raw<SortingState>(storedView?.apiKeySorting ?? [])
+let showAllProviders = $state(storedView?.showAllProviders ?? false)
+let showAllApiKeys = $state(storedView?.showAllApiKeys ?? false)
+
+$effect(() => {
+  const currentWindow = live ? undefined : { start_at: window.start_at, end_at: window.end_at }
+  writeViewState<StatsPersistedViewState>(STATS_STORAGE_KEY, {
+    hours,
+    spanMs,
+    live,
+    ...(currentWindow ? { window: currentWindow } : {}),
+    providerSorting,
+    apiKeySorting,
+    showAllProviders,
+    showAllApiKeys,
+  })
+})
 
 // 上游错误率按该供应商自身的尝试计；没有上游请求时保持未知（“—”），不补成 0%。
 function providerErrorRate(provider: ProviderStats): number | null {

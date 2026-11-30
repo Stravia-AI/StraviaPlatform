@@ -23,6 +23,7 @@ import {
   type ProviderCostDraftFields,
 } from '#lib/provider-cost-draft.js'
 import { liveStatsWindow } from '#lib/stats-window.js'
+import { isPlainObject, parseEnum, readViewState, writeViewState } from '#lib/view-state-storage.js'
 import type { NewProviderCostPlan, Provider, ProviderCostPlan, ProviderStats } from '#lib/types.js'
 
 interface Props {
@@ -71,14 +72,32 @@ const suggestion = $derived(
 let dismissed = $state('')
 const visibleSuggestion = $derived(suggestion && JSON.stringify(suggestion) !== dismissed ? suggestion : null)
 
+const PROVIDER_COST_WINDOW_STATE_KEY = 'stravia:provider-cost:window-v1'
 type WindowDays = (typeof windows)[number]['days']
+const ALLOWED_WINDOW_DAYS = ['1', '7', '30'] as const satisfies readonly WindowDays[]
 
 interface ProviderCostViewSnapshot {
   providerId: string
   windowDays: WindowDays
 }
 
-let windowDays = $state<WindowDays>('1')
+interface ProviderCostWindowState {
+  windowDays: WindowDays
+}
+
+function parseProviderCostWindowState(value: unknown): ProviderCostWindowState | undefined {
+  if (!isPlainObject(value)) return undefined
+  const savedWindowDays = parseEnum(value.windowDays, ALLOWED_WINDOW_DAYS)
+  if (!savedWindowDays) return undefined
+  return { windowDays: savedWindowDays }
+}
+
+const savedWindowState = readViewState(PROVIDER_COST_WINDOW_STATE_KEY, parseProviderCostWindowState)
+let windowDays = $state<WindowDays>(savedWindowState?.windowDays ?? '1')
+
+$effect(() => {
+  writeViewState<ProviderCostWindowState>(PROVIDER_COST_WINDOW_STATE_KEY, { windowDays })
+})
 
 snapshot<ProviderCostViewSnapshot>({
   id: 'provider-cost-view',

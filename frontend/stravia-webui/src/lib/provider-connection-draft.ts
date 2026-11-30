@@ -159,7 +159,7 @@ function preservedOptions(target: ProviderConnectionDraftTarget): Record<string,
 
 /**
  * Provider 连接草稿的编排状态机：草稿有效性、preview 代际与失效、
- * 提交互斥与 preview → write → bind 时序、OAuth session 协调与 ready 自动提交、
+ * 提交互斥与 preview → write → bind 时序、OAuth session 协调与手动提交、
  * 部分成功判定都收敛在这里。视图只负责 DOM、弹窗、toast 与导航封闭。
  * 竞态用内部 epoch 计数；调用方不可见版本号。
  */
@@ -283,10 +283,9 @@ export class ProviderConnectionDraftController {
   }
 
   /**
-   * OAuth 子组件上报 session 状态。相同 (sessionId, ready) 上报直接忽略：
-   * 一次 ready 只自动提交一次，partial/failed 后的重复上报不得再次写入。
-   * 非提交期：更新会话、使 preview 失效，session ready 触发一次自动提交。
-   * 提交中：只记录最新 session（write/bind 读取当前值），不触发失效或二次提交。
+   * OAuth 子组件上报 session 状态。相同 (sessionId, ready) 上报直接忽略。
+   * 非提交期：更新会话、使 preview 失效，但不自动提交——由用户显式点击「连接」/「保存连接」保存。
+   * 提交中：只记录最新 session（write/bind 读取当前值），不触发失效。
    */
   oauthStateChanged(sessionId: string | undefined, ready: boolean): void {
     if (this.#disposed) return
@@ -299,7 +298,6 @@ export class ProviderConnectionDraftController {
     }
     this.#invalidate()
     this.#deps.onSnapshot?.(this.snapshot)
-    if (sessionId && ready) void this.submit()
   }
 
   /** 换服务 / 回退 / 关闭 Sheet：取消 OAuth（含在途 init）并重置连接状态；可整体替换草稿。 */
