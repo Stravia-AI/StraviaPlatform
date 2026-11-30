@@ -81,7 +81,7 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
             billing: None,
         })
         .await?;
-    let config = gateway.admin().get_web_search_config().await?.config;
+    let config = gateway.admin().get_web_search_config().await?;
     gateway
         .admin()
         .update_web_search_config(WebSearchConfig {
@@ -90,8 +90,6 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
             backend: Some(WebSearchBackendDraft::External {
                 route_id: Some(route.model_id.clone().into()),
             }),
-            max_turns: config.max_turns,
-            total_time_seconds: config.total_time_seconds,
             updated_at: config.updated_at,
         })
         .await?;

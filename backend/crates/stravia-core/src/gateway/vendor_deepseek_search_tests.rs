@@ -131,7 +131,7 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
         })
         .await?;
 
-    let config = gateway.admin().get_web_search_config().await?.config;
+    let config = gateway.admin().get_web_search_config().await?;
     gateway
         .admin()
         .update_web_search_config(WebSearchConfig {
@@ -140,8 +140,6 @@ async fn deepseek_search_follows_bound_flash_thinking_level_through_stravia_read
             backend: Some(WebSearchBackendDraft::External {
                 route_id: Some(route.model_id.clone().into()),
             }),
-            max_turns: config.max_turns,
-            total_time_seconds: config.total_time_seconds,
             updated_at: config.updated_at,
         })
         .await?;
@@ -330,7 +328,7 @@ async fn deepseek_search_live_upstream_smoke() -> anyhow::Result<()> {
         })
         .await?;
 
-    let config = gateway.admin().get_web_search_config().await?.config;
+    let config = gateway.admin().get_web_search_config().await?;
     gateway
         .admin()
         .update_web_search_config(WebSearchConfig {
@@ -339,8 +337,6 @@ async fn deepseek_search_live_upstream_smoke() -> anyhow::Result<()> {
             backend: Some(WebSearchBackendDraft::External {
                 route_id: Some(route.model_id.clone().into()),
             }),
-            max_turns: config.max_turns,
-            total_time_seconds: config.total_time_seconds,
             updated_at: config.updated_at,
         })
         .await?;

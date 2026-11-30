@@ -170,10 +170,6 @@ fn create_router_inner(
             get(get_web_search_config_handler).put(update_web_search_config_handler),
         )
         .route(
-            "/web-search/eligible-models",
-            get(list_eligible_web_search_models_handler),
-        )
-        .route(
             "/web-search/external-routes",
             get(list_external_search_routes_handler),
         )

@@ -48,7 +48,6 @@ describe('route purpose recovery errors', () => {
       'route_purpose_unconfigured',
       'route_purpose_unavailable',
       'route_purpose_mismatch',
-      'WEB_SEARCH_MODEL_INELIGIBLE',
       'WEB_SEARCH_ROUTE_UNAVAILABLE',
       'target_purpose_mismatch',
       'media_generation_route_purpose_mismatch',

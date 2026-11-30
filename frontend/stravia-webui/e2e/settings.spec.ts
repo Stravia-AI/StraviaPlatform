@@ -6,45 +6,8 @@ import type {
   MediaUnderstandingConfigView,
   MediaUnderstandingKindConfig,
   UpdateMediaUnderstandingConfig,
-  WebAccessSettings,
-  WebProvider,
-  WebProviderKindDescriptor,
 } from '../src/lib/types'
 import { prepareApp } from './prepare-app'
-
-const primaryKind: WebProviderKindDescriptor = {
-  kind: 'index-api',
-  capabilities: { search: true, fetch: true },
-  requires_api_key: true,
-  singleton: false,
-  allow_delete: true,
-}
-
-const secondaryKind: WebProviderKindDescriptor = {
-  kind: 'reader-api',
-  capabilities: { search: true, fetch: true },
-  requires_api_key: true,
-  singleton: false,
-  allow_delete: true,
-}
-
-const searchSource: WebProvider = {
-  id: 'source-primary',
-  name: 'Search source',
-  kind: primaryKind.kind,
-  api_key_configured: true,
-  proxy_mode: 'none',
-  config: null,
-  capabilities: { search: true, fetch: true },
-  registered: true,
-  available: true,
-  unavailable_reason: null,
-  allow_delete: true,
-  last_test_success: null,
-  last_test_at: null,
-  created_at: '2026-09-01T00:00:00Z',
-  updated_at: '2026-09-01T00:00:00Z',
-}
 
 const disabledAudio: MediaUnderstandingKindConfig = {
   enabled: false,
@@ -670,17 +633,14 @@ test('administrator credentials are edited in a sheet that states every session 
     .toEqual({ current_password: 'old-password', username: 'playwright-admin', password: 'new-password' })
 })
 
-test('unconfigured web search defaults to External Route without enabling search or selecting a route', async ({
+test('unconfigured web search requires selecting an External Route before enabling and supports unlinking', async ({
   page,
 }) => {
   let searchConfig = {
     revision: 0,
     enabled: false,
-    backend: null as { kind: string; route_id: string } | null,
-    max_turns: 12,
-    total_time_seconds: 600,
+    backend: null as { kind: string; route_id: string | null } | null,
     updated_at: '',
-    limits: { min_turns: 2, max_turns: 20, min_total_time_seconds: 60, max_total_time_seconds: 900 },
   }
   const searchSaves: unknown[] = []
   await page.route('**/api/v1/web-search/config', async (route) => {
@@ -691,7 +651,6 @@ test('unconfigured web search defaults to External Route without enabling search
     }
     await route.fulfill({ json: { data: searchConfig } })
   })
-  await page.route('**/api/v1/web-search/eligible-models', (route) => route.fulfill({ json: { data: [] } }))
   await page.route('**/api/v1/web-search/external-routes', (route) =>
     route.fulfill({
       json: {
@@ -701,55 +660,52 @@ test('unconfigured web search defaults to External Route without enabling search
   )
 
   await page.goto('/web-search')
-  const method = page.locator('#web-search-method')
-  await expect(method.getByText('External Route', { exact: true })).toBeVisible()
-  await expect(method.getByText('Search Route', { exact: true })).toBeVisible()
+  const routePicker = page.getByRole('combobox', { name: 'Search route', exact: true })
+  await expect(routePicker).toHaveValue('')
   await expect(page.locator('#web-search-sources')).toHaveCount(0)
-  await expect(method.getByRole('button', { name: 'Advanced', exact: true })).toHaveCount(0)
-  const enable = page.getByRole('switch')
+  await expect(page.getByRole('button', { name: 'Edit search route', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Unlink search route', exact: true })).toHaveCount(0)
+  const enable = page.getByRole('switch', { name: 'Enable web search' })
   await expect(enable).not.toBeChecked()
   await expect(enable).toBeDisabled()
+  await expect(page.getByText('Select an available search route before enabling web search.')).toBeVisible()
 
-  await page.getByRole('button', { name: 'Edit search method', exact: true }).first().click()
-  const sheet = page.getByRole('dialog', { name: 'Edit search method' })
-  await expect(sheet.locator('#search-backend')).toHaveText('External Route')
-  await expect(sheet.locator('#search-external-route')).toHaveValue('')
-  await expect(sheet.getByRole('button', { name: 'Save search method', exact: true })).toBeDisabled()
-  await sheet.getByRole('button', { name: 'Cancel', exact: true }).click()
-  await expect(sheet).toHaveCount(0)
-  expect(searchSaves).toEqual([])
-
-  await page.getByRole('button', { name: 'Edit search method', exact: true }).first().click()
-  await sheet.locator('#search-external-route').click()
+  // 直接在页面行内选择路由，选中即保存，无需额外进入编辑抽屉。
+  await routePicker.click()
   await page.getByRole('option', { name: 'External search' }).click()
-  await sheet.getByRole('button', { name: 'Save search method', exact: true }).click()
-  await expect(sheet).toHaveCount(0)
-  expect(searchSaves).toEqual([
+  await expect.poll(() => searchSaves).toEqual([
     {
       revision: 0,
       enabled: false,
       backend: { kind: 'external', route_id: 'external-search' },
-      max_turns: 12,
-      total_time_seconds: 600,
       updated_at: '',
     },
   ])
-  await expect(method.getByText('External search', { exact: true })).toBeVisible()
+  await expect(routePicker).toHaveValue('External search')
   await expect(enable).not.toBeChecked()
   await expect(enable).toBeEnabled()
+
   await page.reload()
-  await page.getByRole('button', { name: 'Edit search method', exact: true }).click()
-  await expect(sheet.locator('#search-backend')).toHaveText('External Route')
-  await expect(sheet.locator('#search-external-route')).toHaveValue('External search')
-  await sheet.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(routePicker).toHaveValue('External search')
   await enable.click()
   await expect(enable).toBeChecked()
-  await page.getByRole('button', { name: 'Edit search method', exact: true }).click()
-  await sheet.getByRole('button', { name: 'Unlink external route', exact: true }).click()
-  await expect(sheet.getByText('Saving will unlink this route and turn off web search.')).toBeVisible()
-  await sheet.getByRole('button', { name: 'Save search method', exact: true }).click()
-  await expect(sheet).toHaveCount(0)
-  expect(searchSaves.at(-1)).toMatchObject({ enabled: false, backend: { kind: 'external', route_id: null } })
+
+  // 解除路由打开确认抽屉，取消不修改配置，确认后解除并关闭总开关。
+  const unlinkSheet = page.getByRole('dialog', { name: 'Unlink search route' })
+  await page.getByRole('button', { name: 'Unlink search route', exact: true }).click()
+  await expect(unlinkSheet.getByText('Unlinking the search route also turns off web search.')).toBeVisible()
+  await unlinkSheet.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(unlinkSheet).toHaveCount(0)
+  await expect(enable).toBeChecked()
+
+  await page.getByRole('button', { name: 'Unlink search route', exact: true }).click()
+  await unlinkSheet.getByRole('button', { name: 'Unlink route', exact: true }).click()
+  await expect(unlinkSheet).toHaveCount(0)
+  await expect.poll(() => searchSaves.at(-1)).toMatchObject({
+    enabled: false,
+    backend: { kind: 'external', route_id: null },
+  })
+  await expect(routePicker).toHaveValue('')
   await expect(enable).not.toBeChecked()
   await expect(enable).toBeDisabled()
 })
@@ -758,11 +714,8 @@ test('advanced features keep separate media and web search surfaces', async ({ p
   let searchConfig = {
     revision: 3,
     enabled: true,
-    backend: { kind: 'local', model_id: 'model-search' } as { kind: string; model_id?: string; route_id?: string },
-    max_turns: 6,
-    total_time_seconds: 180,
+    backend: { kind: 'external', route_id: 'external-search' } as { kind: string; route_id: string | null },
     updated_at: '2026-08-17T00:00:00Z',
-    limits: { min_turns: 1, max_turns: 20, min_total_time_seconds: 30, max_total_time_seconds: 900 },
   }
   const searchSaves: unknown[] = []
   const mediaConfig = {
@@ -804,29 +757,18 @@ test('advanced features keep separate media and web search surfaces', async ({ p
     }
     await route.fulfill({ json: { data: searchConfig } })
   })
-  await page.route('**/api/v1/web-search/eligible-models', async (route) => {
-    await route.fulfill({
-      json: { data: [{ id: 'model-search', model_id: 'search-model', display_name: 'Search model' }] },
-    })
-  })
   await page.route('**/api/v1/web-search/external-routes', async (route) => {
     await route.fulfill({
       json: {
-        data: [{ id: 'route-external', model_id: 'external-search', display_name: 'External search', available: true }],
+        data: [
+          { id: 'route-external', model_id: 'external-search', display_name: 'External search', available: true },
+          { id: 'route-second', model_id: 'second-search', display_name: 'Second search', available: true },
+        ],
       },
     })
   })
   await page.route('**/api/v1/media-understanding', async (route) => {
     await route.fulfill({ json: { data: mediaConfig } })
-  })
-  await page.route('**/api/v1/web-access/settings', async (route) => {
-    await route.fulfill({ json: { data: { search_provider_ids: [], fetch_provider_ids: [] } } })
-  })
-  await page.route('**/api/v1/web-provider-kinds', async (route) => {
-    await route.fulfill({ json: { data: [] } })
-  })
-  await page.route('**/api/v1/web-providers', async (route) => {
-    await route.fulfill({ json: { data: [] } })
   })
 
   await page.setViewportSize({ width: 2560, height: 1440 })
@@ -868,67 +810,22 @@ test('advanced features keep separate media and web search surfaces', async ({ p
   await navigation.getByRole('link', { name: 'Web search' }).click()
   await expect(page).toHaveURL(/\/web-search$/)
   await expect(page.getByRole('heading', { level: 1, name: 'Web search', exact: true })).toBeVisible()
-  await expect(page.locator('#web-search-sources')).toBeVisible()
+  await expect(page.locator('#web-search-sources')).toHaveCount(0)
   await expect(page.getByRole('switch')).toHaveCount(1)
-  await page.getByRole('button', { name: 'Advanced', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'Local search limits' })).toBeVisible()
-  await expect(page.locator('#search-max-turns')).toHaveValue('6')
-  await expect(page.locator('#search-total-seconds')).toHaveValue('180')
-  // 预算行不属于绑定：绑定 Sheet 内的方式与目标只是草稿，保存前不请求也不改变页面。
-  await page.getByRole('button', { name: 'Edit search method', exact: true }).click()
-  const sheet = page.getByRole('dialog', { name: 'Edit search method' })
-  await expect(sheet.locator('#search-local-model')).toHaveValue('Search model')
-  await sheet.locator('#search-backend').click()
-  await page.getByRole('option', { name: 'External Route' }).click()
-  await expect(sheet.getByText('Search Route', { exact: true })).toBeVisible()
-  await expect(sheet.locator('#search-external-route')).toHaveValue('')
-  await expect(sheet.getByRole('button', { name: 'Save search method', exact: true })).toBeDisabled()
-  await sheet.locator('#search-external-route').click()
-  await page.getByRole('option', { name: 'External search' }).click()
-  await expect(sheet.locator('#search-external-route')).toHaveValue('External search')
-  // 切换方式不提交半个绑定，也不丢掉另一种方式的草稿。
-  await sheet.locator('#search-backend').click()
-  await page.getByRole('option', { name: 'Use a Stravia model' }).click()
-  await expect(sheet.locator('#search-local-model')).toHaveValue('Search model')
-  await sheet.locator('#search-backend').click()
-  await page.getByRole('option', { name: 'External Route' }).click()
-  await expect(sheet.locator('#search-external-route')).toHaveValue('External search')
-  expect(searchSaves).toHaveLength(0)
-  await expect(page.locator('#web-search-sources')).toBeVisible()
-  await sheet.getByRole('button', { name: 'Save search method', exact: true }).click()
-  await expect(sheet).toHaveCount(0)
-  expect(searchSaves).toEqual([
+  const routePicker = page.getByRole('combobox', { name: 'Search route', exact: true })
+  await expect(routePicker).toHaveValue('External search')
+
+  await routePicker.click()
+  await page.getByRole('option', { name: 'Second search' }).click()
+  await expect.poll(() => searchSaves).toEqual([
     {
       revision: 3,
       enabled: true,
-      backend: { kind: 'external', route_id: 'external-search' },
-      max_turns: 6,
-      total_time_seconds: 180,
+      backend: { kind: 'external', route_id: 'second-search' },
       updated_at: '2026-08-17T00:00:00Z',
     },
   ])
-  await expect(page.locator('#web-search-sources')).toHaveCount(0)
-  await expect(page.getByRole('heading', { name: 'Local search limits' })).toHaveCount(0)
-  await expect(page.getByText('External search', { exact: true })).toBeVisible()
-
-  // 切回 Local：原预算仍在，Local 来源重新出现。
-  await page.getByRole('button', { name: 'Edit search method', exact: true }).click()
-  await sheet.locator('#search-backend').click()
-  await page.getByRole('option', { name: 'Use a Stravia model' }).click()
-  await expect(sheet.locator('#search-local-model')).toHaveValue('')
-  await sheet.locator('#search-local-model').click()
-  await expect(page.getByText('search-model', { exact: true })).toBeVisible()
-  await page.getByRole('option', { name: 'Search model' }).click()
-  await sheet.getByRole('button', { name: 'Save search method', exact: true }).click()
-  await expect(sheet).toHaveCount(0)
-  await expect(page.locator('#web-search-sources')).toBeVisible()
-  expect(searchSaves[1]).toMatchObject({
-    revision: 4,
-    backend: { kind: 'local', model_id: 'model-search' },
-    max_turns: 6,
-    total_time_seconds: 180,
-  })
-  await expect(page.locator('#search-max-turns')).toHaveValue('6')
+  await expect(routePicker).toHaveValue('Second search')
 })
 
 test('media settings can repair an unavailable binding and preserve the draft after a failed save', async ({
@@ -1215,73 +1112,6 @@ test('media understanding Sheet locks submit, cancel and close while saving', as
   await expect(page.getByText('Fixture vision · medium', { exact: true })).toBeVisible()
 })
 
-test('search activation saves only confirmed configuration without discarding the limits draft', async ({ page }) => {
-  let config = {
-    revision: 3,
-    enabled: true,
-    backend: { kind: 'local', model_id: 'model-search' },
-    max_turns: 6,
-    total_time_seconds: 180,
-    updated_at: '2026-08-17T00:00:00Z',
-    limits: { min_turns: 1, max_turns: 20, min_total_time_seconds: 30, max_total_time_seconds: 900 },
-  }
-  const submitted: unknown[] = []
-  await page.route('**/api/v1/web-search/config', async (route) => {
-    if (route.request().method() === 'PUT') {
-      const input = route.request().postDataJSON()
-      submitted.push(input)
-      config = { ...config, ...input, revision: config.revision + 1 }
-    }
-    await route.fulfill({ json: { data: config } })
-  })
-  await page.route('**/api/v1/web-search/eligible-models', (route) =>
-    route.fulfill({ json: { data: [{ id: 'model-search', model_id: 'search-model', display_name: 'Search model' }] } }),
-  )
-  await page.route('**/api/v1/web-access/settings', (route) =>
-    route.fulfill({
-      json: { data: { search_provider_ids: [searchSource.id], fetch_provider_ids: [searchSource.id] } },
-    }),
-  )
-  await page.route('**/api/v1/web-provider-kinds', (route) => route.fulfill({ json: { data: [primaryKind] } }))
-  await page.route('**/api/v1/web-providers', (route) => route.fulfill({ json: { data: [searchSource] } }))
-  await page.goto('/web-search')
-  await page.getByRole('button', { name: 'Advanced', exact: true }).click()
-  const turns = page.locator('#search-max-turns')
-  const seconds = page.locator('#search-total-seconds')
-  await turns.fill('9')
-  await seconds.fill('240')
-  const turnsRow = page.locator('[data-slot=setting-row]').filter({ has: turns })
-  await expect(turnsRow.getByRole('button', { name: 'Save', exact: true })).toBeVisible()
-  const toggle = page.getByRole('switch', { name: 'Enable web search', exact: true })
-  await toggle.click()
-  await expect(toggle).not.toBeChecked()
-  await expect(toggle).toBeEnabled()
-  expect(submitted).toEqual([
-    {
-      revision: 3,
-      enabled: false,
-      backend: { kind: 'local', model_id: 'model-search' },
-      max_turns: 6,
-      total_time_seconds: 180,
-      updated_at: '2026-08-17T00:00:00Z',
-    },
-  ])
-  await expect(turns).toHaveValue('9')
-  await expect(seconds).toHaveValue('240')
-  await expect(turnsRow.getByRole('button', { name: 'Save', exact: true })).toBeVisible()
-  // 行内保存只携带本行：另一行的草稿不被提交，也不被清除。
-  await turns.press('Enter')
-  await expect(turnsRow.getByText('Saved', { exact: true })).toBeVisible()
-  expect(submitted).toHaveLength(2)
-  expect(submitted[1]).toMatchObject({ revision: 4, enabled: false, max_turns: 9, total_time_seconds: 180 })
-  await expect(seconds).toHaveValue('240')
-  await page.reload()
-  await expect(toggle).not.toBeChecked()
-  await page.getByRole('button', { name: 'Advanced', exact: true }).click()
-  await expect(turns).toHaveValue('9')
-  await expect(seconds).toHaveValue('180')
-})
-
 test('unloaded settings stay non-editable until a failed baseline is recovered', async ({ page }) => {
   let unavailable = true
   await page.route('**/api/v1/settings/outbound-proxy/system', (route) =>
@@ -1489,88 +1319,14 @@ test('update proxy preference recovers loading failures without displaying an un
   await expect(page.locator('#update-proxy-mode')).toContainText('Tokyo')
 })
 
-test('source save failures preserve selection and drafts before the single search switch can enable', async ({
-  page,
-}) => {
-  let rejectSave = true
-  let saved: WebAccessSettings = { search_provider_ids: [], fetch_provider_ids: [] }
-  let config = {
-    revision: 1,
-    enabled: false,
-    backend: { kind: 'local', model_id: 'model-search' },
-    max_turns: 6,
-    total_time_seconds: 180,
-    updated_at: '2026-09-01T00:00:00Z',
-    limits: { min_turns: 1, max_turns: 20, min_total_time_seconds: 30, max_total_time_seconds: 900 },
-  }
-  await page.route('**/api/v1/web-search/config', async (route) => {
-    if (route.request().method() === 'PUT') {
-      config = { ...config, ...route.request().postDataJSON(), revision: config.revision + 1 }
-    }
-    await route.fulfill({ json: { data: config } })
-  })
-  await page.route('**/api/v1/web-search/eligible-models', (route) =>
-    route.fulfill({ json: { data: [{ id: 'model-search', model_id: 'search-model', display_name: 'Search model' }] } }),
-  )
-  await page.route('**/api/v1/web-provider-kinds', (route) => route.fulfill({ json: { data: [primaryKind] } }))
-  await page.route('**/api/v1/web-providers', (route) => route.fulfill({ json: { data: [searchSource] } }))
-  await page.route('**/api/v1/web-access/settings', async (route) => {
-    if (route.request().method() === 'PUT') {
-      if (rejectSave) {
-        await route.fulfill({ status: 503, json: { error: 'Fixture source save unavailable' } })
-        return
-      }
-      saved = route.request().postDataJSON()
-    }
-    // An obsolete disabled field in cached data must not create a second activation step.
-    await route.fulfill({ json: { data: { ...saved, enabled: false } } })
-  })
-  await page.goto('/web-search')
-  const searchSwitch = page.getByRole('switch')
-  const searchSourceCheckbox = page.locator(`#web-access-search-${searchSource.id}`)
-  const pageSourceCheckbox = page.locator(`#web-access-fetch-${searchSource.id}`)
-  await expect(searchSwitch).toHaveCount(1)
-  await expect(searchSwitch).toBeDisabled()
-  await page.getByRole('button', { name: 'Advanced', exact: true }).click()
-  const draftTurns = page.locator('#search-max-turns')
-  await draftTurns.fill('9')
-  await searchSourceCheckbox.click()
-  await expect(page.locator('#web-search-sources').getByRole('alert')).toBeVisible()
-  await expect(searchSourceCheckbox).not.toBeChecked()
-  await expect(draftTurns).toHaveValue('9')
-  rejectSave = false
-  await searchSourceCheckbox.click()
-  await expect(searchSourceCheckbox).toBeChecked()
-  await expect(searchSwitch).toBeDisabled()
-  await pageSourceCheckbox.click()
-  await expect(pageSourceCheckbox).toBeChecked()
-  await expect(searchSwitch).toBeEnabled()
-  await expect(searchSwitch).not.toBeChecked()
-  await searchSwitch.click()
-  await expect(searchSwitch).toBeChecked()
-  await expect(draftTurns).toHaveValue('9')
-  expect(config.max_turns).toBe(6)
-  expect(saved).toEqual({ search_provider_ids: [searchSource.id], fetch_provider_ids: [searchSource.id] })
-  await page.reload()
-  await expect(searchSwitch).toHaveCount(1)
-  await expect(searchSwitch).toBeChecked()
-  await expect(searchSourceCheckbox).toBeChecked()
-  await expect(pageSourceCheckbox).toBeChecked()
-  await searchSwitch.click()
-  await pageSourceCheckbox.click()
-  await expect(searchSwitch).toBeDisabled()
-})
-
-test('External Route search activation does not depend on Local sources', async ({ page }) => {
+test('External Route search activation does not request or depend on web-access sources', async ({ page }) => {
   let config = {
     revision: 1,
     enabled: false,
     backend: { kind: 'external', route_id: 'external-search' },
-    max_turns: 6,
-    total_time_seconds: 180,
     updated_at: '2026-09-01T00:00:00Z',
-    limits: { min_turns: 1, max_turns: 20, min_total_time_seconds: 30, max_total_time_seconds: 900 },
   }
+  const unexpectedSourceCalls: string[] = []
   await page.route('**/api/v1/web-search/config', async (route) => {
     if (route.request().method() === 'PUT') {
       config = { ...config, ...route.request().postDataJSON(), revision: config.revision + 1 }
@@ -1584,13 +1340,14 @@ test('External Route search activation does not depend on Local sources', async 
       },
     }),
   )
-  await page.route('**/api/v1/web-access/**', (route) =>
-    route.fulfill({ status: 503, json: { error: 'Fixture Local sources unavailable' } }),
-  )
-  await page.route('**/api/v1/web-provider-kinds', (route) =>
-    route.fulfill({ status: 503, json: { error: 'Fixture web provider kinds unavailable' } }),
-  )
-  await page.route('**/api/v1/web-providers', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/web-access/**', (route) => {
+    unexpectedSourceCalls.push(route.request().url())
+    return route.fulfill({ status: 503, json: { error: 'Unexpected source request' } })
+  })
+  await page.route('**/api/v1/web-provider**', (route) => {
+    unexpectedSourceCalls.push(route.request().url())
+    return route.fulfill({ status: 503, json: { error: 'Unexpected provider request' } })
+  })
   await page.goto('/web-search')
   const searchSwitch = page.getByRole('switch')
   await expect(searchSwitch).toHaveCount(1)
@@ -1599,301 +1356,14 @@ test('External Route search activation does not depend on Local sources', async 
   await expect(searchSwitch).toBeChecked()
   await page.reload()
   await expect(searchSwitch).toBeChecked()
+  expect(unexpectedSourceCalls).toEqual([])
 })
 
-for (const locale of ['en-US', 'zh-CN']) {
-  test(`shows empty state without add action when no web provider kinds are registered (${locale})`, async ({
-    page,
-  }) => {
-    const zh = locale === 'zh-CN'
-    await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
-    await page.route('**/api/v1/web-search/config', (route) =>
-      route.fulfill({
-        json: {
-          data: {
-            revision: 1,
-            enabled: false,
-            backend: { kind: 'local', model_id: 'model-search' },
-            max_turns: 6,
-            total_time_seconds: 180,
-            updated_at: '2026-09-01T00:00:00Z',
-            limits: { min_turns: 1, max_turns: 20, min_total_time_seconds: 30, max_total_time_seconds: 900 },
-          },
-        },
-      }),
-    )
-    await page.route('**/api/v1/web-search/eligible-models', (route) =>
-      route.fulfill({
-        json: { data: [{ id: 'model-search', model_id: 'search-model', display_name: 'Search model' }] },
-      }),
-    )
-    await page.route('**/api/v1/web-provider-kinds', (route) => route.fulfill({ json: { data: [] } }))
-    await page.route('**/api/v1/web-providers', (route) => route.fulfill({ json: { data: [] } }))
-    await page.route('**/api/v1/web-access/settings', (route) =>
-      route.fulfill({ json: { data: { search_provider_ids: [], fetch_provider_ids: [] } } }),
-    )
-    await page.goto('/web-search')
-    const sources = page.locator('#web-search-sources')
-    await expect(sources).toContainText(zh ? '未安装 Web Provider 扩展' : 'No Web Provider extensions available')
-    await expect(sources.getByRole('button', { name: zh ? '连接服务' : 'Connect service', exact: true })).toHaveCount(0)
-    await expect(
-      sources.getByRole('button', { name: zh ? '连接第一个服务' : 'Connect first service', exact: true }),
-    ).toHaveCount(0)
-    await expect(page.getByRole('switch')).toBeDisabled()
-    await page.setViewportSize({ width: 320, height: 844 })
-    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
-  })
-}
-
-test('unregistered legacy web providers cannot be enabled or edited but can be deleted', async ({ page }) => {
-  let providers: WebProvider[] = [
-    {
-      ...searchSource,
-      id: 'source-legacy',
-      name: 'Legacy source',
-      kind: 'legacy-web',
-      api_key_configured: false,
-      capabilities: null,
-      registered: false,
-      available: false,
-      unavailable_reason: "Web Provider kind 'legacy-web' is not registered in this build",
-      allow_delete: true,
-    },
-  ]
-  const deleted: string[] = []
-  await page.route('**/api/v1/web-search/config', (route) =>
-    route.fulfill({
-      json: {
-        data: {
-          revision: 1,
-          enabled: false,
-          backend: { kind: 'local', model_id: 'model-search' },
-          max_turns: 6,
-          total_time_seconds: 180,
-          updated_at: '2026-09-01T00:00:00Z',
-          limits: { min_turns: 1, max_turns: 20, min_total_time_seconds: 30, max_total_time_seconds: 900 },
-        },
-      },
-    }),
-  )
-  await page.route('**/api/v1/web-search/eligible-models', (route) =>
-    route.fulfill({ json: { data: [{ id: 'model-search', model_id: 'search-model', display_name: 'Search model' }] } }),
-  )
-  await page.route('**/api/v1/web-provider-kinds', (route) => route.fulfill({ json: { data: [] } }))
-  await page.route('**/api/v1/web-providers', (route) => route.fulfill({ json: { data: providers } }))
-  await page.route('**/api/v1/web-providers/source-legacy', async (route) => {
-    if (route.request().method() === 'DELETE') {
-      deleted.push('source-legacy')
-      providers = []
-      await route.fulfill({ status: 204 })
-      return
-    }
-    await route.fulfill({ json: { data: providers[0] } })
-  })
-  await page.route('**/api/v1/web-access/settings', (route) =>
-    route.fulfill({ json: { data: { search_provider_ids: [], fetch_provider_ids: [] } } }),
-  )
-  await page.goto('/web-search')
-  const sources = page.locator('#web-search-sources')
-  await expect(sources).toContainText('Not installed')
-  await expect(sources).toContainText("Web Provider kind 'legacy-web' is not registered in this build")
-  await expect(sources.getByRole('button', { name: 'Connect service', exact: true })).toHaveCount(0)
-  await expect(sources.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0)
-  await expect(sources.getByRole('button', { name: 'Test', exact: true })).toHaveCount(0)
-  await expect(page.locator('#web-access-search-source-legacy')).toHaveCount(0)
-  await expect(page.locator('#web-access-fetch-source-legacy')).toHaveCount(0)
-  await sources.getByRole('button', { name: 'Delete', exact: true }).click()
-  const confirmDialog = page.getByRole('alertdialog')
-  await confirmDialog.getByRole('button', { name: 'Delete', exact: true }).click()
-  await expect.poll(() => deleted).toEqual(['source-legacy'])
-  await expect(sources).toContainText('No Web Provider extensions available')
-})
-
-test('source load recovery blocks enabling an unavailable provider until available and allows unchecking when offline', async ({
-  page,
-}) => {
-  let settingsUnavailable = true
-  let saved: WebAccessSettings = { search_provider_ids: [], fetch_provider_ids: [] }
-  let workerAvailable = false
-  const workerKind: WebProviderKindDescriptor = {
-    kind: 'worker-web',
-    capabilities: { search: true, fetch: true },
-    requires_api_key: false,
-    singleton: true,
-    allow_delete: false,
-  }
-  const workerProvider = (): WebProvider => ({
-    ...searchSource,
-    id: 'source-worker',
-    name: 'Worker web',
-    kind: workerKind.kind,
-    api_key_configured: false,
-    registered: true,
-    available: workerAvailable,
-    unavailable_reason: workerAvailable ? null : 'Worker node is offline',
-    allow_delete: false,
-  })
-  const providerUpdates: unknown[] = []
-  let config = {
-    revision: 1,
-    enabled: false,
-    backend: { kind: 'local', model_id: 'model-search' },
-    max_turns: 6,
-    total_time_seconds: 180,
-    updated_at: '2026-09-01T00:00:00Z',
-    limits: { min_turns: 1, max_turns: 20, min_total_time_seconds: 30, max_total_time_seconds: 900 },
-  }
-  await page.route('**/api/v1/web-search/config', async (route) => {
-    if (route.request().method() === 'PUT') {
-      config = { ...config, ...route.request().postDataJSON(), revision: config.revision + 1 }
-    }
-    await route.fulfill({ json: { data: config } })
-  })
-  await page.route('**/api/v1/web-search/eligible-models', (route) =>
-    route.fulfill({ json: { data: [{ id: 'model-search', model_id: 'search-model', display_name: 'Search model' }] } }),
-  )
-  await page.route('**/api/v1/web-provider-kinds', (route) => route.fulfill({ json: { data: [workerKind] } }))
-  await page.route('**/api/v1/web-providers', (route) => route.fulfill({ json: { data: [workerProvider()] } }))
-  await page.route('**/api/v1/web-providers/source-worker', async (route) => {
-    if (route.request().method() === 'PUT') {
-      providerUpdates.push(route.request().postDataJSON())
-    }
-    await route.fulfill({ json: { data: workerProvider() } })
-  })
-  await page.route('**/api/v1/web-access/settings', async (route) => {
-    if (settingsUnavailable) {
-      await route.fulfill({ status: 503, json: { error: 'Fixture source settings unavailable' } })
-      return
-    }
-    if (route.request().method() === 'PUT') saved = route.request().postDataJSON()
-    await route.fulfill({ json: { data: saved } })
-  })
-  await page.goto('/web-search')
-  const searchSwitch = page.getByRole('switch')
-  const sources = page.locator('#web-search-sources')
-  await expect(searchSwitch).toBeDisabled()
-  await expect(sources.getByRole('alert')).toBeVisible()
-  await expect(page.locator('#web-access-search-source-worker')).toHaveCount(0)
-  await expect(sources.getByRole('button', { name: 'Connect service', exact: true })).toHaveCount(0)
-  await expect(sources.getByRole('button', { name: 'Delete', exact: true })).toHaveCount(0)
-  settingsUnavailable = false
-  await sources.getByRole('button', { name: 'Retry', exact: true }).click()
-  const searchCheckbox = page.locator('#web-access-search-source-worker')
-  const fetchCheckbox = page.locator('#web-access-fetch-source-worker')
-  await expect(sources).toContainText('Worker node is offline')
-  await expect(searchCheckbox).toBeDisabled()
-  await expect(fetchCheckbox).toBeDisabled()
-  await expect(searchSwitch).toBeDisabled()
-
-  // Editing a kind with requires_api_key: false omits the API key input; once the provider comes online, checkboxes enable.
-  await sources.getByRole('button', { name: 'Edit', exact: true }).click()
-  const dialog = page.getByRole('dialog')
-  await expect(dialog.locator('#web-provider-secret')).toHaveCount(0)
-  workerAvailable = true
-  await dialog.getByRole('button', { name: 'Save service', exact: true }).click()
-  await expect(dialog).toHaveCount(0)
-  expect(providerUpdates).toEqual([{ name: 'Worker web', proxy_mode: 'none' }])
-  await expect(searchCheckbox).toBeEnabled()
-  await searchCheckbox.click()
-  await expect(searchCheckbox).toBeChecked()
-  await expect(searchSwitch).toBeDisabled()
-  await fetchCheckbox.click()
-  await expect(fetchCheckbox).toBeChecked()
-  await expect(searchSwitch).toHaveCount(1)
-
-  await expect(searchSwitch).toBeEnabled()
-  await searchSwitch.click()
-  await expect(searchSwitch).toBeChecked()
-
-  // When the provider goes offline again, already-selected checkboxes can still be unchecked to clean up priority order.
-  workerAvailable = false
-  await page.reload()
-  await expect(searchCheckbox).toBeChecked()
-  await expect(searchCheckbox).toBeEnabled()
-  await searchCheckbox.click()
-  await expect(searchCheckbox).not.toBeChecked()
-  await expect(searchCheckbox).toBeDisabled()
-  await expect(fetchCheckbox).toBeChecked()
-  await expect(fetchCheckbox).toBeEnabled()
-  await fetchCheckbox.click()
-  await expect(fetchCheckbox).not.toBeChecked()
-  await expect(fetchCheckbox).toBeDisabled()
-})
-
-test('available sources remain usable while another selected source is unavailable', async ({ page }) => {
-  const workerKind: WebProviderKindDescriptor = {
-    kind: 'worker-web',
-    capabilities: { search: true, fetch: true },
-    requires_api_key: false,
-    singleton: true,
-    allow_delete: false,
-  }
-  const offlineSource: WebProvider = {
-    ...searchSource,
-    id: 'source-offline',
-    name: 'Offline worker',
-    kind: workerKind.kind,
-    api_key_configured: false,
-    registered: true,
-    available: false,
-    unavailable_reason: 'Worker node is offline',
-    allow_delete: false,
-  }
-  let saved: WebAccessSettings = {
-    search_provider_ids: [offlineSource.id, searchSource.id],
-    fetch_provider_ids: [offlineSource.id, searchSource.id],
-  }
-  let config = {
-    revision: 1,
-    enabled: false,
-    backend: { kind: 'local', model_id: 'model-search' },
-    max_turns: 6,
-    total_time_seconds: 180,
-    updated_at: '2026-09-01T00:00:00Z',
-    limits: { min_turns: 1, max_turns: 20, min_total_time_seconds: 30, max_total_time_seconds: 900 },
-  }
-  await page.route('**/api/v1/web-search/config', async (route) => {
-    if (route.request().method() === 'PUT') {
-      config = { ...config, ...route.request().postDataJSON(), revision: config.revision + 1 }
-    }
-    await route.fulfill({ json: { data: config } })
-  })
-  await page.route('**/api/v1/web-search/eligible-models', (route) =>
-    route.fulfill({ json: { data: [{ id: 'model-search', model_id: 'search-model', display_name: 'Search model' }] } }),
-  )
-  await page.route('**/api/v1/web-provider-kinds', (route) =>
-    route.fulfill({ json: { data: [workerKind, primaryKind] } }),
-  )
-  await page.route('**/api/v1/web-providers', (route) =>
-    route.fulfill({ json: { data: [offlineSource, searchSource] } }),
-  )
-  await page.route('**/api/v1/web-access/settings', async (route) => {
-    if (route.request().method() === 'PUT') saved = route.request().postDataJSON()
-    await route.fulfill({ json: { data: saved } })
-  })
-  await page.goto('/web-search')
-  const searchSwitch = page.getByRole('switch', { name: 'Enable web search' })
-  await expect(page.locator('#web-search-sources')).toContainText('Worker node is offline')
-  await expect(searchSwitch).toBeEnabled()
-  await searchSwitch.click()
-  await expect(searchSwitch).toBeChecked()
-  const offlineCheckbox = page.locator('#web-access-search-source-offline')
-  await expect(offlineCheckbox).toBeEnabled()
-  await offlineCheckbox.click()
-  await expect(offlineCheckbox).not.toBeChecked()
-  await expect(offlineCheckbox).toBeDisabled()
-  expect(saved.search_provider_ids).toEqual([searchSource.id])
-})
-
-const searchLimits = { min_turns: 1, max_turns: 20, min_total_time_seconds: 30, max_total_time_seconds: 900 }
-
-test('binding and budget saves recover from revision conflicts without losing input', async ({ page }) => {
+test('search route selection recovers from revision conflicts after refreshing server state', async ({ page }) => {
   let server = {
     revision: 3,
     enabled: false,
-    backend: { kind: 'local', model_id: 'model-search' },
-    max_turns: 6,
-    total_time_seconds: 180,
+    backend: { kind: 'external', route_id: 'external-search' },
     updated_at: '2026-09-01T00:00:00Z',
   }
   const accepted: Array<Record<string, unknown>> = []
@@ -1907,342 +1377,169 @@ test('binding and budget saves recover from revision conflicts without losing in
       accepted.push(input)
       server = { ...server, ...input, revision: server.revision + 1 }
     }
-    await route.fulfill({ json: { data: { ...server, limits: searchLimits } } })
+    await route.fulfill({ json: { data: server } })
   })
-  await page.route('**/api/v1/web-search/eligible-models', (route) =>
+  await page.route('**/api/v1/web-search/external-routes', (route) =>
     route.fulfill({
       json: {
         data: [
-          { id: 'model-search', model_id: 'search-model', display_name: 'Search model' },
-          { id: 'model-second', model_id: 'second-model', display_name: 'Second model' },
+          { id: 'route-external', model_id: 'external-search', display_name: 'External search', available: true },
+          { id: 'route-second', model_id: 'second-search', display_name: 'Second search', available: true },
         ],
       },
     }),
   )
-  await page.route('**/api/v1/web-access/settings', (route) =>
-    route.fulfill({ json: { data: { search_provider_ids: [], fetch_provider_ids: [] } } }),
-  )
-  await page.route('**/api/v1/web-provider-kinds', (route) => route.fulfill({ json: { data: [] } }))
-  await page.route('**/api/v1/web-providers', (route) => route.fulfill({ json: { data: [] } }))
   await page.goto('/web-search')
-  await page.getByRole('button', { name: 'Advanced', exact: true }).click()
-  const turns = page.locator('#search-max-turns')
-  const seconds = page.locator('#search-total-seconds')
-  const sheet = page.getByRole('dialog', { name: 'Edit search method' })
+  const routePicker = page.getByRole('combobox', { name: 'Search route', exact: true })
+  await expect(routePicker).toHaveValue('External search')
 
-  // 绑定：另一处已提交新修订，旧快照被拒绝；Sheet 与选择原样保留，确认值刷新后重试成功。
-  await page.getByRole('button', { name: 'Edit search method', exact: true }).click()
-  await sheet.locator('#search-local-model').click()
-  await page.getByRole('option', { name: 'Second model' }).click()
-  server = { ...server, revision: 4, max_turns: 7 }
-  await sheet.getByRole('button', { name: 'Save search method', exact: true }).click()
-  await expect(sheet.getByRole('alert')).toContainText('Fixture revision conflict')
-  await expect(sheet.locator('#search-local-model')).toHaveValue('Second model')
+  // 服务端 revision 推进后，首次即时切换失败回退到确认值并刷新 revision，再次选择即可成功。
+  server = { ...server, revision: 4 }
+  await routePicker.click()
+  await page.getByRole('option', { name: 'Second search' }).click()
+  await expect(page.getByRole('alert')).toContainText('Fixture revision conflict')
+  await expect(routePicker).toHaveValue('External search')
   expect(accepted).toHaveLength(0)
-  await expect(turns).toHaveValue('7')
-  await sheet.getByRole('button', { name: 'Save search method', exact: true }).click()
-  await expect(sheet).toHaveCount(0)
-  expect(accepted).toEqual([
+
+  await routePicker.click()
+  await page.getByRole('option', { name: 'Second search' }).click()
+  await expect.poll(() => accepted).toEqual([
     {
       revision: 4,
       enabled: false,
-      backend: { kind: 'local', model_id: 'model-second' },
-      max_turns: 7,
-      total_time_seconds: 180,
+      backend: { kind: 'external', route_id: 'second-search' },
       updated_at: '2026-09-01T00:00:00Z',
     },
   ])
-
-  // 预算：同样保留输入与错误，重试只覆盖本行。
-  await seconds.fill('300')
-  server = { ...server, revision: server.revision + 1, total_time_seconds: 200 }
-  await seconds.press('Enter')
-  const row = page.locator('[data-slot=setting-row]').filter({ has: seconds })
-  await expect(row.getByRole('alert')).toContainText('Fixture revision conflict')
-  await expect(seconds).toHaveValue('300')
-  await expect(row.getByRole('button', { name: 'Save', exact: true })).toBeVisible()
-  await expect.poll(() => accepted.length).toBe(1)
-  await seconds.press('Enter')
-  await expect(row.getByText('Saved', { exact: true })).toBeVisible()
-  expect(accepted[1]).toMatchObject({
-    revision: 6,
-    backend: { kind: 'local', model_id: 'model-second' },
-    max_turns: 7,
-    total_time_seconds: 300,
-  })
-  await expect(turns).toHaveValue('7')
+  await expect(routePicker).toHaveValue('Second search')
+  await expect(page.getByRole('alert')).toHaveCount(0)
 })
 
-test('binding sheet and source editor guard dirty drafts and lock while saving', async ({ page }) => {
-  let providerSaveStatus = 503
-  let releaseProviderSave: (() => void) | undefined
-  const providerSaves: unknown[] = []
-  await page.route('**/api/v1/web-search/config', (route) =>
-    route.fulfill({
-      json: {
-        data: {
-          revision: 1,
-          enabled: false,
-          backend: { kind: 'local', model_id: 'model-search' },
-          max_turns: 6,
-          total_time_seconds: 180,
-          updated_at: '2026-09-01T00:00:00Z',
-          limits: searchLimits,
-        },
-      },
-    }),
-  )
-  await page.route('**/api/v1/web-search/eligible-models', (route) =>
+test('search route immediate save and unlink confirmation lock controls while saving and recover on failure', async ({
+  page,
+}) => {
+  let saveStatus = 503
+  let releaseSave: (() => void) | undefined
+  let config = {
+    revision: 1,
+    enabled: false,
+    backend: { kind: 'external', route_id: 'external-search' as string | null },
+    updated_at: '2026-09-01T00:00:00Z',
+  }
+  const saves: unknown[] = []
+  await page.route('**/api/v1/web-search/config', async (route) => {
+    if (route.request().method() === 'PUT') {
+      const input = route.request().postDataJSON()
+      saves.push(input)
+      const deferred = Promise.withResolvers<void>()
+      releaseSave = deferred.resolve
+      await deferred.promise
+      if (saveStatus !== 200) {
+        await route.fulfill({ status: saveStatus, json: { error: 'Fixture search save unavailable' } })
+        return
+      }
+      config = { ...config, ...input, revision: config.revision + 1 }
+    }
+    await route.fulfill({ json: { data: config } })
+  })
+  await page.route('**/api/v1/web-search/external-routes', (route) =>
     route.fulfill({
       json: {
         data: [
-          { id: 'model-search', model_id: 'search-model', display_name: 'Search model' },
-          { id: 'model-second', model_id: 'second-model', display_name: 'Second model' },
+          { id: 'route-external', model_id: 'external-search', display_name: 'External search', available: true },
+          { id: 'route-second', model_id: 'second-search', display_name: 'Second search', available: true },
         ],
       },
     }),
   )
-  await page.route('**/api/v1/web-access/settings', (route) =>
-    route.fulfill({ json: { data: { search_provider_ids: [], fetch_provider_ids: [] } } }),
-  )
-  await page.route('**/api/v1/web-provider-kinds', (route) => route.fulfill({ json: { data: [primaryKind] } }))
-  await page.route('**/api/v1/web-providers', (route) => route.fulfill({ json: { data: [searchSource] } }))
-  await page.route(`**/api/v1/web-providers/${searchSource.id}`, async (route) => {
-    if (route.request().method() === 'PUT') {
-      providerSaves.push(route.request().postDataJSON())
-      await new Promise<void>((resolve) => {
-        releaseProviderSave = resolve
-      })
-      if (providerSaveStatus !== 200) {
-        await route.fulfill({ status: providerSaveStatus, json: { error: 'Fixture provider save unavailable' } })
-        return
-      }
-    }
-    await route.fulfill({ json: { data: searchSource } })
-  })
   await page.goto('/web-search')
-  const discard = page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })
+  const routePicker = page.getByRole('combobox', { name: 'Search route', exact: true })
+  const unlinkButton = page.getByRole('button', { name: 'Unlink search route', exact: true })
+  const enableSwitch = page.getByRole('switch', { name: 'Enable web search' })
 
-  // 绑定 Sheet：未改动直接关闭；有草稿时询问，继续编辑保留，放弃后下次从确认值打开。
-  const methodSheet = page.getByRole('dialog', { name: 'Edit search method' })
-  const editMethod = page.getByRole('button', { name: 'Edit search method', exact: true })
-  await editMethod.click()
-  await methodSheet.getByRole('button', { name: 'Cancel', exact: true }).click()
-  await expect(methodSheet).toHaveCount(0)
-  await editMethod.click()
-  await methodSheet.locator('#search-local-model').click()
-  await page.getByRole('option', { name: 'Second model' }).click()
-  await page.keyboard.press('Escape')
-  await expect(discard).toBeVisible()
-  await discard.getByRole('button', { name: 'Keep editing' }).click()
-  await expect(methodSheet.locator('#search-local-model')).toHaveValue('Second model')
-  await methodSheet.getByRole('button', { name: 'Cancel', exact: true }).click()
-  await discard.getByRole('button', { name: 'Discard changes' }).click()
-  await expect(methodSheet).toHaveCount(0)
-  await editMethod.click()
-  await expect(methodSheet.locator('#search-local-model')).toHaveValue('Search model')
-  await methodSheet.getByRole('button', { name: 'Cancel', exact: true }).click()
+  // 即时保存进行中锁定控件并展示待确认值；失败后回到服务器确认值并显示错误。
+  await routePicker.click()
+  await page.getByRole('option', { name: 'Second search' }).click()
+  await expect.poll(() => saves.length).toBe(1)
+  await expect(routePicker).toBeDisabled()
+  await expect(unlinkButton).toBeDisabled()
+  await expect(enableSwitch).toBeDisabled()
+  releaseSave?.()
+  await expect(page.getByRole('alert')).toContainText('Fixture search save unavailable')
+  await expect(routePicker).toHaveValue('External search')
 
-  // 来源编辑 Sheet：同样的离开保护。
-  const sources = page.locator('#web-search-sources')
-  const editor = page.getByRole('dialog', { name: 'Edit search service' })
-  const name = editor.locator('#web-provider-name')
-  const save = editor.getByRole('button', { name: 'Save service', exact: true })
-  await sources.getByRole('button', { name: 'Edit', exact: true }).click()
-  await editor.getByRole('button', { name: 'Cancel', exact: true }).click()
-  await expect(editor).toHaveCount(0)
-  await sources.getByRole('button', { name: 'Edit', exact: true }).click()
-  await name.fill('Renamed source')
-  await editor.getByRole('button', { name: 'Cancel', exact: true }).click()
-  await expect(discard).toBeVisible()
-  await discard.getByRole('button', { name: 'Keep editing' }).click()
-  await expect(name).toHaveValue('Renamed source')
+  // 解除确认抽屉保存中锁定关闭与取消；失败保留抽屉并可重试。
+  const unlinkSheet = page.getByRole('dialog', { name: 'Unlink search route' })
+  await unlinkButton.click()
+  const confirmUnlink = unlinkSheet.getByRole('button', { name: 'Unlink route', exact: true })
+  await confirmUnlink.click()
+  await expect.poll(() => saves.length).toBe(2)
+  await expect(unlinkSheet.getByRole('button', { name: 'Cancel', exact: true })).toBeDisabled()
   await page.keyboard.press('Escape')
-  await discard.getByRole('button', { name: 'Discard changes' }).click()
-  await expect(editor).toHaveCount(0)
-  await sources.getByRole('button', { name: 'Edit', exact: true }).click()
-  await expect(name).toHaveValue('Search source')
-  await name.fill('Renamed source')
+  await expect(unlinkSheet).toBeVisible()
+  releaseSave?.()
+  await expect(unlinkSheet.getByRole('alert')).toContainText('Fixture search save unavailable')
 
-  // 保存中锁定编辑与关闭；失败保留输入与错误，可重试。
-  await save.click()
-  await expect.poll(() => providerSaves.length).toBe(1)
-  await expect(name).toBeDisabled()
-  await expect(editor.getByRole('button', { name: 'Cancel', exact: true })).toBeDisabled()
-  await page.keyboard.press('Escape')
-  await expect(editor).toBeVisible()
-  expect(providerSaves).toEqual([{ name: 'Renamed source', proxy_mode: 'none' }])
-  releaseProviderSave?.()
-  await expect(editor.getByRole('alert')).toContainText('Fixture provider save unavailable')
-  await expect(name).toHaveValue('Renamed source')
-  providerSaveStatus = 200
-  await save.click()
-  await expect.poll(() => providerSaves.length).toBe(2)
-  releaseProviderSave?.()
-  await expect(editor).toHaveCount(0)
+  saveStatus = 200
+  await confirmUnlink.click()
+  await expect.poll(() => saves.length).toBe(3)
+  releaseSave?.()
+  await expect(unlinkSheet).toHaveCount(0)
+  await expect(routePicker).toHaveValue('')
 })
 
-test('search and page sources keep independent priorities with disabled boundary arrows', async ({ page }) => {
-  const alpha: WebProvider = { ...searchSource, id: 'source-alpha', name: 'Alpha' }
-  const beta: WebProvider = { ...searchSource, id: 'source-beta', name: 'Beta', kind: secondaryKind.kind }
-  let rejectSave = true
-  let saved: WebAccessSettings = { search_provider_ids: [alpha.id, beta.id], fetch_provider_ids: [beta.id, alpha.id] }
-  const writes: WebAccessSettings[] = []
-  await page.route('**/api/v1/web-search/config', (route) =>
-    route.fulfill({
-      json: {
-        data: {
-          revision: 1,
-          enabled: false,
-          backend: { kind: 'local', model_id: 'model-search' },
-          max_turns: 6,
-          total_time_seconds: 180,
-          updated_at: '2026-09-01T00:00:00Z',
-          limits: searchLimits,
-        },
-      },
-    }),
-  )
-  await page.route('**/api/v1/web-search/eligible-models', (route) =>
-    route.fulfill({ json: { data: [{ id: 'model-search', model_id: 'search-model', display_name: 'Search model' }] } }),
-  )
-  await page.route('**/api/v1/web-provider-kinds', (route) =>
-    route.fulfill({ json: { data: [primaryKind, secondaryKind] } }),
-  )
-  await page.route('**/api/v1/web-providers', (route) => route.fulfill({ json: { data: [alpha, beta] } }))
-  await page.route('**/api/v1/web-access/settings', async (route) => {
-    if (route.request().method() === 'PUT') {
-      writes.push(route.request().postDataJSON())
-      if (rejectSave) {
-        await route.fulfill({ status: 503, json: { error: 'Fixture ordering unavailable' } })
-        return
-      }
-      saved = route.request().postDataJSON()
-    }
-    await route.fulfill({ json: { data: saved } })
-  })
-  await page.goto('/web-search')
-  const sources = page.locator('#web-search-sources')
-  const up = (name: string, capability: string) =>
-    sources.getByRole('button', { name: `Move ${name} up in ${capability}`, exact: true })
-  const down = (name: string, capability: string) =>
-    sources.getByRole('button', { name: `Move ${name} down in ${capability}`, exact: true })
-
-  await expect(up('Alpha', 'Search sources')).toBeDisabled()
-  await expect(down('Beta', 'Search sources')).toBeDisabled()
-  await expect(up('Beta', 'Page sources')).toBeDisabled()
-  await expect(down('Alpha', 'Page sources')).toBeDisabled()
-
-  // 失败：回到确认顺序，且不改变预算行草稿。
-  await page.getByRole('button', { name: 'Advanced', exact: true }).click()
-  const turns = page.locator('#search-max-turns')
-  await turns.fill('9')
-  await down('Alpha', 'Search sources').click()
-  await expect(sources.getByRole('alert')).toContainText('Fixture ordering unavailable')
-  await expect(up('Alpha', 'Search sources')).toBeDisabled()
-  await expect(turns).toHaveValue('9')
-
-  rejectSave = false
-  await down('Alpha', 'Search sources').click()
-  await expect(up('Beta', 'Search sources')).toBeDisabled()
-  await expect(down('Alpha', 'Search sources')).toBeDisabled()
-  expect(saved).toEqual({ search_provider_ids: [beta.id, alpha.id], fetch_provider_ids: [beta.id, alpha.id] })
-  // 网页读取顺序不受搜索顺序影响，反之亦然。
-  await expect(up('Beta', 'Page sources')).toBeDisabled()
-  await down('Beta', 'Page sources').click()
-  await expect(up('Alpha', 'Page sources')).toBeDisabled()
-  expect(saved).toEqual({ search_provider_ids: [beta.id, alpha.id], fetch_provider_ids: [alpha.id, beta.id] })
-  expect(writes.at(-1)).toEqual(saved)
-  await expect(turns).toHaveValue('9')
-  await expect(page.getByRole('switch')).toHaveCount(1)
-})
-
-test('web search keeps one settings column with aligned actions and operable sources at every width', async ({
+test('web search keeps one settings column with aligned actions and handles unavailable routes at every width', async ({
   page,
 }) => {
-  const alpha: WebProvider = { ...searchSource, id: 'source-alpha', name: 'Alpha', last_test_success: true }
-  const beta: WebProvider = { ...searchSource, id: 'source-beta', name: 'Beta', kind: secondaryKind.kind }
   await page.route('**/api/v1/web-search/config', (route) =>
     route.fulfill({
       json: {
         data: {
-          revision: 1,
+          revision: 2,
           enabled: false,
-          backend: { kind: 'local', model_id: 'model-search' },
-          max_turns: 6,
-          total_time_seconds: 180,
+          backend: { kind: 'external', route_id: 'retired-search-route' },
           updated_at: '2026-09-01T00:00:00Z',
-          limits: searchLimits,
         },
       },
     }),
   )
-  await page.route('**/api/v1/web-search/eligible-models', (route) =>
-    route.fulfill({ json: { data: [{ id: 'model-search', model_id: 'search-model', display_name: 'Search model' }] } }),
+  await page.route('**/api/v1/web-search/external-routes', (route) =>
+    route.fulfill({
+      json: {
+        data: [
+          { id: 'route-external', model_id: 'external-search', display_name: 'External search', available: true },
+          {
+            id: 'retired-search-route',
+            model_id: 'retired-search-route',
+            display_name: 'retired-search-route',
+            available: false,
+          },
+        ],
+      },
+    }),
   )
-  await page.route('**/api/v1/web-provider-kinds', (route) =>
-    route.fulfill({ json: { data: [primaryKind, secondaryKind] } }),
-  )
-  await page.route('**/api/v1/web-providers', (route) => route.fulfill({ json: { data: [alpha, beta] } }))
-  let savedSources: WebAccessSettings = { search_provider_ids: [alpha.id], fetch_provider_ids: [alpha.id] }
-  await page.route('**/api/v1/web-access/settings', (route) => {
-    if (route.request().method() === 'PUT') savedSources = route.request().postDataJSON()
-    return route.fulfill({ json: { data: savedSources } })
-  })
   await page.setViewportSize({ width: 2560, height: 1440 })
   await page.goto('/web-search')
-  await page.getByRole('button', { name: 'Advanced', exact: true }).click()
   const remSize = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize))
-  // 设置行铺满设置列：列宽不超过 48rem，页头左缘与列对齐，设置列在内容容器中居中。
+  // 扁平设置行铺满设置列：列宽不超过 48rem，页头左缘、开关右缘与解除按钮右缘齐平于同一设置列。
   const column = (await page.locator('[data-slot=setting-row]').first().boundingBox())!
   expect(column.width).toBeLessThanOrEqual(48 * remSize + 1)
   const header = (await page.getByRole('heading', { level: 1, name: 'Web search' }).boundingBox())!
   expect(Math.abs(column.x - header.x)).toBeLessThanOrEqual(1)
   const route = (await page.locator('.route-page').boundingBox())!
   expect(Math.abs(column.x - route.x - (route.x + route.width - column.x - column.width))).toBeLessThanOrEqual(1)
-  const edit = (await page.getByRole('button', { name: 'Edit search method', exact: true }).boundingBox())!
-  const steps = (await page.locator('#search-max-turns').boundingBox())!
-  const suffix = (await page.locator('[data-slot=setting-row]').getByText('s', { exact: true }).boundingBox())!
-  const panelInset = 17 // 1px border + 16px px-4
-  const editRight = edit.x + edit.width
-  // 区段动作共用设置列的右缘，面板内行内控件贴齐面板内容区右缘。
-  expect(Math.abs(editRight - (column.x + column.width))).toBeLessThanOrEqual(1)
-  const connect = (await page.getByRole('button', { name: 'Connect service', exact: true }).boundingBox())!
-  expect(Math.abs(connect.x + connect.width - (column.x + column.width))).toBeLessThanOrEqual(1)
-  expect(Math.abs(steps.x + steps.width - (editRight - panelInset))).toBeLessThanOrEqual(1.5)
-  expect(Math.abs(suffix.x + suffix.width - (editRight - panelInset))).toBeLessThanOrEqual(1.5)
-  expect(Math.abs(steps.width - 7 * remSize)).toBeLessThanOrEqual(1)
-  const seconds = (await page.locator('#search-total-seconds').boundingBox())!
-  expect(Math.abs(seconds.width - 7 * remSize)).toBeLessThanOrEqual(1)
-  await expect(page.getByRole('switch')).toHaveCount(1)
+  const unlink = (await page.getByRole('button', { name: 'Unlink search route', exact: true }).boundingBox())!
+  expect(Math.abs(unlink.x + unlink.width - (column.x + column.width))).toBeLessThanOrEqual(1.5)
+  await expect(page.getByRole('combobox', { name: 'Search route', exact: true })).toHaveValue('retired-search-route')
+  const status = page.locator('main [data-slot="alert"][role="status"]')
+  await expect(status).toContainText('Unavailable')
+  await expect(status.getByRole('link', { name: 'Manage models', exact: true })).toHaveAttribute('href', '/models')
+  await expect(page.getByRole('switch')).toBeDisabled()
 
   for (const width of [390, 320]) {
     await page.setViewportSize({ width, height: 844 })
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
-    const sources = page.locator('#web-search-sources')
-    for (const control of [
-      sources.getByRole('button', { name: 'Test' }).first(),
-      sources.getByRole('button', { name: 'Edit', exact: true }).first(),
-      sources.getByRole('button', { name: 'Delete' }).first(),
-      page.locator('#web-access-search-source-beta'),
-      page.locator('#web-access-fetch-source-beta'),
-    ]) {
-      await control.scrollIntoViewIfNeeded()
-      const box = (await control.boundingBox())!
-      expect(box.x).toBeGreaterThanOrEqual(0)
-      expect(box.x + box.width).toBeLessThanOrEqual(width)
-    }
-    await expect(sources.getByRole('button', { name: 'Move Alpha down in Search sources', exact: true })).toBeDisabled()
-    // 说明在任何宽度都只在问号里，不常驻成小字。
-    await page.mouse.move(0, 0)
-    await expect(page.getByText('Allowed range', { exact: false })).toHaveCount(0)
-    const hint = page.locator('[data-slot=field-hint]').first()
-    await hint.scrollIntoViewIfNeeded()
-    await hint.hover()
-    await expect(page.locator('[data-slot=tooltip-content]').first()).toContainText('Allowed range: 1–20.')
   }
-  await page.locator('#web-access-search-source-beta').click()
-  await expect(page.locator('#web-access-search-source-beta')).toBeChecked()
 })
 
 test('server update notification skips one version without hiding Settings or exposing download', async ({ page }) => {

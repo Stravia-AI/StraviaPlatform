@@ -4,19 +4,6 @@ pub(super) type RunLimitKey = (AgentDefinitionId, u32);
 pub(super) type RunLimitMap = HashMap<RunLimitKey, Arc<Semaphore>>;
 pub(super) type RunLimitStore = Arc<Mutex<RunLimitMap>>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AgentCommitPolicy {
-    CommitAgentTurn,
-    Ephemeral,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct ResolvedAgentExecution {
-    pub(super) definition_revision: u32,
-    pub(super) model_id: String,
-    pub(super) limits: AgentRunLimits,
-}
-
 pub(crate) trait AgentRunGuard: Send {}
 
 #[async_trait]

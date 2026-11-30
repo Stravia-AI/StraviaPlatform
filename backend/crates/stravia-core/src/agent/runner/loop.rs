@@ -111,38 +111,6 @@ impl AgentRunner {
     }
 
     pub fn run(&self, input: AgentInput) -> AgentEventStream {
-        self.run_with_policy(input, AgentCommitPolicy::CommitAgentTurn, None)
-    }
-
-    #[cfg(test)]
-    pub(super) fn run_ephemeral(&self, input: AgentInput) -> AgentEventStream {
-        self.run_with_policy(input, AgentCommitPolicy::Ephemeral, None)
-    }
-
-    pub(crate) fn run_ephemeral_resolved(
-        &self,
-        input: AgentInput,
-        definition_revision: u32,
-        model_id: String,
-        limits: AgentRunLimits,
-    ) -> AgentEventStream {
-        self.run_with_policy(
-            input,
-            AgentCommitPolicy::Ephemeral,
-            Some(ResolvedAgentExecution {
-                definition_revision,
-                model_id,
-                limits,
-            }),
-        )
-    }
-
-    fn run_with_policy(
-        &self,
-        input: AgentInput,
-        commit_policy: AgentCommitPolicy,
-        resolved: Option<ResolvedAgentExecution>,
-    ) -> AgentEventStream {
         let runner = self.clone();
         let observation = crate::interaction_observation::scope::current();
         let root_request = crate::rpm::current_root_request();
@@ -154,7 +122,7 @@ impl AgentRunner {
                 root_request,
                 crate::interaction_observation::scope::scope(observation.clone(), async move {
                     let terminal = match runner
-                        .execute(input, commit_policy, resolved, &events, observation)
+                        .execute(input, &events, observation)
                         .await
                     {
                         Ok(result) if result.completion == AgentCompletion::Completed => {
@@ -177,8 +145,6 @@ impl AgentRunner {
     async fn execute(
         &self,
         input: AgentInput,
-        commit_policy: AgentCommitPolicy,
-        resolved: Option<ResolvedAgentExecution>,
         events: &mpsc::Sender<AgentEvent>,
         observation: Option<crate::interaction_observation::RunObserver>,
     ) -> Result<AgentResult, AgentRunError> {
@@ -231,37 +197,7 @@ impl AgentRunner {
         } else {
             advance_user_turn(parent_user_turn_index)?
         };
-        let (record, model_id, thinking_level) = if let Some(resolved) = resolved {
-            if input.parent_turn_id.is_some() {
-                return Err(AgentRunError::new(
-                    "ephemeral_parent_not_allowed",
-                    "Resolved ephemeral Agent execution cannot use an Agent parent Turn",
-                ));
-            }
-            let mut spec = self
-                .definitions
-                .load_revision(&input.definition_id, resolved.definition_revision)
-                .await
-                .map_err(|error| {
-                    AgentRunError::new("definition_revision_unavailable", error.to_string())
-                })?;
-            spec.budgets.model_turns = spec.budgets.model_turns.min(resolved.limits.max_turns);
-            spec.budgets.total_wall_time =
-                spec.budgets.total_wall_time.min(resolved.limits.total_time);
-            spec.budgets.working_wall_time = spec
-                .budgets
-                .working_wall_time
-                .min(spec.budgets.total_wall_time.mul_f64(0.8));
-            (
-                stravia_runtime_contract::agent::AgentDefinitionRecord {
-                    spec,
-                    spec_hash: String::new(),
-                    config: stravia_runtime_contract::agent::AgentDefinitionConfig::default(),
-                },
-                resolved.model_id,
-                None,
-            )
-        } else if let Some(snapshot) = parent_snapshot {
+        let (record, model_id, thinking_level) = if let Some(snapshot) = parent_snapshot {
             if snapshot.definition_id != input.definition_id {
                 return Err(AgentRunError::new(
                     "parent_turn_definition_mismatch",
@@ -880,70 +816,68 @@ impl AgentRunner {
                         output,
                         usage: total_usage,
                     };
-                    if commit_policy == AgentCommitPolicy::CommitAgentTurn {
-                        // Validators may durably retain evidence. Once pre-commit starts,
-                        // Turn commit owns completion so cancellation cannot orphan that state.
-                        if input.cancellation.is_cancelled() {
-                            return Err(AgentRunError::new("cancelled", "Agent Run cancelled"));
-                        }
-                        // 多轮结果直到 validator 的持久化准备与 Agent Turn 原子提交结束
-                        // 都受原 Vendor 版本保护；这里不保留任何活动 operation lease。
-                        let _vendor_guards =
-                            crate::model_turn::vendor_write_fences(&vendor_publications)
-                                .await
-                                .map_err(|_| {
-                                    AgentRunError::new(
-                                        "cancelled",
-                                        "Vendor result can no longer be published",
-                                    )
-                                })?;
-                        if let Some(validator) = self
-                            .output_validators
-                            .get(&(record.spec.id.clone(), record.spec.revision))
-                        {
-                            validator
-                                .before_commit(
-                                    &AgentOutputValidationContext {
-                                        principal: input.principal.clone(),
-                                        turn_id: turn_id.clone(),
-                                        definition_id: record.spec.id.clone(),
-                                        definition_revision: record.spec.revision,
-                                        completion,
-                                    },
-                                    &transcript,
-                                    &result.output,
-                                )
-                                .await?;
-                        }
-                        let state_checkpoint_id = if let Some(guard) = &atomic_guard {
-                            let checkpoint = uuid::Uuid::new_v4();
-                            guard.checkpoint(checkpoint).await.map_err(|error| AgentRunError::new(
-                                "atomic_state_unavailable", error.to_string(),
-                            ))?;
-                            Some(checkpoint)
-                        } else {
-                            None
-                        };
-                        self.commit_turn(TurnCommitContext {
-                            input: &input,
-                            record: &record,
-                            model_id: &model_id,
-                            thinking_level,
-                            turn_id: &turn_id,
-                            state_checkpoint_id,
-                            context_window_id,
-                            context_window_index,
-                            user_prompt_id: &user_prompt_id,
-                            user_prompt_created_at_ms,
-                            user_turn_index,
-                            client_conversation_id: client_conversation_id.as_deref(),
-                            client_conversation_created_at_ms,
-                            transcript: &transcript,
-                            processed_input_items: output_start,
-                            result: &result,
-                        })
-                        .await?;
+                    // Validators may durably retain evidence. Once pre-commit starts,
+                    // Turn commit owns completion so cancellation cannot orphan that state.
+                    if input.cancellation.is_cancelled() {
+                        return Err(AgentRunError::new("cancelled", "Agent Run cancelled"));
                     }
+                    // 多轮结果直到 validator 的持久化准备与 Agent Turn 原子提交结束
+                    // 都受原 Vendor 版本保护；这里不保留任何活动 operation lease。
+                    let _vendor_guards =
+                        crate::model_turn::vendor_write_fences(&vendor_publications)
+                            .await
+                            .map_err(|_| {
+                                AgentRunError::new(
+                                    "cancelled",
+                                    "Vendor result can no longer be published",
+                                )
+                            })?;
+                    if let Some(validator) = self
+                        .output_validators
+                        .get(&(record.spec.id.clone(), record.spec.revision))
+                    {
+                        validator
+                            .before_commit(
+                                &AgentOutputValidationContext {
+                                    principal: input.principal.clone(),
+                                    turn_id: turn_id.clone(),
+                                    definition_id: record.spec.id.clone(),
+                                    definition_revision: record.spec.revision,
+                                    completion,
+                                },
+                                &transcript,
+                                &result.output,
+                            )
+                            .await?;
+                    }
+                    let state_checkpoint_id = if let Some(guard) = &atomic_guard {
+                        let checkpoint = uuid::Uuid::new_v4();
+                        guard.checkpoint(checkpoint).await.map_err(|error| {
+                            AgentRunError::new("atomic_state_unavailable", error.to_string())
+                        })?;
+                        Some(checkpoint)
+                    } else {
+                        None
+                    };
+                    self.commit_turn(TurnCommitContext {
+                        input: &input,
+                        record: &record,
+                        model_id: &model_id,
+                        thinking_level,
+                        turn_id: &turn_id,
+                        state_checkpoint_id,
+                        context_window_id,
+                        context_window_index,
+                        user_prompt_id: &user_prompt_id,
+                        user_prompt_created_at_ms,
+                        user_turn_index,
+                        client_conversation_id: client_conversation_id.as_deref(),
+                        client_conversation_created_at_ms,
+                        transcript: &transcript,
+                        processed_input_items: output_start,
+                        result: &result,
+                    })
+                    .await?;
                     return Ok(result);
                 }
                 Err(error)

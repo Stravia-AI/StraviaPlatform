@@ -8,12 +8,9 @@ use serde::Serialize;
 use url::{Host, Url};
 
 use crate::address_policy::is_public_ip;
-use crate::OutboundProxyMode;
 use extract::ContentKind;
 
 pub(crate) const DOWNLOAD_BYTE_CAP: usize = 10 * 1024 * 1024;
-const MAX_REDIRECTS: usize = 10;
-const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const LOSSY_DECODE_LIMITATION: &str = "The source encoding could not be decoded reliably; the returned text may contain substitutions. Use :download for the original bytes.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -133,39 +130,9 @@ pub fn convert_read_bytes(
     }
 }
 
-/// Resolve an HTTP redirect chain using per-hop public URL safety checks without reading bodies.
-pub async fn resolve_final_url(value: &str, mode: OutboundProxyMode) -> Result<Url, FetchError> {
-    let backend = RedirectBackend::from_mode(mode)?;
-    let url = policy::validate_url(value).map_err(sanitize_resolution_error)?;
-    let (url, response) = get_redirects(url, &backend, MAX_REDIRECTS, true)
-        .await
-        .map_err(sanitize_resolution_error)?;
-    if !(200..300).contains(&response.status) {
-        return Err(FetchError::unavailable(format!(
-            "HTTP request returned status {}",
-            response.status
-        )));
-    }
-    Ok(url)
-}
-
-fn sanitize_resolution_error(error: FetchError) -> FetchError {
-    let message = match error.message.as_str() {
-        "HTTP redirect omitted Location" => "HTTP redirect omitted Location",
-        "HTTP redirect limit exceeded" => "HTTP redirect limit exceeded",
-        _ if error.code == FetchErrorCode::InvalidUrl => "Redirect URL is not public HTTP(S)",
-        _ => "HTTP redirect resolution failed",
-    };
-    FetchError::new(error.code, message)
-}
-
 type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 trait HttpBackend: Sync {
-    fn pins_origin(&self, _url: &Url) -> bool {
-        true
-    }
-
     fn resolve<'a>(&'a self, url: &'a Url) -> BackendFuture<'a, Result<Vec<IpAddr>, FetchError>>;
 
     fn get<'a>(
@@ -173,14 +140,6 @@ trait HttpBackend: Sync {
         url: &'a Url,
         addresses: &'a [IpAddr],
     ) -> BackendFuture<'a, Result<HttpResponse, FetchError>>;
-
-    fn get_headers<'a>(
-        &'a self,
-        url: &'a Url,
-        addresses: &'a [IpAddr],
-    ) -> BackendFuture<'a, Result<HttpResponse, FetchError>> {
-        self.get(url, addresses)
-    }
 }
 
 struct HttpResponse {
@@ -194,20 +153,11 @@ async fn get_redirects(
     mut url: Url,
     http: &impl HttpBackend,
     redirect_limit: usize,
-    headers_only: bool,
 ) -> Result<(Url, HttpResponse), FetchError> {
     for redirect_count in 0..=redirect_limit {
         policy::validate_parsed_url(&url)?;
-        let addresses = if http.pins_origin(&url) {
-            resolve_public_addresses(&url, http).await?
-        } else {
-            Vec::new()
-        };
-        let response = if headers_only {
-            http.get_headers(&url, &addresses).await?
-        } else {
-            http.get(&url, &addresses).await?
-        };
+        let addresses = resolve_public_addresses(&url, http).await?;
+        let response = http.get(&url, &addresses).await?;
         if !(300..400).contains(&response.status) {
             return Ok((url, response));
         }
@@ -241,72 +191,6 @@ async fn resolve_public_addresses(
         return Err(FetchError::invalid_url(url.as_str()));
     }
     Ok(addresses)
-}
-
-struct RedirectBackend {
-    proxied: Option<(reqwest::Client, NoProxyList)>,
-}
-
-impl RedirectBackend {
-    fn from_mode(mode: OutboundProxyMode) -> Result<Self, FetchError> {
-        match mode {
-            OutboundProxyMode::Direct => Ok(Self { proxied: None }),
-            OutboundProxyMode::Explicit { url, bypass } => {
-                let normalized = normalize_proxy_url(&url)?;
-                let proxy = reqwest::Proxy::all(normalized.as_str())
-                    .map_err(|_| FetchError::unavailable("Invalid outbound proxy configuration"))?;
-                let client = reqwest::Client::builder()
-                    .no_proxy()
-                    .proxy(proxy)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(HTTP_TIMEOUT)
-                    .build()
-                    .map_err(|_| FetchError::unavailable("HTTP client initialization failed"))?;
-                Ok(Self {
-                    proxied: Some((client, NoProxyList::parse(&bypass))),
-                })
-            }
-            OutboundProxyMode::System => {
-                let client = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(HTTP_TIMEOUT)
-                    .build()
-                    .map_err(|_| FetchError::unavailable("HTTP client initialization failed"))?;
-                Ok(Self {
-                    proxied: Some((client, NoProxyList::default())),
-                })
-            }
-        }
-    }
-}
-
-fn normalize_proxy_url(raw: &str) -> Result<Url, FetchError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(FetchError::unavailable(
-            "Invalid outbound proxy configuration",
-        ));
-    }
-    let mut parsed = Url::parse(trimmed)
-        .map_err(|_| FetchError::unavailable("Invalid outbound proxy configuration"))?;
-    match parsed.scheme() {
-        "http" | "https" | "socks5h" => {}
-        "socks5" => {
-            // 与既有出站代理语义一致，socks5 交给代理侧解析域名。
-            let _ = parsed.set_scheme("socks5h");
-        }
-        _ => {
-            return Err(FetchError::unavailable(
-                "Invalid outbound proxy configuration",
-            ));
-        }
-    }
-    if parsed.host_str().is_none() {
-        return Err(FetchError::unavailable(
-            "Invalid outbound proxy configuration",
-        ));
-    }
-    Ok(parsed)
 }
 
 pub(super) async fn resolve_url_ips(url: &Url) -> Result<Vec<IpAddr>, FetchError> {
@@ -363,7 +247,7 @@ pub(super) fn build_pinned_direct_client(
 pub(super) async fn send_verified_get(
     client: &reqwest::Client,
     url: &Url,
-    pinned_addresses: Option<&[IpAddr]>,
+    pinned_addresses: &[IpAddr],
     label: &str,
 ) -> Result<(reqwest::Response, Option<crate::wire::Exchange>), FetchError> {
     let (response, exchange) = crate::wire::send(
@@ -373,171 +257,17 @@ pub(super) async fn send_verified_get(
     )
     .await
     .map_err(|error| FetchError::unavailable(format!("{label} request failed: {error}")))?;
-    if let Some(addresses) = pinned_addresses {
-        let connected = response.remote_addr().ok_or_else(|| {
-            FetchError::unavailable(format!("{label} connection omitted its remote address"))
-        })?;
-        if !is_public_ip(connected.ip())
-            || !addresses.iter().any(|address| *address == connected.ip())
-        {
-            return Err(FetchError::invalid_url(url.as_str()));
-        }
+    let connected = response.remote_addr().ok_or_else(|| {
+        FetchError::unavailable(format!("{label} connection omitted its remote address"))
+    })?;
+    if !is_public_ip(connected.ip())
+        || !pinned_addresses
+            .iter()
+            .any(|address| *address == connected.ip())
+    {
+        return Err(FetchError::invalid_url(url.as_str()));
     }
     Ok((response, exchange))
-}
-
-impl HttpBackend for RedirectBackend {
-    fn pins_origin(&self, url: &Url) -> bool {
-        match &self.proxied {
-            None => true,
-            Some((_, no_proxy)) => url.host_str().is_some_and(|host| no_proxy.contains(host)),
-        }
-    }
-
-    fn resolve<'a>(&'a self, url: &'a Url) -> BackendFuture<'a, Result<Vec<IpAddr>, FetchError>> {
-        Box::pin(resolve_url_ips(url))
-    }
-
-    fn get<'a>(
-        &'a self,
-        url: &'a Url,
-        addresses: &'a [IpAddr],
-    ) -> BackendFuture<'a, Result<HttpResponse, FetchError>> {
-        Box::pin(async move {
-            let pinned = self.pins_origin(url);
-            let client = if pinned {
-                build_pinned_direct_client(url, addresses, HTTP_TIMEOUT, "HTTP")?
-            } else {
-                self.proxied
-                    .as_ref()
-                    .expect("proxied client present when origin is not pinned")
-                    .0
-                    .clone()
-            };
-            let (response, exchange) =
-                send_verified_get(&client, url, pinned.then_some(addresses), "HTTP").await?;
-            if let Some(exchange) = &exchange {
-                exchange.gap("http_redirect_body_not_consumed");
-            }
-            let header = |name: &str| {
-                response
-                    .headers()
-                    .get(name)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned)
-            };
-            Ok(HttpResponse {
-                status: response.status().as_u16(),
-                content_type: header("content-type"),
-                location: header("location"),
-                body: Vec::new(),
-            })
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct NoProxyList {
-    entries: Vec<NoProxyEntry>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum NoProxyEntry {
-    Address(IpAddr),
-    Network { address: IpAddr, prefix: u8 },
-    Domain(String),
-}
-
-impl NoProxyList {
-    fn parse(value: &str) -> Self {
-        Self {
-            entries: value
-                .split(|separator: char| {
-                    separator == ',' || separator == ';' || separator.is_ascii_whitespace()
-                })
-                .map(str::trim)
-                .filter(|entry| !entry.is_empty())
-                .map(|entry| {
-                    parse_ip_network(entry)
-                        .map(|(address, prefix)| NoProxyEntry::Network { address, prefix })
-                        .or_else(|| entry.parse::<IpAddr>().ok().map(NoProxyEntry::Address))
-                        .unwrap_or_else(|| NoProxyEntry::Domain(entry.to_owned()))
-                })
-                .collect(),
-        }
-    }
-
-    fn contains(&self, host: &str) -> bool {
-        let host = host
-            .strip_prefix('[')
-            .and_then(|host| host.strip_suffix(']'))
-            .unwrap_or(host)
-            .trim_end_matches('.');
-        if let Ok(address) = host.parse::<IpAddr>() {
-            return self.entries.iter().any(|entry| match entry {
-                NoProxyEntry::Address(expected) => *expected == address,
-                NoProxyEntry::Network {
-                    address: base,
-                    prefix,
-                } => network_contains(*base, *prefix, address),
-                NoProxyEntry::Domain(domain) => domain == "*",
-            });
-        }
-        self.entries.iter().any(|entry| match entry {
-            NoProxyEntry::Domain(domain) => domain_matches(domain, host),
-            NoProxyEntry::Address(_) | NoProxyEntry::Network { .. } => false,
-        })
-    }
-}
-
-fn parse_ip_network(value: &str) -> Option<(IpAddr, u8)> {
-    let (address, prefix) = value.split_once('/')?;
-    let address = address.parse::<IpAddr>().ok()?;
-    if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let prefix = prefix.parse::<u8>().ok()?;
-    let bits = match address {
-        IpAddr::V4(_) => 32,
-        IpAddr::V6(_) => 128,
-    };
-    (prefix <= bits).then_some((address, prefix))
-}
-
-fn network_contains(base: IpAddr, prefix: u8, address: IpAddr) -> bool {
-    match (base, address) {
-        (IpAddr::V4(base), IpAddr::V4(address)) => {
-            prefix == 0 || u32::from(base) >> (32 - prefix) == u32::from(address) >> (32 - prefix)
-        }
-        (IpAddr::V6(base), IpAddr::V6(address)) => {
-            prefix == 0
-                || u128::from(base) >> (128 - prefix) == u128::from(address) >> (128 - prefix)
-        }
-        _ => false,
-    }
-}
-
-fn domain_matches(entry: &str, domain: &str) -> bool {
-    if entry == "*" || entry.eq_ignore_ascii_case(domain) {
-        return true;
-    }
-    if entry
-        .strip_prefix('.')
-        .is_some_and(|root| root.eq_ignore_ascii_case(domain))
-    {
-        return true;
-    }
-    if domain.len() <= entry.len()
-        || !domain
-            .get(domain.len().saturating_sub(entry.len())..)
-            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(entry))
-    {
-        return false;
-    }
-    if entry.starts_with('.') {
-        return true;
-    }
-    domain.as_bytes().get(domain.len() - entry.len() - 1) == Some(&b'.')
 }
 
 #[cfg(test)]
@@ -601,93 +331,6 @@ mod tests {
                     .ok_or_else(|| FetchError::unavailable("stub response exhausted"))
             })
         }
-    }
-
-    #[tokio::test]
-    async fn headers_only_resolution_follows_relative_multihop_and_rejects_unsafe_targets() {
-        let backend = StubBackend::default();
-        let response = |status, location: Option<&str>| HttpResponse {
-            status,
-            content_type: None,
-            location: location.map(str::to_owned),
-            body: Vec::new(),
-        };
-        *backend.responses.lock() = VecDeque::from([
-            response(302, Some("/next")),
-            response(301, Some("https://publisher.example/final")),
-            response(200, None),
-        ]);
-        let (url, _) = get_redirects(
-            Url::parse("https://example.com/start").unwrap(),
-            &backend,
-            MAX_REDIRECTS,
-            true,
-        )
-        .await
-        .unwrap();
-        assert_eq!(url.as_str(), "https://publisher.example/final");
-        assert_eq!(
-            *backend.requested_urls.lock(),
-            [
-                "https://example.com/start",
-                "https://example.com/next",
-                "https://publisher.example/final"
-            ]
-        );
-
-        let backend = StubBackend::default();
-        *backend.responses.lock() =
-            VecDeque::from([response(302, Some("http://10.0.0.1/private?secret=value"))]);
-        let error = get_redirects(
-            Url::parse("https://example.com/start").unwrap(),
-            &backend,
-            MAX_REDIRECTS,
-            true,
-        )
-        .await
-        .err()
-        .unwrap();
-        assert_eq!(error.code(), FetchErrorCode::InvalidUrl);
-        assert_eq!(backend.requests.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn headers_only_resolution_fails_on_missing_location_and_redirect_loop() {
-        let backend = StubBackend::default();
-        let redirect = || HttpResponse {
-            status: 302,
-            content_type: None,
-            location: Some("/loop".into()),
-            body: Vec::new(),
-        };
-        *backend.responses.lock() = (0..=MAX_REDIRECTS).map(|_| redirect()).collect();
-        let error = get_redirects(
-            Url::parse("https://example.com/loop").unwrap(),
-            &backend,
-            MAX_REDIRECTS,
-            true,
-        )
-        .await
-        .err()
-        .unwrap();
-        assert_eq!(error.to_string(), "HTTP redirect limit exceeded");
-        assert_eq!(backend.requests.load(Ordering::Relaxed), MAX_REDIRECTS + 1);
-
-        let backend = StubBackend::default();
-        *backend.responses.lock() = VecDeque::from([HttpResponse {
-            location: None,
-            ..redirect()
-        }]);
-        let error = get_redirects(
-            Url::parse("https://example.com/").unwrap(),
-            &backend,
-            MAX_REDIRECTS,
-            true,
-        )
-        .await
-        .err()
-        .unwrap();
-        assert_eq!(error.to_string(), "HTTP redirect omitted Location");
     }
 
     #[test]

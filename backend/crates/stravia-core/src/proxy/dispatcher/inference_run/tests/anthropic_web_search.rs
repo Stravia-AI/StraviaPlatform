@@ -3,171 +3,96 @@ use axum::Json;
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
 
-struct FixedSearchWebAdapter {
-    id: String,
-    url: String,
-    title: String,
-}
-
-#[async_trait]
-impl stravia_web_access::WebProviderAdapter for FixedSearchWebAdapter {
-    fn provider_id(&self) -> &str {
-        &self.id
-    }
-
-    fn supports_search(&self) -> bool {
-        true
-    }
-
-    fn supports_fetch(&self) -> bool {
-        true
-    }
-
-    async fn search(
-        &self,
-        request: &stravia_web_access::SearchRequest,
-    ) -> Result<
-        stravia_web_access::AdapterSuccess<stravia_web_access::SearchResponse>,
-        stravia_web_access::ProviderFailure,
-    > {
-        Ok(stravia_web_access::AdapterSuccess::new(
-            stravia_web_access::SearchResponse {
-                mode: stravia_web_access::SearchMode::Index,
-                query: request.query.clone(),
-                results: vec![stravia_web_access::SearchResult {
-                    url: self.url.clone(),
-                    title: Some(self.title.clone()),
-                    snippet: Some("Stravia v0.7.9 release summary.".into()),
-                }],
-                answer: None,
-                citations: None,
-            },
-            None,
-        ))
-    }
-
-    async fn fetch(
-        &self,
-        request: &stravia_web_access::FetchRequest,
-    ) -> Result<
-        stravia_web_access::AdapterSuccess<Vec<stravia_web_access::FetchResult>>,
-        stravia_web_access::ProviderFailure,
-    > {
-        Ok(stravia_web_access::AdapterSuccess::new(
-            request
-                .urls
-                .iter()
-                .map(|url| stravia_web_access::FetchResult {
-                    url: url.clone(),
-                    status: stravia_web_access::FetchStatus::Success,
-                    title: Some(self.title.clone()),
-                    content: Some("Stravia v0.7.9 release summary.".into()),
-                    format: Some("markdown".into()),
-                    truncated: false,
-                    limitations: Vec::new(),
-                    error: None,
-                })
-                .collect(),
-            None,
-        ))
-    }
-}
-
-/// Local Web Search research model: round 0 calls `StraviaRead` (`stravia://search`),
-/// round 1 extracts the current `stravia://turns/<id>` prefix from the prompt and returns
-/// a valid `SearchReport` JSON referencing the verified stub URL.
-async fn serve_local_search_model(url: String, title: String) -> String {
+/// External Web Search upstream stub speaking the DeepSeek Responses SSE search contract.
+async fn serve_external_search_upstream(url: String, title: String) -> String {
     #[derive(Clone)]
-    struct ResearchState {
+    struct SearchUpstreamState {
         url: String,
         title: String,
     }
 
-    fn extract_turn_path(body: &Value) -> String {
-        let messages = body["messages"].as_array().expect("messages array");
-        let user = messages
-            .iter()
-            .find(|m| m["role"] == "user")
-            .expect("local search user envelope");
-        let text = match &user["content"] {
-            Value::String(s) => s.as_str(),
-            Value::Array(blocks) => blocks
-                .iter()
-                .find_map(|b| b.get("text").and_then(Value::as_str))
-                .expect("user text block"),
-            other => panic!("unexpected user content: {other}"),
-        };
-        let envelope: Value = serde_json::from_str(text).expect("envelope JSON");
-        envelope["path"]
-            .as_str()
-            .expect("envelope path")
-            .to_owned()
+    async fn handle_models() -> impl IntoResponse {
+        Json(json!({
+            "data": [{"id": "deepseek-flash"}]
+        }))
     }
 
-    async fn handle(State(state): State<ResearchState>, Json(body): Json<Value>) -> impl IntoResponse {
-        let has_tool_result = body["messages"]
-            .as_array()
-            .is_some_and(|msgs| msgs.iter().any(|m| m["role"] == "tool"));
-        let response = if !has_tool_result {
-            let search_tool_name = body["tools"]
-                .as_array()
-                .and_then(|tools| tools.first())
-                .and_then(|tool| tool["function"]["name"].as_str())
-                .expect("local search agent tool spec")
-                .to_owned();
-            let mut resp = openai_response("");
-            resp["choices"][0]["message"]["tool_calls"] = json!([{
-                "id": "research_search_1",
-                "type": "function",
-                "function": {
-                    "name": search_tool_name,
-                    "arguments": json!({
-                        "path": "stravia://search",
-                        "body": {"question": "stravia latest release"}
-                    })
-                    .to_string()
+    async fn handle_responses(State(state): State<SearchUpstreamState>) -> impl IntoResponse {
+        let source = json!({
+            "type": "url",
+            "url": state.url,
+            "title": state.title,
+            "snippet": "Stravia v0.7.9 release summary."
+        });
+        let search_call = json!({
+            "type": "web_search_call",
+            "id": "srvtoolu_s_00",
+            "status": "completed",
+            "kind": "search",
+            "action": {
+                "type": "search",
+                "queries": ["stravia latest release"],
+                "sources": [source]
+            }
+        });
+        let item_done = json!({
+            "type": "response.output_item.done",
+            "item": search_call
+        });
+        let completed = json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [
+                    search_call,
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{
+                            "type": "output_text",
+                            "text": "Stravia v0.7.9 is released.",
+                            "annotations": [{
+                                "type": "url_citation",
+                                "url": state.url,
+                                "title": state.title,
+                                "start_index": 0,
+                                "end_index": 27
+                            }]
+                        }]
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 120,
+                    "output_tokens": 25,
+                    "total_tokens": 145,
+                    "server_tool_use": {
+                        "tool_search": 1,
+                        "tool_fetch": 0,
+                        "tool_image_search": 0
+                    }
                 }
-            }]);
-            resp["choices"][0]["finish_reason"] = json!("tool_calls");
-            resp
-        } else {
-            let turn_path = extract_turn_path(&body);
-            let source_path = format!("{turn_path}/sources/1");
-            let report = json!({
-                "answer": format!("Stravia v0.7.9 is released [{source_path}]."),
-                "sources": [{
-                    "path": source_path,
-                    "url": state.url,
-                    "title": state.title
-                }],
-                "limitations": []
-            });
-            openai_response(&report.to_string())
-        };
-        if body["stream"].as_bool().unwrap_or(false) {
-            (
-                [(header::CONTENT_TYPE, "text/event-stream")],
-                openai_chat_response_as_sse(response),
-            )
-                .into_response()
-        } else {
-            Json(response).into_response()
-        }
+            }
+        });
+        let sse = format!(
+            "event: response.output_item.done\ndata: {item_done}\n\nevent: response.completed\ndata: {completed}\n\n"
+        );
+        ([(header::CONTENT_TYPE, "text/event-stream")], sse)
     }
 
     let app = Router::new()
-        .route("/v1/chat/completions", axum::routing::post(handle))
-        .with_state(ResearchState { url, title });
+        .route("/models", axum::routing::get(handle_models))
+        .route("/responses", axum::routing::post(handle_responses))
+        .with_state(SearchUpstreamState { url, title });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind local search model");
-    let address = listener.local_addr().expect("local search model addr");
+        .expect("bind external search upstream");
+    let address = listener.local_addr().expect("external search upstream addr");
     tokio::spawn(async move {
         axum::serve(listener, app)
             .await
-            .expect("serve local search model");
+            .expect("serve external search upstream");
     });
-    format!("http://{address}/v1")
+    format!("http://{address}")
 }
 
 fn anthropic_sse_from_blocks(id: &str, content: &[Value], stop_reason: &str) -> String {
@@ -253,46 +178,66 @@ async fn setup_web_search_gateway(
     stub_url: &str,
     stub_title: &str,
 ) -> (Gateway, tempfile::TempDir) {
-    let factory = Arc::new(crate::test_support::StubWebProviderFactory::new(
-        "test-web", true, true,
-    ));
     let data_dir = tempfile::tempdir().expect("temp data dir");
     let gateway = crate::GatewayBuilder::new(crate::config::GatewayConfig {
         data_dir: data_dir.path().to_path_buf(),
         ..Default::default()
     })
-    .web_provider_factory(factory.clone())
     .build()
     .await
     .expect("Gateway");
     let admin = gateway.admin();
-    let source = admin
-        .create_web_provider(crate::db::models::CreateWebProvider {
-            name: "Stub Search".into(),
-            kind: "test-web".into(),
-            api_key: Some("unused-key".into()),
+    let search_base_url =
+        serve_external_search_upstream(stub_url.to_owned(), stub_title.to_owned()).await;
+    let search_provider = admin
+        .create_provider(CreateProvider {
+            name: Some("DeepSeek External Search".into()),
+            source: ProviderSourceInput::Custom {
+                vendor: "deepseek".into(),
+                channel: "default".into(),
+                protocol: Some("openai-compatible".into()),
+                base_url: search_base_url.clone(),
+                models_source: Some(format!("{search_base_url}/models")),
+                static_models: None,
+            },
+            credential: ProviderCredentialInput::ApiKey {
+                value: "test-deepseek-search-key".into(),
+            },
+            vendor_options: Default::default(),
             proxy_mode: "none".into(),
-            config: None,
         })
         .await
-        .expect("create web provider");
-    factory.set_adapter(
-        source.id.clone(),
-        Arc::new(FixedSearchWebAdapter {
-            id: source.id.clone(),
-            url: stub_url.to_owned(),
-            title: stub_title.to_owned(),
-        }),
+        .expect("create external search provider");
+    let sync = admin
+        .sync_provider_models(&search_provider.id)
+        .await
+        .expect("sync external search models");
+    assert_eq!(
+        sync.outcome,
+        crate::provider_models::ModelChangeOutcome::Success
     );
-    admin
-        .update_web_access_settings(crate::db::models::WebAccessSettings {
-            search_provider_ids: vec![source.id.clone()],
-            fetch_provider_ids: vec![source.id],
+    let search_route = admin
+        .create_model(CreateRoute {
+            purpose: crate::db::models::RoutePurpose::WebSearch,
+            model_id: "external-search-route".into(),
+            display_name: None,
+            balance: None,
+            targets: vec![CreateTarget {
+                provider_id: search_provider.id,
+                model: "deepseek-flash".into(),
+                enabled: true,
+                priority: Some(0),
+                first_token_timeout_ms: None,
+                target_retry_budget: Some(0),
+                target_cooldown_ms: Some(0),
+                config_mode: None,
+                thinking_level_map: Vec::new(),
+            }],
+            default_thinking_level: None,
+            billing: None,
         })
         .await
-        .expect("configure web access");
-    let search_url = serve_local_search_model(stub_url.to_owned(), stub_title.to_owned()).await;
-    let search_model = configure_route_with_id(&gateway, "local-search-model", &[search_url]).await;
+        .expect("create external search route");
     let search_config = admin
         .get_web_search_config()
         .await
@@ -300,10 +245,10 @@ async fn setup_web_search_gateway(
     admin
         .update_web_search_config(stravia_web_search::WebSearchConfig {
             enabled: true,
-            backend: Some(stravia_web_search::WebSearchBackendDraft::Local {
-                model_id: Some(search_model),
+            backend: Some(stravia_web_search::WebSearchBackendDraft::External {
+                route_id: Some(search_route.model_id.into()),
             }),
-            ..search_config.config
+            ..search_config
         })
         .await
         .expect("enable web search");

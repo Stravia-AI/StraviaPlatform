@@ -267,11 +267,9 @@ impl RouteModule<'_> {
                 .admin()
                 .get_web_search_config()
                 .await?
-                .config
                 .backend
-                .and_then(|backend| match backend {
-                    stravia_web_search::WebSearchBackendDraft::External { route_id } => route_id,
-                    _ => None,
+                .and_then(|stravia_web_search::WebSearchBackendDraft::External { route_id }| {
+                    route_id
                 });
             (image, search)
         } else {

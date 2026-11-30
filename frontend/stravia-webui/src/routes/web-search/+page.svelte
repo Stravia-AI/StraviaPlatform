@@ -1,155 +1,131 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import RequestFailure from '#lib/components/request-failure.svelte'
+import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import { toast } from 'svelte-sonner'
 
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import type { WebSearchBackend, WebSearchConfig, WebSearchConfigView } from '#lib/types.js'
-import InlineSettingInput from '#lib/components/inline-setting-input.svelte'
+import { effectiveModelDisplayName, logicalModelOption, sortLogicalModels } from '#lib/logical-model.js'
+import type { ExternalSearchRoute, WebSearchBackend, WebSearchConfig } from '#lib/types.js'
 import PageHeader from '#lib/components/page-header.svelte'
+import RequestFailure from '#lib/components/request-failure.svelte'
+import SearchCombobox from '#lib/components/search-combobox.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
-import SettingsSection from '#lib/components/settings/settings-section.svelte'
-import WebAccessConfiguration from '#lib/components/web-access-configuration.svelte'
-import WebSearchBindingEditor from '#lib/components/web-search-binding-editor.svelte'
-import { Button, buttonVariants } from '#lib/components/ui/button/index.js'
+import SettingsSheet from '#lib/components/settings/settings-sheet.svelte'
+import StatusIndicator from '#lib/components/status-indicator.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
-import * as Collapsible from '#lib/components/ui/collapsible/index.js'
+import { Button } from '#lib/components/ui/button/index.js'
+import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 
 const queryClient = useQueryClient()
 const configQuery = createQuery(() => ({ queryKey: ['web-search-config'], queryFn: admin.webSearch.config.get }))
-const eligibleModelsQuery = createQuery(() => ({
-  queryKey: ['web-search-eligible-models'],
-  queryFn: admin.webSearch.eligibleModels,
-}))
 const externalRoutesQuery = createQuery(() => ({
   queryKey: ['web-search-external-routes'],
   queryFn: admin.webSearch.externalRoutes,
 }))
 
-// 仅已保存的 Local 绑定显示来源与预算；尚未配置时默认使用外部 Route。
-const usesLocal = $derived(configQuery.data?.backend?.kind === 'local')
-
-const sourceSettingsQuery = createQuery(() => ({
-  queryKey: ['web-access-settings'],
-  queryFn: admin.webAccess.settings.get,
-  enabled: usesLocal,
-}))
-const sourceProvidersQuery = createQuery(() => ({
-  queryKey: ['web-providers'],
-  queryFn: admin.webAccess.providers.list,
-  enabled: usesLocal,
-}))
-
+// 保存中的选择先显示；请求结束后回到服务器确认值（成功即新值，失败即旧值）。
+let pendingRoute = $state<string | null | undefined>(undefined)
 let toggleSaving = $state(false)
 let toggleError = $state('')
-// 任一完整配置写入进行中：总开关、预算行与绑定 Sheet 串行，避免用同一 revision 并发提交。
-let writing = $state(false)
-let editorOpen = $state(false)
-let advancedOpen = $state(false)
+let routeSaving = $state(false)
+let routeError = $state('')
+let clearOpen = $state(false)
+let clearSaving = $state(false)
+let clearError = $state('')
 
+// 任一完整配置写入进行中：总开关、路由选择与解除绑定 Sheet 串行，避免用同一 revision 并发提交。
+const writing = $derived(toggleSaving || routeSaving || clearSaving)
 const config = $derived(configQuery.data)
-const limits = $derived(config?.limits)
-const eligibleModels = $derived(eligibleModelsQuery.data ?? [])
+const routesPending = $derived(externalRoutesQuery.isPending)
+const routesError = $derived(externalRoutesQuery.isError)
+const routesReady = $derived(externalRoutesQuery.isSuccess)
 const externalRoutes = $derived(externalRoutesQuery.data ?? [])
-const backend = $derived(config?.backend)
+const boundRouteId = $derived(config?.backend?.route_id ?? null)
+const routeDraft = $derived(pendingRoute === undefined ? boundRouteId : pendingRoute)
 
-const methodLabel = $derived(usesLocal ? m.web_search_use_stravia_model() : m.web_search_use_external_route())
-// 已保存的目标名称；不可用或已移除的历史值仍以原始标识呈现。
-const bindingTarget = $derived.by(() => {
-  if (backend?.kind !== 'local') {
-    if (!backend?.route_id) return m.web_search_not_selected()
-    return externalRoutes.find((route) => route.model_id === backend.route_id)?.display_name ?? backend.route_id
-  }
-  if (!backend?.model_id) return m.web_search_not_selected()
-  return eligibleModels.find((model) => model.id === backend.model_id)?.display_name ?? backend.model_id
+const availableRoutes = $derived.by(() => {
+  // 在提前返回前订阅查询状态与数据，避免未绑定路由时漏掉后续更新。
+  const pending = routesPending
+  const errored = routesError
+  const ready = routesReady
+  const routes = externalRoutes
+  if (pending || errored || !ready) return []
+  return routes.filter((route) => route.available)
 })
 
-// 读取失败与缺少前置条件是两种状态：失败给重试，缺失给补齐动作。
-const bindingIssue = $derived.by((): 'loading' | 'unavailable' | 'missing' | undefined => {
-  if (!backend) return 'missing'
-  if (backend.kind === 'local') {
-    if (eligibleModelsQuery.isError) return 'unavailable'
-    if (eligibleModelsQuery.isPending) return 'loading'
-    return eligibleModels.some((model) => model.id === backend.model_id) ? undefined : 'missing'
-  }
-  if (externalRoutesQuery.isError) return 'unavailable'
-  if (externalRoutesQuery.isPending) return 'loading'
-  return externalRoutes.some((route) => route.model_id === backend.route_id && route.available) ? undefined : 'missing'
+const boundRoute = $derived.by(() => {
+  const pending = routesPending
+  const errored = routesError
+  const ready = routesReady
+  const routes = externalRoutes
+  if (!boundRouteId || pending || errored || !ready) return undefined
+  return routes.find((route) => route.model_id === boundRouteId)
 })
-const savedBindingReady = $derived(bindingIssue === undefined)
 
-// Availability comes from server provider metadata; core validates activation.
-const savedSourceIssue = $derived.by(() => {
-  if (configQuery.data?.backend?.kind !== 'local') return undefined
-  // 在提前返回前订阅全部依赖，避免某项加载失败时其余查询停留在旧快照。
-  const settingsStatus = sourceSettingsQuery.status
-  const providersStatus = sourceProvidersQuery.status
-  const settings = sourceSettingsQuery.data
-  const providers = sourceProvidersQuery.data ?? []
-  if (settingsStatus === 'error' || providersStatus === 'error') return 'unavailable'
-  if (settingsStatus === 'pending' || providersStatus === 'pending') return 'loading'
-  const hasSource = (capability: 'search' | 'fetch', ids: string[]) =>
-    providers.some(
-      (provider) => ids.includes(provider.id) && provider.available && provider.capabilities?.[capability] === true,
-    )
-  if (
-    settings &&
-    hasSource('search', settings.search_provider_ids) &&
-    hasSource('fetch', settings.fetch_provider_ids)
-  ) {
-    return undefined
-  }
-  return 'missing'
+const boundRouteUnavailable = $derived.by(() => {
+  const pending = routesPending
+  const errored = routesError
+  const ready = routesReady
+  const routes = externalRoutes
+  if (!boundRouteId || pending || errored || !ready) return false
+  return !routes.some((route) => route.model_id === boundRouteId && route.available)
 })
-const canEnable = $derived(savedBindingReady && !savedSourceIssue)
 
-// 已保存的预算超出支持范围时展开高级选项，让行内错误可见。
-$effect(() => {
-  if (config && limits && usesLocal) {
-    const turnsOk = config.max_turns >= limits.min_turns && config.max_turns <= limits.max_turns
-    const timeOk =
-      config.total_time_seconds >= limits.min_total_time_seconds &&
-      config.total_time_seconds <= limits.max_total_time_seconds
-    if (!turnsOk || !timeOk) advancedOpen = true
-  }
+const canEnable = $derived.by(() => {
+  const pending = routesPending
+  const errored = routesError
+  const ready = routesReady
+  const routes = externalRoutes
+  if (!boundRouteId || pending || errored || !ready) return false
+  return routes.some((route) => route.model_id === boundRouteId && route.available)
 })
+
+// 已保存但不再可用的 Route 仍可识别，但不能被新选；已移除的历史值补成禁用占位项。
+const displayedRoutes = $derived.by((): ExternalSearchRoute[] => {
+  const routes = sortLogicalModels(externalRoutes)
+  const selectedId = routeDraft
+  if (!selectedId || routes.some((route) => route.model_id === selectedId)) return routes
+  return [...routes, { id: selectedId, model_id: selectedId, display_name: selectedId, available: false }]
+})
+
+const routeOptions = $derived(
+  displayedRoutes.map((route) => ({
+    ...logicalModelOption({ id: route.model_id, model_id: route.model_id, display_name: route.display_name }),
+    disabled: !route.available,
+  })),
+)
+
+const clearSummary = $derived(boundRoute ? effectiveModelDisplayName(boundRoute) : (boundRouteId ?? ''))
 
 interface ConfigPatch {
   enabled?: boolean
   backend?: WebSearchBackend
-  max_turns?: number
-  total_time_seconds?: number
 }
 
 /**
  * 完整配置写入：始终以提交瞬间已确认的配置为底，只覆盖本次要改的字段。
- * 因此不会携带 Sheet 或另一行的草稿，也不会用旧快照覆盖其他表面刚确认的值；
- * 失败（含 revision 冲突）时重新读取确认值，调用方保留各自的输入。
+ * 失败（含 revision 冲突）时先刷新服务器确认值，再把错误交回调用方处理。
  */
-async function writeConfig(patch: ConfigPatch): Promise<WebSearchConfigView> {
+async function writeConfig(patch: ConfigPatch): Promise<WebSearchConfig> {
   const current = configQuery.data
   if (!current) throw new Error(m.web_search_settings_not_loaded())
-  writing = true
   try {
     const input: WebSearchConfig = {
       revision: current.revision,
       enabled: patch.enabled ?? current.enabled,
       backend: patch.backend ?? current.backend,
-      max_turns: patch.max_turns ?? current.max_turns,
-      total_time_seconds: patch.total_time_seconds ?? current.total_time_seconds,
       updated_at: current.updated_at,
     }
     const saved = await admin.webSearch.config.update(input)
     queryClient.setQueryData(['web-search-config'], saved)
     return saved
   } catch (error) {
-    void queryClient.invalidateQueries({ queryKey: ['web-search-config'] })
+    await queryClient.invalidateQueries({ queryKey: ['web-search-config'] }).catch(() => undefined)
     throw error
-  } finally {
-    writing = false
   }
 }
 
@@ -167,28 +143,63 @@ async function toggleEnabled(enabled: boolean): Promise<void> {
   }
 }
 
-async function saveBinding(next: WebSearchBackend): Promise<void> {
-  await writeConfig({ backend: next, ...(next.kind === 'external' && !next.route_id ? { enabled: false } : {}) })
-  await Promise.all([
-    queryClient.invalidateQueries({ queryKey: ['models'] }),
-    queryClient.invalidateQueries({ queryKey: ['web-search-external-routes'] }),
-  ])
+async function persistRoute(routeId: string): Promise<void> {
+  const current = configQuery.data
+  if (!current || writing) return
+  pendingRoute = routeId
+  routeSaving = true
+  routeError = ''
+  try {
+    await writeConfig({ backend: { kind: 'external', route_id: routeId } })
+    pendingRoute = undefined
+    toggleError = ''
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['models'] }),
+      queryClient.invalidateQueries({ queryKey: ['web-search-external-routes'] }),
+    ])
+  } catch (error) {
+    // 即时保存失败：选择回到服务器确认值，错误留在当前位置以便重试。
+    pendingRoute = undefined
+    routeError = localizeBackendErrorMessage(error)
+  } finally {
+    routeSaving = false
+  }
 }
 
-async function saveMaxTurns(next: string): Promise<string> {
-  return String((await writeConfig({ max_turns: Number(next) })).max_turns)
+function chooseRoute(value: string): void {
+  if (writing || !value) return
+  const route = externalRoutes.find((item) => item.model_id === value)
+  if (!route?.available) return
+  if (value === routeDraft && !routeError) return
+  void persistRoute(value)
 }
 
-async function saveTotalSeconds(next: string): Promise<string> {
-  return String((await writeConfig({ total_time_seconds: Number(next) })).total_time_seconds)
+function openClear(): void {
+  if (writing || !boundRouteId) return
+  clearError = ''
+  clearOpen = true
 }
 
-function rangeValidator(min: number, max: number): (draft: string) => string | null {
-  return (draft) => {
-    const value = Number(draft)
-    return draft.trim() !== '' && Number.isInteger(value) && value >= min && value <= max
-      ? null
-      : m.web_search_choose_supported_limits()
+async function unlinkRoute(): Promise<void> {
+  if (writing || !boundRouteId) return
+  clearSaving = true
+  clearError = ''
+  try {
+    // 解除绑定同时关闭功能，显式确认后才生效。
+    await writeConfig({ enabled: false, backend: { kind: 'external', route_id: null } })
+    pendingRoute = undefined
+    routeError = ''
+    toggleError = ''
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['models'] }),
+      queryClient.invalidateQueries({ queryKey: ['web-search-external-routes'] }),
+    ])
+    clearOpen = false
+    toast.success(m.web_search_settings_saved())
+  } catch (error) {
+    clearError = localizeBackendErrorMessage(error)
+  } finally {
+    clearSaving = false
   }
 }
 </script>
@@ -206,149 +217,111 @@ function rangeValidator(min: number, max: number): (draft: string) => string | n
       retrying={configQuery.isFetching} />
   {/if}
   {#if configQuery.isPending}
-    <p class="text-sm text-muted-foreground" role="status">{m.common_settings_loading()}</p>
+    <div class="flex flex-col gap-4" aria-label={m.common_settings_loading()} aria-busy="true">
+      <Skeleton class="h-12" />
+      <Skeleton class="h-12" />
+    </div>
   {/if}
   {#if config}
-    <div class="flex flex-col gap-8">
-      <div class="flex flex-col gap-3">
-        <SettingRow title={m.web_search_enable()} layout="inline">
-          {#snippet children({ titleId })}
-            {#if toggleSaving}<Spinner aria-hidden="true" />{/if}
-            <Switch
-              bind:checked={() => configQuery.data?.enabled ?? false, (value: boolean) => void toggleEnabled(value)}
-              disabled={writing || (!(configQuery.data?.enabled ?? false) && !canEnable)}
-              aria-busy={toggleSaving}
-              aria-labelledby={titleId} />
-          {/snippet}
-        </SettingRow>
-        {#if toggleError}
-          <Alert.Root variant="destructive"><Alert.Description>{toggleError}</Alert.Description></Alert.Root>
-        {/if}
-        {#if bindingIssue === 'unavailable'}
-          <RequestFailure
-            title={backend?.kind === 'external'
-              ? m.web_search_external_routes_not_loaded()
-              : m.web_search_settings_not_loaded()}
-            message={localizeBackendErrorMessage(
-              backend?.kind === 'external' ? externalRoutesQuery.error : eligibleModelsQuery.error,
-            )}
-            retry={() => (backend?.kind === 'external' ? externalRoutesQuery.refetch() : eligibleModelsQuery.refetch())}
-            retrying={backend?.kind === 'external' ? externalRoutesQuery.isFetching : eligibleModelsQuery.isFetching} />
-        {:else if bindingIssue === 'missing'}
-          <Alert.Root variant="warning" role="status">
-            <Alert.Description>
-              {m.web_search_enable_prerequisite()}
-              <Button variant="link" size="sm" disabled={writing} onclick={() => (editorOpen = true)}>
-                {m.web_search_edit_method()}
-              </Button>
-            </Alert.Description>
-          </Alert.Root>
-        {/if}
-        {#if savedSourceIssue}
-          <Alert.Root variant="warning" role="status">
-            <Alert.Description>
-              {savedSourceIssue === 'loading'
-                ? m.common_settings_loading()
-                : savedSourceIssue === 'unavailable'
-                  ? m.web_search_sources_unavailable()
-                  : m.web_search_sources_required()}
-              <Button
-                variant="link"
-                size="sm"
-                onclick={() => document.getElementById('web-search-sources')?.scrollIntoView({ block: 'start' })}>
-                {m.web_search_configure_sources()}
-              </Button>
-            </Alert.Description>
-          </Alert.Root>
-        {/if}
-      </div>
-
-      <SettingsSection id="web-search-method" title={m.web_search_method_title()}>
-        {#snippet action()}
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={writing}
-            aria-label={m.web_search_edit_method()}
-            onclick={() => (editorOpen = true)}>
-            {m.common_edit()}
-          </Button>
+    {@const savedConfig = config}
+    <div>
+      <SettingRow
+        title={m.web_search_enable()}
+        hint={m.web_search_enable_help()}
+        description={!savedConfig.enabled && !canEnable && routesReady ? m.web_search_enable_prerequisite() : undefined}
+        layout="inline">
+        {#snippet children({ titleId, descriptionId })}
+          {#if toggleSaving}<Spinner aria-label={m.web_search_saving_enabled_state()} />{/if}
+          <Switch
+            bind:checked={() => savedConfig.enabled, (value: boolean) => void toggleEnabled(value)}
+            disabled={writing || (!savedConfig.enabled && !canEnable)}
+            aria-busy={toggleSaving}
+            aria-labelledby={titleId}
+            aria-describedby={descriptionId} />
         {/snippet}
-        <SettingRow title={m.web_search_method()} value={methodLabel} />
-        <SettingRow
-          title={usesLocal ? m.web_search_model_used() : m.web_search_external_route()}
-          value={bindingTarget} />
-        {#if usesLocal}
-          <Collapsible.Root bind:open={advancedOpen} class="flex flex-col border-t border-border/60">
-            <div class="px-4 py-2">
-              <Collapsible.Trigger class={buttonVariants({ variant: 'ghost', size: 'sm', class: '-ms-2.5' })}>
-                {m.common_advanced()}
-              </Collapsible.Trigger>
-            </div>
-            <Collapsible.Content>
-              <SettingsSection id="web-search-advanced-fields" title={m.web_search_limits_title()}>
-                {#if limits}
-                  <SettingRow
-                    title={m.web_search_maximum_steps()}
-                    labelFor="search-max-turns"
-                    controlSize="number"
-                    hint="{m.web_search_limits_help()} {m.web_search_range_hint({
-                      min: limits.min_turns,
-                      max: limits.max_turns,
-                    })}">
-                    {#snippet children({ titleId })}
-                      <InlineSettingInput
-                        id="search-max-turns"
-                        labelledby={titleId}
-                        type="number"
-                        inputmode="numeric"
-                        min={limits.min_turns}
-                        max={limits.max_turns}
-                        disabled={writing}
-                        value={String(config.max_turns)}
-                        validate={rangeValidator(limits.min_turns, limits.max_turns)}
-                        onSave={saveMaxTurns} />
-                    {/snippet}
-                  </SettingRow>
-                  <SettingRow
-                    title={m.web_search_time_limit_seconds()}
-                    labelFor="search-total-seconds"
-                    hint="{m.web_search_limits_help()} {m.web_search_range_hint({
-                      min: limits.min_total_time_seconds,
-                      max: limits.max_total_time_seconds,
-                    })}">
-                    {#snippet children({ titleId })}
-                      <InlineSettingInput
-                        id="search-total-seconds"
-                        labelledby={titleId}
-                        type="number"
-                        inputmode="numeric"
-                        min={limits.min_total_time_seconds}
-                        max={limits.max_total_time_seconds}
-                        suffix={m.web_search_seconds_unit()}
-                        disabled={writing}
-                        value={String(config.total_time_seconds)}
-                        validate={rangeValidator(limits.min_total_time_seconds, limits.max_total_time_seconds)}
-                        onSave={saveTotalSeconds} />
-                    {/snippet}
-                  </SettingRow>
-                {/if}
-              </SettingsSection>
-            </Collapsible.Content>
-          </Collapsible.Root>
-        {/if}
-      </SettingsSection>
+      </SettingRow>
+      {#if toggleError}
+        <Alert.Root variant="destructive" class="my-3">
+          <Alert.Description>{toggleError}</Alert.Description>
+        </Alert.Root>
+      {/if}
 
-      {#if usesLocal}
-        <WebAccessConfiguration />
+      <SettingRow
+        title={m.web_search_external_route()}
+        hint={m.web_search_route_hint()}
+        labelFor="web-search-route"
+        layout="stacked"
+        description={routesReady && availableRoutes.length === 0 && !boundRouteId
+          ? m.web_search_no_eligible_routes()
+          : undefined}>
+        <div class="flex w-full min-w-0 flex-wrap items-center gap-2 @min-[28rem]/setting-row:flex-nowrap">
+          {#if routesPending}
+            <Skeleton class="h-9 w-full min-w-0 flex-1" aria-label={m.web_search_routes_loading()} aria-busy="true" />
+          {:else}
+            <SearchCombobox
+              id="web-search-route"
+              class="w-full min-w-0 @min-[28rem]/setting-row:w-auto @min-[28rem]/setting-row:flex-1"
+              value={routeDraft ?? ''}
+              options={routeOptions}
+              placeholder={m.web_search_select_external_route()}
+              emptyText={m.common_no_matching_models()}
+              disabled={writing || routesError || (!boundRouteId && availableRoutes.length === 0)}
+              onValueChange={chooseRoute} />
+            {#if routeSaving}
+              <Spinner class="shrink-0" aria-label={m.web_search_saving_route()} />
+            {/if}
+            {#if routesReady && availableRoutes.length === 0 && !boundRouteId}
+              <Button type="button" variant="outline" size="sm" class="shrink-0" href={resolve('/models')}>
+                {m.connect_add_a_model()}
+              </Button>
+            {/if}
+            {#if boundRouteId}
+              <Button type="button" variant="outline" size="sm" class="shrink-0" disabled={writing} onclick={openClear}>
+                {m.web_search_unlink_external_route()}
+              </Button>
+            {/if}
+          {/if}
+        </div>
+      </SettingRow>
+      {#if routesError}
+        <RequestFailure
+          class="my-3"
+          title={m.web_search_external_routes_not_loaded()}
+          message={localizeBackendErrorMessage(externalRoutesQuery.error)}
+          retry={() => externalRoutesQuery.refetch()}
+          retrying={externalRoutesQuery.isFetching} />
+      {/if}
+      {#if boundRouteUnavailable}
+        <Alert.Root variant="warning" role="status" class="my-3 gap-1.5">
+          <StatusIndicator compact tone="warning" label={m.common_unavailable()} class="w-fit" />
+          <Alert.Description class="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+            <span>{m.web_search_external_route_unavailable()}</span>
+            <a
+              href={resolve('/models')}
+              class="shrink-0 font-medium text-primary underline underline-offset-3 hover:text-primary/80">
+              {m.web_search_manage_models()}
+            </a>
+          </Alert.Description>
+        </Alert.Root>
+      {/if}
+      {#if routeError}
+        <Alert.Root variant="destructive" class="my-3">
+          <Alert.Description>{routeError}</Alert.Description>
+        </Alert.Root>
       {/if}
     </div>
   {/if}
 </div>
 
-<WebSearchBindingEditor
-  bind:open={editorOpen}
-  {backend}
-  eligibleModels={eligibleModelsQuery}
-  externalRoutes={externalRoutesQuery}
-  onsave={saveBinding} />
+<SettingsSheet
+  bind:open={clearOpen}
+  title={m.web_search_unlink_external_route()}
+  submitLabel={m.web_search_unlink_route_submit()}
+  footerNote={m.web_search_unlink_external_impact()}
+  submitDisabled={!boundRouteId}
+  saving={clearSaving}
+  error={clearError}
+  draft={() => null}
+  onsubmit={unlinkRoute}>
+  <SettingRow title={m.web_search_external_route()} value={clearSummary} layout="inline" />
+</SettingsSheet>

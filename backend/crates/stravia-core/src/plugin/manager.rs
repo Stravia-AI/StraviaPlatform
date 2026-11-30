@@ -1623,20 +1623,13 @@ async fn binding_impacts(
         .await?
     {
         let config: stravia_web_search::WebSearchConfig = serde_json::from_str(&raw)?;
-        match config.backend {
-            Some(stravia_web_search::WebSearchBackendDraft::External { route_id: Some(id) }) => {
-                bound_capabilities
-                    .entry(id)
-                    .or_default()
-                    .insert(Capability::Search);
-            }
-            Some(stravia_web_search::WebSearchBackendDraft::Local { model_id: Some(id) }) => {
-                bound_capabilities
-                    .entry(id)
-                    .or_default()
-                    .insert(Capability::Infer);
-            }
-            _ => {}
+        if let Some(stravia_web_search::WebSearchBackendDraft::External { route_id: Some(id) }) =
+            config.backend
+        {
+            bound_capabilities
+                .entry(id)
+                .or_default()
+                .insert(Capability::Search);
         }
     }
     if let Some(id) = crate::media_generation::config::load(gw)

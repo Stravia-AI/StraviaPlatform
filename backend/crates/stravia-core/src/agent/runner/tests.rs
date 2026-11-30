@@ -969,7 +969,7 @@ async fn model_turn_budget_reserves_a_no_tool_finalization_turn() {
     .expect("Agent Runner");
 
     let events = runner
-        .run_ephemeral(AgentInput {
+        .run(AgentInput {
             principal: Principal::new("owner"),
             definition_id: AgentDefinitionId::new("research"),
             parent_turn_id: None,
@@ -993,50 +993,6 @@ async fn model_turn_budget_reserves_a_no_tool_finalization_turn() {
     assert!(
         requests[1].tools.as_ref().is_none_or(Vec::is_empty),
         "reserved finalization turn must not expose tools"
-    );
-}
-
-#[tokio::test]
-async fn ephemeral_run_returns_validated_output_without_committing_an_agent_turn() {
-    let mut response = AiResponse::new("response-1", "model-1");
-    response.push_output_text(r#"{"answer":"ephemeral"}"#);
-    let turns: Arc<dyn TurnChainStore> = Arc::new(crate::turn_chain::test_store().await);
-    let runner = AgentRunner::new(
-        enabled_registry().await,
-        Arc::new(crate::agent::InMemoryModelTurnExecutor::scripted([
-            response,
-        ])),
-        vec![Arc::new(EchoTool)],
-        Arc::clone(&turns),
-    )
-    .expect("Agent Runner");
-
-    let events = runner
-        .run_ephemeral(AgentInput {
-            principal: Principal::new("owner"),
-            definition_id: AgentDefinitionId::new("research"),
-            parent_turn_id: None,
-            prompt: "question".into(),
-            artifacts: Vec::new(),
-            cancellation: CancellationToken::new(),
-        })
-        .collect::<Vec<_>>()
-        .await;
-
-    let result = match events.last().expect("terminal") {
-        AgentEvent::Completed(result) => result,
-        other => panic!("unexpected terminal: {other:?}"),
-    };
-    assert_eq!(result.output, serde_json::json!({"answer": "ephemeral"}));
-    assert!(
-        turns
-            .materialize(
-                &Principal::new("owner"),
-                TurnNodeKind::Agent,
-                &result.turn_id,
-            )
-            .await
-            .is_err()
     );
 }
 

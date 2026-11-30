@@ -25,5 +25,4 @@ pub use crate::model_turn::TurnInput;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CapabilityModelAuthorization {
     MediaUnderstanding,
-    WebSearch,
 }

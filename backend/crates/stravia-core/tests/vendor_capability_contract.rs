@@ -618,8 +618,6 @@ async fn configure_external_search(gateway: &Gateway, route_id: &str) -> anyhow:
             backend: Some(WebSearchBackendDraft::External {
                 route_id: Some(route_id.into()),
             }),
-            max_turns: current.max_turns,
-            total_time_seconds: current.total_time_seconds,
             updated_at: current.updated_at.clone(),
         })
         .await?;
@@ -896,31 +894,10 @@ async fn model_search_targets_enforce_complete_report_contracts() -> anyhow::Res
             backend: Some(WebSearchBackendDraft::External {
                 route_id: Some(ineligible_model_route.model_id.clone().into()),
             }),
-            max_turns: current.max_turns,
-            total_time_seconds: current.total_time_seconds,
             updated_at: current.updated_at.clone(),
         })
         .await;
     assert!(rejected_binding.is_err());
-
-    upstream
-        .push_json(
-            "/search",
-            StatusCode::OK,
-            search_response("Dangling reference [sc:not-a-source]"),
-        )
-        .await;
-    let invalid = failed_search(
-        terminal_search(
-            &harness.gateway,
-            Principal::new(harness.key_id.clone()),
-            "invalid citation query",
-            None,
-            CancellationToken::new(),
-        )
-        .await,
-    );
-    assert_eq!(invalid.code, "invalid_marker");
 
     upstream
         .push_json(

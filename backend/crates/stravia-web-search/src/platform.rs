@@ -84,7 +84,7 @@ pub async fn execute_request(
     });
     while let Some(event) = stream.next().await {
         match event {
-            WebSearchEvent::Completed(result) | WebSearchEvent::Partial(result) => {
+            WebSearchEvent::Completed(result) => {
                 return Ok(result);
             }
             WebSearchEvent::Failed(error) => {
@@ -573,13 +573,56 @@ fn reject(status: u16, code: &str, message: &str) -> ActionBatch {
     }))
 }
 
+fn search_report_schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "description": "Search Report returned by the search backend.",
+        "properties": {
+            "answer": {
+                "type": "string",
+                "description": "Markdown answer."
+            },
+            "sources": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Turn-scoped source reference path."
+                        },
+                        "url": {
+                            "type": "string",
+                            "description": "Source URL."
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "Optional source title."
+                        }
+                    },
+                    "required": ["path", "url"],
+                    "additionalProperties": false
+                }
+            },
+            "limitations": {
+                "type": "array",
+                "items": {
+                    "type": "string"
+                }
+            }
+        },
+        "required": ["answer", "sources", "limitations"],
+        "additionalProperties": false
+    })
+}
+
 pub fn output_schema() -> Value {
     serde_json::json!({
         "type": "object",
         "properties": {
             "path": { "type": "string", "pattern": "^stravia://turns/[a-z]{28}$" },
-            "completion": { "type": "string", "enum": ["complete", "partial"] },
-            "report": crate::local::search_report_schema(),
+            "completion": { "type": "string", "enum": ["complete"] },
+            "report": search_report_schema(),
             "pagination": stravia_web_access_contract::read_path::pagination_schema()
         },
         "required": ["path", "completion", "report"],

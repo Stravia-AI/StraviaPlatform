@@ -17,7 +17,7 @@ use crate::model_turn::ModelTurnAuthorization;
 use stravia_runtime_contract::agent::{
     AgentCompletion, AgentDefinitionId, AgentDefinitionSpec, AgentEvent, AgentEventStream,
     AgentInput, AgentOutputValidationContext, AgentOutputValidator, AgentResult, AgentRunError,
-    AgentRunLimits, AgentTurnId, ArtifactPolicy, VersionedToolId,
+    AgentTurnId, ArtifactPolicy, VersionedToolId,
 };
 use stravia_runtime_contract::artifact::{ArtifactId, ArtifactStore};
 use stravia_runtime_contract::hook::{
@@ -33,7 +33,7 @@ use stravia_runtime_contract::{CancellationToken, Principal};
 mod context;
 mod tools;
 mod types;
-use types::{AgentCommitPolicy, ResolvedAgentExecution, RunLimitStore};
+use types::RunLimitStore;
 pub(crate) use types::{AgentRunGuard, AgentRunLifecycle, AgentToolAuthorizer};
 
 #[derive(Clone)]

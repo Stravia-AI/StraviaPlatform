@@ -274,8 +274,6 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       const route_id = extractRouteId(payload.params)
       return route_id ? m.backend_error_route_context({ route_id, message }, options) : message
     }
-    case 'WEB_SEARCH_MODEL_INELIGIBLE':
-      return m.web_search_local_model_unavailable({}, options)
     case 'WEB_SEARCH_ROUTE_UNAVAILABLE':
       return m.web_search_external_route_unavailable({}, options)
     case 'route_purpose_mismatch':

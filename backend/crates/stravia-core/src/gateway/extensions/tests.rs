@@ -4,7 +4,7 @@ use stravia_runtime_contract::Principal;
 use stravia_web_search::{ResolvedWebSearchBackend, SearchRunAuthorizer};
 
 #[tokio::test]
-async fn local_search_binding_survives_rename_and_cannot_use_a_public_name_collision() {
+async fn external_search_binding_uses_public_route_name_and_respects_enabled_state() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let gateway = Gateway::new(crate::config::GatewayConfig {
         data_dir: directory.path().to_path_buf(),
@@ -86,13 +86,7 @@ async fn local_search_binding_survives_rename_and_cannot_use_a_public_name_colli
         .expect("API key without inference model bindings");
     let principal = Principal::new(key.id);
     let authorizer = GatewayWebSearchAuthorizer { gateway };
-    let local = ResolvedWebSearchBackend::Local {
-        model_id: model.id.as_str().into(),
-    };
-    authorizer
-        .authorize(&principal, &local)
-        .await
-        .expect("Local binding uses the internal Model ID");
+
     authorizer
         .authorize(
             &principal,
@@ -101,7 +95,7 @@ async fn local_search_binding_survives_rename_and_cannot_use_a_public_name_colli
             },
         )
         .await
-        .expect("External binding keeps the public Model name");
+        .expect("External binding uses the public Route name");
     assert!(
         authorizer
             .authorize(
@@ -118,45 +112,23 @@ async fn local_search_binding_survives_rename_and_cannot_use_a_public_name_colli
         .update_model(
             "search-original",
             UpdateRoute {
-                model_id: Some("search-renamed".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("rename the public Model");
-    authorizer
-        .authorize(&principal, &local)
-        .await
-        .expect("renaming does not change the Local binding");
-    admin
-        .create_model(draft(model.id.as_str().into()))
-        .await
-        .expect("a different Model with a colliding public name");
-    admin
-        .update_model(
-            "search-renamed",
-            UpdateRoute {
                 is_enabled: Some(false),
                 ..Default::default()
             },
         )
         .await
-        .expect("disable the bound Model");
+        .expect("disable bound Route");
     assert_eq!(
         authorizer
-            .authorize(&principal, &local)
+            .authorize(
+                &principal,
+                &ResolvedWebSearchBackend::External {
+                    route_id: "search-original".into(),
+                },
+            )
             .await
             .unwrap_err()
             .code,
         "authorization_failed"
     );
-    authorizer
-        .authorize(
-            &principal,
-            &ResolvedWebSearchBackend::External {
-                route_id: model.id.as_str().into(),
-            },
-        )
-        .await
-        .expect("the unrelated public-name Route remains enabled");
 }

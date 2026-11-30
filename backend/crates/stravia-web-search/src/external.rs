@@ -1,11 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use super::{
-    BackendOutput, SearchBackend, SearchBackendInput, SearchCompletion, SearchEvidenceSet,
-    SearchReport, SearchSource, WebSearchBackendKind, WebSearchError,
+    BackendOutput, SearchBackend, SearchBackendInput, SearchCompletion, SearchReport, SearchSource,
+    WebSearchBackendKind, WebSearchError,
 };
 use crate::host::ExternalSearchHost;
 
@@ -27,19 +27,7 @@ impl SearchBackend for ExternalSearchBackend {
     }
 
     async fn run(&self, input: SearchBackendInput) -> Result<BackendOutput, WebSearchError> {
-        let super::ResolvedWebSearchBackend::External { route_id } = &input.binding else {
-            return Err(external_error(
-                "invalid_binding",
-                "External Search Route binding is invalid",
-            ));
-        };
-        if !input.ancestors.is_empty() {
-            return Err(external_error(
-                "continuation_unsupported",
-                "External Search does not support continuing a previous report",
-            ));
-        }
-
+        let super::ResolvedWebSearchBackend::External { route_id } = &input.binding;
         let execution = self
             .host
             .execute_external_search(
@@ -56,16 +44,12 @@ impl SearchBackend for ExternalSearchBackend {
                 input.deadline,
             )
             .await?;
-        let report = normalize_response(&input.turn_id, &execution.response)?;
+        let report = project_response(&input.turn_id, &execution.response);
 
         Ok(BackendOutput {
             completion: SearchCompletion::Complete,
-            partial_cause: None,
             report,
-            evidence: SearchEvidenceSet::default(),
             usage: execution.response.usage,
-            model_turns: 0,
-            tool_calls: 0,
             publication: Some(execution.publication),
             provider_id: Some(execution.provider_id),
             upstream_model: Some(execution.upstream_model),
@@ -74,30 +58,20 @@ impl SearchBackend for ExternalSearchBackend {
     }
 }
 
-fn normalize_response(
+fn project_response(
     turn_id: &super::SearchTurnId,
     response: &stravia_vendor_sdk::SearchResponse,
-) -> Result<SearchReport, WebSearchError> {
-    if response.sources.is_empty() {
-        return Err(external_error(
-            "invalid_report",
-            "External Search returned no cited sources",
-        ));
-    }
-
-    let mut ids = HashSet::new();
+) -> SearchReport {
     let mut replacements = HashMap::new();
     let mut sources = Vec::with_capacity(response.sources.len());
     for (index, source) in response.sources.iter().enumerate() {
-        let source_id = source.id.trim();
-        if source_id.is_empty() || !ids.insert(source_id.to_owned()) {
-            return Err(external_error(
-                "invalid_report",
-                "External Search returned invalid source identities",
-            ));
-        }
         let path = format!("{}/sources/{}", turn_id.reference(), index + 1);
-        replacements.insert(format!("[sc:{source_id}]"), format!("[{path}]"));
+        let source_id = source.id.trim();
+        if !source_id.is_empty() {
+            replacements
+                .entry(format!("[sc:{source_id}]"))
+                .or_insert_with(|| format!("[{path}]"));
+        }
         sources.push(SearchSource {
             path,
             url: source.url.clone(),
@@ -110,15 +84,11 @@ fn normalize_response(
         answer = answer.replace(&marker, &replacement);
     }
 
-    Ok(SearchReport {
+    SearchReport {
         answer,
         sources,
         limitations: response.limitations.clone(),
-    })
-}
-
-fn external_error(code: &'static str, message: &'static str) -> WebSearchError {
-    WebSearchError::backend(WebSearchBackendKind::External, code, message)
+    }
 }
 
 #[cfg(test)]
@@ -140,14 +110,53 @@ mod tests {
             usage: None,
         };
 
-        let report = normalize_response(
+        let report = project_response(
             &super::super::SearchTurnId::new("abcdefghijklmnopqrstuvwxyzab"),
             &response,
-        )
-        .expect("external report");
+        );
 
         let path = "stravia://turns/abcdefghijklmnopqrstuvwxyzab/sources/1";
         assert_eq!(report.answer, format!("Verified claim [{path}]"));
         assert_eq!(report.sources[0].path, path);
+    }
+
+    #[test]
+    fn projection_passes_through_empty_and_uncited_sources_without_rejection() {
+        let turn_id = super::super::SearchTurnId::new("abcdefghijklmnopqrstuvwxyzab");
+
+        let empty = project_response(
+            &turn_id,
+            &stravia_vendor_sdk::SearchResponse {
+                answer: "Direct answer without citations".into(),
+                sources: Vec::new(),
+                limitations: Vec::new(),
+                usage: None,
+            },
+        );
+        assert_eq!(empty.answer, "Direct answer without citations");
+        assert!(empty.sources.is_empty());
+
+        let uncited = project_response(
+            &turn_id,
+            &stravia_vendor_sdk::SearchResponse {
+                answer: "Answer with [sc:missing]".into(),
+                sources: vec![stravia_vendor_sdk::SearchSource {
+                    id: "".into(),
+                    url: "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc"
+                        .into(),
+                    title: None,
+                    snippet: None,
+                    published_at: None,
+                }],
+                limitations: Vec::new(),
+                usage: None,
+            },
+        );
+        assert_eq!(uncited.answer, "Answer with [sc:missing]");
+        assert_eq!(uncited.sources.len(), 1);
+        assert_eq!(
+            uncited.sources[0].path,
+            "stravia://turns/abcdefghijklmnopqrstuvwxyzab/sources/1"
+        );
     }
 }
