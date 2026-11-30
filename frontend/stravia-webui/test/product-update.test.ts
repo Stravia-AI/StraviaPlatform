@@ -1,10 +1,16 @@
 import { rejects } from 'node:assert/strict'
 import { describe, expect, test } from 'bun:test'
 
-import { ProductUpdateController, isPrereleaseVersion, supportsInAppInstallProgress } from '../src/lib/product-update'
+import {
+  ProductUpdateController,
+  isPrereleaseVersion,
+  selectReleaseNotesLocale,
+  supportsInAppInstallProgress,
+} from '../src/lib/product-update'
 import type {
   DesktopUpdateBridge,
   DesktopUpdateSnapshot,
+  ReleaseNotesEntry,
   UpdateApi,
   UpdateChannel,
   UpdateStatus,
@@ -220,5 +226,53 @@ describe('ProductUpdateCoordinator', () => {
     api.failChannelChange = new Error('storage unavailable')
     await rejects(() => coordinator.setChannel('beta'), /storage unavailable/)
     expect(coordinator.status?.channel).toBe('release')
+  })
+
+  test('selectReleaseNotesLocale matches zh-CN and en, falling back cleanly for legacy notes', () => {
+    const bilingual: ReleaseNotesEntry = {
+      version: '0.8.0',
+      tag_name: 'v0.8.0',
+      prerelease: false,
+      published_at: '2026-12-01T00:00:00Z',
+      release_url: 'https://github.com/Stravia-AI/StraviaPlatform/releases/tag/v0.8.0',
+      format: 'bilingual-v1',
+      default_locale: 'en',
+      locales: { 'zh-CN': '## 更新亮点\n\n- 中文说明', en: '## Highlights\n\n- English notes' },
+    }
+    expect(selectReleaseNotesLocale(bilingual, 'zh-CN')).toEqual({
+      locale: 'zh-CN',
+      fallback: false,
+      markdown: '## 更新亮点\n\n- 中文说明',
+    })
+    expect(selectReleaseNotesLocale(bilingual, 'en-US')).toEqual({
+      locale: 'en',
+      fallback: false,
+      markdown: '## Highlights\n\n- English notes',
+    })
+
+    const legacy: ReleaseNotesEntry = {
+      ...bilingual,
+      format: 'legacy',
+      locales: { en: '### Added\n\n- Legacy English notes' },
+    }
+    expect(selectReleaseNotesLocale(legacy, 'zh-CN')).toEqual({
+      locale: 'en',
+      fallback: true,
+      markdown: '### Added\n\n- Legacy English notes',
+    })
+  })
+
+  test('notes dialog open/close state notifies listeners', () => {
+    const api = new FakeApi()
+    const snapshots: Array<string | null> = []
+    const coordinator = new ProductUpdateController(api, null, (snapshot) => {
+      snapshots.push(snapshot.notesDialog?.version ?? null)
+    })
+
+    coordinator.openNotesDialog('1.2.0', 'https://github.com/Stravia-AI/StraviaPlatform/releases/tag/v1.2.0')
+    expect(coordinator.notesDialog?.version).toBe('1.2.0')
+    coordinator.closeNotesDialog()
+    expect(coordinator.notesDialog).toBeNull()
+    expect(snapshots).toEqual(['1.2.0', null])
   })
 })

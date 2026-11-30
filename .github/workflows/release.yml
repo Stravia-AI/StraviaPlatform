@@ -45,6 +45,8 @@ jobs:
       prerelease: ${{ steps.release.outputs.prerelease }}
       published_at: ${{ steps.release.outputs.published_at }}
       include_macos: ${{ steps.release.outputs.include_macos }}
+      notes_source: ${{ steps.notes_source.outputs.source }}
+      base_tag: ${{ steps.notes_source.outputs.base_tag }}
     steps:
       - name: Checkout complete history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -162,6 +164,46 @@ jobs:
                   output.write(f"{key}={value}\n")
           PY
 
+      - name: Resolve release notes source and baseline tag
+        id: notes_source
+        if: steps.release.outputs.publish == 'true'
+        shell: bash
+        env:
+          GITHUB_API_URL: ${{ env.GITHUB_RELEASE_API_URL }}
+          GITHUB_REPOSITORY: ${{ env.GITHUB_RELEASE_REPOSITORY }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
+          RELEASE_NOTES_API_KEY: ${{ secrets.RELEASE_NOTES_API_KEY }}
+          TAG_NAME: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          base_tag="$(python3 .github/scripts/release_notes.py resolve-base --tag "${TAG_NAME}")"
+          echo "base_tag=${base_tag}" >> "$GITHUB_OUTPUT"
+
+          draft_notes="${RUNNER_TEMP}/draft-notes.md"
+          if python3 .github/scripts/release_api.py get-notes \
+            --platform github \
+            --tag "${TAG_NAME}" \
+            --output "${draft_notes}"; then
+            python3 .github/scripts/release_notes.py validate --file "${draft_notes}"
+            echo "source=draft" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          tag_notes="${RUNNER_TEMP}/tag-notes.md"
+          if python3 .github/scripts/release_notes.py extract-tag-notes \
+            --tag "${TAG_NAME}" \
+            --output "${tag_notes}"; then
+            python3 .github/scripts/release_notes.py validate --file "${tag_notes}"
+            echo "source=tag" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          [[ -n "${RELEASE_NOTES_API_KEY}" ]] || {
+            echo 'Missing RELEASE_NOTES_API_KEY secret (and neither GitHub Draft nor annotated tag provides bilingual-v1 release notes)' >&2
+            exit 1
+          }
+          echo "source=pi" >> "$GITHUB_OUTPUT"
+
   build-shared-assets:
     name: Build shared WebUI & bundled base vendor once
     needs: prepare
@@ -272,6 +314,7 @@ jobs:
         password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
     outputs:
       has_plugins: ${{ steps.select.outputs.has_plugins }}
+      selected: ${{ steps.select.outputs.selected }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1386,6 +1429,83 @@ jobs:
             --workflow-file "ci.yml" \
             --timeout-seconds 7200
 
+  generate-release-notes:
+    name: Generate & validate bilingual release notes
+    if: needs.prepare.outputs.publish == 'true'
+    needs:
+      - prepare
+      - build-vendor-plugins
+    runs-on: ubuntu-latest
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:x64
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout complete history
+        if: needs.prepare.outputs.notes_source != 'draft'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Use annotated tag release notes
+        if: needs.prepare.outputs.notes_source == 'tag'
+        shell: bash
+        env:
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/release_notes.py extract-tag-notes \
+            --tag "${TAG_NAME}" \
+            --output "${RUNNER_TEMP}/release-notes.md"
+          python3 .github/scripts/release_notes.py validate \
+            --file "${RUNNER_TEMP}/release-notes.md"
+
+      - name: Generate bilingual release notes via read-only pi
+        if: needs.prepare.outputs.notes_source == 'pi'
+        shell: bash
+        env:
+          RELEASE_NOTES_API_KEY: ${{ secrets.RELEASE_NOTES_API_KEY }}
+          RELEASE_NOTES_PROVIDER: ${{ vars.RELEASE_NOTES_PROVIDER || 'stravia' }}
+          RELEASE_NOTES_API_BASE_URL: ${{ vars.RELEASE_NOTES_API_BASE_URL || 'https://stravia.nas.939.me/v1' }}
+          RELEASE_NOTES_API_TYPE: ${{ vars.RELEASE_NOTES_API_TYPE || 'openai-responses' }}
+          RELEASE_NOTES_MODEL: ${{ vars.RELEASE_NOTES_MODEL || 'updatelog' }}
+          RELEASE_NOTES_THINKING: ${{ vars.RELEASE_NOTES_THINKING || 'medium' }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BASE_TAG: ${{ needs.prepare.outputs.base_tag }}
+          SELECTED_PLUGINS: ${{ needs.build-vendor-plugins.outputs.selected }}
+          REPOSITORY_URL: ${{ env.GITHUB_RELEASE_SERVER_URL }}/${{ env.GITHUB_RELEASE_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/release_notes.py prepare-context \
+            --tag "${TAG_NAME}" \
+            --version "${VERSION}" \
+            --base-tag "${BASE_TAG}" \
+            --selected-plugins "${SELECTED_PLUGINS}" \
+            --output "${RUNNER_TEMP}/release-context.md"
+          python3 .github/scripts/release_notes.py generate \
+            --context "${RUNNER_TEMP}/release-context.md" \
+            --prompt .github/prompts/release-notes.md \
+            --tag "${TAG_NAME}" \
+            --version "${VERSION}" \
+            --base-tag "${BASE_TAG}" \
+            --repository-url "${REPOSITORY_URL}" \
+            --output "${RUNNER_TEMP}/release-notes.md"
+          python3 .github/scripts/release_notes.py validate \
+            --file "${RUNNER_TEMP}/release-notes.md"
+
+      - name: Upload release notes artifact
+        if: needs.prepare.outputs.notes_source != 'draft'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes.md
+          retention-days: 1
+
   prepare-draft:
     name: Prepare draft release
     if: needs.prepare.outputs.publish == 'true'
@@ -1393,6 +1513,7 @@ jobs:
       - prepare
       - wait-ci
       - collect-assets
+      - generate-release-notes
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1408,6 +1529,13 @@ jobs:
           name: release-assets
           path: release-assets
 
+      - name: Download bilingual release notes
+        if: needs.prepare.outputs.notes_source != 'draft'
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: release-notes
+          path: release-notes
+
       - name: Sync release tag to GitHub mirror
         shell: bash
         env:
@@ -1422,29 +1550,29 @@ jobs:
             "${GITHUB_RELEASE_SERVER_URL}/${GITHUB_REPOSITORY}.git" \
             "refs/tags/${TAG_NAME}:refs/tags/${TAG_NAME}"
 
-      - name: Compose release notes & sync draft release
+      - name: Sync draft release with bilingual notes
         shell: bash
         env:
           GITHUB_API_URL: ${{ env.GITHUB_RELEASE_API_URL }}
           GITHUB_REPOSITORY: ${{ env.GITHUB_RELEASE_REPOSITORY }}
           GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
           TAG_NAME: ${{ needs.prepare.outputs.tag }}
-          VERSION: ${{ needs.prepare.outputs.version }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          NOTES_SOURCE: ${{ needs.prepare.outputs.notes_source }}
         run: |
           set -euo pipefail
-          python3 .github/scripts/release_api.py compose-notes \
-            --changelog CHANGELOG.md \
-            --version "${VERSION}" \
-            --tag "${TAG_NAME}" \
-            --output "${RUNNER_TEMP}/release-notes.md"
+          extra_args=()
+          if [[ "${NOTES_SOURCE}" != "draft" ]]; then
+            python3 .github/scripts/release_notes.py validate --file release-notes/release-notes.md
+            extra_args+=(--notes-file release-notes/release-notes.md)
+          fi
           python3 .github/scripts/release_api.py upsert-draft \
             --platform github \
             --tag "${TAG_NAME}" \
             --title "Stravia ${TAG_NAME}" \
-            --notes-file "${RUNNER_TEMP}/release-notes.md" \
             --prerelease "${IS_PRERELEASE}" \
-            --assets-dir release-assets
+            --assets-dir release-assets \
+            "${extra_args[@]}"
 
   publish-image:
     name: Publish multi-arch container image
@@ -1579,3 +1707,64 @@ jobs:
             --platform github \
             --tag "${TAG_NAME}" \
             --prerelease "${IS_PRERELEASE}"
+
+      - name: Notify updater service to refresh release cache
+        # Release and container image are already public; treat a transient updater
+        # network error as a visible warning rather than failing publication.
+        continue-on-error: true
+        shell: bash
+        env:
+          UPDATER_URL: ${{ vars.STRAVIA_UPDATER_URL || 'https://updater.stravia.cn' }}
+          UPDATER_WEBHOOK_SECRET: ${{ secrets.UPDATER_WEBHOOK_SECRET }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${UPDATER_WEBHOOK_SECRET}" ]]; then
+            echo "::notice::UPDATER_WEBHOOK_SECRET is not configured; skipping updater webhook refresh"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          base = os.environ["UPDATER_URL"].strip().rstrip("/")
+          secret = os.environ["UPDATER_WEBHOOK_SECRET"].strip()
+          tag = os.environ["TAG_NAME"].strip()
+          endpoint = f"{base}/api/v1/webhooks/refresh?wait=true"
+          payload = json.dumps({"scope": "all", "tag": tag}).encode("utf-8")
+
+          last_error = None
+          for attempt in range(1, 4):
+              req = urllib.request.Request(
+                  endpoint,
+                  data=payload,
+                  method="POST",
+                  headers={
+                      "Authorization": f"Bearer {secret}",
+                      "Content-Type": "application/json",
+                      "Accept": "application/json",
+                      "User-Agent": "StraviaPlatform-Release-CI",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      body = resp.read().decode("utf-8", errors="replace")
+                      print(f"Updater refresh succeeded (HTTP {resp.status}): {body}")
+                      sys.exit(0)
+              except urllib.error.HTTPError as exc:
+                  err_body = exc.read().decode("utf-8", errors="replace")
+                  last_error = f"HTTP {exc.code}: {err_body}"
+                  if 400 <= exc.code < 500 and exc.code != 429:
+                      break
+              except Exception as exc:
+                  last_error = str(exc)
+              if attempt < 3:
+                  time.sleep(attempt * 2)
+
+          print(f"::warning::Updater webhook refresh failed ({endpoint}): {last_error}", file=sys.stderr)
+          sys.exit(1)
+          PY

@@ -32,6 +32,35 @@ export interface UpdateStatus {
   download_supported: boolean
 }
 
+export interface ReleaseNotesEntry {
+  version: string
+  tag_name: string
+  prerelease: boolean
+  published_at: string
+  release_url: string
+  format: string
+  default_locale: string
+  locales: Record<string, string>
+}
+
+export interface UpdateReleaseNotes {
+  current_version: string
+  target_version: string | null
+  channel: UpdateChannel
+  entries: ReleaseNotesEntry[]
+}
+
+export interface LocalizedReleaseNotes {
+  locale: string
+  fallback: boolean
+  markdown: string
+}
+
+export interface ReleaseNotesDialogTarget {
+  version: string
+  releaseUrl: string | null
+}
+
 export interface DesktopUpdateSnapshot {
   phase: 'idle' | 'downloading' | 'downloaded' | 'installing' | 'error'
   target_version: string | null
@@ -52,6 +81,7 @@ export interface UpdateApi {
   check(mode: 'automatic' | 'manual'): Promise<UpdateStatus>
   setChannel(channel: UpdateChannel): Promise<UpdateStatus>
   skip(version: string | null): Promise<UpdateStatus>
+  notes?(version?: string): Promise<UpdateReleaseNotes>
 }
 
 export interface DesktopUpdateBridge {
@@ -75,6 +105,7 @@ export interface ProductUpdateCoordinatorSnapshot {
   status: UpdateStatus | null
   state: ProductUpdateViewState
   notification: AvailableUpdate | null
+  notesDialog: ReleaseNotesDialogTarget | null
 }
 
 type SnapshotListener = (snapshot: ProductUpdateCoordinatorSnapshot) => void
@@ -98,10 +129,34 @@ export function isPrereleaseVersion(version: string): boolean {
   return withoutBuild.includes('-')
 }
 
+export function formatVersionLabel(version: string): string {
+  const trimmed = version.trim()
+  if (!trimmed) return ''
+  return trimmed.startsWith('v') || trimmed.startsWith('V') ? trimmed : `v${trimmed}`
+}
+
+export function selectReleaseNotesLocale(entry: ReleaseNotesEntry, uiLocale: string): LocalizedReleaseNotes {
+  const normalized = uiLocale.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en'
+  const exact = entry.locales[normalized]
+  if (exact && exact.trim().length > 0) {
+    return { locale: normalized, fallback: false, markdown: exact }
+  }
+  const fallbackDefault = entry.locales[entry.default_locale]
+  if (fallbackDefault && fallbackDefault.trim().length > 0) {
+    return { locale: entry.default_locale, fallback: true, markdown: fallbackDefault }
+  }
+  const firstAvailable = Object.entries(entry.locales).find(([, value]) => value.trim().length > 0)
+  if (firstAvailable) {
+    return { locale: firstAvailable[0], fallback: true, markdown: firstAvailable[1] }
+  }
+  return { locale: normalized, fallback: true, markdown: '' }
+}
+
 export class ProductUpdateController {
   status: UpdateStatus | null = null
   state: ProductUpdateViewState = initialViewState
   notification: AvailableUpdate | null = null
+  notesDialog: ReleaseNotesDialogTarget | null = null
 
   readonly #api: UpdateApi
   readonly #desktop: DesktopUpdateBridge | null
@@ -264,6 +319,17 @@ export class ProductUpdateController {
     this.publish()
   }
 
+  openNotesDialog(version: string, releaseUrl: string | null = null): void {
+    this.notesDialog = { version, releaseUrl }
+    this.publish()
+  }
+
+  closeNotesDialog(): void {
+    if (!this.notesDialog) return
+    this.notesDialog = null
+    this.publish()
+  }
+
   private async check(mode: 'automatic' | 'manual'): Promise<UpdateStatus> {
     if (this.#checkInFlight) return this.#checkInFlight
     const epoch = this.#stateEpoch
@@ -319,7 +385,12 @@ export class ProductUpdateController {
   }
 
   private publish(): void {
-    this.#listener({ status: this.status, state: this.state, notification: this.notification })
+    this.#listener({
+      status: this.status,
+      state: this.state,
+      notification: this.notification,
+      notesDialog: this.notesDialog,
+    })
   }
 }
 

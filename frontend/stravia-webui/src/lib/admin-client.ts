@@ -4,7 +4,7 @@ import { apiBase, authenticatedFetch, decodeAdmin, isTauri } from '#lib/auth.js'
 import type { ConnectClientApplyPlan } from '#lib/connect-client-apply.js'
 import type { ConnectClientApplyRequest } from '#lib/connect.js'
 import type { Locale } from '#lib/paraglide/runtime.js'
-import type { UpdateChannel, UpdateStatus } from '#lib/product-update.js'
+import type { UpdateChannel, UpdateReleaseNotes, UpdateStatus } from '#lib/product-update.js'
 import type {
   ApiKey,
   ApiKeySpend,
@@ -669,6 +669,11 @@ export const admin = {
   },
   updates: {
     get: () => request<UpdateStatus>('GET', '/updates'),
+    notes: (version?: string) =>
+      request<UpdateReleaseNotes>(
+        'GET',
+        version ? `/updates/notes?version=${encodeURIComponent(version)}` : '/updates/notes',
+      ),
     check: (mode: 'automatic' | 'manual') => request<UpdateStatus>('POST', '/updates/check', { mode }),
     setChannel: (channel: UpdateChannel) => request<UpdateStatus>('PUT', '/updates/channel', { channel }),
     skip: (version: string | null) => request<UpdateStatus>('PUT', '/updates/skipped-version', { version }),
@@ -686,6 +691,21 @@ export const capabilitiesQueryKey = ['capabilities'] as const
 
 export function capabilitiesQueryOptions() {
   return { queryKey: capabilitiesQueryKey, queryFn: admin.capabilities.get, staleTime: 60_000, retry: false }
+}
+
+export function productUpdateNotesQueryOptions(
+  channel: UpdateChannel,
+  targetVersion: string | undefined,
+  enabled: boolean,
+) {
+  const normalizedVersion = targetVersion?.trim() || undefined
+  return {
+    queryKey: ['product-update-notes', channel, normalizedVersion] as const,
+    queryFn: () => admin.updates.notes(normalizedVersion),
+    enabled,
+    staleTime: 5 * 60_000,
+    retry: false,
+  }
 }
 
 export const platformLlmQueryKey = ['platform-llm-config'] as const

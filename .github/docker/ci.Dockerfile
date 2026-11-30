@@ -12,6 +12,7 @@ FROM ubuntu:24.04 AS base
 ARG DEBIAN_FRONTEND=noninteractive
 ARG RUST_VERSION=1.99.1
 ARG NODE_VERSION=24.14.0
+ARG PI_CODING_AGENT_VERSION=1.7.0
 ARG BUN_VERSION=1.4.2
 ARG TASK_VERSION=3.52.0
 ARG UV_VERSION=0.11.28
@@ -25,6 +26,7 @@ ARG APT_MIRROR_PORTS=""
 ARG RUSTUP_DIST_SERVER=""
 ARG RUSTUP_UPDATE_ROOT=""
 ARG NODE_MIRROR=""
+ARG NPM_REGISTRY=""
 
 # Keep CARGO_HOME unset at runtime so cargo uses $HOME/.cargo (matching standard actions/cache paths),
 # while preinstalled rustup/cargo binaries live under /usr/local/cargo/bin on PATH.
@@ -60,12 +62,15 @@ RUN set -eux; \
       gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross; \
     rm -rf /var/lib/apt/lists/*
 
-# Install Node.js 24 (required by actions/checkout@v7, actions/cache@v6, etc.).
+# Install Node.js 24 (required by actions/checkout@v7, actions/cache@v6, etc.) and pinned Pi CLI for release notes.
 RUN set -eux; \
     node_base="${NODE_MIRROR:-https://nodejs.org/dist}"; \
+    npm_registry="${NPM_REGISTRY:-https://registry.npmjs.org}"; \
     curl -fsSL "${node_base%/}/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
       | tar -xJ --strip-components=1 -C /usr/local; \
-    node -v; npm -v
+    npm install -g --registry="${npm_registry}" --no-audit --no-fund "@earendil-works/pi-coding-agent@${PI_CODING_AGENT_VERSION}"; \
+    npm cache clean --force; \
+    node -v; npm -v; pi --version
 
 # Install pinned Rust toolchain + cross-compilation targets.
 RUN set -eux; \

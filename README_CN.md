@@ -17,7 +17,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/Stravia-AI/StraviaPlatform/ci.yml?style=flat-square&label=CI)](https://github.com/Stravia-AI/StraviaPlatform/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/rust-toolchain-f97316?style=flat-square)](rust-toolchain.toml)
 
-[官网](https://www.stravia.cn/) · [在线文档](https://docs.stravia.cn/) · [快速开始](#快速开始) · [核心特性](#核心特性) · [部署形态](#桌面端-vs-服务端) · [社区交流](#社区与关注) · [发布版本](https://github.com/Stravia-AI/StraviaPlatform/releases) · [更新日志](CHANGELOG.md) · [English](README.md)
+[官网](https://www.stravia.cn/) · [在线文档](https://docs.stravia.cn/) · [快速开始](#快速开始) · [核心特性](#核心特性) · [部署形态](#桌面端-vs-服务端) · [社区交流](#社区与关注) · [发布版本](https://github.com/Stravia-AI/StraviaPlatform/releases) · [English](README.md)
 
 </div>
 
@@ -209,7 +209,7 @@ curl http://127.0.0.1:23471/v1/chat/completions \
 | [架构决策记录 (`docs/adr/`)](docs/adr/README.md) | 记录关键架构权衡与不可逆技术决策 |
 | [数据库结构参考 (`docs/database/`)](docs/database/) | 自动导出的最终表结构：[SQLite](docs/database/sqlite.sql) · [PostgreSQL](docs/database/postgres.sql) |
 | [发布与签名指南 (`docs/releasing.md`)](docs/releasing.md) | 发版流程、Desktop 更新签名、macOS 提示与插件目录发布 |
-| [更新日志 (`CHANGELOG.md`)](CHANGELOG.md) | 版本演进与变更记录 |
+| [发布与更新日志 (GitHub Releases)](https://github.com/Stravia-AI/StraviaPlatform/releases) | 版本演进与面向用户的双语更新说明 |
 
 ---
 

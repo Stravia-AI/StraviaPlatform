@@ -11,6 +11,42 @@ pub(super) async fn get_updates(State(gw): State<Gateway>) -> impl IntoResponse 
 }
 
 #[derive(Deserialize)]
+pub(super) struct UpdateNotesQuery {
+    version: Option<String>,
+}
+
+pub(super) async fn get_update_notes(
+    State(gw): State<Gateway>,
+    Query(query): Query<UpdateNotesQuery>,
+) -> impl IntoResponse {
+    match gw
+        .admin()
+        .get_update_release_notes(query.version.as_deref())
+        .await
+    {
+        Ok(notes) => Json(serde_json::json!({ "data": notes })).into_response(),
+        Err(error) => {
+            let status = match error.code {
+                "UPDATE_VERSION_INVALID" => StatusCode::BAD_REQUEST,
+                "UPDATE_NOTES_UNAVAILABLE" => StatusCode::NOT_FOUND,
+                "UPDATE_CHECK_DISABLED" | "UPDATE_SOURCE_INVALID" => {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            (
+                status,
+                Json(serde_json::json!({
+                    "code": error.code,
+                    "error": error.message,
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
 pub(super) struct CheckUpdatesBody {
     mode: UpdateCheckMode,
 }

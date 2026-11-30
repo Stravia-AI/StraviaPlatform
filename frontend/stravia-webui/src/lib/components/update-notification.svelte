@@ -1,7 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import DownloadIcon from '@lucide/svelte/icons/download'
-import ExternalLinkIcon from '@lucide/svelte/icons/external-link'
+import FileTextIcon from '@lucide/svelte/icons/file-text'
 import XIcon from '@lucide/svelte/icons/x'
 
 import * as Alert from '#lib/components/ui/alert/index.js'
@@ -13,14 +13,14 @@ let {
   downloadSupported,
   onDismiss,
   onDownload,
-  onViewRelease,
+  onViewNotes,
   onSkip,
 }: {
   update: AvailableUpdate
   downloadSupported: boolean
   onDismiss: () => void
   onDownload: () => void
-  onViewRelease: () => void
+  onViewNotes: () => void
   onSkip: () => void
 } = $props()
 </script>
@@ -38,17 +38,20 @@ let {
   </Button>
   <Alert.Description>
     <p>{m.settings_update_notification_body({ version: update.version })}</p>
-    <div class="flex flex-wrap gap-2">
+    <div class="flex flex-wrap items-center gap-2">
       {#if downloadSupported && update.download_available}
-        <Button type="button" onclick={onDownload}>
+        <Button type="button" size="sm" onclick={onDownload}>
           <DownloadIcon data-icon="inline-start" />{m.settings_update_download()}
         </Button>
+        <Button type="button" variant="outline" size="sm" onclick={onViewNotes}>
+          {m.settings_update_whats_new()}
+        </Button>
       {:else}
-        <Button type="button" onclick={onViewRelease}>
-          <ExternalLinkIcon data-icon="inline-start" />{m.settings_update_view_release()}
+        <Button type="button" size="sm" onclick={onViewNotes}>
+          <FileTextIcon data-icon="inline-start" />{m.settings_update_view_release()}
         </Button>
       {/if}
-      <Button type="button" variant="ghost" onclick={onSkip}>
+      <Button type="button" variant="ghost" size="sm" onclick={onSkip}>
         {m.settings_update_skip()}
       </Button>
     </div>

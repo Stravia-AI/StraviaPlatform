@@ -6,7 +6,7 @@ import ArrowRightIcon from '@lucide/svelte/icons/arrow-right'
 import CircleArrowUpIcon from '@lucide/svelte/icons/circle-arrow-up'
 import CircleCheckIcon from '@lucide/svelte/icons/circle-check'
 import DownloadIcon from '@lucide/svelte/icons/download'
-import ExternalLinkIcon from '@lucide/svelte/icons/external-link'
+import FileTextIcon from '@lucide/svelte/icons/file-text'
 import InfoIcon from '@lucide/svelte/icons/info'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
@@ -23,7 +23,6 @@ import { Progress } from '#lib/components/ui/progress/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { SegmentedControl, type SegmentedControlOption } from '#lib/components/ui/segmented-control/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
-import { openExternalUrl } from '#lib/open-external.js'
 import { isPrereleaseVersion, supportsInAppInstallProgress, type UpdateChannel } from '#lib/product-update.js'
 import { getProductUpdateCoordinator } from '#lib/product-update.svelte.js'
 
@@ -119,7 +118,10 @@ async function selectChannel(nextChannel: UpdateChannel): Promise<void> {
     retryChannel = undefined
     void queryClient.invalidateQueries({ queryKey: ['plugin-sources'] })
     void queryClient.invalidateQueries({ queryKey: ['plugin-marketplace'] })
-    void updates.silentCheck()
+    void queryClient.invalidateQueries({ queryKey: ['product-update-notes'] })
+    void updates.silentCheck().finally(() => {
+      void queryClient.invalidateQueries({ queryKey: ['product-update-notes'] })
+    })
   } catch (error) {
     channelError = localizeBackendErrorMessage(error)
   } finally {
@@ -140,6 +142,7 @@ async function selectChannel(nextChannel: UpdateChannel): Promise<void> {
 
 async function checkNow(): Promise<void> {
   const result = await updates.manualCheck()
+  void queryClient.invalidateQueries({ queryKey: ['product-update-notes'] })
   if (result === 'up-to-date') toast.success(m.settings_update_up_to_date())
   else if (result === 'available' && updates.status?.available_update) {
     toast.success(m.settings_update_available({ version: updates.status.available_update.version }))
@@ -201,6 +204,16 @@ async function checkNow(): Promise<void> {
       </div>
       {#if !checkUnavailable}
         <div class="flex min-w-0 flex-wrap items-center gap-2 @min-[32rem]/setting-row:justify-end">
+          {#if !available && updates.status?.current_version}
+            {@const currentVersion = updates.status.current_version}
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onclick={() => updates.openNotesDialog(currentVersion, null)}>
+              <FileTextIcon data-icon="inline-start" />{m.settings_update_notes()}
+            </Button>
+          {/if}
           {@render checkButton()}
           {#if !busy}
             {#if available}
@@ -217,8 +230,8 @@ async function checkNow(): Promise<void> {
                 type="button"
                 variant="outline"
                 size="sm"
-                onclick={() => void openExternalUrl(available.release_url)}>
-                <ExternalLinkIcon data-icon="inline-start" />{m.settings_update_view_release()}
+                onclick={() => updates.openNotesDialog(available.version, available.release_url)}>
+                <FileTextIcon data-icon="inline-start" />{m.settings_update_view_release()}
               </Button>
             {/if}
             {#if updates.state.phase === 'downloaded'}

@@ -2256,6 +2256,34 @@ test('server update notification skips one version without hiding Settings or ex
     }
   })
   await page.route('**/api/v1/updates**', async (route) => {
+    const pathname = new URL(route.request().url()).pathname
+    if (pathname.endsWith('/updates/notes')) {
+      await route.fulfill({
+        json: {
+          data: {
+            current_version: '1.0.0',
+            target_version: version,
+            channel: 'release',
+            entries: [
+              {
+                version,
+                tag_name: `v${version}`,
+                prerelease: false,
+                published_at: '2026-09-04T00:00:00Z',
+                release_url: releaseUrl,
+                format: 'bilingual-v1',
+                default_locale: 'en',
+                locales: {
+                  'zh-CN': '## 更新亮点\n\n- 应用内可直接阅读双语更新说明。',
+                  en: '## Highlights\n\n- Read bilingual release notes directly in Stravia.',
+                },
+              },
+            ],
+          },
+        },
+      })
+      return
+    }
     if (route.request().method() === 'PUT') {
       skippedVersion = route.request().postDataJSON()?.version ?? null
     }
@@ -2298,7 +2326,7 @@ test('server update notification skips one version without hiding Settings or ex
   await expect(notificationTitle).toHaveCount(0)
   expect(skippedVersion).toBeNull()
   await expect(page.getByRole('button', { name: 'Skip this version', exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'View release notes', exact: true })).toBeVisible()
+  await expect(page.locator('#updates').getByRole('button', { name: 'View release notes', exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Check for updates', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Check for updates', exact: true })).toBeEnabled()
   await expect(notificationTitle).toHaveCount(0)
@@ -2307,7 +2335,13 @@ test('server update notification skips one version without hiding Settings or ex
   await expect(notificationTitle).toHaveCount(1)
   await expect(page.getByRole('button', { name: 'Download update' })).toHaveCount(0)
   await page.getByRole('button', { name: 'View release notes' }).click()
+  const notesDialog = page.getByRole('dialog', { name: 'Stravia 1.2.0 release notes' })
+  await expect(notesDialog).toBeVisible()
+  await expect(notesDialog).toContainText('Read bilingual release notes directly in Stravia.')
+  await notesDialog.getByRole('button', { name: 'View on GitHub', exact: true }).click()
   expect(await page.evaluate(() => sessionStorage.getItem('opened-release-url'))).toBe(releaseUrl)
+  await notesDialog.getByRole('button', { name: 'Close', exact: true }).first().click()
+  await expect(notesDialog).toBeHidden()
   await page.getByRole('button', { name: 'Skip this version' }).click()
   await expect(page.getByText('A Stravia update is available')).toHaveCount(0)
 
@@ -2358,7 +2392,7 @@ test('cached update remains actionable when the latest automatic check fails', a
   await expect(updateAlerts).toHaveCount(1)
   await expect(updateAlerts).toContainText(status.last_failure.message)
   await expect(page.getByText('1.2.0', { exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'View release notes' })).toBeVisible()
+  await expect(page.locator('#updates').getByRole('button', { name: 'View release notes' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Download update' })).toHaveCount(0)
 })
 
@@ -3161,4 +3195,104 @@ test('platform task model setting supports configure, unavailable recovery, clea
   await expect(clearDialog).toBeHidden()
   await expect(section).toContainText('Not configured')
   expect(writes).toEqual(['route-fast-id', null])
+})
+
+test('in-app bilingual release notes switch locale without refetching and mark English-only legacy entries', async ({
+  page,
+}) => {
+  await prepareApp(page)
+  let notesRequests = 0
+
+  await page.route('**/api/v1/updates**', async (route) => {
+    const pathname = new URL(route.request().url()).pathname
+    if (pathname.endsWith('/updates/notes')) {
+      notesRequests += 1
+      await route.fulfill({
+        json: {
+          data: {
+            current_version: '0.7.8',
+            target_version: '0.8.0',
+            channel: 'release',
+            entries: [
+              {
+                version: '0.8.0',
+                tag_name: 'v0.8.0',
+                prerelease: false,
+                published_at: '2026-12-01T00:00:00Z',
+                release_url: 'https://github.com/Stravia-AI/StraviaPlatform/releases/tag/v0.8.0',
+                format: 'bilingual-v1',
+                default_locale: 'en',
+                locales: {
+                  'zh-CN':
+                    '## 更新亮点\n\n本次更新支持在应用内直接查看双语更新说明。\n\n### 新增功能\n\n- **应用内双语更新日志**：升级前直接阅读中文说明。',
+                  en: "## Highlights\n\nRead bilingual release notes directly inside Stravia.\n\n### What's New\n\n- **In-App Bilingual Notes**: Inspect user-facing notes before upgrading.",
+                },
+              },
+              {
+                version: '0.7.9',
+                tag_name: 'v0.7.9',
+                prerelease: false,
+                published_at: '2026-11-29T00:00:00Z',
+                release_url: 'https://github.com/Stravia-AI/StraviaPlatform/releases/tag/v0.7.9',
+                format: 'legacy',
+                default_locale: 'en',
+                locales: { en: '### Improvements\n\n- Legacy English release summary.' },
+              },
+            ],
+          },
+        },
+      })
+      return
+    }
+    await route.fulfill({
+      json: {
+        data: {
+          current_version: '0.7.8',
+          channel: 'release',
+          check_status: 'available',
+          last_success_at: '2026-12-01T00:00:00Z',
+          last_failure: null,
+          available_update: {
+            version: '0.8.0',
+            published_at: '2026-12-01T00:00:00Z',
+            release_url: 'https://github.com/Stravia-AI/StraviaPlatform/releases/tag/v0.8.0',
+            manifest_url: 'https://updater.stravia.cn/api/v1/releases/v0.8.0/manifest.json',
+            download_available: true,
+            download_error: null,
+          },
+          skipped: true,
+          download_supported: false,
+        },
+      },
+    })
+  })
+
+  await page.goto('/settings')
+  const updates = page.locator('#updates')
+  // Settings keeps a compact single-row layout without embedding a scrollable notes box inline.
+  await expect(updates).not.toContainText('In-App Bilingual Notes')
+  expect(notesRequests).toBe(0)
+
+  // Open bilingual release notes dialog in English.
+  await updates.getByRole('button', { name: 'View release notes' }).click()
+  const enDialog = page.getByRole('dialog', { name: 'Stravia 0.8.0 release notes' })
+  await expect(enDialog).toBeVisible()
+  await expect(enDialog).toContainText('Changes from 0.7.8 to 0.8.0.')
+  await expect(enDialog).toContainText('In-App Bilingual Notes')
+  await expect(enDialog).toContainText('Legacy English release summary.')
+  expect(notesRequests).toBe(1)
+
+  // Close dialog, switch UI language to zh-CN, and reopen: cached bilingual entry flips to Chinese
+  // without refetching, while legacy entry keeps English content with a Chinese fallback indicator.
+  await enDialog.getByRole('button', { name: 'Close', exact: true }).first().click()
+  await expect(enDialog).toBeHidden()
+  await page.getByRole('radio', { name: '简体中文' }).click()
+  await updates.getByRole('button', { name: '查看发行说明' }).click()
+  const zhDialog = page.getByRole('dialog', { name: 'Stravia 0.8.0 更新说明' })
+  await expect(zhDialog).toBeVisible()
+  await expect(zhDialog).toContainText('从 0.7.8 到 0.8.0 的变更内容。')
+  await expect(zhDialog).toContainText('应用内双语更新日志')
+  await expect(zhDialog).toContainText('Legacy English release summary.')
+  await expect(zhDialog).toContainText('仅提供英文')
+  expect(notesRequests).toBe(1)
 })
