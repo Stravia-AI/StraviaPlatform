@@ -38,12 +38,20 @@ mod pending;
 mod project;
 mod soft_lineage;
 mod store;
+mod turn_lineage;
 mod window;
 mod write;
-pub(crate) use window::{
-    SourceHistoryProof, VirtualWindow, history_boundary_candidate, project_history_boundaries,
-    source_history_proof,
+pub(crate) use turn_lineage::{
+    AgentRunLineage, AgentRunLineageConfig, AttemptBoundaries, ClientConversation,
+    SealedTurnLineage, TurnLineage, TurnLineageError,
 };
+pub(crate) use window::{SourceHistoryProof, VirtualWindow};
+#[cfg(test)]
+pub(crate) use window::{
+    history_boundary_candidate, project_history_boundaries, source_history_proof,
+};
+#[cfg(not(test))]
+use window::{history_boundary_candidate, project_history_boundaries};
 pub(crate) use write::apply_provider_reasoning;
 
 use materialize::*;

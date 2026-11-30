@@ -170,28 +170,18 @@ pub(super) async fn acquire_followup_model_turn(
     if request_context.cancellation.is_cancelled() {
         return Err(buffered_response(error_response(499, "request cancelled")));
     }
-    let history_boundary_source = Arc::clone(request);
-    let mut history_boundary = generation.write.as_ref().and_then(|write| {
-        let atomic = write.atomic_conversation_context()?;
-        let window = write.virtual_window()?;
-        Some(HistoryBoundaryInput {
-            candidate: crate::generation_chain::history_boundary_candidate(
-                atomic.admission_id,
-                window,
-                &history_boundary_source,
-                history_boundary_gap,
-            )?,
-            gaps: (0..=history_boundary_source.items.len()).collect(),
-            source: history_boundary_source,
-        })
-    });
+    let mut lineage = crate::generation_chain::TurnLineage::for_followup(
+        &generation.principal,
+        generation.write.as_ref(),
+        request,
+        history_boundary_gap,
+        generation.compaction_source_generation_id.clone(),
+    );
     let hook_outcome = inference_run
         .on_request_with_provenance(std::sync::Arc::make_mut(request))
         .await;
     let hook_outcome = hook_outcome.map(|outcome| {
-        history_boundary = history_boundary
-            .take()
-            .and_then(|boundary| boundary.after_hook(request, &outcome));
+        lineage.after_hook(request, &outcome);
         outcome.control
     });
     match hook_outcome {
@@ -253,7 +243,7 @@ pub(super) async fn acquire_followup_model_turn(
         request_context,
         ledger,
         generation,
-        history_boundary,
+        lineage,
         exposed_tools: &exposed_tools,
     })
     .await?;

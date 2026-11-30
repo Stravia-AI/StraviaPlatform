@@ -18,17 +18,14 @@ impl crate::model_turn::ModelTurnExecutor for BoundaryRecordingExecutor {
         input: crate::model_turn::TurnInput,
     ) -> Result<crate::model_turn::ModelTurn, stravia_runtime_contract::model_turn::ModelTurnError>
     {
-        self.observations.lock().push((
-            input
-                .history_boundary_candidate
-                .clone()
-                .expect("trusted candidate"),
-            input
-                .history_boundary_source
-                .clone()
-                .expect("boundary source"),
-            input.history_boundary_gaps.clone().expect("boundary gaps"),
-        ));
+        let (candidate, source, gaps) = input
+            .lineage
+            .as_ref()
+            .and_then(|lineage| lineage.boundary_observation())
+            .expect("trusted boundary observation");
+        self.observations
+            .lock()
+            .push((candidate.clone(), Arc::clone(source), gaps.to_vec()));
         self.inner.execute(input).await
     }
 }

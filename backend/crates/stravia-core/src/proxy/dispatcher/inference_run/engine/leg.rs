@@ -1121,7 +1121,7 @@ mod tests {
             previous_response_id: None,
             compaction_source_generation_id: None,
             vendor_publications: Vec::new(),
-            initial_history_boundary: None,
+            initial_lineage: None,
         };
         LegFixture {
             gateway,

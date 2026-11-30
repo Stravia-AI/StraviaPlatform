@@ -142,12 +142,14 @@ async fn ambiguous_failed_admissions_preserve_trusted_lifecycle_identity() {
             crate::model_turn::ModelTurn,
             stravia_runtime_contract::model_turn::ModelTurnError,
         > {
+            let lineage = input.lineage.as_ref();
+            let conversation = lineage.and_then(|l| l.client_conversation());
             self.recorded.lock().push((
-                input.user_prompt_index,
-                input.client_conversation_id.clone(),
-                input.client_conversation_created_at_ms,
-                input.context_window_id,
-                input.logical_turn_id,
+                lineage.and_then(|l| l.user_prompt_index()),
+                conversation.map(|c| c.id.clone()),
+                conversation.map(|c| c.created_at_ms),
+                lineage.and_then(|l| l.virtual_window()).map(|w| w.id),
+                lineage.and_then(|l| l.logical_turn()).map(|t| t.id),
             ));
             self.inner.execute(input).await
         }
