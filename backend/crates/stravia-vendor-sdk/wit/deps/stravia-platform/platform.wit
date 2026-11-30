@@ -1,0 +1,140 @@
+// Stravia host-native shared vendor platform helpers, version 1.0.0.
+//
+// `helpers` contains timeless, vendor-agnostic primitives (HTTP/OAuth error
+// classification, URL resolution, metadata/plan/account normalization).
+// Vendor- or model-era-specific compatibility rules live in `vendor-compat`
+// so they can evolve or retire independently without polluting core helpers.
+package stravia:platform@1.0.0;
+
+/// Timeless, vendor-agnostic platform helpers provided by the Stravia host runtime.
+interface helpers {
+    /// HTTP header name/raw-bytes pair.
+    record header-field {
+        name: string,
+        value: list<u8>,
+    }
+
+    /// Self-contained error representation mapped to `PluginError` by the guest SDK.
+    record platform-error {
+        /// Stable machine classification:
+        /// "unsupported", "invalid", "invalid-response", "auth",
+        /// "continuation-not-found", "continuation-unavailable",
+        /// "protected-reasoning-rejected", "upstream", "resource-exhausted",
+        /// "provider-not-found", "trapped".
+        code: string,
+        message: string,
+        upstream-status: option<u16>,
+        model-error-kind: option<string>,
+        retry-after-millis: option<u64>,
+        transport-failure: option<string>,
+    }
+
+    /// Classify an upstream HTTP error response (status + headers + body), including
+    /// `Retry-After` parsing, continuation-not-found, Anthropic subscription exhaustion,
+    /// and request-error evidence preservation.
+    classify-upstream-error: func(
+        status: u16,
+        headers: list<header-field>,
+        body: list<u8>,
+    ) -> platform-error;
+
+    /// Classify an OAuth token-endpoint error response.
+    classify-oauth-token-error: func(
+        status: u16,
+        headers: list<header-field>,
+        body: list<u8>,
+    ) -> platform-error;
+
+    /// Join a codec-owned path onto a provider base URL without duplicating
+    /// trailing version segments (`/v1/v1/...`).
+    endpoint-url: func(base-url: string, path: string) -> result<string, platform-error>;
+
+    /// Resolve the conventional model discovery URL relative to a provider base URL.
+    model-discovery-url: func(base-url: string) -> result<string, platform-error>;
+
+    /// Normalize raw upstream model-discovery metadata JSON object into Stravia's
+    /// persistent model metadata map.
+    normalize-source-metadata: func(object-json: list<u8>) -> result<list<u8>, platform-error>;
+
+    /// Format a raw subscription plan token into a human-readable display name.
+    format-plan-display-name: func(raw: string) -> option<string>;
+
+    /// Select the first readable account label from priority-ordered candidates.
+    first-account-label: func(candidates: list<option<string>>) -> option<string>;
+}
+
+/// Optional vendor- and model-era-specific compatibility helpers provided by
+/// the Stravia host runtime. Isolated from `helpers` so upstream model-family
+/// rules can be updated atomically on the host or superseded without affecting
+/// the vendor-agnostic platform contract.
+interface vendor-compat {
+    use helpers.{platform-error};
+
+    /// Detect whether an upstream Anthropic JSON error payload represents a
+    /// protected-reasoning rejection before any response event was emitted.
+    classify-anthropic-error: func(
+        body-json: list<u8>,
+        saw-response-event: bool,
+    ) -> option<platform-error>;
+
+    /// Check whether an Anthropic error message indicates invalid thinking signature
+    /// or redacted_thinking rejection.
+    is-anthropic-protected-reasoning-message: func(message: string) -> bool;
+
+    /// Apply Anthropic Messages egress metadata (capabilities, reasoning_efforts,
+    /// automatic max_tokens from model metadata) to canonical `AiRequest` JSON bytes.
+    apply-anthropic-egress-metadata: func(
+        provider-json: list<u8>,
+        request-json: list<u8>,
+    ) -> result<list<u8>, platform-error>;
+
+    /// Evaluate host-owned Anthropic thinking profile & capability rules for a model.
+    evaluate-anthropic-thinking: func(
+        input-json: list<u8>,
+    ) -> result<list<u8>, platform-error>;
+
+    /// Atomically normalize an encoded Anthropic Messages request body's `thinking`,
+    /// `output_config.effort`, `max_tokens`, `tool_choice`, and `context_management`
+    /// fields on the host so host model-rule upgrades apply coherently to older plugins.
+    normalize-anthropic-thinking: func(
+        input-json: list<u8>,
+    ) -> result<list<u8>, platform-error>;
+
+    /// Run host-owned Anthropic thinking effort/budget calculations (`clamp_effort`,
+    /// `resolve_effort`, `static_budget`, `raise_explicit_max_tokens`,
+    /// `fit_budget_within_auto_limit`, `cap_effort_at_high`).
+    anthropic-thinking-math: func(
+        input-json: list<u8>,
+    ) -> result<list<u8>, platform-error>;
+
+    /// Apply host-owned OpenAI-compatible vendor thinking controls and DeepSeek
+    /// reasoning-history normalization to canonical `AiRequest` JSON bytes.
+    apply-vendor-thinking: func(
+        vendor-id: string,
+        provider-json: list<u8>,
+        protocol: string,
+        request-json: list<u8>,
+    ) -> result<list<u8>, platform-error>;
+
+    /// Check whether a vendor supports thinking across all models in discovery.
+    vendor-thinking-supports-all-models: func(vendor-id: string) -> bool;
+
+    /// Decorate a `DiscoveredModel` JSON object with host-known fallback
+    /// `reasoning_efforts` metadata for `vendor-id`.
+    decorate-discovered-model: func(
+        vendor-id: string,
+        model-json: list<u8>,
+    ) -> result<list<u8>, platform-error>;
+
+    /// Check whether a Gemini model name supports imported tool history (Gemini 3+).
+    gemini-supports-imported-tool-history: func(model: string) -> bool;
+
+    /// Rewrite an encoded Gemini request body JSON bytes to add Google's import marker
+    /// on unsigned current-turn function calls.
+    gemini-prepare-imported-tool-history: func(
+        body-json: list<u8>,
+    ) -> result<list<u8>, platform-error>;
+
+    /// Look up the Stravia catalog adapter id for an upstream npm package name.
+    catalog-adapter-id-for-package: func(npm-package: string) -> option<string>;
+}

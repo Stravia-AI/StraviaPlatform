@@ -1,22 +1,23 @@
 //! 把 codec 编码出的思考控制改写为目标 Claude 型号接受的形态。
 //!
-//! 共享型号规则、统一出口静态预算表与 `max_tokens` 缓冲规则由
-//! `stravia_protocol_codec::codec::thinking` 提供；本模块只补充 Claude Code
-//! 专有的上下文管理、强制工具调用降级与摘要显示默认值。
+//! 思考规则评估与整段请求体归一化均原子委托给宿主
+//! `stravia:platform/vendor-compat@1.0.0`，避免宿主更新型号规则后与旧插件产生
+//! 半新半旧行为分裂；本模块仅保留 Claude Code 专有的 `per_turn_effort`、
+//! `mid_conversation_tools` 与摘要意图保留入口。
 
 use serde_json::{Map, Value, json};
-use stravia_protocol_codec::codec::thinking::{
-    ANTHROPIC_EFFORTS as EFFORTS, AnthropicModelFamily as Family, AnthropicModelProfile,
-    AnthropicRevision as Revision, AnthropicThinkingCapabilities, MIN_THINKING_BUDGET,
-    cap_anthropic_effort_at_high as cap_at_high, fit_budget_within_auto_limit,
-    parse_anthropic_effort as parse_effort, parse_known_anthropic_model as parse_known,
-    raise_explicit_max_tokens, static_budget_for_effort,
+#[cfg(test)]
+use stravia_vendor_sdk::platform::cap_anthropic_effort_at_high;
+use stravia_vendor_sdk::platform::{
+    AnthropicThinkingCapabilities, AnthropicThinkingProfile, EvaluateAnthropicThinkingInput,
+    NormalizeAnthropicThinkingInput, evaluate_anthropic_thinking, normalize_anthropic_thinking,
 };
-use stravia_runtime_contract::thinking::effort_is_off;
 
 use crate::capabilities::ModelCapabilities;
 
-const MIN_BUDGET: u64 = MIN_THINKING_BUDGET as u64;
+#[cfg(test)]
+const MIN_BUDGET: u64 = 1024;
+#[cfg(test)]
 const CLEAR_THINKING_EDIT: &str = "clear_thinking_20251015";
 
 #[derive(Clone, Copy, Debug)]
@@ -36,32 +37,34 @@ impl Default for NormalizeOptions {
     }
 }
 
-/// 目标型号的线上能力。共享规则统一委托给 [`AnthropicModelProfile`]；
+/// 目标型号的线上能力。共享规则统一委托给宿主 [`AnthropicThinkingProfile`]；
 /// 本结构只补充 Claude Code 专有的 `per_turn_effort` 与 `mid_conversation_tools`。
 pub(crate) struct ModelProfile<'a> {
-    shared_caps: AnthropicThinkingCapabilities,
-    known: Option<(Family, Revision)>,
+    profile: AnthropicThinkingProfile,
     caps: &'a ModelCapabilities,
 }
 
 impl<'a> ModelProfile<'a> {
     /// 型号 ID 与发现数据都无法识别时返回 `None`，调用方应原样透传。
     pub(crate) fn new(model: &str, caps: &'a ModelCapabilities) -> Option<Self> {
-        let known = parse_known(model);
-        if known.is_none() && caps.is_empty() {
-            return None;
-        }
+        stravia_vendor_common::ensure_native_platform();
         let shared_caps = AnthropicThinkingCapabilities {
             thinking: caps.thinking,
             adaptive: caps.adaptive,
             enabled: caps.enabled,
             efforts: caps.efforts.clone(),
         };
-        Some(Self {
-            shared_caps,
-            known,
-            caps,
+        let profile = evaluate_anthropic_thinking(&EvaluateAnthropicThinkingInput {
+            model_id: model.to_owned(),
+            raw_capabilities: None,
+            declared_efforts: None,
+            capabilities_override: Some(shared_caps),
         })
+        .ok()?;
+        if !profile.is_recognized && caps.is_empty() {
+            return None;
+        }
+        Some(Self { profile, caps })
     }
 
     pub(crate) fn of_request(
@@ -71,76 +74,42 @@ impl<'a> ModelProfile<'a> {
         Self::new(object.get("model").and_then(Value::as_str)?, caps)
     }
 
-    fn shared(&self) -> AnthropicModelProfile<'_> {
-        AnthropicModelProfile::from_known(self.known, &self.shared_caps)
-    }
-
     pub(crate) fn accepts_prefill(&self) -> bool {
-        self.shared().accepts_prefill()
+        self.profile.accepts_prefill
     }
 
     pub(crate) fn adaptive_only(&self) -> bool {
-        self.shared().adaptive_only()
-    }
-
-    fn supports_adaptive(&self) -> bool {
-        self.shared().supports_adaptive()
+        self.profile.adaptive_only
     }
 
     fn adaptive_by_default(&self) -> bool {
-        self.shared().adaptive_by_default()
-    }
-
-    fn always_on(&self) -> bool {
-        self.shared().always_on()
-    }
-
-    fn between_tools(&self) -> bool {
-        self.shared().between_tools()
-    }
-
-    fn disabled_requires_effort_cap(&self) -> bool {
-        self.shared().disabled_requires_effort_cap()
-    }
-
-    fn forced_tool_use(&self) -> bool {
-        self.shared().forced_tool_use()
-    }
-
-    fn default_display_summarized(&self) -> bool {
-        self.adaptive_only()
+        self.profile.adaptive_by_default
     }
 
     pub(crate) fn per_turn_effort(&self) -> bool {
         self.caps.per_turn_effort.unwrap_or(matches!(
-            self.known,
-            Some((Family::Opus | Family::Sonnet | Family::Haiku, [5, 5, 0]))
-                | Some((Family::Fable | Family::Mythos, [5, 1, 0]))
-                | Some((Family::Fable, [5, 2, 0]))
+            (
+                self.profile.known_family.as_deref(),
+                self.profile.known_revision
+            ),
+            (Some("opus" | "sonnet" | "haiku"), Some([5, 5, 0]))
+                | (Some("fable" | "mythos"), Some([5, 1, 0]))
+                | (Some("fable"), Some([5, 2, 0]))
         ))
     }
 
     pub(crate) fn mid_conversation_tools(&self) -> bool {
         self.caps.mid_conversation_system != Some(false)
             && self.caps.mid_conversation_tools.unwrap_or(matches!(
-                self.known,
-                Some((Family::Opus, [4, 8, 0] | [5, 0, 0] | [5, 5, 0]))
-                    | Some((Family::Sonnet | Family::Haiku, [5, 5, 0]))
-                    | Some((Family::Fable | Family::Mythos, [5, 0, 0] | [5, 1, 0]))
-                    | Some((Family::Fable, [5, 2, 0]))
+                (
+                    self.profile.known_family.as_deref(),
+                    self.profile.known_revision
+                ),
+                (Some("opus"), Some([4, 8, 0] | [5, 0, 0] | [5, 5, 0]))
+                    | (Some("sonnet" | "haiku"), Some([5, 5, 0]))
+                    | (Some("fable" | "mythos"), Some([5, 0, 0] | [5, 1, 0]))
+                    | (Some("fable"), Some([5, 2, 0]))
             ))
-    }
-
-    fn clamp_effort(&self, requested: &str) -> Option<&str> {
-        let clamped = self.shared().clamp_effort(requested)?.to_owned();
-        if let Some(efforts) = &self.caps.efforts
-            && let Some(found) = efforts
-                .iter()
-                .find(|candidate| candidate.as_str() == clamped)
-        {
-            return Some(found.as_str());
-        }
-        EFFORTS.into_iter().find(|candidate| *candidate == clamped)
     }
 }
 
@@ -149,98 +118,35 @@ pub(crate) fn reasoning_efforts(model_id: &str, caps: &ModelCapabilities) -> Opt
     if caps.thinking == Some(false) || caps.efforts.is_none() {
         return None;
     }
+    stravia_vendor_common::ensure_native_platform();
     let shared_caps = AnthropicThinkingCapabilities {
         thinking: caps.thinking,
         adaptive: caps.adaptive,
         enabled: caps.enabled,
         efforts: caps.efforts.clone(),
     };
-    let profile = AnthropicModelProfile::new(model_id, &shared_caps);
+    let profile = evaluate_anthropic_thinking(&EvaluateAnthropicThinkingInput {
+        model_id: model_id.to_owned(),
+        raw_capabilities: None,
+        declared_efforts: None,
+        capabilities_override: Some(shared_caps),
+    })
+    .ok()?;
     Some(
         profile
-            .discovery_efforts()
+            .discovery_efforts
             .into_iter()
             .map(Value::String)
             .collect(),
     )
 }
 
-fn is_forced_tool_choice(object: &Map<String, Value>) -> bool {
-    object
-        .get("tool_choice")
-        .and_then(|choice| choice.get("type"))
-        .and_then(Value::as_str)
-        .is_some_and(|kind| matches!(kind, "any" | "tool"))
-}
-
-fn set_effort(object: &mut Map<String, Value>, effort: Option<&str>) {
-    match effort {
-        Some(effort) => {
-            let config = object.entry("output_config").or_insert_with(|| json!({}));
-            if let Some(config) = config.as_object_mut() {
-                config.insert("effort".into(), Value::String(effort.into()));
-            }
-        }
-        None => {
-            if let Some(config) = object
-                .get_mut("output_config")
-                .and_then(Value::as_object_mut)
-            {
-                config.remove("effort");
-                if config.is_empty() {
-                    object.remove("output_config");
-                }
-            }
-        }
-    }
-}
-
-/// `clear_thinking` 编辑要求思考开启；关闭思考时一并移除，避免 400。
-fn drop_clear_thinking(object: &mut Map<String, Value>) {
-    let Some(management) = object
-        .get_mut("context_management")
-        .and_then(Value::as_object_mut)
-    else {
-        return;
-    };
-    if let Some(edits) = management.get_mut("edits").and_then(Value::as_array_mut) {
-        edits.retain(|edit| edit.get("type").and_then(Value::as_str) != Some(CLEAR_THINKING_EDIT));
-        if edits.is_empty() {
-            object.remove("context_management");
-        }
-    }
-}
-
-fn raise_max_tokens(object: &mut Map<String, Value>, budget: u64) {
-    let Some(current) = object.get("max_tokens").and_then(Value::as_u64) else {
-        return;
-    };
-    let floor = raise_explicit_max_tokens(
-        u32::try_from(current).unwrap_or(u32::MAX),
-        u32::try_from(budget).unwrap_or(u32::MAX),
-    ) as u64;
-    if current < floor {
-        object.insert("max_tokens".into(), json!(floor));
-    }
-}
-
-fn fit_budget_within_default(object: &Map<String, Value>, budget: u64) -> Option<u64> {
-    let Some(limit) = object.get("max_tokens").and_then(Value::as_u64) else {
-        return Some(budget);
-    };
-    fit_budget_within_auto_limit(
-        u32::try_from(limit).unwrap_or(u32::MAX),
-        u32::try_from(budget).unwrap_or(u32::MAX),
-    )
-    .map(u64::from)
-}
-
 /// The CLI accepts an omitted or summarized thinking transcript, not canonical
 /// summary verbosity names.
 pub(crate) fn summary_display(
-    summary: &stravia_runtime_contract::protocol::ir::ReasoningSummary,
+    summary: &stravia_protocol_contract::protocol::ir::ReasoningSummary,
 ) -> &'static str {
-    use stravia_runtime_contract::protocol::ir::ReasoningSummary;
+    use stravia_protocol_contract::protocol::ir::ReasoningSummary;
     match summary {
         ReasoningSummary::None => "omitted",
         ReasoningSummary::Auto | ReasoningSummary::Concise | ReasoningSummary::Detailed => {
@@ -271,208 +177,33 @@ pub(crate) fn preserve_implicit_summary_intent(
     }
 }
 
-/// 改写 `thinking`、`output_config.effort`、显式给出的 `max_tokens` 与强制
-/// `tool_choice`，使请求落在目标型号的接受范围内。`auto_output_limit` 表示
-/// `max_tokens` 由发现数据或编码器必填回退补出，此时保留该上限并收缩思考预算，
-/// 不把它当作可抬高的显式选择。无法识别的型号原样透传。
-/// 自动上限容不下合法思考预算时返回错误，不静默关闭客户端请求的思考。
+/// 原子委托宿主归一化 `thinking`、`output_config.effort`、显式 `max_tokens` 与
+/// 强制 `tool_choice`，使请求落在目标型号的接受范围内。
 pub(crate) fn normalize(
     object: &mut Map<String, Value>,
     caps: &ModelCapabilities,
     options: NormalizeOptions,
 ) -> Result<(), String> {
-    sanitize_display(object);
-    let Some(profile) = ModelProfile::of_request(object, caps) else {
-        return Ok(());
+    stravia_vendor_common::ensure_native_platform();
+    let shared_caps = AnthropicThinkingCapabilities {
+        thinking: caps.thinking,
+        adaptive: caps.adaptive,
+        enabled: caps.enabled,
+        efforts: caps.efforts.clone(),
     };
-    if profile.known.is_none()
-        && caps.thinking != Some(false)
-        && caps.adaptive.is_none()
-        && caps.enabled.is_none()
-    {
-        // effort 声明不提供思考模式或预算证据；只归一强度，不推导思考类型。
-        if let Some(efforts) = &caps.efforts {
-            let requested = object
-                .get("output_config")
-                .and_then(|config| config.get("effort"))
-                .and_then(Value::as_str);
-            if requested.is_none() {
-                if options.allow_default_effort {
-                    set_effort(object, profile.clamp_effort("medium"));
-                }
-            } else if requested.is_some_and(|value| !efforts.iter().any(|effort| effort == value)) {
-                set_effort(object, None);
-            }
-        }
-        return Ok(());
-    }
-    if caps.thinking == Some(false) {
-        // 型号声明不支持思考：任何思考控制都会 400，整体移除。
-        object.remove("thinking");
-        drop_clear_thinking(object);
-        set_effort(object, None);
-        return Ok(());
-    }
-    let thinking = object.get("thinking").and_then(Value::as_object);
-    let kind = thinking
-        .and_then(|thinking| thinking.get("type"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let budget = thinking
-        .and_then(|thinking| thinking.get("budget_tokens"))
-        .and_then(Value::as_u64);
-    let display = thinking
-        .and_then(|thinking| thinking.get("display"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let requested = object
-        .get("output_config")
-        .and_then(|config| config.get("effort"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    // 插件统一采用 medium；显式强度、预算换算及型号能力始终优先。
-    let default_effort = (options.allow_default_effort && requested.is_none()).then_some("medium");
-
-    let mut forced = is_forced_tool_choice(object);
-    if forced && !profile.forced_tool_use() {
-        if let Some(choice) = object.get_mut("tool_choice").and_then(Value::as_object_mut) {
-            choice.insert("type".into(), Value::String("auto".into()));
-            choice.remove("name");
-        }
-        forced = false;
-    }
-
-    let effort = requested.as_deref().and_then(|value| {
-        caps.efforts
-            .as_ref()
-            .filter(|efforts| efforts.iter().any(|candidate| candidate == value))
-            .map(|_| value)
-            .or_else(|| parse_effort(value))
-    });
-    let off = options.explicit_off
-        || matches!(kind.as_deref(), Some("disabled" | "between_tools"))
-        || requested.as_deref().is_some_and(effort_is_off);
-    let on = !off && matches!(kind.as_deref(), Some("adaptive" | "enabled"));
-
-    if off {
-        let effort = effort.or(default_effort);
-        let effort = if profile.always_on() {
-            // 关不掉思考的型号：省略 `thinking`（缺省即自适应），用最低 effort 近似关闭。
-            object.remove("thinking");
-            Some("low")
-        } else if profile.between_tools() {
-            object.insert("thinking".into(), json!({ "type": "between_tools" }));
-            effort.and_then(parse_effort).map(cap_at_high)
-        } else {
-            object.insert("thinking".into(), json!({ "type": "disabled" }));
-            if profile.disabled_requires_effort_cap() {
-                effort.and_then(parse_effort).map(cap_at_high)
-            } else {
-                effort
-            }
-        };
-        drop_clear_thinking(object);
-        set_effort(object, effort.and_then(|value| profile.clamp_effort(value)));
-        return Ok(());
-    }
-
-    if !on {
-        if profile.adaptive_by_default() && kind.is_none() {
-            let thinking = json!({
-                "type": "adaptive",
-                "display": display.as_deref().unwrap_or("summarized")
-            });
-            // Keep summary opt-in independent of the model's native intensity.
-            object.insert("thinking".into(), thinking);
-        }
-        set_effort(
-            object,
-            effort
-                .or(default_effort)
-                .and_then(|value| profile.clamp_effort(value)),
-        );
-        return Ok(());
-    }
-
-    let manual = if !profile.supports_adaptive() {
-        true
-    } else if profile.adaptive_only() {
-        false
-    } else {
-        // Opus/Sonnet 4.6 两种模式都接受：保留客户端明确给出的预算，其余走自适应。
-        kind.as_deref() == Some("enabled") && budget.is_some() && !forced
-    };
-    if manual && forced {
-        // 手动预算与强制工具调用互斥，且该型号没有自适应可换：以工具调用为准。
-        object.remove("thinking");
-        drop_clear_thinking(object);
-        set_effort(
-            object,
-            effort
-                .or(default_effort)
-                .and_then(|value| profile.clamp_effort(value)),
-        );
-        return Ok(());
-    }
-
-    if manual {
-        let mut budget = budget
-            .unwrap_or_else(|| static_budget_for_effort(effort, None) as u64)
-            .max(MIN_BUDGET);
-        if options.auto_output_limit {
-            budget = fit_budget_within_default(object, budget)
-                .ok_or("Anthropic enabled thinking requires max_tokens greater than 1024")?;
-        }
-        let mut thinking = json!({ "type": "enabled", "budget_tokens": budget });
-        if let Some(display) = display {
-            thinking["display"] = Value::String(display);
-        }
-        object.insert("thinking".into(), thinking);
-        // 自动补出的上限不得被预算抬高；显式上限沿用既有抬高规则。
-        if !options.auto_output_limit {
-            raise_max_tokens(object, budget);
-        }
-        set_effort(
-            object,
-            effort
-                .or(default_effort)
-                .and_then(|value| profile.clamp_effort(value)),
-        );
-    } else {
-        let mut thinking = json!({ "type": "adaptive" });
-        let display = display.or_else(|| {
-            profile
-                .default_display_summarized()
-                .then(|| "summarized".to_owned())
-        });
-        if let Some(display) = display {
-            thinking["display"] = Value::String(display);
-        }
-        object.insert("thinking".into(), thinking);
-        let effort = effort.or(default_effort);
-        set_effort(object, effort.and_then(|value| profile.clamp_effort(value)));
+    let body = Value::Object(std::mem::take(object));
+    let normalized = normalize_anthropic_thinking(&NormalizeAnthropicThinkingInput {
+        body,
+        capabilities_override: Some(shared_caps),
+        auto_output_limit: options.auto_output_limit,
+        allow_default_effort: options.allow_default_effort,
+        explicit_off: options.explicit_off,
+    })
+    .map_err(|err| err.message)?;
+    if let Value::Object(map) = normalized {
+        *object = map;
     }
     Ok(())
-}
-
-/// `thinking.display` 接受官方 `summarized` / `omitted` / `updates`。Open Responses 入口把
-/// `reasoning.summary`（`auto`/`concise`/`detailed`）原样带成 display，这些值都表示
-/// 要摘要；其余取值丢弃后由型号默认值决定。`updates` 的 beta 由 request 模块添加。
-fn sanitize_display(object: &mut Map<String, Value>) {
-    let Some(thinking) = object.get_mut("thinking").and_then(Value::as_object_mut) else {
-        return;
-    };
-    let display = match thinking.get("display").and_then(Value::as_str) {
-        None => return,
-        Some("summarized" | "auto" | "concise" | "detailed") => Some("summarized"),
-        Some("omitted" | "none" | "disabled" | "hidden") => Some("omitted"),
-        Some("updates") => Some("updates"),
-        Some(_) => None,
-    };
-    match display {
-        Some(display) => thinking.insert("display".into(), Value::String(display.into())),
-        None => thinking.remove("display"),
-    };
 }
 
 #[cfg(test)]
@@ -484,7 +215,7 @@ mod tests {
 
     #[test]
     fn canonical_summary_maps_to_official_display_and_preserves_implicit_intent() {
-        use stravia_runtime_contract::protocol::ir::ReasoningSummary;
+        use stravia_protocol_contract::protocol::ir::ReasoningSummary;
         for (summary, expected) in [
             (ReasoningSummary::None, "omitted"),
             (ReasoningSummary::Auto, "summarized"),
@@ -554,7 +285,8 @@ mod tests {
 
     #[test]
     fn haiku_five_five_preserves_adaptive_effort_and_limits_disabled_effort() {
-        for effort in EFFORTS {
+        stravia_vendor_common::ensure_native_platform();
+        for effort in crate::capabilities::EFFORTS {
             let body = run_with_limit(
                 "claude-haiku-5-5",
                 128_000,
@@ -572,7 +304,10 @@ mod tests {
                 }),
             );
             assert_eq!(off["thinking"]["type"], "disabled");
-            assert_eq!(off["output_config"]["effort"], cap_at_high(effort));
+            assert_eq!(
+                off["output_config"]["effort"],
+                cap_anthropic_effort_at_high(effort)
+            );
         }
         let old = run("claude-haiku-4-5", adaptive("medium"));
         assert_eq!(old["thinking"]["type"], "enabled");
@@ -600,16 +335,23 @@ mod tests {
 
     #[test]
     fn revision_parsing_ignores_date_suffixes() {
-        let parse = parse_known;
-        assert_eq!(parse("claude-opus-5-5"), Some((Family::Opus, [5, 5, 0])));
-        assert_eq!(parse("claude-opus-4.8"), Some((Family::Opus, [4, 8, 0])));
+        let parse = |model: &str| {
+            let empty = ModelCapabilities::default();
+            let profile = ModelProfile::new(model, &empty)?;
+            Some((
+                profile.profile.known_family?,
+                profile.profile.known_revision?,
+            ))
+        };
+        assert_eq!(parse("claude-opus-5-5"), Some(("opus".into(), [5, 5, 0])));
+        assert_eq!(parse("claude-opus-4.8"), Some(("opus".into(), [4, 8, 0])));
         assert_eq!(
             parse("claude-opus-4-1-20250805"),
-            Some((Family::Opus, [4, 1, 0]))
+            Some(("opus".into(), [4, 1, 0]))
         );
         assert_eq!(
             parse("claude-3-opus-20240229"),
-            Some((Family::Opus, [0, 0, 0]))
+            Some(("opus".into(), [0, 0, 0]))
         );
         assert!(parse("claude-mythos-preview").is_none());
         assert!(parse("gpt-5").is_none());

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use stravia_runtime_contract::protocol::ir::{AiRequest, AiResponse, NativeCompactionResponse};
+use stravia_protocol_contract::protocol::ir::{AiRequest, AiResponse, NativeCompactionResponse};
 
 use crate::bindings::stravia::vendor::types;
 use crate::descriptor::{Capability, VendorDescriptor};
@@ -41,7 +41,7 @@ impl ErrorKind {
     /// semantics and Retry-After. The host, not the guest, decides whether and
     /// when to retry.
     pub fn upstream(
-        model_error_kind: Option<stravia_runtime_contract::protocol::ir::AiErrorKind>,
+        model_error_kind: Option<stravia_protocol_contract::protocol::ir::AiErrorKind>,
         retry_after: Option<Duration>,
     ) -> Self {
         Self::Upstream(UpstreamFailure {
@@ -55,7 +55,7 @@ impl ErrorKind {
     /// Construct an upstream failure known to be specific to one transport.
     /// This is policy input for the host; guests must not replay the request.
     pub fn upstream_transport(
-        model_error_kind: Option<stravia_runtime_contract::protocol::ir::AiErrorKind>,
+        model_error_kind: Option<stravia_protocol_contract::protocol::ir::AiErrorKind>,
         retry_after: Option<Duration>,
         transport_failure: TransportFailure,
     ) -> Self {
@@ -71,7 +71,7 @@ impl ErrorKind {
         Self::upstream(None, None)
     }
 
-    pub fn model_error_kind(&self) -> Option<stravia_runtime_contract::protocol::ir::AiErrorKind> {
+    pub fn model_error_kind(&self) -> Option<stravia_protocol_contract::protocol::ir::AiErrorKind> {
         match self {
             Self::Upstream(failure) => failure.model_error_kind.as_ref().map(Into::into),
             _ => None,
@@ -100,9 +100,9 @@ impl ErrorKind {
     }
 }
 
-impl From<stravia_runtime_contract::protocol::ir::AiErrorKind> for ModelErrorKind {
-    fn from(value: stravia_runtime_contract::protocol::ir::AiErrorKind) -> Self {
-        use stravia_runtime_contract::protocol::ir::AiErrorKind;
+impl From<stravia_protocol_contract::protocol::ir::AiErrorKind> for ModelErrorKind {
+    fn from(value: stravia_protocol_contract::protocol::ir::AiErrorKind) -> Self {
+        use stravia_protocol_contract::protocol::ir::AiErrorKind;
         match value {
             AiErrorKind::AuthenticationError => Self::AuthenticationError,
             AiErrorKind::AuthorizationError => Self::AuthorizationError,
@@ -123,13 +123,13 @@ impl From<stravia_runtime_contract::protocol::ir::AiErrorKind> for ModelErrorKin
     }
 }
 
-impl From<ModelErrorKind> for stravia_runtime_contract::protocol::ir::AiErrorKind {
+impl From<ModelErrorKind> for stravia_protocol_contract::protocol::ir::AiErrorKind {
     fn from(value: ModelErrorKind) -> Self {
         Self::from(&value)
     }
 }
 
-impl From<&ModelErrorKind> for stravia_runtime_contract::protocol::ir::AiErrorKind {
+impl From<&ModelErrorKind> for stravia_protocol_contract::protocol::ir::AiErrorKind {
     fn from(value: &ModelErrorKind) -> Self {
         match value {
             ModelErrorKind::AuthenticationError => Self::AuthenticationError,
@@ -154,7 +154,7 @@ impl From<&ModelErrorKind> for stravia_runtime_contract::protocol::ir::AiErrorKi
 #[cfg(test)]
 mod error_conversion_tests {
     use super::*;
-    use stravia_runtime_contract::protocol::ir::AiErrorKind;
+    use stravia_protocol_contract::protocol::ir::AiErrorKind;
 
     #[test]
     fn model_classifications_convert_conservatively() {
@@ -394,7 +394,7 @@ pub struct SearchResponse {
     pub limitations: Vec<String>,
     /// Canonical Usage JSON when the upstream reported it; absent remains
     /// unknown and must never be replaced with fabricated zeros.
-    pub usage: Option<stravia_runtime_contract::protocol::ir::Usage>,
+    pub usage: Option<stravia_protocol_contract::protocol::ir::Usage>,
 }
 
 mod base64_bytes {
@@ -478,7 +478,7 @@ pub struct MediaImageResponse {
     pub revised_prompt: Option<String>,
     /// Confirmed canonical upstream usage when reported; absence remains
     /// unknown and must not be converted to zero.
-    pub usage: Option<stravia_runtime_contract::protocol::ir::Usage>,
+    pub usage: Option<stravia_protocol_contract::protocol::ir::Usage>,
 }
 
 #[cfg(test)]
@@ -1027,6 +1027,11 @@ impl OperationInput {
 #[derive(Debug, Clone)]
 pub enum OperationOutput {
     Infer(Box<AiResponse>),
+    /// Opaque pre-serialized canonical `AiResponse` JSON bytes returned by guests
+    /// that forward host-decoded responses without deserializing them. On the host,
+    /// `OperationOutput::decode_for_host` always materializes [`Self::Infer`].
+    #[doc(hidden)]
+    InferRaw(Vec<u8>),
     Compact(NativeCompactionResponse),
     Search(SearchResponse),
     MediaImage(MediaImageResponse),
@@ -1060,6 +1065,7 @@ impl OperationOutput {
     fn encode_for(&self, operation: Operation) -> Result<Vec<u8>, PluginError> {
         match (operation, self) {
             (Operation::Infer, Self::Infer(value)) => encode_body(value),
+            (Operation::Infer, Self::InferRaw(bytes)) => Ok(bytes.clone()),
             (Operation::Compact, Self::Compact(value)) => encode_body(value),
             (Operation::Search, Self::Search(value)) => encode_body(value),
             (Operation::MediaImage, Self::MediaImage(value)) => encode_body(value),
@@ -1156,7 +1162,7 @@ fn encode_canonical<T: Serialize>(value: &T) -> Result<types::CanonicalPayload, 
     Ok(types::CanonicalPayload {
         format: CANONICAL_FORMAT_VERSION,
         // Only immutable SDK DTO snapshots reach this private encoder.
-        body: stravia_runtime_contract::json::to_vec(value)
+        body: stravia_protocol_contract::json::to_vec(value)
             .map_err(|_| error(ErrorKind::Invalid, "operation result could not be encoded"))?,
     })
 }
@@ -1184,19 +1190,7 @@ pub fn descriptor_json<G: VendorGuest>() -> String {
     if descriptor.canonical_format_version != CANONICAL_FORMAT_VERSION {
         panic!("descriptor canonical_format_version does not match SDK");
     }
-    descriptor.validate().expect("guest descriptor is invalid");
     serde_json::to_string(&descriptor).expect("guest descriptor must serialize")
-}
-
-#[doc(hidden)]
-pub fn encode_protocol_selection(
-    provider: &ProviderSnapshot,
-    request: &AiRequest,
-) -> Result<(types::ProviderSnapshot, types::CanonicalPayload), PluginError> {
-    Ok((
-        provider.encode_for_host()?,
-        crate::encode_request_payload(request, &provider.protocol),
-    ))
 }
 
 fn admit_provider<G: VendorGuest>(
@@ -1534,28 +1528,5 @@ mod profile_admission_tests {
         let error = admit_provider::<MultiProfileGuest>(Operation::Infer, &snapshot("gamma"))
             .expect_err("unknown profile must be rejected");
         assert!(matches!(error.kind, ErrorKind::Unsupported));
-    }
-
-    #[test]
-    fn infer_and_compact_decode_normalize_compatibility_aliases() {
-        for operation in [Operation::Infer, Operation::Compact] {
-            let mut request = AiRequest::new("model", Vec::new());
-            request.parameters.candidate_count = Some(0);
-            request.parameters.logprobs = Some(0);
-            let input = types::OperationInput {
-                provider: snapshot("alpha").encode_for_host().unwrap(),
-                input: crate::encode_request_payload(&request, "openai-chat"),
-            };
-            let decoded = OperationInput::decode(operation, "default", input).unwrap();
-            let request = match decoded {
-                OperationInput::Infer { request, .. } | OperationInput::Compact { request, .. } => {
-                    request
-                }
-                _ => panic!("unexpected operation"),
-            };
-            assert_eq!(request.parameters.candidate_count, Some(0));
-            assert_eq!(request.parameters.logprobs, Some(0));
-            assert!(!request.meta.vendor.ingress.contains_key("n"));
-        }
     }
 }

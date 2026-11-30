@@ -16,7 +16,13 @@ use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConf
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use crate::bindings;
+use crate::bindings::stravia::codec::{
+    open_responses as wit_open_responses, transform as wit_codec,
+};
 use crate::bindings::stravia::net::{http as net_http, types as net_types, websocket as net_ws};
+use crate::bindings::stravia::platform::{
+    helpers as wit_platform, vendor_compat as wit_vendor_compat,
+};
 use crate::bindings::stravia::state::{
     journal as wit_journal, store as wit_state, volatile as wit_volatile,
 };
@@ -32,6 +38,7 @@ use stravia_vendor_sdk::state::MAX_PAYLOAD_BYTES;
 
 mod admission;
 mod compilation_cache;
+mod host_platform;
 mod residency;
 
 use admission::AdmissionRecords;
@@ -505,8 +512,7 @@ impl VendorRuntime {
         prepared: &bindings::VendorPre<StoreState>,
     ) -> Result<VendorDescriptor, LoadError> {
         let descriptor = self.read_descriptor(prepared).await?;
-        descriptor
-            .validate()
+        crate::descriptor_validation::validate_descriptor(&descriptor)
             .map_err(|error| LoadError::DescriptorInvalid(error.to_string()))?;
         if descriptor.canonical_format_version != CANONICAL_FORMAT_VERSION {
             return Err(LoadError::CanonicalFormat {
@@ -559,7 +565,7 @@ impl VendorRuntime {
         }
 
         let (sdk_provider, sdk_request) =
-            stravia_vendor_sdk::guest::encode_protocol_selection(provider, request)
+            crate::request_compat::encode_protocol_selection(provider, request)
                 .map_err(|_| RuntimeError::InvalidOutput)?;
         let wit_operation = convert_operation(operation.into());
         let wit_provider = convert_provider(sdk_provider);
@@ -577,7 +583,13 @@ impl VendorRuntime {
             generation: 0,
         };
         let engine = resident.prepared.engine();
-        let mut store = Self::new_store(engine, scope, None, false);
+        let mut store = Self::new_store(
+            engine,
+            scope,
+            None,
+            false,
+            plugin.descriptor().canonical_format_version,
+        );
         let cancel = store.data().cancellation.clone();
         let deadline = store.data().deadline.clone();
         let instantiate = resident.prepared.instantiate_async(&mut store);
@@ -662,7 +674,13 @@ impl VendorRuntime {
             .acquire_execution_slot(&scope.cancellation, &scope.deadline)
             .await?;
         let engine = resident.prepared.engine();
-        let mut store = Self::new_store(engine, scope, Some(operation), false);
+        let mut store = Self::new_store(
+            engine,
+            scope,
+            Some(operation),
+            false,
+            plugin.descriptor().canonical_format_version,
+        );
         let cancel = store.data().cancellation.clone();
         let deadline = store.data().deadline.clone();
         let instantiate = resident.prepared.instantiate_async(&mut store);
@@ -749,7 +767,13 @@ impl VendorRuntime {
             .acquire_execution_slot(&scope.cancellation, &scope.deadline)
             .await?;
         let engine = resident.prepared.engine();
-        let mut store = Self::new_store(engine, scope, None, true);
+        let mut store = Self::new_store(
+            engine,
+            scope,
+            None,
+            true,
+            plugin.descriptor().canonical_format_version,
+        );
         let cancel = store.data().cancellation.clone();
         let deadline = store.data().deadline.clone();
         let instantiate = resident.prepared.instantiate_async(&mut store);
@@ -810,13 +834,20 @@ impl VendorRuntime {
                         | "stravia:state/store"
                         | "stravia:state/volatile"
                         | "stravia:state/journal"
+                        | "stravia:codec/transform"
+                        | "stravia:codec/open-responses"
+                        | "stravia:platform/helpers"
+                        | "stravia:platform/vendor-compat"
                 ) {
-                    let (available_minor, available_abi) =
-                        if interface.starts_with("stravia:vendor/") {
-                            (0, "1.0.0")
-                        } else {
-                            (1, "1.1.0")
-                        };
+                    let (available_minor, available_abi) = if interface
+                        .starts_with("stravia:vendor/")
+                        || interface.starts_with("stravia:codec/")
+                        || interface.starts_with("stravia:platform/")
+                    {
+                        (0, "1.0.0")
+                    } else {
+                        (1, "1.1.0")
+                    };
                     // Compilation validates SemVer; only stable releases are
                     // eligible. Build metadata does not affect compatibility.
                     let release = version
@@ -935,7 +966,7 @@ impl VendorRuntime {
             .await
             .map_err(|error| LoadError::DescriptorExecution(error.to_string()))?;
         let engine = prepared.engine();
-        let mut store = Self::new_store(engine, scope, None, false);
+        let mut store = Self::new_store(engine, scope, None, false, CANONICAL_FORMAT_VERSION);
         let deadline = store.data().deadline.clone();
         let instantiate = prepared.instantiate_async(&mut store);
         let instance = tokio::select! {
@@ -966,6 +997,16 @@ impl VendorRuntime {
         wit_state::add_to_linker::<StoreState, HasSelf<StoreState>>(&mut linker, |state| state)?;
         wit_volatile::add_to_linker::<StoreState, HasSelf<StoreState>>(&mut linker, |state| state)?;
         wit_journal::add_to_linker::<StoreState, HasSelf<StoreState>>(&mut linker, |state| state)?;
+        wit_codec::add_to_linker::<StoreState, HasSelf<StoreState>>(&mut linker, |state| state)?;
+        wit_open_responses::add_to_linker::<StoreState, HasSelf<StoreState>>(
+            &mut linker,
+            |state| state,
+        )?;
+        wit_platform::add_to_linker::<StoreState, HasSelf<StoreState>>(&mut linker, |state| state)?;
+        wit_vendor_compat::add_to_linker::<StoreState, HasSelf<StoreState>>(
+            &mut linker,
+            |state| state,
+        )?;
         Ok(linker)
     }
 
@@ -974,6 +1015,7 @@ impl VendorRuntime {
         scope: OperationScope,
         operation: Option<Operation>,
         catalog_sync: bool,
+        canonical_format_version: u32,
     ) -> Store<StoreState> {
         let mut wasi = WasiCtx::builder();
         wasi.max_random_size(64 * 1024);
@@ -990,8 +1032,10 @@ impl VendorRuntime {
                 generation: scope.generation,
                 operation,
                 catalog_sync,
+                canonical_format_version,
                 upstream_starts: 0,
                 received_check_response: false,
+                codec_resources: 0,
             },
         );
         // Epoch interruption preempts CPU-bound guest loops for cancellation
@@ -1002,9 +1046,9 @@ impl VendorRuntime {
     }
 }
 
-struct StoreState {
+pub(crate) struct StoreState {
     wasi: WasiCtx,
-    table: ResourceTable,
+    pub(crate) table: ResourceTable,
     services: Arc<dyn HostServices>,
     cancellation: CancellationToken,
     deadline: Deadline,
@@ -1014,8 +1058,13 @@ struct StoreState {
     /// admitted under the services' own origin checks while every
     /// connection-scoped import remains rejected.
     catalog_sync: bool,
+    /// Declared canonical IR format version from the loaded component's descriptor.
+    /// Host→guest codec serialization projects responses and stream deltas for
+    /// this format version so older plugins remain forward-compatible.
+    pub(crate) canonical_format_version: u32,
     upstream_starts: usize,
     received_check_response: bool,
+    pub(crate) codec_resources: usize,
 }
 
 impl WasiView for StoreState {
@@ -2259,6 +2308,8 @@ mod deadline_tests {
             upstream_starts: 0,
             received_check_response: false,
             catalog_sync: false,
+            canonical_format_version: CANONICAL_FORMAT_VERSION,
+            codec_resources: 0,
         }
     }
 
@@ -2554,7 +2605,13 @@ mod profile_admission_tests {
             .await
             .expect("slot");
         let scope = OperationScope::new(Arc::new(DenyServices), cancel, deadline, 0);
-        let mut store = VendorRuntime::new_store(&runtime.engine, scope, None, false);
+        let mut store = VendorRuntime::new_store(
+            &runtime.engine,
+            scope,
+            None,
+            false,
+            CANONICAL_FORMAT_VERSION,
+        );
         let instance = pre
             .instantiate_async(&mut store)
             .await
@@ -2602,7 +2659,13 @@ mod profile_admission_tests {
                 .expect("slot");
             let scope =
                 OperationScope::new(Arc::new(DenyServices), cancel.clone(), deadline.clone(), 0);
-            let mut store = VendorRuntime::new_store(&runtime.engine, scope, None, false);
+            let mut store = VendorRuntime::new_store(
+                &runtime.engine,
+                scope,
+                None,
+                false,
+                CANONICAL_FORMAT_VERSION,
+            );
             pre.instantiate_async(&mut store)
                 .await
                 .unwrap_or_else(|error| {
@@ -2652,7 +2715,13 @@ mod profile_admission_tests {
             deadline: deadline.clone(),
             generation: 0,
         };
-        let mut store = VendorRuntime::new_store(&runtime.engine, scope, None, false);
+        let mut store = VendorRuntime::new_store(
+            &runtime.engine,
+            scope,
+            None,
+            false,
+            CANONICAL_FORMAT_VERSION,
+        );
         let instance = pre
             .instantiate_async(&mut store)
             .await

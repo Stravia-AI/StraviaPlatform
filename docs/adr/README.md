@@ -51,7 +51,6 @@
 - [ADR-0002](0002-web-access-provider-seam.md)：Core 拥有 Web Access，宿主注入 Provider adapter。
 - [ADR-0067](0067-separate-vendor-identity-from-package-and-protocol.md)：分离 Vendor 身份、安装包与协议。
 - [ADR-0068](0068-trust-vendor-plugins-with-connection-credentials.md)：Vendor 插件以受信任代码访问连接凭据。
-- [ADR-0069](0069-bundle-pinned-codecs-in-vendor-plugins.md)：Vendor 插件携带固定版本的 codec。
 - [ADR-0070](0070-run-all-model-vendors-as-wasm-plugins.md)：所有模型 Vendor 通过 Wasm 插件运行。
 - [ADR-0071](0071-orchestrate-vendors-through-host-network-capabilities.md)：经宿主受控网络能力编排 Vendor。
 - [ADR-0072](0072-use-wasmtime-components-and-wit-for-vendor-plugins.md)：用 Wasmtime Component 和 WIT 定义插件边界。
@@ -60,6 +59,7 @@
 - [ADR-0093](0093-split-controlled-network-into-stravia-net-with-major-version-admission.md)：`stravia-net` 按主版本准入。
 - [ADR-0094](0094-own-vendor-egress-with-rama-and-patched-rustls.md)：用 rama 和补丁版 rustls 统一 Vendor 出站。
 - [ADR-0095](0095-describe-client-egress-as-host-shapes.md)：通过宿主 Egress Shape 配置客户端出站。
+- [ADR-0101](0101-host-native-vendor-codec-and-platform-interfaces.md)：由宿主原生提供标准协议 Codec 与共享平台能力。
 
 ## 平台工具与内置 Agent
 

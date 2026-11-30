@@ -10,7 +10,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use stravia_runtime_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1;
+use stravia_protocol_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1;
 use stravia_vendor_sdk::net::Request;
 use stravia_vendor_sdk::{
     AuthResponse, AuthStep, Capability, ChannelDescriptor, ConfigField, ConfigFieldKind,
@@ -125,7 +125,7 @@ pub(crate) fn execute(
 fn infer_azure(
     host: &GuestHost,
     provider: &ProviderSnapshot,
-    mut request: stravia_runtime_contract::protocol::ir::AiRequest,
+    mut request: stravia_protocol_contract::protocol::ir::AiRequest,
 ) -> Result<OperationOutput, PluginError> {
     apply_snapshot_model(provider, &mut request)?;
     let protocol = common::endpoint(&provider.protocol)?;
@@ -143,7 +143,7 @@ fn infer_azure(
     let version = string_value(provider, "apiVersion").unwrap_or_else(|| "v1".into());
     url.query_pairs_mut().append_pair("api-version", &version);
     let api_key = required_string(provider, "apiKey", "Azure API key is required")?;
-    let mut headers = common::header_pairs(&encoded.headers)?;
+    let mut headers = common::header_pairs(&encoded.headers);
     headers.set("api-key", api_key);
     send_inference(
         host,
@@ -158,13 +158,13 @@ fn infer_azure(
 fn infer_bedrock(
     host: &GuestHost,
     provider: &ProviderSnapshot,
-    mut request: stravia_runtime_contract::protocol::ir::AiRequest,
+    mut request: stravia_protocol_contract::protocol::ir::AiRequest,
 ) -> Result<OperationOutput, PluginError> {
     apply_snapshot_model(provider, &mut request)?;
     let encoded = crate::parameters::encode(provider, "bedrock-converse", request)?;
     let url = common::endpoint_url(&provider.base_url, &encoded.path)?;
     let body = json_body(encoded.body)?;
-    let mut headers = common::header_pairs(&encoded.headers)?;
+    let mut headers = common::header_pairs(&encoded.headers);
     headers.set("content-type", "application/json");
     if let Some(api_key) = string_value(provider, "apiKey") {
         headers.set("authorization", format!("Bearer {api_key}"));
@@ -178,7 +178,7 @@ fn infer_vertex(
     host: &GuestHost,
     channel: &str,
     provider: &ProviderSnapshot,
-    mut request: stravia_runtime_contract::protocol::ir::AiRequest,
+    mut request: stravia_protocol_contract::protocol::ir::AiRequest,
 ) -> Result<OperationOutput, PluginError> {
     apply_snapshot_model(provider, &mut request)?;
     let protocol = if channel == "native" {
@@ -194,7 +194,7 @@ fn infer_vertex(
         vertex_openai_url(&base, &encoded.path)
     };
     let (token, _) = vertex_access_token(host, provider, true)?;
-    let mut headers = common::header_pairs(&encoded.headers)?;
+    let mut headers = common::header_pairs(&encoded.headers);
     headers.set("authorization", format!("Bearer {token}"));
     send_inference(
         host,
@@ -209,7 +209,7 @@ fn infer_vertex(
 fn infer_vertex_anthropic(
     host: &GuestHost,
     provider: &ProviderSnapshot,
-    mut request: stravia_runtime_contract::protocol::ir::AiRequest,
+    mut request: stravia_protocol_contract::protocol::ir::AiRequest,
 ) -> Result<OperationOutput, PluginError> {
     apply_snapshot_model(provider, &mut request)?;
     let stream = request.stream.enabled;
@@ -231,7 +231,7 @@ fn infer_vertex_anthropic(
         vertex_base_url(provider)?.trim_end_matches('/')
     );
     let (token, _) = vertex_access_token(host, provider, true)?;
-    let mut headers = common::header_pairs(&encoded.headers)?;
+    let mut headers = common::header_pairs(&encoded.headers);
     headers.set("authorization", format!("Bearer {token}"));
     send_inference(
         host,
@@ -246,14 +246,14 @@ fn infer_vertex_anthropic(
 fn infer_sap(
     host: &GuestHost,
     provider: &ProviderSnapshot,
-    mut request: stravia_runtime_contract::protocol::ir::AiRequest,
+    mut request: stravia_protocol_contract::protocol::ir::AiRequest,
 ) -> Result<OperationOutput, PluginError> {
     apply_snapshot_model(provider, &mut request)?;
     let encoded = crate::parameters::encode(provider, "openai-chat-completions", request)?;
     let path = encoded.path.strip_prefix("/v1").unwrap_or(&encoded.path);
     let url = common::endpoint_url(&provider.base_url, path)?;
     let token = sap_access_token(host, provider, true)?;
-    let mut headers = common::header_pairs(&encoded.headers)?;
+    let mut headers = common::header_pairs(&encoded.headers);
     headers.set("authorization", format!("Bearer {token}"));
     if let Some(group) = string_value(provider, "resourceGroup") {
         headers.set("AI-Resource-Group", group);
@@ -271,13 +271,13 @@ fn infer_sap(
 fn infer_gitlab(
     host: &GuestHost,
     provider: &ProviderSnapshot,
-    mut request: stravia_runtime_contract::protocol::ir::AiRequest,
+    mut request: stravia_protocol_contract::protocol::ir::AiRequest,
 ) -> Result<OperationOutput, PluginError> {
     apply_snapshot_model(provider, &mut request)?;
     let encoded = crate::parameters::encode(provider, "openai-chat-completions", request)?;
     let url = common::endpoint_url(&provider.base_url, &encoded.path)?;
     let body = json_body(encoded.body)?;
-    let mut headers = common::header_pairs(&encoded.headers)?;
+    let mut headers = common::header_pairs(&encoded.headers);
 
     let access = gitlab_direct_access(host, provider, false, true)?;
     headers.set("authorization", format!("Bearer {}", access.token));
@@ -306,7 +306,7 @@ fn infer_gitlab(
 fn infer_watsonx(
     host: &GuestHost,
     provider: &ProviderSnapshot,
-    mut request: stravia_runtime_contract::protocol::ir::AiRequest,
+    mut request: stravia_protocol_contract::protocol::ir::AiRequest,
 ) -> Result<OperationOutput, PluginError> {
     apply_snapshot_model(provider, &mut request)?;
     let stream = request.stream.enabled;
@@ -339,7 +339,7 @@ fn infer_watsonx(
         .map_err(|_| common::plugin_error(ErrorKind::Invalid, "watsonx base URL is invalid"))?;
     url.query_pairs_mut().append_pair("version", &version);
     let token = ibm_access_token(host, provider)?;
-    let mut headers = common::header_pairs(&encoded.headers)?;
+    let mut headers = common::header_pairs(&encoded.headers);
     headers.set("authorization", format!("Bearer {token}"));
     send_inference(
         host,
@@ -389,7 +389,7 @@ fn http_error(response: stravia_vendor_sdk::HttpResponse, status: u16) -> Plugin
 
 fn apply_snapshot_model(
     provider: &ProviderSnapshot,
-    request: &mut stravia_runtime_contract::protocol::ir::AiRequest,
+    request: &mut stravia_protocol_contract::protocol::ir::AiRequest,
 ) -> Result<(), PluginError> {
     let model = provider
         .model

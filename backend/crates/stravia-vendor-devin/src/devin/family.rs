@@ -367,7 +367,7 @@ mod tests {
         write_fixed32_field, write_message_field, write_string_field, write_varint_field,
     };
     use crate::codec::devin_connect::{DevinModelCost, decode_cli_model_configs};
-    use stravia_runtime_contract::thinking::TargetThinkingControl;
+    use stravia_protocol_contract::thinking::TargetThinkingControl;
 
     fn discover(selectors: &[&str], supports_images: Option<bool>) -> DiscoveredModel {
         let entries: Vec<_> = selectors

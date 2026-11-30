@@ -3,12 +3,10 @@ use stravia_vendor_common::common;
 use stravia_vendor_common::connection_check as common_check;
 
 use serde_json::Value;
-use stravia_protocol_codec::registry::ProtocolRegistry;
-use stravia_protocol_codec::transform::ProtocolTransform;
-use stravia_runtime_contract::protocol::ids::{
+use stravia_protocol_contract::protocol::ids::{
     OPEN_RESPONSES_2026_04_24, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
 };
-use stravia_runtime_contract::protocol::ir::AiRequest;
+use stravia_protocol_contract::protocol::ir::AiRequest;
 use stravia_vendor_sdk::{
     Capability, ChannelDescriptor, ConfigField, ConfigFieldKind, ConfigGroup,
     ConfigValidationResponse, ConnectionCheckResponse, ConnectionCheckVerification,
@@ -122,13 +120,13 @@ pub(crate) fn select_protocol(
     if !matches!(operation, Operation::Infer | Operation::Compact) || channel != DEFAULT_CHANNEL {
         return Ok(provider.protocol.clone());
     }
-    let ingress = ProtocolTransform::inferred_ingress(request).unwrap_or(OPEN_RESPONSES_2026_04_24);
-    let Ok(pair) = ProtocolTransform::global().bind(ingress, OPEN_RESPONSES_2026_04_24) else {
-        return Ok(provider.protocol.clone());
-    };
+    stravia_vendor_common::ensure_native_platform();
     // 思考块无论来源都可由 Responses codec 表示（受保护载荷由 Core 按来源剥离），
     // 这里的严格编码只拒绝其它硬要求。
-    if pair.can_encode_request(request) {
+    if stravia_vendor_sdk::codec::can_encode_request(
+        &OPEN_RESPONSES_2026_04_24.to_string(),
+        request,
+    ) {
         return Ok(OPEN_RESPONSES_2026_04_24.to_string());
     }
 
@@ -188,9 +186,8 @@ fn infer(
     operation: Operation,
 ) -> Result<OperationOutput, PluginError> {
     request.model = required_model(&provider)?.to_owned();
-    let protocol = ProtocolRegistry::global()
-        .resolve_alias(&provider.protocol)
-        .ok_or_else(|| unsupported("OpenAI provider protocol is not registered"))?;
+    let protocol = common::endpoint(&provider.protocol)
+        .map_err(|_| unsupported("OpenAI provider protocol is not registered"))?;
     if protocol != OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1 && protocol != OPEN_RESPONSES_2026_04_24 {
         return Err(unsupported(
             "protocol is not supported by the OpenAI vendor",
@@ -201,13 +198,13 @@ fn infer(
             "native compaction requires the Open Responses protocol",
         ));
     }
+    stravia_vendor_common::ensure_native_platform();
     let preserve_upstream_errors = operation == Operation::Infer
         && protocol == OPEN_RESPONSES_2026_04_24
-        && stravia_protocol_codec::codec::compaction::native_compaction_requested(&request);
+        && stravia_vendor_sdk::codec::native_compaction_requested(&request);
     if operation == Operation::Compact {
-        stravia_protocol_codec::codec::compaction::prepare_responses_compaction_request(
-            &mut request,
-        );
+        stravia_vendor_sdk::codec::prepare_responses_compaction_request(&mut request)
+            .map_err(|err| err.into_request_plugin_error())?;
     }
     let encoded = crate::parameters::encode(&provider, &protocol.to_string(), request)?;
     let mut body = encoded.body;
@@ -226,12 +223,10 @@ fn infer(
             body,
             &encoded.headers,
             preserve_upstream_errors,
-        )
-        .map(Box::new)
-        .map(OperationOutput::Infer);
+        );
     }
     let url = endpoint(&provider.base_url, &encoded.path);
-    let mut headers = common::header_pairs(&encoded.headers)?;
+    let mut headers = common::header_pairs(&encoded.headers);
     headers.remove("content-type");
     headers.append("content-type", "application/json");
     if headers.get("accept").is_none() {
@@ -254,8 +249,8 @@ fn infer(
     )?;
     match operation {
         Operation::Infer => {
-            let decoded = if preserve_upstream_errors {
-                common::decode_ai_response_preserving_upstream_errors(
+            if preserve_upstream_errors {
+                common::decode_inference_preserving_upstream_errors(
                     host,
                     &protocol.to_string(),
                     response,
@@ -264,15 +259,14 @@ fn infer(
                 )
             } else {
                 ensure_success(&response, "OpenAI inference")?;
-                common::decode_ai_response_with_error_classifier(
+                common::decode_inference_with_error_classifier(
                     host,
                     &protocol.to_string(),
                     response,
                     common::HttpResponseMode::HeaderDetected,
                     classify_responses_stream_error,
                 )
-            };
-            decoded.map(Box::new).map(OperationOutput::Infer)
+            }
         }
         Operation::Compact => common::decode_compaction_preserving_upstream_errors(host, response)
             .map(OperationOutput::Compact),
@@ -311,10 +305,10 @@ fn infer_responses_websocket(
     host: &GuestHost,
     provider: &ProviderSnapshot,
     body: Value,
-    codec_headers: &http::HeaderMap,
+    codec_headers: &[(String, String)],
     preserve_upstream_errors: bool,
-) -> Result<stravia_runtime_contract::protocol::ir::AiResponse, PluginError> {
-    let mut headers = common::header_pairs(codec_headers)?;
+) -> Result<OperationOutput, PluginError> {
+    let mut headers = common::header_pairs(codec_headers);
 
     headers.remove("authorization");
     if let Some(api_key) = credential(provider, "apiKey") {
@@ -355,7 +349,7 @@ pub(crate) fn execute_responses_websocket(
     mut body: Value,
     preserve_upstream_errors: bool,
     classify_error: fn(&Value, bool) -> Option<PluginError>,
-) -> Result<stravia_runtime_contract::protocol::ir::AiResponse, PluginError> {
+) -> Result<OperationOutput, PluginError> {
     let continuation_requested = body
         .get("previous_response_id")
         .and_then(Value::as_str)
@@ -378,7 +372,7 @@ pub(crate) fn execute_responses_websocket(
         serde_json::to_string(&body)
             .map_err(|_| invalid("Responses WebSocket request could not be encoded"))?,
     ))?;
-    common::decode_ai_response_websocket_with_error_classifier(
+    common::decode_inference_websocket_with_error_classifier(
         host,
         &OPEN_RESPONSES_2026_04_24.to_string(),
         connection,
@@ -387,6 +381,7 @@ pub(crate) fn execute_responses_websocket(
         classify_error,
         None,
     )
+    .map(|(output, _)| output)
 }
 
 fn classify_responses_stream_error(value: &Value, saw_response_event: bool) -> Option<PluginError> {
@@ -651,7 +646,7 @@ pub(super) fn invalid(message: impl Into<String>) -> PluginError {
 
 pub(super) fn retryable(message: impl Into<String>) -> PluginError {
     common::model_error(
-        stravia_runtime_contract::protocol::ir::AiErrorKind::ServerError,
+        stravia_protocol_contract::protocol::ir::AiErrorKind::ServerError,
         message,
     )
 }
@@ -685,7 +680,7 @@ mod tests {
 
     #[test]
     fn selection_requires_request_content_or_continuation() {
-        use stravia_runtime_contract::protocol::ir::{AiItem, Continuation, MessageContent, Role};
+        use stravia_protocol_contract::protocol::ir::{AiItem, Continuation, MessageContent, Role};
 
         let provider = provider("openai-compatible");
         let request = AiRequest::new(

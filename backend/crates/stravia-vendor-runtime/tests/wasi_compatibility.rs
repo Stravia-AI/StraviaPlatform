@@ -76,6 +76,10 @@ async fn accepts_compatible_vendor_abi_before_descriptor_admission() {
             "net/http",
             "net/websocket",
             "state/store",
+            "codec/transform",
+            "codec/open-responses",
+            "platform/helpers",
+            "platform/vendor-compat",
         ] {
             let name = format!("stravia:{interface}@{version}");
             let bytes = wat::parse_str(format!("(component (import \"{name}\" (instance)))"))
@@ -119,6 +123,10 @@ async fn rejects_incompatible_vendor_abi_before_descriptor_admission() {
             "net/http",
             "net/websocket",
             "state/store",
+            "codec/transform",
+            "codec/open-responses",
+            "platform/helpers",
+            "platform/vendor-compat",
         ] {
             let name = format!("stravia:{interface}@{version}");
             let bytes = wat::parse_str(format!("(component (import \"{name}\" (instance)))"))
@@ -146,6 +154,10 @@ async fn rejects_newer_minor_with_structured_error() {
         ("state/store", "1.2.3", "1.1.0"),
         ("state/volatile", "1.2.3", "1.1.0"),
         ("state/journal", "1.2.3", "1.1.0"),
+        ("codec/transform", "1.1.0", "1.0.0"),
+        ("codec/open-responses", "1.1.0", "1.0.0"),
+        ("platform/helpers", "1.1.0", "1.0.0"),
+        ("platform/vendor-compat", "1.1.0", "1.0.0"),
     ] {
         let interface = format!("stravia:{interface}");
         let name = format!("{interface}@{required}");

@@ -1,7 +1,9 @@
-use stravia_runtime_contract::protocol::ir::{AiResponse, AiStreamDelta, NativeCompactionResponse};
+use stravia_protocol_contract::protocol::ir::{
+    AiResponse, AiStreamDelta, NativeCompactionResponse,
+};
 
 use crate::bindings::stravia::vendor::{host, types};
-use crate::envelope::{encode_payload, error};
+use crate::envelope::{encode_payload, error, raw_payload};
 use crate::guest::{ErrorKind, PluginError};
 
 use crate::net::HttpResponse;
@@ -56,8 +58,22 @@ impl GuestHost {
         host::emit_event(&types::CanonicalEvent::Delta(encode_payload(delta)))
     }
 
+    /// Forward a pre-serialized canonical `AiStreamDelta` JSON payload produced
+    /// by the host codec without deserializing it in the guest.
+    pub fn emit_raw_delta(&self, payload: &[u8]) -> Result<(), PluginError> {
+        host::emit_event(&types::CanonicalEvent::Delta(raw_payload(payload.to_vec())))
+    }
+
     pub fn emit_completed(&self, response: &AiResponse) -> Result<(), PluginError> {
         host::emit_event(&types::CanonicalEvent::Completed(encode_payload(response)))
+    }
+
+    /// Forward a pre-serialized canonical `AiResponse` JSON payload produced by
+    /// the host codec without deserializing it in the guest.
+    pub fn emit_raw_completed(&self, payload: &[u8]) -> Result<(), PluginError> {
+        host::emit_event(&types::CanonicalEvent::Completed(raw_payload(
+            payload.to_vec(),
+        )))
     }
 
     pub fn emit_compacted(&self, response: &NativeCompactionResponse) -> Result<(), PluginError> {

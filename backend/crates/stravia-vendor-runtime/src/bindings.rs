@@ -1,5 +1,5 @@
 wasmtime::component::bindgen!({
-    world: "vendor-with-state",
+    world: "vendor-with-platform",
     path: "../stravia-vendor-sdk/wit",
     with: {
         "wasi": wasmtime_wasi::p2::bindings,
@@ -8,6 +8,8 @@ wasmtime::component::bindgen!({
         "stravia:net/websocket.connection": crate::host::WebSocketResource,
         "stravia:state/store.cell": crate::host::StateCellResource,
         "stravia:state/journal.entry": crate::host::JournalEntryResource,
+        "stravia:codec/transform.stream-decoder": crate::host::StreamDecoderResource,
+        "stravia:codec/transform.response-accumulator": crate::host::ResponseAccumulatorResource,
     },
     imports: {
         "stravia:vendor/host@1.0.0": async | trappable,
@@ -17,6 +19,10 @@ wasmtime::component::bindgen!({
         "stravia:state/store@1.1.0": async | trappable,
         "stravia:state/volatile@1.1.0": async | trappable,
         "stravia:state/journal@1.1.0": async | trappable,
+        "stravia:codec/transform@1.0.0": async | trappable,
+        "stravia:codec/open-responses@1.0.0": async | trappable,
+        "stravia:platform/helpers@1.0.0": async | trappable,
+        "stravia:platform/vendor-compat@1.0.0": async | trappable,
     },
     exports: {
         "execute": async | store,
@@ -24,4 +30,4 @@ wasmtime::component::bindgen!({
     },
 });
 
-pub(crate) type VendorPre<T> = VendorWithStatePre<T>;
+pub(crate) type VendorPre<T> = VendorWithPlatformPre<T>;

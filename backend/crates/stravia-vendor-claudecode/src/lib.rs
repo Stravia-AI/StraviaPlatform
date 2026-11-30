@@ -21,8 +21,8 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use stravia_runtime_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01;
-use stravia_runtime_contract::protocol::ir::{AiErrorKind, AiRequest};
+use stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01;
+use stravia_protocol_contract::protocol::ir::{AiErrorKind, AiRequest};
 use stravia_vendor_common::common;
 #[cfg(target_arch = "wasm32")]
 use stravia_vendor_sdk::VendorGuest;
@@ -237,7 +237,7 @@ pub fn descriptor() -> VendorDescriptor {
                 protocol: Some("anthropic-messages".into()),
                 protocols: Vec::new(),
                 static_protocol: Some(stravia_vendor_sdk::StaticProtocol::Fixed(
-                    stravia_runtime_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01
+                    stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01
                         .to_string(),
                 )),
                 default_base_url: Some(DEFAULT_BASE_URL.into()),
@@ -371,15 +371,15 @@ fn infer(
     let auto_output_limit = request.generation.max_tokens.is_none();
     let allow_default_effort = !matches!(
         request.reasoning.target_control,
-        Some(stravia_runtime_contract::thinking::TargetThinkingControl::Effort { .. })
+        Some(stravia_protocol_contract::thinking::TargetThinkingControl::Effort { .. })
     ) && request.reasoning.level.is_none();
     let explicit_off = match request.reasoning.target_control.as_ref() {
-        Some(stravia_runtime_contract::thinking::TargetThinkingControl::Effort { value }) => {
-            stravia_runtime_contract::thinking::effort_is_off(value)
+        Some(stravia_protocol_contract::thinking::TargetThinkingControl::Effort { value }) => {
+            stravia_protocol_contract::thinking::effort_is_off(value)
         }
-        Some(stravia_runtime_contract::thinking::TargetThinkingControl::Hidden) => false,
+        Some(stravia_protocol_contract::thinking::TargetThinkingControl::Hidden) => false,
         None => {
-            request.reasoning.level == Some(stravia_runtime_contract::thinking::ThinkingLevel::Off)
+            request.reasoning.level == Some(stravia_protocol_contract::thinking::ThinkingLevel::Off)
         }
     };
     common::apply_anthropic_egress_metadata(provider, &mut request);
@@ -415,8 +415,8 @@ fn infer(
     let mut device_hash = Sha256::new();
     device_hash.update(b"stravia:claude-code:virtual-provider-device-id:v1\0");
     device_hash.update(installation_id.as_bytes());
-    let device_id =
-        stravia_runtime_contract::protocol::ir::canonical::hash_hex(&device_hash.finalize().into());
+    let device_digest: [u8; 32] = device_hash.finalize().into();
+    let device_id = hash_hex(&device_digest);
     let identity = AccountIdentity {
         account_uuid: credential(provider, auth::ACCOUNT_UUID),
         device_id: Some(&device_id),
@@ -458,9 +458,18 @@ fn infer(
     let allow_threads = has_session
         && !continuation_replay
         && identity.account_uuid.is_some_and(|id| !id.is_empty())
-        && provider.model.as_deref().is_some_and(
-            stravia_protocol_codec::codec::thinking::supports_anthropic_message_threads,
-        );
+        && provider.model.as_deref().is_some_and(|model| {
+            stravia_vendor_common::ensure_native_platform();
+            stravia_vendor_sdk::platform::evaluate_anthropic_thinking(
+                &stravia_vendor_sdk::platform::EvaluateAnthropicThinkingInput {
+                    model_id: model.to_owned(),
+                    raw_capabilities: None,
+                    declared_efforts: None,
+                    capabilities_override: None,
+                },
+            )
+            .is_ok_and(|profile| profile.supports_message_threads)
+        });
     let mut plan = store
         .plan(&scope, session_id, &body, now_ms()?, allow_threads)
         .map_err(invalid)?;
@@ -697,7 +706,8 @@ fn diagnostics_scope(provider: &ProviderSnapshot, session_id: &str) -> String {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
     }
-    stravia_runtime_contract::protocol::ir::canonical::hash_hex(&hash.finalize().into())
+    let digest: [u8; 32] = hash.finalize().into();
+    hash_hex(&digest)
 }
 
 fn now_ms() -> Result<i64, PluginError> {
@@ -710,6 +720,16 @@ fn now_ms() -> Result<i64, PluginError> {
 
 /// 仅从宿主 principal/target scoped 传输亲和键派生稳定的 UUID 形态会话 ID，
 /// 使同一会话的请求共享 `X-Claude-Code-Session-Id`；无亲和键时每次请求新建。
+fn hash_hex(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
 fn fallback_session_id(provider: &ProviderSnapshot) -> String {
     let Some(affinity) = provider
         .operation_metadata
@@ -903,7 +923,7 @@ mod tests {
     #[test]
     fn descriptor_passes_sdk_validation() {
         let descriptor = descriptor();
-        descriptor.validate().expect("valid descriptor");
+        stravia_vendor_runtime::validate_descriptor(&descriptor).expect("valid descriptor");
         assert!(
             !descriptor.providers[0]
                 .capabilities

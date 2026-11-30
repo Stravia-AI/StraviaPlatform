@@ -170,17 +170,23 @@ fn encodes_ai_sdk_v4_language_model_wire() {
     );
     assert!(body.get("model").is_none());
     assert!(body.get("messages").is_none());
+    fn header<'a>(list: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        list.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
     assert_eq!(
-        headers
-            .get("ai-language-model-specification-version")
-            .unwrap(),
+        header(&headers, "ai-language-model-specification-version").unwrap(),
         "4"
     );
     assert_eq!(
-        headers.get("ai-language-model-id").unwrap(),
+        header(&headers, "ai-language-model-id").unwrap(),
         "ignored-by-gateway"
     );
-    assert_eq!(headers.get("ai-language-model-streaming").unwrap(), "false");
+    assert_eq!(
+        header(&headers, "ai-language-model-streaming").unwrap(),
+        "false"
+    );
 
     let mut streaming_request = request;
     streaming_request.stream.enabled = true;
@@ -188,9 +194,7 @@ fn encodes_ai_sdk_v4_language_model_wire() {
         .encode_request(streaming_request)
         .unwrap();
     assert_eq!(
-        streaming_headers
-            .get("ai-language-model-streaming")
-            .unwrap(),
+        header(&streaming_headers, "ai-language-model-streaming").unwrap(),
         "true"
     );
 }

@@ -1,6 +1,6 @@
 use serde_json::json;
-use stravia_runtime_contract::protocol::ir::request::ToolSpec;
-use stravia_runtime_contract::protocol::ir::{
+use stravia_protocol_contract::protocol::ir::request::ToolSpec;
+use stravia_protocol_contract::protocol::ir::{
     AiItem, AiRequest, ContentBlock, MessageContent, Role,
 };
 
@@ -170,7 +170,7 @@ pub(crate) fn prepare(request: &mut AiRequest) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stravia_runtime_contract::protocol::ir::request::ToolChoice;
+    use stravia_protocol_contract::protocol::ir::request::ToolChoice;
     use stravia_vendor_common::common;
 
     fn user_item(text: &str) -> AiItem {
@@ -353,7 +353,7 @@ mod tests {
                 required: true,
             }),
             Some(ToolChoice::Native(
-                stravia_runtime_contract::protocol::ir::NativeToolKind::WebSearch,
+                stravia_protocol_contract::protocol::ir::NativeToolKind::WebSearch,
             )),
         ];
         for choice in choices {

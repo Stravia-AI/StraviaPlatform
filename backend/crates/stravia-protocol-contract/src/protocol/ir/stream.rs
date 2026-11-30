@@ -91,3 +91,72 @@ pub enum StreamDelta {
     /// A verbatim SSE event not classified into any other variant.
     Unknown { raw: String },
 }
+
+impl StreamDelta {
+    /// Canonical `snake_case` wire tag matching `#[serde(tag = "kind", rename_all = "snake_case")]`.
+    pub const fn wire_kind(&self) -> &'static str {
+        match self {
+            Self::MessageStart { .. } => "message_start",
+            Self::ResponseMetadata { .. } => "response_metadata",
+            Self::ProtectedThinkingStart { .. } => "protected_thinking_start",
+            Self::TextDelta(_) => "text_delta",
+            Self::TextDeltaWithMetadata { .. } => "text_delta_with_metadata",
+            Self::RefusalDelta(_) => "refusal_delta",
+            Self::RefusalDeltaWithIndex { .. } => "refusal_delta_with_index",
+            Self::ThinkingDelta(_) => "thinking_delta",
+            Self::ThinkingDeltaWithMetadata { .. } => "thinking_delta_with_metadata",
+            Self::ReasoningSummaryDelta { .. } => "reasoning_summary_delta",
+            Self::ThinkingSignature(_) => "thinking_signature",
+            Self::ToolCallStart { .. } => "tool_call_start",
+            Self::ToolCallDelta { .. } => "tool_call_delta",
+            Self::ToolCallComplete { .. } => "tool_call_complete",
+            Self::ItemDone { .. } => "item_done",
+            Self::Usage(_) => "usage",
+            Self::ResponseTerminal { .. } => "response_terminal",
+            Self::Done { .. } => "done",
+            Self::StreamError { .. } => "stream_error",
+            Self::UnexpectedEof => "unexpected_eof",
+            Self::Unknown { .. } => "unknown",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_kind_matches_serde_tag() {
+        let samples = [
+            StreamDelta::MessageStart {
+                id: "m".into(),
+                model: "gpt".into(),
+            },
+            StreamDelta::TextDelta("hi".into()),
+            StreamDelta::ToolCallStart {
+                index: 0,
+                id: "c".into(),
+                name: "f".into(),
+            },
+            StreamDelta::ToolCallDelta {
+                index: 0,
+                arguments: "{}".into(),
+            },
+            StreamDelta::Done {
+                stop_reason: "stop".into(),
+            },
+            StreamDelta::StreamError {
+                error: AiError::new(
+                    crate::protocol::ir::AiErrorKind::ServerError,
+                    "boom".to_owned(),
+                ),
+            },
+            StreamDelta::UnexpectedEof,
+            StreamDelta::Unknown { raw: "x".into() },
+        ];
+        for delta in samples {
+            let value = serde_json::to_value(&delta).expect("serialize delta");
+            assert_eq!(value["kind"].as_str(), Some(delta.wire_kind()));
+        }
+    }
+}

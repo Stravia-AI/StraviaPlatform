@@ -384,7 +384,11 @@ pub(crate) fn catalog_profile_descriptor(
         // A branded id may only borrow an internal profile when the package is
         // one the contract's shared catalog table maps; an unmapped `npm` must
         // not smuggle a profile the host cannot resolve to a catalog adapter.
-        _ if stravia_vendor_sdk::catalog::adapter_id_for_package(npm).is_some() => {
+        _ if {
+            stravia_vendor_common::ensure_native_platform();
+            stravia_vendor_sdk::platform::catalog_adapter_id_for_package(npm).is_some()
+        } =>
+        {
             crate::provider_descriptor(id)
         }
         _ => None,

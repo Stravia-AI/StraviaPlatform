@@ -2,8 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use serde_json::{Value, json};
-use stravia_protocol_codec::transform::ProtocolTransform;
-use stravia_runtime_contract::protocol::{
+use stravia_protocol_contract::protocol::{
     ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA, ir::AiErrorKind,
 };
 use stravia_vendor_common::common;
@@ -217,13 +216,17 @@ fn decode_response(
     let usage = if inner.get("usageMetadata").is_some() {
         wire::normalize_final_usage(&mut inner);
         let metadata = inner.get_mut("usageMetadata").map(Value::take);
-        let protocol = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+        stravia_vendor_common::ensure_native_platform();
+        let bytes = serde_json::to_vec(&json!({"usageMetadata": metadata}))
+            .map_err(|_| upstream("Antigravity search usage metadata could not be serialized"))?;
         Some(
-            ProtocolTransform::global()
-                .bind(protocol, protocol)
-                .and_then(|pair| pair.decode_response(json!({"usageMetadata": metadata})))
-                .map_err(common::map_response_transform_error)?
-                .usage,
+            stravia_vendor_sdk::codec::decode_response(
+                &GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.to_string(),
+                &bytes,
+                None,
+            )
+            .map_err(|err| err.into_response_plugin_error())?
+            .usage,
         )
     } else {
         None

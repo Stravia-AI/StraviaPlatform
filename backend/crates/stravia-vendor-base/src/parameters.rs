@@ -6,8 +6,8 @@
 //! Model `compat` gates follow omp's resolved model contract, not protocol identity:
 //! https://github.com/can1357/oh-my-pi/blob/v18.10.4/packages/ai/src/providers/openai-shared.ts .
 use serde_json::{Map, Value};
-use stravia_protocol_codec::transform::EncodedRequest;
-use stravia_runtime_contract::protocol::ir::AiRequest;
+use stravia_protocol_contract::protocol::ir::AiRequest;
+use stravia_vendor_common::EncodedRequest;
 use stravia_vendor_sdk::{PluginError, ProviderSnapshot};
 
 pub(crate) fn encode(
@@ -30,9 +30,8 @@ pub(crate) fn encode(
         .and_then(|compat| compat.get("supportsSamplingParams"))
         .and_then(Value::as_bool)
         == Some(true);
-    let endpoint =
-        stravia_protocol_codec::registry::ProtocolRegistry::global().resolve_alias(protocol);
-    if endpoint == Some(stravia_runtime_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01) {
+    let endpoint = stravia_vendor_common::common::endpoint(protocol).ok();
+    if endpoint == Some(stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01) {
         stravia_vendor_common::common::apply_anthropic_egress_metadata(provider, &mut request);
     }
     let mut encoded = crate::encode_inference_request(protocol, request)?;
@@ -41,7 +40,7 @@ pub(crate) fn encode(
         if provider.provider_id == "deepseek"
             && endpoint
                 == Some(
-                    stravia_runtime_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+                    stravia_protocol_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
                 )
             && body.get("tool_choice").is_some_and(|choice| {
                 choice == "required"
@@ -54,7 +53,7 @@ pub(crate) fn encode(
             body.insert("thinking".into(), serde_json::json!({"type": "disabled"}));
         }
         if official
-            && endpoint == Some(stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24)
+            && endpoint == Some(stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24)
         {
             body.remove("frequency_penalty");
             body.remove("presence_penalty");
@@ -66,7 +65,7 @@ pub(crate) fn encode(
             }
             if endpoint
                 == Some(
-                    stravia_runtime_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+                    stravia_protocol_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
                 )
                 && let Some(cap) = body.remove("max_tokens")
             {
@@ -85,8 +84,8 @@ fn compatible_sampling(
     let mut projected = Map::new();
     // Compatibility is not authority: only advertised, known wire controls qualify.
     // In particular, the official OpenAI and Azure contracts do not define these.
-    if stravia_protocol_codec::registry::ProtocolRegistry::global().resolve_alias(protocol)
-        != Some(stravia_runtime_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1)
+    if stravia_vendor_common::common::endpoint(protocol).ok()
+        != Some(stravia_protocol_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1)
         || matches!(
             provider.provider_id.as_str(),
             "openai" | "azure" | "azure-cognitive-services"
@@ -229,7 +228,7 @@ mod tests {
 
     fn thinking_tool_request(choice: Value) -> AiRequest {
         use stravia_protocol_codec::transform::ProtocolTransform;
-        use stravia_runtime_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1;
+        use stravia_protocol_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1;
 
         ProtocolTransform::global()
             .bind(
@@ -403,9 +402,9 @@ mod tests {
             .insert("max_tokens".into(), json!(128_000));
         let request = AiRequest::new(
             "model",
-            vec![stravia_runtime_contract::protocol::ir::AiItem {
-                role: stravia_runtime_contract::protocol::ir::Role::User,
-                content: stravia_runtime_contract::protocol::ir::MessageContent::Text(
+            vec![stravia_protocol_contract::protocol::ir::AiItem {
+                role: stravia_protocol_contract::protocol::ir::Role::User,
+                content: stravia_protocol_contract::protocol::ir::MessageContent::Text(
                     std::sync::Arc::new("hello".into()),
                 ),
                 tool_calls: None,
@@ -531,9 +530,9 @@ mod tests {
         target.provider_id = "openai".into();
         let mut request = AiRequest::new(
             "o3",
-            vec![stravia_runtime_contract::protocol::ir::AiItem {
-                role: stravia_runtime_contract::protocol::ir::Role::User,
-                content: stravia_runtime_contract::protocol::ir::MessageContent::Text(
+            vec![stravia_protocol_contract::protocol::ir::AiItem {
+                role: stravia_protocol_contract::protocol::ir::Role::User,
+                content: stravia_protocol_contract::protocol::ir::MessageContent::Text(
                     std::sync::Arc::new("hello".into()),
                 ),
                 tool_calls: None,
@@ -555,7 +554,7 @@ mod tests {
         request.generation.presence_penalty = Some(0.0);
         let body = encode(
             &target,
-            &stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.to_string(),
+            &stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.to_string(),
             request,
         )
         .unwrap()

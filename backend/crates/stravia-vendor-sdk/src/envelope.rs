@@ -13,8 +13,6 @@ use crate::bindings::stravia::vendor::types::{self, CanonicalPayload, PluginErro
 /// host refuses plugins built against a version it does not support.
 pub const CANONICAL_FORMAT_VERSION: u32 = 1;
 
-pub use crate::request_compat::encode_request_payload;
-
 /// A typed canonical body plus its format tag. `T` is a
 /// `stravia-runtime-contract` type (e.g. `AiRequest`, `AiStreamDelta`,
 /// `AiResponse`) or an SDK operation payload.
@@ -31,6 +29,15 @@ pub fn encode_payload<T: Serialize>(body: &T) -> CanonicalPayload {
     CanonicalPayload {
         format: CANONICAL_FORMAT_VERSION,
         body: bytes,
+    }
+}
+
+/// Wrap pre-serialized canonical JSON bytes into a WIT [`CanonicalPayload`]
+/// tagged with [`CANONICAL_FORMAT_VERSION`] without guest deserialization.
+pub fn raw_payload(body: Vec<u8>) -> CanonicalPayload {
+    CanonicalPayload {
+        format: CANONICAL_FORMAT_VERSION,
+        body,
     }
 }
 

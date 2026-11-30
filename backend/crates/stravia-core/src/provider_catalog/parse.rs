@@ -432,10 +432,10 @@ pub(crate) fn source_reasoning_efforts(
     Ok(Some(efforts))
 }
 
-// The `npm` → adapter/protocol/base-url vocabulary is contract surface shared
-// with the base guest (which registers profiles only for packages this table
-// maps); it lives in the SDK so both sides cannot drift.
-pub(super) use stravia_vendor_sdk::catalog::{
+// The `npm` → adapter/protocol/base-url vocabulary is owned by
+// `stravia-vendor-platform` (and exposed to Wasm guests via
+// `stravia:platform/helpers`) so host and guest never drift.
+pub(super) use stravia_vendor_runtime::catalog::{
     adapter_default_base_url, adapter_id_for_package as adapter_id_for_npm, protocol_for_package,
 };
 

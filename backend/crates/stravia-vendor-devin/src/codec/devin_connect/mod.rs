@@ -64,8 +64,8 @@ impl ThinkingReplay {
 
 const CUSTOM_TOOL_META: &str = "__devin_custom_tool";
 
-use stravia_runtime_contract::protocol::ir::AiRequest;
-use stravia_runtime_contract::thinking::TargetThinkingControl;
+use stravia_protocol_contract::protocol::ir::AiRequest;
+use stravia_protocol_contract::thinking::TargetThinkingControl;
 
 /// 私有协议能力只在插件中投影；正文编码器逐项省略不支持的内容。
 pub(crate) fn prepare_request(request: &mut AiRequest) {

@@ -3,13 +3,13 @@
 //! A plugin crate links this SDK, fills a [`VendorDescriptor`], implements
 //! [`VendorGuest`] for the capabilities it claims, and calls
 //! [`export_vendor!`] once. The generated component exposes the versioned
-//! `stravia:vendor@1.0.0` world; all model traffic flows through the canonical
-//! contract in [`stravia_runtime_contract::protocol::ir`].
+//! `stravia:vendor@1.0.0` world and calls host-native protocol codecs and
+//! shared platform helpers via `stravia:codec@1.0.0` and `stravia:platform@1.0.0`.
+//! All model traffic flows through the pure canonical DTOs in
+//! [`stravia_protocol_contract::protocol::ir`].
 //!
 //! The WIT contract lives in `wit/` of this crate and is the single source for
 //! both guest bindings (here) and host bindings (`stravia-vendor-runtime`).
-//! The Provider Catalog `npm` vocabulary in [`catalog`] is likewise shared by
-//! the base guest and the Core catalog parser.
 
 #[doc(hidden)]
 pub mod bindings {
@@ -21,7 +21,7 @@ pub mod bindings {
     });
 }
 
-pub mod catalog;
+pub mod codec;
 mod descriptor;
 mod envelope;
 #[doc(hidden)]
@@ -29,7 +29,7 @@ pub mod guest;
 mod host_api;
 mod language_tag;
 pub mod net;
-mod request_compat;
+pub mod platform;
 pub mod state;
 
 #[cfg(test)]
@@ -41,14 +41,12 @@ pub use crate::bindings::stravia::vendor::host::LogLevel;
 pub use descriptor::{
     AuthCallback, AuthCallbackPort, AuthDescriptor, AuthFlow, AuthManualInput, AuthManualInputType,
     Capability, ChannelDescriptor, ConfigField, ConfigFieldKind, ConfigGroup, DataCompatibility,
-    DefaultModelsSource, EnumOption, FieldCondition, LocalizedText, MAX_PROVIDER_ICON_BYTES,
-    MODELS_SOURCE_CATALOG, NetworkDeclaration, OriginDeclaration, OriginHost, ProviderDescriptor,
-    StaticProtocol, VendorDescriptor, VendorKind,
+    DefaultModelsSource, EnumOption, FieldCondition, LocalizedText, MAX_EGRESS_SHAPES,
+    MAX_PROVIDER_ICON_BYTES, MODELS_SOURCE_CATALOG, NetworkDeclaration, OriginDeclaration,
+    OriginHost, ProviderDescriptor, StaticProtocol, VendorDescriptor, VendorKind,
+    valid_client_header_name,
 };
-pub use envelope::{
-    CANONICAL_FORMAT_VERSION, CanonicalEnvelope, decode_payload, encode_payload,
-    encode_request_payload,
-};
+pub use envelope::{CANONICAL_FORMAT_VERSION, CanonicalEnvelope, decode_payload, encode_payload};
 pub use guest::{
     AllowanceAmount, AllowanceBilling, AllowanceBillingKind, AllowanceBillingPeriod,
     AllowanceBillingPrice, AllowanceItem, AllowanceRequest, AllowanceResetGrant,
@@ -68,7 +66,7 @@ pub use net::{
     Coding, ConnectRequest, Field, Fields, HttpResponse, HttpVersion, OptionError, Options,
     Request, WebSocket, WsCompression, WsMessage, WsTransport,
 };
-pub use stravia_runtime_contract::protocol::ir::{
+pub use stravia_protocol_contract::protocol::ir::{
     AiError, AiErrorKind, AiRequest, AiResponse, AiStreamDelta, NativeCompactionResponse,
 };
 

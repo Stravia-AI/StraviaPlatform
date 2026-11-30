@@ -1,11 +1,9 @@
 use serde_json::{Value, json};
-use stravia_protocol_codec::accumulator::StreamResponseAccumulator;
-use stravia_protocol_codec::transform::{ProtocolTransform, StreamDecodeStage};
-use stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
-use stravia_runtime_contract::protocol::ir::{
+use stravia_protocol_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+use stravia_protocol_contract::protocol::ir::{
     AiErrorKind, AiRequest, AiResponse, ContentBlock, MessageContent, ToolChoice,
 };
-use stravia_vendor_common::{common, gemini};
+use stravia_vendor_common::{ResponseAccumulator, StreamDecoder, common, gemini};
 use stravia_vendor_sdk::{ErrorKind, GuestHost, PluginError, ProviderSnapshot, read_http_body};
 
 use crate::client;
@@ -123,7 +121,7 @@ pub(crate) fn infer(
             request.model = selection.id.into();
             let effort = matches!(
                 request.reasoning.target_control,
-                Some(stravia_runtime_contract::thinking::TargetThinkingControl::Effort { .. })
+                Some(stravia_protocol_contract::thinking::TargetThinkingControl::Effort { .. })
             );
             if effort {
                 // 真实 ID 与强度都来自所选档位；不能让通用 codec 再按 Effort 生成另一种控制。
@@ -156,21 +154,21 @@ pub(crate) fn infer(
     // The public Gemini codec collapses these levels to HIGH, but CLI master
     // distinguishes them. Keep its budget/mode precedence and selector behavior.
     let explicit_extended_level = match request.reasoning.target_control.as_ref() {
-        Some(stravia_runtime_contract::thinking::TargetThinkingControl::Effort { value }) => {
-            match stravia_runtime_contract::thinking::ThinkingLevel::from_wire(value).ok() {
-                Some(stravia_runtime_contract::thinking::ThinkingLevel::Xhigh) => {
+        Some(stravia_protocol_contract::thinking::TargetThinkingControl::Effort { value }) => {
+            match stravia_protocol_contract::thinking::ThinkingLevel::from_wire(value).ok() {
+                Some(stravia_protocol_contract::thinking::ThinkingLevel::Xhigh) => {
                     Some("EXTRA_HIGH")
                 }
-                Some(stravia_runtime_contract::thinking::ThinkingLevel::Max) => Some("MAX"),
+                Some(stravia_protocol_contract::thinking::ThinkingLevel::Max) => Some("MAX"),
                 _ => None,
             }
         }
         None => match request.reasoning.level {
-            Some(stravia_runtime_contract::thinking::ThinkingLevel::Xhigh) => Some("EXTRA_HIGH"),
-            Some(stravia_runtime_contract::thinking::ThinkingLevel::Max) => Some("MAX"),
+            Some(stravia_protocol_contract::thinking::ThinkingLevel::Xhigh) => Some("EXTRA_HIGH"),
+            Some(stravia_protocol_contract::thinking::ThinkingLevel::Max) => Some("MAX"),
             _ => None,
         },
-        Some(stravia_runtime_contract::thinking::TargetThinkingControl::Hidden) => None,
+        Some(stravia_protocol_contract::thinking::TargetThinkingControl::Hidden) => None,
     };
     // CLI 使用 private master Schema，不能让公开 Gemini codec 的能力校验
     // 拒绝 strict 或移除已核对的 schema 约束；这些边界由下方显式构造。
@@ -302,15 +300,15 @@ pub(crate) fn infer(
             );
         }
         match response_format {
-            Some(stravia_runtime_contract::protocol::ir::ResponseFormat::Text) => {
+            Some(stravia_protocol_contract::protocol::ir::ResponseFormat::Text) => {
                 config.insert("responseMimeType".into(), json!("text/plain"));
                 config.remove("responseSchema");
             }
-            Some(stravia_runtime_contract::protocol::ir::ResponseFormat::JsonObject) => {
+            Some(stravia_protocol_contract::protocol::ir::ResponseFormat::JsonObject) => {
                 config.insert("responseMimeType".into(), json!("application/json"));
                 config.remove("responseSchema");
             }
-            Some(stravia_runtime_contract::protocol::ir::ResponseFormat::JsonSchema {
+            Some(stravia_protocol_contract::protocol::ir::ResponseFormat::JsonSchema {
                 schema,
                 ..
             }) => {
@@ -413,7 +411,7 @@ fn read_inference_response(
 ) -> Result<
     (
         AiResponse,
-        Vec<stravia_runtime_contract::protocol::ir::AiStreamDelta>,
+        Vec<stravia_protocol_contract::protocol::ir::AiStreamDelta>,
     ),
     PluginError,
 > {
@@ -439,16 +437,22 @@ fn read_inference_response(
         }
         let mut inner = value.get_mut("response").map(Value::take).unwrap_or(value);
         normalize_final_usage(&mut inner);
-        return ProtocolTransform::global()
-            .bind(protocol, protocol)
-            .and_then(|pair| pair.decode_response(inner))
-            .map(|response| (response, Vec::new()))
-            .map_err(common::map_response_transform_error);
+        stravia_vendor_common::ensure_native_platform();
+        let inner_bytes = serde_json::to_vec(&inner)
+            .map_err(|_| invalid_upstream("Antigravity response could not be encoded"))?;
+        return stravia_vendor_sdk::codec::decode_response(
+            &protocol.to_string(),
+            &inner_bytes,
+            None,
+        )
+        .map(|response| (response, Vec::new()))
+        .map_err(|err| err.into_response_plugin_error());
     }
-    let mut decoder = ProtocolTransform::global()
-        .decode_stream(protocol)
-        .map_err(common::map_response_transform_error)?;
-    let mut accumulator = StreamResponseAccumulator::default();
+    stravia_vendor_common::ensure_native_platform();
+    let mut decoder = stravia_vendor_sdk::codec::open_stream_decoder(&protocol.to_string(), None)
+        .map_err(|err| err.into_response_plugin_error())?;
+    let mut accumulator = stravia_vendor_sdk::codec::open_accumulator()
+        .map_err(|err| err.into_response_plugin_error())?;
     let mut framing = EventFraming::default();
     let mut terminal = false;
     let mut terminal_deltas = Vec::new();
@@ -478,9 +482,11 @@ fn read_inference_response(
     })?;
     let deltas = decoder
         .finish()
-        .map_err(common::map_response_transform_error)?;
+        .map_err(|err| err.into_response_plugin_error())?;
     emit_nonterminal_deltas(host, &mut accumulator, &deltas, &mut terminal_deltas)?;
-    let response = accumulator.into_ai_response();
+    let response = accumulator
+        .finish()
+        .map_err(|err| err.into_response_plugin_error())?;
     if !terminal {
         let message = if response.usage.completion_tokens == 0
             && response.usage.reasoning_tokens.unwrap_or(0) == 0
@@ -515,10 +521,10 @@ fn response_has_substantive_content(response: &AiResponse) -> bool {
 
 fn decode_event(
     host: &GuestHost,
-    decoder: &mut StreamDecodeStage,
-    accumulator: &mut StreamResponseAccumulator,
+    decoder: &mut StreamDecoder,
+    accumulator: &mut ResponseAccumulator,
     terminal: &mut bool,
-    terminal_deltas: &mut Vec<stravia_runtime_contract::protocol::ir::AiStreamDelta>,
+    terminal_deltas: &mut Vec<stravia_protocol_contract::protocol::ir::AiStreamDelta>,
     payload: &[u8],
     headers: &stravia_vendor_sdk::net::Fields,
 ) -> Result<(), PluginError> {
@@ -552,23 +558,25 @@ fn decode_event(
     event.extend_from_slice(b"\n\n");
     let deltas = decoder
         .decode_chunk(&event)
-        .map_err(common::map_response_transform_error)?;
+        .map_err(|err| err.into_response_plugin_error())?;
     emit_nonterminal_deltas(host, accumulator, &deltas, terminal_deltas)
 }
 
 fn emit_nonterminal_deltas(
     host: &GuestHost,
-    accumulator: &mut StreamResponseAccumulator,
-    deltas: &[stravia_runtime_contract::protocol::ir::AiStreamDelta],
-    terminal: &mut Vec<stravia_runtime_contract::protocol::ir::AiStreamDelta>,
+    accumulator: &mut ResponseAccumulator,
+    deltas: &[stravia_protocol_contract::protocol::ir::AiStreamDelta],
+    terminal: &mut Vec<stravia_protocol_contract::protocol::ir::AiStreamDelta>,
 ) -> Result<(), PluginError> {
-    use stravia_runtime_contract::protocol::ir::AiStreamDelta;
+    use stravia_protocol_contract::protocol::ir::AiStreamDelta;
     for delta in deltas {
         if matches!(
             delta,
             AiStreamDelta::Done { .. } | AiStreamDelta::ResponseTerminal { .. }
         ) {
-            accumulator.apply(delta);
+            accumulator
+                .push_deltas(std::slice::from_ref(delta))
+                .map_err(|err| err.into_response_plugin_error())?;
             terminal.push(delta.clone());
         } else {
             common::emit_deltas(host, accumulator, std::slice::from_ref(delta))?;
@@ -1746,7 +1754,7 @@ mod tests {
         let mut response = AiResponse::new("resp-1", "gemini-4-hydrogen");
         response
             .items
-            .push(stravia_runtime_contract::protocol::ir::AiItem::thinking(
+            .push(stravia_protocol_contract::protocol::ir::AiItem::thinking(
                 "",
                 Some("opaque-sig".into()),
             ));
@@ -1754,7 +1762,7 @@ mod tests {
 
         response
             .items
-            .push(stravia_runtime_contract::protocol::ir::AiItem::thinking(
+            .push(stravia_protocol_contract::protocol::ir::AiItem::thinking(
                 "real thought",
                 Some("opaque-sig".into()),
             ));

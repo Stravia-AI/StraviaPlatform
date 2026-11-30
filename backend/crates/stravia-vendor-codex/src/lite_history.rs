@@ -101,13 +101,21 @@ impl std::io::Write for HashWriter {
     }
 }
 
+fn hash_hex(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
 fn digest(value: &Value) -> Result<String, PluginError> {
     let mut writer = HashWriter(Sha256::new());
     serde_json::to_writer(&mut writer, value)
         .map_err(|_| invalid("Codex history could not be encoded"))?;
-    Ok(stravia_runtime_contract::protocol::ir::canonical::hash_hex(
-        &writer.0.finalize().into(),
-    ))
+    Ok(hash_hex(&writer.0.finalize().into()))
 }
 
 fn request_signature(body: &Value) -> Result<String, PluginError> {
@@ -144,9 +152,7 @@ fn request_signature(body: &Value) -> Result<String, PluginError> {
                 .map_err(|_| invalid("Codex history signature could not be encoded"))?;
         }
     }
-    Ok(stravia_runtime_contract::protocol::ir::canonical::hash_hex(
-        &writer.0.finalize().into(),
-    ))
+    Ok(hash_hex(&writer.0.finalize().into()))
 }
 
 fn name(value: &Value) -> Result<&str, PluginError> {

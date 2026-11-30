@@ -1776,17 +1776,16 @@ async fn prepare_attempt(
         ));
     }
     // 准备期间保留逻辑模型；仅在交给 guest 的请求副本上改写派发模型。
-    input
-        .request
-        .meta
-        .redaction
-        .observe_provider_request(&provider_request)
-        .map_err(|_| {
-            AttemptFailure::terminal(
-                "reversible_redaction_failed",
-                "Provider request redaction validation failed",
-            )
-        })?;
+    stravia_runtime_contract::redaction::observe_provider_request(
+        &input.request.meta.redaction,
+        &provider_request,
+    )
+    .map_err(|_| {
+        AttemptFailure::terminal(
+            "reversible_redaction_failed",
+            "Provider request redaction validation failed",
+        )
+    })?;
     let require_affinity = request_requires_affinity(&provider_request);
     let mut continuation_fallback = None;
     let mut fallback_history_boundaries = None;

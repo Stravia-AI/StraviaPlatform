@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use std::time::Duration;
-use stravia_runtime_contract::protocol::ir::AiErrorKind;
+use stravia_protocol_contract::protocol::ir::AiErrorKind;
 use stravia_vendor_common::common::{self, plugin_error};
 use stravia_vendor_sdk::{ErrorKind, GuestHost, PluginError, ProviderSnapshot, read_http_body};
 

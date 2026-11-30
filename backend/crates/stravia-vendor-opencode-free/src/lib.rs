@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use semver::Version;
 use serde_json::Value;
-use stravia_runtime_contract::protocol::ir::AiRequest;
+use stravia_protocol_contract::protocol::ir::AiRequest;
 use stravia_vendor_common::common;
 #[cfg(target_arch = "wasm32")]
 use stravia_vendor_sdk::VendorGuest;
@@ -240,7 +240,7 @@ fn execute_inference(
     request.model = model.to_owned();
     if matches!(
         request.tool_choice,
-        Some(stravia_runtime_contract::protocol::ir::ToolChoice::Native(
+        Some(stravia_protocol_contract::protocol::ir::ToolChoice::Native(
             _
         ))
     ) {

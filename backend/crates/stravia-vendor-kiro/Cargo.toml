@@ -16,8 +16,7 @@ workspace = true
 [dependencies]
 stravia-vendor-sdk.workspace = true
 stravia-vendor-common.workspace = true
-stravia-protocol-codec.workspace = true
-stravia-runtime-contract.workspace = true
+stravia-protocol-contract.workspace = true
 serde.workspace = true
 rust_decimal.workspace = true
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
@@ -31,5 +30,7 @@ serde_json.workspace = true
 [dev-dependencies]
 parking_lot.workspace = true
 async-trait.workspace = true
+stravia-protocol-codec.workspace = true
+stravia-runtime-contract.workspace = true
 stravia-vendor-runtime.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

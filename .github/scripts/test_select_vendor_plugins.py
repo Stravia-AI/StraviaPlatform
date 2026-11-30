@@ -15,7 +15,7 @@ spec.loader.exec_module(selector)
 def tree(version="1.0.0", without=(), workflow_path=".github/workflows/release.yml"):
     names = [
         package for package, _ in selector.PLUGINS.values() if package not in without
-    ] + ["stravia-vendor-common"]
+    ] + ["stravia-vendor-common", "stravia-vendor-platform", "stravia-protocol-codec"]
     paths = [f"backend/crates/{name}" for name in names]
     files = {
         "Cargo.toml": (
@@ -29,15 +29,30 @@ def tree(version="1.0.0", without=(), workflow_path=".github/workflows/release.y
     }
     lock = ["version = 4\n"]
     for name, path in zip(names, paths):
-        files[f"{path}/Cargo.toml"] = (
-            f'[package]\nname = "{name}"\nversion.workspace = true\n'
-        )
+        if name == "stravia-vendor-common":
+            manifest = (
+                f'[package]\nname = "{name}"\nversion.workspace = true\n'
+                '[target.\'cfg(not(target_arch = "wasm32"))\'.dependencies]\n'
+                'stravia-vendor-platform = { path = "../stravia-vendor-platform" }\n'
+            )
+            deps = 'dependencies = ["stravia-vendor-platform"]\n'
+        elif name in ("stravia-vendor-platform", "stravia-protocol-codec"):
+            manifest = f'[package]\nname = "{name}"\nversion.workspace = true\n'
+            deps = ""
+        else:
+            manifest = (
+                f'[package]\nname = "{name}"\nversion.workspace = true\n'
+                '[dependencies]\n'
+                'stravia-vendor-common = { path = "../stravia-vendor-common" }\n'
+                'serde = "1"\n'
+                '[dev-dependencies]\n'
+                'stravia-protocol-codec = { path = "../stravia-protocol-codec" }\n'
+            )
+            deps = (
+                'dependencies = ["stravia-vendor-common", "stravia-protocol-codec", "serde 1.0.0"]\n'
+            )
+        files[f"{path}/Cargo.toml"] = manifest
         files[f"{path}/src/lib.rs"] = name
-        deps = (
-            'dependencies = ["stravia-vendor-common", "serde 1.0.0"]\n'
-            if name != "stravia-vendor-common"
-            else ""
-        )
         lock.append(f'[[package]]\nname = "{name}"\nversion = "{version}"\n{deps}')
     for number in ("1.0.0", "2.0.0"):
         lock.append(
@@ -107,6 +122,12 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(self.select(old, new), [])
         new[base + "build-support/messages.rs"] = b"real build input"
         self.assertEqual(self.select(old, new), list(selector.PLUGINS))
+
+    def test_host_only_and_dev_dependencies_never_trigger_plugin_release(self):
+        old, new = tree(), tree()
+        new["backend/crates/stravia-vendor-platform/src/lib.rs"] += b"changed"
+        new["backend/crates/stravia-protocol-codec/src/lib.rs"] += b"changed"
+        self.assertEqual(self.select(old, new), [])
 
     def test_exact_lock_version_closure(self):
         old, new = tree(), tree()

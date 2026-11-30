@@ -956,12 +956,9 @@ fn drops_malformed_and_nonobject_calls_with_their_results() {
                 user_item("keep"),
             ],
         );
-        let body = stravia_protocol_codec::transform::ProtocolTransform::encode_request_with(
-            &BedrockConverseV1,
-            request,
-        )
-        .unwrap()
-        .body;
+        let body = crate::encode_inference_request("bedrock", request)
+            .unwrap()
+            .body;
         assert_eq!(
             body["messages"],
             json!([{"role": "user", "content": [{"text": "keep"}]}])
@@ -989,12 +986,9 @@ fn bedrock_legacy_claude_budget_reserves_output_buffer_below_max_tokens() {
         },
     );
 
-    let body = stravia_protocol_codec::transform::ProtocolTransform::encode_request_with(
-        &BedrockConverseV1,
-        request,
-    )
-    .expect("encode")
-    .body;
+    let body = crate::encode_inference_request("bedrock", request)
+        .expect("encode")
+        .body;
     assert_eq!(
         body["additionalModelRequestFields"]["thinking"],
         json!({"type": "enabled", "budget_tokens": 1024})
@@ -1010,13 +1004,7 @@ fn bedrock_legacy_claude_budget_reserves_output_buffer_below_max_tokens() {
             value: "low".into(),
         },
     );
-    assert!(
-        stravia_protocol_codec::transform::ProtocolTransform::encode_request_with(
-            &BedrockConverseV1,
-            too_small,
-        )
-        .is_err()
-    );
+    assert!(crate::encode_inference_request("bedrock", too_small).is_err());
 }
 
 #[test]

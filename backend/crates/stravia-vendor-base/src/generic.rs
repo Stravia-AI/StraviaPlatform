@@ -6,13 +6,12 @@ use stravia_vendor_common::thinking;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use stravia_protocol_codec::codec::openai::compatible::chat_completions::OpenAIChatCompletionsV1;
-use stravia_runtime_contract::protocol::ids::{
+use stravia_protocol_contract::protocol::ids::{
     ANTHROPIC_MESSAGES_2023_06_01, COHERE_CHAT_V2, GATEWAY_LANGUAGE_MODEL_V4,
     GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA, OPEN_RESPONSES_2026_04_24,
     OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1, Protocol,
 };
-use stravia_runtime_contract::protocol::ir::AiRequest;
+use stravia_protocol_contract::protocol::ir::AiRequest;
 use stravia_vendor_sdk::net::{ConnectRequest, Fields, Request};
 use stravia_vendor_sdk::{
     ConfigValidationResponse, ConnectionCheckResponse, ConnectionCheckVerification,
@@ -123,8 +122,9 @@ pub(crate) fn execute_inference(
     if !matches!(protocol, COHERE_PROTOCOL | GATEWAY_PROTOCOL) {
         thinking::apply(vendor_id, provider, protocol, &mut request)?;
     }
+    stravia_vendor_common::ensure_native_platform();
     let preserve_upstream_errors = protocol == OPEN_RESPONSES_PROTOCOL
-        && stravia_protocol_codec::codec::compaction::native_compaction_requested(&request);
+        && stravia_vendor_sdk::codec::native_compaction_requested(&request);
     let reasoning_source = if provider.provider_id == "custom" && protocol == OPENAI_CHAT_PROTOCOL {
         selected_custom_reasoning_field(&provider.options)
     } else {
@@ -132,7 +132,7 @@ pub(crate) fn execute_inference(
     };
     let mut encoded = crate::parameters::encode(provider, protocol, request)?;
     prepare_custom_reasoning_history(provider, protocol, reasoning_source, &mut encoded.body);
-    let mut headers = common::header_pairs(&encoded.headers)?;
+    let mut headers = common::header_pairs(&encoded.headers);
     set_header(&mut headers, "content-type", "application/json".into());
     apply_auth_headers(vendor_id, provider, protocol, &mut headers)?;
     append_official_session_headers(vendor_id, provider, &mut headers);
@@ -180,12 +180,10 @@ pub(crate) fn execute_inference(
             encoded.body,
             preserve_upstream_errors,
             classify_open_responses_error,
-        )
-        .map(Box::new)
-        .map(OperationOutput::Infer);
+        );
     }
     prepare_gemini_imported_tool_history(protocol, model, &url, &mut encoded.body);
-    let body = stravia_runtime_contract::json::to_vec(&encoded.body).map_err(|error| {
+    let body = stravia_protocol_contract::json::to_vec(&encoded.body).map_err(|error| {
         common::plugin_error(
             ErrorKind::Invalid,
             format!("failed to serialize codec request: {error}"),
@@ -203,8 +201,8 @@ pub(crate) fn execute_inference(
         &crate::net_options(),
     )?;
     if protocol == OPEN_RESPONSES_PROTOCOL {
-        let decoded = if preserve_upstream_errors {
-            stravia_vendor_common::common::decode_ai_response_preserving_upstream_errors(
+        return if preserve_upstream_errors {
+            stravia_vendor_common::common::decode_inference_preserving_upstream_errors(
                 host,
                 protocol,
                 response,
@@ -212,7 +210,7 @@ pub(crate) fn execute_inference(
                 classify_open_responses_error,
             )
         } else {
-            stravia_vendor_common::common::decode_ai_response_with_error_classifier(
+            stravia_vendor_common::common::decode_inference_with_error_classifier(
                 host,
                 protocol,
                 response,
@@ -220,11 +218,10 @@ pub(crate) fn execute_inference(
                 classify_open_responses_error,
             )
         };
-        return decoded.map(Box::new).map(OperationOutput::Infer);
     }
     if let Some(field) = reasoning_source {
-        let adapter = OpenAIChatCompletionsV1::with_response_reasoning_field(field);
-        return crate::decode_inference_with_adapter(host, &adapter, response);
+        let options = serde_json::json!({ "response_reasoning_field": field });
+        return common::decode_inference_with_options(host, protocol, response, Some(&options));
     }
     crate::decode_inference(host, protocol, response)
 }

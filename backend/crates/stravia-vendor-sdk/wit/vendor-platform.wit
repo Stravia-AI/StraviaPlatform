@@ -1,0 +1,24 @@
+package stravia:vendor@1.0.0;
+
+/// Full host vendor world including state, host-native codec, and platform helpers.
+/// Used by the host runtime linker; older plugins that do not import these
+/// interfaces remain fully compatible.
+world vendor-with-platform {
+    include vendor-with-state;
+    import stravia:codec/transform@1.0.0;
+    import stravia:codec/open-responses@1.0.0;
+    import stravia:platform/helpers@1.0.0;
+    import stravia:platform/vendor-compat@1.0.0;
+}
+
+/// Opt-in guest imports for host-native protocol codec and streaming accumulator.
+world codec-imports {
+    import stravia:codec/transform@1.0.0;
+    import stravia:codec/open-responses@1.0.0;
+}
+
+/// Opt-in guest imports for host-native shared vendor platform helpers.
+world platform-imports {
+    import stravia:platform/helpers@1.0.0;
+    import stravia:platform/vendor-compat@1.0.0;
+}

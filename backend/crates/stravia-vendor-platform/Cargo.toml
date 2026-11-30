@@ -1,0 +1,22 @@
+[package]
+name = "stravia-vendor-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Host-native protocol codec and shared vendor platform helpers backing Stravia WIT imports"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+chrono = { workspace = true, features = ["clock", "std"] }
+http = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+stravia-protocol-codec = { workspace = true }
+stravia-protocol-contract = { workspace = true }
+stravia-runtime-contract = { workspace = true }
+stravia-vendor-sdk = { workspace = true }
