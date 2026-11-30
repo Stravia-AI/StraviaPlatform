@@ -50,6 +50,7 @@ Search Turn 是 Principal 内不可变的搜索结果，存储类型是 `web_sea
 External Search 结果保留报告与来源引用，但没有跨请求研究会话。
 对已有 Search Turn 发起续接会明确失败（`continuation_unsupported`）；
 对不存在或他人的 Turn 发起续接返回 `turn_unavailable`。
+模型可直接把报告中的来源引用 `stravia://turns/<id>/sources/<ordinal>`（可附资源 `:` 选择器）传给 `StraviaRead`，由平台按当前 Principal 从该 Search Turn 解引用出对应来源 URL 并经 Web Fetch / 公网资源管线读取；不存在、过期、越权或序号越界统一报不可用。
 保留规则见 [Turn Chain](agent-core.md#turn-chain-与-turn-reference)。
 
 ## External Route 后端
@@ -67,7 +68,7 @@ Web Search 仅支持 External Route 后端，绑定用途为 `web_search` 的 Ro
 
 ## Web Fetch
 
-Web Fetch 读取公开 HTTP(S) 资源。HTML 通常提取正文并转为 Markdown；JSON、XML 与纯文本读文本。
+Web Fetch 读取公开 HTTP(S) 资源（含由 `stravia://turns/<id>/sources/<ordinal>` 解引用出的来源 URL）。HTML 探测沿公网安全规则解开重定向后，将最终验证过的 URL 交给 Web Fetch 提取正文并转为 Markdown；JSON、XML 与纯文本读文本。
 HTML 附问题不会替用户回答，返回 `question_applied=false`；
 图片或 Office 问答由[多模态理解](media-understanding.md)处理。
 
