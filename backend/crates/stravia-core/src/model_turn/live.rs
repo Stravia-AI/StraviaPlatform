@@ -66,69 +66,6 @@ impl LiveModelTurnExecutor {
             selector,
         }
     }
-
-    async fn admit_independent_turn(&self, input: &mut TurnInput) -> Result<(), ModelTurnError> {
-        match (&input.atomic_conversation, &input.atomic_lease) {
-            (Some(_), Some(_)) => return Ok(()),
-            (None, None) => {}
-            _ => {
-                return Err(ModelTurnError::new(
-                    "atomic_state_unavailable",
-                    "Incomplete Model Turn admission",
-                ));
-            }
-        }
-        if input.context_window_id.is_some()
-            || input.context_window_index.is_some()
-            || input.logical_turn_id.is_some()
-            || input.logical_turn_started_at_ms.is_some()
-            || input.history_boundary_candidate.is_some()
-        {
-            return Err(ModelTurnError::new(
-                "atomic_state_unavailable",
-                "Model Turn identity lacks an admission",
-            ));
-        }
-        let admissions = self.gateway.storage.prompt_admissions();
-        let memory_guard = match admissions.memory_history_lock() {
-            Some(lock) => Some(lock.read_owned().await),
-            None => None,
-        };
-        let epoch = admissions
-            .history_epoch()
-            .await
-            .map_err(|error| ModelTurnError::new("atomic_state_unavailable", error.to_string()))?;
-        let source = self
-            .gateway
-            .compaction
-            .resolve(&input.principal, &input.request.items)
-            .await
-            .map_err(|error| ModelTurnError::new(error.code(), error.to_string()))?;
-        let admission_id = uuid::Uuid::new_v4();
-        let principal = input.principal.continuation_key();
-        let guard = crate::plugin::atomic_lease::AtomicLeaseGuard::fork_at_epoch(
-            self.gateway.storage.vendor_plugins().clone(),
-            principal.clone(),
-            admission_id,
-            source.and_then(|source| source.atomic_checkpoint_id),
-            epoch,
-        )
-        .await
-        .map_err(|error| ModelTurnError::new("atomic_state_unavailable", error.to_string()))?;
-        drop(memory_guard);
-        input.cancellation.cancel_with(&guard.cancellation());
-        input.atomic_conversation = Some(crate::plugin::execution::AtomicConversationContext {
-            principal,
-            admission_id,
-            atomic_lease_id: guard.lease_id(),
-        });
-        input.atomic_lease = Some(guard);
-        input.logical_turn_id = Some(admission_id);
-        input.logical_turn_started_at_ms = Some(chrono::Utc::now().timestamp_millis());
-        input.context_window_id = Some(uuid::Uuid::new_v4());
-        input.context_window_index = Some(0);
-        Ok(())
-    }
 }
 
 #[async_trait]
@@ -153,12 +90,21 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
         }
         let admission_cancellation = input.cancellation.clone();
         let admission_deadline = input.deadline.clone();
-        tokio::select! {
+        let prompt_admissions = self.gateway.storage.prompt_admissions();
+        let admitted_lineage = tokio::select! {
             biased;
             _ = admission_cancellation.cancelled() => return Err(interruption_error(&admission_deadline)),
             () = admission_deadline.wait() => return Err(ModelTurnError::new("deadline_exceeded", "Model Turn deadline exceeded")),
-            result = self.admit_independent_turn(&mut input) => result?,
-        }
+            result = crate::generation_chain::TurnLineage::admit_for_execution(
+                input.lineage.take(),
+                prompt_admissions.as_ref(),
+                self.gateway.storage.vendor_plugins(),
+                &self.gateway.compaction,
+                &input.principal,
+                &input.request,
+                &input.cancellation,
+            ) => result.map_err(crate::generation_chain::TurnLineageError::into_model_turn_error)?,
+        };
         let estimated_input_tokens =
             crate::router::selection::estimate_uncached_input_tokens(&input.request);
         let model_turn_id = stravia_runtime_contract::identifier::new_id();
@@ -209,7 +155,7 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
             span: Some(tracing::Span::current()),
             finished: false,
         });
-        let lease_failure = input.atomic_lease.clone();
+        let lease_failure = admitted_lineage.atomic_lease().cloned();
         let interruption = |deadline: &Deadline| {
             lease_failure
                 .as_ref()
@@ -240,15 +186,15 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
                 result = async {
                     let trace = input.request.meta.redaction.clone();
                     let principal = input.principal.clone();
-                    let source_generation_id = input.compaction_source_generation_id.clone();
-                    let source_history = crate::generation_chain::source_history_proof(&input.request);
-                    let incoming_states = input.request.items.iter().filter_map(stravia_runtime_contract::protocol::ir::canonical::native_compaction_item).collect::<Vec<_>>();
-                    let source = self.gateway.compaction.resolve(&principal, &input.request.items).await
-                        .map_err(|error| ModelTurnError::new(error.code(), error.to_string()))?;
-                    input.history_boundary_effective_source = input.history_boundary_candidate
-                        .as_ref().map(|_| Arc::clone(&input.request));
-                    let mappings = self.gateway.redaction
-                        .protect(&input.principal, &mut input.request, observer.as_ref()).await?;
+                    let redaction = &self.gateway.redaction;
+                    let (sealed_lineage, mappings) = admitted_lineage
+                        .seal_before_redaction(
+                            &mut input.request,
+                            &self.gateway.compaction,
+                            &principal,
+                            async |request| redaction.protect(&principal, request, observer.as_ref()).await,
+                        )
+                        .await?;
                     if let Some(observer) = &observer {
                         observer.protect_secrets(mappings.iter().map(|mapping| mapping.secret.as_str()));
                         observer.publish_user_input();
@@ -261,24 +207,16 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
                         crate::router::selection::estimate_uncached_input_tokens(&input.request)
                     };
                     let registrations = input.compaction_records.clone();
-                    let atomic_lease = input.atomic_lease.clone();
-                    let stream_lease = atomic_lease.clone();
-                    let source_window = input.context_window_id.zip(input.context_window_index)
-                        .map(|(id, index)| crate::generation_chain::VirtualWindow { id, index });
-                    let logical_turn = input.logical_turn_id.zip(input.logical_turn_started_at_ms)
-                        .map(|(id, created_at_ms)| crate::generation_chain::LogicalTurn { id, created_at_ms });
-                    let user_prompt_metadata = (|| Some(crate::generation_chain::UserPromptMetadata {
-                        user_prompt_index: input.user_prompt_index?,
-                        user_turn_index: input.user_turn_index,
-                        dialogue_prompt_index: input.dialogue_prompt_index,
-                        context_window_id: input.context_window_id,
-                        context_window_index: input.context_window_index,
-                        user_prompt_id: input.user_prompt_id.clone()?,
-                        user_prompt_created_at_ms: input.user_prompt_created_at_ms?,
-                        client_conversation_id: input.client_conversation_id.clone()?,
-                        client_conversation_created_at_ms: input.client_conversation_created_at_ms?,
-                    }))();
-                    let mut turn = execute_inner(self.clone(), input, model_turn_id.clone(), routing_estimate).await?;
+                    let compaction_facts = sealed_lineage.compaction_stream_facts();
+                    let stream_lease = compaction_facts.atomic_lease.clone();
+                    let mut turn = execute_inner(
+                        self.clone(),
+                        input,
+                        sealed_lineage,
+                        model_turn_id.clone(),
+                        routing_estimate,
+                    )
+                    .await?;
                     turn.output = self.gateway.redaction.restore_stream(turn.output, mappings, trace.clone(), observer.as_ref());
                     let thinking_source = turn.target.thinking_source();
                     {
@@ -309,17 +247,17 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
                         compaction: self.gateway.compaction.clone(),
                         principal: principal.clone(),
                         target: crate::compaction::CompactionTarget { target_key: turn.target.target_id.clone(), namespace: turn.target.namespace.clone(), model: turn.target.actual_model.clone(), protocol: turn.target.protocol_hint.clone() },
-                        source_generation_id,
-                        source_record_ids: source.map(|source| source.record_ids).unwrap_or_default(),
+                        source_generation_id: compaction_facts.source_generation_id,
+                        source_record_ids: compaction_facts.source_record_ids,
                         model_turn_id: model_turn_id.clone(),
                         registrations,
-                        atomic_lease,
-                        user_prompt_metadata,
-                        source_window,
-                        logical_turn,
-                        source_history,
+                        atomic_lease: compaction_facts.atomic_lease,
+                        user_prompt_metadata: compaction_facts.user_prompt_metadata,
+                        source_window: compaction_facts.source_window,
+                        logical_turn: compaction_facts.logical_turn,
+                        source_history: compaction_facts.source_history,
                         observer: observer.clone(),
-                        incoming_states,
+                        incoming_states: compaction_facts.incoming_states,
                         operation_started,
                         publication: turn.target.publication.clone(),
                     });
@@ -752,17 +690,13 @@ fn completion_stream(spec: CompletionStreamSpec) -> super::CanonicalEventStream 
 fn execute_inner(
     executor: LiveModelTurnExecutor,
     input: TurnInput,
+    lineage: crate::generation_chain::SealedTurnLineage,
     model_turn_id: String,
     routing_estimate: u64,
 ) -> impl Future<Output = Result<ModelTurn, ModelTurnError>> + Send {
     // 在构造边界装箱，避免把准备、重试和派发状态逐层嵌入外层 select 的栈帧。
     Box::pin(async move {
-        let registration = input.atomic_conversation.clone().map(|atomic_state| {
-            Arc::new(
-                ModelTurnRegistration::new(model_turn_id.clone(), atomic_state)
-                    .with_atomic_lease(input.atomic_lease.clone()),
-            )
-        });
+        let registration = lineage.model_turn_registration(model_turn_id.clone());
         let gateway = &executor.gateway;
         let route = {
             let cache = gateway.model_cache.read().await;
@@ -815,9 +749,16 @@ fn execute_inner(
             if input.cancellation.is_cancelled() {
                 return Err(interruption_error(&input.deadline));
             }
-            let mut attempts =
-                match select_with_rpm(&executor, &route, &input, routing_estimate, &excluded).await
-                {
+            let mut attempts = match select_with_rpm(
+                &executor,
+                &route,
+                &input,
+                &lineage,
+                routing_estimate,
+                &excluded,
+            )
+            .await
+            {
                     Ok(attempts) => attempts,
                     Err(error)
                         if last_error.is_some()
@@ -860,6 +801,7 @@ fn execute_inner(
                     &route,
                     &target,
                     &input,
+                    &lineage,
                     &model_turn_id,
                     registration.clone(),
                     attempts.current_is_probe(),
@@ -1076,6 +1018,7 @@ async fn select_with_rpm(
     executor: &LiveModelTurnExecutor,
     route: &crate::db::models::RouteConfig,
     input: &TurnInput,
+    lineage: &crate::generation_chain::SealedTurnLineage,
     routing_estimate: u64,
     excluded: &std::collections::HashSet<String>,
 ) -> Result<crate::router::RouteAttemptPolicy, ModelTurnError> {
@@ -1100,7 +1043,7 @@ async fn select_with_rpm(
                 input.observer.as_ref(),
                 routing_estimate,
                 &input.root_request.cooldown,
-                &input.generation_parent_target,
+                lineage.generation_parent_target(),
             )
             .await
             .map_err(|error| match error {
@@ -1211,9 +1154,7 @@ struct PreparedAttempt {
     observer: Option<crate::interaction_observation::RunObserver>,
     request: Arc<AiRequest>,
     continuation_fallback: Option<Arc<AiRequest>>,
-    history_boundaries: Option<super::HistoryBoundaryMap>,
-    history_boundary_candidate: Option<crate::generation_chain::HistoryBoundaryCandidate>,
-    fallback_history_boundaries: Option<super::HistoryBoundaryMap>,
+    boundaries: crate::generation_chain::AttemptBoundaries,
     continuation_send_reset: bool,
     dispatch_model: String,
     actual_model: String,
@@ -1350,6 +1291,7 @@ async fn prepare_attempt(
     route: &crate::db::models::RouteConfig,
     target: &SelectedTarget,
     input: &TurnInput,
+    lineage: &crate::generation_chain::SealedTurnLineage,
     model_turn_id: &str,
     model_turn_registration: Option<Arc<ModelTurnRegistration>>,
     probe: bool,
@@ -1372,7 +1314,7 @@ async fn prepare_attempt(
     let mut preparation_context =
         VendorCallContext::new(input.cancellation.clone(), input.deadline.clone());
     preparation_context.observer = input.observer.clone();
-    preparation_context.atomic_state = input.atomic_conversation.clone();
+    preparation_context.atomic_state = lineage.atomic_conversation().cloned();
     preparation_context.metadata.insert(
         TRANSPORT_PREFERENCE_METADATA_KEY.into(),
         serde_json::Value::String(transport_preference.as_metadata_value().into()),
@@ -1577,75 +1519,6 @@ async fn prepare_attempt(
             )
         }))
     });
-    let mut history_boundaries = if let (Some(candidate), Some(source), Some(gaps), Some(atomic)) = (
-        input.history_boundary_candidate.as_ref(),
-        input.history_boundary_source.as_ref(),
-        input.history_boundary_gaps.as_ref(),
-        input.atomic_conversation.as_ref(),
-    ) {
-        let retained = gateway
-            .vendor_plugins
-            .store
-            .history_boundary_candidates(
-                &supplier_id,
-                target.provider_id().as_str(),
-                &atomic.principal,
-                &atomic.admission_id.to_string(),
-                &atomic.atomic_lease_id.to_string(),
-            )
-            .await
-            .map_err(|error| {
-                AttemptFailure::terminal("history_boundary_unavailable", error.to_string())
-            })?;
-        if gaps.len() == source.items.len() + 1
-            && gaps.iter().all(|gap| *gap <= provider_request.items.len())
-            && gaps.windows(2).all(|pair| pair[0] <= pair[1])
-        {
-            let mut projected =
-                crate::generation_chain::project_history_boundaries(source, candidate, &retained);
-            if projected.is_none()
-                && !retained.is_empty()
-                && let Some(parent_id) = input.history_boundary_parent_id.as_deref()
-                && let Some(recovered) = gateway
-                    .generation_chains
-                    .recover_legacy_history_boundaries(
-                        &input.principal,
-                        parent_id,
-                        source,
-                        &retained,
-                        gateway.redaction.mappings.as_ref(),
-                    )
-                    .await
-            {
-                projected = crate::generation_chain::project_history_boundaries(
-                    source, candidate, &recovered,
-                );
-            }
-            if projected.is_none() && !retained.is_empty() {
-                return Err(AttemptFailure::terminal(
-                    "history_boundary_unavailable",
-                    "Retained history boundary proof cannot be verified against the generation ancestry",
-                ));
-            }
-            projected
-                .filter(|map| map.valid_for(source.items.len()))
-                .map(|mut map| {
-                    for boundary in &mut map.boundaries {
-                        boundary.item_index = gaps[boundary.item_index];
-                    }
-                    map
-                })
-                .filter(|map| {
-                    map.valid_for(provider_request.items.len())
-                        && map.current_boundary_id == candidate.id.to_string()
-                        && map.window_id == candidate.window_id.to_string()
-                })
-        } else {
-            None
-        }
-    } else {
-        None
-    };
     // 持久化证明必须绑定 stage 将采用的最终 Target controls。
     let resolved_thinking = requested_thinking_level.and_then(|requested| {
         crate::thinking::resolve_runtime_thinking_level(
@@ -1661,74 +1534,18 @@ async fn prepare_attempt(
         reasoning.level = resolved_level;
         reasoning.target_control = resolved_thinking.map(|(_, control)| control.clone());
     }
-    let mut persisted_candidate = input.history_boundary_candidate.clone();
-    if let (Some(candidate), Some(map)) =
-        (persisted_candidate.as_ref(), history_boundaries.as_ref())
-    {
-        let writer_source = input
-            .history_boundary_writer_source
-            .as_ref()
-            .ok_or_else(|| {
-                AttemptFailure::terminal(
-                    "history_boundary_unavailable",
-                    "The persisted history writer source is unavailable",
-                )
-            })?;
-        let current_id = candidate.id.to_string();
-        let rebased = map
-            .boundaries
-            .iter()
-            .find(|boundary| boundary.id == current_id)
-            .and_then(|boundary| {
-                let (full, gap) = crate::history_marker::client_shaped_request_with_boundary(
-                    Arc::clone(input.history_boundary_effective_source.as_ref()?),
-                    writer_source,
-                    boundary.item_index,
-                )?;
-                let tools_change = full.tools.as_ref().is_some_and(|tools| {
-                    tools.iter().any(|tool| {
-                        input
-                            .history_boundary_exposed_tools
-                            .iter()
-                            .any(|name| name == &tool.name)
-                    })
-                });
-                let reasoning_changes = full.reasoning.level != provider_request.reasoning.level
-                    || full.reasoning.target_control != provider_request.reasoning.target_control;
-                if !tools_change && !reasoning_changes {
-                    return candidate.at_projected_gap(&full, gap);
-                }
-                // Control fingerprints do not include history. Copy only the
-                // persisted control fields, never the potentially large items.
-                let mut controls = AiRequest::new(full.model.clone(), Vec::new());
-                controls.instructions.clone_from(&full.instructions);
-                controls.generation.clone_from(&full.generation);
-                controls.tools.clone_from(&full.tools);
-                controls.tool_choice.clone_from(&full.tool_choice);
-                controls.parallel_tool_calls = full.parallel_tool_calls;
-                controls.reasoning.clone_from(&full.reasoning);
-                controls.response_format.clone_from(&full.response_format);
-                controls.parameters.clone_from(&full.parameters);
-                if tools_change {
-                    crate::hook::InferenceRun::remove_named_exposed_tools(
-                        &mut controls,
-                        &input.history_boundary_exposed_tools,
-                    );
-                }
-                let mut controls = Arc::new(controls);
-                crate::generation_chain::apply_provider_reasoning(
-                    &mut controls,
-                    &provider_request.reasoning,
-                );
-                candidate.at_projected_gap_with_controls(&full, gap, &controls)
-            });
-        persisted_candidate = Some(rebased.ok_or_else(|| {
-            AttemptFailure::terminal(
-                "history_boundary_unavailable",
-                "The current history boundary cannot be projected into the persisted writer view",
-            )
-        })?);
-    }
+    let mut boundaries = lineage
+        .prepare_attempt_boundaries(
+            &gateway.vendor_plugins.store,
+            &gateway.generation_chains,
+            gateway.redaction.mappings.as_ref(),
+            &input.principal,
+            &supplier_id,
+            target.provider_id().as_str(),
+            &provider_request,
+        )
+        .await
+        .map_err(|error| AttemptFailure::terminal(error.code(), error.to_string()))?;
     let mut removed_items = Vec::new();
     let thinking_replayed = has_thinking
         && stravia_protocol_codec::transform::prepare_thinking_replay_with_removals(
@@ -1744,14 +1561,12 @@ async fn prepare_attempt(
                 )
             },
             |index| {
-                if history_boundaries.is_some() {
+                if boundaries.has_map() {
                     removed_items.push(index);
                 }
             },
         );
-    if let Some(map) = &mut history_boundaries {
-        map.remove_items(&removed_items);
-    }
+    boundaries.record_removed_items(&removed_items);
     let native_compaction_requested =
         stravia_protocol_codec::codec::compaction::native_compaction_requested(&provider_request);
     let binding = crate::compaction::CompactionTarget {
@@ -1763,18 +1578,9 @@ async fn prepare_attempt(
             .map(ToString::to_string)
             .unwrap_or_default(),
     };
-    if let Some(resolved) = gateway
-        .compaction
-        .resolve(&input.principal, &input.request.items)
-        .await
-        .map_err(|error| AttemptFailure::terminal(error.code(), error.to_string()))?
-        && resolved.target != binding
-    {
-        return Err(AttemptFailure::reroutable(
-            "compaction_target_mismatch",
-            "Native compaction state is not compatible with this Target binding",
-        ));
-    }
+    lineage
+        .verify_compaction_target(&binding)
+        .map_err(|error| AttemptFailure::reroutable(error.code(), error.to_string()))?;
     // 准备期间保留逻辑模型；仅在交给 guest 的请求副本上改写派发模型。
     stravia_runtime_contract::redaction::observe_provider_request(
         &input.request.meta.redaction,
@@ -1788,7 +1594,6 @@ async fn prepare_attempt(
     })?;
     let require_affinity = request_requires_affinity(&provider_request);
     let mut continuation_fallback = None;
-    let mut fallback_history_boundaries = None;
     // 完整历史已恢复；关闭原生续接只跳过上游优化，不影响本地父链与缓存。
     let use_previous_response_id = provider_snapshot
         .options
@@ -1812,20 +1617,13 @@ async fn prepare_attempt(
                         && transport_preference != TransportPreference::HttpOnly
                         && require_affinity,
                 },
-                &input.generation_parent_target,
+                lineage.generation_parent_target(),
                 &mut provider_request,
                 &mut continuation_fallback,
             )
             .await;
         if let Some(full) = &continuation_fallback {
-            fallback_history_boundaries = history_boundaries.clone();
-            if let Some(map) = &mut history_boundaries {
-                if let Some(start) = full.items.len().checked_sub(provider_request.items.len()) {
-                    map.retain_suffix(start);
-                } else {
-                    history_boundaries = None;
-                }
-            }
+            boundaries.trim_continuation_prefix(full.items.len(), provider_request.items.len());
         }
     }
 
@@ -1840,70 +1638,11 @@ async fn prepare_attempt(
         target_key.as_str(),
         session_affinity
             .as_deref()
-            .or(input.generation_root_id.as_deref())
+            .or(lineage.generation_root_id())
             .unwrap_or(model_turn_id),
     ));
     let mut metadata = BTreeMap::new();
-    if let Some(index) = input.user_prompt_index.filter(|index| *index > 0) {
-        metadata.insert("user_prompt_index".into(), serde_json::Value::from(index));
-    }
-    if let Some(index) = input.user_turn_index.filter(|index| *index > 0) {
-        metadata.insert("user_turn_index".into(), serde_json::Value::from(index));
-    }
-    if let Some(index) = input.dialogue_prompt_index {
-        metadata.insert(
-            "dialogue_prompt_index".into(),
-            serde_json::Value::from(index),
-        );
-    }
-    if let Some(id) = input.context_window_id {
-        metadata.insert(
-            "context_window_id".into(),
-            serde_json::Value::String(id.to_string()),
-        );
-    }
-    if let Some(index) = input.context_window_index {
-        metadata.insert(
-            "context_window_index".into(),
-            serde_json::Value::from(index),
-        );
-    }
-    if let Some(id) = input.logical_turn_id {
-        metadata.insert(
-            "logical_turn_id".into(),
-            serde_json::Value::String(id.to_string()),
-        );
-    }
-    if let Some(started_at) = input.logical_turn_started_at_ms {
-        metadata.insert(
-            "logical_turn_started_at_ms".into(),
-            serde_json::Value::from(started_at),
-        );
-    }
-    if let Some(id) = &input.user_prompt_id {
-        metadata.insert(
-            "user_prompt_id".into(),
-            serde_json::Value::String(id.clone()),
-        );
-    }
-    if let Some(created_at) = input.user_prompt_created_at_ms {
-        metadata.insert(
-            "user_prompt_created_at_ms".into(),
-            serde_json::Value::from(created_at),
-        );
-    }
-    if let Some(id) = &input.client_conversation_id {
-        metadata.insert(
-            "client_conversation_id".into(),
-            serde_json::Value::String(id.clone()),
-        );
-    }
-    if let Some(created_at) = input.client_conversation_created_at_ms {
-        metadata.insert(
-            "client_conversation_created_at_ms".into(),
-            serde_json::Value::from(created_at),
-        );
-    }
+    lineage.project_vendor_metadata(&mut metadata, &input.principal, target_key.as_str());
     metadata.insert(
         "transport_affinity".into(),
         serde_json::Value::String(websocket_affinity.clone()),
@@ -1952,19 +1691,6 @@ async fn prepare_attempt(
             serde_json::Value::String(ingress.to_string()),
         );
     }
-    // 上游会话亲和键只由本地链路根派生，不取客户端自报的 session：同一链路
-    // 各轮与压缩共享同一键，上游据此把前缀缓存留在同一节点。与传输复用键
-    // 分开：后者可跨同一客户端会话的多个链路根；两者均按主体与 Target 隔离。
-    if let Some(root_id) = input.generation_root_id.as_deref() {
-        metadata.insert(
-            "session_affinity".into(),
-            serde_json::Value::String(generation_session_affinity(
-                &input.principal,
-                target_key.as_str(),
-                root_id,
-            )),
-        );
-    }
     if !protocol_hint.is_empty() {
         metadata.insert(
             "egress_protocol".into(),
@@ -1998,9 +1724,7 @@ async fn prepare_attempt(
         observer: input.observer.clone(),
         request: provider_request,
         continuation_fallback,
-        history_boundaries,
-        history_boundary_candidate: persisted_candidate,
-        fallback_history_boundaries,
+        boundaries,
         continuation_send_reset: false,
         dispatch_model: route.model_id.to_string(),
         actual_model,
@@ -2009,7 +1733,7 @@ async fn prepare_attempt(
         protocol_hint: protocol_hint.to_owned(),
         egress_base_url,
         metadata,
-        atomic_conversation: input.atomic_conversation.clone(),
+        atomic_conversation: lineage.atomic_conversation().cloned(),
         client_headers: header_pairs(&input.extra_headers),
         websocket_affinity: (input.allow_responses_websocket
             && transport_preference != TransportPreference::HttpOnly)
@@ -2660,7 +2384,7 @@ async fn drive_vendor_attempt(
                 // 重试预算约束；只允许剥离非本上游载荷后重放一次。
                 if let Some(fallback) = prepared.continuation_fallback.take() {
                     prepared.request = fallback;
-                    prepared.history_boundaries = prepared.fallback_history_boundaries.take();
+                    prepared.boundaries.restore_continuation_fallback();
                 }
                 crate::router::clear_previous_response_id(Arc::make_mut(&mut prepared.request));
                 let rejected =
@@ -2669,7 +2393,7 @@ async fn drive_vendor_attempt(
                     Arc::make_mut(&mut prepared.request),
                     &mut protected_reasoning_recovery,
                     &prepared.thinking_source,
-                    prepared.history_boundaries.as_mut(),
+                    Some(&mut prepared.boundaries),
                 ) {
                     attempt.finish(
                         "failed",
@@ -2781,7 +2505,7 @@ async fn drive_vendor_attempt(
                 // 恢复仍经完整媒体交付、固定组件租约和发送门禁，真实失败才结算。
                 if let Some(fallback) = prepared.continuation_fallback.take() {
                     prepared.request = fallback;
-                    prepared.history_boundaries = prepared.fallback_history_boundaries.take();
+                    prepared.boundaries.restore_continuation_fallback();
                 }
                 crate::router::clear_previous_response_id(Arc::make_mut(&mut prepared.request));
                 prepared
@@ -3211,12 +2935,15 @@ fn strip_rejected_protected_reasoning_with_boundaries(
     request: &mut AiRequest,
     stage: &mut u8,
     source: &crate::history_marker::ThinkingSource,
-    boundaries: Option<&mut super::HistoryBoundaryMap>,
+    mut boundaries: Option<&mut crate::generation_chain::AttemptBoundaries>,
 ) -> bool {
     if *stage != 0 || !has_untrusted_protected_reasoning(request, source) {
         return false;
     }
     *stage = 1;
+    let track_removals = boundaries
+        .as_deref()
+        .is_some_and(crate::generation_chain::AttemptBoundaries::has_map);
     let mut removed = Vec::new();
     let changed = stravia_protocol_codec::transform::prepare_thinking_replay_with_removals(
         request,
@@ -3224,13 +2951,13 @@ fn strip_rejected_protected_reasoning_with_boundaries(
             source.provenance(item, block) == crate::history_marker::ThinkingProvenance::Own
         },
         |index| {
-            if boundaries.is_some() {
+            if track_removals {
                 removed.push(index);
             }
         },
     );
-    if let Some(map) = boundaries {
-        map.remove_items(&removed);
+    if let Some(boundaries) = boundaries.as_deref_mut() {
+        boundaries.record_removed_items(&removed);
     }
     changed
 }

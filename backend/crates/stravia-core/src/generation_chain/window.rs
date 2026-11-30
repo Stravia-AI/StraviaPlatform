@@ -125,7 +125,7 @@ pub(crate) fn project_history_boundaries(
     request: &stravia_runtime_contract::protocol::ir::AiRequest,
     current: &super::HistoryBoundaryCandidate,
     retained: &[super::HistoryBoundaryCandidate],
-) -> Option<crate::model_turn::HistoryBoundaryMap> {
+) -> Option<super::turn_lineage::HistoryBoundaryMap> {
     let current_gap = usize::try_from(current.source_item_gap).ok()?;
     let mut prefixes = Vec::with_capacity(request.items.len() + 1);
     let mut digest = canonical::history_context_hash(&[]);
@@ -155,17 +155,17 @@ pub(crate) fn project_history_boundaries(
         if end != start + 1 || prefixes.get(start)?.1 != fact.source_prefix_hash {
             return None;
         }
-        boundaries.push(crate::model_turn::HistoryBoundary {
+        boundaries.push(super::turn_lineage::HistoryBoundary {
             id: fact.id.to_string(),
             item_index: start,
         });
     }
-    boundaries.push(crate::model_turn::HistoryBoundary {
+    boundaries.push(super::turn_lineage::HistoryBoundary {
         id: current.id.to_string(),
         item_index: current_gap,
     });
     boundaries.sort_by_key(|boundary| boundary.item_index);
-    Some(crate::model_turn::HistoryBoundaryMap {
+    Some(super::turn_lineage::HistoryBoundaryMap {
         version: 1,
         window_id: current.window_id.to_string(),
         coverage: "complete".into(),

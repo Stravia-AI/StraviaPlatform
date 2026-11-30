@@ -1428,23 +1428,33 @@ impl ModelTurnExecutor for OrdinalRecordingExecutor {
         input: TurnInput,
     ) -> Result<crate::model_turn::ModelTurn, stravia_runtime_contract::model_turn::ModelTurnError>
     {
-        self.ordinals.lock().push(input.user_prompt_index);
-        self.user_turns.lock().push(input.user_turn_index);
-        self.dialogue.lock().push(input.dialogue_prompt_index);
+        let lineage = input.lineage.as_ref();
+        self.ordinals
+            .lock()
+            .push(lineage.and_then(|l| l.user_prompt_index()));
+        self.user_turns
+            .lock()
+            .push(lineage.and_then(|l| l.user_turn_index()));
+        self.dialogue
+            .lock()
+            .push(lineage.and_then(|l| l.dialogue_prompt_index()));
+        let window = lineage.and_then(|l| l.virtual_window());
         self.windows
             .lock()
-            .push((input.context_window_id, input.context_window_index));
+            .push((window.map(|w| w.id), window.map(|w| w.index)));
         self.candidates
             .lock()
-            .push(input.history_boundary_candidate.clone());
+            .push(lineage.and_then(|l| l.history_boundary_candidate().cloned()));
+        let turn = lineage.and_then(|l| l.logical_turn());
         self.logical_turns
             .lock()
-            .push((input.logical_turn_id, input.logical_turn_started_at_ms));
+            .push((turn.map(|t| t.id), turn.map(|t| t.created_at_ms)));
+        let conversation = lineage.and_then(|l| l.client_conversation());
         self.facts.lock().push((
-            input.user_prompt_id.clone(),
-            input.user_prompt_created_at_ms,
-            input.client_conversation_id.clone(),
-            input.client_conversation_created_at_ms,
+            lineage.and_then(|l| l.user_prompt_id().map(str::to_owned)),
+            lineage.and_then(|l| l.user_prompt_created_at_ms()),
+            conversation.map(|c| c.id.clone()),
+            conversation.map(|c| c.created_at_ms),
         ));
         self.inner.execute(input).await
     }

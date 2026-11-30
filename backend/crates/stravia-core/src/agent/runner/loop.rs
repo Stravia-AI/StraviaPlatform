@@ -295,56 +295,8 @@ impl AgentRunner {
         let admission_id = uuid::Uuid::new_v4();
         let user_prompt_id = admission_id.to_string();
         let user_prompt_created_at_ms = chrono::Utc::now().timestamp_millis();
-        let memory_history_guard = match self
-            .prompt_admissions
-            .as_ref()
-            .and_then(|store| store.memory_history_lock())
+        let (client_conversation_id, client_conversation_created_at_ms) = if root_turn_id.is_none()
         {
-            Some(lock) => Some(lock.read_owned().await),
-            None => None,
-        };
-        let atomic_guard = if let Some(store) = &self.atomic_state_store {
-            let epoch = history_epoch.ok_or_else(|| {
-                AgentRunError::new(
-                    "atomic_state_unavailable",
-                    "Agent history epoch unavailable",
-                )
-            })?;
-            if let Some(admissions) = &self.prompt_admissions {
-                let current = admissions.history_epoch().await.map_err(|error| {
-                    AgentRunError::new("atomic_state_unavailable", error.to_string())
-                })?;
-                if current != epoch {
-                    return Err(AgentRunError::new(
-                        "atomic_state_unavailable",
-                        "Agent history was cleared",
-                    ));
-                }
-            }
-            let guard = crate::plugin::atomic_lease::AtomicLeaseGuard::fork_at_epoch(
-                store.clone(),
-                input.principal.continuation_key(),
-                admission_id,
-                parent_checkpoint_id,
-                epoch,
-            )
-            .await
-            .map_err(|error| AgentRunError::new("atomic_state_unavailable", error.to_string()))?;
-            cancellation.cancel_with(&guard.cancellation());
-            Some(guard)
-        } else {
-            None
-        };
-        drop(memory_history_guard);
-        let result = async {
-        let atomic_conversation = atomic_guard.as_ref().map(|guard| {
-            crate::plugin::execution::AtomicConversationContext {
-                principal: input.principal.continuation_key(),
-                admission_id,
-                atomic_lease_id: guard.lease_id(),
-            }
-        });
-        let (client_conversation_id, client_conversation_created_at_ms) = if root_turn_id.is_none() {
             (Some(user_prompt_id.clone()), Some(user_prompt_created_at_ms))
         } else {
             (parent_conversation_id, parent_conversation_created_at_ms)
@@ -352,6 +304,35 @@ impl AgentRunner {
         // Child turns append to the same prompt prefix; keep provider cache routing on the root
         // identity while independent Agent chains remain isolated.
         let generation_session_id = root_turn_id.as_ref().unwrap_or(&turn_id);
+        let mut run_lineage = crate::generation_chain::AgentRunLineage::admit(
+            self.prompt_admissions.as_deref(),
+            self.atomic_state_store.as_ref(),
+            crate::generation_chain::AgentRunLineageConfig {
+                principal: &input.principal,
+                admission_id,
+                created_at_ms: user_prompt_created_at_ms,
+                generation_root_id: generation_session_id.as_str().to_owned(),
+                parent_checkpoint_id,
+                history_epoch,
+                virtual_window: context_window_id
+                    .zip(context_window_index)
+                    .map(|(id, index)| crate::generation_chain::VirtualWindow { id, index }),
+                user_prompt_index,
+                user_turn_index,
+                user_prompt_id: user_prompt_id.clone(),
+                client_conversation: client_conversation_id
+                    .clone()
+                    .zip(client_conversation_created_at_ms)
+                    .map(|(id, created_at_ms)| crate::generation_chain::ClientConversation {
+                        id,
+                        created_at_ms,
+                    }),
+            },
+            &cancellation,
+        )
+        .await
+        .map_err(|error| AgentRunError::new(error.code(), error.to_string()))?;
+        let result = async {
         let mut _run_guards = Vec::with_capacity(self.run_lifecycles.len());
         for lifecycle in self.run_lifecycles.iter() {
             _run_guards.push(lifecycle.start(&input.principal, &turn_id).await?);
@@ -572,19 +553,9 @@ impl AgentRunner {
             } else {
                 let mut source_request = Arc::new(request.clone());
                 Arc::make_mut(&mut source_request).normalize_parameters();
-                let candidate = if projected_input_gap.is_some() {
-                    context_window_id.zip(context_window_index).and_then(|(id, index)| {
-                        crate::generation_chain::history_boundary_candidate(
-                            admission_id,
-                            crate::generation_chain::VirtualWindow { id, index },
-                            &source_request,
-                            current_input_gap,
-                        )
-                    })
-                } else {
-                    None
-                };
-                let boundary_gaps = candidate.as_ref().map(|_| (0..=source_request.items.len()).collect());
+                run_lineage.advance_user_turn(user_turn_index);
+                let turn_lineage = run_lineage
+                    .next_model_turn(&source_request, projected_input_gap.map(|_| current_input_gap));
                 pending_input = false;
                 use tracing::Instrument as _;
                 let span = tracing::info_span!(target: "stravia::perf", "agent.model_turn.execute", status = tracing::field::Empty);
@@ -596,34 +567,16 @@ impl AgentRunner {
                                     .with_execution(
                                         cancellation.clone(),
                                         stravia_runtime_contract::Deadline::fixed(turn_deadline),
-                                    );
+                                    )
+                                    .with_lineage(turn_lineage);
                             if let Some(observer) = observation.as_ref() {
                                 turn_input = turn_input.with_observer(observer.for_agent_turn());
                             }
-                            turn_input.history_boundary_source = boundary_gaps.as_ref().map(|_| Arc::clone(&source_request));
-                            turn_input.history_boundary_writer_source = turn_input.history_boundary_source.clone();
-                            turn_input.history_boundary_gaps = boundary_gaps;
-                            turn_input.history_boundary_candidate = candidate;
-                            turn_input.atomic_conversation = atomic_conversation.clone();
-                            turn_input.atomic_lease = atomic_guard.clone();
-                            turn_input.user_prompt_index = Some(user_prompt_index);
-                            turn_input.dialogue_prompt_index = Some(user_prompt_index);
-                            turn_input.context_window_id = context_window_id;
-                            turn_input.context_window_index = context_window_index;
-                            turn_input.user_turn_index = user_turn_index;
-                            turn_input.user_prompt_id = Some(user_prompt_id.clone());
-                            turn_input.user_prompt_created_at_ms = Some(user_prompt_created_at_ms);
-                            turn_input.logical_turn_id = Some(admission_id);
-                            turn_input.logical_turn_started_at_ms = Some(user_prompt_created_at_ms);
-                            turn_input.client_conversation_id = client_conversation_id.clone();
-                            turn_input.client_conversation_created_at_ms = client_conversation_created_at_ms;
                             turn_input.root_request = crate::rpm::current_root_request();
                             if capability_authorization.is_some() {
                                 turn_input = turn_input
                                     .with_authorization(ModelTurnAuthorization::CapabilityGrant);
                             }
-                            turn_input.generation_root_id =
-                                Some(generation_session_id.as_str().to_owned());
                             turn_input
                         },
                         events,
@@ -850,15 +803,10 @@ impl AgentRunner {
                             )
                             .await?;
                     }
-                    let state_checkpoint_id = if let Some(guard) = &atomic_guard {
-                        let checkpoint = uuid::Uuid::new_v4();
-                        guard.checkpoint(checkpoint).await.map_err(|error| {
-                            AgentRunError::new("atomic_state_unavailable", error.to_string())
-                        })?;
-                        Some(checkpoint)
-                    } else {
-                        None
-                    };
+                    let state_checkpoint_id = run_lineage
+                        .checkpoint()
+                        .await
+                        .map_err(|error| AgentRunError::new(error.code(), error.to_string()))?;
                     self.commit_turn(TurnCommitContext {
                         input: &input,
                         record: &record,
@@ -905,10 +853,7 @@ impl AgentRunner {
             }
         }
         }.await;
-        match (
-            result,
-            atomic_guard.as_ref().and_then(|guard| guard.failure()),
-        ) {
+        match (result, run_lineage.lease_failure()) {
             (Err(_), Some(failure)) => Err(AgentRunError::new(
                 "atomic_state_unavailable",
                 failure.to_string(),
