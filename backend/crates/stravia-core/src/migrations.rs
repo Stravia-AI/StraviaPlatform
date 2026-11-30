@@ -123,25 +123,19 @@ async fn ensure_sqlite_foreign_keys(
     Ok(())
 }
 
+/// 已审查外键策略的 SQLite 迁移版本上界；新增迁移必须审查后推进该常量，
+/// 若涉及重建被外键引用的父表，须同时登记到 `SQLITE_FK_REBUILD_VERSIONS`。
+const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 64;
+/// 需要关闭外键约束并在迁移前后做全库 `PRAGMA foreign_key_check` 审计的重构/重建迁移。
+const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40];
+
 fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> bool {
-    // 重建表及其数据转换（2、7、8、12、24、32、33、37、38、40）仍需 FK-off 和完整审计。
-    // 46、47、48 仅新增表、列与索引，不删除或重建父表，始终保持外键约束开启。
-    // 52 只重建没有入站外键的 vendor_plugins，其余为新表，FK 保持开启即可。
-    // 54 只重建没有入站外键的 model_backends 以调整首输出空闲窗口默认值，FK 保持开启即可。
-    // 56 仅增加可空 cursor 元数据列，不回填数据，也不改动外键。
-    // 57 修改 Route 列并克隆受引用的配置，始终保持外键约束开启。
-    // 58 重建无入站外键的 web_providers（local_engines 泛化为 config_json）并清理已移除种子设置，保持外键约束开启。
-    // 59 原地改写 model_backends.thinking_level_map JSON 列中的旧思考控制类型，不修改表结构与外键。
-    // 60 仅增删 providers/web_providers 的非外键列与触发器并更新 settings，不重建表、不改动外键，保持外键约束开启。
-    // 61 仅给 model_backends 新增非外键列 config_mode、更新存量分歧标记与契约触发器，不重建表、不改动外键，保持外键约束开启。
-    // 62 仅给 vendor_atomic_checkpoints 与 vendor_atomic_lineages 新增非外键列 fork_count、branched，不重建表、不改动外键，保持外键约束开启。
-    // 63 仅新增 observation_delivered_markers 叶子表与索引，不重建任何父表，保持外键约束开启。
-    // 64 仅原地清理 settings.web_search_config 中的已移除本地搜索字段，不改动表结构与外键，保持外键约束开启。
-    // 新迁移须审查后显式登记；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
-    if !matches!(
-        migration.version,
-        1 | 3..=6 | 9..=11 | 13..=23 | 25..=31 | 34..=36 | 39 | 41..=64
-    ) {
+    // 52/54/58 虽重建表，但目标表均无入站外键；其余已审查的非重建迁移不删除或重建父表，始终保持外键约束开启。
+    // 新迁移须审查后推进 SQLITE_FK_POLICY_AUDITED_THROUGH；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
+    if migration.version < 1
+        || migration.version > SQLITE_FK_POLICY_AUDITED_THROUGH
+        || SQLITE_FK_REBUILD_VERSIONS.contains(&migration.version)
+    {
         return false;
     }
     let Ok(index) = SQLITE_MIGRATOR
@@ -4416,5 +4410,46 @@ mod tests {
             }
             panic!("0064 Postgres migration test panicked: {error}");
         }
+    }
+
+    #[test]
+    fn sqlite_fk_policy_covers_all_embedded_migrations_and_rejects_unreviewed() {
+        let latest = super::SQLITE_MIGRATOR
+            .migrations
+            .last()
+            .expect("embedded SQLite migrations");
+        assert_eq!(
+            latest.version,
+            super::SQLITE_FK_POLICY_AUDITED_THROUGH,
+            "new SQLite migrations must be audited and reflected in SQLITE_FK_POLICY_AUDITED_THROUGH"
+        );
+
+        for migration in super::SQLITE_MIGRATOR.iter() {
+            let expected_keeps_fk = !super::SQLITE_FK_REBUILD_VERSIONS.contains(&migration.version);
+            assert_eq!(
+                super::sqlite_migration_keeps_foreign_keys(migration),
+                expected_keeps_fk,
+                "unexpected FK policy for migration {}",
+                migration.version
+            );
+        }
+
+        let mut unreviewed = latest.clone();
+        unreviewed.version = super::SQLITE_FK_POLICY_AUDITED_THROUGH + 1;
+        assert!(
+            !super::sqlite_migration_keeps_foreign_keys(&unreviewed),
+            "versions above SQLITE_FK_POLICY_AUDITED_THROUGH must fall back to full audit"
+        );
+
+        let mut tampered = super::SQLITE_MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 1)
+            .expect("0001 SQLite migration")
+            .clone();
+        tampered.checksum = vec![0u8; 48].into();
+        assert!(
+            !super::sqlite_migration_keeps_foreign_keys(&tampered),
+            "modified SQL checksum must fall back to full audit"
+        );
     }
 }
