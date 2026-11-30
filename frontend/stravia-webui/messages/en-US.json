@@ -1822,7 +1822,7 @@
   "common_beta": "Beta",
   "model_editor_modality_input": "{modality} input",
   "connect_tool_claude_description": "Anthropic official coding CLI assistant",
-  "connect_chatgpt_shared_config": "Also changes Codex’s model catalog mode.",
+  "connect_chatgpt_shared_config": "Also changes Codex CLI’s model catalog mode.",
   "connect_tool_chatgpt_description": "Uses a static local model list. Save the two preview sections to their shown paths (remove the # path comment line from the JSON file), then restart ChatGPT and reselect your model. Re-apply after changing models or API Key permissions. Web search requires enabling Stravia web search and granting this API Key permission; otherwise chats may return HTTP 403. To disable web search, add web_search = \"disabled\" at the very top of ~/.codex/config.toml (before any [section] heading); Stravia preserves this line when updating the file.",
   "connect_tool_codex_description": "Uses a live model list. Web search requires enabling Stravia web search and granting this API Key permission; otherwise chats may return HTTP 403. To disable web search, add web_search = \"disabled\" at the very top of ~/.codex/config.toml (before any [section] heading); Stravia preserves this line when updating the file.",
   "connect_tool_opencode_description": "Open-source AI coding CLI tool",

@@ -58,7 +58,7 @@ export const CLI_TOOLS: ReadonlyArray<{
   protocol: GatewayProtocol
   description: () => string
 }> = [
-  { id: 'codex-cli', name: 'Codex', protocol: 'open-responses', description: m.connect_tool_codex_description },
+  { id: 'codex-cli', name: 'Codex CLI', protocol: 'open-responses', description: m.connect_tool_codex_description },
   { id: 'chatgpt', name: 'ChatGPT', protocol: 'open-responses', description: m.connect_tool_chatgpt_description },
   {
     id: 'claude-code',

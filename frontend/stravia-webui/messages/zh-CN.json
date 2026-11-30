@@ -1813,7 +1813,7 @@
   "common_beta": "Beta",
   "model_editor_modality_input": "{modality} 输入",
   "connect_tool_claude_description": "Anthropic 官方命令行编程助手",
-  "connect_chatgpt_shared_config": "同时切换 Codex 的模型目录模式。",
+  "connect_chatgpt_shared_config": "同时切换 Codex CLI 的模型目录模式。",
   "connect_tool_chatgpt_description": "使用本地静态模型列表。将下方两段配置分别保存到对应路径（保存 JSON 时去掉开头的 # 路径注释行），然后重启 ChatGPT 并重新选择模型；以后修改模型或 API 密钥权限后需要重新写入。如需联网搜索，请先在 Stravia 中启用联网搜索并为该密钥开启权限，否则对话可能返回 403。如果不需要联网搜索，可在 ~/.codex/config.toml 文件最开头（任意 [配置节] 之前）添加 web_search = \"disabled\"，后续写入配置会自动保留该项。",
   "connect_tool_codex_description": "使用实时模型列表。如需联网搜索，请先在 Stravia 中启用联网搜索并为该密钥开启权限，否则对话可能返回 403。如果不需要联网搜索，可在 ~/.codex/config.toml 文件最开头（任意 [配置节] 之前）添加 web_search = \"disabled\"，后续写入配置会自动保留该项。",
   "connect_tool_opencode_description": "开源 AI 编程命令行工具",
