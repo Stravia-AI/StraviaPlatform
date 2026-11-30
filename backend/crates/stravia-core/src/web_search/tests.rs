@@ -16,120 +16,9 @@ use stravia_runtime_contract::turn_chain::{
 
 use stravia_web_search::{
     BackendOutput, MemoryWebSearchConfigStore, SearchBackend, SearchBackendInput, SearchCompletion,
-    SearchReport, SearchReportValidator, SearchSource, SearchTurnId, WebSearchBackendDraft,
-    WebSearchBackendKind, WebSearchConfig, WebSearchEvent, WebSearchInput, WebSearchRunPolicy,
-    WebSearchRunner,
+    SearchReport, SearchSource, WebSearchBackendDraft, WebSearchBackendKind, WebSearchConfig,
+    WebSearchEvent, WebSearchInput, WebSearchRunPolicy, WebSearchRunner,
 };
-
-#[tokio::test]
-async fn report_rejects_foreign_malformed_and_legacy_source_references() {
-    let turn_id = SearchTurnId::new("abcdefghijklmnopqrstuvwxyzab");
-
-    for (source_id, answer) in [
-        (
-            "stravia://turns/bcdefghijklmnopqrstuvwxyzabc/sources/1",
-            "A claim [stravia://turns/bcdefghijklmnopqrstuvwxyzabc/sources/1]",
-        ),
-        (
-            "stravia://turns/abcdefghijklmnopqrstuvwxyzab/sources/not-an-ordinal",
-            "A claim [stravia://turns/abcdefghijklmnopqrstuvwxyzab/sources/not-an-ordinal]",
-        ),
-        (
-            "source-abcdefghijklmnopqrstuvwxyzab-1",
-            "A claim [source-abcdefghijklmnopqrstuvwxyzab-1]",
-        ),
-        (
-            "stravia://turns/abcdefghijklmnopqrstuvwxyzab/sources/1",
-            "A claim [stravia://turns/abcdefghijklmnopqrstuvwxyzab/sources/2]",
-        ),
-    ] {
-        let report = SearchReport {
-            answer: answer.into(),
-            sources: vec![SearchSource {
-                path: source_id.into(),
-                url: "https://8.8.8.8/verified".into(),
-                title: Some("Verified".into()),
-            }],
-            limitations: vec![],
-        };
-
-        let error = SearchReportValidator
-            .validate(&turn_id, report, &[])
-            .await
-            .expect_err("noncanonical or mismatched Source references must be rejected");
-        assert_eq!(error.code, "invalid_marker");
-    }
-}
-
-#[test]
-fn provenance_rejects_non_public_single_label_hosts() {
-    let error = stravia_web_search::normalize_public_url("https://intranet/path")
-        .expect_err("single-label host is not public");
-
-    assert_eq!(error.code, "invalid_source_url");
-}
-
-#[tokio::test]
-async fn report_rejects_an_oversized_source_title() {
-    let turn_id = SearchTurnId::new("cdefghijklmnopqrstuvwxyzabcd");
-    let report = SearchReport {
-        answer: "A claim [stravia://turns/cdefghijklmnopqrstuvwxyzabcd/sources/1]".into(),
-        sources: vec![SearchSource {
-            path: "stravia://turns/cdefghijklmnopqrstuvwxyzabcd/sources/1".into(),
-            url: "https://8.8.8.8/search".into(),
-            title: Some("x".repeat(2 * 1024 + 1)),
-        }],
-        limitations: vec![],
-    };
-
-    let error = SearchReportValidator
-        .validate(&turn_id, report, &[])
-        .await
-        .expect_err("oversized title must be rejected");
-
-    assert_eq!(error.code, "invalid_report");
-}
-
-#[tokio::test]
-async fn report_rejects_a_source_outside_the_allowed_domains() {
-    let turn_id = SearchTurnId::new("defghijklmnopqrstuvwxyzabcde");
-    let report = SearchReport {
-        answer: "A claim [stravia://turns/defghijklmnopqrstuvwxyzabcde/sources/1]".into(),
-        sources: vec![SearchSource {
-            path: "stravia://turns/defghijklmnopqrstuvwxyzabcde/sources/1".into(),
-            url: "https://8.8.8.8/search".into(),
-            title: Some("Verified".into()),
-        }],
-        limitations: vec![],
-    };
-
-    let error = SearchReportValidator
-        .validate(&turn_id, report, &["8.8.4.4".to_owned()])
-        .await
-        .expect_err("External sources must respect allowed domains");
-    assert_eq!(error.code, "source_outside_allowed_domains");
-}
-
-#[tokio::test]
-async fn report_accepts_sources_matching_the_allowed_domains() {
-    let turn_id = SearchTurnId::new("efghijklmnopqrstuvwxyzabcdef");
-    let report = SearchReport {
-        answer: "A claim [stravia://turns/efghijklmnopqrstuvwxyzabcdef/sources/1]".into(),
-        sources: vec![SearchSource {
-            path: "stravia://turns/efghijklmnopqrstuvwxyzabcdef/sources/1".into(),
-            url: "https://8.8.8.8/search".into(),
-            title: Some("Verified".into()),
-        }],
-        limitations: vec![],
-    };
-
-    let validated = SearchReportValidator
-        .validate(&turn_id, report, &["8.8.8.8".to_owned()])
-        .await
-        .expect("a source on an allowed host is accepted");
-
-    assert_eq!(validated.sources[0].url, "https://8.8.8.8/search");
-}
 
 struct CountingBackend {
     calls: AtomicUsize,
@@ -227,7 +116,6 @@ async fn disabled_search_rejects_new_runs_without_calling_backend() {
         Arc::new(MemoryWebSearchConfigStore::new(config)),
         Arc::new(crate::turn_chain::test_store().await),
         external.clone(),
-        Arc::new(SearchReportValidator),
         Arc::new(stravia_web_search::AllowSearchRun),
     );
     let events = runner
@@ -255,7 +143,6 @@ async fn runner_is_lazy_and_drop_cancels_the_request_owned_run() {
         Arc::new(MemoryWebSearchConfigStore::new(enabled_external_config())),
         Arc::new(crate::turn_chain::test_store().await),
         backend.clone(),
-        Arc::new(SearchReportValidator),
         Arc::new(stravia_web_search::AllowSearchRun),
     );
     let cancellation = CancellationToken::new();
@@ -283,7 +170,6 @@ async fn runner_emits_one_terminal_result_and_commits_the_search_turn() {
         Arc::new(MemoryWebSearchConfigStore::new(enabled_external_config())),
         turns.clone(),
         backend,
-        Arc::new(SearchReportValidator),
         Arc::new(stravia_web_search::AllowSearchRun),
     );
     let mut stream = runner.run(WebSearchInput {
@@ -330,7 +216,6 @@ async fn external_uses_the_request_deadline() {
         Arc::new(MemoryWebSearchConfigStore::new(enabled_external_config())),
         Arc::new(crate::turn_chain::test_store().await),
         Arc::new(CountingBackend::delayed_external(Duration::from_millis(20))),
-        Arc::new(SearchReportValidator),
         Arc::new(stravia_web_search::AllowSearchRun),
     );
 
@@ -356,7 +241,6 @@ async fn continuation_rejects_foreign_turns_as_unavailable_and_owned_turns_as_un
         Arc::new(MemoryWebSearchConfigStore::new(enabled_external_config())),
         Arc::new(crate::turn_chain::test_store().await),
         backend.clone(),
-        Arc::new(SearchReportValidator),
         Arc::new(stravia_web_search::AllowSearchRun),
     );
     let root = completed(runner.run(WebSearchInput {
@@ -439,7 +323,6 @@ async fn backend_failure_does_not_commit_a_search_turn() {
         Arc::new(MemoryWebSearchConfigStore::new(enabled_external_config())),
         turns.clone(),
         Arc::new(FailingBackend),
-        Arc::new(SearchReportValidator),
         Arc::new(stravia_web_search::AllowSearchRun),
     );
     let principal = Principal::new("owner");
@@ -525,7 +408,6 @@ fn pending_runner(
         Arc::new(MemoryWebSearchConfigStore::new(enabled_external_config())),
         turns,
         Arc::new(PendingBackend),
-        Arc::new(SearchReportValidator),
         authorizer,
     )
 }
@@ -605,7 +487,6 @@ async fn cancellation_while_committing_does_not_create_a_search_turn() {
         Arc::new(MemoryWebSearchConfigStore::new(enabled_external_config())),
         turns.clone(),
         backend,
-        Arc::new(SearchReportValidator),
         Arc::new(stravia_web_search::AllowSearchRun),
     );
     let cancellation = CancellationToken::new();

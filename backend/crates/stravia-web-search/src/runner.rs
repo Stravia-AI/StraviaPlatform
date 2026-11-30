@@ -11,9 +11,9 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use super::config::{WebSearchConfigStore, resolve_enabled_config};
 use super::{
-    ResolvedWebSearchBackend, SearchCompletion, SearchReport, SearchReportValidator, SearchTurnId,
-    WebSearchBackendKind, WebSearchError, WebSearchEvent, WebSearchInput, WebSearchPhase,
-    WebSearchResult, WebSearchRunPolicy,
+    ResolvedWebSearchBackend, SearchCompletion, SearchReport, SearchTurnId, WebSearchBackendKind,
+    WebSearchError, WebSearchEvent, WebSearchInput, WebSearchPhase, WebSearchResult,
+    WebSearchRunPolicy,
 };
 use stravia_runtime_contract::CancellationToken;
 use stravia_runtime_contract::Principal;
@@ -198,7 +198,6 @@ pub struct WebSearchRunner {
     config: Arc<dyn WebSearchConfigStore>,
     turns: Arc<dyn TurnChainStore>,
     backend: Arc<dyn SearchBackend>,
-    validator: Arc<SearchReportValidator>,
     authorizer: Arc<dyn SearchRunAuthorizer>,
 }
 
@@ -207,14 +206,12 @@ impl WebSearchRunner {
         config: Arc<dyn WebSearchConfigStore>,
         turns: Arc<dyn TurnChainStore>,
         backend: Arc<dyn SearchBackend>,
-        validator: Arc<SearchReportValidator>,
         authorizer: Arc<dyn SearchRunAuthorizer>,
     ) -> Self {
         Self {
             config,
             turns,
             backend,
-            validator,
             authorizer,
         }
     }
@@ -237,7 +234,7 @@ impl WebSearchRunner {
     /// query of at most 64 KiB in UTF-8, and an explicit deadline. External
     /// Search does not support continuing a previous turn. The stream ends in
     /// exactly one `Completed` or `Failed` event. Completed results carry a
-    /// stable turn ID and a validated sourced Report; failures do not commit a
+    /// stable turn ID and the backend's Search Report; failures do not commit a
     /// turn.
     pub fn run(&self, input: WebSearchInput) -> WebSearchEventStream {
         let cancellation = input.cancellation.clone();
@@ -439,7 +436,7 @@ impl WebSearchRunner {
 
         let BackendOutput {
             completion,
-            report: unvalidated_report,
+            report,
             usage,
             publication: _publication_guard,
             provider_id,
@@ -449,17 +446,6 @@ impl WebSearchRunner {
         audit.provider_id = provider_id;
         audit.model_id = upstream_model;
 
-        let report = self
-            .await_stage(
-                &input,
-                &snapshot.backend,
-                deadline,
-                events,
-                self.validator
-                    .validate(&turn_id, unvalidated_report, &policy.allowed_domains),
-                |error| error,
-            )
-            .await?;
         let result = WebSearchResult {
             turn_id: turn_id.clone(),
             completion,

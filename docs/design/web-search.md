@@ -4,14 +4,14 @@ Web Search 执行一次完整搜索并返回带来源的报告；Web Fetch 读�
 两者经同一个 [StraviaRead](agent-core.md#straviaread-统一读取契约) 入口，共用 Web Search 平台 Gate 和 `web_search` 注入项；
 显式调用与 MCP 的权限见[平台能力门禁与透明注入](agent-core.md#平台能力门禁与透明注入)。
 
-[stravia-web-search](../../backend/crates/stravia-web-search/) 拥有搜索执行、External Route backend、配置策略和报告校验。
+[stravia-web-search](../../backend/crates/stravia-web-search/) 拥有搜索执行、External Route backend 与配置策略。
 Core 通过宿主接口提供外部搜索执行与权限校验，并装配 MCP 和管理入口。
 基础来源及网络执行归 [Web Access Provider](web-access-providers.md)，不用完整搜索接口替代基础抓取。
 
 ## 搜索输入与报告
 
 `path: "stravia://search"` 开始新搜索；`body.question` 是非空白搜索文本，最多 64 KiB。
-可用 `body.allowed_domains` 约束报告来源：原始列表最多 20 个非空条目，域名规范化并去重；
+可用 `body.allowed_domains` 透传域名约束给搜索插件：原始列表最多 20 个非空条目，域名规范化并去重；
 空列表与省略等价。该列表不授予网络访问权限，也不支持 `blocked_domains`。
 
 成功结果包含 Turn `path`、`completion`（恒为 `complete`）及 `report`。示例中的 ID 是占位符：
@@ -30,14 +30,10 @@ Core 通过宿主接口提供外部搜索执行与权限校验，并装配 MCP �
 }
 ```
 
-- `SearchReport` 对答案、来源数量和限制说明设上限。
-- `Search Source` 使用当前 Turn Path 加 `/sources/<ordinal>`（十进制编号）；
-  答案中的方括号引用与来源列表一一对应。
-- 来源必须是规范化的公网 HTTP(S) URL，且通过 DNS 和已解析的允许域名约束。
-  域名越界报 `source_outside_allowed_domains`，不删来源后发布貌似完整的报告。
-- External 采用供应商来源与标题，并校验报告结构、引用完整性与公网地址。
+- External 采用供应商返回的答案、来源 URL、标题与限制说明，将来源按序投影为当前 Turn Path 加 `/sources/<ordinal>`，
+  并把正文中的 `[sc:<id>]` 替换为对应 Turn 来源路径；不对报告内容、来源地址、DNS 或引用完整性做后置校验。
 
-完整报告先校验并提交；长答案交付复用 [Read Snapshot](agent-core.md#straviaread-统一读取契约)。
+完整报告直接提交；长答案交付复用 [Read Snapshot](agent-core.md#straviaread-统一读取契约)。
 来源列表不会为了答案分页而被裁剪。
 
 ## Search Turn 与续接
@@ -58,11 +54,9 @@ Web Search 仅支持 External Route 后端，绑定用途为 `web_search` 的 Ro
 
 - 插件复用所选 Provider 的认证和连接，返回归一答案、引用与实际已知用量。
   基础链接列表不是完整报告；缺失用量不能伪造为零。
-- 调用受请求取消、deadline、响应大小与终态校验约束。结果提交前可按 Route 策略对明确可重试的上游错误重试或切换 Target；
+- 调用受请求取消、deadline 与响应大小约束。结果提交前可按 Route 策略对明确可重试的上游错误重试或切换 Target；
   取消、参数及权限错误不触发重试，提交后不重放。重试可能重复消费额度。
-- Google grounding 的特定跳转来源在报告前通过 Web Access 解析为最终地址。同一结果中的重复地址复用解析；
-  先检查数量、长度，沿用成功 Target 的代理快照、取消与时限。
-  解析失败不发布原跳转地址，也不丢弃该来源后假报成功。
+- 外部搜索直接保留上游返回的来源 URL（包括 Google grounding 中转链接），不做额外跳转追查。
 - 外部搜索不续接上游会话，即使上游支持续接标识；Web Fetch 独立选择自己的来源，不借用完整搜索 Route 抓页面。
 
 ## Web Fetch

@@ -5,7 +5,6 @@ pub mod host;
 pub mod platform;
 mod runner;
 mod types;
-mod validator;
 
 pub use config::*;
 pub use external::*;
@@ -15,4 +14,3 @@ pub use platform::{
 };
 pub use runner::*;
 pub use types::*;
-pub use validator::*;

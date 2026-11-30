@@ -40,7 +40,6 @@ pub(super) async fn configure_gateway_extensions(
             1,
         )));
     }
-    let report_validator = Arc::new(stravia_web_search::SearchReportValidator);
     let model = Arc::clone(&gateway.model_turn);
     let mut runner = agent::AgentRunner::new(
         gateway.agent_definitions.clone(),
@@ -129,7 +128,6 @@ pub(super) async fn configure_gateway_extensions(
         Arc::new(stravia_web_search::ExternalSearchBackend::new(Arc::new(
             web_search::host::SearchHost(gateway.clone()),
         ))),
-        report_validator,
         Arc::new(GatewayWebSearchAuthorizer {
             gateway: gateway.clone(),
         }),

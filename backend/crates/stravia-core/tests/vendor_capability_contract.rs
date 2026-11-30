@@ -903,25 +903,6 @@ async fn model_search_targets_enforce_complete_report_contracts() -> anyhow::Res
         .push_json(
             "/search",
             StatusCode::OK,
-            search_response("Dangling reference [sc:not-a-source]"),
-        )
-        .await;
-    let invalid = failed_search(
-        terminal_search(
-            &harness.gateway,
-            Principal::new(harness.key_id.clone()),
-            "invalid citation query",
-            None,
-            CancellationToken::new(),
-        )
-        .await,
-    );
-    assert_eq!(invalid.code, "invalid_marker");
-
-    upstream
-        .push_json(
-            "/search",
-            StatusCode::OK,
             search_response("Independent report [sc:fixture-source]"),
         )
         .await;
