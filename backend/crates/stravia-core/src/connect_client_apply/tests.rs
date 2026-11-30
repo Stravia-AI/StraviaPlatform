@@ -1,0 +1,567 @@
+use std::collections::BTreeMap;
+
+use super::{
+    ConnectClientApplyInput, ConnectClientApplyPlan, ConnectClientId, ConnectClientModel,
+    codex_catalog, plan_connect_client_apply, preview_connect_client_apply,
+};
+
+pub(super) fn model(id: &str, display_name: &str) -> ConnectClientModel {
+    ConnectClientModel {
+        model_id: id.to_owned(),
+        display_name: display_name.to_owned(),
+        purpose: Some(crate::db::models::RoutePurpose::Inference),
+        supported_thinking_levels: vec!["off".to_owned(), "medium".to_owned()],
+        default_thinking_level: None,
+        supports_image_input: true,
+        supports_remote_compaction: false,
+        context_window: Some(200_000),
+    }
+}
+
+pub(super) fn environment(home: &std::path::Path) -> BTreeMap<String, String> {
+    let mut environment = BTreeMap::new();
+    environment.insert(
+        if cfg!(windows) { "USERPROFILE" } else { "HOME" }.to_owned(),
+        home.display().to_string(),
+    );
+    environment
+}
+
+pub(super) fn standard_input(tool: ConnectClientId) -> ConnectClientApplyInput {
+    ConnectClientApplyInput {
+        tool,
+        host: "http://127.0.0.1:7331".to_owned(),
+        api_key: "sk-standard".to_owned(),
+        models: vec![
+            model("route-one", "Route One"),
+            model("route-two", "Friendly Two"),
+        ],
+        transparent_image_input_enabled: false,
+        mappings: None,
+    }
+}
+
+pub(super) fn planned_text(plan: &ConnectClientApplyPlan, suffix: &str) -> String {
+    let file = plan
+        .files
+        .iter()
+        .find(|file| file.path.ends_with(suffix))
+        .unwrap_or_else(|| panic!("missing planned file ending with {suffix}"));
+    String::from_utf8(file.bytes.clone()).expect("UTF-8 config")
+}
+
+#[test]
+fn web_search_routes_are_excluded_from_client_bindings() {
+    let mut input = standard_input(ConnectClientId::Opencode);
+    input.models.push(ConnectClientModel {
+        purpose: Some(crate::db::models::RoutePurpose::WebSearch),
+        ..model("search-only", "Search only")
+    });
+    let plan = preview_connect_client_apply(&input).expect("client preview");
+    assert!(!plan.preview.contains("search-only"));
+    let catalog = codex_catalog(&input.models, false);
+    assert!(!catalog.to_string().contains("search-only"));
+    input.models.retain(|model| model.model_id == "search-only");
+    assert_eq!(
+        preview_connect_client_apply(&input).unwrap_err().code,
+        "invalid_input"
+    );
+}
+
+#[test]
+fn every_non_claude_client_upserts_owned_configuration_without_selecting_a_model() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let mut environment = environment(temporary.path());
+    environment.insert(
+        "XDG_CONFIG_HOME".to_owned(),
+        temporary.path().join("xdg").display().to_string(),
+    );
+    environment.insert(
+        "OPENCLAW_STATE_DIR".to_owned(),
+        temporary.path().join("openclaw").display().to_string(),
+    );
+    environment.insert(
+        "HERMES_HOME".to_owned(),
+        temporary.path().join("hermes").display().to_string(),
+    );
+    environment.insert(
+        "DSH_HOME".to_owned(),
+        temporary.path().join("dsh").display().to_string(),
+    );
+    environment.insert(
+        "PI_CODING_AGENT_DIR".to_owned(),
+        temporary.path().join("pi").display().to_string(),
+    );
+
+    let cases = [
+        (
+            ConnectClientId::Opencode,
+            "opencode.json",
+            br#"{"model":"other/current","provider":{"other":{"name":"Other"}}}"#.as_slice(),
+        ),
+        (
+            ConnectClientId::Openclaw,
+            "openclaw.json",
+            br#"{ // valid JSON5
+                agents: { defaults: { model: { primary: 'other/current', }, }, },
+                models: { providers: { other: { name: 'Other' }, }, },
+            }"#
+            .as_slice(),
+        ),
+        (
+            ConnectClientId::HermesAgent,
+            "config.yaml",
+            b"providers:\n  other:\n    api: https://other.invalid\nmodel:\n  provider: other\n  default: current\nhooks:\n  enabled: true\n"
+                .as_slice(),
+        ),
+        (
+            ConnectClientId::Trae,
+            "trae_config.yaml",
+            b"agents:\n  trae_agent:\n    model: existing\nmodel_providers:\n  other:\n    provider: openai\n"
+                .as_slice(),
+        ),
+        (
+            ConnectClientId::Workbuddy,
+            "models.json",
+            br#"[{"id":"other","vendor":"Custom","url":"https://other.invalid"},{"id":"stale","vendor":"Stravia"}]"#
+                .as_slice(),
+        ),
+        (
+            ConnectClientId::Zcode,
+            "provider_config.json",
+            br#"{"schemaVersion":1,"config":{"providerConfigRules":{"providerRules":[{"providerId":"custom:other","providerName":"Other","enabled":true,"config":{"group":"standard-personal","access":{"type":"api-key","apiKey":"other-key"},"api":{"type":"openai-chat-completions","baseUrl":"https://other.invalid/v1"},"personalModelIds":["current"]}}]},"modelConfigRules":{"providerModelRules":[],"manualProviderModelRules":[]},"defaultModelSelection":{"providerId":"custom:other","modelId":"current"}}}"#.as_slice(),
+        ),
+        (
+            ConnectClientId::DeepseekHarness,
+            "cordis.patch.yml",
+            b"- id: agent-default-model\n  config:\n    model: other/current\n- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n  config:\n    providers:\n      other:\n        displayName: Other\n"
+                .as_slice(),
+        ),
+        (
+            ConnectClientId::Pi,
+            "models.json",
+            br#"{"providers":{"other":{"name":"Other"}},"defaultModel":"other/current"}"#.as_slice(),
+        ),
+        (
+            ConnectClientId::Omp,
+            "models.yml",
+            b"providers:\n  other:\n    name: Other\nmodelRoles:\n  default: other/current\n".as_slice(),
+        ),
+    ];
+
+    for (tool, suffix, bytes) in cases {
+        let empty_plan =
+            plan_connect_client_apply(&standard_input(tool), &environment, &BTreeMap::new())
+                .unwrap_or_else(|error| panic!("missing {tool:?} plan: {error:?}"));
+        let path = empty_plan
+            .files
+            .iter()
+            .find(|file| file.path.ends_with(suffix))
+            .expect("target path")
+            .path
+            .clone();
+        let existing = BTreeMap::from([(std::path::PathBuf::from(&path), bytes.to_vec())]);
+        let plan = plan_connect_client_apply(&standard_input(tool), &environment, &existing)
+            .unwrap_or_else(|error| panic!("valid {tool:?} plan: {error:?}"));
+        let next = planned_text(&plan, suffix);
+
+        assert!(
+            next.contains("stravia") || next.contains("Stravia"),
+            "{tool:?} must contain Stravia-owned configuration: {next}"
+        );
+        assert!(
+            !plan.preview.contains("other/current"),
+            "{tool:?} preview must not write a current model: {}",
+            plan.preview
+        );
+        assert!(
+            !plan.preview.contains("stravia/route-"),
+            "{tool:?} preview must not write a fused provider/model key: {}",
+            plan.preview
+        );
+    }
+
+    let opencode = plan_connect_client_apply(
+        &standard_input(ConnectClientId::Opencode),
+        &environment,
+        &BTreeMap::from([(
+            temporary
+                .path()
+                .join("xdg")
+                .join("opencode")
+                .join("opencode.json"),
+            br#"{"model":"other/current","provider":{"other":{"name":"Other"}}}"#.to_vec(),
+        )]),
+    )
+    .expect("OpenCode plan");
+    let opencode: serde_json::Value =
+        serde_json::from_str(&planned_text(&opencode, "opencode.json")).expect("OpenCode JSON");
+    assert_eq!(opencode["model"], "other/current");
+    assert_eq!(opencode["provider"]["other"]["name"], "Other");
+
+    let workbuddy = plan_connect_client_apply(
+        &standard_input(ConnectClientId::Workbuddy),
+        &environment,
+        &BTreeMap::new(),
+    )
+    .expect("WorkBuddy plan");
+    let workbuddy: serde_json::Value =
+        serde_json::from_str(&planned_text(&workbuddy, "models.json")).expect("WorkBuddy JSON");
+    assert_eq!(workbuddy.as_array().expect("model list").len(), 2);
+    assert_eq!(workbuddy[1]["id"], "route-two");
+    assert_eq!(workbuddy[1]["name"], "Friendly Two");
+}
+
+#[test]
+fn malformed_global_config_returns_a_structured_error_without_next_bytes() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let environment = environment(temporary.path());
+    let path = temporary.path().join(".codex").join("config.toml");
+    let existing = BTreeMap::from([(path.clone(), b"[broken".to_vec())]);
+
+    let error = plan_connect_client_apply(
+        &standard_input(ConnectClientId::CodexCli),
+        &environment,
+        &existing,
+    )
+    .expect_err("malformed TOML must be refused");
+
+    assert_eq!(error.code, "parse_error");
+    assert_eq!(error.path, Some(path.display().to_string()));
+    assert!(!error.message.is_empty());
+}
+
+#[test]
+fn default_resolution_ignores_project_local_and_per_file_overrides() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let mut environment = environment(temporary.path());
+    environment.insert(
+        "OPENCODE_CONFIG".to_owned(),
+        temporary
+            .path()
+            .join("project")
+            .join("opencode.json")
+            .display()
+            .to_string(),
+    );
+    environment.insert(
+        "OPENCLAW_CONFIG_PATH".to_owned(),
+        temporary
+            .path()
+            .join("project")
+            .join("openclaw.json")
+            .display()
+            .to_string(),
+    );
+
+    let opencode = plan_connect_client_apply(
+        &standard_input(ConnectClientId::Opencode),
+        &environment,
+        &BTreeMap::new(),
+    )
+    .expect("OpenCode plan");
+    let openclaw = plan_connect_client_apply(
+        &standard_input(ConnectClientId::Openclaw),
+        &environment,
+        &BTreeMap::new(),
+    )
+    .expect("OpenClaw plan");
+
+    assert_eq!(
+        opencode.paths[0],
+        temporary
+            .path()
+            .join(".config")
+            .join("opencode")
+            .join("opencode.json")
+            .display()
+            .to_string()
+    );
+    assert_eq!(
+        openclaw.paths[0],
+        temporary
+            .path()
+            .join(".openclaw")
+            .join("openclaw.json")
+            .display()
+            .to_string()
+    );
+}
+
+#[test]
+fn all_non_claude_clients_target_responses_and_avoid_compatible_protocols() {
+    let non_claude_clients = [
+        ConnectClientId::CodexCli,
+        ConnectClientId::Chatgpt,
+        ConnectClientId::Opencode,
+        ConnectClientId::Openclaw,
+        ConnectClientId::HermesAgent,
+        ConnectClientId::Trae,
+        ConnectClientId::Workbuddy,
+        ConnectClientId::Zcode,
+        ConnectClientId::DeepseekHarness,
+        ConnectClientId::Pi,
+        ConnectClientId::Omp,
+    ];
+    for tool in non_claude_clients {
+        let plan = preview_connect_client_apply(&standard_input(tool))
+            .unwrap_or_else(|error| panic!("preview failed for {tool:?}: {error:?}"));
+        for forbidden in [
+            "openai-completions",
+            "openai-compatible",
+            "openai-chat-completions",
+            "chat_completions",
+            "/chat/completions",
+        ] {
+            assert!(
+                !plan.preview.contains(forbidden),
+                "{tool:?} preview must not emit compatible protocol token `{forbidden}`:\n{}",
+                plan.preview
+            );
+        }
+    }
+
+    let mut openclaw_input = standard_input(ConnectClientId::Openclaw);
+    openclaw_input.models = vec![
+        ConnectClientModel {
+            supported_thinking_levels: vec!["off".to_owned(), "high".to_owned()],
+            ..model("reasoning-model", "Reasoning")
+        },
+        ConnectClientModel {
+            supported_thinking_levels: vec!["off".to_owned()],
+            ..model("off-only-model", "Off Only")
+        },
+        ConnectClientModel {
+            supported_thinking_levels: vec![],
+            ..model("plain-model", "Plain")
+        },
+    ];
+    let openclaw_plan = preview_connect_client_apply(&openclaw_input).expect("OpenClaw preview");
+    let (_, openclaw_body) = openclaw_plan.preview.split_once('\n').expect("path header");
+    let openclaw: serde_json::Value = serde_json::from_str(openclaw_body).expect("OpenClaw JSON");
+    let openclaw_provider = &openclaw["models"]["providers"]["stravia"];
+    assert_eq!(openclaw_provider["api"], "openai-responses");
+    assert_eq!(openclaw_provider["baseUrl"], "http://127.0.0.1:7331/v1");
+    assert_eq!(openclaw_provider["models"][0]["reasoning"], true);
+    assert_eq!(openclaw_provider["models"][1]["reasoning"], false);
+    assert_eq!(openclaw_provider["models"][2]["reasoning"], false);
+    for model in openclaw_provider["models"]
+        .as_array()
+        .expect("OpenClaw models")
+    {
+        assert_eq!(model["compat"]["supportsResponsesContinuation"], true);
+    }
+
+    let hermes_plan = preview_connect_client_apply(&standard_input(ConnectClientId::HermesAgent))
+        .expect("Hermes preview");
+    let (_, hermes_yaml) = hermes_plan
+        .preview
+        .split_once("\n# ~/.hermes/config.yaml\n")
+        .expect("Hermes config section");
+    let hermes: serde_json::Value = serde_saphyr::from_str(hermes_yaml).expect("Hermes YAML");
+    assert_eq!(
+        hermes["providers"]["stravia"]["transport"],
+        "codex_responses"
+    );
+    assert_eq!(
+        hermes["providers"]["stravia"]["api"],
+        "http://127.0.0.1:7331/v1"
+    );
+
+    let trae_plan =
+        preview_connect_client_apply(&standard_input(ConnectClientId::Trae)).expect("TRAE preview");
+    let (_, trae_yaml) = trae_plan.preview.split_once('\n').expect("path header");
+    let trae: serde_json::Value = serde_saphyr::from_str(trae_yaml).expect("TRAE YAML");
+    assert_eq!(trae["model_providers"]["stravia"]["provider"], "openai");
+    assert_eq!(
+        trae["model_providers"]["stravia"]["base_url"],
+        "http://127.0.0.1:7331/v1"
+    );
+
+    let workbuddy_plan = preview_connect_client_apply(&standard_input(ConnectClientId::Workbuddy))
+        .expect("WorkBuddy preview");
+    let (_, workbuddy_body) = workbuddy_plan
+        .preview
+        .split_once('\n')
+        .expect("path header");
+    let workbuddy: serde_json::Value =
+        serde_json::from_str(workbuddy_body).expect("WorkBuddy JSON");
+    for entry in workbuddy.as_array().expect("WorkBuddy model array") {
+        assert_eq!(entry["vendor"], "Stravia");
+        assert_eq!(entry["api"], "openai-responses");
+        assert_eq!(entry["url"], "http://127.0.0.1:7331/v1");
+        assert_eq!(entry["useCustomProtocol"], false);
+    }
+
+    let zcode_plan = preview_connect_client_apply(&standard_input(ConnectClientId::Zcode))
+        .expect("ZCode preview");
+    assert_eq!(zcode_plan.paths, vec!["~/.zcode/v2/provider_config.json"]);
+    let (_, zcode_body) = zcode_plan.preview.split_once('\n').expect("path header");
+    let zcode: serde_json::Value = serde_json::from_str(zcode_body).expect("ZCode JSON");
+    assert_eq!(zcode["schemaVersion"], 1);
+    let zcode_rule = &zcode["config"]["providerConfigRules"]["providerRules"][0];
+    assert_eq!(zcode_rule["providerId"], "custom:stravia");
+    assert_eq!(zcode_rule["config"]["api"]["type"], "openai-responses");
+    assert_eq!(
+        zcode_rule["config"]["api"]["baseUrl"],
+        "http://127.0.0.1:7331/v1"
+    );
+    assert_eq!(
+        zcode_rule["config"]["personalModelIds"],
+        serde_json::json!(["route-one", "route-two"])
+    );
+    let zcode_model_rules = zcode["config"]["modelConfigRules"]["providerModelRules"]
+        .as_array()
+        .expect("ZCode model rules");
+    assert_eq!(zcode_model_rules.len(), 2);
+    assert_eq!(zcode_model_rules[0]["providerId"], "custom:stravia");
+    assert_eq!(zcode_model_rules[0]["modelId"], "route-one");
+    assert_eq!(
+        zcode_model_rules[0]["config"]["properties"]["contextWindow"],
+        200_000
+    );
+    assert_eq!(
+        zcode_model_rules[0]["config"]["properties"]["inputFormat"]["supportsImage"],
+        true
+    );
+}
+
+#[test]
+fn reapplying_legacy_compatible_client_configs_upgrades_to_responses() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let mut env = environment(temporary.path());
+    let openclaw_dir = temporary.path().join("openclaw");
+    let hermes_dir = temporary.path().join("hermes");
+    env.insert(
+        "OPENCLAW_STATE_DIR".to_owned(),
+        openclaw_dir.display().to_string(),
+    );
+    env.insert("HERMES_HOME".to_owned(), hermes_dir.display().to_string());
+
+    let openclaw_path = openclaw_dir.join("openclaw.json");
+    let openclaw_existing = BTreeMap::from([(
+        openclaw_path,
+        br#"{"models":{"providers":{"other":{"api":"openai-completions","baseUrl":"https://other.invalid/v1"},"stravia":{"api":"openai-completions","baseUrl":"http://old/v1","models":[]}}}}"#
+            .to_vec(),
+    )]);
+    let openclaw_plan = plan_connect_client_apply(
+        &standard_input(ConnectClientId::Openclaw),
+        &env,
+        &openclaw_existing,
+    )
+    .expect("OpenClaw upgrade plan");
+    let openclaw: serde_json::Value =
+        serde_json::from_str(&planned_text(&openclaw_plan, "openclaw.json"))
+            .expect("OpenClaw JSON");
+    assert_eq!(
+        openclaw["models"]["providers"]["stravia"]["api"],
+        "openai-responses"
+    );
+    assert_eq!(
+        openclaw["models"]["providers"]["other"]["api"],
+        "openai-completions"
+    );
+
+    let hermes_path = hermes_dir.join("config.yaml");
+    let hermes_existing = BTreeMap::from([(
+        hermes_path,
+        b"providers:\n  other:\n    api: https://other.invalid/v1\n    transport: chat_completions\n  stravia:\n    api: http://old/v1\n    transport: chat_completions\n"
+            .to_vec(),
+    )]);
+    let hermes_plan = plan_connect_client_apply(
+        &standard_input(ConnectClientId::HermesAgent),
+        &env,
+        &hermes_existing,
+    )
+    .expect("Hermes upgrade plan");
+    let hermes: serde_json::Value =
+        serde_saphyr::from_str(&planned_text(&hermes_plan, "config.yaml")).expect("Hermes YAML");
+    assert_eq!(
+        hermes["providers"]["stravia"]["transport"],
+        "codex_responses"
+    );
+    assert_eq!(
+        hermes["providers"]["other"]["transport"],
+        "chat_completions"
+    );
+
+    let workbuddy_path = temporary.path().join(".workbuddy").join("models.json");
+    let workbuddy_existing = BTreeMap::from([(
+        workbuddy_path,
+        br#"[{"id":"other","vendor":"Custom","url":"https://other.invalid/v1/chat/completions"},{"id":"route-one","vendor":"Stravia","url":"http://old/v1/chat/completions"}]"#
+            .to_vec(),
+    )]);
+    let workbuddy_plan = plan_connect_client_apply(
+        &standard_input(ConnectClientId::Workbuddy),
+        &env,
+        &workbuddy_existing,
+    )
+    .expect("WorkBuddy upgrade plan");
+    let workbuddy: serde_json::Value =
+        serde_json::from_str(&planned_text(&workbuddy_plan, "models.json"))
+            .expect("WorkBuddy JSON");
+    let entries = workbuddy.as_array().expect("WorkBuddy models");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["vendor"], "Custom");
+    assert_eq!(
+        entries[0]["url"],
+        "https://other.invalid/v1/chat/completions"
+    );
+    for stravia_entry in &entries[1..] {
+        assert_eq!(stravia_entry["vendor"], "Stravia");
+        assert_eq!(stravia_entry["api"], "openai-responses");
+        assert_eq!(stravia_entry["url"], "http://127.0.0.1:7331/v1");
+    }
+
+    let zcode_path = temporary
+        .path()
+        .join(".zcode")
+        .join("v2")
+        .join("provider_config.json");
+    let zcode_existing = BTreeMap::from([(
+        zcode_path,
+        br#"{"schemaVersion":1,"config":{"providerConfigRules":{"providerRules":[{"providerId":"custom:other","providerName":"Other","enabled":true,"config":{"group":"standard-personal","access":{"type":"api-key","apiKey":"other-key"},"api":{"type":"openai-chat-completions","baseUrl":"https://other.invalid/v1"},"personalModelIds":["other-model"]}},{"providerId":"custom:stravia","providerName":"Stravia","enabled":true,"config":{"group":"standard-personal","access":{"type":"api-key","apiKey":"old-key"},"api":{"type":"openai-chat-completions","baseUrl":"http://old/v1"},"personalModelIds":["stale"]}}]},"modelConfigRules":{"providerModelRules":[{"providerId":"custom:other","modelId":"other-model","config":{"properties":{"contextWindow":64000}}}],"manualProviderModelRules":[{"providerId":"custom:other","modelId":"manual-other","config":{"properties":{"contextWindow":32000}}},{"providerId":"custom:stravia","modelId":"route-one","config":{"properties":{"contextWindow":16000}}}]},"defaultModelSelection":{"providerId":"custom:other","modelId":"other-model"}}}"#
+            .to_vec(),
+    )]);
+    let zcode_plan = plan_connect_client_apply(
+        &standard_input(ConnectClientId::Zcode),
+        &env,
+        &zcode_existing,
+    )
+    .expect("ZCode upgrade plan");
+    let zcode: serde_json::Value =
+        serde_json::from_str(&planned_text(&zcode_plan, "provider_config.json"))
+            .expect("ZCode JSON");
+    let provider_rules = zcode["config"]["providerConfigRules"]["providerRules"]
+        .as_array()
+        .expect("providerRules");
+    assert_eq!(provider_rules.len(), 2);
+    assert_eq!(provider_rules[0]["providerId"], "custom:other");
+    assert_eq!(
+        provider_rules[0]["config"]["api"]["type"],
+        "openai-chat-completions"
+    );
+    assert_eq!(provider_rules[1]["providerId"], "custom:stravia");
+    assert_eq!(
+        provider_rules[1]["config"]["api"]["type"],
+        "openai-responses"
+    );
+    assert_eq!(
+        provider_rules[1]["config"]["api"]["baseUrl"],
+        "http://127.0.0.1:7331/v1"
+    );
+    let manual_rules = zcode["config"]["modelConfigRules"]["manualProviderModelRules"]
+        .as_array()
+        .expect("manualProviderModelRules");
+    assert_eq!(manual_rules.len(), 1);
+    assert_eq!(manual_rules[0]["providerId"], "custom:other");
+    let smart_rules = zcode["config"]["modelConfigRules"]["providerModelRules"]
+        .as_array()
+        .expect("providerModelRules");
+    assert_eq!(smart_rules.len(), 3);
+    assert_eq!(smart_rules[0]["providerId"], "custom:other");
+    assert_eq!(
+        zcode["config"]["defaultModelSelection"],
+        serde_json::json!({ "providerId": "custom:other", "modelId": "other-model" })
+    );
+}
