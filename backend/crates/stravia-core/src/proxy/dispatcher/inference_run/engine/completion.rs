@@ -515,6 +515,7 @@ fn append_restored_platform_round(
         }
     }));
     crate::history_marker::mark_current_run_projected(&mut request.items[output_start..]);
+    request.meta.vendor.ingress.remove("__anthropic_raw_messages");
     result_gap
 }
 

@@ -1546,3 +1546,39 @@ fn unknown_manual_only_wire_model_without_effort_block_never_leaks_output_config
         "manual-only wire model without /effort/supported=true must not leak output_config.effort: {body}"
     );
 }
+
+#[test]
+fn per_block_cache_control_encodes_anthropic_ephemeral_wire_format() {
+    let request = AiRequest::new(
+        "claude-sonnet-4-6",
+        vec![AiItem {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![
+                ContentBlock::Text {
+                    text: Arc::new("default 5m".into()),
+                    cache_control: Some(CacheControl::ephemeral()),
+                },
+                ContentBlock::Text {
+                    text: Arc::new("extended 1h".into()),
+                    cache_control: Some(CacheControl::ephemeral_1h()),
+                },
+            ]),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }],
+    );
+
+    let (body, _) = AnthropicEncoder.encode_request(request).expect("encode");
+    let content = body["messages"][0]["content"]
+        .as_array()
+        .expect("content blocks");
+    assert_eq!(
+        content[0]["cache_control"],
+        serde_json::json!({"type": "ephemeral"})
+    );
+    assert_eq!(
+        content[1]["cache_control"],
+        serde_json::json!({"type": "ephemeral", "ttl": "1h"})
+    );
+}

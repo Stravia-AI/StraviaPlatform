@@ -213,6 +213,7 @@ pub(super) struct LiveLegOps<'a> {
     pub ledger: &'a RunLedger,
     pub observer: &'a crate::interaction_observation::RunObserver,
     pub observe_delivery: bool,
+    pub deferred_staged: &'a mut Vec<ProjectedDeltaBatch>,
 }
 
 /// Buffered delivery state: staged batches report as Sent against the
@@ -273,15 +274,22 @@ impl LegOps<'_> {
     }
 
     /// Deliver the staged Marker batch a Platform-only leg produced: over the
-    /// wire for live, reported Sent against the projection for buffered.
+    /// wire for live legs (`emit_live`), deferred until terminal buffered flush
+    /// when live emission is suppressed by terminal hooks, or reported Sent
+    /// against the projection for buffered runs.
     async fn emit_staged(
         &mut self,
         projection: &mut ClientProjectionSession,
         batch: ProjectedDeltaBatch,
+        emit_live: bool,
     ) -> LegFlow {
         match self {
             Self::Live(ops) => {
                 if batch.is_empty() {
+                    return LegFlow::Open;
+                }
+                if !emit_live {
+                    ops.deferred_staged.push(batch);
                     return LegFlow::Open;
                 }
                 match ops.deliver(projection, batch).await {
@@ -762,7 +770,10 @@ impl ModelLegConsume {
             },
             None => None,
         };
-        match ops.emit_staged(projection, staged_delivery).await {
+        match ops
+            .emit_staged(projection, staged_delivery, self.policy.emit_live)
+            .await
+        {
             LegFlow::Open => {}
             LegFlow::Disrupted(progress) => return LegAdvance::Disrupted(progress),
             LegFlow::Faulted => return LegAdvance::Aborted,

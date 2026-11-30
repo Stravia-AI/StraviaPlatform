@@ -4758,3 +4758,182 @@ fn can_encode_request_matches_encode_request_across_shapes() {
         );
     }
 }
+
+#[test]
+fn anthropic_cross_protocol_output_keeps_server_web_search_and_request_strips_synthetic_ids() {
+    use stravia_runtime_contract::protocol::ids::{
+        ANTHROPIC_MESSAGES_2023_06_01, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+    };
+    use stravia_runtime_contract::protocol::ir::{
+        AiItem, AiRequest, AiResponse, AiStreamDelta, ContentBlock, MessageContent, Role,
+        STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX,
+    };
+
+    let synthetic_id = format!("{STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX}abc");
+    let server_use = AiItem {
+        role: Role::Assistant,
+        content: MessageContent::Blocks(vec![ContentBlock::ServerToolUse {
+            id: synthetic_id.clone().into(),
+            name: "web_search".into(),
+            input: json!({"query": "stravia"}),
+            server_type: Some("server_tool_use".into()),
+            cache_control: None,
+        }]),
+        tool_calls: None,
+        tool_call_id: None,
+        meta: None,
+    };
+    let server_result = AiItem {
+        role: Role::Assistant,
+        content: MessageContent::Blocks(vec![ContentBlock::ServerToolResult {
+            tool_use_id: synthetic_id.clone().into(),
+            content: json!([{"type": "web_search_result", "url": "https://example.com", "title": "Example", "encrypted_content": "", "page_age": null}]),
+            content_kind: None,
+            server_type: Some("web_search_tool_result".into()),
+            cache_control: None,
+        }]),
+        tool_calls: None,
+        tool_call_id: None,
+        meta: None,
+    };
+
+    let cross_pair = super::ProtocolPair {
+        ingress: ANTHROPIC_MESSAGES_2023_06_01,
+        egress: OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+    };
+    let mut response = AiResponse::new("msg_cross", "gpt-4o");
+    response.items = vec![
+        server_use.clone(),
+        server_result.clone(),
+        AiItem::output_text("done"),
+    ];
+    response.stop_reason = Some("stop".into());
+    let encoded_resp = cross_pair
+        .encode_response(&response)
+        .expect("cross-protocol Anthropic response");
+    assert_eq!(encoded_resp["content"][0]["type"], "server_tool_use");
+    assert_eq!(encoded_resp["content"][1]["type"], "web_search_tool_result");
+    assert_eq!(encoded_resp["content"][2]["type"], "text");
+    assert_eq!(
+        encoded_resp["usage"]["server_tool_use"]["web_search_requests"],
+        1
+    );
+
+    let (_, mut encoder) = cross_pair.stream().expect("stream session").into_parts();
+    let sse = encoder
+        .encode_deltas(&[
+            AiStreamDelta::ItemDone {
+                index: 0,
+                item: server_use.clone(),
+            },
+            AiStreamDelta::ItemDone {
+                index: 1,
+                item: server_result.clone(),
+            },
+            AiStreamDelta::TextDelta("done".into()),
+            AiStreamDelta::Done {
+                stop_reason: "stop".into(),
+            },
+        ])
+        .expect("encode deltas");
+    assert!(
+        sse.iter()
+            .any(|ev| ev.data.contains("\"type\":\"server_tool_use\"")),
+        "stream encoder must keep server_tool_use across protocols: {sse:?}"
+    );
+    assert!(
+        sse.iter()
+            .any(|ev| ev.data.contains("\"type\":\"web_search_tool_result\"")),
+        "stream encoder must keep web_search_tool_result across protocols: {sse:?}"
+    );
+
+    // Same-protocol Anthropic->Anthropic replay must strip Stravia-synthesized
+    // `srvtoolu_stravia_*` blocks while keeping real upstream `srvtoolu_*` blocks.
+    let same_pair = super::ProtocolPair {
+        ingress: ANTHROPIC_MESSAGES_2023_06_01,
+        egress: ANTHROPIC_MESSAGES_2023_06_01,
+    };
+    let replay_request = AiRequest::new(
+        "claude-sonnet-4-6",
+        vec![
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text(std::sync::Arc::new("hi".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            AiItem {
+                role: Role::Assistant,
+                content: MessageContent::Blocks(vec![
+                    ContentBlock::ServerToolUse {
+                        id: synthetic_id.clone().into(),
+                        name: "web_search".into(),
+                        input: json!({"query": "synthetic"}),
+                        server_type: Some("server_tool_use".into()),
+                        cache_control: None,
+                    },
+                    ContentBlock::ServerToolResult {
+                        tool_use_id: synthetic_id.into(),
+                        content: json!([]),
+                        content_kind: None,
+                        server_type: Some("web_search_tool_result".into()),
+                        cache_control: None,
+                    },
+                    ContentBlock::ServerToolUse {
+                        id: "srvtoolu_upstream_real".into(),
+                        name: "web_search".into(),
+                        input: json!({"query": "upstream"}),
+                        server_type: Some("server_tool_use".into()),
+                        cache_control: None,
+                    },
+                    ContentBlock::ServerToolResult {
+                        tool_use_id: "srvtoolu_upstream_real".into(),
+                        content: json!([]),
+                        content_kind: None,
+                        server_type: Some("web_search_tool_result".into()),
+                        cache_control: None,
+                    },
+                    ContentBlock::Text {
+                        text: std::sync::Arc::new("answer".into()),
+                        cache_control: None,
+                    },
+                ]),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text(std::sync::Arc::new("follow up".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+        ],
+    );
+    let encoded_req = same_pair
+        .encode_request(replay_request)
+        .expect("same-protocol replay");
+    let assistant_content = encoded_req.body["messages"][1]["content"]
+        .as_array()
+        .expect("assistant content blocks");
+    assert!(
+        !assistant_content
+            .iter()
+            .any(|b| b.to_string().contains("srvtoolu_stravia_")),
+        "synthetic Stravia server blocks must be stripped before upstream Anthropic: {assistant_content:?}"
+    );
+    assert!(
+        assistant_content
+            .iter()
+            .any(|b| b["id"] == "srvtoolu_upstream_real"),
+        "real upstream server_tool_use blocks must remain preserved on Anthropic->Anthropic"
+    );
+    assert!(
+        assistant_content
+            .iter()
+            .any(|b| b["tool_use_id"] == "srvtoolu_upstream_real"),
+        "real upstream web_search_tool_result blocks must remain preserved on Anthropic->Anthropic"
+    );
+}

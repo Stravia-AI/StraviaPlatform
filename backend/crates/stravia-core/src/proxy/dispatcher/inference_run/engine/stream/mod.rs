@@ -128,6 +128,7 @@ pub(super) async fn handle_model_turn_stream(input: ModelTurnStreamInput) -> Rou
             .expect("admitted Inference Run observer")
             .clone();
         let mut projection = projection;
+        let mut deferred_staged_deliveries = Vec::new();
         let stream_status;
         'model_legs: loop {
             let buffer_terminal_hooks = inference_run.requires_terminal_buffering();
@@ -152,6 +153,7 @@ pub(super) async fn handle_model_turn_stream(input: ModelTurnStreamInput) -> Rou
                 ledger: &ledger,
                 observer: &observer,
                 observe_delivery,
+                deferred_staged: &mut deferred_staged_deliveries,
             });
             let mut output = turn.output;
             let mut aborted = false;
@@ -442,8 +444,10 @@ pub(super) async fn handle_model_turn_stream(input: ModelTurnStreamInput) -> Rou
                         reason: format!("client_history_projection_unavailable: {error}"),
                     }),
                 }
-                if let Some(marker_delivery) = staged_delivery.take()
-                    && !marker_delivery.is_empty()
+                for marker_delivery in deferred_staged_deliveries
+                    .drain(..)
+                    .chain(staged_delivery.take())
+                    .filter(|batch| !batch.is_empty())
                 {
                     match deliver_projected(
                         &mut delivery,
@@ -457,11 +461,13 @@ pub(super) async fn handle_model_turn_stream(input: ModelTurnStreamInput) -> Rou
                     {
                         Ok(()) => {}
                         Err(ProjectedDeliveryFailure::Delivery(progress)) => {
-                            apply_delivery_progress(progress, &mut transport)
+                            apply_delivery_progress(progress, &mut transport);
+                            break;
                         }
                         Err(ProjectedDeliveryFailure::Marker(error)) => {
                             tracing::error!("failed to publish final projected markers: {error}");
                             aborted = true;
+                            break;
                         }
                     }
                 }
@@ -540,12 +546,15 @@ pub(super) async fn handle_model_turn_stream(input: ModelTurnStreamInput) -> Rou
                         DeliveryProgress::Sent => {}
                         progress => apply_delivery_progress(progress, &mut transport),
                     }
-                    if let Some(marker_delivery) = staged_delivery.take() {
-                        let outcome = if progress == DeliveryProgress::Sent {
-                            ProjectionDelivery::Sent
-                        } else {
-                            ProjectionDelivery::Cancelled
-                        };
+                    let outcome = if progress == DeliveryProgress::Sent {
+                        ProjectionDelivery::Sent
+                    } else {
+                        ProjectionDelivery::Cancelled
+                    };
+                    for marker_delivery in deferred_staged_deliveries
+                        .drain(..)
+                        .chain(staged_delivery.take())
+                    {
                         match report_projected_delivery(
                             &mut projection,
                             &ledger,
@@ -559,6 +568,7 @@ pub(super) async fn handle_model_turn_stream(input: ModelTurnStreamInput) -> Rou
                                 record_marker_failure(&observer, &error);
                                 tracing::error!("failed to publish terminal Hook markers: {error}");
                                 aborted = true;
+                                break;
                             }
                         }
                     }

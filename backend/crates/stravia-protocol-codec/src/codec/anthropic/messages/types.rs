@@ -136,6 +136,56 @@ pub enum AnthropicContentBlock {
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+    #[serde(rename = "server_tool_use")]
+    ServerToolUse {
+        id: String,
+        name: String,
+        input: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    #[serde(rename = "web_search_tool_result")]
+    WebSearchToolResult {
+        tool_use_id: String,
+        content: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    #[serde(rename = "web_fetch_tool_result")]
+    WebFetchToolResult {
+        tool_use_id: String,
+        content: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    #[serde(rename = "code_execution_tool_result")]
+    CodeExecutionToolResult {
+        tool_use_id: String,
+        content: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    #[serde(rename = "bash_code_execution_tool_result")]
+    BashCodeExecutionToolResult {
+        tool_use_id: String,
+        content: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    #[serde(rename = "text_editor_code_execution_tool_result")]
+    TextEditorCodeExecutionToolResult {
+        tool_use_id: String,
+        content: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    #[serde(rename = "tool_search_tool_result")]
+    ToolSearchToolResult {
+        tool_use_id: String,
+        content: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
     /// PDF / text / URL document for context (claude-3-5-sonnet+ with document support).
     #[serde(rename = "document")]
     Document {
@@ -166,6 +216,13 @@ impl AnthropicContentBlock {
             | Self::Image { cache_control, .. }
             | Self::ToolUse { cache_control, .. }
             | Self::ToolResult { cache_control, .. }
+            | Self::ServerToolUse { cache_control, .. }
+            | Self::WebSearchToolResult { cache_control, .. }
+            | Self::WebFetchToolResult { cache_control, .. }
+            | Self::CodeExecutionToolResult { cache_control, .. }
+            | Self::BashCodeExecutionToolResult { cache_control, .. }
+            | Self::TextEditorCodeExecutionToolResult { cache_control, .. }
+            | Self::ToolSearchToolResult { cache_control, .. }
             | Self::Document { cache_control, .. }
             | Self::InputAudio { cache_control, .. } => cache_control.as_ref(),
             Self::RedactedThinking { .. } => None,
@@ -174,6 +231,24 @@ impl AnthropicContentBlock {
 
     pub fn is_exotic(&self) -> bool {
         matches!(self, Self::Document { .. } | Self::InputAudio { .. })
+    }
+
+    pub fn is_stravia_synthetic_server_block(&self) -> bool {
+        use stravia_runtime_contract::protocol::ir::STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX;
+        match self {
+            Self::ServerToolUse { id, .. } => {
+                id.starts_with(STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX)
+            }
+            Self::WebSearchToolResult { tool_use_id, .. }
+            | Self::WebFetchToolResult { tool_use_id, .. }
+            | Self::CodeExecutionToolResult { tool_use_id, .. }
+            | Self::BashCodeExecutionToolResult { tool_use_id, .. }
+            | Self::TextEditorCodeExecutionToolResult { tool_use_id, .. }
+            | Self::ToolSearchToolResult { tool_use_id, .. } => {
+                tool_use_id.starts_with(STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX)
+            }
+            _ => false,
+        }
     }
 }
 

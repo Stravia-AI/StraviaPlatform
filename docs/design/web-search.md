@@ -41,6 +41,12 @@ Core 通过宿主接口提供 Agent、权限与来源快照，并装配 MCP 和�
 完整报告先校验并提交；长答案交付复用 [Read Snapshot](agent-core.md#straviaread-统一读取契约)。
 来源列表不会为了答案分页而被裁剪。
 
+## 协议原生搜索适配
+
+当客户端在推理请求中声明协议原生搜索工具（如 Open Responses `web_search`、Anthropic Messages `web_search_20250305` / `web_search_20260209`、Gemini `googleSearch` 或 Chat `web_search_options`）且未自行声明 `StraviaRead` 时，`WebSearchHook` 统一校验访问权限与 `allowed_domains`（拒绝 `blocked_domains` 与超限列表），从发往上游的请求中剥离原生搜索声明并自动暴露 `StraviaRead`（网络能力），不要求额外开启透明注入或接入 MCP。
+
+对于 Anthropic Messages 入口，每次经 `StraviaRead` 完成的搜索还会向客户端投影原生 `server_tool_use`（ID 带 `srvtoolu_stravia_` 前缀）与 `web_search_tool_result` 块，并在 `usage.server_tool_use.web_search_requests` 中计次（覆盖流式 SSE、非流式响应及跨协议上游）。多轮回放时，入站接受这些块，出站到任意上游前统一剥离 `srvtoolu_stravia_` 合成块，真实搜索上下文通过 Platform History Marker 恢复。
+
 ## Search Turn 与续接
 
 Search Turn 是 Principal 内不可变的研究结果，存储类型是 `web_search`。

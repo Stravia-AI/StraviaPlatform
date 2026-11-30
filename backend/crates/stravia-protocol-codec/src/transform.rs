@@ -1133,6 +1133,23 @@ fn tool_call_representable(target: Protocol, arguments: &str, tools_supported: b
             .is_ok_and(|args| !object_arguments || args.is_object())
 }
 
+fn is_synthetic_stravia_server_block(
+    block: &stravia_runtime_contract::protocol::ir::ContentBlock,
+) -> bool {
+    use stravia_runtime_contract::protocol::ir::{
+        ContentBlock, STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX,
+    };
+    match block {
+        ContentBlock::ServerToolUse { id, .. } => id
+            .as_str()
+            .starts_with(STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX),
+        ContentBlock::ServerToolResult { tool_use_id, .. } => tool_use_id
+            .as_str()
+            .starts_with(STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX),
+        _ => false,
+    }
+}
+
 fn item_block_representable(
     target: Protocol,
     block: &stravia_runtime_contract::protocol::ir::ContentBlock,
@@ -1141,6 +1158,26 @@ fn item_block_representable(
     preserve_blocks: bool,
 ) -> bool {
     use stravia_runtime_contract::protocol::ir::ContentBlock;
+    // Stravia-synthesized Anthropic server tool blocks carry empty `encrypted_content`
+    // and are client-facing projections only; multi-turn replay restores the real
+    // tool context through Platform History Markers instead of forwarding these blocks.
+    if !output && is_synthetic_stravia_server_block(block) {
+        return false;
+    }
+    if output
+        && target == Protocol::AnthropicMessages
+        && tools_supported
+        && matches!(
+            block,
+            ContentBlock::ServerToolUse { .. }
+                | ContentBlock::ServerToolResult {
+                    server_type: Some(_),
+                    ..
+                }
+        )
+    {
+        return true;
+    }
     let native = preserve_blocks
         && target == Protocol::AnthropicMessages
         && tools_supported
