@@ -758,12 +758,7 @@ async fn execution_storage_failure_never_claims_handoff_or_success_or_retries_ge
     for fail_handoff in [true, false] {
         let mut fixture = generation_app().await;
         allow_slow_generation(&fixture).await;
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        crate::migrations::migrate_sqlite(&pool, None)
+        let pool = crate::test_support::migrated_sqlite_pool_unleased()
             .await
             .unwrap();
         let mut writer = pool.begin_write().await.unwrap();

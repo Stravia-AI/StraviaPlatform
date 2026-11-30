@@ -1996,25 +1996,13 @@ fn ensure_format(format: u32) -> Result<(), HostFailure> {
     }
 }
 
-/// 创建并验证编译缓存目录。只接受绝对路径，拒绝末级符号链接/非目录，
-/// Unix 上收紧到仅属主可访问，并用写入探针尽早暴露只读或空间错误。
-fn prepare_cache_directory(directory: &Path) -> Result<PathBuf, LoadError> {
+fn validate_existing_cache_directory(directory: &Path) -> Result<PathBuf, LoadError> {
     if directory.as_os_str().is_empty() || !directory.is_absolute() {
         return Err(LoadError::CompilationCache(format!(
             "cache directory must be an absolute path: {}",
             directory.display()
         )));
     }
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(directory)
-        .map_err(|error| cache_directory_error(directory, "create", error))?;
     let metadata = std::fs::symlink_metadata(directory)
         .map_err(|error| cache_directory_error(directory, "inspect", error))?;
     if !metadata.file_type().is_dir() {
@@ -2066,6 +2054,29 @@ fn prepare_cache_directory(directory: &Path) -> Result<PathBuf, LoadError> {
             }
         }
     }
+    Ok(resolved)
+}
+
+/// 创建并验证编译缓存目录。只接受绝对路径，拒绝末级符号链接/非目录，
+/// Unix 上收紧到仅属主可访问，并用写入探针尽早暴露只读或空间错误。
+fn prepare_cache_directory(directory: &Path) -> Result<PathBuf, LoadError> {
+    if directory.as_os_str().is_empty() || !directory.is_absolute() {
+        return Err(LoadError::CompilationCache(format!(
+            "cache directory must be an absolute path: {}",
+            directory.display()
+        )));
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(directory)
+        .map_err(|error| cache_directory_error(directory, "create", error))?;
+    let resolved = validate_existing_cache_directory(directory)?;
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());

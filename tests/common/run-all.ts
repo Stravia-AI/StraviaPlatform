@@ -162,8 +162,8 @@ const localIgnored: Record<string, true> = {
   "plugin::store::atomic_journal_tests::postgres_journal_persistence": true,
   "plugin::store::atomic_state_tests::postgres_atomic_operations_do_not_serialize_on_unrelated_provider": true,
   "interaction_observation::snapshot_tests::postgres_credential_discoveries_match_persisted_contract": true,
-  postgres_admin_history_preserves_batches_and_retention: true,
-  postgres_upgrade_defaults_unconfigured_routes_to_text_and_preserves_identity: true,
+  "provider_model_history::postgres_admin_history_preserves_batches_and_retention": true,
+  "route_output_modality::postgres_upgrade_defaults_unconfigured_routes_to_text_and_preserves_identity": true,
   postgres_write_leases_preserve_database_lock_concurrency: true,
   postgres_queries_transactions_and_database_errors_keep_their_results: true,
   paid_model_passes_through_without_injection: true,
@@ -232,6 +232,7 @@ async function runRustBinaries(
       const env = {
         DB_URL: postgresUrls[worker],
         STRAVIA_TEST_POSTGRES_URL: postgresUrls[worker],
+        STRAVIA_TEST_CACHE_DIR: join(repository, "target", "test-runtime-cache"),
       };
       while (next < binaries.length) {
         const binary = binaries[next++];
@@ -538,8 +539,7 @@ try {
   }
   const priority: Record<string, number> = {
     stravia_core: 0,
-    vendor_plugin_lifecycle: 1,
-    vendor_capability_contract: 2,
+    integration: 1,
   };
   binaries.sort(
     (a, b) =>

@@ -337,12 +337,7 @@ mod tests {
     }
 
     async fn store() -> Compaction {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        crate::migrations::migrate_sqlite(&pool, None)
+        let pool = crate::test_support::migrated_sqlite_pool_unleased()
             .await
             .unwrap();
         Compaction::sqlite(pool)
@@ -432,12 +427,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_state_survives_reopening_before_delivery_confirmation() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        crate::migrations::migrate_sqlite(&pool, None)
+        let pool = crate::test_support::migrated_sqlite_pool_unleased()
             .await
             .unwrap();
         let owner = Principal::new("owner");
@@ -463,12 +453,7 @@ mod tests {
 
     #[tokio::test]
     async fn registration_failure_cannot_create_a_resolvable_state() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        crate::migrations::migrate_sqlite(&pool, None)
+        let pool = crate::test_support::migrated_sqlite_pool_unleased()
             .await
             .unwrap();
         sqlx::query("CREATE TRIGGER deny_native_state BEFORE INSERT ON native_compaction_states BEGIN SELECT RAISE(FAIL, 'injected failure'); END")
@@ -487,16 +472,17 @@ mod tests {
     #[tokio::test]
     async fn immediate_replay_and_delivery_confirmation_do_not_compete_for_state() {
         let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("compaction.db");
+        crate::test_support::seed_sqlite_file_latest(&db_path)
+            .await
+            .unwrap();
         let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(directory.path().join("compaction.db"))
+            .filename(&db_path)
             .create_if_missing(true)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(options)
-            .await
-            .unwrap();
-        crate::migrations::migrate_sqlite(&pool, None)
             .await
             .unwrap();
         let store = Compaction::sqlite(pool);

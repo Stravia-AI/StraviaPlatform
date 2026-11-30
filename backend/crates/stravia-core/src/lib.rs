@@ -47,8 +47,8 @@ pub mod storage;
 pub(crate) mod storage_codec;
 #[cfg(feature = "test-support")]
 mod storage_test_faults;
-#[cfg(test)]
-mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod thinking;
 pub(crate) mod tool_execution;
 pub mod turn_chain;

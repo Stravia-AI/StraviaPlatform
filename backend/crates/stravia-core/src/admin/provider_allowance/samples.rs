@@ -338,8 +338,7 @@ mod tests {
     #[tokio::test]
     async fn sqlite_sample_store_contract_and_provider_cascade() -> anyhow::Result<()> {
         let data_dir = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(data_dir.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path()).await?;
         let mut connection = pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO providers (id, name, protocol, base_url, api_key)

@@ -408,11 +408,33 @@ fn unified_tools_and_summary_cross_the_anthropic_codec_boundary() {
     }
 }
 
+fn cached_runtime() -> VendorRuntime {
+    let dir = std::env::var_os("STRAVIA_TEST_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("NEXTEST")
+                .filter(|v| !v.is_empty())
+                .map(|_| std::env::temp_dir().join("stravia-test-runtime-cache"))
+        })
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../..")
+                .join("target/test-runtime-cache")
+        })
+        .join("wasmtime-images");
+    VendorRuntime::with_cache(&dir)
+        .or_else(|_| {
+            VendorRuntime::with_cache(std::env::temp_dir().join("stravia-test-wasmtime-images"))
+        })
+        .unwrap_or_else(|_| VendorRuntime::new().expect("runtime"))
+}
+
 async fn load_plugin() -> (&'static VendorRuntime, &'static LoadedPlugin) {
     static RUNTIME: OnceLock<VendorRuntime> = OnceLock::new();
     // The runtime cache holds weak references; keep the compiled component pinned.
     static PLUGIN: tokio::sync::OnceCell<LoadedPlugin> = tokio::sync::OnceCell::const_new();
-    let runtime = RUNTIME.get_or_init(|| VendorRuntime::new().expect("runtime"));
+    let runtime = RUNTIME.get_or_init(cached_runtime);
     let plugin = PLUGIN.get_or_init(|| load_component(runtime)).await;
     (runtime, plugin)
 }
@@ -1064,7 +1086,7 @@ async fn scoped_ids_survive_reload_without_forwarding_injected_request_ids() {
     });
     let source = " 空白\0\r\n会话😀 ";
     for _ in 0..2 {
-        let runtime = &VendorRuntime::new().expect("fresh runtime");
+        let runtime = &cached_runtime();
         let plugin = &load_component(runtime).await;
         let mut provider = signed_in();
         provider
@@ -1518,7 +1540,7 @@ async fn failed_or_cancelled_tool_state_write_never_delivers_completed_tool() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn retry_fork_and_reload_preserve_visible_prompt_and_tool_lineage() {
-    let runtime = &VendorRuntime::new().expect("fresh runtime");
+    let runtime = &cached_runtime();
     let plugin = &load_component(runtime).await;
     let services = Arc::new(MockServices {
         script: Mutex::new(VecDeque::from([
@@ -1611,7 +1633,7 @@ async fn retry_fork_and_reload_preserve_visible_prompt_and_tool_lineage() {
         .operation_metadata
         .insert("user_turn_index".into(), json!(2));
     let next = history_request(&[json!({"role":"user","content":"What next?"})]);
-    let reloaded_runtime = VendorRuntime::new().expect("fresh runtime after reload");
+    let reloaded_runtime = cached_runtime();
     let reloaded_plugin = load_component(&reloaded_runtime).await;
     run(
         &reloaded_runtime,

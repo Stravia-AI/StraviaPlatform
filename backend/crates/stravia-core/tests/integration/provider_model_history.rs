@@ -358,15 +358,7 @@ async fn memory_admin_history_preserves_batches_and_retention() -> anyhow::Resul
 
 #[tokio::test]
 async fn sqlite_admin_history_preserves_batches_and_retention() -> anyhow::Result<()> {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .in_memory(true)
-                .foreign_keys(true),
-        )
-        .await?;
-    stravia_core::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = stravia_core::test_support::migrated_sqlite_pool_unleased().await?;
     history_contract(Arc::new(SqliteStorage::from_pool(pool.clone()))).await?;
     pool.close().await;
     Ok(())
@@ -374,23 +366,7 @@ async fn sqlite_admin_history_preserves_batches_and_retention() -> anyhow::Resul
 
 #[tokio::test]
 async fn sqlite_upgrade_keeps_existing_services_without_inventing_history() -> anyhow::Result<()> {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .in_memory(true)
-                .foreign_keys(true),
-        )
-        .await?;
-    let migrations = sqlx::migrate!("./migrations/sqlite");
-    let prefix = sqlx::migrate::Migrator::with_migrations(
-        migrations
-            .iter()
-            .filter(|migration| migration.version < 19)
-            .cloned()
-            .collect(),
-    );
-    prefix.run(pool.migration_pool()).await?;
+    let pool = stravia_core::test_support::migrated_sqlite_pool_through(18).await?;
     sqlx::query("INSERT INTO providers (id, name, protocol, base_url, api_key) VALUES ('existing-service', 'Existing service', 'openai-compatible', 'http://127.0.0.1:1', '')")
         .execute(&pool)
         .await?;

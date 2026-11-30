@@ -130,7 +130,10 @@ async fn released_component_uses_real_native_http_and_websocket() -> anyhow::Res
         cancellation.clone(),
         "fixture-compat".into(),
     );
-    let runtime = VendorRuntime::new()?;
+    let runtime = match crate::test_support::shared_compile_cache() {
+        Some(cache) => cache.runtime()?,
+        None => VendorRuntime::new()?,
+    };
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../target/vendor-test-fixtures/net-1.0-compat.wasm");
     let plugin = runtime.load(&std::fs::read(fixture)?).await?;

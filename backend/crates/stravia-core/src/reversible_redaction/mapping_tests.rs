@@ -425,8 +425,7 @@ async fn sqlite_mapping_contract_concurrency_isolation_and_batch_publish() {
 #[tokio::test]
 async fn sqlite_mapping_survives_a_restart() {
     let directory = tempfile::tempdir().unwrap();
-    let pool = crate::db::init_pool(directory.path()).await.unwrap();
-    crate::migrations::migrate_sqlite(&pool, None)
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path())
         .await
         .unwrap();
     let owner = Principal::new("restart-owner");

@@ -27,10 +27,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tower::ServiceExt;
 
-mod vendor_observation;
-mod vendor_plugin_artifacts;
-use vendor_observation::{finished_observation, observation_bundle_records, wire_payload_bytes};
-use vendor_plugin_artifacts::install_distributed_vendor_plugin;
+use crate::vendor_observation::{
+    finished_observation, observation_bundle_records, wire_payload_bytes,
+};
+use crate::vendor_plugin_artifacts::install_distributed_vendor_plugin;
 
 #[derive(Clone, Debug)]
 struct ObservedRequest {

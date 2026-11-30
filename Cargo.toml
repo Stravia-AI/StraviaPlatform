@@ -186,11 +186,10 @@ let_underscore_future = "deny"
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
 strip = "symbols"
 
 # E2E 测试服务专用 profile：继承 release（保留 debug_assertions = false 与嵌入式 WebUI 行为），
-# 关闭 LTO 与单 codegen-unit 以大幅缩短本地与 CI 的增量构建链接耗时。
+# 关闭 LTO 与符号剥离以大幅缩短本地与 CI 的增量构建链接耗时。
 [profile.e2e]
 inherits = "release"
 opt-level = 2
@@ -206,8 +205,10 @@ incremental = true
 
 [profile.dev.package."*"]
 opt-level = 3
-# 工作区保留完整变量调试；依赖精简符号，降低增量构建的 PDB 处理成本。
-debug = 1
+# 工作区保留完整变量调试；外部依赖关闭调试信息，降低增量构建体积与链接/PDB 耗时。
+# 不在此处关闭 debug-assertions：sqlx-core::rt::timeout 依赖 #[cfg(debug_assertions)]
+# 对内部 Future 做 Box::pin，关闭会导致 opt-level = 0 工作区测试在默认 2MB 线程栈上溢出。
+debug = 0
 
 # Cargo 是否复用运行期产物会影响 bindgen 依赖的默认 debuginfo；
 # 固定这两个包，避免仅切换 workspace 成员就让原生 TLS 构建失效。

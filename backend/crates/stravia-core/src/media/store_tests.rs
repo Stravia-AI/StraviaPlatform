@@ -28,12 +28,9 @@ mod tests {
     #[tokio::test]
     async fn derivative_mapping_has_one_winner_and_survives_reconstruction() {
         let data_dir = tempfile::tempdir().expect("temporary data directory");
-        let pool = crate::db::init_pool(data_dir.path())
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("SQLite migrations");
         let root = data_dir.path().join("artifacts");
         let artifacts = Arc::new(LocalArtifactStore::sqlite(pool.clone(), &root));
         let store = MediaDerivativeStore::sqlite(
@@ -117,12 +114,9 @@ mod tests {
     #[tokio::test]
     async fn failed_mapping_insert_leaves_the_candidate_to_retention_cleanup() {
         let data_dir = tempfile::tempdir().expect("temporary data directory");
-        let pool = crate::db::init_pool(data_dir.path())
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("SQLite migrations");
         let artifacts = Arc::new(LocalArtifactStore::sqlite(
             pool.clone(),
             data_dir.path().join("artifacts"),
@@ -184,12 +178,9 @@ mod tests {
     #[tokio::test]
     async fn concurrent_same_source_mapping_never_deletes_the_shared_winner() {
         let data_dir = tempfile::tempdir().expect("temporary data directory");
-        let pool = crate::db::init_pool(data_dir.path())
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("SQLite migrations");
         let artifacts = Arc::new(LocalArtifactStore::sqlite(
             pool.clone(),
             data_dir.path().join("artifacts"),
@@ -245,12 +236,9 @@ mod tests {
     #[tokio::test]
     async fn distinct_sources_share_a_derivative_and_a_source_may_be_its_own_derivative() {
         let data_dir = tempfile::tempdir().expect("temporary data directory");
-        let pool = crate::db::init_pool(data_dir.path())
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("SQLite migrations");
         let artifacts = Arc::new(LocalArtifactStore::sqlite(
             pool.clone(),
             data_dir.path().join("artifacts"),
@@ -349,12 +337,9 @@ mod tests {
     #[tokio::test]
     async fn promotion_is_owner_scoped_and_missing_derivative_fails_closed() {
         let data_dir = tempfile::tempdir().expect("temporary data directory");
-        let pool = crate::db::init_pool(data_dir.path())
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("SQLite migrations");
         let artifacts = Arc::new(LocalArtifactStore::sqlite(
             pool.clone(),
             data_dir.path().join("artifacts"),
@@ -461,12 +446,9 @@ mod tests {
     #[tokio::test]
     async fn manifest_derivative_verifies_referenced_artifacts() {
         let data_dir = tempfile::tempdir().expect("temporary data directory");
-        let pool = crate::db::init_pool(data_dir.path())
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("SQLite migrations");
         let artifacts = Arc::new(LocalArtifactStore::sqlite(
             pool.clone(),
             data_dir.path().join("artifacts"),

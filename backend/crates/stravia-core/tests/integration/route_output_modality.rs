@@ -160,23 +160,16 @@ async fn assert_reconstructed(storage: &dyn Storage) -> anyhow::Result<()> {
 
 async fn sqlite_upgrade(version: i64) -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
+    let db_path = directory.path().join("routes.db");
+    stravia_core::test_support::seed_sqlite_file_through(&db_path, version).await?;
     let options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(directory.path().join("routes.db"))
+        .filename(&db_path)
         .create_if_missing(true)
         .foreign_keys(true);
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options.clone())
         .await?;
-    let migrations = sqlx::migrate!("./migrations/sqlite");
-    let prefix = sqlx::migrate::Migrator::with_migrations(
-        migrations
-            .iter()
-            .filter(|migration| migration.version <= version)
-            .cloned()
-            .collect(),
-    );
-    prefix.run(pool.migration_pool()).await?;
     sqlx::raw_sql(HISTORICAL_ROUTES).execute(&pool).await?;
     if version >= 21 {
         sqlx::query("INSERT INTO models (id, model_id, output_modality) VALUES ('image-key', 'configured-image', 'image')")

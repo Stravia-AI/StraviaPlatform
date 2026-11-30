@@ -120,6 +120,7 @@ url = { workspace = true }
 stable_deref_trait = { workspace = true }
 
 [dev-dependencies]
+stravia-core = { path = ".", features = ["test-support"] }
 crc32fast = { workspace = true }
 reqwest-websocket = { workspace = true }
 tokio-tungstenite-deflate = { workspace = true, features = ["handshake"] }

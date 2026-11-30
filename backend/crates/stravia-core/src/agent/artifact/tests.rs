@@ -9,19 +9,20 @@ async fn artifact_ingest_reuse_and_thinking_wait_for_same_pool_write_lease() {
 
     let directory = tempfile::tempdir().unwrap();
     let busy_timeout = Duration::from_millis(25);
+    let db_path = directory.path().join("coordination.sqlite");
+    crate::test_support::seed_sqlite_file_latest(&db_path)
+        .await
+        .unwrap();
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .min_connections(4)
         .max_connections(4)
         .connect_with(
             sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(directory.path().join("coordination.sqlite"))
+                .filename(&db_path)
                 .create_if_missing(true)
                 .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
                 .busy_timeout(busy_timeout),
         )
-        .await
-        .unwrap();
-    crate::migrations::migrate_sqlite(&pool, None)
         .await
         .unwrap();
     let store = LocalArtifactStore::sqlite(pool.clone(), directory.path().join("artifacts"));
@@ -147,8 +148,7 @@ fn artifact_reference_requires_an_exact_digest_identity() {
 #[tokio::test]
 async fn generated_download_relay_preserves_client_prefix_and_owner_with_live_settings() {
     let directory = tempfile::tempdir().unwrap();
-    let pool = crate::db::init_pool(directory.path()).await.unwrap();
-    crate::migrations::migrate_sqlite(&pool, None)
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path())
         .await
         .unwrap();
     let store = LocalArtifactStore::sqlite(pool.clone(), directory.path().join("artifacts"));
@@ -226,8 +226,7 @@ async fn generated_download_relay_preserves_client_prefix_and_owner_with_live_se
 #[tokio::test]
 async fn download_grants_and_readers_survive_expiry_and_store_reconstruction() {
     let directory = tempfile::tempdir().unwrap();
-    let pool = crate::db::init_pool(directory.path()).await.unwrap();
-    crate::migrations::migrate_sqlite(&pool, None)
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path())
         .await
         .unwrap();
     let root = directory.path().join("artifacts");
@@ -315,8 +314,7 @@ async fn download_grants_and_readers_survive_expiry_and_store_reconstruction() {
 #[tokio::test]
 async fn empty_text_artifacts_remain_readable_and_owner_scoped() {
     let directory = tempfile::tempdir().unwrap();
-    let pool = crate::db::init_pool(directory.path()).await.unwrap();
-    crate::migrations::migrate_sqlite(&pool, None)
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path())
         .await
         .unwrap();
     let store = LocalArtifactStore::sqlite(pool, directory.path().join("artifacts"));
@@ -351,8 +349,7 @@ async fn empty_text_artifacts_remain_readable_and_owner_scoped() {
 #[tokio::test]
 async fn common_ingestion_reserves_staging_and_releases_completed_slots() {
     let directory = tempfile::tempdir().unwrap();
-    let pool = crate::db::init_pool(directory.path()).await.unwrap();
-    crate::migrations::migrate_sqlite(&pool, None)
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path())
         .await
         .unwrap();
     let store = LocalArtifactStore::sqlite(pool, directory.path().join("artifacts"));
@@ -469,8 +466,7 @@ async fn cancelled_s3_read_removes_partial_cache_without_blocking_configuration(
         axum::serve(listener, router).await.unwrap();
     });
     let directory = tempfile::tempdir().unwrap();
-    let pool = crate::db::init_pool(directory.path()).await.unwrap();
-    crate::migrations::migrate_sqlite(&pool, None)
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path())
         .await
         .unwrap();
     let root = directory.path().join("artifacts");
@@ -589,8 +585,7 @@ async fn delayed_s3_sweep_allows_unrelated_sqlite_writes_and_safe_reuse() {
         axum::serve(listener, router).await.unwrap();
     });
     let directory = tempfile::tempdir().unwrap();
-    let pool = crate::db::init_pool(directory.path()).await.unwrap();
-    crate::migrations::migrate_sqlite(&pool, None)
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path())
         .await
         .unwrap();
     let root = directory.path().join("artifacts");
@@ -811,19 +806,20 @@ async fn delayed_s3_sweep_allows_unrelated_sqlite_writes_and_safe_reuse() {
 #[tokio::test]
 async fn cancelled_retention_excludes_cleanup_until_its_sql_write_settles() {
     let directory = tempfile::tempdir().unwrap();
+    let guard_path = directory.path().join("guard.sqlite");
+    crate::test_support::seed_sqlite_file_latest(&guard_path)
+        .await
+        .unwrap();
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .min_connections(2)
         .max_connections(2)
         .connect_with(
             sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(directory.path().join("guard.sqlite"))
+                .filename(&guard_path)
                 .create_if_missing(true)
                 .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
                 .busy_timeout(Duration::from_secs(30)),
         )
-        .await
-        .unwrap();
-    crate::migrations::migrate_sqlite(&pool, None)
         .await
         .unwrap();
     let time = Arc::new(std::sync::atomic::AtomicI64::new(1000));
@@ -1061,8 +1057,7 @@ async fn s3_multipart_native_download_and_platform_relay_preserve_bytes() {
         credentials_expires_at: None,
     };
     let directory = tempfile::tempdir().unwrap();
-    let pool = crate::db::init_pool(directory.path()).await.unwrap();
-    crate::migrations::migrate_sqlite(&pool, None)
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path())
         .await
         .unwrap();
     let store = LocalArtifactStore::sqlite(pool.clone(), directory.path().join("artifacts"));
@@ -1194,12 +1189,9 @@ fn policy() -> ArtifactPolicy {
 #[tokio::test]
 async fn multipart_upload_is_principal_scoped_and_survives_store_reconstruction() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let root = data_dir.path().join("artifacts");
     let store = LocalArtifactStore::sqlite(pool.clone(), &root);
     let owner = Principal::new("owner");
@@ -1289,12 +1281,9 @@ async fn multipart_upload_is_principal_scoped_and_survives_store_reconstruction(
 #[tokio::test]
 async fn failed_ready_artifact_file_cleanup_keeps_its_database_record() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let store = LocalArtifactStore::sqlite(pool.clone(), data_dir.path().join("artifacts"));
     let owner = Principal::new("owner");
     let artifact = store
@@ -1357,12 +1346,9 @@ async fn failed_ready_artifact_file_cleanup_keeps_its_database_record() {
 #[tokio::test]
 async fn batch_retention_extension_cannot_revive_expired_artifacts() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let store = LocalArtifactStore::sqlite(pool.clone(), data_dir.path().join("artifacts"));
     let owner = Principal::new("owner");
     let artifact = store
@@ -1406,12 +1392,9 @@ async fn batch_retention_extension_cannot_revive_expired_artifacts() {
 #[tokio::test]
 async fn sweep_expired_upload_removes_staging_before_upload_metadata() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let root = data_dir.path().join("artifacts");
     let store = LocalArtifactStore::sqlite(pool.clone(), &root);
     let owner = Principal::new("sweep-owner");
@@ -1486,12 +1469,9 @@ async fn sweep_expired_upload_removes_staging_before_upload_metadata() {
 #[tokio::test]
 async fn concurrent_upload_creation_enforces_principal_staging_quota() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let root = data_dir.path().join("artifacts");
     let owner = Principal::new("quota-owner");
     let barrier = Arc::new(tokio::sync::Barrier::new(17));
@@ -1535,12 +1515,9 @@ async fn concurrent_upload_creation_enforces_principal_staging_quota() {
 #[tokio::test]
 async fn concurrent_parts_cannot_exceed_the_declared_upload_size() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let store = LocalArtifactStore::sqlite(pool, data_dir.path().join("artifacts"));
     let owner = Principal::new("concurrent-owner");
     let upload = store
@@ -1584,12 +1561,9 @@ async fn concurrent_parts_cannot_exceed_the_declared_upload_size() {
 #[tokio::test]
 async fn stable_artifact_id_is_shared_by_ingest_chunkings_and_store_reconstruction() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let root = data_dir.path().join("artifacts");
     let store = LocalArtifactStore::sqlite(pool.clone(), &root);
     let owner = Principal::new("stable-owner");
@@ -1690,12 +1664,9 @@ async fn stable_artifact_id_is_shared_by_ingest_chunkings_and_store_reconstructi
 #[tokio::test]
 async fn stable_artifact_id_scopes_to_owner_mime_and_bytes() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let store = LocalArtifactStore::sqlite(pool, data_dir.path().join("artifacts"));
     let owner = Principal::new("scope-owner");
     let stranger = Principal::new("scope-stranger");
@@ -1779,12 +1750,9 @@ async fn stable_artifact_id_scopes_to_owner_mime_and_bytes() {
 #[tokio::test]
 async fn concurrent_identical_uploads_converge_on_one_artifact_id() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let root = data_dir.path().join("artifacts");
     let owner = Principal::new("converge-owner");
     let barrier = Arc::new(tokio::sync::Barrier::new(8));
@@ -1862,12 +1830,9 @@ async fn concurrent_identical_uploads_converge_on_one_artifact_id() {
 #[tokio::test]
 async fn duplicate_upload_extends_retention_without_shortening_it() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let root = data_dir.path().join("artifacts");
     let time = Arc::new(std::sync::atomic::AtomicI64::new(1_800_000_000_000));
     let controlled = time.clone();
@@ -1938,12 +1903,9 @@ async fn duplicate_upload_extends_retention_without_shortening_it() {
 #[tokio::test]
 async fn duplicate_upload_while_reader_held_neither_hangs_nor_corrupts() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let store = LocalArtifactStore::sqlite(pool, data_dir.path().join("artifacts"));
     let owner = Principal::new("held-owner");
     let payload = Bytes::from_static(b"held-payload");
@@ -1998,12 +1960,9 @@ async fn duplicate_upload_while_reader_held_neither_hangs_nor_corrupts() {
 #[tokio::test]
 async fn reupload_after_expiry_sweep_restores_the_same_artifact_id() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let root = data_dir.path().join("artifacts");
     let time = Arc::new(std::sync::atomic::AtomicI64::new(1_800_000_000_000));
     let controlled = time.clone();
@@ -2064,12 +2023,9 @@ async fn reupload_after_expiry_sweep_restores_the_same_artifact_id() {
 #[tokio::test]
 async fn failed_duplicate_complete_upload_keeps_existing_ready_artifact() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let store = LocalArtifactStore::sqlite(pool, data_dir.path().join("artifacts"));
     let owner = Principal::new("failed-duplicate-owner");
     let payload = Bytes::from_static(b"existing");

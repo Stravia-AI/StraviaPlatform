@@ -2498,14 +2498,9 @@ async fn projection_session_fixture(
     Arc<dyn HistoryMarkerStore>,
     Principal,
 ) {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
+    let pool = crate::test_support::migrated_sqlite_pool_unleased()
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let store: Arc<dyn HistoryMarkerStore> =
         Arc::new(crate::history_marker::SqlHistoryMarkerStore::sqlite(pool));
     let principal = Principal::new(principal_id);

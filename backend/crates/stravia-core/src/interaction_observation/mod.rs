@@ -4381,8 +4381,7 @@ mod snapshot_tests {
     #[tokio::test]
     async fn clear_debug_active_trace_does_not_resurrect() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let observation = test_observation(&pool, directory.path(), true).await;
         observation.set_debug_enabled(true);
         let active = test_run(&observation, "cleared-active", facts(Vec::new()));
@@ -4463,8 +4462,7 @@ mod snapshot_tests {
     #[tokio::test]
     async fn clear_debug_retires_unadmitted_trace_without_active_writer() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let observation = test_observation(&pool, directory.path(), true).await;
         observation.set_debug_enabled(true);
         let ingress = observation.observe_ingress(IngressStart {
@@ -4521,8 +4519,7 @@ mod snapshot_tests {
     async fn wire_capture_is_eligible_at_the_durable_sequence_it_was_observed_at()
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let observation = test_observation(&pool, directory.path(), true).await;
         observation.set_debug_enabled(true);
         let observer = test_run(&observation, "wire-frontier", facts(Vec::new()));
@@ -4566,8 +4563,7 @@ mod snapshot_tests {
     #[tokio::test]
     async fn blocked_trace_root_retains_terminal_manifest_state() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let observation = test_observation(&pool, directory.path(), true).await;
         observation.set_debug_enabled(true);
         // Displace the managed root after startup so every manifest write fails.
@@ -4626,8 +4622,7 @@ mod snapshot_tests {
     #[tokio::test]
     async fn trace_capture_flushes_to_files_without_database_debug_events() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let observation = test_observation(&pool, directory.path(), true).await;
         for enabled in [true, false] {
             observation.set_debug_enabled(enabled);
@@ -7498,15 +7493,16 @@ mod snapshot_tests {
     #[tokio::test]
     async fn credential_discovery_rows_survive_restart() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
+        let db_path = directory.path().join("observations.sqlite");
+        crate::test_support::seed_sqlite_file_latest(&db_path).await?;
         let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(directory.path().join("observations.sqlite"))
+            .filename(&db_path)
             .create_if_missing(true)
             .foreign_keys(true);
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options.clone())
             .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
         let now = chrono::Utc::now().timestamp_millis();
         let seed_store = store::ObservationStore::Sqlite(
             pool.clone(),

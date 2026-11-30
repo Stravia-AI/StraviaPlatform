@@ -357,19 +357,7 @@ mod tests {
     use crate::history_retention::{DAY_MILLIS, DEFAULT_RETENTION_DAYS};
 
     async fn fixture(nodes: usize) -> anyhow::Result<SqliteConnection<'static>> {
-        let mut connection = SqliteConnection::connect("sqlite::memory:").await?;
-        let all = sqlx::migrate!("./migrations/sqlite");
-        let migrator = sqlx::migrate::Migrator::with_migrations(
-            all.iter()
-                .filter(|migration| migration.version <= 39)
-                .cloned()
-                .collect(),
-        );
-        migrator
-            .run_direct(Some(37), &mut connection, false)
-            .await?;
-        crate::content_upgrade::run_sqlite(&mut connection).await?;
-        migrator.run_direct(None, &mut connection, false).await?;
+        let mut connection = crate::test_support::migrated_sqlite_connection_through(39).await?;
         let reference = "a".repeat(stravia_runtime_contract::identifier::ID_LEN);
         sqlx::query(
             "INSERT INTO history_markers(reference,principal,kind,activity,segment_payload,\

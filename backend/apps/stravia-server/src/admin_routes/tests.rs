@@ -12,6 +12,7 @@ use tower::ServiceExt;
 use tracing_subscriber::layer::SubscriberExt;
 
 async fn memory_gateway(data_dir: &Path) -> anyhow::Result<Gateway> {
+    stravia_core::test_support::enable_shared_test_cache();
     Gateway::from_storage(
         GatewayConfig {
             data_dir: data_dir.to_path_buf(),
@@ -50,6 +51,7 @@ fn desktop_admin_router(gateway: Gateway, auth: AdminAuth) -> axum::Router {
 }
 
 async fn contents_fixture(directory: &Path) -> anyhow::Result<(Gateway, axum::Router, String)> {
+    stravia_core::test_support::enable_shared_test_cache();
     let gateway = Gateway::new(GatewayConfig {
         data_dir: directory.to_path_buf(),
         ..Default::default()
@@ -254,6 +256,7 @@ async fn observation_contents_accepts_the_id_cap_and_requires_admin() -> anyhow:
 #[tokio::test]
 async fn performance_export_requires_admin_and_clears_session_after_debug_is_disabled()
 -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
     assert!(stravia_core::performance::init_metrics());
     let directory = tempfile::tempdir()?;
     let gateway = Gateway::new(GatewayConfig {
@@ -1658,6 +1661,7 @@ async fn provider_model_routes_support_slash_ids_and_exact_decimal_costs() -> an
 
 #[tokio::test]
 async fn model_target_statuses_stay_behind_admin_auth() -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
     let data_dir = tempfile::tempdir()?;
     let gateway = Gateway::new(GatewayConfig {
         data_dir: data_dir.path().to_path_buf(),
@@ -2138,6 +2142,7 @@ async fn web_provider_kinds_and_factory_availability_http_flow() -> anyhow::Resu
 
 #[tokio::test]
 async fn web_provider_kinds_route_requires_admin_auth() -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
     let directory = tempfile::tempdir()?;
     let gateway = Gateway::new(GatewayConfig {
         data_dir: directory.path().to_owned(),
@@ -2748,6 +2753,7 @@ async fn catalog_logo() -> impl axum::response::IntoResponse {
 
 #[tokio::test]
 async fn catalog_parity_drives_dynamic_profiles_through_management_http() -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
     let catalog = FakeCatalog::start().await?;
     let data_dir = tempfile::tempdir()?;
     let gateway = Gateway::from_storage(
@@ -2927,6 +2933,7 @@ async fn catalog_parity_drives_dynamic_profiles_through_management_http() -> any
 
 #[tokio::test]
 async fn observation_contents_rejects_invalid_ids_with_stable_code() -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
     let directory = tempfile::tempdir()?;
     let gateway = Gateway::new(GatewayConfig {
         data_dir: directory.path().to_path_buf(),
@@ -2964,6 +2971,7 @@ async fn observation_contents_rejects_invalid_ids_with_stable_code() -> anyhow::
 
 #[tokio::test]
 async fn observation_sse_streams_close_promptly_on_request_shutdown() -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
     let directory = tempfile::tempdir()?;
     let gateway = Gateway::new(GatewayConfig {
         data_dir: directory.path().to_path_buf(),
@@ -3014,6 +3022,7 @@ async fn observation_sse_streams_close_promptly_on_request_shutdown() -> anyhow:
 #[tokio::test]
 async fn target_group_thinking_map_endpoints_update_shared_members_and_preserve_custom()
 -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
     let directory = tempfile::tempdir()?;
     let gateway = Gateway::new(GatewayConfig {
         data_dir: directory.path().to_path_buf(),

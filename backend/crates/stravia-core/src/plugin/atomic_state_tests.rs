@@ -1731,8 +1731,7 @@ async fn same_admission_checkpoint_scenario(storage: &DynStorage) -> anyhow::Res
 async fn sqlite_model_turn_cursor_reopen_and_fencing() -> anyhow::Result<()> {
     use crate::plugin::execution::AtomicConversationContext;
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let store = PluginStore::sqlite(pool.clone());
     let context = AtomicConversationContext {
         principal: "cursor-reopen".into(),
@@ -2028,8 +2027,7 @@ async fn memory_atomic_state_isolation_and_lifecycle() -> anyhow::Result<()> {
 #[tokio::test]
 async fn sqlite_atomic_state_isolation_and_lifecycle() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let storage: DynStorage = Arc::new(SqliteStorage::from_pool(pool));
     model_turn_cursor_scenario(&storage).await?;
     same_epoch_reset_invalidates_absent_cell_fence(&storage).await?;
@@ -2178,8 +2176,7 @@ async fn postgres_atomic_operations_do_not_serialize_on_unrelated_provider() -> 
 #[tokio::test]
 async fn sqlite_existing_fence_does_not_wait_for_writer() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let storage: DynStorage = Arc::new(SqliteStorage::from_pool(pool.clone()));
     install(&storage, "fence-vendor").await?;
     let provider = storage
@@ -2209,8 +2206,7 @@ async fn sqlite_existing_fence_does_not_wait_for_writer() -> anyhow::Result<()> 
 async fn sqlite_committed_install_and_uninstall_survive_journal_cleanup_failure()
 -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let storage: DynStorage = Arc::new(SqliteStorage::from_pool(pool.clone()));
     install(&storage, "cleanup-vendor").await?;
     let provider = storage
@@ -2281,8 +2277,7 @@ async fn sqlite_committed_install_and_uninstall_survive_journal_cleanup_failure(
 #[tokio::test]
 async fn sqlite_atomic_state_survives_reopen() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let storage: DynStorage = Arc::new(SqliteStorage::from_pool(pool.clone()));
     install(&storage, "test-vendor").await?;
     let provider = storage

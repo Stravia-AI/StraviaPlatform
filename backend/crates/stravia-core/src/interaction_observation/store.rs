@@ -4589,8 +4589,7 @@ mod tests {
     async fn confirmed_usage_aggregates_all_runs_without_foreign_interactions() -> anyhow::Result<()>
     {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let store = ObservationStore::Sqlite(
             pool,
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -4903,8 +4902,7 @@ mod tests {
     #[tokio::test]
     async fn confirmed_usage_survives_unknown_and_failed_attempts() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -4947,8 +4945,7 @@ mod tests {
     async fn durable_usage_revisions_replace_contributions_and_reclaim_work() -> anyhow::Result<()>
     {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -5126,8 +5123,7 @@ mod tests {
     #[tokio::test]
     async fn pending_tools_replacement_is_atomic_across_batches() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -5142,8 +5138,7 @@ mod tests {
     #[tokio::test]
     async fn turn_start_sequences_follow_producer_order() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -5221,11 +5216,7 @@ mod tests {
     #[tokio::test]
     async fn queued_observations_preserve_terminal_order_without_inflating_duration()
     -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -5280,11 +5271,7 @@ mod tests {
     #[tokio::test]
     async fn final_failure_survives_user_interruption_but_pure_cancellation_does_not()
     -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -5775,8 +5762,7 @@ mod tests {
     #[tokio::test]
     async fn sibling_tool_results_release_waiting_interaction() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         sibling_result_scenario(
             &ObservationStore::Sqlite(
                 pool.clone(),
@@ -5793,8 +5779,7 @@ mod tests {
     #[tokio::test]
     async fn foreign_interaction_result_does_not_release_waiting_leaf() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -5846,8 +5831,7 @@ mod tests {
     #[tokio::test]
     async fn resolved_tools_do_not_fabricate_final_completion() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         sibling_result_scenario(
             &ObservationStore::Sqlite(
                 pool.clone(),
@@ -5981,8 +5965,7 @@ mod tests {
     async fn resolved_results_and_connection_close_preserve_history_and_priority()
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         close_and_priority_scenario(&ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -5996,8 +5979,7 @@ mod tests {
     async fn idle_waiting_client_leaf_expires_but_active_and_resolved_do_not() -> anyhow::Result<()>
     {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -6290,8 +6272,7 @@ mod tests {
     #[tokio::test]
     async fn restart_reconciles_waiting_interactions() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         restart_reconciliation_scenario(&ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -6379,8 +6360,7 @@ mod tests {
     #[tokio::test]
     async fn content_batches_commit_in_order_and_rollback_together() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -6718,8 +6698,7 @@ mod tests {
     async fn filtered_events_and_interleaved_batches_share_one_sequence_order() -> anyhow::Result<()>
     {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -6775,8 +6754,7 @@ mod tests {
     #[tokio::test]
     async fn replay_lists_client_visible_content_across_model_turns() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -6825,8 +6803,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_tool_result_breaks_replay_baseline() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -6881,8 +6858,7 @@ mod tests {
     async fn tool_results_follow_call_boundaries_and_principal_lineage_after_restart()
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -7006,8 +6982,7 @@ mod tests {
     async fn event_batch_waits_for_concurrent_sqlite_commit_before_reading_cursor()
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -7068,8 +7043,7 @@ mod tests {
     #[tokio::test]
     async fn child_admission_waits_for_a_concurrent_sqlite_writer() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -7169,11 +7143,7 @@ mod tests {
 
     #[tokio::test]
     async fn continuation_admission_supersedes_waiting_parent_run() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -7234,11 +7204,7 @@ mod tests {
 
     #[tokio::test]
     async fn interrupt_sweep_marks_only_leaf_waits_interrupted() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
@@ -7299,11 +7265,7 @@ mod tests {
 
     #[tokio::test]
     async fn delayed_terminal_cleanup_preserves_last_request_activity() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),

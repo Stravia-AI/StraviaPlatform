@@ -158,6 +158,52 @@ pub async fn migrate_sqlite(pool: &SqlitePool, diagnostics: Option<&Path>) -> an
     run_sqlite_migrator(pool, &SQLITE_MIGRATOR, diagnostics).await
 }
 
+/// 生成 SQLite 模板缓存键：绑定迁移版本号、每条迁移校验和与前缀上限，
+/// 任何迁移改动都会自然失效旧模板。
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn sqlite_template_cache_key(max_version: Option<i64>) -> String {
+    use sha2::Sha256;
+    let mut hasher = Sha256::new();
+    hasher.update(b"sqlite-template-v1\0");
+    match max_version {
+        Some(limit) => {
+            hasher.update(b"prefix:");
+            hasher.update(limit.to_le_bytes());
+        }
+        None => hasher.update(b"full"),
+    }
+    for migration in SQLITE_MIGRATOR
+        .iter()
+        .filter(|migration| max_version.is_none_or(|limit| migration.version <= limit))
+    {
+        hasher.update(migration.version.to_le_bytes());
+        hasher.update((migration.checksum.len() as u64).to_le_bytes());
+        hasher.update(migration.checksum.as_ref());
+    }
+    stravia_runtime_contract::protocol::ir::canonical::hash_hex(&hasher.finalize().into())
+}
+
+/// 将 SQLite 数据库迁移到完整版本或指定版本前缀，仅供测试模板缓存构建使用。
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) async fn migrate_sqlite_through(
+    pool: &SqlitePool,
+    max_version: Option<i64>,
+) -> anyhow::Result<()> {
+    match max_version {
+        None => migrate_sqlite(pool, None).await,
+        Some(limit) => {
+            let prefix = Migrator::with_migrations(
+                SQLITE_MIGRATOR
+                    .iter()
+                    .filter(|migration| migration.version <= limit)
+                    .cloned()
+                    .collect(),
+            );
+            run_sqlite_migrator(pool, &prefix, None).await
+        }
+    }
+}
+
 /// Used by the isolated schema exporter with its runtime-resolved migration directory.
 /// 普通增量迁移保持外键约束；重建或未分类 SQL 保留迁移前后的全库审计。
 /// 已完整升级时只校验历史并保持外键开启，不执行历史转换。
@@ -899,17 +945,7 @@ mod tests {
 
     #[tokio::test]
     async fn sqlite_route_purpose_upgrade_preserves_search_binding_and_eligibility() {
-        let pool = sqlite_pool().await;
-        let prefix = Migrator::with_migrations(
-            SQLITE_MIGRATOR
-                .iter()
-                .filter(|m| m.version <= 56)
-                .cloned()
-                .collect(),
-        );
-        super::run_sqlite_migrator(&pool, &prefix, None)
-            .await
-            .unwrap();
+        let pool = sqlite_pool_through(56).await;
         sqlx::raw_sql(ROUTE_PURPOSE_FIXTURE)
             .execute(&pool)
             .await
@@ -988,17 +1024,7 @@ mod tests {
     #[tokio::test]
     async fn sqlite_route_purpose_failure_rolls_back_and_retries() {
         let directory = tempfile::tempdir().unwrap();
-        let pool = sqlite_file_pool(directory.path()).await;
-        let prefix = Migrator::with_migrations(
-            SQLITE_MIGRATOR
-                .iter()
-                .filter(|m| m.version <= 56)
-                .cloned()
-                .collect(),
-        );
-        super::run_sqlite_migrator(&pool, &prefix, None)
-            .await
-            .unwrap();
+        let pool = sqlite_file_pool_through(directory.path(), 56).await;
         sqlx::raw_sql(ROUTE_PURPOSE_FIXTURE)
             .execute(&pool)
             .await
@@ -1026,17 +1052,7 @@ mod tests {
 
     #[tokio::test]
     async fn sqlite_route_purpose_keeps_unresolved_binding() {
-        let pool = sqlite_pool().await;
-        let prefix = Migrator::with_migrations(
-            SQLITE_MIGRATOR
-                .iter()
-                .filter(|m| m.version <= 56)
-                .cloned()
-                .collect(),
-        );
-        super::run_sqlite_migrator(&pool, &prefix, None)
-            .await
-            .unwrap();
+        let pool = sqlite_pool_through(56).await;
         sqlx::raw_sql("INSERT INTO models(id,model_id,output_modality) VALUES ('r','public','image'); INSERT INTO settings(name,value) VALUES ('web_search_config','{\"enabled\":true,\"backend\":{\"kind\":\"external\",\"route_id\":\"missing-route\"}}');")
             .execute(&pool).await.unwrap();
         migrate_sqlite(&pool, None).await.unwrap();
@@ -1103,6 +1119,22 @@ mod tests {
             )
             .await
             .expect("file-backed SQLite pool")
+    }
+
+    async fn sqlite_pool_through(max_version: i64) -> sqlx::SqlitePool {
+        crate::test_support::migrated_sqlite_pool_through(max_version)
+            .await
+            .expect("cached prefix SQLite pool")
+    }
+
+    async fn sqlite_file_pool_through(
+        directory: &std::path::Path,
+        max_version: i64,
+    ) -> sqlx::SqlitePool {
+        crate::test_support::seed_sqlite_file_through(&directory.join("gateway.db"), max_version)
+            .await
+            .expect("cached prefix SQLite file");
+        sqlite_file_pool(directory).await
     }
 
     #[tokio::test]
@@ -1316,17 +1348,7 @@ mod tests {
     async fn sqlite_error_backfill_only_reads_payloads_until_its_completion_boundary() {
         for version in [26, 27] {
             let directory = tempfile::tempdir().unwrap();
-            let pool = sqlite_file_pool(directory.path()).await;
-            let prefix = Migrator::with_migrations(
-                SQLITE_MIGRATOR
-                    .iter()
-                    .filter(|migration| migration.version <= version)
-                    .cloned()
-                    .collect(),
-            );
-            super::run_sqlite_migrator(&pool, &prefix, None)
-                .await
-                .unwrap();
+            let pool = sqlite_file_pool_through(directory.path(), version).await;
             sqlx::raw_sql(
                 "INSERT INTO interaction_observations \
                  (id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,expires_at) \
@@ -1395,15 +1417,7 @@ mod tests {
 
     #[tokio::test]
     async fn sqlite_usage_backfill_recovers_interrupted_supported_upgrade() {
-        let pool = sqlite_pool().await;
-        let prefix = Migrator::with_migrations(
-            super::SQLITE_MIGRATOR
-                .iter()
-                .filter(|m| m.version <= 17)
-                .cloned()
-                .collect(),
-        );
-        prefix.run(pool.migration_pool()).await.unwrap();
+        let pool = sqlite_pool_through(17).await;
         sqlx::raw_sql("INSERT INTO interaction_observations(id,principal,api_key_id,api_key_name,root_id,root_run_id,first_route_id,status,started_at,last_active_at,expires_at) VALUES ('historical','owner','deleted-key','Old Key','historical','historical','deleted-model','completed',900000,900100,1);\nINSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,finished_at,expires_at) VALUES ('historical','historical','responses','deleted-model','completed',FALSE,900000,900100,900100,1);\nINSERT INTO model_turn_observations(id,run_id,interaction_id,route_id,model_display_name,api_key_id,api_key_name,status,started_at,finished_at,last_event_sequence) VALUES ('turn','historical','historical','deleted-model','Old Model','deleted-key','Old Key','completed',1800000,1800200,1);\nINSERT INTO target_attempt_observations(id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,duration_ms,input_tokens,output_tokens,cache_read_tokens,last_event_sequence) VALUES ('known','turn','historical','historical','target','deleted-provider','Old Provider','upstream','responses','completed',1800000,100,10,0,2,1), ('unknown','turn','historical','historical','target','deleted-provider','Old Provider','upstream','responses','completed',1800000,NULL,NULL,NULL,NULL,2);\nINSERT INTO rejected_request_observations(id,occurred_at,method,path,ingress_protocol,stage,code,status_code,debug_enabled,last_event_sequence,expires_at) VALUES ('rejected',900000,'POST','/v1/responses','responses','admission','invalid_request',400,FALSE,3,1);")
             .execute(&pool).await.unwrap();
         let mut interrupted = pool.begin().await.unwrap();
@@ -1594,8 +1608,9 @@ mod tests {
     // 命中详情按 tool_id 回溯同一主体更早的工具事件；0042 误删索引后该查询沿主键扫描整张事件表。
     #[tokio::test]
     async fn sqlite_principal_tool_event_lookup_is_served_by_an_index() {
-        let pool = sqlite_pool().await;
-        migrate_sqlite(&pool, None).await.unwrap();
+        let pool = crate::test_support::migrated_sqlite_pool_unleased()
+            .await
+            .unwrap();
 
         let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
             "EXPLAIN QUERY PLAN SELECT e.sequence,e.attrs FROM observation_events e JOIN interaction_observations i ON i.id=e.interaction_id WHERE e.kind IN ('platform_tool_finished') AND e.tool_id=? AND i.principal=? AND e.sequence<=? ORDER BY e.sequence DESC LIMIT 1",
@@ -1631,17 +1646,7 @@ mod tests {
     async fn sqlite_api_key_injections_migrate_all_combinations_and_enforce_contracts() {
         // 迁移失败会丢弃连接；文件库才能继续验证数据保全与修复后重试。
         let directory = tempfile::tempdir().unwrap();
-        let pool = sqlite_file_pool(directory.path()).await;
-        let prefix = Migrator::with_migrations(
-            SQLITE_MIGRATOR
-                .iter()
-                .filter(|m| m.version <= 48)
-                .cloned()
-                .collect(),
-        );
-        super::run_sqlite_migrator(&pool, &prefix, None)
-            .await
-            .unwrap();
+        let pool = sqlite_file_pool_through(directory.path(), 48).await;
         sqlx::raw_sql(
             "PRAGMA foreign_keys=OFF;
              INSERT INTO provider_models(provider_id,model_id,source_kind,presence,metadata_json)
@@ -1981,17 +1986,7 @@ mod tests {
         for days in [2, 7] {
             // 失败的迁移会丢弃连接；用文件库验证已提交批次在重连后仍然存在。
             let directory = tempfile::tempdir().unwrap();
-            let pool = sqlite_file_pool(directory.path()).await;
-            let prefix = Migrator::with_migrations(
-                SQLITE_MIGRATOR
-                    .iter()
-                    .filter(|m| m.version <= 52)
-                    .cloned()
-                    .collect(),
-            );
-            super::run_sqlite_migrator(&pool, &prefix, None)
-                .await
-                .unwrap();
+            let pool = sqlite_file_pool_through(directory.path(), 52).await;
             sqlite_credential_expiry_fixture(&pool, days).await;
             pool.close().await;
         }
@@ -2099,19 +2094,7 @@ mod tests {
     #[tokio::test]
     async fn sqlite_upgrade_0058_removes_local_seed_and_preserves_custom_providers() {
         let directory = tempfile::tempdir().unwrap();
-        let pool = sqlite_file_pool(directory.path()).await;
-        let prefix = |version| {
-            Migrator::with_migrations(
-                SQLITE_MIGRATOR
-                    .iter()
-                    .filter(|migration| migration.version <= version)
-                    .cloned()
-                    .collect(),
-            )
-        };
-        super::run_sqlite_migrator(&pool, &prefix(57), None)
-            .await
-            .unwrap();
+        let pool = sqlite_file_pool_through(directory.path(), 57).await;
         sqlx::query(
             "INSERT INTO web_providers (id, name, kind, api_key, use_proxy) VALUES ('existing-exa', 'Existing Exa', 'exa', 'secret-key', 1)",
         )
@@ -2299,17 +2282,7 @@ mod tests {
     #[tokio::test]
     async fn sqlite_index_only_upgrades_skip_full_foreign_key_audit() {
         let directory = tempfile::tempdir().unwrap();
-        let pool = sqlite_file_pool(directory.path()).await;
-        let prefix = Migrator::with_migrations(
-            SQLITE_MIGRATOR
-                .iter()
-                .filter(|migration| migration.version <= 42)
-                .cloned()
-                .collect(),
-        );
-        super::run_sqlite_migrator(&pool, &prefix, None)
-            .await
-            .unwrap();
+        let pool = sqlite_file_pool_through(directory.path(), 42).await;
         // 全库外键审计会拒绝这条既有孤儿行；在生产规模 HDD 库上它要扫描约半小时。
         sqlx::raw_sql(
             "PRAGMA foreign_keys=OFF;
@@ -2348,8 +2321,9 @@ mod tests {
 
     #[tokio::test]
     async fn sqlite_complete_history_skips_full_foreign_key_scan_and_keeps_enforcement() {
-        let pool = sqlite_pool().await;
-        migrate_sqlite(&pool, None).await.unwrap();
+        let pool = crate::test_support::migrated_sqlite_pool_unleased()
+            .await
+            .unwrap();
         // 全库扫描会拒绝这条既有外键违规；轻量启动必须保留数据且不执行该扫描。
         sqlx::query("PRAGMA foreign_keys=OFF")
             .execute(&pool)
@@ -2965,8 +2939,10 @@ mod tests {
             "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (999, 'unknown', 1, X'00', 0)",
         ] {
             let directory = tempfile::tempdir().unwrap();
+            crate::test_support::seed_sqlite_file_latest(&directory.path().join("gateway.db"))
+                .await
+                .unwrap();
             let pool = sqlite_file_pool(directory.path()).await;
-            migrate_sqlite(&pool, None).await.unwrap();
             sqlx::query("INSERT INTO providers (id, name, protocol, base_url, api_key) VALUES ('p', 'Provider', 'openai', 'https://example.invalid', '')")
                 .execute(&pool)
                 .await
@@ -3554,7 +3530,6 @@ mod tests {
     #[tokio::test]
     async fn sqlite_0059_simplifies_thinking_level_map_with_fk_on_and_idempotency() {
         let directory = tempfile::tempdir().unwrap();
-        let pool = sqlite_file_pool(directory.path()).await;
         let migration_59 = super::SQLITE_MIGRATOR
             .iter()
             .find(|migration| migration.version == 59)
@@ -3563,15 +3538,7 @@ mod tests {
             super::sqlite_migration_keeps_foreign_keys(migration_59),
             "0059 must keep SQLite PRAGMA foreign_keys = ON"
         );
-
-        let mut to_0058 = super::unlocked_runner(&super::SQLITE_MIGRATOR);
-        to_0058
-            .migrations
-            .to_mut()
-            .retain(|migration| migration.version <= 58);
-        super::run_sqlite_migrator(&pool, &to_0058, None)
-            .await
-            .expect("migrate through 0058");
+        let pool = sqlite_file_pool_through(directory.path(), 58).await;
 
         sqlx::query(
             "INSERT INTO providers (id, name, protocol, base_url, api_key) \
@@ -3862,10 +3829,7 @@ mod tests {
         };
         for (from, to) in [(45, 48), (52, 59), (57, 59)] {
             let directory = tempfile::tempdir().unwrap();
-            let pool = sqlite_file_pool(directory.path()).await;
-            super::run_sqlite_migrator(&pool, &prefix(from), None)
-                .await
-                .unwrap();
+            let pool = sqlite_file_pool_through(directory.path(), from).await;
             // 既有无关孤儿会被全库 PRAGMA foreign_key_check 拒绝；白名单增量升级必须跳过全库扫描。
             sqlx::raw_sql(
                 "PRAGMA foreign_keys=OFF;
@@ -3932,7 +3896,6 @@ mod tests {
     #[tokio::test]
     async fn sqlite_0061_adds_target_config_mode_preserves_divergence_and_fk_on() {
         let directory = tempfile::tempdir().unwrap();
-        let pool = sqlite_file_pool(directory.path()).await;
         let migration_61 = super::SQLITE_MIGRATOR
             .iter()
             .find(|migration| migration.version == 61)
@@ -3941,15 +3904,7 @@ mod tests {
             super::sqlite_migration_keeps_foreign_keys(migration_61),
             "0061 must keep SQLite PRAGMA foreign_keys = ON"
         );
-
-        let mut to_0060 = super::unlocked_runner(&super::SQLITE_MIGRATOR);
-        to_0060
-            .migrations
-            .to_mut()
-            .retain(|migration| migration.version <= 60);
-        super::run_sqlite_migrator(&pool, &to_0060, None)
-            .await
-            .expect("migrate through 0060");
+        let pool = sqlite_file_pool_through(directory.path(), 60).await;
 
         for pid in ["p1", "p2", "p3", "p4"] {
             sqlx::query(

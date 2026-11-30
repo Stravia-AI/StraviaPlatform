@@ -985,8 +985,7 @@ async fn memory_boundary_candidates_follow_checkpoint_lineage() -> anyhow::Resul
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_journal_persistence() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     // 完整日志场景的 future 在调试构建下超出默认测试线程栈；放到堆上执行。
     let result = Box::pin(scenario(Database::Sqlite(pool.clone()))).await;
     pool.close().await;

@@ -434,14 +434,9 @@ mod tests {
 
     #[tokio::test]
     async fn sqlite_registry_accepts_reordered_schema_without_rewriting_history() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
+        let pool = crate::test_support::migrated_sqlite_pool_unleased()
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("migrations");
         let spec = definition(1);
         let schema_json = serde_json::to_string(spec.output_schema.as_ref().unwrap()).unwrap();
         let legacy_json = serde_json::to_string(&spec).unwrap().replace(
@@ -504,12 +499,9 @@ mod tests {
     #[tokio::test]
     async fn sqlite_registry_preserves_config_and_rejects_rewritten_revision() {
         let data_dir = tempfile::tempdir().expect("temporary data directory");
-        let pool = crate::db::init_pool(data_dir.path())
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("SQLite migrations");
         let mut connection = pool.begin_write().await.expect("SQLite write transaction");
         sqlx::query(
             "INSERT INTO providers (id, name, protocol, base_url, api_key, auth_mode) \

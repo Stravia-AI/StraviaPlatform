@@ -171,12 +171,9 @@ mod tests {
     #[tokio::test]
     async fn preprocessing_preserves_source_order_and_reuses_derivatives() {
         let data_dir = tempfile::tempdir().expect("temporary data directory");
-        let pool = crate::db::init_pool(data_dir.path())
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("SQLite migrations");
         let artifacts = Arc::new(LocalArtifactStore::sqlite(
             pool.clone(),
             data_dir.path().join("artifacts"),
@@ -288,12 +285,9 @@ mod tests {
     #[tokio::test]
     async fn distinct_originals_may_share_one_jpeg_derivative() {
         let data_dir = tempfile::tempdir().expect("temporary data directory");
-        let pool = crate::db::init_pool(data_dir.path())
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("SQLite migrations");
         let artifacts = Arc::new(LocalArtifactStore::sqlite(
             pool.clone(),
             data_dir.path().join("artifacts"),
@@ -340,12 +334,9 @@ mod tests {
     #[tokio::test]
     async fn preprocessing_enforces_per_turn_source_and_derivative_bytes() {
         let data_dir = tempfile::tempdir().expect("temporary data directory");
-        let pool = crate::db::init_pool(data_dir.path())
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("SQLite migrations");
         let artifacts = Arc::new(LocalArtifactStore::sqlite(
             pool.clone(),
             data_dir.path().join("artifacts"),
@@ -458,12 +449,9 @@ mod tests {
     #[tokio::test]
     async fn office_documents_extract_to_prepared_documents() {
         let data_dir = tempfile::tempdir().expect("temporary data directory");
-        let pool = crate::db::init_pool(data_dir.path())
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("SQLite migrations");
         let artifacts = Arc::new(LocalArtifactStore::sqlite(
             pool.clone(),
             data_dir.path().join("artifacts"),

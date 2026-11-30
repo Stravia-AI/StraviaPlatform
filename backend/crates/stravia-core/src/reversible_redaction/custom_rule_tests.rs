@@ -115,8 +115,7 @@ async fn assert_store_contract(store: &SqlCustomRuleStore) {
 #[tokio::test]
 async fn sqlite_custom_rule_store_contract() {
     let directory = tempfile::tempdir().unwrap();
-    let pool = crate::db::init_pool(directory.path()).await.unwrap();
-    crate::migrations::migrate_sqlite(&pool, None)
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path())
         .await
         .unwrap();
     assert_store_contract(&SqlCustomRuleStore::sqlite(pool.clone())).await;

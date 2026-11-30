@@ -7,6 +7,7 @@ use stravia_core::storage::MemoryStorage;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 async fn memory_gateway(data_dir: &Path) -> anyhow::Result<Gateway> {
+    stravia_core::test_support::enable_shared_test_cache();
     Gateway::from_storage(
         stravia_core::config::GatewayConfig {
             data_dir: data_dir.to_path_buf(),

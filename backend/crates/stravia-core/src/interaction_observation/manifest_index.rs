@@ -506,12 +506,7 @@ mod tests {
     }
 
     async fn expire(index: &std::sync::Arc<DebugTraceIndex>, now: i64) -> Vec<String> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        crate::migrations::migrate_sqlite(&pool, None)
+        let pool = crate::test_support::migrated_sqlite_pool_unleased()
             .await
             .unwrap();
         sqlx::query("INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at) VALUES ('completed-owner','test','completed-owner','initial','route','failed',100,1000)")

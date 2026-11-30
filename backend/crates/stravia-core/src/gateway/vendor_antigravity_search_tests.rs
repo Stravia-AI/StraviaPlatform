@@ -38,8 +38,7 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
         }
     }).await?;
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let (_gateway_directory, gateway) = gateway_for_storage(
         &server,
         &["antigravity"],
