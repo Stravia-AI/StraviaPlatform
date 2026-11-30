@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 use std::collections::HashMap;
-use stravia_runtime_contract::protocol::ir::{
+use stravia_protocol_contract::protocol::ir::{
     AiError, AiErrorKind, AiItem, AiStreamDelta, ContentBlock, MessageContent, Role, ToolCall,
     Usage,
 };

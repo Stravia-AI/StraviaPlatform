@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use stravia_runtime_contract::protocol::ir::{
+use stravia_protocol_contract::protocol::ir::{
     AiRequest, AiResponse, ContentBlock, MessageContent, Role,
 };
 use stravia_vendor_sdk::{
@@ -606,7 +606,7 @@ impl Reservation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stravia_runtime_contract::protocol::ir::ToolCall;
+    use stravia_protocol_contract::protocol::ir::ToolCall;
 
     fn input(turn: &str, logical: &str) -> Input {
         Input {
@@ -775,7 +775,7 @@ mod tests {
     #[test]
     fn canonical_item_collects_each_result() {
         use stravia_protocol_codec::transform::ProtocolTransform;
-        use stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+        use stravia_protocol_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
         let protocol = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
         let mut request = ProtocolTransform::global()
             .bind(protocol, protocol)
@@ -816,7 +816,7 @@ mod tests {
     fn imported_and_prefix_rewritten_history_starts_clean_trajectory_without_fallback() {
         use serde_json::json;
         use stravia_protocol_codec::transform::ProtocolTransform;
-        use stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24;
+        use stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24;
 
         let request = ProtocolTransform::global()
             .bind(OPEN_RESPONSES_2026_04_24, OPEN_RESPONSES_2026_04_24)
@@ -1068,7 +1068,7 @@ mod tests {
 
     #[test]
     fn cold_start_multiturn_calibrates_step_and_conservative_flags() {
-        use stravia_runtime_contract::protocol::ir::{AiItem, MessageContent, Role};
+        use stravia_protocol_contract::protocol::ir::{AiItem, MessageContent, Role};
         let text_item = |role: Role, text: &str| AiItem {
             role,
             content: MessageContent::Text(std::sync::Arc::new(text.into())),

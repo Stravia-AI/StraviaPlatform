@@ -9,13 +9,17 @@ use serde_json::Value;
 use stravia_runtime_contract::protocol::{
     ids::Protocol,
     ir::{
-        self, AiRequest, CacheRetention, Continuation, Modality, NativeTool, ParameterReset,
-        ReasoningSummary, ResponseFormat, ServiceTier, ToolChoice, native_tool_to_anthropic,
-        native_tool_to_chat_web_search_options, native_tool_to_gemini, native_tool_to_responses,
+        self, AiRequest, AiResponse, AiStreamDelta, CacheRetention, Continuation, Modality,
+        NativeTool, ParameterReset, ReasoningSummary, ResponseFormat, ServiceTier, ToolChoice,
+        native_tool_to_anthropic, native_tool_to_chat_web_search_options, native_tool_to_gemini,
+        native_tool_to_responses,
     },
 };
 
-use crate::{bindings::stravia::vendor::types::CanonicalPayload, envelope::encode_payload};
+use stravia_vendor_sdk::{
+    CANONICAL_FORMAT_VERSION, PluginError, ProviderSnapshot, encode_payload,
+    wit::types::{self, CanonicalPayload},
+};
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -197,6 +201,47 @@ pub fn encode_request_payload(request: &AiRequest, target_protocol: &str) -> Can
     let family = Protocol::from_identifier(target_protocol)
         .or_else(|| request.meta.source_protocol.map(|source| source.protocol));
     encode_payload(&RequestView { request, family })
+}
+
+/// Host-side encoding of the pure `select-protocol` arguments with format-1 compatibility aliases.
+pub fn encode_protocol_selection(
+    provider: &ProviderSnapshot,
+    request: &AiRequest,
+) -> Result<(types::ProviderSnapshot, CanonicalPayload), PluginError> {
+    Ok((
+        provider.encode_for_host()?,
+        encode_request_payload(request, &provider.protocol),
+    ))
+}
+
+/// Serialize a host-decoded [`AiResponse`] projected for the loaded component's
+/// declared `canonical_format_version`. Rejects unsupported target format
+/// versions explicitly instead of emitting unprojected JSON.
+pub(crate) fn serialize_response_for_guest(
+    format_version: u32,
+    response: &AiResponse,
+) -> Result<Vec<u8>, String> {
+    if format_version != CANONICAL_FORMAT_VERSION {
+        return Err(format!(
+            "unsupported guest canonical format version {format_version}"
+        ));
+    }
+    serde_json::to_vec(response).map_err(|err| format!("failed to serialize AiResponse: {err}"))
+}
+
+/// Serialize a host-decoded [`AiStreamDelta`] projected for the loaded
+/// component's declared `canonical_format_version`. Rejects unsupported target
+/// format versions explicitly instead of emitting unprojected JSON.
+pub(crate) fn serialize_delta_for_guest(
+    format_version: u32,
+    delta: &AiStreamDelta,
+) -> Result<Vec<u8>, String> {
+    if format_version != CANONICAL_FORMAT_VERSION {
+        return Err(format!(
+            "unsupported guest canonical format version {format_version}"
+        ));
+    }
+    serde_json::to_vec(delta).map_err(|err| format!("failed to serialize AiStreamDelta: {err}"))
 }
 struct RequestView<'a> {
     request: &'a AiRequest,
@@ -1135,5 +1180,16 @@ mod tests {
             serde_json::to_value(&decoded.reasoning).unwrap(),
             serde_json::to_value(&request.reasoning).unwrap()
         );
+    }
+
+    #[test]
+    fn guest_projection_rejects_unsupported_canonical_format_version() {
+        let delta = AiStreamDelta::TextDelta("hi".into());
+        assert!(serialize_delta_for_guest(CANONICAL_FORMAT_VERSION, &delta).is_ok());
+        assert!(serialize_delta_for_guest(CANONICAL_FORMAT_VERSION + 1, &delta).is_err());
+
+        let response = AiResponse::new("resp-1", "gpt-5");
+        assert!(serialize_response_for_guest(CANONICAL_FORMAT_VERSION, &response).is_ok());
+        assert!(serialize_response_for_guest(CANONICAL_FORMAT_VERSION + 1, &response).is_err());
     }
 }

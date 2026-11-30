@@ -10,6 +10,7 @@ description = "Shared canonical and execution contracts for Stravia capability m
 workspace = true
 
 [dependencies]
+stravia-protocol-contract = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }

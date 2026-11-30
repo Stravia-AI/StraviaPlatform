@@ -78,14 +78,14 @@ use super::proto::{
 };
 use super::sanitize;
 use super::{CUSTOM_TOOL_META, ThinkingReplay};
-use stravia_runtime_contract::protocol::ir::AiItem;
-use stravia_runtime_contract::protocol::ir::AiRequest;
-use stravia_runtime_contract::protocol::ir::ContentBlock;
-use stravia_runtime_contract::protocol::ir::DocumentSource;
-use stravia_runtime_contract::protocol::ir::MediaSource;
-use stravia_runtime_contract::protocol::ir::MessageContent;
-use stravia_runtime_contract::protocol::ir::Role;
-use stravia_runtime_contract::protocol::ir::ServiceTier;
+use stravia_protocol_contract::protocol::ir::AiItem;
+use stravia_protocol_contract::protocol::ir::AiRequest;
+use stravia_protocol_contract::protocol::ir::ContentBlock;
+use stravia_protocol_contract::protocol::ir::DocumentSource;
+use stravia_protocol_contract::protocol::ir::MediaSource;
+use stravia_protocol_contract::protocol::ir::MessageContent;
+use stravia_protocol_contract::protocol::ir::Role;
+use stravia_protocol_contract::protocol::ir::ServiceTier;
 
 /// Connect-RPC method path on the Devin api-server host.
 pub const GET_CHAT_MESSAGE_PATH: &str = "/exa.api_server_pb.ApiServerService/GetChatMessage";
@@ -265,10 +265,10 @@ pub(crate) fn encode_prepared_request(
     }
     let mut choice = Vec::new();
     match req.tool_choice.as_ref() {
-        Some(stravia_runtime_contract::protocol::ir::ToolChoice::Auto) => {
+        Some(stravia_protocol_contract::protocol::ir::ToolChoice::Auto) => {
             write_string_field(&mut choice, 1, "auto");
         }
-        Some(stravia_runtime_contract::protocol::ir::ToolChoice::Named { name })
+        Some(stravia_protocol_contract::protocol::ir::ToolChoice::Named { name })
             if valid_tool_name(name) =>
         {
             write_string_field(&mut choice, 2, name);
@@ -1337,7 +1337,7 @@ fn append_result_text(text: &mut String, fragment: &str) {
 
 fn append_tool_result_content(
     content: &Value,
-    kind: Option<stravia_runtime_contract::protocol::ir::ToolResultContentKind>,
+    kind: Option<stravia_protocol_contract::protocol::ir::ToolResultContentKind>,
     text: &mut String,
     images: &mut Vec<Vec<u8>>,
 ) {
@@ -1345,7 +1345,7 @@ fn append_tool_result_content(
         append_result_text(text, fragment);
         return;
     }
-    if kind != Some(stravia_runtime_contract::protocol::ir::ToolResultContentKind::ContentBlocks) {
+    if kind != Some(stravia_protocol_contract::protocol::ir::ToolResultContentKind::ContentBlocks) {
         use std::fmt::Write as _;
         if !text.is_empty() {
             text.push('\n');
@@ -1822,8 +1822,8 @@ fn strip_schema_annotations(value: &Value, in_properties: bool) -> Value {
 mod tests {
     use super::*;
     use crate::codec::devin_connect::proto::{parse_fields, write_fixed32_field};
-    use stravia_runtime_contract::protocol::ir::ToolCall;
-    use stravia_runtime_contract::protocol::ir::ToolSpec;
+    use stravia_protocol_contract::protocol::ir::ToolCall;
+    use stravia_protocol_contract::protocol::ir::ToolSpec;
 
     fn text_item(role: Role, text: &str) -> AiItem {
         AiItem {
@@ -1948,7 +1948,7 @@ mod tests {
 
     fn responses_prompts(input: Value) -> Vec<Vec<ProtoField<'static>>> {
         let request = stravia_protocol_codec::registry::ProtocolRegistry::global()
-            .adapter(&stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24)
+            .adapter(&stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24)
             .unwrap()
             .decode_request(serde_json::json!({"model":"swe-2","input":input}))
             .unwrap();
@@ -2426,7 +2426,7 @@ mod tests {
     #[test]
     fn responses_foreign_ciphertext_is_replayed_without_mutating_readable_history() {
         let request = stravia_protocol_codec::registry::ProtocolRegistry::global()
-            .adapter(&stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24)
+            .adapter(&stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24)
             .unwrap()
             .decode_request(serde_json::json!({
                 "model":"swe-2",
@@ -2496,7 +2496,7 @@ mod tests {
 
     #[test]
     fn canonical_controls_encode_only_supported_native_fields() {
-        use stravia_runtime_contract::protocol::ir::{NativeToolKind, ToolChoice};
+        use stravia_protocol_contract::protocol::ir::{NativeToolKind, ToolChoice};
         let mut req = AiRequest::new("m", vec![text_item(Role::User, "hello")]);
         req.generation.temperature = Some(0.25);
         req.generation.top_p = Some(0.8);
@@ -2751,7 +2751,7 @@ mod tests {
                         {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}},
                         {"type": "video", "source": {"type": "url", "url": "https://example.test/clip.mp4"}}
                     ]),
-                    content_kind: Some(stravia_runtime_contract::protocol::ir::ToolResultContentKind::ContentBlocks),
+                    content_kind: Some(stravia_protocol_contract::protocol::ir::ToolResultContentKind::ContentBlocks),
                     is_error: Some(true),
                     cache_control: None,
                 }]),
@@ -3176,7 +3176,7 @@ mod tests {
         let mut images = Vec::new();
         append_tool_result_content(
             &content,
-            Some(stravia_runtime_contract::protocol::ir::ToolResultContentKind::ContentBlocks),
+            Some(stravia_protocol_contract::protocol::ir::ToolResultContentKind::ContentBlocks),
             &mut text,
             &mut images,
         );
@@ -3218,7 +3218,7 @@ mod tests {
             },
             ContentBlock::CompactionTrigger {},
             ContentBlock::Video {
-                source: stravia_runtime_contract::protocol::ir::MediaSource::Url(
+                source: stravia_protocol_contract::protocol::ir::MediaSource::Url(
                     "https://example.test/video.mp4".into(),
                 ),
                 media_type: Some("video/mp4".into()),
@@ -3255,7 +3255,7 @@ mod tests {
                 tool_use_id: "call-result".into(),
                 content: serde_json::json!([{"type":"input_audio","data":"aGk="}]),
                 content_kind: Some(
-                    stravia_runtime_contract::protocol::ir::ToolResultContentKind::ContentBlocks,
+                    stravia_protocol_contract::protocol::ir::ToolResultContentKind::ContentBlocks,
                 ),
                 is_error: None,
                 cache_control: None,

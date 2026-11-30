@@ -42,13 +42,12 @@ use serde_json::Value;
 use super::connect::{ConnectFrame, ConnectFrameReader};
 use super::proto::{ProtoField, parse_fields};
 use super::{CUSTOM_TOOL_META, ThinkingReplay};
-use stravia_protocol_codec::transform::BinaryWireStreamParser;
-use stravia_runtime_contract::protocol::ir::AiError;
-use stravia_runtime_contract::protocol::ir::AiErrorKind;
-use stravia_runtime_contract::protocol::ir::AiStreamDelta;
-use stravia_runtime_contract::protocol::ir::ToolCall;
-use stravia_runtime_contract::protocol::ir::Usage;
-use stravia_runtime_contract::protocol::ir::{AiItem, ContentBlock, MessageContent, Role};
+use stravia_protocol_contract::protocol::ir::AiError;
+use stravia_protocol_contract::protocol::ir::AiErrorKind;
+use stravia_protocol_contract::protocol::ir::AiStreamDelta;
+use stravia_protocol_contract::protocol::ir::ToolCall;
+use stravia_protocol_contract::protocol::ir::Usage;
+use stravia_protocol_contract::protocol::ir::{AiItem, ContentBlock, MessageContent, Role};
 
 fn clamp_tokens(value: u64) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
@@ -721,7 +720,7 @@ impl DevinConnectStreamParser {
             let mut item = AiItem::function_call(tool_call.clone());
             if call.custom {
                 item.meta = Some(
-                    stravia_runtime_contract::protocol::ir::AiItemMetadata::boxed(
+                    stravia_protocol_contract::protocol::ir::AiItemMetadata::boxed(
                         serde_json::json!({CUSTOM_TOOL_META: true}),
                     ),
                 );
@@ -762,16 +761,6 @@ impl DevinConnectStreamParser {
         deltas.push(AiStreamDelta::StreamError {
             error: AiError::new(kind, message).with_raw(parsed),
         });
-    }
-}
-
-impl BinaryWireStreamParser for DevinConnectStreamParser {
-    fn parse_binary_chunk(&mut self, raw: &[u8]) -> anyhow::Result<Vec<AiStreamDelta>> {
-        self.parse_chunk(raw)
-    }
-
-    fn finish(&mut self) -> anyhow::Result<Vec<AiStreamDelta>> {
-        self.finish()
     }
 }
 
@@ -1296,7 +1285,7 @@ mod tests {
             DevinClientPlatform, encode_get_chat_message_request_with_platform, session_shape,
         };
         use stravia_protocol_codec::accumulator::StreamResponseAccumulator;
-        use stravia_runtime_contract::protocol::ir::AiRequest;
+        use stravia_protocol_contract::protocol::ir::AiRequest;
 
         let mut accumulator = StreamResponseAccumulator::default();
         accumulator.apply_all(deltas);
@@ -1367,7 +1356,7 @@ mod tests {
     #[test]
     fn unsigned_thinking_survives_responses_tool_continuation_without_becoming_text() {
         let responses = stravia_protocol_codec::registry::ProtocolRegistry::global()
-            .adapter(&stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24)
+            .adapter(&stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24)
             .unwrap();
         let mut decoder = DevinConnectStreamParser::new();
         let mut encoder = responses.stream_encoder().unwrap();
@@ -1442,7 +1431,7 @@ mod tests {
     #[test]
     fn devin_semantics_responses_roundtrip_aggregates_response_fragments_and_parallel_calls() {
         let responses = stravia_protocol_codec::registry::ProtocolRegistry::global()
-            .adapter(&stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24)
+            .adapter(&stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24)
             .unwrap();
         let mut decoder = DevinConnectStreamParser::new();
         let mut encoder = responses.stream_encoder().unwrap();
@@ -1588,7 +1577,7 @@ mod tests {
                 .any(|f| f.number == 13 && f.scalar == 1)
         );
         use stravia_protocol_codec::registry::ProtocolRegistry;
-        use stravia_runtime_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01;
+        use stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01;
         let anthropic = ProtocolRegistry::global()
             .adapter(&ANTHROPIC_MESSAGES_2023_06_01)
             .unwrap();

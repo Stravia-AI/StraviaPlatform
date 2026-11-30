@@ -14,9 +14,8 @@ use crate::codec::devin_connect::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use stravia_protocol_codec::accumulator::StreamResponseAccumulator;
-use stravia_runtime_contract::protocol::ir::{AiErrorKind, AiStreamDelta};
-use stravia_vendor_common::common;
+use stravia_protocol_contract::protocol::ir::{AiErrorKind, AiStreamDelta};
+use stravia_vendor_common::{ResponseAccumulator, common};
 use stravia_vendor_sdk::{
     AuthCallback, AuthCallbackPort, AuthDescriptor, AuthFlow, AuthManualInput, AuthManualInputType,
     CANONICAL_FORMAT_VERSION, Capability, ChannelDescriptor, DataCompatibility, DiscoverResponse,
@@ -198,7 +197,7 @@ pub(crate) fn execute(
 fn infer(
     host: &GuestHost,
     provider: ProviderSnapshot,
-    mut request: stravia_runtime_contract::protocol::ir::AiRequest,
+    mut request: stravia_protocol_contract::protocol::ir::AiRequest,
 ) -> Result<OperationOutput, PluginError> {
     let token = session_token(&provider)?;
     let platform = client_platform(&provider)?;
@@ -225,18 +224,20 @@ fn infer(
         .filter(|selector| !selector.is_empty())
     {
         request.model = selector.to_string();
-        if let Some(stravia_runtime_contract::thinking::TargetThinkingControl::Effort { value }) =
+        if let Some(stravia_protocol_contract::thinking::TargetThinkingControl::Effort { value }) =
             &request.reasoning.target_control
         {
             request.model = selector::selector_with_level(&request.model, value);
         }
-    } else if let Some(stravia_runtime_contract::thinking::TargetThinkingControl::Effort {
+    } else if let Some(stravia_protocol_contract::thinking::TargetThinkingControl::Effort {
         value,
     }) = &request.reasoning.target_control
     {
         request.model = selector::selector_with_level(&request.model, value);
     }
-    stravia_protocol_codec::codec::tool_correlation::normalize_request_tool_results(&mut request);
+    stravia_vendor_common::ensure_native_platform();
+    stravia_vendor_sdk::codec::normalize_request_tool_results(&mut request)
+        .map_err(|err| err.into_request_plugin_error())?;
     request.stream.enabled = true;
 
     let affinity = provider
@@ -330,9 +331,11 @@ fn decode_inference(
     response: stravia_vendor_sdk::HttpResponse,
     protected_reasoning_untrusted: bool,
 ) -> Result<OperationOutput, PluginError> {
+    stravia_vendor_common::ensure_native_platform();
     let mut parser = crate::codec::devin_connect::DevinConnectStreamParser::new()
         .with_protected_reasoning_untrusted(protected_reasoning_untrusted);
-    let mut accumulator = StreamResponseAccumulator::default();
+    let mut accumulator = stravia_vendor_sdk::codec::open_accumulator()
+        .map_err(|err| err.into_response_plugin_error())?;
     let mut produced_output = false;
     while let Some(chunk) = response.read_body()? {
         let deltas = parser.parse_chunk(&chunk).map_err(|err| {
@@ -362,14 +365,16 @@ fn decode_inference(
         &mut produced_output,
         parser.protected_reasoning_rejected(),
     )?;
-    let complete = accumulator.into_ai_response();
+    let complete = accumulator
+        .finish()
+        .map_err(|err| err.into_response_plugin_error())?;
     host.emit_completed(&complete)?;
     Ok(OperationOutput::Infer(Box::new(complete)))
 }
 
 fn emit_deltas(
     host: &GuestHost,
-    accumulator: &mut StreamResponseAccumulator,
+    accumulator: &mut ResponseAccumulator,
     deltas: &[AiStreamDelta],
     produced_output: &mut bool,
     protected_reasoning_rejected: bool,
@@ -379,9 +384,18 @@ fn emit_deltas(
     if let Some(error) =
         uncommitted_stream_error(deltas, *produced_output, protected_reasoning_rejected)
     {
-        for delta in deltas.iter().filter(|delta| !is_terminal(delta)) {
+        let non_terminal: Vec<AiStreamDelta> = deltas
+            .iter()
+            .filter(|delta| !is_terminal(delta))
+            .cloned()
+            .collect();
+        for delta in &non_terminal {
             host.emit_delta(delta)?;
-            accumulator.apply(delta);
+        }
+        if !non_terminal.is_empty() {
+            accumulator
+                .push_deltas(&non_terminal)
+                .map_err(|err| err.into_response_plugin_error())?;
         }
         return Err(error);
     }
@@ -393,7 +407,11 @@ fn emit_deltas(
     for delta in deltas {
         host.emit_delta(delta)?;
         *produced_output |= is_model_output(delta);
-        accumulator.apply(delta);
+    }
+    if !deltas.is_empty() {
+        accumulator
+            .push_deltas(deltas)
+            .map_err(|err| err.into_response_plugin_error())?;
     }
     if let Some((kind, status)) = terminal {
         let failure = PluginError {
@@ -501,7 +519,7 @@ fn resolve_assignment(
     });
     if required && assignment.is_none() {
         return Err(common::model_error(
-            stravia_runtime_contract::protocol::ir::AiErrorKind::ServerError,
+            stravia_protocol_contract::protocol::ir::AiErrorKind::ServerError,
             format!("Devin AssignModel({router_uid}) returned an empty assignment"),
         ));
     }
@@ -997,7 +1015,7 @@ mod session_tests {
 
     #[test]
     fn errors_before_stream_output_return_without_committing_terminal_events() {
-        use stravia_runtime_contract::protocol::ir::AiError;
+        use stravia_protocol_contract::protocol::ir::AiError;
         for rejected in [false, true] {
             let deltas = [AiStreamDelta::StreamError {
                 error: AiError::new(AiErrorKind::InvalidRequest, "rejected"),
@@ -1065,7 +1083,7 @@ mod session_tests {
 
     fn wire_step(shape: &SessionShape) -> Option<u64> {
         use crate::codec::devin_connect::proto::parse_fields;
-        let request = stravia_runtime_contract::protocol::ir::AiRequest::new("swe-2", Vec::new());
+        let request = stravia_protocol_contract::protocol::ir::AiRequest::new("swe-2", Vec::new());
         let body = encode_prepared_request(
             &request,
             "test-credential",

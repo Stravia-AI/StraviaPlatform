@@ -7,38 +7,37 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, bail};
-use http::header::HeaderMap;
 use serde_json::{Map, Value, json};
 
-use stravia_protocol_codec::transform::{
-    BinaryWireStreamParser, ProtocolAdapter, TransformError, WireStreamDecoder, WireStreamEncoder,
-};
-use stravia_runtime_contract::protocol::ids::BEDROCK_CONVERSE_V1;
-use stravia_runtime_contract::protocol::ids::EndpointCapabilities;
-use stravia_runtime_contract::protocol::ids::ProtocolEndpoint;
-use stravia_runtime_contract::protocol::ids::StreamCaps;
-use stravia_runtime_contract::protocol::ids::VendorFieldPolicy;
-use stravia_runtime_contract::protocol::ir::AiError;
-use stravia_runtime_contract::protocol::ir::AiErrorKind;
-use stravia_runtime_contract::protocol::ir::AiItem;
-use stravia_runtime_contract::protocol::ir::AiRequest;
-use stravia_runtime_contract::protocol::ir::AiResponse;
-use stravia_runtime_contract::protocol::ir::AiStreamDelta;
-use stravia_runtime_contract::protocol::ir::ContentBlock;
-use stravia_runtime_contract::protocol::ir::DocumentSource;
-use stravia_runtime_contract::protocol::ir::MediaSource;
-use stravia_runtime_contract::protocol::ir::MessageContent;
-use stravia_runtime_contract::protocol::ir::ParameterReset;
-use stravia_runtime_contract::protocol::ir::ResponseFormat;
-use stravia_runtime_contract::protocol::ir::Role;
-use stravia_runtime_contract::protocol::ir::ServiceTier;
-use stravia_runtime_contract::protocol::ir::ToolCall;
-use stravia_runtime_contract::protocol::ir::ToolChoice;
-use stravia_runtime_contract::protocol::ir::ToolSpec;
-use stravia_runtime_contract::protocol::ir::Usage;
+use crate::codec::{PrivateAdapter, PrivateStreamDecoder};
+use stravia_protocol_contract::protocol::ids::BEDROCK_CONVERSE_V1;
+use stravia_protocol_contract::protocol::ids::EndpointCapabilities;
+use stravia_protocol_contract::protocol::ids::ProtocolEndpoint;
+use stravia_protocol_contract::protocol::ids::StreamCaps;
+use stravia_protocol_contract::protocol::ids::VendorFieldPolicy;
+use stravia_protocol_contract::protocol::ir::AiError;
+use stravia_protocol_contract::protocol::ir::AiErrorKind;
+use stravia_protocol_contract::protocol::ir::AiItem;
+use stravia_protocol_contract::protocol::ir::AiRequest;
+use stravia_protocol_contract::protocol::ir::AiResponse;
+use stravia_protocol_contract::protocol::ir::AiStreamDelta;
+use stravia_protocol_contract::protocol::ir::ContentBlock;
+use stravia_protocol_contract::protocol::ir::DocumentSource;
+use stravia_protocol_contract::protocol::ir::MediaSource;
+use stravia_protocol_contract::protocol::ir::MessageContent;
+#[cfg(test)]
+use stravia_protocol_contract::protocol::ir::ParameterReset;
+use stravia_protocol_contract::protocol::ir::ResponseFormat;
+use stravia_protocol_contract::protocol::ir::Role;
+use stravia_protocol_contract::protocol::ir::ServiceTier;
+use stravia_protocol_contract::protocol::ir::ToolCall;
+use stravia_protocol_contract::protocol::ir::ToolChoice;
+use stravia_protocol_contract::protocol::ir::ToolSpec;
+use stravia_protocol_contract::protocol::ir::Usage;
 
 pub struct BedrockConverseV1;
 
+#[cfg(test)]
 fn decode_output_config(request: &mut AiRequest, value: &Value) -> anyhow::Result<()> {
     let Some(format) = value.get("textFormat") else {
         return Ok(());
@@ -114,7 +113,7 @@ const CAPS: EndpointCapabilities = EndpointCapabilities {
     unknown_field_policy: VendorFieldPolicy::Drop,
 };
 
-impl ProtocolAdapter for BedrockConverseV1 {
+impl PrivateAdapter for BedrockConverseV1 {
     fn id(&self) -> ProtocolEndpoint {
         BEDROCK_CONVERSE_V1
     }
@@ -123,6 +122,7 @@ impl ProtocolAdapter for BedrockConverseV1 {
         &CAPS
     }
 
+    #[cfg(test)]
     fn decode_request(&self, body: Value) -> anyhow::Result<AiRequest> {
         let mut request = AiRequest::new(
             body.get("modelId")
@@ -173,7 +173,7 @@ impl ProtocolAdapter for BedrockConverseV1 {
                 .and_then(Value::as_str)
             {
                 request.reasoning.level =
-                    Some(stravia_runtime_contract::thinking::ThinkingLevel::from_wire(effort)?);
+                    Some(stravia_protocol_contract::thinking::ThinkingLevel::from_wire(effort)?);
             }
             if let Some(thinking) = native.get("thinking").filter(|value| !value.is_null()) {
                 let kind = thinking
@@ -192,19 +192,19 @@ impl ProtocolAdapter for BedrockConverseV1 {
                 match kind {
                     "disabled" => {
                         if let Some(level) = request.reasoning.level
-                            && level != stravia_runtime_contract::thinking::ThinkingLevel::Off
+                            && level != stravia_protocol_contract::thinking::ThinkingLevel::Off
                         {
                             bail!(
                                 "Bedrock thinking.type = \"disabled\" cannot be combined with non-off output_config.effort"
                             );
                         }
                         request.reasoning.level =
-                            Some(stravia_runtime_contract::thinking::ThinkingLevel::Off);
+                            Some(stravia_protocol_contract::thinking::ThinkingLevel::Off);
                     }
                     "adaptive" => {
                         if request.reasoning.level.is_none() {
                             request.reasoning.level =
-                                Some(stravia_runtime_contract::thinking::ThinkingLevel::High);
+                                Some(stravia_protocol_contract::thinking::ThinkingLevel::High);
                         }
                     }
                     _ => bail!("unsupported Bedrock thinking type"),
@@ -250,13 +250,17 @@ impl ProtocolAdapter for BedrockConverseV1 {
         Ok(request)
     }
 
-    fn encode_request(&self, mut request: AiRequest) -> anyhow::Result<(Value, HeaderMap)> {
-        use stravia_protocol_codec::codec::thinking::{
-            AnthropicModelProfile, AnthropicThinkingCapabilities, fit_budget_within_auto_limit,
-            static_budget_for_effort,
-        };
-        use stravia_runtime_contract::thinking::{
+    fn encode_request(
+        &self,
+        mut request: AiRequest,
+    ) -> anyhow::Result<(Value, Vec<(String, String)>)> {
+        use stravia_protocol_contract::thinking::{
             TargetThinkingControl, ThinkingLevel, effort_is_off,
+        };
+        use stravia_vendor_sdk::platform::{
+            AnthropicThinkingCapabilities, EvaluateAnthropicThinkingInput,
+            evaluate_anthropic_thinking, fit_budget_within_auto_limit, resolve_anthropic_effort,
+            static_budget_for_effort,
         };
 
         request.normalize_parameters();
@@ -277,14 +281,21 @@ impl ProtocolAdapter for BedrockConverseV1 {
                     Some(_) => (false, None, true),
                 },
             };
+        stravia_vendor_common::ensure_native_platform();
         let caps = AnthropicThinkingCapabilities::default();
-        let profile = AnthropicModelProfile::new(&request.model, &caps);
+        let profile = evaluate_anthropic_thinking(&EvaluateAnthropicThinkingInput {
+            model_id: request.model.clone(),
+            raw_capabilities: None,
+            declared_efforts: None,
+            capabilities_override: Some(caps.clone()),
+        })
+        .map_err(|err| anyhow::anyhow!(err.message))?;
         let thinking = claude && requested_thinking && !is_off;
         let strip_sampling = thinking
             || (claude
                 && requested_thinking
                 && is_off
-                && (profile.always_on() || profile.between_tools()));
+                && (profile.always_on || profile.between_tools));
         if strip_sampling {
             request.generation.temperature = None;
             request.generation.top_p = None;
@@ -364,7 +375,7 @@ impl ProtocolAdapter for BedrockConverseV1 {
                         ThinkingLevel::Max => "max",
                     })
                 });
-                let config = if profile.supports_adaptive() {
+                let config = if profile.supports_adaptive {
                     json!({"type": "adaptive"})
                 } else {
                     let mut budget = static_budget_for_effort(
@@ -383,15 +394,15 @@ impl ProtocolAdapter for BedrockConverseV1 {
                     json!({"type": "enabled", "budget_tokens": budget})
                 };
                 native.insert("thinking".into(), config);
-                if let Some(effort) =
-                    requested_effort.and_then(|value| profile.resolve_effort(value))
+                if let Some(effort) = requested_effort
+                    .and_then(|value| resolve_anthropic_effort(&request.model, &caps, value))
                 {
                     native.insert("output_config".into(), json!({"effort": effort}));
                 }
             } else if requested_thinking && is_off {
-                if profile.always_on() {
+                if profile.always_on {
                     native.insert("output_config".into(), json!({"effort": "low"}));
-                } else if profile.between_tools() {
+                } else if profile.between_tools {
                     native.insert("thinking".into(), json!({"type": "between_tools"}));
                 } else {
                     native.insert("thinking".into(), json!({"type": "disabled"}));
@@ -401,7 +412,7 @@ impl ProtocolAdapter for BedrockConverseV1 {
                 body.insert("additionalModelRequestFields".into(), Value::Object(native));
             }
         }
-        Ok((Value::Object(body), HeaderMap::new()))
+        Ok((Value::Object(body), Vec::new()))
     }
 
     fn request_path(&self, model: &str, stream: bool) -> String {
@@ -462,6 +473,7 @@ impl ProtocolAdapter for BedrockConverseV1 {
         Ok(response)
     }
 
+    #[cfg(test)]
     fn encode_response(&self, response: &AiResponse) -> Value {
         let mut content = Vec::new();
         for item in &response.items {
@@ -522,15 +534,8 @@ impl ProtocolAdapter for BedrockConverseV1 {
         })
     }
 
-    fn stream_decoder(&self) -> Result<WireStreamDecoder, TransformError> {
-        Ok(WireStreamDecoder::custom_binary(BedrockStreamParser::new()))
-    }
-
-    fn stream_encoder(&self) -> Result<WireStreamEncoder, TransformError> {
-        Err(TransformError::UnsupportedOperation {
-            endpoint: BEDROCK_CONVERSE_V1,
-            operation: "ingress stream encoding",
-        })
+    fn open_stream_decoder(&self) -> Result<PrivateStreamDecoder, stravia_vendor_sdk::PluginError> {
+        Ok(PrivateStreamDecoder::Bedrock(BedrockStreamParser::new()))
     }
 }
 
@@ -692,16 +697,6 @@ impl BedrockStreamParser {
             raw: payload.to_string(),
         });
         Ok(())
-    }
-}
-
-impl BinaryWireStreamParser for BedrockStreamParser {
-    fn parse_binary_chunk(&mut self, raw: &[u8]) -> anyhow::Result<Vec<AiStreamDelta>> {
-        self.parse_chunk(raw)
-    }
-
-    fn finish(&mut self) -> anyhow::Result<Vec<AiStreamDelta>> {
-        self.finish()
     }
 }
 
@@ -1039,9 +1034,9 @@ fn reasoning_plaintext(summary: &[String], content: &[String]) -> String {
 
 fn bedrock_tool_result_content(
     content: &Value,
-    kind: Option<stravia_runtime_contract::protocol::ir::ToolResultContentKind>,
+    kind: Option<stravia_protocol_contract::protocol::ir::ToolResultContentKind>,
 ) -> Vec<Value> {
-    use stravia_runtime_contract::protocol::ir::ToolResultContentKind;
+    use stravia_protocol_contract::protocol::ir::ToolResultContentKind;
     if kind != Some(ToolResultContentKind::ContentBlocks) {
         return vec![json!({"json": content})];
     }
@@ -1187,6 +1182,7 @@ fn encode_tool(tool: &ToolSpec) -> Value {
     }})
 }
 
+#[cfg(test)]
 fn decode_messages(body: &Value) -> anyhow::Result<Vec<AiItem>> {
     body.get("messages")
         .and_then(Value::as_array)
@@ -1216,17 +1212,18 @@ fn decode_messages(body: &Value) -> anyhow::Result<Vec<AiItem>> {
 
 fn append_cache_point(
     parts: &mut Vec<Value>,
-    cache: Option<&stravia_runtime_contract::protocol::ir::CacheControl>,
+    cache: Option<&stravia_protocol_contract::protocol::ir::CacheControl>,
 ) {
     if let Some(cache) = cache {
         let ttl = match cache.ttl {
-            stravia_runtime_contract::protocol::ir::CacheTtl::Ephemeral5m => "5m",
-            stravia_runtime_contract::protocol::ir::CacheTtl::Ephemeral1h => "1h",
+            stravia_protocol_contract::protocol::ir::CacheTtl::Ephemeral5m => "5m",
+            stravia_protocol_contract::protocol::ir::CacheTtl::Ephemeral1h => "1h",
         };
         parts.push(json!({"cachePoint": {"type": "default", "ttl": ttl}}));
     }
 }
 
+#[cfg(test)]
 fn decode_cached_blocks(value: &Value) -> anyhow::Result<Vec<ContentBlock>> {
     let mut blocks = Vec::new();
     for part in value
@@ -1249,16 +1246,17 @@ fn decode_cached_blocks(value: &Value) -> anyhow::Result<Vec<ContentBlock>> {
     Ok(blocks)
 }
 
+#[cfg(test)]
 fn decode_cache_point(
     point: &Value,
-) -> anyhow::Result<stravia_runtime_contract::protocol::ir::CacheControl> {
+) -> anyhow::Result<stravia_protocol_contract::protocol::ir::CacheControl> {
     anyhow::ensure!(
         point.get("type").and_then(Value::as_str) == Some("default"),
         "unsupported Bedrock cache point type"
     );
     Ok(match point.get("ttl").and_then(Value::as_str) {
-        None | Some("5m") => stravia_runtime_contract::protocol::ir::CacheControl::ephemeral(),
-        Some("1h") => stravia_runtime_contract::protocol::ir::CacheControl::ephemeral_1h(),
+        None | Some("5m") => stravia_protocol_contract::protocol::ir::CacheControl::ephemeral(),
+        Some("1h") => stravia_protocol_contract::protocol::ir::CacheControl::ephemeral_1h(),
         Some(_) => bail!("unsupported Bedrock cache point TTL"),
     })
 }
@@ -1282,7 +1280,7 @@ fn decode_content_block(block: &Value) -> anyhow::Result<ContentBlock> {
         return Ok(ContentBlock::ToolResult {
             tool_use_id: (required_string(result, "toolUseId")?).into(),
             content_kind: Some(
-                stravia_runtime_contract::protocol::ir::ToolResultContentKind::ContentBlocks,
+                stravia_protocol_contract::protocol::ir::ToolResultContentKind::ContentBlocks,
             ),
             content: result
                 .get("content")
@@ -1316,6 +1314,7 @@ fn decode_content_block(block: &Value) -> anyhow::Result<ContentBlock> {
     bail!("unsupported Bedrock content block")
 }
 
+#[cfg(test)]
 fn decode_tools(value: &Value) -> anyhow::Result<Vec<ToolSpec>> {
     let mut tools: Vec<ToolSpec> = Vec::new();
     for tool in value.as_array().context("Bedrock tools must be an array")? {
@@ -1341,6 +1340,7 @@ fn decode_tools(value: &Value) -> anyhow::Result<Vec<ToolSpec>> {
     Ok(tools)
 }
 
+#[cfg(test)]
 fn decode_tool_choice(value: &Value) -> anyhow::Result<ToolChoice> {
     if value.get("auto").is_some() {
         return Ok(ToolChoice::Auto);
@@ -1415,6 +1415,7 @@ fn required_usize(value: &Value, key: &str) -> anyhow::Result<usize> {
         .with_context(|| format!("missing unsigned integer `{key}`"))
 }
 
+#[cfg(test)]
 fn string_array(value: &Value) -> Option<Vec<String>> {
     value
         .as_array()?

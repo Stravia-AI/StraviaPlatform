@@ -1,2 +1,2 @@
-pub mod ids;
+pub use stravia_protocol_contract::protocol::ids;
 pub mod ir;

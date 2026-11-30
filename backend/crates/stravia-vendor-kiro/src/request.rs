@@ -1,5 +1,5 @@
 use serde_json::{Map, Value, json};
-use stravia_runtime_contract::protocol::ir::{
+use stravia_protocol_contract::protocol::ir::{
     AiRequest, ContentBlock, DocumentSource, MediaSource, MessageContent, Role,
     ToolResultContentKind,
 };
@@ -41,7 +41,7 @@ pub(super) fn encode(
                 || meta.opaque_value().is_some()
                 || meta.object_extensions().is_some_and(|fields| {
                     fields.keys().any(|key| {
-                        key != stravia_runtime_contract::protocol::ir::TOOL_RESULT_CONTENT_KIND_META
+                        key != stravia_protocol_contract::protocol::ir::TOOL_RESULT_CONTENT_KIND_META
                     })
                 }))
         {
@@ -273,7 +273,9 @@ fn additional_model_request_fields(
     request: &AiRequest,
     metadata: Option<&stravia_vendor_sdk::ModelMetadata>,
 ) -> Result<Option<Value>, PluginError> {
-    use stravia_runtime_contract::thinking::{TargetThinkingControl, ThinkingLevel, effort_is_off};
+    use stravia_protocol_contract::thinking::{
+        TargetThinkingControl, ThinkingLevel, effort_is_off,
+    };
     let reasoning = &request.reasoning;
     let requested = match &reasoning.target_control {
         Some(TargetThinkingControl::Hidden) => return Ok(None),
@@ -632,7 +634,7 @@ fn append_assistant_content(turn: &mut Turn, content: &MessageContent) -> Result
 mod tests {
     use super::*;
     use serde_json::json;
-    use stravia_runtime_contract::protocol::ir::ResponseFormat;
+    use stravia_protocol_contract::protocol::ir::ResponseFormat;
 
     fn encode(request: &AiRequest, model: &str, id: &str) -> Result<Value, PluginError> {
         super::encode(request, model, id, None, true)
@@ -932,7 +934,7 @@ mod tests {
 
     #[test]
     fn maps_only_declared_effort_to_catalog_field() {
-        use stravia_runtime_contract::thinking::{TargetThinkingControl, ThinkingLevel};
+        use stravia_protocol_contract::thinking::{TargetThinkingControl, ThinkingLevel};
         let mut req = request(json!([{"role":"user","content":"hello"}]));
         req.reasoning.level = Some(ThinkingLevel::Low);
         let mut meta = stravia_vendor_sdk::ModelMetadata::default();
@@ -977,7 +979,7 @@ mod tests {
 
     #[test]
     fn maps_thinking_toggle_and_pure_toggle_models() {
-        use stravia_runtime_contract::thinking::{TargetThinkingControl, ThinkingLevel};
+        use stravia_protocol_contract::thinking::{TargetThinkingControl, ThinkingLevel};
         let mut req = request(json!([{"role":"user","content":"hello"}]));
         let mut meta = stravia_vendor_sdk::ModelMetadata::default();
         meta.extensions

@@ -4,8 +4,7 @@ use stravia_vendor_common::connection_check as common_check;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
-use stravia_protocol_codec::registry::ProtocolRegistry;
-use stravia_runtime_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01;
+use stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01;
 use stravia_vendor_sdk::{
     Capability, ChannelDescriptor, ConfigField, ConfigFieldKind, ConfigGroup,
     ConfigValidationResponse, ConnectionCheckResponse, ConnectionCheckVerification,
@@ -123,13 +122,12 @@ pub(crate) fn execute(
 fn infer(
     host: &GuestHost,
     provider: ProviderSnapshot,
-    mut request: stravia_runtime_contract::protocol::ir::AiRequest,
+    mut request: stravia_protocol_contract::protocol::ir::AiRequest,
 ) -> Result<OperationOutput, PluginError> {
     let model = required_model(&provider)?;
     request.model = model.into();
-    let selected_protocol = ProtocolRegistry::global()
-        .resolve_alias(&provider.protocol)
-        .ok_or_else(|| unsupported("Anthropic provider protocol is not registered"))?;
+    let selected_protocol = common::endpoint(&provider.protocol)
+        .map_err(|_| unsupported("Anthropic provider protocol is not registered"))?;
     if selected_protocol != ANTHROPIC_MESSAGES_2023_06_01 {
         return Err(unsupported(
             "Anthropic requires the Anthropic Messages protocol",
@@ -138,7 +136,7 @@ fn infer(
     // Only the confirmed Anthropic API adapter adds this display default.
     // Messages-compatible vendors retain their natural return behavior.
     if request.reasoning.summary.is_none()
-        && request.reasoning.level != Some(stravia_runtime_contract::thinking::ThinkingLevel::Off)
+        && request.reasoning.level != Some(stravia_protocol_contract::thinking::ThinkingLevel::Off)
         && request
             .reasoning
             .target_control
@@ -146,10 +144,10 @@ fn infer(
             .is_some_and(|control| !control.is_hidden() && !control.is_off())
     {
         request.reasoning.summary =
-            Some(stravia_runtime_contract::protocol::ir::ReasoningSummary::Auto);
+            Some(stravia_protocol_contract::protocol::ir::ReasoningSummary::Auto);
     }
     let display = match request.reasoning.summary {
-        Some(stravia_runtime_contract::protocol::ir::ReasoningSummary::None) => Some("omitted"),
+        Some(stravia_protocol_contract::protocol::ir::ReasoningSummary::None) => Some("omitted"),
         Some(_) => Some("summarized"),
         None => None,
     };
@@ -170,7 +168,7 @@ fn infer(
     }
     let codec_headers = encoded.headers;
     let egress_path = encoded.path;
-    let mut headers = common::header_pairs(&codec_headers)?;
+    let mut headers = common::header_pairs(&codec_headers);
 
     set_header(&mut headers, "content-type", "application/json".into());
     set_header(
@@ -199,15 +197,13 @@ fn infer(
         "Anthropic inference",
         Some(crate::generic::classify_anthropic_error),
     )?;
-    common::decode_ai_response_with_error_classifier(
+    common::decode_inference_with_error_classifier(
         host,
         &ANTHROPIC_MESSAGES_2023_06_01.to_string(),
         response,
         common::HttpResponseMode::HeaderDetected,
         crate::generic::classify_anthropic_error,
     )
-    .map(Box::new)
-    .map(OperationOutput::Infer)
 }
 
 fn discover(
@@ -276,21 +272,23 @@ fn discover(
             if let Some(caps_obj) = entry.get("capabilities").filter(|value| value.is_object()) {
                 metadata.insert("anthropic_capabilities".into(), caps_obj.clone());
                 if !metadata.contains_key("reasoning_efforts") {
-                    let caps =
-                        stravia_protocol_codec::codec::thinking::AnthropicThinkingCapabilities::from_wire(
-                            caps_obj, None,
-                        );
-                    let profile =
-                        stravia_protocol_codec::codec::thinking::AnthropicModelProfile::new(
-                            id, &caps,
-                        );
-                    let efforts: Vec<Value> = profile
-                        .discovery_efforts()
-                        .into_iter()
-                        .map(Value::String)
-                        .collect();
-                    if !efforts.is_empty() {
-                        metadata.insert("reasoning_efforts".into(), Value::Array(efforts));
+                    stravia_vendor_common::ensure_native_platform();
+                    if let Ok(profile) = stravia_vendor_sdk::platform::evaluate_anthropic_thinking(
+                        &stravia_vendor_sdk::platform::EvaluateAnthropicThinkingInput {
+                            model_id: id.to_owned(),
+                            raw_capabilities: Some(caps_obj.clone()),
+                            declared_efforts: None,
+                            capabilities_override: None,
+                        },
+                    ) {
+                        let efforts: Vec<Value> = profile
+                            .discovery_efforts
+                            .into_iter()
+                            .map(Value::String)
+                            .collect();
+                        if !efforts.is_empty() {
+                            metadata.insert("reasoning_efforts".into(), Value::Array(efforts));
+                        }
                     }
                 }
             }
@@ -468,7 +466,7 @@ pub(super) fn invalid(message: impl Into<String>) -> PluginError {
 
 fn retryable(message: impl Into<String>) -> PluginError {
     common::model_error(
-        stravia_runtime_contract::protocol::ir::AiErrorKind::ServerError,
+        stravia_protocol_contract::protocol::ir::AiErrorKind::ServerError,
         message,
     )
 }

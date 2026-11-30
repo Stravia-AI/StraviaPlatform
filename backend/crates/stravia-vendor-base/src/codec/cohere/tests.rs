@@ -83,7 +83,11 @@ fn consumes_canonical_sampling_and_discards_unmapped_controls() {
     assert!(body.get("min_p").is_none());
     assert!(body.get("n").is_none());
     assert!(body.get("future_parameter").is_none());
-    let (google, _) = stravia_protocol_codec::codec::google::gemini::generate_content::GoogleGenerateContentV1Beta.encode_request(request).unwrap();
+    let (google, _) = stravia_protocol_codec::transform::ProtocolAdapter::encode_request(
+        &stravia_protocol_codec::codec::google::gemini::generate_content::GoogleGenerateContentV1Beta,
+        request,
+    )
+    .unwrap();
     assert_eq!(google["generationConfig"]["topK"], 0);
     assert!(google["generationConfig"].get("responseLogprobs").is_none());
     assert!(google.get("priority").is_none());

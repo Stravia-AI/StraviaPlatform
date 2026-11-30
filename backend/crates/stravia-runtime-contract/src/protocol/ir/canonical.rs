@@ -1885,4 +1885,21 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn ignored_legacy_controls_do_not_change_canonical_history_identity() {
+        let baseline = AiRequest::new("model", Vec::new());
+        let mut legacy = serde_json::to_value(&baseline).unwrap();
+        legacy["parameters"]["extensions"] = serde_json::json!({"openai-chat": {"unknown": true}});
+        legacy["meta"]["vendor"] = serde_json::json!({
+            "ingress": {"unknown": {"nested": true}},
+            "egress": {},
+            "passthrough_safe": {}
+        });
+        let ignored: AiRequest = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            history_request_controls_hash(&baseline),
+            history_request_controls_hash(&ignored),
+        );
+    }
 }

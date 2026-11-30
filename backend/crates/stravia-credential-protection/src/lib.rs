@@ -479,7 +479,10 @@ impl ReversibleRedaction {
                     }
                     Some(Ok(CanonicalEvent::Completed(mut response))) => {
                         let result = (|| {
-                            state.trace.observe_provider_response(&response)?;
+                            stravia_runtime_contract::redaction::observe_provider_response(
+                                &state.trace,
+                                &response,
+                            )?;
                             let deltas = state.restorer.finish(&state.mappings)?;
                             state
                                 .trace

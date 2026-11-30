@@ -9,10 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use stravia_protocol_codec::accumulator::StreamResponseAccumulator;
-use stravia_protocol_codec::transform::TextWireStreamParser;
-use stravia_runtime_contract::protocol::ir::{AiErrorKind, AiRequest, AiStreamDelta};
-use stravia_vendor_common::common;
+use stravia_protocol_contract::protocol::ir::{AiErrorKind, AiRequest, AiStreamDelta};
+use stravia_vendor_common::{ResponseAccumulator, common};
 #[cfg(target_arch = "wasm32")]
 use stravia_vendor_sdk::VendorGuest;
 use stravia_vendor_sdk::{
@@ -353,8 +351,10 @@ fn decode_inference(
     host: &GuestHost,
     response: stravia_vendor_sdk::HttpResponse,
 ) -> Result<OperationOutput, PluginError> {
+    stravia_vendor_common::ensure_native_platform();
     let mut parser = CommandCodeStreamParser::new();
-    let mut accumulator = StreamResponseAccumulator::default();
+    let mut accumulator = stravia_vendor_sdk::codec::open_accumulator()
+        .map_err(|err| err.into_response_plugin_error())?;
     let mut pending_utf8 = Vec::new();
     while let Some(chunk) = response.read_body()? {
         pending_utf8.extend_from_slice(&chunk);
@@ -366,10 +366,13 @@ fn decode_inference(
             "Command Code stream ended in the middle of a UTF-8 sequence",
         ));
     }
-    let deltas = TextWireStreamParser::finish(&mut parser)
+    let deltas = parser
+        .finish()
         .map_err(|err| model_error(format!("invalid Command Code stream: {err}")))?;
     emit_deltas(host, &mut accumulator, &deltas)?;
-    let complete = accumulator.into_ai_response();
+    let complete = accumulator
+        .finish()
+        .map_err(|err| err.into_response_plugin_error())?;
     host.emit_completed(&complete)?;
     Ok(OperationOutput::Infer(Box::new(complete)))
 }
@@ -380,7 +383,8 @@ fn decode_utf8_chunk(
 ) -> Result<Vec<AiStreamDelta>, PluginError> {
     match std::str::from_utf8(pending) {
         Ok(text) => {
-            let deltas = TextWireStreamParser::parse_text_chunk(parser, text)
+            let deltas = parser
+                .parse_chunk(text)
                 .map_err(|err| model_error(format!("invalid Command Code stream: {err}")))?;
             pending.clear();
             Ok(deltas)
@@ -390,12 +394,12 @@ fn decode_utf8_chunk(
             if valid_up_to == 0 {
                 return Ok(Vec::new());
             }
-            let deltas = TextWireStreamParser::parse_text_chunk(
-                parser,
-                std::str::from_utf8(&pending[..valid_up_to])
-                    .expect("bytes before valid_up_to are valid UTF-8"),
-            )
-            .map_err(|err| model_error(format!("invalid Command Code stream: {err}")))?;
+            let deltas = parser
+                .parse_chunk(
+                    std::str::from_utf8(&pending[..valid_up_to])
+                        .expect("bytes before valid_up_to are valid UTF-8"),
+                )
+                .map_err(|err| model_error(format!("invalid Command Code stream: {err}")))?;
             pending.drain(..valid_up_to);
             Ok(deltas)
         }
@@ -407,7 +411,7 @@ fn decode_utf8_chunk(
 
 fn emit_deltas(
     host: &GuestHost,
-    accumulator: &mut StreamResponseAccumulator,
+    accumulator: &mut ResponseAccumulator,
     deltas: &[AiStreamDelta],
 ) -> Result<(), PluginError> {
     let terminal = deltas.iter().find_map(|delta| match delta {
@@ -417,7 +421,11 @@ fn emit_deltas(
     });
     for delta in deltas {
         host.emit_delta(delta)?;
-        accumulator.apply(delta);
+    }
+    if !deltas.is_empty() {
+        accumulator
+            .push_deltas(deltas)
+            .map_err(|err| err.into_response_plugin_error())?;
     }
     if let Some((kind, status)) = terminal {
         let failure = PluginError {

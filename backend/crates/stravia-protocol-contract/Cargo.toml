@@ -1,0 +1,15 @@
+[package]
+name = "stravia-protocol-contract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Pure canonical AI protocol DTOs, identifiers, and thinking types shared across Stravia host and Wasm vendor plugins"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["arbitrary_precision"] }

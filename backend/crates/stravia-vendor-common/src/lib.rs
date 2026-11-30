@@ -1,4 +1,6 @@
-//! Shared request, response, error, URL, and thinking utilities for Stravia vendor guests.
+//! Thin guest-side wrappers forwarding protocol codec, streaming, error
+//! classification, URL, thinking, and shared vendor helper calls to the Stravia
+//! host via `stravia:codec@1.0.0` and `stravia:platform@1.0.0`.
 
 pub mod account;
 pub mod common;
@@ -10,6 +12,18 @@ pub mod thinking;
 pub use common::{
     decode_ai_response, decode_compaction, decode_compaction_preserving_upstream_errors,
     decode_inference, emit_deltas, encode_inference_request, endpoint, endpoint_url, header_pairs,
-    map_request_transform_error, map_response_transform_error, model_discovery_url, model_error,
-    plugin_error, unsupported, upstream_error,
+    model_discovery_url, model_error, plugin_error, unsupported, upstream_error,
 };
+pub use stravia_vendor_sdk::codec::{
+    EncodedRequest, EndpointCapabilitiesSpec, ResponseAccumulator, StreamDecoder,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub fn ensure_native_platform() {
+    stravia_vendor_platform::ensure_native_registered();
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+pub fn ensure_native_platform() {}

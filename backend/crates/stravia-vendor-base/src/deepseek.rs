@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use serde_json::{Value, json};
-use stravia_runtime_contract::protocol::ir::{AiErrorKind, ServerToolUsage, Usage};
+use stravia_protocol_contract::protocol::ir::{AiErrorKind, ServerToolUsage, Usage};
 use stravia_vendor_common::common;
 use stravia_vendor_sdk::{
     Capability, DiscoverResponse, DiscoveredModel, ErrorKind, GuestHost, PluginError,

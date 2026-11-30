@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use stravia_runtime_contract::protocol::{
+use stravia_protocol_contract::protocol::{
     ids::OPEN_RESPONSES_2026_04_24,
-    ir::{AiResponse, ServerToolUsage, Usage},
+    ir::{ServerToolUsage, Usage},
 };
 use stravia_vendor_sdk::{
     GuestHost, ProviderSnapshot, SearchRequest, SearchResponse, SearchSource, WsMessage,
@@ -732,10 +732,10 @@ impl BodyOperation {
 }
 
 pub(super) fn encode_tools(
-    request: &stravia_runtime_contract::protocol::ir::AiRequest,
+    request: &stravia_protocol_contract::protocol::ir::AiRequest,
     operation: BodyOperation,
 ) -> Vec<Value> {
-    use stravia_runtime_contract::protocol::ir::{NativeTool, native_tool_to_responses};
+    use stravia_protocol_contract::protocol::ir::{NativeTool, native_tool_to_responses};
     let functions = request.tools.as_deref().unwrap_or_default();
     let mut tools = Vec::with_capacity(functions.len() + request.parameters.native_tools.len());
     for tool in functions {
@@ -1389,7 +1389,7 @@ pub(super) fn infer_websocket(
     body: &Value,
     session: &NativeSession,
     preserve_upstream_errors: bool,
-) -> Result<AiResponse, stravia_vendor_sdk::PluginError> {
+) -> Result<stravia_vendor_sdk::OperationOutput, stravia_vendor_sdk::PluginError> {
     let mut headers = vec![
         ("Host".into(), String::new()),
         ("Connection".into(), "Upgrade".into()),
@@ -1562,8 +1562,8 @@ pub(super) fn infer_websocket(
         }
         Ok(())
     };
-    let response =
-        stravia_vendor_common::common::decode_ai_response_websocket_with_error_classifier(
+    let (output, response_id) =
+        stravia_vendor_common::common::decode_inference_websocket_with_error_classifier(
             host,
             &OPEN_RESPONSES_2026_04_24.to_string(),
             connection,
@@ -1578,11 +1578,11 @@ pub(super) fn infer_websocket(
             },
             Some(&mut observe_metadata),
         )?;
-    if !response.id.is_empty() {
-        let key = websocket_snapshot_key(provider, session, &response.id)?;
+    if let Some(response_id) = response_id.as_deref() {
+        let key = websocket_snapshot_key(provider, session, response_id)?;
         save_websocket_snapshot(key, snapshot, continuation_key.as_deref())?;
     }
-    Ok(response)
+    Ok(output)
 }
 
 pub(super) fn search(
@@ -1731,13 +1731,13 @@ pub(super) fn scan_responses_body(
         }
     }
     Err(stravia_vendor_common::common::model_error(
-        stravia_runtime_contract::protocol::ir::AiErrorKind::UnexpectedEof,
+        stravia_protocol_contract::protocol::ir::AiErrorKind::UnexpectedEof,
         "Codex stream ended without a terminal response",
     ))
 }
 
-fn response_failure_kind(payload: &Value) -> stravia_runtime_contract::protocol::ir::AiErrorKind {
-    use stravia_runtime_contract::protocol::ir::AiErrorKind;
+fn response_failure_kind(payload: &Value) -> stravia_protocol_contract::protocol::ir::AiErrorKind {
+    use stravia_protocol_contract::protocol::ir::AiErrorKind;
 
     let error = payload.get("error").unwrap_or(payload);
     let body = error.to_string().to_ascii_lowercase();
@@ -1950,7 +1950,7 @@ mod tests {
 
     #[test]
     fn canonical_native_choice_selects_search_but_not_unsupported_execution() {
-        use stravia_runtime_contract::protocol::ir::{
+        use stravia_protocol_contract::protocol::ir::{
             AiItem, AiRequest, MessageContent, NativeTool, NativeToolKind, Role, ToolChoice,
             WebSearchTool,
         };
@@ -2497,8 +2497,8 @@ mod tests {
 
     #[test]
     fn only_explicit_summary_requests_reach_upstream() {
-        use stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24;
-        use stravia_runtime_contract::protocol::ir::{
+        use stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24;
+        use stravia_protocol_contract::protocol::ir::{
             AiItem, AiRequest, MessageContent, ReasoningSummary, Role,
         };
 

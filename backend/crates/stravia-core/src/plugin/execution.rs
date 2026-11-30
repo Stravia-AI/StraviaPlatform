@@ -64,7 +64,7 @@ impl VendorRequest {
         let input = match self {
             Self::Infer(request) | Self::Compact(request) => {
                 let (provider, input) =
-                    stravia_vendor_sdk::guest::encode_protocol_selection(&provider, &request)?;
+                    stravia_vendor_runtime::encode_protocol_selection(&provider, &request)?;
                 return Ok((
                     operation.into(),
                     stravia_vendor_sdk::wit::types::OperationInput { provider, input },

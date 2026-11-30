@@ -10,8 +10,8 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24;
-use stravia_runtime_contract::protocol::ir::AiRequest;
+use stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24;
+use stravia_protocol_contract::protocol::ir::AiRequest;
 use stravia_vendor_common::{common, thinking};
 #[cfg(target_arch = "wasm32")]
 use stravia_vendor_sdk::VendorGuest;
@@ -125,7 +125,7 @@ pub fn descriptor() -> VendorDescriptor {
                 protocol: Some("open-responses".into()),
                 protocols: Vec::new(),
                 static_protocol: Some(stravia_vendor_sdk::StaticProtocol::Fixed(
-                    stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.to_string(),
+                    stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.to_string(),
                 )),
                 default_base_url: Some("https://cli-chat-proxy.grok.com/v1".into()),
                 default_models_source: None,
@@ -202,8 +202,8 @@ fn execute_inference(
         .collect();
     if matches!(
         request.tool_choice,
-        Some(stravia_runtime_contract::protocol::ir::ToolChoice::Native(kind))
-            if kind != stravia_runtime_contract::protocol::ir::NativeToolKind::WebSearch
+        Some(stravia_protocol_contract::protocol::ir::ToolChoice::Native(kind))
+            if kind != stravia_protocol_contract::protocol::ir::NativeToolKind::WebSearch
     ) {
         request.tool_choice = None;
     }
@@ -237,8 +237,8 @@ fn execute_inference(
     common::decode_inference(host, OPEN_RESPONSES_PROTOCOL, response)
 }
 
-fn project_native_tool(tool: stravia_runtime_contract::protocol::ir::NativeTool) -> Option<Value> {
-    let stravia_runtime_contract::protocol::ir::NativeTool::WebSearch(tool) = tool else {
+fn project_native_tool(tool: stravia_protocol_contract::protocol::ir::NativeTool) -> Option<Value> {
+    let stravia_protocol_contract::protocol::ir::NativeTool::WebSearch(tool) = tool else {
         return None;
     };
     let mut definition = serde_json::json!({"type": "web_search"});
@@ -1406,7 +1406,7 @@ mod tests {
 
     #[test]
     fn native_search_projects_domains_without_unsupported_controls() {
-        use stravia_runtime_contract::protocol::ir::{
+        use stravia_protocol_contract::protocol::ir::{
             CodeExecutionTool, NativeTool, WebSearchTool,
         };
         let tool = NativeTool::WebSearch(WebSearchTool {

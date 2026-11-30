@@ -438,7 +438,7 @@ fn grpc_status_error(status: u16) -> PluginError {
         16 => error(ErrorKind::Auth, "upstream authentication failed", None),
         4 => error(
             ErrorKind::upstream(
-                Some(stravia_runtime_contract::protocol::ir::AiErrorKind::Timeout),
+                Some(stravia_protocol_contract::protocol::ir::AiErrorKind::Timeout),
                 None,
             ),
             "upstream allowance request timed out",
@@ -446,7 +446,7 @@ fn grpc_status_error(status: u16) -> PluginError {
         ),
         13 => error(
             ErrorKind::upstream(
-                Some(stravia_runtime_contract::protocol::ir::AiErrorKind::ServerError),
+                Some(stravia_protocol_contract::protocol::ir::AiErrorKind::ServerError),
                 None,
             ),
             "upstream allowance request failed",
@@ -454,7 +454,7 @@ fn grpc_status_error(status: u16) -> PluginError {
         ),
         14 => error(
             ErrorKind::upstream(
-                Some(stravia_runtime_contract::protocol::ir::AiErrorKind::ServiceUnavailable),
+                Some(stravia_protocol_contract::protocol::ir::AiErrorKind::ServiceUnavailable),
                 None,
             ),
             "upstream allowance request failed",

@@ -489,7 +489,7 @@ mod tests {
         let high = selector::resolve(
             table,
             Some(
-                &stravia_runtime_contract::thinking::TargetThinkingControl::Effort {
+                &stravia_protocol_contract::thinking::TargetThinkingControl::Effort {
                     value: "high".into(),
                 },
             ),

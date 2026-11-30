@@ -1,6 +1,8 @@
 {
+  "stravia-codec@1.0.0/codec.wit": "76993754e9628e98f1c4fe6961149e820b5d23bb8f8f2f72c0e66a613b771cb3",
   "stravia-net@1.0.0/net.wit": "e1a11dd87523aae519c49850ffbabf1ae43258f48cc0021632db9020aa23dd5a",
   "stravia-net@1.1.0/net.wit": "c56b8992b4585a4fa8c2f16e9c69664b42b8ba2e37658cbf8cf2def8aec14b72",
+  "stravia-platform@1.0.0/platform.wit": "33902f89f7ce35ab1f6f409471406d7935e42bbe93711cf6aaa1c20b843988f5",
   "stravia-state@1.0.0/state.wit": "f02fc6f3c3ff0cc1532356582d4cc248e532bfc7d9396ff02ee20bf23dbef972",
   "stravia-state@1.1.0/state.wit": "2cfea514a624a44c21b237faddc999972a598b821e96fb06f271283589f0e629",
   "stravia-vendor@1.0.0/deps/stravia-net/net.wit": "e1a11dd87523aae519c49850ffbabf1ae43258f48cc0021632db9020aa23dd5a",

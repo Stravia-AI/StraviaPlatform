@@ -10,7 +10,6 @@ mod messages {
 }
 
 use serde_json::Value;
-use stravia_protocol_codec::accumulator::StreamResponseAccumulator;
 use stravia_vendor_common::common::plugin_error;
 use stravia_vendor_sdk::{
     AiRequest, AiStreamDelta, ConnectionCheckResponse, ConnectionCheckVerification, ErrorKind,
@@ -161,9 +160,10 @@ fn infer(
     let request = transport::rpc(provider, transport::Action::Generate, &body)?;
     host.emit_started()?;
     let response = transport::send(host, request)?;
+    stravia_vendor_common::ensure_native_platform();
     let mut parser = stream::KiroStream::new();
-    let mut output = StreamResponseAccumulator::default();
-    output.model = model.into();
+    let mut output = stravia_vendor_sdk::codec::open_accumulator()
+        .map_err(|err| err.into_response_plugin_error())?;
     let mut emit = |delta: AiStreamDelta| {
         host.emit_delta(&delta)?;
         if let AiStreamDelta::StreamError { error } = delta {
@@ -173,14 +173,21 @@ fn infer(
                 upstream_status: error.status_code,
             });
         }
-        output.apply(&delta);
+        output
+            .push_deltas(std::slice::from_ref(&delta))
+            .map_err(|err| err.into_response_plugin_error())?;
         Ok(())
     };
     while let Some(chunk) = response.read_body()? {
         parser.feed(&chunk, &mut emit)?;
     }
     parser.finish(&mut emit)?;
-    let complete = output.into_ai_response();
+    let mut complete = output
+        .finish()
+        .map_err(|err| err.into_response_plugin_error())?;
+    if complete.model.is_empty() {
+        complete.model = model.into();
+    }
     host.emit_completed(&complete)?;
     Ok(OperationOutput::Infer(Box::new(complete)))
 }

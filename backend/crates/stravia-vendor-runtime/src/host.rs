@@ -28,6 +28,12 @@ pub struct JournalEntryResource(pub Arc<dyn HostJournalEntry>);
 #[doc(hidden)]
 pub struct WebSocketResource(pub Arc<dyn HostWebSocket>);
 
+#[doc(hidden)]
+pub struct StreamDecoderResource(pub stravia_vendor_platform::codec::HostStreamDecoder);
+
+#[doc(hidden)]
+pub struct ResponseAccumulatorResource(pub stravia_vendor_platform::codec::HostResponseAccumulator);
+
 #[derive(Debug, Clone)]
 pub enum WebSocketMessage {
     Text(String),

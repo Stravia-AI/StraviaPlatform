@@ -13,18 +13,17 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 use serde_json::{Map, Value, json};
 
-use stravia_protocol_codec::transform::TextWireStreamParser;
-use stravia_runtime_contract::protocol::ir::AiItem;
-use stravia_runtime_contract::protocol::ir::AiRequest;
-use stravia_runtime_contract::protocol::ir::AiStreamDelta;
-use stravia_runtime_contract::protocol::ir::ContentBlock;
-use stravia_runtime_contract::protocol::ir::MediaSource;
-use stravia_runtime_contract::protocol::ir::MessageContent;
+use stravia_protocol_contract::protocol::ir::AiItem;
+use stravia_protocol_contract::protocol::ir::AiRequest;
+use stravia_protocol_contract::protocol::ir::AiStreamDelta;
+use stravia_protocol_contract::protocol::ir::ContentBlock;
+use stravia_protocol_contract::protocol::ir::MediaSource;
+use stravia_protocol_contract::protocol::ir::MessageContent;
 
-use stravia_runtime_contract::protocol::ir::Role;
-use stravia_runtime_contract::protocol::ir::ToolCall;
-use stravia_runtime_contract::protocol::ir::ToolSpec;
-use stravia_runtime_contract::protocol::ir::usage::Usage;
+use stravia_protocol_contract::protocol::ir::Role;
+use stravia_protocol_contract::protocol::ir::ToolCall;
+use stravia_protocol_contract::protocol::ir::ToolSpec;
+use stravia_protocol_contract::protocol::ir::usage::Usage;
 
 pub struct CommandCodeGenerateV1;
 
@@ -101,8 +100,8 @@ impl CommandCodeGenerateV1 {
         ]);
         insert_optional(&mut params, "temperature", request.generation.temperature);
         match request.reasoning.target_control {
-            Some(stravia_runtime_contract::thinking::TargetThinkingControl::Effort { value }) => {
-                let value = if stravia_runtime_contract::thinking::effort_is_off(&value) {
+            Some(stravia_protocol_contract::thinking::TargetThinkingControl::Effort { value }) => {
+                let value = if stravia_protocol_contract::thinking::effort_is_off(&value) {
                     "off".into()
                 } else {
                     value
@@ -111,7 +110,7 @@ impl CommandCodeGenerateV1 {
             }
             None => {
                 if let Some(effort) = request.reasoning.level.map(|level| {
-                    if level == stravia_runtime_contract::thinking::ThinkingLevel::Off {
+                    if level == stravia_protocol_contract::thinking::ThinkingLevel::Off {
                         "off"
                     } else {
                         level.as_str()
@@ -120,7 +119,7 @@ impl CommandCodeGenerateV1 {
                     params.insert("reasoning_effort".into(), Value::String(effort.into()));
                 }
             }
-            Some(stravia_runtime_contract::thinking::TargetThinkingControl::Hidden) => {}
+            Some(stravia_protocol_contract::thinking::TargetThinkingControl::Hidden) => {}
         }
         // command-code 1.82.1's shipped createModelClient emits no native
         // tool_choice or parallel_tool_calls controls.
@@ -410,7 +409,7 @@ fn encode_readable_block(
     images: bool,
     parts: &mut Vec<Value>,
 ) -> anyhow::Result<()> {
-    use stravia_runtime_contract::protocol::ir::{DocumentSource, ToolResultContentKind};
+    use stravia_protocol_contract::protocol::ir::{DocumentSource, ToolResultContentKind};
     match block {
         ContentBlock::Text { text, .. } => {
             parts.push(text_part("text", Arc::unwrap_or_clone(text)));
@@ -769,16 +768,6 @@ impl CommandCodeStreamParser {
             }),
         }
         Ok(())
-    }
-}
-
-impl TextWireStreamParser for CommandCodeStreamParser {
-    fn parse_text_chunk(&mut self, raw: &str) -> anyhow::Result<Vec<AiStreamDelta>> {
-        self.parse_chunk(raw)
-    }
-
-    fn finish(&mut self) -> anyhow::Result<Vec<AiStreamDelta>> {
-        self.finish()
     }
 }
 

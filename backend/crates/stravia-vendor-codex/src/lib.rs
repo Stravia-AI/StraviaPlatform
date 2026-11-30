@@ -11,8 +11,8 @@ mod messages {
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
-use stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24;
-use stravia_runtime_contract::protocol::ir::{AiRequest, ServiceTier};
+use stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24;
+use stravia_protocol_contract::protocol::ir::{AiRequest, ServiceTier};
 use stravia_vendor_common::{common, thinking};
 #[cfg(target_arch = "wasm32")]
 use stravia_vendor_sdk::VendorGuest;
@@ -101,7 +101,7 @@ pub fn descriptor() -> VendorDescriptor {
                 protocol: Some("open-responses".into()),
                 protocols: Vec::new(),
                 static_protocol: Some(stravia_vendor_sdk::StaticProtocol::Fixed(
-                    stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.to_string(),
+                    stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.to_string(),
                 )),
                 default_base_url: Some("https://chatgpt.com/backend-api/codex".into()),
                 default_models_source: None,
@@ -278,14 +278,15 @@ fn infer(
     if operation == Operation::Compact {
         // V2 使用同一份 typed IR：缺省摘要指令是实时 base instructions，
         // 触发器位于 input 末尾；不发送 V1 context_management 控制。
-        stravia_protocol_codec::codec::compaction::prepare_responses_compaction_request(
-            &mut request,
-        );
+        stravia_vendor_common::ensure_native_platform();
+        stravia_vendor_sdk::codec::prepare_responses_compaction_request(&mut request)
+            .map_err(|err| err.into_request_plugin_error())?;
     }
 
     let protocol = OPEN_RESPONSES_2026_04_24;
+    stravia_vendor_common::ensure_native_platform();
     let preserve_upstream_errors = operation == Operation::Infer
-        && stravia_protocol_codec::codec::compaction::native_compaction_requested(&request);
+        && stravia_vendor_sdk::codec::native_compaction_requested(&request);
     let websocket = operation == Operation::Infer
         && provider.transport_preference() != TransportPreference::HttpOnly
         && codex::websocket_available(&provider);
@@ -319,9 +320,7 @@ fn infer(
             &attempt.body,
             &session,
             preserve_upstream_errors,
-        )
-        .map(Box::new)
-        .map(OperationOutput::Infer);
+        );
     }
     let Attempt { body, egress_path } = attempt;
     let path = strip_v1_prefix(&egress_path).to_owned();
@@ -350,8 +349,8 @@ fn infer(
             } else {
                 common::HttpResponseMode::HeaderDetected
             };
-            let decoded = if preserve_upstream_errors {
-                common::decode_ai_response_preserving_upstream_errors(
+            if preserve_upstream_errors {
+                common::decode_inference_preserving_upstream_errors(
                     host,
                     &protocol.to_string(),
                     response,
@@ -360,15 +359,14 @@ fn infer(
                 )
             } else {
                 ensure_success(&response, "Codex inference")?;
-                common::decode_ai_response_with_error_classifier(
+                common::decode_inference_with_error_classifier(
                     host,
                     &protocol.to_string(),
                     response,
                     response_mode,
                     classify_responses_stream_error,
                 )
-            };
-            decoded.map(Box::new).map(OperationOutput::Infer)
+            }
         }
         Operation::Compact => {
             common::preserve_compaction_upstream_errors(host, response, compaction::decode)
@@ -408,16 +406,15 @@ fn prepare_attempt(
     provider: &ProviderSnapshot,
 ) -> Result<Attempt, PluginError> {
     session.summary_auto_requested = request.reasoning.summary
-        == Some(stravia_runtime_contract::protocol::ir::ReasoningSummary::Auto);
+        == Some(stravia_protocol_contract::protocol::ir::ReasoningSummary::Auto);
     let native_tools = codex::encode_tools(&request, codex::BodyOperation::Http);
     // 原生工具只编码一次；通用 codec 仍负责历史与统一控制的协议投影。
     request.tools = None;
     request.parameters.native_tools.clear();
     let encoded = if session.uses_lite_history() {
-        let (encoded, gaps) =
-            stravia_protocol_codec::codec::open_responses::adapter::OpenResponses20260424
-                .encode_request_with_input_gaps(request)
-                .map_err(common::map_request_transform_error)?;
+        stravia_vendor_common::ensure_native_platform();
+        let (encoded, gaps) = stravia_vendor_sdk::codec::encode_open_responses_with_gaps(&request)
+            .map_err(|err| err.into_request_plugin_error())?;
         session.history_boundaries = lite_history::project_boundaries(provider, session, &gaps)?;
         encoded
     } else {
@@ -745,9 +742,8 @@ pub(crate) fn configured_websocket_url(provider: &ProviderSnapshot) -> Option<&s
 }
 
 pub(crate) fn require_codex_protocol(provider: &ProviderSnapshot) -> Result<(), PluginError> {
-    let protocol = stravia_protocol_codec::registry::ProtocolRegistry::global()
-        .resolve_alias(&provider.protocol)
-        .ok_or_else(|| unsupported("Codex provider protocol is not registered"))?;
+    let protocol = common::endpoint(&provider.protocol)
+        .map_err(|_| unsupported("Codex provider protocol is not registered"))?;
     if protocol != OPEN_RESPONSES_2026_04_24 {
         return Err(unsupported("Codex requires the Open Responses protocol"));
     }
@@ -893,7 +889,7 @@ pub(crate) fn auth_error(message: impl Into<String>) -> PluginError {
 
 pub(crate) fn retryable(message: impl Into<String>) -> PluginError {
     common::model_error(
-        stravia_runtime_contract::protocol::ir::AiErrorKind::ServerError,
+        stravia_protocol_contract::protocol::ir::AiErrorKind::ServerError,
         message,
     )
 }
@@ -964,10 +960,10 @@ mod tests {
         )]));
         request.parameters.cache.key = Some("canonical-final-smoke".into());
         request.parameters.cache.retention =
-            Some(stravia_runtime_contract::protocol::ir::CacheRetention::Extended);
+            Some(stravia_protocol_contract::protocol::ir::CacheRetention::Extended);
         request.parameters.generate = Some(false);
         request.parameters.continuation = Some(
-            stravia_runtime_contract::protocol::ir::Continuation::PreviousResponse(
+            stravia_protocol_contract::protocol::ir::Continuation::PreviousResponse(
                 "resp_previous".into(),
             ),
         );
@@ -1010,7 +1006,7 @@ mod tests {
 
     #[test]
     fn v2_compaction_request_uses_live_instructions_and_typed_trigger() {
-        use stravia_runtime_contract::protocol::ir::CompactionControl;
+        use stravia_protocol_contract::protocol::ir::CompactionControl;
 
         let mut explicit = AiRequest::new("gpt-6-astra", Vec::new());
         explicit.instructions = Some("summary rules".into());

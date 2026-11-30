@@ -3,29 +3,27 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, bail};
-use http::header::HeaderMap;
 use serde_json::{Map, Value, json};
 
-use stravia_protocol_codec::transform::{
-    ProtocolAdapter, TextWireStreamParser, TransformError, WireStreamDecoder, WireStreamEncoder,
-};
-use stravia_runtime_contract::protocol::ids::COHERE_CHAT_V2;
-use stravia_runtime_contract::protocol::ids::EndpointCapabilities;
-use stravia_runtime_contract::protocol::ids::ProtocolEndpoint;
-use stravia_runtime_contract::protocol::ir::AiItem;
-use stravia_runtime_contract::protocol::ir::AiRequest;
-use stravia_runtime_contract::protocol::ir::AiResponse;
-use stravia_runtime_contract::protocol::ir::AiStreamDelta;
-use stravia_runtime_contract::protocol::ir::ContentBlock;
-use stravia_runtime_contract::protocol::ir::DocumentSource;
-use stravia_runtime_contract::protocol::ir::MediaSource;
-use stravia_runtime_contract::protocol::ir::MessageContent;
-use stravia_runtime_contract::protocol::ir::ParameterReset;
-use stravia_runtime_contract::protocol::ir::ResponseFormat;
-use stravia_runtime_contract::protocol::ir::Role;
-use stravia_runtime_contract::protocol::ir::ToolCall;
-use stravia_runtime_contract::protocol::ir::ToolChoice;
-use stravia_runtime_contract::protocol::ir::Usage;
+use crate::codec::{PrivateAdapter, PrivateStreamDecoder};
+use stravia_protocol_contract::protocol::ids::COHERE_CHAT_V2;
+use stravia_protocol_contract::protocol::ids::EndpointCapabilities;
+use stravia_protocol_contract::protocol::ids::ProtocolEndpoint;
+use stravia_protocol_contract::protocol::ir::AiItem;
+use stravia_protocol_contract::protocol::ir::AiRequest;
+use stravia_protocol_contract::protocol::ir::AiResponse;
+use stravia_protocol_contract::protocol::ir::AiStreamDelta;
+use stravia_protocol_contract::protocol::ir::ContentBlock;
+use stravia_protocol_contract::protocol::ir::DocumentSource;
+use stravia_protocol_contract::protocol::ir::MediaSource;
+use stravia_protocol_contract::protocol::ir::MessageContent;
+#[cfg(test)]
+use stravia_protocol_contract::protocol::ir::ParameterReset;
+use stravia_protocol_contract::protocol::ir::ResponseFormat;
+use stravia_protocol_contract::protocol::ir::Role;
+use stravia_protocol_contract::protocol::ir::ToolCall;
+use stravia_protocol_contract::protocol::ir::ToolChoice;
+use stravia_protocol_contract::protocol::ir::Usage;
 
 pub struct CohereChatV2;
 
@@ -41,15 +39,15 @@ const CAPS: EndpointCapabilities = EndpointCapabilities {
     parallel_tool_calls: false,
     extended_reasoning: true,
     deterministic_seed: true,
-    stream: stravia_runtime_contract::protocol::ids::StreamCaps {
+    stream: stravia_protocol_contract::protocol::ids::StreamCaps {
         server_sent_events: true,
         usage_in_stream: true,
         requires_stream_flag: true,
     },
-    unknown_field_policy: stravia_runtime_contract::protocol::ids::VendorFieldPolicy::Drop,
+    unknown_field_policy: stravia_protocol_contract::protocol::ids::VendorFieldPolicy::Drop,
 };
 
-impl ProtocolAdapter for CohereChatV2 {
+impl PrivateAdapter for CohereChatV2 {
     fn id(&self) -> ProtocolEndpoint {
         COHERE_CHAT_V2
     }
@@ -58,6 +56,7 @@ impl ProtocolAdapter for CohereChatV2 {
         &CAPS
     }
 
+    #[cfg(test)]
     fn decode_request(&self, body: Value) -> anyhow::Result<AiRequest> {
         let model = required_string(&body, "model")?;
         let mut request = AiRequest::new(model, decode_messages(&body)?);
@@ -110,9 +109,9 @@ impl ProtocolAdapter for CohereChatV2 {
                 _ => bail!("unsupported Cohere thinking type"),
             };
             request.reasoning.level = Some(if enabled {
-                stravia_runtime_contract::thinking::ThinkingLevel::High
+                stravia_protocol_contract::thinking::ThinkingLevel::High
             } else {
-                stravia_runtime_contract::thinking::ThinkingLevel::Off
+                stravia_protocol_contract::thinking::ThinkingLevel::Off
             });
         }
         request.generation.stop = body.get("stop_sequences").and_then(string_array);
@@ -153,7 +152,10 @@ impl ProtocolAdapter for CohereChatV2 {
         Ok(request)
     }
 
-    fn encode_request(&self, mut request: AiRequest) -> anyhow::Result<(Value, HeaderMap)> {
+    fn encode_request(
+        &self,
+        mut request: AiRequest,
+    ) -> anyhow::Result<(Value, Vec<(String, String)>)> {
         request.normalize_parameters();
         let mut body = Map::new();
         body.insert("model".into(), Value::String(request.model.clone()));
@@ -190,12 +192,13 @@ impl ProtocolAdapter for CohereChatV2 {
             );
         }
         match request.reasoning.target_control.as_ref() {
-            Some(stravia_runtime_contract::thinking::TargetThinkingControl::Hidden) => {}
-            Some(stravia_runtime_contract::thinking::TargetThinkingControl::Effort { value }) => {
-                if stravia_runtime_contract::thinking::effort_is_off(value) {
+            Some(stravia_protocol_contract::thinking::TargetThinkingControl::Hidden) => {}
+            Some(stravia_protocol_contract::thinking::TargetThinkingControl::Effort { value }) => {
+                if stravia_protocol_contract::thinking::effort_is_off(value) {
                     body.insert("thinking".into(), json!({"type": "disabled"}));
                 } else {
-                    let budget = stravia_protocol_codec::codec::thinking::static_budget_for_effort(
+                    stravia_vendor_common::ensure_native_platform();
+                    let budget = stravia_vendor_sdk::platform::static_budget_for_effort(
                         Some(value.as_str()),
                         request.reasoning.level,
                     );
@@ -207,14 +210,13 @@ impl ProtocolAdapter for CohereChatV2 {
             }
             None => match request.reasoning.level {
                 None => {}
-                Some(stravia_runtime_contract::thinking::ThinkingLevel::Off) => {
+                Some(stravia_protocol_contract::thinking::ThinkingLevel::Off) => {
                     body.insert("thinking".into(), json!({"type": "disabled"}));
                 }
                 Some(level) => {
-                    let budget = stravia_protocol_codec::codec::thinking::static_budget_for_effort(
-                        None,
-                        Some(level),
-                    );
+                    stravia_vendor_common::ensure_native_platform();
+                    let budget =
+                        stravia_vendor_sdk::platform::static_budget_for_effort(None, Some(level));
                     body.insert(
                         "thinking".into(),
                         json!({"type": "enabled", "token_budget": budget}),
@@ -264,7 +266,7 @@ impl ProtocolAdapter for CohereChatV2 {
             body.insert("tools".into(), Value::Array(tools));
         }
 
-        Ok((Value::Object(body), HeaderMap::new()))
+        Ok((Value::Object(body), Vec::new()))
     }
 
     fn request_path(&self, _model: &str, _stream: bool) -> String {
@@ -319,6 +321,7 @@ impl ProtocolAdapter for CohereChatV2 {
         Ok(response)
     }
 
+    #[cfg(test)]
     fn encode_response(&self, response: &AiResponse) -> Value {
         let mut content = Vec::new();
         for item in &response.items {
@@ -375,14 +378,10 @@ impl ProtocolAdapter for CohereChatV2 {
         })
     }
 
-    fn stream_decoder(&self) -> Result<WireStreamDecoder, TransformError> {
-        Ok(WireStreamDecoder::custom_text(CohereStreamParser::new()))
-    }
-
-    fn stream_encoder(&self) -> Result<WireStreamEncoder, TransformError> {
-        Err(TransformError::UnsupportedOperation {
-            endpoint: COHERE_CHAT_V2,
-            operation: "ingress stream encoding",
+    fn open_stream_decoder(&self) -> Result<PrivateStreamDecoder, stravia_vendor_sdk::PluginError> {
+        Ok(PrivateStreamDecoder::Cohere {
+            parser: CohereStreamParser::new(),
+            pending_utf8: Vec::new(),
         })
     }
 }
@@ -548,16 +547,6 @@ impl CohereStreamParser {
             }),
         }
         Ok(())
-    }
-}
-
-impl TextWireStreamParser for CohereStreamParser {
-    fn parse_text_chunk(&mut self, raw: &str) -> anyhow::Result<Vec<AiStreamDelta>> {
-        self.parse_chunk(raw)
-    }
-
-    fn finish(&mut self) -> anyhow::Result<Vec<AiStreamDelta>> {
-        self.finish()
     }
 }
 
@@ -775,6 +764,7 @@ fn encode_tool_calls(item: &AiItem) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(test)]
 fn decode_documents(body: &Value) -> Vec<ContentBlock> {
     body.get("documents")
         .and_then(Value::as_array)
@@ -820,7 +810,7 @@ fn encode_documents(request: &AiRequest) -> Vec<Value> {
         .collect()
 }
 
-fn encode_tools(tools: &[stravia_runtime_contract::protocol::ir::ToolSpec]) -> Vec<Value> {
+fn encode_tools(tools: &[stravia_protocol_contract::protocol::ir::ToolSpec]) -> Vec<Value> {
     tools
         .iter()
         .map(|tool| {
@@ -839,6 +829,7 @@ fn encode_tools(tools: &[stravia_runtime_contract::protocol::ir::ToolSpec]) -> V
         .collect()
 }
 
+#[cfg(test)]
 fn decode_messages(body: &Value) -> anyhow::Result<Vec<AiItem>> {
     body.get("messages")
         .and_then(Value::as_array)
@@ -934,9 +925,10 @@ fn cohere_tool_arguments(function: &Value) -> anyhow::Result<String> {
     }
 }
 
+#[cfg(test)]
 fn decode_tools(
     value: &Value,
-) -> anyhow::Result<Vec<stravia_runtime_contract::protocol::ir::ToolSpec>> {
+) -> anyhow::Result<Vec<stravia_protocol_contract::protocol::ir::ToolSpec>> {
     value
         .as_array()
         .context("Cohere tools must be an array")?
@@ -945,7 +937,7 @@ fn decode_tools(
             let function = tool
                 .get("function")
                 .context("Cohere tool is missing function")?;
-            Ok(stravia_runtime_contract::protocol::ir::ToolSpec {
+            Ok(stravia_protocol_contract::protocol::ir::ToolSpec {
                 name: required_string(function, "name")?,
                 description: function
                     .get("description")
@@ -962,6 +954,7 @@ fn decode_tools(
         .collect()
 }
 
+#[cfg(test)]
 fn decode_tool_choice(value: &Value) -> anyhow::Result<ToolChoice> {
     match value.as_str() {
         None => bail!("Cohere tool_choice must be a string"),
@@ -1020,6 +1013,7 @@ fn required_string(value: &Value, key: &str) -> anyhow::Result<String> {
         .with_context(|| format!("missing string `{key}`"))
 }
 
+#[cfg(test)]
 fn string_array(value: &Value) -> Option<Vec<String>> {
     value
         .as_array()?

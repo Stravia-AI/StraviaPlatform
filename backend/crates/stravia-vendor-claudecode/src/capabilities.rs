@@ -13,7 +13,7 @@ use crate::thinking;
 /// `ProviderSnapshot.model_metadata` 读回，避免每次请求再访问上游。
 pub(crate) const METADATA_KEY: &str = "anthropic_capabilities";
 
-const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub(crate) const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const CONTEXT_EDIT_KEYS: [&str; 2] = ["clear_thinking_20251015", "clear_tool_uses_20250919"];
 
 /// 已知字段为 `None` 表示上游没有给出，调用方回退到静态规则。
@@ -96,17 +96,22 @@ impl ModelCapabilities {
                 efforts
                     .iter()
                     .filter_map(Value::as_str)
-                    .filter(|value| !stravia_runtime_contract::thinking::effort_is_off(value))
+                    .filter(|value| !stravia_protocol_contract::thinking::effort_is_off(value))
                     .map(str::to_owned)
                     .collect()
             });
         let raw = extensions.get(METADATA_KEY);
-        let shared =
-            stravia_protocol_codec::codec::thinking::AnthropicThinkingCapabilities::from_wire_for_model(
-                provider.model.as_deref().unwrap_or_default(),
-                raw,
+        stravia_vendor_common::ensure_native_platform();
+        let shared = stravia_vendor_sdk::platform::evaluate_anthropic_thinking(
+            &stravia_vendor_sdk::platform::EvaluateAnthropicThinkingInput {
+                model_id: provider.model.as_deref().unwrap_or_default().to_owned(),
+                raw_capabilities: raw.cloned(),
                 declared_efforts,
-            );
+                capabilities_override: None,
+            },
+        )
+        .map(|profile| profile.capabilities)
+        .unwrap_or_default();
         match raw {
             Some(capabilities) => {
                 let mut caps = Self::from_wire_with_efforts(capabilities, shared.efforts);

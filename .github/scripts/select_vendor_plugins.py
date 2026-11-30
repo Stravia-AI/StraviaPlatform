@@ -38,20 +38,67 @@ def read_release_workflow(rev, files):
     return blob(rev, WORKFLOW_PATHS[0]).decode()
 
 
+def _is_wasm32_target_cfg(cfg):
+    """Return True iff a Cargo [target.<cfg>] key applies to wasm32-wasip2 builds."""
+    normalized = re.sub(r"\s+", "", cfg)
+    if normalized in ("wasm32-wasip2", "wasm32-wasi", "wasm32-unknown-unknown"):
+        return True
+    if "not(" in normalized and (
+        'target_arch="wasm32"' in normalized
+        or 'target_family="wasm"' in normalized
+        or 'target_os="wasi"' in normalized
+    ):
+        return False
+    return (
+        'target_arch="wasm32"' in normalized
+        or 'target_family="wasm"' in normalized
+        or 'target_os="wasi"' in normalized
+    )
+
+
+def _wasm32_prod_dep_names(manifest):
+    """Extract package names of production + build dependencies for wasm32 builds.
+
+    Excludes `[dev-dependencies]` and host-only `[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`
+    so changes to host-side codec/platform/runtime crates never trigger plugin republishing.
+    """
+    names = set()
+
+    def collect(table):
+        if not isinstance(table, dict):
+            return
+        for key, spec in table.items():
+            if isinstance(spec, dict) and isinstance(spec.get("package"), str):
+                names.add(spec["package"])
+            else:
+                names.add(key)
+
+    collect(manifest.get("dependencies"))
+    collect(manifest.get("build-dependencies"))
+    for cfg, target_table in manifest.get("target", {}).items():
+        if isinstance(target_table, dict) and _is_wasm32_target_cfg(cfg):
+            collect(target_table.get("dependencies"))
+            collect(target_table.get("build-dependencies"))
+    return names
+
+
 def snapshot(rev, package, icon, allow_missing=False):
-    """Fingerprint only source inputs and the plugin's locked dependency closure."""
+    """Fingerprint only source inputs and the plugin's wasm32 locked dependency closure."""
     files = git("ls-tree", "-r", "--name-only", rev).splitlines()
     lock = tomllib.loads(blob(rev, "Cargo.lock").decode())
     root = tomllib.loads(blob(rev, "Cargo.toml").decode())
     workspace = root["workspace"]
     members = {}
+    member_prod_deps = {}
     inherited = set()
     for path in workspace.get("members", []):
         manifest = tomllib.loads(blob(rev, f"{path}/Cargo.toml").decode())
         metadata = manifest["package"]
-        members[metadata["name"]] = path
+        name = metadata["name"]
+        members[name] = path
+        member_prod_deps[name] = _wasm32_prod_dep_names(manifest)
         if metadata.get("version") == {"workspace": True}:
-            inherited.add(metadata["name"])
+            inherited.add(name)
     if allow_missing and package not in members:
         return None
     by_name = {}
@@ -86,6 +133,11 @@ def snapshot(rev, package, icon, allow_missing=False):
         if name in inherited and "source" not in item:
             record.pop("version", None)
         dependencies = record.get("dependencies", [])
+        if name in member_prod_deps:
+            allowed = member_prod_deps[name]
+            dependencies = [
+                dep for dep in dependencies if dep.split(" ", 1)[0] in allowed
+            ]
         resolved = [(dep, resolve(dep)) for dep in dependencies]
         # Only inherited workspace versions are host release metadata.
         record["dependencies"] = sorted(

@@ -65,10 +65,8 @@ tasks:
       - backend/crates/stravia-vendor-sdk/src/**/*.rs
       - backend/crates/stravia-vendor-sdk/build-support/**/*.rs
       - backend/crates/stravia-vendor-sdk/wit/**/*.wit
-      - backend/crates/stravia-protocol-codec/Cargo.toml
-      - backend/crates/stravia-protocol-codec/src/**/*.rs
-      - backend/crates/stravia-runtime-contract/Cargo.toml
-      - backend/crates/stravia-runtime-contract/src/**/*.rs
+      - backend/crates/stravia-protocol-contract/Cargo.toml
+      - backend/crates/stravia-protocol-contract/src/**/*.rs
     generates:
       - target/vendor-plugins/manifest.json
     cmds:
@@ -83,19 +81,17 @@ tasks:
       - rust-toolchain.toml
       - patches/*+*.patch
       - .cargo/config.toml
-      - backend/crates/stravia-vendor-*/Cargo.toml
-      - backend/crates/stravia-vendor-*/build.rs
-      - backend/crates/stravia-vendor-*/src/**/*.rs
-      - backend/crates/stravia-vendor-*/src/assets/**/*.svg
-      - backend/crates/stravia-vendor-*/egress-shape.json
+      - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free,common,sdk}/Cargo.toml
+      - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free}/build.rs
+      - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free,common,sdk}/src/**/*.rs
+      - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free}/src/assets/**/*.svg
+      - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free}/egress-shape.json
       - frontend/stravia-webui/src/assets/icons/*.svg
-      - backend/crates/stravia-vendor-*/messages/*.json
+      - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free}/messages/*.json
       - backend/crates/stravia-vendor-sdk/build-support/**/*.rs
       - backend/crates/stravia-vendor-sdk/wit/**/*.wit
-      - backend/crates/stravia-protocol-codec/Cargo.toml
-      - backend/crates/stravia-protocol-codec/src/**/*.rs
-      - backend/crates/stravia-runtime-contract/Cargo.toml
-      - backend/crates/stravia-runtime-contract/src/**/*.rs
+      - backend/crates/stravia-protocol-contract/Cargo.toml
+      - backend/crates/stravia-protocol-contract/src/**/*.rs
       - backend/crates/stravia-core/assets/providers.stravia.json
     generates:
       - target/vendor-plugins-all/manifest.json
@@ -122,8 +118,8 @@ tasks:
       - backend/crates/stravia-vendor-sdk/src/**/*.rs
       - backend/crates/stravia-vendor-sdk/build-support/**/*.rs
       - backend/crates/stravia-vendor-sdk/wit/**/*.wit
-      - backend/crates/stravia-runtime-contract/Cargo.toml
-      - backend/crates/stravia-runtime-contract/src/**/*.rs
+      - backend/crates/stravia-protocol-contract/Cargo.toml
+      - backend/crates/stravia-protocol-contract/src/**/*.rs
     generates:
       - target/vendor-test-fixtures/*.wasm
       - target/vendor-test-fixtures/marketplace/stravia-plugin-catalog.json

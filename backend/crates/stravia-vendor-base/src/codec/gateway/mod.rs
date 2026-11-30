@@ -8,29 +8,27 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, bail};
-use http::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
 
-use stravia_protocol_codec::transform::{
-    ProtocolAdapter, TextWireStreamParser, TransformError, WireStreamDecoder, WireStreamEncoder,
-};
-use stravia_runtime_contract::protocol::ids::EndpointCapabilities;
-use stravia_runtime_contract::protocol::ids::GATEWAY_LANGUAGE_MODEL_V4;
-use stravia_runtime_contract::protocol::ids::ProtocolEndpoint;
-use stravia_runtime_contract::protocol::ids::StreamCaps;
-use stravia_runtime_contract::protocol::ids::VendorFieldPolicy;
-use stravia_runtime_contract::protocol::ir::AiItem;
-use stravia_runtime_contract::protocol::ir::AiRequest;
-use stravia_runtime_contract::protocol::ir::AiResponse;
-use stravia_runtime_contract::protocol::ir::AiStreamDelta;
-use stravia_runtime_contract::protocol::ir::ContentBlock;
-use stravia_runtime_contract::protocol::ir::MediaSource;
-use stravia_runtime_contract::protocol::ir::MessageContent;
-use stravia_runtime_contract::protocol::ir::Role;
-use stravia_runtime_contract::protocol::ir::ToolCall;
-use stravia_runtime_contract::protocol::ir::ToolChoice;
-use stravia_runtime_contract::protocol::ir::ToolSpec;
-use stravia_runtime_contract::protocol::ir::Usage;
+use crate::codec::{PrivateAdapter, PrivateStreamDecoder};
+use stravia_protocol_contract::protocol::ids::EndpointCapabilities;
+use stravia_protocol_contract::protocol::ids::GATEWAY_LANGUAGE_MODEL_V4;
+use stravia_protocol_contract::protocol::ids::ProtocolEndpoint;
+use stravia_protocol_contract::protocol::ids::StreamCaps;
+use stravia_protocol_contract::protocol::ids::VendorFieldPolicy;
+use stravia_protocol_contract::protocol::ir::AiItem;
+use stravia_protocol_contract::protocol::ir::AiRequest;
+use stravia_protocol_contract::protocol::ir::AiResponse;
+use stravia_protocol_contract::protocol::ir::AiStreamDelta;
+use stravia_protocol_contract::protocol::ir::ContentBlock;
+use stravia_protocol_contract::protocol::ir::MediaSource;
+use stravia_protocol_contract::protocol::ir::MessageContent;
+use stravia_protocol_contract::protocol::ir::Role;
+use stravia_protocol_contract::protocol::ir::ToolCall;
+use stravia_protocol_contract::protocol::ir::ToolChoice;
+#[cfg(test)]
+use stravia_protocol_contract::protocol::ir::ToolSpec;
+use stravia_protocol_contract::protocol::ir::Usage;
 
 pub struct GatewayLanguageModelV4;
 
@@ -54,7 +52,7 @@ const CAPS: EndpointCapabilities = EndpointCapabilities {
     unknown_field_policy: VendorFieldPolicy::Drop,
 };
 
-impl ProtocolAdapter for GatewayLanguageModelV4 {
+impl PrivateAdapter for GatewayLanguageModelV4 {
     fn id(&self) -> ProtocolEndpoint {
         GATEWAY_LANGUAGE_MODEL_V4
     }
@@ -63,6 +61,7 @@ impl ProtocolAdapter for GatewayLanguageModelV4 {
         &CAPS
     }
 
+    #[cfg(test)]
     fn decode_request(&self, body: Value) -> anyhow::Result<AiRequest> {
         let model = body
             .get("model")
@@ -71,7 +70,7 @@ impl ProtocolAdapter for GatewayLanguageModelV4 {
             .unwrap_or_default()
             .to_string();
         let mut request = AiRequest::new(model, decode_prompt(&body)?);
-        use stravia_runtime_contract::protocol::ir::ParameterReset;
+        use stravia_protocol_contract::protocol::ir::ParameterReset;
         for (field, reset) in [
             ("maxOutputTokens", ParameterReset::MaxTokens),
             ("temperature", ParameterReset::Temperature),
@@ -120,10 +119,10 @@ impl ProtocolAdapter for GatewayLanguageModelV4 {
         if let Some(reasoning) = body.get("reasoning").and_then(Value::as_str) {
             if reasoning == "none" {
                 request.reasoning.level =
-                    Some(stravia_runtime_contract::thinking::ThinkingLevel::Off);
+                    Some(stravia_protocol_contract::thinking::ThinkingLevel::Off);
             } else if reasoning != "provider-default" {
                 request.reasoning.level =
-                    Some(stravia_runtime_contract::thinking::ThinkingLevel::from_wire(reasoning)?);
+                    Some(stravia_protocol_contract::thinking::ThinkingLevel::from_wire(reasoning)?);
             }
         }
         request.response_format = body
@@ -135,7 +134,10 @@ impl ProtocolAdapter for GatewayLanguageModelV4 {
         Ok(request)
     }
 
-    fn encode_request(&self, mut request: AiRequest) -> anyhow::Result<(Value, HeaderMap)> {
+    fn encode_request(
+        &self,
+        mut request: AiRequest,
+    ) -> anyhow::Result<(Value, Vec<(String, String)>)> {
         request.normalize_parameters();
         let tool_names = tool_names(&request);
         let mut prompt = Vec::new();
@@ -209,9 +211,9 @@ impl ProtocolAdapter for GatewayLanguageModelV4 {
             body.insert("toolChoice".into(), choice);
         }
         match request.reasoning.target_control.as_ref() {
-            Some(stravia_runtime_contract::thinking::TargetThinkingControl::Hidden) => {}
-            Some(stravia_runtime_contract::thinking::TargetThinkingControl::Effort { value }) => {
-                let wire = if stravia_runtime_contract::thinking::effort_is_off(value) {
+            Some(stravia_protocol_contract::thinking::TargetThinkingControl::Hidden) => {}
+            Some(stravia_protocol_contract::thinking::TargetThinkingControl::Effort { value }) => {
+                let wire = if stravia_protocol_contract::thinking::effort_is_off(value) {
                     "none"
                 } else {
                     value.as_str()
@@ -220,7 +222,7 @@ impl ProtocolAdapter for GatewayLanguageModelV4 {
             }
             None => {
                 if let Some(level) = request.reasoning.level {
-                    let wire = if level == stravia_runtime_contract::thinking::ThinkingLevel::Off {
+                    let wire = if level == stravia_protocol_contract::thinking::ThinkingLevel::Off {
                         "none"
                     } else {
                         level.as_str()
@@ -230,24 +232,28 @@ impl ProtocolAdapter for GatewayLanguageModelV4 {
             }
         }
 
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HeaderName::from_static("ai-language-model-specification-version"),
-            HeaderValue::from_static("4"),
-        );
-        headers.insert(
-            HeaderName::from_static("ai-language-model-id"),
-            HeaderValue::from_str(&request.model)
-                .context("Gateway model ID cannot be encoded as an HTTP header")?,
-        );
-        headers.insert(
-            HeaderName::from_static("ai-language-model-streaming"),
-            HeaderValue::from_static(if request.stream.enabled {
-                "true"
-            } else {
-                "false"
-            }),
-        );
+        if request
+            .model
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            anyhow::bail!("Gateway model ID cannot be encoded as an HTTP header");
+        }
+        let headers = vec![
+            (
+                "ai-language-model-specification-version".to_owned(),
+                "4".to_owned(),
+            ),
+            ("ai-language-model-id".to_owned(), request.model.clone()),
+            (
+                "ai-language-model-streaming".to_owned(),
+                if request.stream.enabled {
+                    "true".to_owned()
+                } else {
+                    "false".to_owned()
+                },
+            ),
+        ];
 
         Ok((Value::Object(body), headers))
     }
@@ -296,6 +302,7 @@ impl ProtocolAdapter for GatewayLanguageModelV4 {
         Ok(response)
     }
 
+    #[cfg(test)]
     fn encode_response(&self, response: &AiResponse) -> Value {
         let mut content = Vec::new();
         for item in &response.items {
@@ -354,18 +361,15 @@ impl ProtocolAdapter for GatewayLanguageModelV4 {
         })
     }
 
-    fn stream_decoder(&self) -> Result<WireStreamDecoder, TransformError> {
-        Ok(WireStreamDecoder::custom_text(GatewayStreamParser::new()))
-    }
-
-    fn stream_encoder(&self) -> Result<WireStreamEncoder, TransformError> {
-        Err(TransformError::UnsupportedOperation {
-            endpoint: GATEWAY_LANGUAGE_MODEL_V4,
-            operation: "ingress stream encoding",
+    fn open_stream_decoder(&self) -> Result<PrivateStreamDecoder, stravia_vendor_sdk::PluginError> {
+        Ok(PrivateStreamDecoder::Gateway {
+            parser: GatewayStreamParser::new(),
+            pending_utf8: Vec::new(),
         })
     }
 }
 
+#[cfg(test)]
 fn decode_prompt(body: &Value) -> anyhow::Result<Vec<AiItem>> {
     body.get("prompt")
         .and_then(Value::as_array)
@@ -375,6 +379,7 @@ fn decode_prompt(body: &Value) -> anyhow::Result<Vec<AiItem>> {
         .collect()
 }
 
+#[cfg(test)]
 fn decode_message(message: &Value) -> anyhow::Result<AiItem> {
     let role = match required_string(message, "role")?.as_str() {
         "system" => Role::System,
@@ -444,7 +449,7 @@ fn decode_message(message: &Value) -> anyhow::Result<AiItem> {
                             .get("value")
                             .context("Gateway JSON tool output is missing value")?
                             .clone(),
-                        Some(stravia_runtime_contract::protocol::ir::ToolResultContentKind::Json),
+                        Some(stravia_protocol_contract::protocol::ir::ToolResultContentKind::Json),
                         output.get("type").and_then(Value::as_str) == Some("error-json"),
                     ),
                     Some(other) => bail!("unsupported Gateway tool output type `{other}`"),
@@ -483,6 +488,7 @@ fn decode_message(message: &Value) -> anyhow::Result<AiItem> {
     })
 }
 
+#[cfg(test)]
 fn decode_gateway_file_source(value: &Value, media_type: &str) -> anyhow::Result<MediaSource> {
     match value.get("type").and_then(Value::as_str) {
         Some("url") => Ok(MediaSource::Url(required_string(value, "url")?)),
@@ -503,6 +509,7 @@ fn decode_gateway_file_source(value: &Value, media_type: &str) -> anyhow::Result
     }
 }
 
+#[cfg(test)]
 fn decode_gateway_tools(value: &Value) -> anyhow::Result<Vec<ToolSpec>> {
     value
         .as_array()
@@ -529,6 +536,7 @@ fn decode_gateway_tools(value: &Value) -> anyhow::Result<Vec<ToolSpec>> {
         .collect()
 }
 
+#[cfg(test)]
 fn decode_gateway_tool_choice(value: &Value) -> anyhow::Result<ToolChoice> {
     match value.get("type").and_then(Value::as_str) {
         Some("auto") => Ok(ToolChoice::Auto),
@@ -542,13 +550,14 @@ fn decode_gateway_tool_choice(value: &Value) -> anyhow::Result<ToolChoice> {
     }
 }
 
+#[cfg(test)]
 fn decode_gateway_response_format(
     value: &Value,
-) -> anyhow::Result<stravia_runtime_contract::protocol::ir::ResponseFormat> {
+) -> anyhow::Result<stravia_protocol_contract::protocol::ir::ResponseFormat> {
     match value.get("type").and_then(Value::as_str) {
-        Some("text") => Ok(stravia_runtime_contract::protocol::ir::ResponseFormat::Text),
+        Some("text") => Ok(stravia_protocol_contract::protocol::ir::ResponseFormat::Text),
         Some("json") if value.get("schema").is_some() => Ok(
-            stravia_runtime_contract::protocol::ir::ResponseFormat::JsonSchema {
+            stravia_protocol_contract::protocol::ir::ResponseFormat::JsonSchema {
                 description: value
                     .get("description")
                     .and_then(Value::as_str)
@@ -562,7 +571,7 @@ fn decode_gateway_response_format(
                 strict: None,
             },
         ),
-        Some("json") => Ok(stravia_runtime_contract::protocol::ir::ResponseFormat::JsonObject),
+        Some("json") => Ok(stravia_protocol_contract::protocol::ir::ResponseFormat::JsonObject),
         Some(other) => bail!("unsupported Gateway response format `{other}`"),
         None => bail!("Gateway response format is missing type"),
     }
@@ -598,7 +607,7 @@ fn encode_message(
             let output = match &item.content {
                 MessageContent::Blocks(blocks) => match blocks.as_slice() {
                     [ContentBlock::ToolResult {
-                        content, content_kind: Some(stravia_runtime_contract::protocol::ir::ToolResultContentKind::Json),
+                        content, content_kind: Some(stravia_protocol_contract::protocol::ir::ToolResultContentKind::Json),
                         is_error, ..
                     }] => json!({
                         "type": if is_error == &Some(true) { "error-json" } else { "json" },
@@ -757,14 +766,16 @@ fn tool_names(request: &AiRequest) -> BTreeMap<String, String> {
 }
 
 fn encode_response_format(
-    value: &stravia_runtime_contract::protocol::ir::ResponseFormat,
+    value: &stravia_protocol_contract::protocol::ir::ResponseFormat,
 ) -> anyhow::Result<Value> {
     match value {
-        stravia_runtime_contract::protocol::ir::ResponseFormat::Text => Ok(json!({"type": "text"})),
-        stravia_runtime_contract::protocol::ir::ResponseFormat::JsonObject => {
+        stravia_protocol_contract::protocol::ir::ResponseFormat::Text => {
+            Ok(json!({"type": "text"}))
+        }
+        stravia_protocol_contract::protocol::ir::ResponseFormat::JsonObject => {
             Ok(json!({"type": "json"}))
         }
-        stravia_runtime_contract::protocol::ir::ResponseFormat::JsonSchema {
+        stravia_protocol_contract::protocol::ir::ResponseFormat::JsonSchema {
             schema,
             name,
             description,
@@ -819,6 +830,7 @@ fn gateway_usage(value: Option<&Value>) -> Usage {
     }
 }
 
+#[cfg(test)]
 fn gateway_usage_value(usage: &Usage) -> Value {
     json!({
         "inputTokens": {"total": usage.prompt_tokens},
@@ -979,16 +991,6 @@ impl GatewayStreamParser {
             }),
         }
         Ok(())
-    }
-}
-
-impl TextWireStreamParser for GatewayStreamParser {
-    fn parse_text_chunk(&mut self, raw: &str) -> anyhow::Result<Vec<AiStreamDelta>> {
-        self.parse_chunk(raw)
-    }
-
-    fn finish(&mut self) -> anyhow::Result<Vec<AiStreamDelta>> {
-        self.finish()
     }
 }
 

@@ -1,7 +1,7 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use stravia_runtime_contract::thinking::TargetThinkingControl;
+use stravia_protocol_contract::thinking::TargetThinkingControl;
 use stravia_vendor_common::common::plugin_error;
 use stravia_vendor_sdk::{ErrorKind, PluginError};
 

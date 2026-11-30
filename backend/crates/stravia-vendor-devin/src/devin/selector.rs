@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use stravia_runtime_contract::thinking::TargetThinkingControl;
+use stravia_protocol_contract::thinking::TargetThinkingControl;
 
 pub(crate) const SELECTOR_EXTENSION_KEY: &str = "devin";
 
@@ -186,7 +186,7 @@ pub(crate) fn resolve_selector(
     control: Option<&TargetThinkingControl>,
 ) -> String {
     if let Some(TargetThinkingControl::Effort { value }) = control {
-        let key = if stravia_runtime_contract::thinking::effort_is_off(value) {
+        let key = if stravia_protocol_contract::thinking::effort_is_off(value) {
             "none".to_string()
         } else {
             value.to_ascii_lowercase()
@@ -228,12 +228,12 @@ pub(crate) fn resolve_selector(
 
     match control {
         Some(TargetThinkingControl::Effort { value }) => {
-            if stravia_runtime_contract::thinking::effort_is_off(value) {
+            if stravia_protocol_contract::thinking::effort_is_off(value) {
                 pick(&|traits| {
                     traits
                         .level
                         .as_deref()
-                        .is_some_and(stravia_runtime_contract::thinking::effort_is_off)
+                        .is_some_and(stravia_protocol_contract::thinking::effort_is_off)
                 })
                 .or_else(|| {
                     if default_traits.thinking {

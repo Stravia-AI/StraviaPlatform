@@ -51,7 +51,7 @@ bunx --bun tauri signer generate -- -w /secure/offline/stravia-updater.key
 
 有插件需要发布时，缺少签名私钥、密码或签名不能由仓库固定公钥验证会使 Release 工作流失败。私钥和密码不进入应用或镜像；轮换官方公钥必须修改仓库并随宿主更新发布，不自动创建替代信任根。
 
-专属插件按变更发布，目录只包含本次实际构建的插件；未变更插件继续从历史 Release 的签名目录发现，不复制旧记录或跨 Release 引用资产。变更检测比较插件及其锁定依赖闭包、相关共享 crate、引用的图标、构建配置与工具链；单独更新宿主版本不会触发插件发布。每个组件独立构建以避免选中集合改变 Cargo feature 并集。没有插件变更时不生成目录和插件资产，宿主正常发布。
+专属插件按变更发布，目录只包含本次实际构建的插件；未变更插件继续从历史 Release 的签名目录发现，不复制旧记录或跨 Release 引用资产。变更检测仅比较插件及其 wasm32 生产与构建依赖闭包（排除 `dev-dependencies` 与仅宿主侧的平台/编解码依赖）、相关共享 guest crate、引用的图标、构建配置与工具链；单独更新宿主版本、标准协议 codec 或宿主平台实现不会触发插件发布。每个组件独立构建以避免选中集合改变 Cargo feature 并集。没有插件变更时不生成目录和插件资产，宿主正常发布。
 
 每次从源码构建 `stravia-tools` 前，先运行 `task build:vendors`，为其 Core 依赖准备 `target/vendor-plugins/manifest.json` 及内置组件。专属插件的选择性构建写入 `target/vendor-plugins-all/`，不能替代此前置步骤，也不会因此把 `base` 加入公开插件目录。
 

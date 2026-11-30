@@ -448,7 +448,7 @@ impl VendorRuntime {
             .await
             .ok()??;
         // 与 load 相同的结构检查，避免损坏的记录把非法 descriptor 带进宿主。
-        descriptor.validate().ok()?;
+        crate::descriptor_validation::validate_descriptor(&descriptor).ok()?;
         if descriptor.canonical_format_version != super::CANONICAL_FORMAT_VERSION {
             return None;
         }

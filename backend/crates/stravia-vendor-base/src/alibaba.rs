@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use stravia_runtime_contract::protocol::ir::{AiErrorKind, Usage};
+use stravia_protocol_contract::protocol::ir::{AiErrorKind, Usage};
 use stravia_vendor_common::common;
 use stravia_vendor_sdk::{
     Capability, DiscoverResponse, DiscoveredModel, ErrorKind, GuestHost, MediaArtifact,

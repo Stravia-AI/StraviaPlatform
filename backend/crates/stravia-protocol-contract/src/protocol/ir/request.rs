@@ -2137,23 +2137,6 @@ mod tests {
     }
 
     #[test]
-    fn ignored_legacy_controls_do_not_change_canonical_history_identity() {
-        let baseline = super::AiRequest::new("model", Vec::new());
-        let mut legacy = serde_json::to_value(&baseline).unwrap();
-        legacy["parameters"]["extensions"] = json!({"openai-chat": {"unknown": true}});
-        legacy["meta"]["vendor"] = json!({
-            "ingress": {"unknown": {"nested": true}},
-            "egress": {},
-            "passthrough_safe": {}
-        });
-        let ignored: super::AiRequest = serde_json::from_value(legacy).unwrap();
-        assert_eq!(
-            crate::protocol::ir::canonical::history_request_controls_hash(&baseline),
-            crate::protocol::ir::canonical::history_request_controls_hash(&ignored),
-        );
-    }
-
-    #[test]
     fn legacy_reasoning_snapshot_reads_compatibly_without_budget_or_mode() {
         use crate::thinking::TargetThinkingControl;
         for (wire, expected_level, expected_control, enabled) in [
