@@ -185,8 +185,7 @@ async fn capture_server() -> anyhow::Result<(
 async fn claude_inference_uses_genuine_tls_shape_and_ordered_http1() -> anyhow::Result<()> {
     let (server, capture) = capture_server().await?;
     let storage_directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(storage_directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(storage_directory.path()).await?;
     let storage = Arc::new(crate::storage::SqliteStorage::from_pool(pool));
     let (_directory, gateway) = gateway_for_storage(&server, &["claude-code"], storage).await?;
     let provider = claude_provider(&gateway).await?;

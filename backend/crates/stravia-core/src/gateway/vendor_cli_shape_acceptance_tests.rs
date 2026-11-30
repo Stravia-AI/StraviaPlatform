@@ -501,8 +501,7 @@ async fn inference_gateway(
     vendor: &str,
 ) -> anyhow::Result<(tempfile::TempDir, Gateway)> {
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let gateway = Gateway::from_storage_with_vendor_network(
         GatewayConfig {
             data_dir: directory.path().to_path_buf(),

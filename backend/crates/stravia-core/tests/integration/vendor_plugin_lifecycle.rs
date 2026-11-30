@@ -21,10 +21,10 @@ use stravia_runtime_contract::protocol::ir::AiResponse;
 use tokio::sync::{mpsc, oneshot};
 use tower::ServiceExt;
 
-#[path = "support/sqlite_fixture.rs"]
-mod sqlite_fixture;
-mod vendor_observation;
-use vendor_observation::{finished_observation, observation_bundle_records, wire_payload_bytes};
+use crate::support::sqlite_fixture;
+use crate::vendor_observation::{
+    finished_observation, observation_bundle_records, wire_payload_bytes,
+};
 
 const LIFECYCLE_VENDOR: &str = "fixture.lifecycle";
 const OTHER_VENDOR: &str = "fixture.lifecycle.other";

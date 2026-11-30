@@ -876,39 +876,18 @@ where
         .or_else(|_| std::env::var("DB_URL"))
         .or_else(|_| std::env::var("DATABASE_URL"))
         .expect("set STRAVIA_TEST_POSTGRES_URL to run PostgreSQL history retention scenarios");
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .expect("PostgreSQL admin pool");
-    let schema = format!("history_retention_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .expect("create isolated schema");
-    let options: sqlx::postgres::PgConnectOptions =
-        url.parse().expect("PostgreSQL connection options");
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(8)
-        .connect_with(options.options([("search_path", schema.as_str())]))
-        .await
-        .expect("isolated PostgreSQL pool");
-
-    let scenario_pool = pool.clone();
-    let result = tokio::spawn(async move {
-        crate::migrations::migrate_postgres(&scenario_pool, None)
+    let isolated =
+        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "history_retention", 4)
             .await
-            .expect("PostgreSQL migrations");
+            .expect("isolated PostgreSQL schema");
+
+    let scenario_pool = isolated.pool.clone();
+    let result = tokio::spawn(async move {
         scenario(Fixture::new(Db::Postgres(scenario_pool), days).await).await;
     })
     .await;
 
-    pool.close().await;
-    let cleanup = sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await;
-    admin.close().await;
-    cleanup.expect("drop isolated schema");
+    isolated.close().await.expect("drop isolated schema");
     if let Err(error) = result {
         if error.is_panic() {
             std::panic::resume_unwind(error.into_panic());
@@ -1806,14 +1785,26 @@ both_backends!(
 /// 一次扫描排空多于一个批次（512 行）的正文：批次之间提交并释放写协调，
 /// 但调用方只需要一次 `sweep_history`。
 async fn one_sweep_drains_more_content_than_one_batch(fx: Fixture) {
+    use futures::StreamExt as _;
     let n = fx.window();
-    for index in 0..600 {
-        fx.commit(
-            None,
-            &Refs::answer(&format!("bulk body {index} ").repeat(8)),
-        )
+    // 600 个独立根节点并发提交，保持全部真实提交路径与批次规模不变，同时允许 PostgreSQL 组提交 WAL。
+    let concurrency = if matches!(fx.db, Db::Postgres(_)) {
+        4
+    } else {
+        1
+    };
+    futures::stream::iter(0..600)
+        .for_each_concurrent(concurrency, |index| {
+            let fx = &fx;
+            async move {
+                fx.commit(
+                    None,
+                    &Refs::answer(&format!("bulk body {index} ").repeat(8)),
+                )
+                .await;
+            }
+        })
         .await;
-    }
     let written = fx.tick().await;
     assert!(fx.count("contents").await >= 600);
     fx.sweep(written + n).await;

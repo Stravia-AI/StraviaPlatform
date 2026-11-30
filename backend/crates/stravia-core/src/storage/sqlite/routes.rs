@@ -359,8 +359,6 @@ impl RouteStore for SqliteRouteStore {
 mod tests {
     use std::time::Duration;
 
-    use sqlx::sqlite::SqlitePoolOptions;
-
     use super::*;
 
     fn target(provider_id: &str, model: &str) -> crate::db::models::CreateTarget {
@@ -379,18 +377,9 @@ mod tests {
 
     #[tokio::test]
     async fn failed_route_put_keeps_the_previous_aggregate() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
+        let pool = crate::test_support::migrated_sqlite_pool_unleased()
             .await
             .expect("SQLite pool");
-        sqlx::query("PRAGMA foreign_keys = ON")
-            .execute(&pool)
-            .await
-            .expect("foreign keys");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("migrations");
         sqlx::query(
             "INSERT INTO providers (
                 id, name, protocol, base_url, api_key, auth_mode
@@ -469,12 +458,9 @@ mod tests {
     #[tokio::test]
     async fn route_put_waits_for_a_concurrent_sqlite_writer() {
         let data_dir = tempfile::tempdir().expect("temporary data directory");
-        let pool = crate::db::init_pool(data_dir.path())
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("migrations");
         let mut writer = pool.begin_write().await.expect("writer transaction");
         sqlx::query(
             "INSERT INTO providers (

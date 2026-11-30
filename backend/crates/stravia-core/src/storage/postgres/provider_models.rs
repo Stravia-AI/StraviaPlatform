@@ -983,7 +983,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use sqlx::PgPool;
-    use sqlx::postgres::PgPoolOptions;
     use stravia_runtime_contract::thinking::{TargetThinkingControl, ThinkingLevel};
 
     #[tokio::test]
@@ -1157,63 +1156,60 @@ mod tests {
     use crate::provider_models::{ModelCost, SourceStamp};
     use crate::thinking::{ThinkingLevelMapping, ThinkingMappingSource};
 
-    async fn postgres_storage() -> Option<(PgPool, PgPool, String, PostgresStorage)> {
+    async fn postgres_storage() -> Option<(
+        crate::test_support::IsolatedPostgresSchema,
+        PgPool,
+        String,
+        PostgresStorage,
+    )> {
         postgres_storage_before_cutover(false).await
     }
 
     async fn postgres_storage_before_cutover(
         before_cutover: bool,
-    ) -> Option<(PgPool, PgPool, String, PostgresStorage)> {
+    ) -> Option<(
+        crate::test_support::IsolatedPostgresSchema,
+        PgPool,
+        String,
+        PostgresStorage,
+    )> {
         let Ok(url) = std::env::var("DB_URL") else {
             eprintln!("skip PostgreSQL restore verification: DB_URL is not set");
             return None;
         };
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
+        let isolated = if before_cutover {
+            crate::test_support::IsolatedPostgresSchema::connect_through(
+                &url,
+                "stravia_restore_test",
+                5,
+                4,
+            )
             .await
-            .expect("PostgreSQL admin pool");
-        let schema = format!("stravia_restore_test_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .expect("create isolated PostgreSQL schema");
-        let options: sqlx::postgres::PgConnectOptions =
-            url.parse().expect("PostgreSQL connection options");
-        let pool = PgPoolOptions::new()
-            .max_connections(4)
-            .connect_with(options.options([("search_path", schema.as_str())]))
-            .await
-            .expect("isolated PostgreSQL pool");
-        if before_cutover {
-            for migration in [
-                include_str!("../../../migrations/postgres/0001_baseline.sql"),
-                include_str!("../../../migrations/postgres/0002_data_contracts.sql"),
-                include_str!("../../../migrations/postgres/0003_estimated_input_tokens.sql"),
-                include_str!("../../../migrations/postgres/0004_observation_recovery_indexes.sql"),
-                include_str!("../../../migrations/postgres/0005_credential_custom_rules.sql"),
-            ] {
-                sqlx::raw_sql(migration)
-                    .execute(&pool)
-                    .await
-                    .expect("pre-cutover schema");
-            }
+            .expect("pre-cutover isolated PostgreSQL schema")
         } else {
-            crate::migrations::migrate_postgres(&pool, None)
-                .await
-                .expect("PostgreSQL migrations");
-        }
+            crate::test_support::IsolatedPostgresSchema::connect_latest(
+                &url,
+                "stravia_restore_test",
+                4,
+            )
+            .await
+            .expect("isolated PostgreSQL schema")
+        };
+        let pool = isolated.pool.clone();
+        let schema = isolated.schema().to_owned();
         let storage = PostgresStorage::from_pool(pool.clone());
-        Some((admin, pool, schema, storage))
+        Some((isolated, pool, schema, storage))
     }
 
-    async fn cleanup(admin: PgPool, pool: PgPool, schema: &str) {
-        pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
+    async fn cleanup(
+        isolated: crate::test_support::IsolatedPostgresSchema,
+        _pool: PgPool,
+        _schema: &str,
+    ) {
+        isolated
+            .close()
             .await
             .expect("drop isolated PostgreSQL schema");
-        admin.close().await;
     }
 
     async fn seed_provider_and_model(storage: &PostgresStorage, pool: &PgPool) {

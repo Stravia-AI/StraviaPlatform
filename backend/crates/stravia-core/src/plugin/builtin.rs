@@ -38,7 +38,7 @@ pub(crate) struct CompileCache {
 }
 
 impl CompileCache {
-    fn runtime(&self) -> anyhow::Result<VendorRuntime> {
+    pub(crate) fn runtime(&self) -> anyhow::Result<VendorRuntime> {
         Ok(VendorRuntime::with_cache(&self.wasmtime)?.with_admission_records(&self.admissions))
     }
 }

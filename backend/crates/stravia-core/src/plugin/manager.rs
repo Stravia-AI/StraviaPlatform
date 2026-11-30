@@ -143,6 +143,11 @@ impl VendorPlugins {
     ) -> anyhow::Result<Arc<Self>> {
         // 内置组件跨实例共享；内存存储共享无缓存运行时，持久存储的本地插件
         // 则各自使用 data_dir 下的文件映射编译缓存，不写入其他实例的目录。
+        // 测试上下文启用共享编译/准入缓存时，跨进程复用同一内容寻址镜像目录。
+        #[cfg(any(test, feature = "test-support"))]
+        let compile_cache = crate::test_support::shared_compile_cache()
+            .or_else(|| compile_cache.filter(|_| store.is_persistent()));
+        #[cfg(not(any(test, feature = "test-support")))]
         let compile_cache = compile_cache.filter(|_| store.is_persistent());
         let (bundled, runtime) = match BundledPlugins::load(compile_cache.as_ref()).await {
             Ok(loaded) => loaded,

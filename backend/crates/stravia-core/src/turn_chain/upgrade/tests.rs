@@ -13,6 +13,7 @@ const LEGACY_NODE_INSERT: &str = "INSERT INTO turn_chain_nodes \
     VALUES ($1, $2, $3, $4, 1, $5, 0, $6, 2)";
 
 async fn fixture() -> anyhow::Result<sqlx::SqliteConnection<'static>> {
+    // 此处只准备旧 schema，不能使用含生产升级钩子的模板：规范化须在填充旧数据后执行。
     let mut connection = sqlx::SqliteConnection::connect("sqlite::memory:").await?;
     let all = sqlx::migrate!("./migrations/sqlite");
     let migrator = sqlx::migrate::Migrator::with_migrations(
@@ -1063,22 +1064,11 @@ async fn prunes_scopes_created_only_for_orphan_contents() -> anyhow::Result<()> 
 async fn shared_content_upgrade_preserves_turn_history_and_markers() -> anyhow::Result<()> {
     use crate::history_marker::{HiddenHistorySegment, HistoryMarkerStore, SqlHistoryMarkerStore};
     use crate::turn_chain::SqlTurnChainStore;
-    use sqlx::sqlite::SqlitePoolOptions;
     use stravia_runtime_contract::Principal;
     use stravia_runtime_contract::protocol::ir::AiItem;
     use stravia_runtime_contract::turn_chain::TurnChainStore;
 
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await?;
-    let all = sqlx::migrate!("./migrations/sqlite");
-    let migrator = sqlx::migrate::Migrator::with_migrations(
-        all.iter()
-            .filter(|migration| migration.version <= 36)
-            .cloned()
-            .collect(),
-    );
+    let pool = crate::test_support::migrated_sqlite_pool_through(36).await?;
     let item = |item: AiItem| serde_json::to_value(item).expect("item json");
     let reference = crate::history_marker::syntax::new_reference();
     let body = "shared projected body ".repeat(19);
@@ -1120,7 +1110,6 @@ async fn shared_content_upgrade_preserves_turn_history_and_markers() -> anyhow::
     let contentless_expected;
     {
         let mut connection = pool.acquire().await?;
-        migrator.run_direct(None, &mut *connection, false).await?;
         let scope: i64 = sqlx::query_scalar(
             "INSERT INTO turn_scopes(principal) VALUES('api-key:alice') RETURNING id",
         )

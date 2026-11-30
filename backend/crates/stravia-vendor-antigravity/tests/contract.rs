@@ -505,11 +505,33 @@ fn artifact() -> std::path::PathBuf {
     dir.join(entry["file"].as_str().unwrap())
 }
 
+fn cached_runtime() -> VendorRuntime {
+    let dir = std::env::var_os("STRAVIA_TEST_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("NEXTEST")
+                .filter(|v| !v.is_empty())
+                .map(|_| std::env::temp_dir().join("stravia-test-runtime-cache"))
+        })
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../..")
+                .join("target/test-runtime-cache")
+        })
+        .join("wasmtime-images");
+    VendorRuntime::with_cache(&dir)
+        .or_else(|_| {
+            VendorRuntime::with_cache(std::env::temp_dir().join("stravia-test-wasmtime-images"))
+        })
+        .unwrap_or_else(|_| VendorRuntime::new().expect("runtime"))
+}
+
 async fn load_plugin() -> (&'static VendorRuntime, &'static LoadedPlugin) {
     static RUNTIME: OnceLock<VendorRuntime> = OnceLock::new();
     // The runtime cache holds weak references; keep the compiled component pinned.
     static PLUGIN: tokio::sync::OnceCell<LoadedPlugin> = tokio::sync::OnceCell::const_new();
-    let runtime = RUNTIME.get_or_init(|| VendorRuntime::new().expect("runtime"));
+    let runtime = RUNTIME.get_or_init(cached_runtime);
     let plugin = PLUGIN.get_or_init(|| load_component(runtime)).await;
     (runtime, plugin)
 }

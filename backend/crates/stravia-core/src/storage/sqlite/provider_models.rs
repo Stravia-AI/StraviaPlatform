@@ -1181,8 +1181,7 @@ mod tests {
     #[tokio::test]
     async fn count_by_provider_matches_the_record_availability_rule_for_every_state() {
         let data_dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::init_pool(data_dir.path()).await.unwrap();
-        crate::migrations::migrate_sqlite(&pool, None)
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .unwrap();
         let mut writer = pool.begin_write().await.unwrap();
@@ -1282,8 +1281,7 @@ mod tests {
         use crate::provider_models::ModelModalities;
 
         let data_dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::init_pool(data_dir.path()).await.unwrap();
-        crate::migrations::migrate_sqlite(&pool, None)
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .unwrap();
         let mut writer = pool.begin_write().await.unwrap();
@@ -1415,8 +1413,7 @@ mod tests {
     #[tokio::test]
     async fn stale_reconciliation_rolls_back_all_sqlite_updates() {
         let data_dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::init_pool(data_dir.path()).await.unwrap();
-        crate::migrations::migrate_sqlite(&pool, None)
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .unwrap();
         let mut writer = pool.begin_write().await.unwrap();
@@ -1505,12 +1502,9 @@ mod tests {
     #[tokio::test]
     async fn create_waits_for_a_concurrent_sqlite_writer() {
         let data_dir = tempfile::tempdir().expect("temporary data directory");
-        let pool = crate::db::init_pool(data_dir.path())
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("SQLite migrations");
         let mut writer = pool.begin_write().await.expect("writer connection");
         sqlx::query(
             "INSERT INTO providers (id, name, protocol, base_url, api_key)
@@ -1572,8 +1566,7 @@ mod tests {
 
     async fn restore_fixture() -> (tempfile::TempDir, SqliteStorage) {
         let data_dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::init_pool(data_dir.path()).await.unwrap();
-        crate::migrations::migrate_sqlite(&pool, None)
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .unwrap();
         let mut writer = pool.begin_write().await.unwrap();

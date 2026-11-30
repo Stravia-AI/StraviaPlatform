@@ -834,12 +834,7 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
         object_column(&input.provider.vendor_options).map_err(|_| "invalid_input")?;
     details.stage = "gateway_init";
     let directory = tempfile::tempdir().map_err(|_| "setup_failed")?;
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .map_err(|_| "setup_failed")?;
-    crate::migrations::migrate_sqlite(&pool, None)
+    let pool = crate::test_support::migrated_sqlite_pool_unleased()
         .await
         .map_err(|_| "setup_failed")?;
     let storage = Arc::new(crate::storage::sqlite::SqliteStorage::from_pool(pool));

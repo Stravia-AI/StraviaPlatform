@@ -501,34 +501,30 @@ async fn load_cost_bases(
 
 #[cfg(test)]
 mod tests {
-    use sqlx::postgres::PgPoolOptions;
-
     use super::*;
     use crate::db::models::{ProviderCredentialVersion, UpsertOAuthCredential};
     use crate::storage::postgres::oauth::PostgresOAuthCredentialStore;
     use crate::storage::traits::OAuthCredentialStore;
 
-    async fn store() -> anyhow::Result<Option<(sqlx::PgPool, String, PostgresProviderStore)>> {
+    async fn store() -> anyhow::Result<
+        Option<(
+            crate::test_support::IsolatedPostgresSchema,
+            PostgresProviderStore,
+        )>,
+    > {
         let Ok(url) = std::env::var("DB_URL") else {
             eprintln!("skip PostgreSQL provider credential verification: DB_URL is not set");
             return Ok(None);
         };
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await?;
-        let schema = format!("stravia_provider_test_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await?;
-        let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options.options([("search_path", schema.as_str())]))
-            .await?;
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_provider_test",
+            1,
+        )
+        .await?;
+        let pool = isolated.pool.clone();
         Ok(Some((
-            admin,
-            schema,
+            isolated,
             PostgresProviderStore {
                 plugin_store: PluginStore::postgres(pool.clone()),
                 pool,
@@ -538,11 +534,10 @@ mod tests {
 
     #[tokio::test]
     async fn oauth_refresh_recovery_storage_contract() -> anyhow::Result<()> {
-        let Some((admin, schema, store)) = store().await? else {
+        let Some((isolated, store)) = store().await? else {
             return Ok(());
         };
         let result = async {
-            crate::migrations::migrate_postgres(&store.pool, None).await?;
             let provider = create_provider(&store, "oauth-recovery").await?;
             let oauth = PostgresOAuthCredentialStore {
                 pool: store.pool.clone(),
@@ -554,17 +549,16 @@ mod tests {
             .await
         }
         .await;
-        cleanup(admin, schema, &store).await?;
+        cleanup(isolated, store).await?;
         result
     }
 
     #[tokio::test]
     async fn allowance_suspension_storage_contract() -> anyhow::Result<()> {
-        let Some((admin, schema, store)) = store().await? else {
+        let Some((isolated, store)) = store().await? else {
             return Ok(());
         };
         let result = async {
-            crate::migrations::migrate_postgres(&store.pool, None).await?;
             let provider = create_provider(&store, "allowance").await?;
             let oauth = PostgresOAuthCredentialStore {
                 pool: store.pool.clone(),
@@ -573,21 +567,16 @@ mod tests {
                 .await
         }
         .await;
-        cleanup(admin, schema, &store).await?;
+        cleanup(isolated, store).await?;
         result
     }
 
     async fn cleanup(
-        admin: sqlx::PgPool,
-        schema: String,
-        store: &PostgresProviderStore,
+        isolated: crate::test_support::IsolatedPostgresSchema,
+        store: PostgresProviderStore,
     ) -> anyhow::Result<()> {
-        store.pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await?;
-        admin.close().await;
-        Ok(())
+        drop(store);
+        isolated.close().await
     }
 
     async fn create_provider(
@@ -615,11 +604,10 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_credential_invalid_lifecycle() -> anyhow::Result<()> {
-        let Some((admin, schema, store)) = store().await? else {
+        let Some((isolated, store)) = store().await? else {
             return Ok(());
         };
         let result = async {
-            crate::migrations::migrate_postgres(&store.pool, None).await?;
             let provider = create_provider(&store, "p1").await?;
 
             // 代际不匹配 → 不标记
@@ -811,7 +799,7 @@ mod tests {
             Ok::<(), anyhow::Error>(())
         }
         .await;
-        let cleanup = cleanup(admin, schema, &store).await;
+        let cleanup = cleanup(isolated, store).await;
         result?;
         cleanup?;
         Ok(())

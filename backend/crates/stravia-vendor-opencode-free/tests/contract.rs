@@ -206,7 +206,25 @@ fn client_tool(name: &str) -> ToolSpec {
 
 async fn load_plugin() -> (VendorRuntime, LoadedPlugin) {
     let bytes = std::fs::read(artifact()).unwrap();
-    let runtime = VendorRuntime::new().expect("runtime");
+    let dir = std::env::var_os("STRAVIA_TEST_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("NEXTEST")
+                .filter(|v| !v.is_empty())
+                .map(|_| std::env::temp_dir().join("stravia-test-runtime-cache"))
+        })
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../..")
+                .join("target/test-runtime-cache")
+        })
+        .join("wasmtime-images");
+    let runtime = VendorRuntime::with_cache(&dir)
+        .or_else(|_| {
+            VendorRuntime::with_cache(std::env::temp_dir().join("stravia-test-wasmtime-images"))
+        })
+        .unwrap_or_else(|_| VendorRuntime::new().expect("runtime"));
     let plugin = runtime.load(&bytes).await.expect("component loads");
     (runtime, plugin)
 }

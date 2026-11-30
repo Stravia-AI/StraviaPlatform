@@ -743,8 +743,7 @@ async fn antigravity_independent_image_recovery_case(
     // Unlike the auxiliary-only fixtures, this consumer needs a SQL-backed
     // API-key store; keep its database isolated from every other fixture.
     let storage_directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(storage_directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(storage_directory.path()).await?;
     let storage = Arc::new(crate::storage::SqliteStorage::from_pool(pool));
     let (_directory, gateway) = gateway_for_storage(&server, &["antigravity"], storage).await?;
     // Leave time running while SQLx performs real filesystem I/O; the
@@ -2062,8 +2061,7 @@ async fn guard_save_after_suspension_submission_gets_successor_evidence() -> any
     // Exercise the production SQLite provider repository while retaining an
     // independently gateable memory sample store for the publication boundary.
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let mut gateway = Gateway::from_storage_with_vendor_network(
         GatewayConfig {
             data_dir: directory.path().to_path_buf(),

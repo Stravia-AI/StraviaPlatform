@@ -160,23 +160,16 @@ async fn assert_reconstructed(storage: &dyn Storage) -> anyhow::Result<()> {
 
 async fn sqlite_upgrade(version: i64) -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
+    let db_path = directory.path().join("routes.db");
+    stravia_core::test_support::seed_sqlite_file_through(&db_path, version).await?;
     let options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(directory.path().join("routes.db"))
+        .filename(&db_path)
         .create_if_missing(true)
         .foreign_keys(true);
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options.clone())
         .await?;
-    let migrations = sqlx::migrate!("./migrations/sqlite");
-    let prefix = sqlx::migrate::Migrator::with_migrations(
-        migrations
-            .iter()
-            .filter(|migration| migration.version <= version)
-            .cloned()
-            .collect(),
-    );
-    prefix.run(pool.migration_pool()).await?;
     sqlx::raw_sql(HISTORICAL_ROUTES).execute(&pool).await?;
     if version >= 21 {
         sqlx::query("INSERT INTO models (id, model_id, output_modality) VALUES ('image-key', 'configured-image', 'image')")
@@ -221,37 +214,22 @@ async fn sqlite_upgrade(version: i64) -> anyhow::Result<()> {
 #[tokio::test]
 async fn sqlite_upgrade_defaults_unconfigured_routes_to_text_and_preserves_identity()
 -> anyhow::Result<()> {
-    for version in [20, 21] {
-        sqlite_upgrade(version).await?;
-    }
+    tokio::try_join!(sqlite_upgrade(20), sqlite_upgrade(21))?;
     Ok(())
 }
 
 async fn postgres_upgrade(version: i64) -> anyhow::Result<()> {
     let url = std::env::var("DB_URL")?;
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await?;
-    let schema = format!("stravia_route_modality_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await?;
-    let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options.options([("search_path", schema.as_str())]))
-        .await?;
+    let isolated = stravia_core::test_support::IsolatedPostgresSchema::connect_through(
+        &url,
+        "stravia_route_modality",
+        version,
+        1,
+    )
+    .await?;
+    let pool = isolated.pool.clone();
+    let storage_url = isolated.isolated_url()?;
     let result = async {
-        let migrations = sqlx::migrate!("./migrations/postgres");
-        let prefix = sqlx::migrate::Migrator::with_migrations(
-            migrations
-                .iter()
-                .filter(|migration| migration.version <= version)
-                .cloned()
-                .collect(),
-        );
-        prefix.run(pool.migration_pool()).await?;
         sqlx::raw_sql(HISTORICAL_ROUTES).execute(&pool).await?;
         if version >= 21 {
             sqlx::query("INSERT INTO models (id, model_id, output_modality) VALUES ('image-key', 'configured-image', 'image')")
@@ -259,11 +237,7 @@ async fn postgres_upgrade(version: i64) -> anyhow::Result<()> {
                 .await?;
         }
         stravia_core::migrations::migrate_postgres(&pool, None).await?;
-        let mut storage_url = url::Url::parse(&url)?;
-        storage_url
-            .query_pairs_mut()
-            .append_pair("options", &format!("-c search_path={schema}"));
-        let config = SqlBackendConfig::with_url(storage_url.to_string());
+        let config = SqlBackendConfig::with_url(storage_url);
         let storage = PostgresStorage::connect(config.clone()).await?;
         let assertions = async {
             upgrade_and_preserve(&storage).await?;
@@ -293,11 +267,7 @@ async fn postgres_upgrade(version: i64) -> anyhow::Result<()> {
         assertions
     }
     .await;
-    pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
-    admin.close().await;
+    isolated.close().await?;
     result
 }
 
@@ -305,8 +275,6 @@ async fn postgres_upgrade(version: i64) -> anyhow::Result<()> {
 #[ignore = "requires DB_URL pointing to an isolated PostgreSQL test server"]
 async fn postgres_upgrade_defaults_unconfigured_routes_to_text_and_preserves_identity()
 -> anyhow::Result<()> {
-    for version in [20, 21] {
-        postgres_upgrade(version).await?;
-    }
+    tokio::try_join!(postgres_upgrade(20), postgres_upgrade(21))?;
     Ok(())
 }

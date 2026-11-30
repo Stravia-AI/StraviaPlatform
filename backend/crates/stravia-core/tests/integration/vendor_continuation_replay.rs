@@ -26,10 +26,8 @@ use stravia_core::db::models::{
 use stravia_core::provider_models::CreateManualProviderModel;
 use stravia_core::proxy::server::create_router;
 
-#[path = "support/sqlite_fixture.rs"]
-mod sqlite_fixture;
-mod vendor_plugin_artifacts;
-use vendor_plugin_artifacts::install_distributed_vendor_plugin;
+use crate::support::sqlite_fixture;
+use crate::vendor_plugin_artifacts::install_distributed_vendor_plugin;
 
 #[path = "vendor_continuation_replay/claude_context.rs"]
 mod claude_context;
@@ -379,7 +377,7 @@ async fn rejected_thread_is_replayed_inside_one_completed_attempt() -> anyhow::R
     assert_eq!(harness.turn(1).await.0, StatusCode::OK);
     let source = json!({
         "type": "base64", "media_type": "image/png",
-        "data": base64::engine::general_purpose::STANDARD.encode(include_bytes!("fixtures/media/transparent.png"))
+        "data": base64::engine::general_purpose::STANDARD.encode(include_bytes!("../fixtures/media/transparent.png"))
     });
     let (status, body) = harness.messages(vec![
         json!({"role": "user", "content": "Remember the marker."}),

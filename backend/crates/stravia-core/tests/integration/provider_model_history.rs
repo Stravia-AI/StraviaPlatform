@@ -358,15 +358,7 @@ async fn memory_admin_history_preserves_batches_and_retention() -> anyhow::Resul
 
 #[tokio::test]
 async fn sqlite_admin_history_preserves_batches_and_retention() -> anyhow::Result<()> {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .in_memory(true)
-                .foreign_keys(true),
-        )
-        .await?;
-    stravia_core::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = stravia_core::test_support::migrated_sqlite_pool_unleased().await?;
     history_contract(Arc::new(SqliteStorage::from_pool(pool.clone()))).await?;
     pool.close().await;
     Ok(())
@@ -374,23 +366,7 @@ async fn sqlite_admin_history_preserves_batches_and_retention() -> anyhow::Resul
 
 #[tokio::test]
 async fn sqlite_upgrade_keeps_existing_services_without_inventing_history() -> anyhow::Result<()> {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .in_memory(true)
-                .foreign_keys(true),
-        )
-        .await?;
-    let migrations = sqlx::migrate!("./migrations/sqlite");
-    let prefix = sqlx::migrate::Migrator::with_migrations(
-        migrations
-            .iter()
-            .filter(|migration| migration.version < 19)
-            .cloned()
-            .collect(),
-    );
-    prefix.run(pool.migration_pool()).await?;
+    let pool = stravia_core::test_support::migrated_sqlite_pool_through(18).await?;
     sqlx::query("INSERT INTO providers (id, name, protocol, base_url, api_key) VALUES ('existing-service', 'Existing service', 'openai-compatible', 'http://127.0.0.1:1', '')")
         .execute(&pool)
         .await?;
@@ -440,38 +416,21 @@ async fn upgrade_contract(storage: DynStorage, existing_id: &str) -> anyhow::Res
 #[ignore = "requires isolated DB_URL and STRAVIA_TEST_REDIS_URL"]
 async fn postgres_admin_history_preserves_batches_and_retention() -> anyhow::Result<()> {
     let url = std::env::var("DB_URL")?;
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await?;
-    let schema = format!("stravia_model_history_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await?;
-    let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(4)
-        .connect_with(options.options([("search_path", schema.as_str())]))
-        .await?;
+    let isolated = stravia_core::test_support::IsolatedPostgresSchema::connect_through(
+        &url,
+        "stravia_model_history",
+        18,
+        4,
+    )
+    .await?;
+    let pool = isolated.pool.clone();
+    let storage_url = isolated.isolated_url()?;
     let result = async {
-        let migrations = sqlx::migrate!("./migrations/postgres");
-        let prefix = sqlx::migrate::Migrator::with_migrations(
-            migrations
-                .iter()
-                .filter(|migration| migration.version < 19)
-                .cloned()
-                .collect(),
-        );
-        prefix.run(pool.migration_pool()).await?;
         sqlx::query("INSERT INTO providers (id, name, protocol, base_url, api_key) VALUES ('existing-service', 'Existing service', 'openai-compatible', 'http://127.0.0.1:1', '')")
             .execute(&pool)
             .await?;
-        let mut storage_url = url::Url::parse(&url)?;
-        storage_url
-            .query_pairs_mut()
-            .append_pair("options", &format!("-c search_path={schema}"));
         let postgres =
-            PostgresStorage::connect(SqlBackendConfig::with_url(storage_url.to_string())).await?;
+            PostgresStorage::connect(SqlBackendConfig::with_url(storage_url)).await?;
         let storage: DynStorage = Arc::new(postgres.clone());
         stravia_core::migrations::migrate_postgres(&pool, None).await?;
         upgrade_contract(storage.clone(), "existing-service").await?;
@@ -480,10 +439,6 @@ async fn postgres_admin_history_preserves_batches_and_retention() -> anyhow::Res
         result
     }
     .await;
-    pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
-    admin.close().await;
+    isolated.close().await?;
     result
 }

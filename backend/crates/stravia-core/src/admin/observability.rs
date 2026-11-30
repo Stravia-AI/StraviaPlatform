@@ -1098,11 +1098,7 @@ mod tests {
     /// 订阅摊销只跟随所选 Provider；API key 无法归属订阅，只保留按量成本。
     #[tokio::test]
     async fn filtered_stats_include_only_selected_provider_subscriptions() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let end = Utc::now().timestamp_millis() / StatsWindow::BASE_BUCKET_MS
             * StatsWindow::BASE_BUCKET_MS
             - StatsWindow::BASE_BUCKET_MS;

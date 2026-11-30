@@ -695,20 +695,13 @@ fn system_time_seconds() -> i64 {
 mod tests {
     use std::sync::atomic::{AtomicI64, Ordering};
 
-    use sqlx::sqlite::SqlitePoolOptions;
-
     use super::*;
     use crate::storage::SqliteStorage;
 
     async fn auth_at(now: i64) -> (AdminAuth, Arc<AtomicI64>) {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
+        let pool = crate::test_support::migrated_sqlite_pool_unleased()
             .await
             .expect("in-memory SQLite");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("migrations");
         let storage: DynStorage = Arc::new(SqliteStorage::from_pool(pool));
         let now = Arc::new(AtomicI64::new(now));
         let clock_now = Arc::clone(&now);

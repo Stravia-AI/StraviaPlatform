@@ -5,17 +5,17 @@ use sqlx::SqliteConnection;
 async fn required_target_model_migration_preserves_model_targets_and_rpm_settings() {
     let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
     for migration in [
-        include_str!("../migrations/sqlite/0001_baseline.sql"),
-        include_str!("../migrations/sqlite/0002_data_contracts.sql"),
-        include_str!("../migrations/sqlite/0003_estimated_input_tokens.sql"),
-        include_str!("../migrations/sqlite/0004_observation_recovery_indexes.sql"),
-        include_str!("../migrations/sqlite/0005_credential_custom_rules.sql"),
-        include_str!("../migrations/sqlite/0006_model_specification.sql"),
-        include_str!("../migrations/sqlite/0007_history_items.sql"),
-        include_str!("../migrations/sqlite/0008_observation_storage.sql"),
-        include_str!("../migrations/sqlite/0009_rpm_admission.sql"),
-        include_str!("../migrations/sqlite/0010_allowance_suspension.sql"),
-        include_str!("../migrations/sqlite/0011_rpm_destination_pool.sql"),
+        include_str!("../../migrations/sqlite/0001_baseline.sql"),
+        include_str!("../../migrations/sqlite/0002_data_contracts.sql"),
+        include_str!("../../migrations/sqlite/0003_estimated_input_tokens.sql"),
+        include_str!("../../migrations/sqlite/0004_observation_recovery_indexes.sql"),
+        include_str!("../../migrations/sqlite/0005_credential_custom_rules.sql"),
+        include_str!("../../migrations/sqlite/0006_model_specification.sql"),
+        include_str!("../../migrations/sqlite/0007_history_items.sql"),
+        include_str!("../../migrations/sqlite/0008_observation_storage.sql"),
+        include_str!("../../migrations/sqlite/0009_rpm_admission.sql"),
+        include_str!("../../migrations/sqlite/0010_allowance_suspension.sql"),
+        include_str!("../../migrations/sqlite/0011_rpm_destination_pool.sql"),
     ] {
         sqlx::raw_sql(migration).execute(&mut db).await.unwrap();
     }
@@ -43,7 +43,7 @@ async fn required_target_model_migration_preserves_model_targets_and_rpm_setting
         .await
         .unwrap();
     sqlx::raw_sql(include_str!(
-        "../migrations/sqlite/0012_remove_provider_only_targets.sql"
+        "../../migrations/sqlite/0012_remove_provider_only_targets.sql"
     ))
     .execute(&mut db)
     .await

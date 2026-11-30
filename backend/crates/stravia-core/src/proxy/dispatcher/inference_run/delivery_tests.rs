@@ -111,12 +111,7 @@ async fn visible_payloads(observation: &InteractionObservation) -> Vec<serde_jso
 
 #[tokio::test]
 async fn delivered_model_legs_keep_distinct_ordinals_after_late_item_ids() {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    crate::migrations::migrate_sqlite(&pool, None)
+    let pool = crate::test_support::migrated_sqlite_pool_unleased()
         .await
         .unwrap();
     let directory = tempfile::tempdir().unwrap();
@@ -201,12 +196,7 @@ async fn delivered_model_legs_keep_distinct_ordinals_after_late_item_ids() {
 
 #[tokio::test]
 async fn websocket_sent_partial_excludes_unsent_staged_output_and_preserves_item_identity() {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    crate::migrations::migrate_sqlite(&pool, None)
+    let pool = crate::test_support::migrated_sqlite_pool_unleased()
         .await
         .unwrap();
     let directory = tempfile::tempdir().unwrap();
@@ -312,12 +302,7 @@ use crate::model_turn::{CompactionPublication, CompactionReceipt};
 
 #[tokio::test]
 async fn delivered_native_state_survives_later_failure_but_unexposed_states_expire() {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    crate::migrations::migrate_sqlite(&pool, None)
+    let pool = crate::test_support::migrated_sqlite_pool_unleased()
         .await
         .unwrap();
     let directory = tempfile::tempdir().unwrap();

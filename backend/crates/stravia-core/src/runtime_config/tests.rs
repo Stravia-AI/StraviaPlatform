@@ -6,8 +6,7 @@ use crate::{
 
 pub(super) async fn source() -> anyhow::Result<(tempfile::TempDir, sqlx::SqlitePool, DynStorage)> {
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let source: DynStorage = Arc::new(SqliteStorage::from_pool(pool.clone()));
     Ok((directory, pool, source))
 }

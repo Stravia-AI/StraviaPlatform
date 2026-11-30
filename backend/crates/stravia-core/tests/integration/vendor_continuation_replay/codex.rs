@@ -231,7 +231,7 @@ fn static_image_url() -> String {
     format!(
         "data:image/webp;base64,{}",
         base64::engine::general_purpose::STANDARD
-            .encode(include_bytes!("../fixtures/media/static.webp"))
+            .encode(include_bytes!("../../fixtures/media/static.webp"))
     )
 }
 
@@ -359,7 +359,7 @@ async fn socket_miss_replays_history_and_new_images_as_inline_bytes() -> anyhow:
     let new_image = format!(
         "data:image/png;base64,{}",
         base64::engine::general_purpose::STANDARD
-            .encode(include_bytes!("../fixtures/media/transparent.png"))
+            .encode(include_bytes!("../../fixtures/media/transparent.png"))
     );
     let first = send(&gateway, &token, json!([
         {"type": "function_call", "call_id": "read-image", "name": "read_image", "arguments": "{}"},

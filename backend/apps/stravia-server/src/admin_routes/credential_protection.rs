@@ -269,6 +269,7 @@ mod tests {
 
     #[tokio::test]
     async fn reveal_from_a_non_privileged_session_is_forbidden() -> anyhow::Result<()> {
+        stravia_core::test_support::enable_shared_test_cache();
         let directory = tempfile::tempdir()?;
         let gateway = Gateway::new(GatewayConfig {
             data_dir: directory.path().to_path_buf(),

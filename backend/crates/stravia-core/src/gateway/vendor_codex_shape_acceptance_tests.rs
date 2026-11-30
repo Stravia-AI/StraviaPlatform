@@ -458,8 +458,7 @@ async fn legacy_boundary_continuation(
     };
     // These continuation cases restart the Gateway against persistent storage.
     let storage_directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(storage_directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(storage_directory.path()).await?;
     let storage = Arc::new(crate::storage::SqliteStorage::from_pool(pool));
     let (_directory, mut gateway) =
         gateway_for_storage(&dummy, &["openai-codex"], storage.clone()).await?;

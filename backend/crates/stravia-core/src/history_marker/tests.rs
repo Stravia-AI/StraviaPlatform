@@ -1,22 +1,14 @@
 use std::sync::Arc;
 
-use sqlx::sqlite::SqlitePoolOptions;
-
 use super::*;
 use stravia_runtime_contract::protocol::ir::AiItem;
 use stravia_runtime_contract::protocol::ir::AiRequest;
 use stravia_runtime_contract::protocol::ir::MessageContent;
 
 async fn sqlite_pool() -> sqlx::SqlitePool {
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
+    crate::test_support::migrated_sqlite_pool_unleased()
         .await
-        .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
-    pool
+        .expect("SQLite pool")
 }
 
 async fn sqlite_store() -> Arc<dyn HistoryMarkerStore> {
@@ -277,31 +269,16 @@ async fn postgres_history_marker_store_contract_when_configured() {
     else {
         return;
     };
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .expect("PostgreSQL admin pool");
-    let schema = format!("stravia_marker_test_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .expect("create isolated PostgreSQL schema");
-    let options: sqlx::postgres::PgConnectOptions =
-        url.parse().expect("PostgreSQL connection options");
-    let options = options.options([("search_path", schema.as_str())]);
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(options)
-        .await
-        .expect("isolated PostgreSQL pool");
-    crate::migrations::migrate_postgres(&pool, None)
-        .await
-        .expect("PostgreSQL migrations");
-    assert_store_contract(Arc::new(SqlHistoryMarkerStore::postgres(pool.clone()))).await;
-    pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
+    let isolated =
+        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "stravia_marker_test", 2)
+            .await
+            .expect("isolated PostgreSQL schema");
+    assert_store_contract(Arc::new(SqlHistoryMarkerStore::postgres(
+        isolated.pool.clone(),
+    )))
+    .await;
+    isolated
+        .close()
         .await
         .expect("drop isolated PostgreSQL schema");
 }
@@ -309,12 +286,9 @@ async fn postgres_history_marker_store_contract_when_configured() {
 #[tokio::test]
 async fn sqlite_claim_is_atomic_across_store_instances() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let first: Arc<dyn HistoryMarkerStore> = Arc::new(SqlHistoryMarkerStore::sqlite(pool.clone()));
     let second: Arc<dyn HistoryMarkerStore> = Arc::new(SqlHistoryMarkerStore::sqlite(pool));
     let owner = principal("owner");
@@ -1658,33 +1632,15 @@ async fn postgres_marker_reclaims_only_after_pending_or_published_floor() {
     let url = std::env::var("DATABASE_URL")
         .or_else(|_| std::env::var("DB_URL"))
         .expect("DATABASE_URL");
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .expect("admin pool");
-    let schema = format!("stravia_marker_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .expect("create schema");
-    let options: sqlx::postgres::PgConnectOptions = url.parse().expect("options");
-    let options = options.options([("search_path", schema.as_str())]);
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(options)
-        .await
-        .expect("isolated pool");
-    crate::migrations::migrate_postgres(&pool, None)
-        .await
-        .unwrap();
-    assert_marker_retention_floor(Arc::new(SqlHistoryMarkerStore::postgres(pool.clone()))).await;
-    pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .expect("drop schema");
-    admin.close().await;
+    let isolated =
+        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "stravia_marker", 2)
+            .await
+            .expect("isolated schema");
+    assert_marker_retention_floor(Arc::new(SqlHistoryMarkerStore::postgres(
+        isolated.pool.clone(),
+    )))
+    .await;
+    isolated.close().await.expect("drop schema");
 }
 
 #[cfg(test)]
@@ -1756,12 +1712,9 @@ async fn during_outside_write<T>(pool: &sqlx::SqlitePool, operation: impl Future
 #[tokio::test]
 async fn sqlite_marker_writes_wait_for_writer_outside_the_gateway() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let store = SqlHistoryMarkerStore::sqlite(pool.clone());
     let owner = principal("owner");
     let platform = |id: &str, execution_limit| PlatformMarkerInput {

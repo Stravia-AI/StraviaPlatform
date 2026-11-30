@@ -897,12 +897,9 @@ async fn committed_root_materializes_through_the_public_store_interface() {
 #[tokio::test]
 async fn sqlite_turn_chain_survives_store_reconstruction() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let id = TurnNodeId::response();
     // 同一池上的多个 store 自动共享写协调。
     SqlTurnChainStore::sqlite(
@@ -1538,12 +1535,9 @@ async fn temporary_sqlite_reusable_prefix_store_contract() {
 #[tokio::test]
 async fn sqlite_reusable_prefix_store_contract() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     assert_reusable_prefix_store_contract(Arc::new(SqlTurnChainStore::sqlite(
         pool,
         crate::history_retention::HistoryRetention::for_tests(),
@@ -1793,29 +1787,12 @@ async fn postgres_reusable_prefix_store_contract_when_configured() {
     else {
         return;
     };
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .expect("PostgreSQL admin pool");
-    let schema = format!("stravia_prefix_test_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .expect("create isolated PostgreSQL schema");
-    let options: sqlx::postgres::PgConnectOptions =
-        url.parse().expect("PostgreSQL connection options");
-    let options = options.options([("search_path", schema.as_str())]);
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(4)
-        .connect_with(options)
-        .await
-        .expect("isolated PostgreSQL pool");
-    crate::migrations::migrate_postgres(&pool, None)
-        .await
-        .expect("PostgreSQL migrations");
+    let isolated =
+        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "stravia_prefix_test", 4)
+            .await
+            .expect("isolated PostgreSQL schema");
     let store = SqlTurnChainStore::postgres(
-        pool.clone(),
+        isolated.pool.clone(),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     assert_prefix_rebuild_decodes_shared_ancestors_once(&store).await;
@@ -1828,9 +1805,8 @@ async fn postgres_reusable_prefix_store_contract_when_configured() {
     assert_deleting_retention_contract(&store).await;
     assert_node_kind_contract(&store).await;
     assert_redaction_references_contract(&store).await;
-    pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
+    isolated
+        .close()
         .await
         .expect("drop isolated PostgreSQL schema");
 }
@@ -1896,12 +1872,9 @@ async fn reusable_prefix_lookup_is_principal_scoped_and_longest_first() {
 #[tokio::test]
 async fn sqlite_reusable_prefix_metadata_survives_store_reconstruction() {
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     // 同一池上的多个 store 自动共享写协调。
     SqlTurnChainStore::sqlite(
         pool.clone(),
@@ -1961,12 +1934,9 @@ async fn sqlite_ancestor_walks_do_not_scan_unrelated_principal_nodes() {
     const TICK_BUDGET: u32 = 200;
 
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let owner = principal("owner");
     let setup = SqlTurnChainStore::sqlite(
         pool.clone(),
@@ -2098,12 +2068,9 @@ async fn sqlite_prefix_lookup_does_not_scan_unrelated_namespace_nodes() {
     const TICK_BUDGET: u32 = 100;
 
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let pool = crate::db::init_pool(data_dir.path())
+    let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
         .await
         .expect("SQLite pool");
-    crate::migrations::migrate_sqlite(&pool, None)
-        .await
-        .expect("SQLite migrations");
     let owner = principal("owner");
     let now = chrono::Utc::now().timestamp_millis();
     let mut writer = pool.begin_write().await.expect("SQLite writer");

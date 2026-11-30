@@ -8011,6 +8011,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "stable_deref_trait",
+ "stravia-core",
  "stravia-credential-protection",
  "stravia-media",
  "stravia-protocol-codec",

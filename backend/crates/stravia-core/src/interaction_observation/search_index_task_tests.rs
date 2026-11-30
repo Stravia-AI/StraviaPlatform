@@ -24,7 +24,7 @@ enum Db {
 struct Fixture {
     db: Db,
     directory: tempfile::TempDir,
-    admin: Option<(PgPool, String)>,
+    isolated: Option<crate::test_support::IsolatedPostgresSchema>,
 }
 
 impl Fixture {
@@ -32,31 +32,24 @@ impl Fixture {
         Ok(Self {
             db: Db::Sqlite(crate::test_support::migrated_sqlite_pool().await?),
             directory: tempfile::tempdir()?,
-            admin: None,
+            isolated: None,
         })
     }
 
     async fn postgres() -> anyhow::Result<Self> {
         let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
             .expect("set STRAVIA_TEST_POSTGRES_URL to an isolated PostgreSQL test database");
-        let admin = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await?;
-        let schema = format!("stravia_index_task_test_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await?;
-        let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(4)
-            .connect_with(options.options([("search_path", schema.as_str())]))
-            .await?;
-        crate::migrations::migrate_postgres(&pool, None).await?;
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_index_task_test",
+            4,
+        )
+        .await?;
+        let pool = isolated.pool.clone();
         Ok(Self {
             db: Db::Postgres(pool),
             directory: tempfile::tempdir()?,
-            admin: Some((admin, schema)),
+            isolated: Some(isolated),
         })
     }
 
@@ -163,11 +156,8 @@ impl Fixture {
             Db::Sqlite(pool) => pool.close().await,
             Db::Postgres(pool) => pool.close().await,
         }
-        if let Some((admin, schema)) = self.admin {
-            sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-                .execute(&admin)
-                .await?;
-            admin.close().await;
+        if let Some(isolated) = self.isolated {
+            isolated.close().await?;
         }
         Ok(())
     }

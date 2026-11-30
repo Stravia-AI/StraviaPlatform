@@ -331,11 +331,57 @@ legacy_backend!(
     "substr(attrs,-14)"
 );
 legacy_backend!(
-    retire_postgres,
+    retire_postgres_data,
     sqlx::Postgres,
     sqlx::PgConnection<'_>,
     "substr(attrs,octet_length(attrs)-13)"
 );
+
+/// 0055 前先将 `turn_node_redaction_mappings_release` 升级为语句级触发器（与 0065 定义一致），
+/// 避免 0055 在 PostgreSQL 批量删除高扇出旧映射引用时触发 MVCC 行级 O(N^2) 索引扫描。
+pub(crate) async fn retire_postgres(connection: &mut sqlx::PgConnection<'_>) -> anyhow::Result<()> {
+    retire_postgres_data(connection).await?;
+    let has_rows: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM turn_node_redaction_mappings LIMIT 1)")
+            .fetch_one(&mut *connection)
+            .await?;
+    if !has_rows {
+        return Ok(());
+    }
+    let mut tx = connection.begin().await?;
+    sqlx::raw_sql(
+        "DROP TRIGGER IF EXISTS turn_node_redaction_mappings_release ON turn_node_redaction_mappings;\n\
+         CREATE OR REPLACE FUNCTION turn_node_redaction_mappings_release() RETURNS trigger\n\
+             LANGUAGE plpgsql\n\
+             AS $$\n\
+         BEGIN\n\
+             IF NOT EXISTS (SELECT 1 FROM old_rows) THEN\n\
+                 RETURN NULL;\n\
+             END IF;\n\
+             PERFORM 1\n\
+             FROM reversible_redaction_mappings m\n\
+             WHERE m.reference IN (SELECT DISTINCT reference FROM old_rows)\n\
+             ORDER BY m.reference\n\
+             FOR NO KEY UPDATE;\n\
+             INSERT INTO redaction_mapping_gc(reference)\n\
+             SELECT m.reference\n\
+             FROM reversible_redaction_mappings m\n\
+             WHERE m.reference IN (SELECT DISTINCT reference FROM old_rows)\n\
+               AND NOT EXISTS (\n\
+                   SELECT 1 FROM turn_node_redaction_mappings r WHERE r.reference = m.reference\n\
+               )\n\
+             ON CONFLICT (reference) DO NOTHING;\n\
+             RETURN NULL;\n\
+         END $$;\n\
+         CREATE TRIGGER turn_node_redaction_mappings_release AFTER DELETE ON turn_node_redaction_mappings\n\
+             REFERENCING OLD TABLE AS old_rows\n\
+             FOR EACH STATEMENT EXECUTE FUNCTION turn_node_redaction_mappings_release();",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests;

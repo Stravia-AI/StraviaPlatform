@@ -94,8 +94,7 @@ async fn inference_listener() -> anyhow::Result<(
 async fn antigravity_real_wasm_inference_matches_inference_capture() -> anyhow::Result<()> {
     let (address, certificate, listener) = inference_listener().await?;
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let gateway = Gateway::from_storage_with_vendor_network(
         GatewayConfig {
             data_dir: directory.path().to_path_buf(),
@@ -356,8 +355,7 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
         assert_eq!(parts[4], steps);
     };
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let gateway = Gateway::from_storage_with_vendor_network(
         GatewayConfig {
             data_dir: directory.path().to_path_buf(),

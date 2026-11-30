@@ -1,10 +1,7 @@
 use futures::FutureExt;
 use serde_json::json;
-use sqlx::migrate::Migrator;
 
-use crate::migrations::{
-    migrate_postgres, migrate_sqlite, run_postgres_migrator, run_sqlite_migrator,
-};
+use crate::migrations::{migrate_postgres, migrate_sqlite};
 
 macro_rules! cleanup_fixture {
     ($name:ident, $pool:ty, $migrate:ident, $setup:literal, $trigger:literal, $drop:literal) => {
@@ -157,22 +154,16 @@ cleanup_fixture!(
 #[tokio::test]
 async fn sqlite_legacy_cleanup_deletes_referenced_mappings_and_resumes() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
+    let db_path = directory.path().join("upgrade.db");
+    crate::test_support::seed_sqlite_file_through(&db_path, 54).await?;
     let options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(directory.path().join("upgrade.db"))
+        .filename(&db_path)
         .create_if_missing(true)
         .foreign_keys(true);
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options)
         .await?;
-    let all = sqlx::migrate!("./migrations/sqlite");
-    let prefix = Migrator::with_migrations(
-        all.iter()
-            .filter(|migration| migration.version <= 54)
-            .cloned()
-            .collect(),
-    );
-    run_sqlite_migrator(&pool, &prefix, None).await?;
     let result = sqlite_cleanup(&pool).await;
     let violations = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&pool)
@@ -188,47 +179,22 @@ async fn postgres_legacy_cleanup_deletes_referenced_mappings_and_resumes_when_co
     let Ok(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL") else {
         return Ok(());
     };
-    let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-    let control_pool = sqlx::PgPool::connect(&url).await?;
-    let schema = format!("legacy_cleanup_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&control_pool)
-        .await?;
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(options.options([("search_path", schema.as_str())]))
+    let isolated =
+        crate::test_support::IsolatedPostgresSchema::connect_through(&url, "legacy_cleanup", 54, 2)
+            .await?;
+    let result = std::panic::AssertUnwindSafe(postgres_cleanup(&isolated.pool))
+        .catch_unwind()
         .await;
-    let result = match pool {
-        Ok(pool) => {
-            let result = std::panic::AssertUnwindSafe(async {
-                let all = sqlx::migrate!("./migrations/postgres");
-                let prefix = Migrator::with_migrations(
-                    all.iter()
-                        .filter(|migration| migration.version <= 54)
-                        .cloned()
-                        .collect(),
-                );
-                run_postgres_migrator(&pool, &prefix, None).await?;
-                postgres_cleanup(&pool).await
-            })
-            .catch_unwind()
-            .await;
-            pool.close().await;
-            result
-        }
-        Err(error) => Ok(Err(error.into())),
-    };
-    let cleanup = sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&control_pool)
-        .await;
-    control_pool.close().await;
+    let cleanup = isolated.close().await;
     match result {
-        Ok(result) => result?,
+        Ok(result) => {
+            result?;
+            cleanup?;
+            Ok(())
+        }
         Err(panic) => {
             cleanup?;
             std::panic::resume_unwind(panic);
         }
     }
-    cleanup?;
-    Ok(())
 }

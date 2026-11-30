@@ -51,7 +51,10 @@ macro_rules! claim_columns {
 
 /// SQLite 写租约外的只读预读：预热历史与 Observation 引用索引页；journal
 /// 表在旧迁移阶段可能不存在，因此只在事务内作权威检查。结果不参与任何判断。
-pub(crate) async fn read_ahead_unreferenced(pool: &SqlitePool, ids: &[i64]) -> anyhow::Result<()> {
+pub(crate) async fn read_ahead_unreferenced(
+    conn: &mut sqlx::SqliteConnection<'_>,
+    ids: &[i64],
+) -> anyhow::Result<()> {
     for chunk in ids.chunks(400) {
         let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             "SELECT COUNT(*) FROM contents c WHERE c.id IN (",
@@ -62,7 +65,7 @@ pub(crate) async fn read_ahead_unreferenced(pool: &SqlitePool, ids: &[i64]) -> a
         }
         list.push_unseparated(") AND ");
         query.push(unreferenced!("c.id"));
-        query.build().fetch_one(pool).await?;
+        query.build().fetch_one(&mut *conn).await?;
     }
     Ok(())
 }

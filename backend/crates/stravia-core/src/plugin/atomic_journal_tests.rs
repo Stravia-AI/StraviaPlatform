@@ -985,8 +985,7 @@ async fn memory_boundary_candidates_follow_checkpoint_lineage() -> anyhow::Resul
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_journal_persistence() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     // 完整日志场景的 future 在调试构建下超出默认测试线程栈；放到堆上执行。
     let result = Box::pin(scenario(Database::Sqlite(pool.clone()))).await;
     pool.close().await;
@@ -997,29 +996,13 @@ async fn sqlite_journal_persistence() -> anyhow::Result<()> {
 #[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
 async fn postgres_journal_persistence() -> anyhow::Result<()> {
     let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await?;
-    let schema = format!("journal_test_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await?;
-    let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(8)
-        .connect_with(options.options([("search_path", schema.as_str())]))
-        .await?;
-    let task_pool = pool.clone();
-    let result = tokio::spawn(async move {
-        crate::migrations::migrate_postgres(&task_pool, None).await?;
-        Box::pin(scenario(Database::Postgres(task_pool))).await
-    })
-    .await;
-    pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    let isolated =
+        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "journal_test", 4)
+            .await?;
+    let task_pool = isolated.pool.clone();
+    let result =
+        tokio::spawn(async move { Box::pin(scenario(Database::Postgres(task_pool))).await }).await;
+    isolated.close().await?;
     match result {
         Ok(result) => result,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),

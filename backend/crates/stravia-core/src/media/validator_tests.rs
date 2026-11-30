@@ -232,12 +232,9 @@ mod tests {
     #[tokio::test]
     async fn agent_validator_cites_only_sources_declared_by_the_media_prompt() {
         let data_dir = tempfile::tempdir().expect("temporary data directory");
-        let pool = crate::db::init_pool(data_dir.path())
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("SQLite migrations");
         let artifacts = Arc::new(LocalArtifactStore::sqlite(
             pool.clone(),
             data_dir.path().join("artifacts"),
@@ -303,12 +300,9 @@ mod tests {
     #[tokio::test]
     async fn shared_derivative_does_not_widen_evidence_to_undeclared_sources() {
         let data_dir = tempfile::tempdir().expect("temporary data directory");
-        let pool = crate::db::init_pool(data_dir.path())
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("SQLite migrations");
         let artifacts = Arc::new(LocalArtifactStore::sqlite(
             pool.clone(),
             data_dir.path().join("artifacts"),
@@ -441,12 +435,9 @@ mod tests {
     #[tokio::test]
     async fn document_evidence_requires_manifest_derivative_and_declared_text() {
         let data_dir = tempfile::tempdir().expect("temporary data directory");
-        let pool = crate::db::init_pool(data_dir.path())
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("SQLite migrations");
         let artifacts = Arc::new(LocalArtifactStore::sqlite(
             pool.clone(),
             data_dir.path().join("artifacts"),

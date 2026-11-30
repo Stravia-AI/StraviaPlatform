@@ -424,14 +424,9 @@ mod tests {
         crate::Gateway,
         crate::interaction_observation::InteractionObservation,
     ) {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
+        let pool = crate::test_support::migrated_sqlite_pool_unleased()
             .await
             .expect("SQLite pool");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("SQLite migrations");
         let directory = tempfile::tempdir().expect("temp dir");
         let gateway = crate::Gateway::from_storage(
             crate::config::GatewayConfig {

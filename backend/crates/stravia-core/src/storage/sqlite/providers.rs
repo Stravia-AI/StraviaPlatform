@@ -480,26 +480,15 @@ async fn load_cost_bases(
 
 #[cfg(test)]
 mod tests {
-    use sqlx::sqlite::SqlitePoolOptions;
-
     use super::*;
     use crate::db::models::{ProviderCredentialVersion, UpsertOAuthCredential};
     use crate::storage::sqlite::oauth::SqliteOAuthCredentialStore;
     use crate::storage::traits::OAuthCredentialStore;
 
     async fn store() -> SqliteProviderStore {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
+        let pool = crate::test_support::migrated_sqlite_pool_unleased()
             .await
             .expect("SQLite pool");
-        sqlx::query("PRAGMA foreign_keys = ON")
-            .execute(&pool)
-            .await
-            .expect("foreign keys");
-        crate::migrations::migrate_sqlite(&pool, None)
-            .await
-            .expect("migrations");
         SqliteProviderStore {
             plugin_store: PluginStore::sqlite(pool.clone()),
             pool,

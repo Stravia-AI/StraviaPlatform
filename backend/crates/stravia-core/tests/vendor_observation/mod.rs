@@ -7,7 +7,7 @@ use stravia_core::admin::{
     BundleRequest, BundleResourceKind, ObservationStream, ObservationUpdate,
 };
 
-pub(super) async fn finished_observation(
+pub(crate) async fn finished_observation(
     gateway: &Gateway,
     observations: &mut ObservationStream,
 ) -> anyhow::Result<(String, String)> {
@@ -35,7 +35,7 @@ pub(super) async fn finished_observation(
     .await?
 }
 
-pub(super) fn wire_payload_bytes(record: &serde_json::Value) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn wire_payload_bytes(record: &serde_json::Value) -> anyhow::Result<Vec<u8>> {
     let payload = record["payload"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("wire record payload is not byte-backed"))?;
@@ -47,7 +47,7 @@ pub(super) fn wire_payload_bytes(record: &serde_json::Value) -> anyhow::Result<V
     Ok(payload.as_bytes().to_vec())
 }
 
-pub(super) async fn observation_bundle_records(
+pub(crate) async fn observation_bundle_records(
     gateway: &Gateway,
     interaction_id: &str,
 ) -> anyhow::Result<Vec<serde_json::Value>> {

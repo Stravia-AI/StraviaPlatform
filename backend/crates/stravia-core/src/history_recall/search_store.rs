@@ -612,7 +612,7 @@ mod count_unindexed_tests;
 mod tests {
     use super::parse_query;
     use super::{SearchScope, search};
-    use sqlx::{PgPool, SqlitePool};
+    use sqlx::SqlitePool;
 
     struct SearchFixture {
         observation: crate::interaction_observation::InteractionObservation,
@@ -622,11 +622,7 @@ mod tests {
 
     enum Backend {
         Sqlite(SqlitePool),
-        Postgres {
-            pool: PgPool,
-            admin: PgPool,
-            schema: String,
-        },
+        Postgres(crate::test_support::IsolatedPostgresSchema),
     }
 
     impl SearchFixture {
@@ -653,23 +649,15 @@ mod tests {
             let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
                 .expect("set STRAVIA_TEST_POSTGRES_URL to an isolated test database");
             let directory = tempfile::tempdir()?;
-            let admin = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(1)
-                .connect(&url)
-                .await?;
-            let schema = format!("stravia_search_test_{}", uuid::Uuid::new_v4().simple());
-            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-                .execute(&admin)
-                .await?;
-            let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-            let pool = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(4)
-                .connect_with(options.options([("search_path", schema.as_str())]))
-                .await?;
-            crate::migrations::migrate_postgres(&pool, None).await?;
+            let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+                &url,
+                "stravia_search_test",
+                4,
+            )
+            .await?;
             let observation = crate::interaction_observation::InteractionObservation::new(
                 None,
-                Some(pool.clone()),
+                Some(isolated.pool.clone()),
                 directory.path().to_path_buf(),
                 crate::history_retention::HistoryRetention::new(1),
                 true,
@@ -678,11 +666,7 @@ mod tests {
             .await;
             Ok(Self {
                 observation,
-                backend: Backend::Postgres {
-                    pool,
-                    admin,
-                    schema,
-                },
+                backend: Backend::Postgres(isolated),
                 _directory: directory,
             })
         }
@@ -694,8 +678,8 @@ mod tests {
                     sqlx::raw_sql(sql).execute(&mut *tx).await?;
                     tx.commit().await?;
                 }
-                Backend::Postgres { pool, .. } => {
-                    sqlx::raw_sql(sql).execute(pool).await?;
+                Backend::Postgres(isolated) => {
+                    sqlx::raw_sql(sql).execute(&isolated.pool).await?;
                 }
             }
             Ok(())
@@ -705,19 +689,7 @@ mod tests {
             self.observation.shutdown().await;
             match self.backend {
                 Backend::Sqlite(pool) => pool.close().await,
-                Backend::Postgres {
-                    pool,
-                    admin,
-                    schema,
-                } => {
-                    pool.close().await;
-                    let result =
-                        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-                            .execute(&admin)
-                            .await;
-                    admin.close().await;
-                    result?;
-                }
+                Backend::Postgres(isolated) => isolated.close().await?,
             }
             Ok(())
         }
@@ -737,9 +709,9 @@ mod tests {
                 sqlx::query("INSERT INTO history_search_progress(interaction_id,last_event_sequence,indexed_terminal) VALUES ('current',1,1),('past',1,1)").execute(&mut *tx).await?;
                 tx.commit().await?;
             }
-            Backend::Postgres { pool, .. } => {
-                sqlx::query("INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens) VALUES ('current','owner','current',1,0,3,1000,0,6,'needle:1'),('past','owner','past',2,0,3,1000,0,6,'needle:1')").execute(pool).await?;
-                sqlx::query("INSERT INTO history_search_progress(interaction_id,last_event_sequence,indexed_terminal) VALUES ('current',1,true),('past',1,true)").execute(pool).await?;
+            Backend::Postgres(isolated) => {
+                sqlx::query("INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens) VALUES ('current','owner','current',1,0,3,1000,0,6,'needle:1'),('past','owner','past',2,0,3,1000,0,6,'needle:1')").execute(&isolated.pool).await?;
+                sqlx::query("INSERT INTO history_search_progress(interaction_id,last_event_sequence,indexed_terminal) VALUES ('current',1,true),('past',1,true)").execute(&isolated.pool).await?;
             }
         }
         let query = parse_query("needle").unwrap();
@@ -796,8 +768,8 @@ mod tests {
                 sqlx::raw_sql("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2001) INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end) SELECT 'i'||x,'owner','i'||x,x,0,1,1000+x,0,10 FROM n; INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end) VALUES ('expired','owner','expired',3001,0,3,800,0,10),('mcp','owner','mcp',3002,0,3,5000,0,10); INSERT INTO history_search_segments_fts(rowid,tokens) SELECT id,CASE WHEN event_sequence=2001 THEN 'broad' ELSE 'broad edge' END FROM history_search_segments").execute(&mut *tx).await?;
                 tx.commit().await?;
             }
-            Backend::Postgres { pool, .. } => {
-                sqlx::raw_sql("INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens) SELECT 'i'||x,'owner','i'||x,x,0,1,1000+x,0,10,CASE WHEN x=2001 THEN 'broad:1'::tsvector ELSE 'broad:1 edge:2'::tsvector END FROM generate_series(1,2001) x; INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens) VALUES ('expired','owner','expired',3001,0,3,800,0,10,'broad:1 edge:2'),('mcp','owner','mcp',3002,0,3,5000,0,10,'broad:1 edge:2')").execute(pool).await?;
+            Backend::Postgres(isolated) => {
+                sqlx::raw_sql("INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens) SELECT 'i'||x,'owner','i'||x,x,0,1,1000+x,0,10,CASE WHEN x=2001 THEN 'broad:1'::tsvector ELSE 'broad:1 edge:2'::tsvector END FROM generate_series(1,2001) x; INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens) VALUES ('expired','owner','expired',3001,0,3,800,0,10,'broad:1 edge:2'),('mcp','owner','mcp',3002,0,3,5000,0,10,'broad:1 edge:2')").execute(&isolated.pool).await?;
             }
         }
         // 词项按用户原文回显（大小写、全角不归一化）。

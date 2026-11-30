@@ -257,10 +257,32 @@ fn provider(model: &str, key: &str, region: &str) -> ProviderSnapshot {
     }
 }
 
+fn cached_runtime() -> VendorRuntime {
+    let dir = std::env::var_os("STRAVIA_TEST_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("NEXTEST")
+                .filter(|v| !v.is_empty())
+                .map(|_| std::env::temp_dir().join("stravia-test-runtime-cache"))
+        })
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../..")
+                .join("target/test-runtime-cache")
+        })
+        .join("wasmtime-images");
+    VendorRuntime::with_cache(&dir)
+        .or_else(|_| {
+            VendorRuntime::with_cache(std::env::temp_dir().join("stravia-test-wasmtime-images"))
+        })
+        .unwrap_or_else(|_| VendorRuntime::new().expect("runtime"))
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires a built Kiro component; run task build:vendors:all"]
 async fn device_sign_in_omits_the_hint_and_authenticates_the_profile() {
-    let runtime = VendorRuntime::new().unwrap();
+    let runtime = cached_runtime();
     let plugin = runtime
         .load(&std::fs::read(artifact()).unwrap())
         .await
@@ -431,7 +453,7 @@ async fn device_sign_in_omits_the_hint_and_authenticates_the_profile() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires a built Kiro component; run task build:vendors:all"]
 async fn allowance_reads_the_regional_management_endpoint_without_generating() {
-    let runtime = VendorRuntime::new().unwrap();
+    let runtime = cached_runtime();
     let plugin = runtime
         .load(&std::fs::read(artifact()).unwrap())
         .await
@@ -476,7 +498,7 @@ async fn allowance_reads_the_regional_management_endpoint_without_generating() {
 #[ignore = "requires a built Kiro component; run task build:vendors:all"]
 async fn offline_component_inference_contract() {
     let bytes = std::fs::read(artifact()).expect("read Kiro component");
-    let runtime = VendorRuntime::new().expect("runtime");
+    let runtime = cached_runtime();
     let plugin = runtime.load(&bytes).await.expect("load Kiro component");
     let services = Arc::new(FakeServices::default());
 
@@ -635,7 +657,7 @@ async fn offline_component_inference_contract() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires a built Kiro component; run task build:vendors:all"]
 async fn descriptor_exposes_four_device_channels_and_enterprise_fields() {
-    let runtime = VendorRuntime::new().unwrap();
+    let runtime = cached_runtime();
     let plugin = runtime
         .load(&std::fs::read(artifact()).unwrap())
         .await
@@ -687,7 +709,7 @@ async fn descriptor_exposes_four_device_channels_and_enterprise_fields() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires a built Kiro component; run task build:vendors:all"]
 async fn github_device_authorization_uses_provider_hint() {
-    let runtime = VendorRuntime::new().unwrap();
+    let runtime = cached_runtime();
     let plugin = runtime
         .load(&std::fs::read(artifact()).unwrap())
         .await
@@ -756,7 +778,7 @@ async fn github_device_authorization_uses_provider_hint() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires a built Kiro component; run task build:vendors:all"]
 async fn oidc_device_registration_refresh_and_profile_routing() {
-    let runtime = VendorRuntime::new().unwrap();
+    let runtime = cached_runtime();
     let plugin = runtime
         .load(&std::fs::read(artifact()).unwrap())
         .await
@@ -925,7 +947,7 @@ async fn oidc_device_registration_refresh_and_profile_routing() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires a built Kiro component; run task build:vendors:all"]
 async fn enterprise_device_sign_in_rejects_organization_opt_out() {
-    let runtime = VendorRuntime::new().unwrap();
+    let runtime = cached_runtime();
     let plugin = runtime
         .load(&std::fs::read(artifact()).unwrap())
         .await
@@ -990,7 +1012,7 @@ async fn enterprise_device_sign_in_rejects_organization_opt_out() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires a built Kiro component; run task build:vendors:all"]
 async fn system_prompt_user_injection_defaults_on_and_can_be_disabled() {
-    let runtime = VendorRuntime::new().unwrap();
+    let runtime = cached_runtime();
     let plugin = runtime
         .load(&std::fs::read(artifact()).unwrap())
         .await

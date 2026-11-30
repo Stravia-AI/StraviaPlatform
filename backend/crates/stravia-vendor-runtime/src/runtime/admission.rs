@@ -71,16 +71,16 @@ impl AdmissionRecords {
         })
         .map_err(io::Error::other)?;
         let destination = self.path(digest);
-        // 先写临时文件再改名：崩溃不会留下被截断的记录。
-        let temporary = destination.with_extension("json.tmp");
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, &destination).inspect_err(|_| {
-            // 改名失败时尽力清理临时文件；清理失败不改变要报告的原始错误。
-            let _ = std::fs::remove_file(&temporary);
-        })
+        // 使用独立临时文件再原子替换：并发写入或崩溃都不会留下被截断的记录。
+        let mut temporary = tempfile::Builder::new()
+            .prefix(".admission-")
+            .tempfile_in(&self.directory)?;
+        temporary.write_all(&bytes)?;
+        temporary.as_file().sync_all()?;
+        temporary
+            .persist(&destination)
+            .map_err(|error| error.error)?;
+        Ok(())
     }
 
     /// 作废记录。记录本就不存在不算错误。

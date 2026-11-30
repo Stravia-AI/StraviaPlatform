@@ -152,6 +152,7 @@ struct Inner {
     active_traces: Arc<Mutex<HashMap<String, TraceHandle>>>,
     partial_trace_count: Arc<AtomicU64>,
     ephemeral_root: Option<PathBuf>,
+    read_ahead_plan: tokio::sync::OnceCell<retention::ReadAheadPlan>,
     shutdown: stravia_runtime_contract::CancellationToken,
     stopped: AtomicBool,
 }
@@ -260,6 +261,7 @@ impl InteractionObservation {
                 active_traces,
                 partial_trace_count,
                 ephemeral_root,
+                read_ahead_plan: tokio::sync::OnceCell::new(),
                 shutdown: stravia_runtime_contract::CancellationToken::new(),
                 stopped: AtomicBool::new(false),
             }),
@@ -638,7 +640,10 @@ impl InteractionObservation {
         loop {
             // 预读在写者任务之外进行：写者与全库写租约都只等删除本身。
             if let Some(cutoff) = expired_before {
-                self.inner.store.read_ahead_expired(cutoff).await?;
+                self.inner
+                    .store
+                    .read_ahead_expired(cutoff, &self.inner.read_ahead_plan)
+                    .await?;
             }
             let (done, receiver) = oneshot::channel();
             self.inner
@@ -4377,8 +4382,7 @@ mod snapshot_tests {
     #[tokio::test]
     async fn clear_debug_active_trace_does_not_resurrect() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let observation = test_observation(&pool, directory.path(), true).await;
         observation.set_debug_enabled(true);
         let active = test_run(&observation, "cleared-active", facts(Vec::new()));
@@ -4459,8 +4463,7 @@ mod snapshot_tests {
     #[tokio::test]
     async fn clear_debug_retires_unadmitted_trace_without_active_writer() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let observation = test_observation(&pool, directory.path(), true).await;
         observation.set_debug_enabled(true);
         let ingress = observation.observe_ingress(IngressStart {
@@ -4517,8 +4520,7 @@ mod snapshot_tests {
     async fn wire_capture_is_eligible_at_the_durable_sequence_it_was_observed_at()
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let observation = test_observation(&pool, directory.path(), true).await;
         observation.set_debug_enabled(true);
         let observer = test_run(&observation, "wire-frontier", facts(Vec::new()));
@@ -4562,8 +4564,7 @@ mod snapshot_tests {
     #[tokio::test]
     async fn blocked_trace_root_retains_terminal_manifest_state() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let observation = test_observation(&pool, directory.path(), true).await;
         observation.set_debug_enabled(true);
         // Displace the managed root after startup so every manifest write fails.
@@ -4622,8 +4623,7 @@ mod snapshot_tests {
     #[tokio::test]
     async fn trace_capture_flushes_to_files_without_database_debug_events() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let pool = crate::db::init_pool(directory.path()).await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let observation = test_observation(&pool, directory.path(), true).await;
         for enabled in [true, false] {
             observation.set_debug_enabled(enabled);
@@ -7420,31 +7420,20 @@ mod snapshot_tests {
         let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
             .expect("set STRAVIA_TEST_POSTGRES_URL to run PostgreSQL reuse contracts");
         let directory = tempfile::tempdir()?;
-        let admin = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await
-            .expect("PostgreSQL admin pool");
-        let schema = format!("stravia_reuse_test_{}", uuid::Uuid::new_v4().simple());
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_reuse_test",
+            2,
+        )
+        .await
+        .expect("isolated PostgreSQL schema");
         let options: sqlx::postgres::PgConnectOptions =
             url.parse().expect("PostgreSQL connection options");
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .connect_with(options.clone().options([("search_path", schema.as_str())]))
-            .await
-            .expect("isolated PostgreSQL pool");
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .expect("create isolated PostgreSQL schema");
 
         let diagnostics = directory.path().to_path_buf();
-        let scenario_pool = pool.clone();
-        let scenario_schema = schema.clone();
+        let scenario_pool = isolated.pool.clone();
+        let scenario_schema = isolated.schema().to_owned();
         let scenario = tokio::spawn(async move {
-            crate::migrations::migrate_postgres(&scenario_pool, None)
-                .await
-                .expect("PostgreSQL migrations");
             let now = chrono::Utc::now().timestamp_millis();
             let store = store::ObservationStore::Postgres(
                 scenario_pool.clone(),
@@ -7476,12 +7465,10 @@ mod snapshot_tests {
         .await;
 
         // Keep cleanup outside the task so contract panics still drop the schema.
-        pool.close().await;
-        let cleanup = sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await;
-        admin.close().await;
-        cleanup.expect("drop isolated PostgreSQL schema");
+        isolated
+            .close()
+            .await
+            .expect("drop isolated PostgreSQL schema");
         if let Err(error) = scenario {
             if error.is_panic() {
                 std::panic::resume_unwind(error.into_panic());
@@ -7494,15 +7481,16 @@ mod snapshot_tests {
     #[tokio::test]
     async fn credential_discovery_rows_survive_restart() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
+        let db_path = directory.path().join("observations.sqlite");
+        crate::test_support::seed_sqlite_file_latest(&db_path).await?;
         let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(directory.path().join("observations.sqlite"))
+            .filename(&db_path)
             .create_if_missing(true)
             .foreign_keys(true);
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options.clone())
             .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
         let now = chrono::Utc::now().timestamp_millis();
         let seed_store = store::ObservationStore::Sqlite(
             pool.clone(),
@@ -7536,31 +7524,20 @@ mod snapshot_tests {
         let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
             .expect("set STRAVIA_TEST_POSTGRES_URL to run PostgreSQL discovery contracts");
         let directory = tempfile::tempdir()?;
-        let admin = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await
-            .expect("PostgreSQL admin pool");
-        let schema = format!("stravia_discovery_test_{}", uuid::Uuid::new_v4().simple());
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_discovery_test",
+            2,
+        )
+        .await
+        .expect("isolated PostgreSQL schema");
         let options: sqlx::postgres::PgConnectOptions =
             url.parse().expect("PostgreSQL connection options");
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .connect_with(options.clone().options([("search_path", schema.as_str())]))
-            .await
-            .expect("isolated PostgreSQL pool");
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .expect("create isolated PostgreSQL schema");
 
         let diagnostics = directory.path().to_path_buf();
-        let scenario_pool = pool.clone();
-        let scenario_schema = schema.clone();
+        let scenario_pool = isolated.pool.clone();
+        let scenario_schema = isolated.schema().to_owned();
         let scenario = tokio::spawn(async move {
-            crate::migrations::migrate_postgres(&scenario_pool, None)
-                .await
-                .expect("PostgreSQL migrations");
             let now = chrono::Utc::now().timestamp_millis();
             let seed_store = store::ObservationStore::Postgres(
                 scenario_pool.clone(),
@@ -7590,12 +7567,10 @@ mod snapshot_tests {
         .await;
 
         // Keep cleanup outside the task so contract panics still drop the schema.
-        pool.close().await;
-        let cleanup = sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await;
-        admin.close().await;
-        cleanup.expect("drop isolated PostgreSQL schema");
+        isolated
+            .close()
+            .await
+            .expect("drop isolated PostgreSQL schema");
         if let Err(error) = scenario {
             if error.is_panic() {
                 std::panic::resume_unwind(error.into_panic());

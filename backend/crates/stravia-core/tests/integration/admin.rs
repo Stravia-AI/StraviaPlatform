@@ -19,8 +19,7 @@ use tokio::time::{Duration, timeout};
 
 use uuid::Uuid;
 
-mod vendor_plugin_artifacts;
-use vendor_plugin_artifacts::install_distributed_vendor_plugin;
+use crate::vendor_plugin_artifacts::install_distributed_vendor_plugin;
 
 const FAR_FUTURE_RFC3339: &str = "2099-01-01T00:00:00Z";
 const CODEX_RUNTIME_URL: &str = "https://chatgpt.com/backend-api/codex";

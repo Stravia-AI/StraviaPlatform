@@ -214,6 +214,7 @@ async fn memory_contract() -> anyhow::Result<()> {
 async fn sqlite_contract_and_reopen() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("admissions.sqlite");
+    crate::test_support::seed_sqlite_file_latest(&path).await?;
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(&path)
         .create_if_missing(true);
@@ -221,7 +222,6 @@ async fn sqlite_contract_and_reopen() -> anyhow::Result<()> {
         .max_connections(1)
         .connect_with(options.clone())
         .await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
     contract(
         SqliteStorage::from_pool(pool.clone())
             .prompt_admissions()
@@ -279,8 +279,7 @@ async fn write_queued_behind_lease<T: Send + 'static>(
 #[tokio::test]
 async fn sqlite_admission_writes_queue_behind_write_lease() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
-    let pool = crate::db::init_pool(directory.path()).await?;
-    crate::migrations::migrate_sqlite(&pool, None).await?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
     let store = SqliteStorage::from_pool(pool.clone()).prompt_admissions();
 
     let epoch = store.history_epoch().await?;
@@ -319,29 +318,19 @@ async fn postgres_contract_and_reopen() -> anyhow::Result<()> {
     let Ok(url) = std::env::var("DB_URL") else {
         return Ok(());
     };
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await?;
-    let schema = format!(
-        "stravia_prompt_admissions_{}",
-        uuid::Uuid::new_v4().simple()
-    );
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await?;
+    let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+        &url,
+        "stravia_prompt_admissions",
+        2,
+    )
+    .await?;
     let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-    let options = options.options([("search_path", schema.as_str())]);
+    let options = options.options([("search_path", isolated.schema())]);
     let result = async {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .connect_with(options.clone())
-            .await?;
-        crate::migrations::migrate_postgres(&pool, None).await?;
-        let storage = super::postgres::PostgresStorage::from_pool(pool.clone());
+        let storage = super::postgres::PostgresStorage::from_pool(isolated.pool.clone());
         contract(storage.prompt_admissions().as_ref()).await?;
         drop(storage);
-        pool.close().await;
+        isolated.pool.close().await;
         let reopened = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
             .connect_with(options)
@@ -365,8 +354,6 @@ async fn postgres_contract_and_reopen() -> anyhow::Result<()> {
         retention_contract(store.as_ref()).await
     }
     .await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    isolated.close().await?;
     result
 }

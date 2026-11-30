@@ -264,6 +264,7 @@ mod tests {
     }
 
     fn configured_sqlite(root: &std::path::Path, policy: AdminEntryPolicy) -> ServerStartupConfig {
+        stravia_core::test_support::enable_shared_test_cache();
         ServerStartupConfig {
             config_path: root.join("server.toml"),
             gateway: GatewayConfig {

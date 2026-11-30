@@ -190,6 +190,11 @@ async fn open_storage_runtime(config: &GatewayConfig) -> anyhow::Result<StorageR
     let (storage_kind, storage, sqlite_pool, postgres_pool): StorageRuntime =
         match config.storage.backend {
             StorageBackendKind::Sqlite => {
+                #[cfg(any(test, feature = "test-support"))]
+                Box::pin(
+                    crate::test_support::seed_missing_sqlite_database_if_test_cache_active(&paths),
+                )
+                .await;
                 let pool = db::init_pool(&config.data_dir).await?;
                 migrations::migrate_sqlite(&pool, Some(&diagnostics)).await?;
                 let sqlite_storage = SqliteStorage::from_pool(pool.clone());
@@ -369,12 +374,28 @@ impl Gateway {
         let paths = crate::data_paths::DataPaths::new(&config.data_dir);
         paths.prepare()?;
         let history_sqlite_pool = if sqlite_pool.is_none() && postgres_pool.is_none() {
-            let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .require_write_lease()
-                .connect("sqlite::memory:")
-                .await?;
-            migrations::migrate_sqlite(&pool, None).await?;
+            #[cfg(any(test, feature = "test-support"))]
+            let pool = if crate::test_support::is_shared_test_cache_active() {
+                Box::pin(crate::test_support::migrated_sqlite_pool()).await?
+            } else {
+                let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .require_write_lease()
+                    .connect("sqlite::memory:")
+                    .await?;
+                migrations::migrate_sqlite(&pool, None).await?;
+                pool
+            };
+            #[cfg(not(any(test, feature = "test-support")))]
+            let pool = {
+                let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .require_write_lease()
+                    .connect("sqlite::memory:")
+                    .await?;
+                migrations::migrate_sqlite(&pool, None).await?;
+                pool
+            };
             Some(pool)
         } else {
             sqlite_pool.clone()
@@ -1255,8 +1276,10 @@ mod tests {
     async fn installation_identity_survives_concurrent_initialization_and_restart()
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
+        let db_path = directory.path().join("identity.sqlite");
+        crate::test_support::seed_sqlite_file_latest(&db_path).await?;
         let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(directory.path().join("identity.sqlite"))
+            .filename(&db_path)
             .create_if_missing(true)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5));
@@ -1264,7 +1287,6 @@ mod tests {
             .max_connections(4)
             .connect_with(options.clone())
             .await?;
-        migrations::migrate_sqlite(&pool, None).await?;
         let storage: DynStorage = Arc::new(SqliteStorage::from_pool(pool.clone()));
         let first_dir = tempfile::tempdir()?;
         let second_dir = tempfile::tempdir()?;

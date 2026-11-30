@@ -58,6 +58,31 @@ impl CompilationCache {
             self.compatibility,
             hash_hex(digest)
         ));
+        // 命中路径使用共享锁并行校验并映射，避免多进程测试与多 Engine 启动在读路径互相阻塞。
+        match self.lock_shared() {
+            Ok(Some(_shared_lock)) => match self.read(engine, &image) {
+                Ok(Some(component)) => {
+                    #[cfg(test)]
+                    self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(component);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    // 不可信文件不得通过修权限或覆盖恢复信任；只使用已提供的源 Wasm。
+                    tracing::warn!(%error, "compiled image cache cannot be read safely; compiling without persistence");
+                    return super::compile_in_ephemeral_pool(|| {
+                        Component::from_binary(engine, wasm)
+                    })
+                    .map_err(invalid_component);
+                }
+            },
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "compiled image cache unavailable; compiling without persistence");
+                return super::compile_in_ephemeral_pool(|| Component::from_binary(engine, wasm))
+                    .map_err(invalid_component);
+            }
+        }
         let _lock = match self.lock() {
             Ok(lock) => lock,
             Err(error) => {
@@ -116,6 +141,21 @@ impl CompilationCache {
         Ok(component)
     }
 
+    fn lock_shared(&self) -> io::Result<Option<File>> {
+        match fs::symlink_metadata(&self.directory) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        super::validate_existing_cache_directory(&self.directory).map_err(io::Error::other)?;
+        let path = self.directory.join(".lock");
+        let Some(file) = open_trusted(&path, false)? else {
+            return Ok(None);
+        };
+        file.lock_shared()?;
+        Ok(Some(file))
+    }
+
     fn lock(&self) -> io::Result<File> {
         // 缓存可被管理员删除；恢复时仍重新验证目录，不能绕过首次创建的信任检查。
         super::prepare_cache_directory(&self.directory).map_err(io::Error::other)?;
@@ -137,7 +177,7 @@ impl CompilationCache {
 
     fn read(&self, engine: &Engine, image: &Path) -> io::Result<Option<Component>> {
         let record_path = image.with_extension("sha256");
-        let Some(mut record_file) = open_trusted(&record_path, true)? else {
+        let Some(mut record_file) = open_trusted(&record_path, cfg!(not(unix)))? else {
             return Ok(None);
         };
         if record_file.metadata()?.len() != 40 {

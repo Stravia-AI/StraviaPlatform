@@ -3223,11 +3223,7 @@ mod tests {
     async fn client_errors_page_equal_start_times_across_record_kinds() -> anyhow::Result<()> {
         use crate::interaction_observation::store::{Admission, Rejection};
 
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -3354,11 +3350,7 @@ mod tests {
     async fn client_errors_live_window_ignores_upper_bound_clock_skew() -> anyhow::Result<()> {
         use crate::interaction_observation::store::Rejection;
 
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -3418,11 +3410,7 @@ mod tests {
     async fn interaction_summary_flags_failed_request_and_client_delivery() -> anyhow::Result<()> {
         use crate::interaction_observation::store::Admission;
 
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -3736,11 +3724,7 @@ mod tests {
             AiItem, AiRequest, MessageContent, Role, ToolSpec,
         };
 
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -3824,11 +3808,7 @@ mod tests {
 
     #[tokio::test]
     async fn forest_pending_input_estimate_sqlite() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         pending_input_estimate_scenario(&ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -3840,11 +3820,7 @@ mod tests {
 
     #[tokio::test]
     async fn management_net_input_requires_known_cache_sqlite() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         management_known_input_scenario(&ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -4003,49 +3979,30 @@ mod tests {
             eprintln!("跳过 PostgreSQL 动态验证：未显式设置 DB_URL");
             return Ok(());
         };
-        let admin = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await?;
-        let schema = format!(
-            "stravia_obs_estimate_test_{}",
-            uuid::Uuid::new_v4().simple()
-        );
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await?;
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_obs_estimate_test",
+            8,
+        )
+        .await?;
         let result = async {
-            let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-            let pool = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(1)
-                .connect_with(options.options([("search_path", schema.as_str())]))
-                .await?;
-            let result = async {
-                crate::migrations::migrate_postgres(&pool, None).await?;
-                let directory = tempfile::tempdir()?;
-                let store = ObservationStore::Postgres(
-                    pool.clone(),
-                    std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::load(
-                        directory.path(),
-                    )?),
-                );
-                cleared_snapshot_scenario(&store).await?;
-                pending_input_estimate_scenario(&store).await?;
-                root_changes_scenario(&store).await?;
-                batched_debug_scenario(&store).await?;
-                management_known_input_scenario(&store).await?;
-                outside_window_token_scenario(&store).await?;
-                combined_filter_scenario(&store).await
-            }
-            .await;
-            pool.close().await;
-            result
+            let directory = tempfile::tempdir()?;
+            let store = ObservationStore::Postgres(
+                isolated.pool.clone(),
+                std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::load(
+                    directory.path(),
+                )?),
+            );
+            cleared_snapshot_scenario(&store).await?;
+            pending_input_estimate_scenario(&store).await?;
+            root_changes_scenario(&store).await?;
+            batched_debug_scenario(&store).await?;
+            management_known_input_scenario(&store).await?;
+            outside_window_token_scenario(&store).await?;
+            combined_filter_scenario(&store).await
         }
         .await;
-        let cleanup = sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await;
-        admin.close().await;
+        let cleanup = isolated.close().await;
         result?;
         cleanup?;
         Ok(())
@@ -4210,11 +4167,7 @@ mod tests {
         let index = std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::load(
             directory.path(),
         )?);
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(pool.clone(), index.clone());
         cleared_snapshot_scenario(&store).await?;
         batched_debug_scenario(&store).await
@@ -4280,29 +4233,42 @@ mod tests {
     }
 
     async fn batched_debug_scenario(store: &ObservationStore) -> anyhow::Result<()> {
+        // 先写入根节点，再顺序写入 902 个子节点（带 follow_up 合并提交，避免并发更新同一父行锁争用），保持完整数据规模与真实写路径。
         for n in 0..903 {
             let id = format!("debug-node-{n:04}");
-            admit_chain_run(
-                store,
-                &id,
-                &id,
-                "debug-node-0000",
-                (n > 0).then_some("debug-node-0000"),
-                1,
-                n != 0,
-            )
-            .await?;
+            let parent = (n > 0).then_some("debug-node-0000");
+            let follow_up = [RunEvent::NativeCompactionAssociated {
+                source_generation_id: None,
+                source_operation_id: None,
+                registration_id: id.clone(),
+            }];
             store
-                .persist_run_event(
-                    &id,
-                    &id,
-                    &RunEvent::NativeCompactionAssociated {
-                        source_generation_id: None,
-                        source_operation_id: None,
-                        registration_id: id.clone(),
+                .admit(Admission {
+                    metadata: None,
+                    start: &RunStart {
+                        id: id.clone(),
+                        principal: "owner".into(),
+                        api_key_id: None,
+                        api_key_name: None,
+                        route_id: "route".into(),
+                        model_display_name: None,
+                        ingress_protocol: "responses".into(),
                     },
-                    2,
-                )
+                    interaction_id: &id,
+                    generation_root_id: (n > 0).then_some("debug-node-0000"),
+                    generation_parent_id: None,
+                    has_new_user: true,
+                    ingress_received_at: 1,
+                    parent_run_id: parent,
+                    parent_interaction_id: parent,
+                    debug_enabled: n != 0,
+                    inferred_retry: false,
+                    grouping_reason: if n > 0 { "new_user" } else { "new_root" },
+                    diagnostic_source_run_id: None,
+                    interrupt_parent: n > 0,
+                    follow_ups: &follow_up,
+                    now: 2,
+                })
                 .await?;
         }
         let filters = ForestQuery {
@@ -4470,11 +4436,7 @@ mod tests {
     #[tokio::test]
     async fn root_changes_omit_unchanged_siblings_and_update_token_membership() -> anyhow::Result<()>
     {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -4730,11 +4692,7 @@ mod tests {
 
     #[tokio::test]
     async fn forest_hides_roots_below_chain_token_total() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -4801,11 +4759,7 @@ mod tests {
     #[tokio::test]
     async fn forest_chain_token_filter_paginates_and_counts_over_all_matching_roots()
     -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -4869,11 +4823,7 @@ mod tests {
 
     #[tokio::test]
     async fn forest_snapshot_watermark_tracks_retained_events_and_cleanup() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -5038,11 +4988,7 @@ mod tests {
 
     #[tokio::test]
     async fn chain_token_filter_includes_root_history_outside_window() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         outside_window_token_scenario(&ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
@@ -5147,11 +5093,7 @@ mod tests {
     #[tokio::test]
     async fn chain_token_filter_combines_root_member_filters_and_pagination() -> anyhow::Result<()>
     {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         combined_filter_scenario(&ObservationStore::Sqlite(
             pool,
             std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(

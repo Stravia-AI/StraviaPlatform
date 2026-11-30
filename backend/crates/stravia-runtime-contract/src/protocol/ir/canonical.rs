@@ -115,11 +115,18 @@ pub fn item_hash(item: &AiItem) -> [u8; 32] {
     json_hash(&history_units(item))
 }
 
+/// Compares one item's canonical history units structurally without JSON
+/// serialization or hashing. Preserves item boundaries unlike
+/// [`history_items_equal`].
+pub fn item_equal(left: &AiItem, right: &AiItem) -> bool {
+    history_units(left) == history_units(right)
+}
+
 pub fn item_hashes(items: &[AiItem]) -> Vec<[u8; 32]> {
     items
         .iter()
         .flat_map(history_units)
-        .map(|value| json_hash(&value))
+        .map(|value| history_unit_hash(&value))
         .collect()
 }
 
@@ -657,7 +664,7 @@ pub fn append_history_context_hash_with_count(
     let units = history_units(item);
     let count = units.len();
     let hash = units.into_iter().fold(*previous, |previous, value| {
-        append_history_serialized_hash(previous, &value)
+        append_history_unit_hash(previous, &value)
     });
     (hash, count)
 }
@@ -682,6 +689,79 @@ pub fn history_context_hash_with_count(items: &[AiItem]) -> ([u8; 32], usize) {
 /// For typed items, prefer [`append_history_context_hash_with_count`].
 pub fn append_history_value_hash(previous: [u8; 32], value: serde_json::Value) -> [u8; 32] {
     append_history_serialized_hash(previous, &value)
+}
+
+fn assistant_text_json_envelope() -> (&'static str, &'static str) {
+    use std::sync::OnceLock;
+    static ENVELOPE: OnceLock<(String, String)> = OnceLock::new();
+    let (prefix, suffix) = ENVELOPE.get_or_init(|| {
+        let sentinel = AiItem::output_text("");
+        let rendered = serde_json::to_string(&HistoryUnit::Text {
+            item: &sentinel,
+            text: "\0",
+        })
+        .expect("assistant text unit must serialize");
+        let (prefix, suffix) = rendered
+            .split_once(r"\u0000")
+            .expect("sentinel JSON escape must appear verbatim");
+        (prefix.to_owned(), suffix.to_owned())
+    });
+    (prefix.as_str(), suffix.as_str())
+}
+
+fn needs_json_escape(bytes: &[u8]) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const CTRL: u64 = 0x2020_2020_2020_2020;
+    const QUOTE: u64 = u64::from_ne_bytes([b'"'; 8]);
+    const SLASH: u64 = u64::from_ne_bytes([b'\\'; 8]);
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_ne_bytes(chunk);
+        // 任意字节 < 0x20 时，无符号减 0x20 产生高位 1 且原字节最高位为 0；>= 0x20 绝不借位。
+        let has_ctrl = word.wrapping_sub(CTRL) & !word & HI;
+        let q = word ^ QUOTE;
+        let has_quote = q.wrapping_sub(LO) & !q & HI;
+        let s = word ^ SLASH;
+        let has_slash = s.wrapping_sub(LO) & !s & HI;
+        if (has_ctrl | has_quote | has_slash) != 0 {
+            return true;
+        }
+    }
+    remainder
+        .iter()
+        .any(|&b| b < 0x20 || b == b'"' || b == b'\\')
+}
+
+fn history_unit_hash(unit: &HistoryUnit<'_>) -> [u8; 32] {
+    if let HistoryUnit::Text { item, text } = unit
+        && item.role == super::Role::Assistant
+        && !needs_json_escape(text.as_bytes())
+    {
+        let (prefix, suffix) = assistant_text_json_envelope();
+        return sha256_slices(&[prefix.as_bytes(), text.as_bytes(), suffix.as_bytes()]);
+    }
+    json_hash(unit)
+}
+
+fn append_history_unit_hash(previous: [u8; 32], unit: &HistoryUnit<'_>) -> [u8; 32] {
+    if let HistoryUnit::Text { item, text } = unit
+        && item.role == super::Role::Assistant
+        && !needs_json_escape(text.as_bytes())
+    {
+        let (prefix, suffix) = assistant_text_json_envelope();
+        let total_len = prefix.len() + text.len() + suffix.len();
+        let len = (total_len as u64).to_be_bytes();
+        return sha256_slices(&[
+            b"stravia-generation-chain-history-v1\0",
+            &previous,
+            &len,
+            prefix.as_bytes(),
+            text.as_bytes(),
+            suffix.as_bytes(),
+        ]);
+    }
+    append_history_serialized_hash(previous, unit)
 }
 
 fn append_history_serialized_hash(
@@ -1901,5 +1981,60 @@ mod tests {
             history_request_controls_hash(&baseline),
             history_request_controls_hash(&ignored),
         );
+    }
+
+    #[test]
+    fn assistant_text_streaming_hash_and_item_equal_match_serialized_json() {
+        for byte in 0u8..=255 {
+            let expected = byte < 0x20 || byte == b'"' || byte == b'\\';
+            assert_eq!(
+                needs_json_escape(&[byte]),
+                expected,
+                "single byte {byte:#x}"
+            );
+            let mut block = [b'a'; 16];
+            block[7] = byte;
+            assert_eq!(
+                needs_json_escape(&block),
+                expected,
+                "offset 7 byte {byte:#x}"
+            );
+            block[7] = b'a';
+            block[8] = byte;
+            assert_eq!(
+                needs_json_escape(&block),
+                expected,
+                "offset 8 byte {byte:#x}"
+            );
+        }
+
+        let seed = hash_bytes(b"stravia-generation-chain-history-v1");
+        for sample in [
+            "",
+            "plain ascii 0123456789 !#$%&'()*+,-./:;<=>?@[]^_`{|}~",
+            "中文与 emoji 🚀 与多字节 UTF-8 混合文本",
+            "line1\nline2\t\"quoted\"\\backslash\x00\x1f",
+            &"e".repeat(4099),
+        ] {
+            let mut item = AiItem::output_text(sample);
+            let mut decorated = item.clone();
+            decorated.set_graph_metadata(
+                Some("msg_1".into()),
+                Some(AiItemStatus::Completed),
+                AiItemProvenance::Provider,
+                AiItemAudience::Client,
+            );
+            assert!(item_equal(&item, &decorated));
+            assert_eq!(item_hash(&item), item_hash(&decorated));
+            let units = history_units(&item);
+            assert_eq!(units.len(), 1);
+            assert_eq!(history_unit_hash(&units[0]), json_hash(&units[0]));
+            assert_eq!(
+                append_history_unit_hash(seed, &units[0]),
+                append_history_serialized_hash(seed, &units[0]),
+            );
+            item.content = MessageContent::Text(format!("{sample}!").into());
+            assert!(!item_equal(&item, &decorated));
+        }
     }
 }

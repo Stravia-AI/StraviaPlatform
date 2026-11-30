@@ -534,11 +534,7 @@ mod tests {
 
     #[tokio::test]
     async fn management_errors_count_only_final_failed_requests() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let now = chrono::Utc::now().timestamp_millis();
         let recent = now - 1_000;
         for (id, run_status, turn_status, reason, finished) in [
@@ -762,11 +758,7 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_requires_same_turn_retry_evidence() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let recent = chrono::Utc::now().timestamp_millis() - 10_000;
 
         // 同一 Model Turn 内多次失败后成功：只计一次恢复。
@@ -891,11 +883,7 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_known_tracks_gaps_late_facts_and_retention() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let recent = chrono::Utc::now().timestamp_millis() - 10_000;
         let store = SqliteUsageStatsStore {
             pool: pool.clone(),
@@ -1055,11 +1043,7 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_counts_follow_run_start_bucket() -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let now = chrono::Utc::now().timestamp_millis();
         let bucket = now / BASE_BUCKET_MS * BASE_BUCKET_MS;
         let previous = bucket - BASE_BUCKET_MS;
@@ -1131,11 +1115,7 @@ mod tests {
         use sqlx::Row;
         use std::collections::BTreeMap;
 
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let now = 1_800_000_000_000_i64;
         let hour_ago = now - 3_600_000;
         insert_turn(&pool, "run", now, "model", "key").await?;
@@ -1420,11 +1400,7 @@ mod tests {
     async fn route_scheduling_keeps_confirmed_usage_after_unknown_attempts() -> anyhow::Result<()> {
         use sqlx::Row;
 
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let now = 1_800_000_000_000_i64;
         let hour_ago = now - 3_600_000;
         insert_turn(&pool, "run", now, "model", "key").await?;
@@ -1507,11 +1483,7 @@ mod tests {
     #[tokio::test]
     async fn management_stats_project_net_input_and_preserve_full_attempt_tps() -> anyhow::Result<()>
     {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = SqliteUsageStatsStore {
             pool: pool.clone(),
             route_snapshot: crate::storage::RouteSnapshotCache::default(),
@@ -2136,11 +2108,7 @@ mod tests {
     #[tokio::test]
     async fn fixed_long_range_keeps_weighted_metrics_and_deleted_identities() -> anyhow::Result<()>
     {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         verify_fixed_range_survives_detail_cleanup(&pool).await?;
         pool.close().await;
         Ok(())
@@ -2151,11 +2119,7 @@ mod tests {
     #[tokio::test]
     async fn filtered_stats_read_marginal_scopes_and_ignore_unknown_identities()
     -> anyhow::Result<()> {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await?;
-        crate::migrations::migrate_sqlite(&pool, None).await?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let recent = chrono::Utc::now().timestamp_millis() - 10_000;
         insert_turn(&pool, "a-ok", recent, "model-a", "key-a").await?;
         insert_turn(&pool, "a-error", recent, "model-a", "key-a").await?;

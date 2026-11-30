@@ -3,9 +3,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use axum::Json;
 use axum::body::Body;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::Stream;
 use tokio_stream::wrappers::ReceiverStream;
@@ -32,6 +31,20 @@ pub(super) enum DeliveryProgress {
 pub(super) enum BufferedDeliveryProgress {
     Prepared,
     ProtocolFailed,
+}
+
+fn json_value_response(status: StatusCode, value: &serde_json::Value) -> Response {
+    // `Value::to_string` 走 `serde_json` 预编译的非泛型 `Display` 实现，避免大响应体
+    // 在调用方重新展开通用序列化循环，并将生成的 `String` 直接移交给响应体。
+    (
+        status,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        value.to_string(),
+    )
+        .into_response()
 }
 
 pub(super) struct BufferedDelivery {
@@ -157,14 +170,16 @@ impl DeliveryAdapter {
                     .expect("registered protocol pair");
                 match pair.encode_response(response) {
                     Ok(output) => BufferedDelivery {
-                        response: (status, Json(output)).into_response(),
+                        response: json_value_response(status, &output),
                         progress: BufferedDeliveryProgress::Prepared,
                     },
                     Err(error) => {
                         let output = protocol_error_json(*ingress, &error);
                         BufferedDelivery {
-                            response: (protocol_error_classification(&error).0, Json(output))
-                                .into_response(),
+                            response: json_value_response(
+                                protocol_error_classification(&error).0,
+                                &output,
+                            ),
                             progress: BufferedDeliveryProgress::ProtocolFailed,
                         }
                     }

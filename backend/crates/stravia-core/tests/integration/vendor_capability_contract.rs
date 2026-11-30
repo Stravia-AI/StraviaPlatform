@@ -40,8 +40,7 @@ use stravia_web_search::{
 use tokio::sync::{Mutex, oneshot};
 use tower::ServiceExt;
 
-mod vendor_plugin_artifacts;
-use vendor_plugin_artifacts::install_distributed_vendor_plugin;
+use crate::vendor_plugin_artifacts::install_distributed_vendor_plugin;
 
 const SOURCE_URL: &str = "https://93.184.216.34/verified";
 const PNG_BASE64: &str =
