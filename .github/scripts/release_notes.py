@@ -338,7 +338,11 @@ def write_pi_agent_config(
     model_id: str = DEFAULT_MODEL,
     api_key_env: str = DEFAULT_API_KEY_ENV,
 ) -> Path:
-    """Write isolated Pi models.json using env-var interpolation for the API key."""
+    """Write isolated Pi (`@earendil-works/pi-coding-agent`) models.json.
+
+    Uses `$ENV_NAME` environment interpolation so no API key is ever written to
+    disk, while resolving the secret from the environment at runtime.
+    """
     agent_dir.mkdir(parents=True, exist_ok=True)
     provider_entry: dict[str, Any] = {
         "baseUrl": base_url.rstrip("/"),
@@ -672,10 +676,13 @@ def run_pi_generation(
                 f"@{context_path}",
                 user_prompt,
             ]
+            run_env = dict(os.environ)
+            run_env["PI_CODING_AGENT_DIR"] = str(agent_dir)
             try:
                 proc = subprocess.run(
                     cmd,
                     cwd=str(cwd) if cwd else None,
+                    env=run_env,
                     text=True,
                     capture_output=True,
                     timeout=timeout_seconds,

@@ -45,6 +45,7 @@ jobs:
             --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu/ \
             --build-arg APT_MIRROR_PORTS=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ \
             --build-arg NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
+            --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
             --cache-from=type=registry,ref=${IMAGE}:buildcache \
             --cache-to=type=registry,ref=${IMAGE}:buildcache,mode=max \
             --tag "${IMAGE}:x64" \
@@ -66,6 +67,7 @@ jobs:
             --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu/ \
             --build-arg APT_MIRROR_PORTS=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ \
             --build-arg NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
+            --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
             --cache-from=type=registry,ref=${IMAGE}:buildcache \
             --cache-from=type=registry,ref=${IMAGE}:buildcache-arm64-desktop \
             --cache-to=type=registry,ref=${IMAGE}:buildcache-arm64-desktop,mode=max \

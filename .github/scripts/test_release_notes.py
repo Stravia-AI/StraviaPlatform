@@ -146,6 +146,8 @@ class ReleaseNotesTests(unittest.TestCase):
             provider = doc["providers"]["stravia"]
             self.assertEqual(provider["baseUrl"], "https://stravia.nas.939.me/v1")
             self.assertEqual(provider["api"], "openai-responses")
+            self.assertTrue(provider["authHeader"])
+            self.assertEqual(provider["compat"], {"supportsStrictMode": True})
             self.assertEqual(provider["models"][0]["id"], "updatelog")
 
     def test_run_pi_generation_retries_on_validation_failure_and_succeeds(self) -> None:
@@ -159,8 +161,12 @@ class ReleaseNotesTests(unittest.TestCase):
             fake_pi = root / "fake-pi"
             fake_pi.write_text(
                 f"""#!/usr/bin/env python3
-import json
+import json, os, sys
 from pathlib import Path
+agent_dir = Path(os.environ["PI_CODING_AGENT_DIR"])
+assert (agent_dir / "models.json").is_file(), "missing models.json in PI_CODING_AGENT_DIR"
+for required in ("--agent-dir", "--no-mcp", "--no-approve", "--offline", "--"):
+    assert required in sys.argv[1:], f"missing required pi 1.x flag: {{required}}"
 state = Path({str(state_file)!r})
 count = int(state.read_text()) if state.exists() else 0
 count += 1
