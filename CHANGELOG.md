@@ -9,10 +9,13 @@
 
 ### Changed
 
+- Upgraded all Responses-capable Connect Clients off OpenAI-compatible Chat Completions onto the OpenAI Responses API and enabled Responses WebSocket / `previous_response_id` continuation wherever supported on custom providers: Codex CLI and ChatGPT Desktop now pair provider-level `supports_websockets = true` with per-model `prefer_websockets: true` in `/codex/models` and `~/.codex/stravia-models.json` for WebSocket + `previous_response_id` continuation; OMP now enables `compat.statefulResponses: true` and per-model `preferWebsockets: true` in `~/.omp/agent/models.yml`; OpenClaw now writes `api: "openai-responses"` with per-model `reasoning` capability flags and `compat.supportsResponsesContinuation: true` in `~/.openclaw/openclaw.json`; Hermes Agent now writes `transport: "codex_responses"` in `~/.hermes/config.yaml`; WorkBuddy now writes `api: "openai-responses"` with base URL `{host}/v1` instead of `/v1/chat/completions` in `~/.workbuddy/models.json`; ZCode now writes `api.type: "openai-responses"` in ZCode 4.0's `~/.zcode/v2/provider_config.json` (`schemaVersion: 1`) instead of legacy `~/.zcode/v2/config.json` with `kind: "openai-compatible"`; and WebUI `CLI_TOOLS` protocol metadata now marks OpenClaw, Hermes Agent, TRAE (whose `provider: "openai"` client natively calls `/v1/responses`), WorkBuddy, and ZCode as `open-responses` (leaving only Claude Code on `anthropic-messages`). Re-apply existing client configurations to switch them over.
 - Removed the trailing newline from newly emitted History Marker tokens (`<!--sh:...-->`) while retaining backward-compatible parsing of legacy `<!--sh:...-->\n` markers so clients trimming trailing whitespace no longer break marker equality.
 
 ### Fixed
 
+- Fixed DeepSeek Harness Connect Client configuration overwriting other custom models configured in profile patches (`$DSH_HOME/profiles/<profile>/cordis.patch.yml`): `$DSH_HOME/cordis.patch.yml` now registers Stravia as an additive `@deepseek-ai/dsh-llm-pi-ai/provider` row (`id: llm-pi-ai-stravia`) under `insert:` instead of replacing the `llm-pi-ai` `config.providers` dictionary, and re-applying cleans up legacy Stravia-only `id: llm-pi-ai` entries.
+- Fixed OpenCode Connect Client configuration failing schema validation when a route sets `context_window`: `provider.stravia.models.<id>.limit` now includes required `output: 0` alongside `context`.
 - Fixed Interaction Debug Bundle projection (`BundleProjection::replay`) to clear the folded final `attempt_id` on `model_turn_finished` so retried runs that completed do not report `running` in exported bundles.
 
 ## [0.7.9] - 2026-11-29
