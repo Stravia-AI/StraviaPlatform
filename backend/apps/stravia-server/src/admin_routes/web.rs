@@ -153,15 +153,6 @@ pub(super) async fn update_web_access_settings_handler(
     }
 }
 
-pub(super) async fn list_eligible_web_search_models_handler(
-    State(gw): State<Gateway>,
-) -> impl IntoResponse {
-    match gw.admin().list_eligible_web_search_models().await {
-        Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
-        Err(error) => web_search_config_error(error),
-    }
-}
-
 pub(super) async fn list_external_search_routes_handler(
     State(gw): State<Gateway>,
 ) -> impl IntoResponse {

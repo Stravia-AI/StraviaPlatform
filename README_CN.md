@@ -142,7 +142,7 @@ curl http://127.0.0.1:23471/v1/chat/completions \
 | 能力 | 功能说明 | 文档与边界提示 |
 | --- | --- | --- |
 | **`StraviaRead`** | 统一通过单个 `path`（含 `:` 选择器与可选 `body`）读取文件、网页、Office 文档（`DOCX/XLSX/PPTX/DOC/XLS/PPT` → Markdown）、图片、研究查询与后台工具结果，长文本自动分页 | [Agent Core 与 StraviaRead](docs/design/agent-core.md#straviaread-统一读取契约) |
-| **联网搜索与网页读取** | 可绑定具备完整搜索能力的 Vendor 插件外部路由，或在宿主注册外部 Web Provider 后使用 Local Agent 循环 | 开源核心不内置本地浏览器引擎（[联网搜索](docs/design/web-search.md) · [Web Provider 扩展](docs/design/web-access-providers.md)） |
+| **联网搜索与网页读取** | 绑定具备完整搜索能力的 Vendor 插件外部路由执行联网搜索，网页读取可通过宿主注册的外部 Web Provider 扩展 | 开源核心不内置本地浏览器引擎（[联网搜索](docs/design/web-search.md) · [Web Provider 扩展](docs/design/web-access-providers.md)） |
 | **多模态理解** | 用你选定的视觉模型描述图片（`JPEG/PNG/WebP`）、提取文字或问答 Office 文档 | [多模态理解](docs/design/media-understanding.md) |
 | **媒体生成** | 通过已保存的 `image_generation` 路由生成或编辑图片，并用 Artifact 引用在后续工具中复用 | 可用性取决于上游账号与模型；尺寸偏好不保证精确；重试可能额外消耗额度（[媒体生成](docs/design/media-generation.md)） |
 | **历史回看** | 允许开启该项的 Key 经透明注入的 `StraviaRead` 以只读转录方式浏览、检索该 Key 保留期内的历史对话 | **默认关闭，绝不经 MCP 提供。** 共用同一 Key 的使用者会看到彼此对话（[历史回看](docs/design/history-recall.md)） |

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -33,12 +32,6 @@ pub struct WebSearchRunPolicy {
 #[serde(rename_all = "snake_case")]
 pub enum SearchCompletion {
     Complete,
-    Partial,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SearchPartialCause {
-    WorkingBudgetExhausted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,46 +52,6 @@ pub struct SearchSource {
     pub title: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchEvidence {
-    pub url: String,
-    pub title: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SearchEvidenceSet {
-    pub by_url: BTreeMap<String, Option<String>>,
-}
-
-impl SearchEvidenceSet {
-    pub fn from_evidence(evidence: impl IntoIterator<Item = SearchEvidence>) -> Self {
-        evidence.into_iter().collect()
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = SearchEvidence> + '_ {
-        self.by_url.iter().map(|(url, title)| SearchEvidence {
-            url: url.clone(),
-            title: title.clone(),
-        })
-    }
-
-    pub fn extend(&mut self, other: impl IntoIterator<Item = SearchEvidence>) {
-        for item in other {
-            if let Ok(url) = super::validator::normalize_public_url(&item.url) {
-                self.by_url.entry(url).or_insert(item.title);
-            }
-        }
-    }
-}
-
-impl FromIterator<SearchEvidence> for SearchEvidenceSet {
-    fn from_iter<T: IntoIterator<Item = SearchEvidence>>(iter: T) -> Self {
-        let mut evidence = Self::default();
-        evidence.extend(iter);
-        evidence
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebSearchResult {
     #[serde(
@@ -113,66 +66,35 @@ pub struct WebSearchResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebSearchBackendKind {
-    Local,
     External,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LocalSearchBinding {
-    pub model_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExternalSearchBinding {
-    pub route_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WebSearchBackendDraft {
-    Local { model_id: Option<String> },
     External { route_id: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ResolvedWebSearchBackend {
-    Local { model_id: String },
     External { route_id: String },
 }
 
 impl ResolvedWebSearchBackend {
     pub fn kind(&self) -> WebSearchBackendKind {
         match self {
-            Self::Local { .. } => WebSearchBackendKind::Local,
             Self::External { .. } => WebSearchBackendKind::External,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebSearchConfig {
     pub revision: u64,
     pub enabled: bool,
     pub backend: Option<WebSearchBackendDraft>,
-    pub max_turns: u32,
-    pub total_time_seconds: u64,
     pub updated_at: String,
-}
-
-impl Default for WebSearchConfig {
-    fn default() -> Self {
-        Self {
-            revision: 0,
-            enabled: false,
-            backend: None,
-            max_turns: 12,
-            total_time_seconds: 600,
-            updated_at: String::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,16 +149,12 @@ pub enum WebSearchEvent {
         ordinal: u32,
     },
     Completed(WebSearchResult),
-    Partial(WebSearchResult),
     Failed(WebSearchError),
 }
 
 impl WebSearchEvent {
     pub fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            Self::Completed(_) | Self::Partial(_) | Self::Failed(_)
-        )
+        matches!(self, Self::Completed(_) | Self::Failed(_))
     }
 }
 

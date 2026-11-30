@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Removed
+
+- Removed the Local multi-round Agent backend for Web Search (along with its `max_turns` and `total_time_seconds` budgets, the `/api/v1/web-search/eligible-models` endpoint, and the Web Search source-configuration panel); Web Search now uses External Route (`web_search` purpose routes) exclusively. Added SQLite/PostgreSQL migration `0063_remove_local_web_search.sql` to disable and clear legacy local bindings and strip obsolete budget fields while preserving existing External Route bindings.
+- Removed Gemini grounding redirect URL resolution (`resolve_grounding_sources` and `stravia_web_access::fetch::resolve_final_url`) from External Web Search execution so upstream search sources are kept as returned instead of following redirect chains to target sites and failing the search on target HTTP/network errors.
+
 ## [0.7.9] - 2026-11-29
 
 ### Verification

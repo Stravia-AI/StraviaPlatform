@@ -19,7 +19,7 @@ use super::{
 
 /// 单请求（含正文流式读取）总超时，沿用原 media 下载器语义。
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
-/// 资源下载的重定向预算，低于普通网页抓取的 10 跳。
+/// 资源下载的重定向预算。
 const RESOURCE_REDIRECT_LIMIT: usize = 5;
 /// 非网页资源的字节上限；网页正文仍使用父级 [`DOWNLOAD_BYTE_CAP`]。
 pub(crate) const RESOURCE_DOWNLOAD_BYTE_CAP: usize = 100 * 1024 * 1024;
@@ -55,7 +55,7 @@ async fn fetch_read_resource_with(
 ) -> Result<ReadResource, FetchError> {
     let requested_url = policy::validate_url(value)?;
     let (final_url, response) =
-        get_redirects(requested_url, backend, RESOURCE_REDIRECT_LIMIT, false).await?;
+        get_redirects(requested_url, backend, RESOURCE_REDIRECT_LIMIT).await?;
     if !(200..300).contains(&response.status) {
         return Err(FetchError::unavailable(format!(
             "HTTP request returned status {}",
@@ -97,7 +97,7 @@ impl HttpBackend for DirectBackend {
             let client =
                 super::build_pinned_direct_client(url, addresses, DOWNLOAD_TIMEOUT, "resource")?;
             let (response, exchange) =
-                super::send_verified_get(&client, url, Some(addresses), "resource").await?;
+                super::send_verified_get(&client, url, addresses, "resource").await?;
             let header = |name: &str| {
                 response
                     .headers()

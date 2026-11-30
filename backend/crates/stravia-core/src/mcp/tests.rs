@@ -1369,8 +1369,6 @@ async fn web_search_requires_mcp_access_independently_from_transparent_injection
         revision: 1,
         enabled: true,
         backend: None,
-        max_turns: 12,
-        total_time_seconds: 600,
         updated_at: "2026-08-17T00:00:00Z".into(),
     })
     .await

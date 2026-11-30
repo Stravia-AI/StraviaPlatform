@@ -94,9 +94,8 @@ import type {
   WebAccessSettings,
   WebProvider,
   WebProviderKindDescriptor,
-  WebSearchConfigView,
+  WebSearchConfig,
   UpdateWebSearchConfig,
-  EligibleSearchModel,
   ExternalSearchRoute,
   MediaUnderstandingConfigView,
   MediaUnderstandingKind,
@@ -456,10 +455,9 @@ export const admin = {
   },
   webSearch: {
     config: {
-      get: () => request<WebSearchConfigView>('GET', '/web-search/config'),
-      update: (input: UpdateWebSearchConfig) => request<WebSearchConfigView>('PUT', '/web-search/config', input),
+      get: () => request<WebSearchConfig>('GET', '/web-search/config'),
+      update: (input: UpdateWebSearchConfig) => request<WebSearchConfig>('PUT', '/web-search/config', input),
     },
-    eligibleModels: () => request<EligibleSearchModel[]>('GET', '/web-search/eligible-models'),
     externalRoutes: () => request<ExternalSearchRoute[]>('GET', '/web-search/external-routes'),
   },
   mediaUnderstanding: {
@@ -700,7 +698,6 @@ export function invalidateRouteCatalogs(client: QueryClient) {
     client.invalidateQueries({ queryKey: ['models'] }),
     client.invalidateQueries({ queryKey: ['media-generation-eligible-routes'] }),
     client.invalidateQueries({ queryKey: ['web-search-external-routes'] }),
-    client.invalidateQueries({ queryKey: ['web-search-eligible-models'] }),
     client.invalidateQueries({ queryKey: platformLlmQueryKey }),
   ])
 }

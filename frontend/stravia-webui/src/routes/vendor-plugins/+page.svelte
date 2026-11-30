@@ -636,7 +636,6 @@ async function refreshPluginRuntimeQueries(): Promise<void> {
     queryClient.invalidateQueries({ queryKey: ['web-providers'] }),
     queryClient.invalidateQueries({ queryKey: ['web-access-settings'] }),
     queryClient.invalidateQueries({ queryKey: ['web-search-config'] }),
-    queryClient.invalidateQueries({ queryKey: ['web-search-eligible-models'] }),
     queryClient.invalidateQueries({ queryKey: ['web-search-external-routes'] }),
     queryClient.invalidateQueries({ queryKey: ['media-understanding-config'] }),
     queryClient.invalidateQueries({ queryKey: ['media-generation-config'] }),

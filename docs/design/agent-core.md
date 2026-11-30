@@ -165,7 +165,7 @@ API Key 的 `transparent_injection_enabled` 是总开关；`transparent_injectio
 不解析旧 query／fragment 平台选项或裸 ID。
 
 外层 Hook/Platform 和 MCP 装配公开 router；内层 Agent 单独装配同名基础读取 router。
-内层 `stravia://search` 只取基础检索列表，不启动研究 Agent；它拒绝研究续接，不暴露历史范围和公开执行等待。
+内层 `stravia://search` 只取基础检索列表，不启动完整 Web Search；它拒绝续接，不暴露历史范围和公开执行等待。
 网页 URL 共用 Web Access。模型不能选择 registry 或执行层级；
 插件贡献的可判定 Read domain 必须无冲突。
 

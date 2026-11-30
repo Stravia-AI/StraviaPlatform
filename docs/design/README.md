@@ -19,7 +19,7 @@
 | [plugin-marketplace.md](plugin-marketplace.md) | 插件源与签名目录信任、`.wasm.zst` 分发、市场/本地导入/内置插件的统一安装、更新、覆盖与卸载生命周期 | 插件发布构建与签名操作（见 `releasing.md`） |
 | [agent-core.md](agent-core.md) | 内置 Agent 运行时与 Turn Chain、**平台能力门禁与透明注入集合**、**`StraviaRead` 统一读取语法与分页**、**Artifact 身份/单请求上传/授权**、**工具执行有界等待与后台交接** | 各具体能力（搜索/多模态/媒体生成/历史回看）的业务细节 |
 | [web-access-providers.md](web-access-providers.md) | `WebProviderFactory` 宿主扩展缝、外部 Web Provider 注册/校验/调度、脱敏管理视图与公网抓取安全边界 | 高层搜索报告与研究循环语义 |
-| [web-search.md](web-search.md) | 联网搜索与网页读取契约、Search Report/Turn/Source 续接、Local Agent 与 External Route 后端语义 | 通用 `StraviaRead` 语法与门禁规则、底层 Web Provider 注册 |
+| [web-search.md](web-search.md) | 联网搜索与网页读取契约、Search Report/Turn/Source 与 External Route 后端语义 | 通用 `StraviaRead` 语法与门禁规则、底层 Web Provider 注册 |
 | [media-understanding.md](media-understanding.md) | 多模态理解报告与派生物、图片规范化与上游 WebP 支持边界、Office 文档提取与 ZIP 预检安全边界 | 通用 `StraviaRead`、Artifact 上传与门禁规则 |
 | [media-generation.md](media-generation.md) | `StraviaGenerate` 媒体生成工具契约、`image_generation` 路由绑定、各厂商图片适配器映射、失败重试与配额限制 | 通用工具交接与 Artifact 传输契约 |
 | [history-recall.md](history-recall.md) | `stravia://history/` 命名空间、交互链路可见性、只追加转录与稳定行号、全文检索与索引延迟、仅透明注入暴露边界 | 通用 `StraviaRead` 语法、观测落盘实现 |

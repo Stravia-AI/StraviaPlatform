@@ -4192,4 +4192,140 @@ mod tests {
             panic!("0061 Postgres migration test panicked: {error}");
         }
     }
+
+    #[tokio::test]
+    async fn sqlite_remove_local_web_search_0063() {
+        let local_pool = sqlite_pool().await;
+        let prefix = Migrator::with_migrations(
+            SQLITE_MIGRATOR
+                .iter()
+                .filter(|m| m.version <= 62)
+                .cloned()
+                .collect(),
+        );
+        super::run_sqlite_migrator(&local_pool, &prefix, None)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO settings(name, value) VALUES ('web_search_config', ?)")
+            .bind(r#"{"revision":4,"enabled":true,"backend":{"kind":"local","model_id":"m1"},"max_turns":12,"total_time_seconds":600,"updated_at":"2026-08-11T00:00:00Z"}"#)
+            .execute(&local_pool)
+            .await
+            .unwrap();
+        migrate_sqlite(&local_pool, None).await.unwrap();
+        let raw: String =
+            sqlx::query_scalar("SELECT value FROM settings WHERE name='web_search_config'")
+                .fetch_one(&local_pool)
+                .await
+                .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(json["enabled"], false);
+        assert!(json["backend"].is_null());
+        assert!(json.get("max_turns").is_none());
+        assert!(json.get("total_time_seconds").is_none());
+        let parsed: stravia_web_search::WebSearchConfig = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.revision, 4);
+        assert!(!parsed.enabled);
+        assert_eq!(parsed.backend, None);
+
+        let external_pool = sqlite_pool().await;
+        super::run_sqlite_migrator(&external_pool, &prefix, None)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO settings(name, value) VALUES ('web_search_config', ?)")
+            .bind(r#"{"revision":9,"enabled":true,"backend":{"kind":"external","route_id":"ext-search"},"max_turns":10,"total_time_seconds":300,"updated_at":"2026-08-11T00:00:00Z"}"#)
+            .execute(&external_pool)
+            .await
+            .unwrap();
+        migrate_sqlite(&external_pool, None).await.unwrap();
+        let raw: String =
+            sqlx::query_scalar("SELECT value FROM settings WHERE name='web_search_config'")
+                .fetch_one(&external_pool)
+                .await
+                .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(json["enabled"], true);
+        assert_eq!(json["backend"]["kind"], "external");
+        assert_eq!(json["backend"]["route_id"], "ext-search");
+        assert!(json.get("max_turns").is_none());
+        assert!(json.get("total_time_seconds").is_none());
+        let parsed: stravia_web_search::WebSearchConfig = serde_json::from_str(&raw).unwrap();
+        assert!(parsed.enabled);
+        assert_eq!(
+            parsed.backend,
+            Some(stravia_web_search::WebSearchBackendDraft::External {
+                route_id: Some("ext-search".into()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_remove_local_web_search_0063_when_configured() {
+        let Some(url) = std::env::var("DB_URL")
+            .ok()
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return;
+        };
+        let admin = sqlx::PgPool::connect(&url).await.unwrap();
+        let schema = format!("remove_local_search_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options.options([("search_path", schema.as_str())]))
+            .await
+            .unwrap();
+        let prefix = Migrator::with_migrations(
+            super::POSTGRES_MIGRATOR
+                .iter()
+                .filter(|m| m.version <= 62)
+                .cloned()
+                .collect(),
+        );
+        let result = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                super::run_postgres_migrator(&pool, &prefix, None)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO settings(name, value) VALUES ('web_search_config', $1)")
+                    .bind(r#"{"revision":4,"enabled":true,"backend":{"kind":"local","model_id":"m1"},"max_turns":12,"total_time_seconds":600,"updated_at":"2026-08-11T00:00:00Z"}"#)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                migrate_postgres(&pool, None).await.unwrap();
+                let raw: String =
+                    sqlx::query_scalar("SELECT value FROM settings WHERE name='web_search_config'")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(json["enabled"], false);
+                assert!(json["backend"].is_null());
+                assert!(json.get("max_turns").is_none());
+                assert!(json.get("total_time_seconds").is_none());
+                let parsed: stravia_web_search::WebSearchConfig =
+                    serde_json::from_str(&raw).unwrap();
+                assert_eq!(parsed.revision, 4);
+                assert!(!parsed.enabled);
+                assert_eq!(parsed.backend, None);
+            }
+        })
+        .await;
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
+        if let Err(error) = result {
+            if error.is_panic() {
+                std::panic::resume_unwind(error.into_panic());
+            }
+            panic!("0063 Postgres migration test panicked: {error}");
+        }
+    }
 }

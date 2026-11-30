@@ -1,10 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
-use super::{
-    SearchCompletion, SearchEvidenceSet, SearchPartialCause, SearchReport, SearchTurnId,
-    WebSearchError,
-};
+use serde_json::Value;
+
+use super::{SearchReport, SearchTurnId, WebSearchError};
 
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
 pub const MAX_SEARCH_REPORT_SOURCES: usize = 20;
@@ -14,27 +13,67 @@ pub const MAX_SEARCH_SOURCE_URL_BYTES: usize = 8 * 1024;
 const MAX_SOURCE_TITLE_BYTES: usize = 2 * 1024;
 const MAX_REPORT_BYTES: usize = 256 * 1024;
 
+pub fn search_report_schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "description": "A sourced Search Report whose encoded JSON must not exceed 256 KiB.",
+        "properties": {
+            "answer": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Markdown answer whose UTF-8 encoding must not exceed 64 KiB."
+            },
+            "sources": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 20,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 128,
+                            "description": "Current Turn path plus /sources/ and a canonical decimal ordinal; cite the complete path in square brackets."
+                        },
+                        "url": {
+                            "type": "string",
+                            "description": "Normalized public HTTP(S) URL of at most 8 KiB."
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "Optional source title of at most 2 KiB in UTF-8."
+                        }
+                    },
+                    "required": ["path", "url"],
+                    "additionalProperties": false
+                }
+            },
+            "limitations": {
+                "type": "array",
+                "maxItems": 20,
+                "items": {
+                    "type": "string",
+                    "description": "Limitation whose UTF-8 encoding must not exceed 2 KiB."
+                }
+            }
+        },
+        "required": ["answer", "sources", "limitations"],
+        "additionalProperties": false
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SearchReportValidator;
 
 impl SearchReportValidator {
-    /// 校验报告结构、来源地址及域名策略；Local 传入工具证据，External 传 None。
-    /// Local 标题采用有界证据标题，External 保留供应商提供的标题。
+    /// 校验报告结构、来源地址及域名策略。
     pub async fn validate(
         &self,
         turn_id: &SearchTurnId,
-        completion: SearchCompletion,
-        partial_cause: Option<SearchPartialCause>,
         mut report: SearchReport,
-        evidence: Option<&SearchEvidenceSet>,
         allowed_domains: &[String],
     ) -> Result<SearchReport, WebSearchError> {
-        if (completion == SearchCompletion::Partial) != partial_cause.is_some() {
-            return Err(WebSearchError::new(
-                "invalid_partial",
-                "Search partial cause does not match completion state",
-            ));
-        }
         let answer_bytes = report.answer.len();
         if !(1..=MAX_ANSWER_BYTES).contains(&answer_bytes) {
             return Err(WebSearchError::new(
@@ -57,12 +96,6 @@ impl SearchReportValidator {
             return Err(WebSearchError::new(
                 "invalid_report",
                 "Search Report limitations exceed the configured bounds",
-            ));
-        }
-        if completion == SearchCompletion::Partial && report.limitations.is_empty() {
-            return Err(WebSearchError::new(
-                "invalid_partial",
-                "A partial Search Report must state its budget or timeout limitation",
             ));
         }
         let expected_prefix = format!("{}/sources/", turn_id.reference());
@@ -103,24 +136,6 @@ impl SearchReportValidator {
                     "source_outside_allowed_domains",
                     "Search Source is outside the allowed domains",
                 ));
-            }
-            if let Some(evidence) = evidence {
-                let Some(verified_title) = evidence.by_url.get(&normalized) else {
-                    return Err(WebSearchError::new(
-                        "unverified_source",
-                        "Search Source URL is not present in verified evidence",
-                    ));
-                };
-                // 标题只作展示；模型改写标题不改变 URL 的取证结果。
-                let title = verified_title
-                    .as_ref()
-                    .filter(|title| title.len() <= MAX_SOURCE_TITLE_BYTES);
-                if source.title.as_ref() != title {
-                    match title {
-                        Some(title) => source.title.get_or_insert_default().clone_from(title),
-                        None => source.title = None,
-                    }
-                }
             }
             source.url = normalized;
             if sources
@@ -259,26 +274,27 @@ async fn validate_public_dns(value: &str) -> Result<(), WebSearchError> {
     if host.parse::<IpAddr>().is_ok() {
         return Ok(());
     }
-    let addresses = tokio::net::lookup_host((host, 0)).await.map_err(|_| {
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addresses = tokio::net::lookup_host((host, port)).await.map_err(|_| {
         WebSearchError::new(
             "invalid_source_url",
-            "Search Source hostname could not be resolved",
+            "Search Source host could not be resolved",
         )
     })?;
-    let mut resolved_any = false;
+    let mut resolved = false;
     for address in addresses {
-        resolved_any = true;
+        resolved = true;
         if !stravia_web_access::address_policy::is_public_ip(address.ip()) {
             return Err(WebSearchError::new(
                 "invalid_source_url",
-                "Search Source hostname resolves to a non-public address",
+                "Search Source resolves to a non-public address",
             ));
         }
     }
-    if !resolved_any {
+    if !resolved {
         return Err(WebSearchError::new(
             "invalid_source_url",
-            "Search Source hostname could not be resolved",
+            "Search Source host resolved to no addresses",
         ));
     }
     Ok(())

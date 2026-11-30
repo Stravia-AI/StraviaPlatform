@@ -81,7 +81,7 @@ pub async fn execute_request(
     });
     while let Some(event) = stream.next().await {
         match event {
-            WebSearchEvent::Completed(result) | WebSearchEvent::Partial(result) => {
+            WebSearchEvent::Completed(result) => {
                 return Ok(result);
             }
             WebSearchEvent::Failed(error) => {
@@ -395,8 +395,8 @@ pub fn output_schema() -> Value {
         "type": "object",
         "properties": {
             "path": { "type": "string", "pattern": "^stravia://turns/[a-z]{28}$" },
-            "completion": { "type": "string", "enum": ["complete", "partial"] },
-            "report": crate::local::search_report_schema(),
+            "completion": { "type": "string", "enum": ["complete"] },
+            "report": crate::validator::search_report_schema(),
             "pagination": stravia_web_access_contract::read_path::pagination_schema()
         },
         "required": ["path", "completion", "report"],

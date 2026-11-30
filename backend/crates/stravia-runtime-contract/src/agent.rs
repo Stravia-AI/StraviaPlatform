@@ -124,12 +124,6 @@ pub struct AgentInput {
     pub cancellation: CancellationToken,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct AgentRunLimits {
-    pub max_turns: u32,
-    pub total_time: Duration,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentCompletion {

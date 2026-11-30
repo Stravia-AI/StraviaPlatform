@@ -50,8 +50,6 @@ async fn fixture(fail: bool) -> (TestApp, ReadTool, Arc<ControlledSearch>) {
         revision: 1,
         enabled: true,
         backend: None,
-        max_turns: 12,
-        total_time_seconds: 600,
         updated_at: "2026-10-17T00:00:00Z".into(),
     })
     .await

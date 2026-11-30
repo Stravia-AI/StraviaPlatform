@@ -316,9 +316,9 @@
 
 ### 联网搜索、网页读取与外部 Web Provider
 - **联网搜索（Web Search）**：将查询转为带来源校验的 **搜索报告（Search Report）** 的能力，提交不可变的 **搜索轮次（Search Turn）**，每个经核验的引用条目为 **搜索来源（Search Source）**（`stravia://turns/<id>/sources/<ordinal>`）。
-- **搜索后端（Search Backend）**：分为 **Local Agent**（使用外部 Web Provider 提供的内部搜索/抓取叶子与研究预算，支持续接）与 **External Route**（由具备完整搜索能力的供应商插件路由单次执行，不支持续接），两者互不自动回退。
+- **搜索后端（Search Backend）**：由具备完整搜索能力的供应商插件路由（**External Route**，用途为 `web_search`）单次执行，不支持续接。
 - **网页读取（Web Fetch）**：外层模型经 `StraviaRead` 读取指定公网 URL 并提取正文（**Fetched Page**）的能力，与联网搜索共用平台门禁与透明注入项。
-- **Web Access 与 Web Provider**：管理员配置的内部联网来源层，由宿主通过扩展缝（`WebProviderFactory`）注入实现；开源核心默认不内置本地搜索/浏览器适配器，外部搜索路由仍可通过供应商插件使用。
+- **Web Access 与 Web Provider**：管理员配置的内部联网来源层，由宿主通过扩展缝（`WebProviderFactory`）注入实现；开源核心默认不内置本地搜索/浏览器适配器，外部搜索路由通过供应商插件使用。
 - **避免混用**：把普通网页读取当成完整研究搜索；把底层 Web Provider 当成模型路由 Target。
 
 ### 多模态理解与媒体生成（Media Understanding / Media Generation）

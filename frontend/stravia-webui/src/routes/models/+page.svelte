@@ -48,8 +48,6 @@ const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.mo
 const providersQuery = createQuery(() => ({ queryKey: ['providers'], queryFn: admin.providers.list }))
 const apiKeysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin.apiKeys.list }))
 
-const webSearchQuery = createQuery(() => ({ queryKey: ['web-search-config'], queryFn: admin.webSearch.config.get }))
-
 const mediaUnderstandingQuery = createQuery(() => ({
   queryKey: ['media-understanding-config'],
   queryFn: admin.mediaUnderstanding.get,
@@ -179,8 +177,6 @@ function getModelRowId(model: Route): string {
 const routeDependenciesUnavailable = $derived(
   apiKeysQuery.isPending ||
     apiKeysQuery.isError ||
-    webSearchQuery.isPending ||
-    webSearchQuery.isError ||
     mediaUnderstandingQuery.isPending ||
     mediaUnderstandingQuery.isError,
 )
@@ -189,13 +185,7 @@ const deleteApiKeyReferences = $derived(
   deleteTarget ? apiKeys.filter((apiKey) => apiKey.model_ids.includes(deleteTarget!.id)) : [],
 )
 
-const deletesWebSearchRoute = $derived(
-  Boolean(
-    deleteTarget &&
-    (deleteTarget.web_search_bound ||
-      (webSearchQuery.data?.backend?.kind === 'local' && webSearchQuery.data.backend.model_id === deleteTarget.id)),
-  ),
-)
+const deletesWebSearchRoute = $derived(Boolean(deleteTarget?.web_search_bound))
 const deletesImageUnderstandingRoute = $derived(
   Boolean(deleteTarget && mediaUnderstandingQuery.data?.image.model_id === deleteTarget.id),
 )

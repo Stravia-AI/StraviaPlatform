@@ -4,8 +4,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::{
-    BackendOutput, SearchBackend, SearchBackendInput, SearchCompletion, SearchEvidenceSet,
-    SearchReport, SearchSource, WebSearchBackendKind, WebSearchError,
+    BackendOutput, SearchBackend, SearchBackendInput, SearchCompletion, SearchReport, SearchSource,
+    WebSearchBackendKind, WebSearchError,
 };
 use crate::host::ExternalSearchHost;
 
@@ -27,19 +27,7 @@ impl SearchBackend for ExternalSearchBackend {
     }
 
     async fn run(&self, input: SearchBackendInput) -> Result<BackendOutput, WebSearchError> {
-        let super::ResolvedWebSearchBackend::External { route_id } = &input.binding else {
-            return Err(external_error(
-                "invalid_binding",
-                "External Search Route binding is invalid",
-            ));
-        };
-        if !input.ancestors.is_empty() {
-            return Err(external_error(
-                "continuation_unsupported",
-                "External Search does not support continuing a previous report",
-            ));
-        }
-
+        let super::ResolvedWebSearchBackend::External { route_id } = &input.binding;
         let execution = self
             .host
             .execute_external_search(
@@ -60,12 +48,8 @@ impl SearchBackend for ExternalSearchBackend {
 
         Ok(BackendOutput {
             completion: SearchCompletion::Complete,
-            partial_cause: None,
             report,
-            evidence: SearchEvidenceSet::default(),
             usage: execution.response.usage,
-            model_turns: 0,
-            tool_calls: 0,
             publication: Some(execution.publication),
             provider_id: Some(execution.provider_id),
             upstream_model: Some(execution.upstream_model),

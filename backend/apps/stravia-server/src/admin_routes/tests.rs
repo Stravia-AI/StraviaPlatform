@@ -1578,9 +1578,15 @@ async fn web_search_routes_replace_the_legacy_web_research_routes() -> anyhow::R
     assert_eq!(current.status(), StatusCode::OK);
 
     let legacy = app
+        .clone()
         .oneshot(Request::get("/api/v1/web-research/config").body(Body::empty())?)
         .await?;
     assert_eq!(legacy.status(), StatusCode::NOT_FOUND);
+
+    let removed_eligible = app
+        .oneshot(Request::get("/api/v1/web-search/eligible-models").body(Body::empty())?)
+        .await?;
+    assert_eq!(removed_eligible.status(), StatusCode::NOT_FOUND);
 
     Ok(())
 }

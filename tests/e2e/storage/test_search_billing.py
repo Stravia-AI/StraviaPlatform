@@ -116,8 +116,6 @@ def test_external_search_route_bills_attempt_to_root_api_key(usage_env, repo_roo
             "revision": 0,
             "enabled": True,
             "backend": {"kind": "external", "route_id": route["model_id"]},
-            "max_turns": 12,
-            "total_time_seconds": 600,
             "updated_at": "",
         })
 
