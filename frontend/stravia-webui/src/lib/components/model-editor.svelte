@@ -28,6 +28,7 @@ import { idNameOption, type SearchComboboxOption } from '#lib/search-combobox-op
 import { formatList } from '#lib/format.js'
 import { currencyForKind } from '#lib/money.js'
 import { routePurposeLabels } from '#lib/logical-model.js'
+import { protocolDisplayName, resolveProtocol } from '#lib/protocol.js'
 import { routePurposes, type RoutePurpose } from '#lib/types.js'
 import PriceEditor from '#lib/components/price-editor.svelte'
 import { buildModelCostJson, emptyPriceForm, priceFormFromCost, type PriceForm } from '#lib/components/price-form.js'
@@ -56,6 +57,7 @@ import {
   createRouteTargetForms,
   extractTargetGroupConfig,
   groupLaneTargetsByModel,
+  hasOtherSameTypeProvidersForModel,
   inheritGroupConfigForNewTarget,
   mergeLaneIntoUpper,
   moveModelGroupToDock,
@@ -73,6 +75,7 @@ import {
   stepTargetSplitMerge,
   summarizeTargetGroupConfig,
   swapAdjacentLanes,
+  targetProviderType,
   THINKING_LEVELS,
   updateModelGroupConfig,
   type RouteTargetForm,
@@ -113,13 +116,17 @@ interface Props {
 
 type BillingMode = 'none' | 'per_call' | 'per_token'
 
-type ActiveDrag = { kind: 'target'; key: string } | { kind: 'group'; keys: string[]; model: string } | null
+type ActiveDrag =
+  | { kind: 'target'; key: string }
+  | { kind: 'group'; key: string; keys: string[]; model: string }
+  | null
 
 interface GroupSheetState {
   open: boolean
   sessionId: number
   scope: RouteTargetGroupScope
   model: string
+  providerType: string
 }
 
 interface BatchAddSheetState {
@@ -127,6 +134,7 @@ interface BatchAddSheetState {
   sessionId: number
   scope: RouteTargetGroupScope
   model: string
+  providerType: string
 }
 
 const UNSPECIFIED_THINKING_LEVEL = 'unspecified'
@@ -183,9 +191,21 @@ let targetEditorIsNew = $state(false)
 let targetEditorInitiallyEnabled = $state(false)
 let targetEditorClosing = false
 
-let groupSheet = $state<GroupSheetState>({ open: false, sessionId: 0, scope: { enabled: false }, model: '' })
+let groupSheet = $state<GroupSheetState>({
+  open: false,
+  sessionId: 0,
+  scope: { enabled: false },
+  model: '',
+  providerType: '',
+})
 
-let batchAddSheet = $state<BatchAddSheetState>({ open: false, sessionId: 0, scope: { enabled: false }, model: '' })
+let batchAddSheet = $state<BatchAddSheetState>({
+  open: false,
+  sessionId: 0,
+  scope: { enabled: false },
+  model: '',
+  providerType: '',
+})
 
 let activeDrag = $state<ActiveDrag>(null)
 let leaveConfirmOpen = $state(false)
@@ -246,7 +266,8 @@ const availableProviders = $derived(providersForRoutePurpose(providers, form.pur
 const targetLanes = $derived(priorityLanes(targets))
 const enabledTargetCount = $derived(targets.filter((target) => target.enabled).length)
 const disabledTargets = $derived(targets.filter((target) => !target.enabled))
-const disabledGroups = $derived(groupLaneTargetsByModel(disabledTargets, { enabled: false }))
+const disabledGroups = $derived(groupLaneTargetsByModel(disabledTargets, { enabled: false }, providers))
+const disabledDuplicatedModels = $derived(duplicatedModelsInGroups(disabledGroups))
 const isDragging = $derived(activeDrag !== null)
 const draggedKeys = $derived.by(() => {
   if (!activeDrag) return new Set<string>()
@@ -272,6 +293,18 @@ const canonicalModelsQuery = createQuery(() => ({
 }))
 
 const canonicalModels = $derived(canonicalModelsQuery.data?.models ?? [])
+
+const providerDescriptorsQuery = createQuery(() => ({
+  queryKey: ['provider-descriptors'],
+  queryFn: admin.providers.descriptors,
+  retry: false,
+}))
+
+const providerDescriptorNames = $derived(
+  new Map(
+    (providerDescriptorsQuery.data ?? []).map((descriptor) => [descriptor.provider_id, descriptor.display_name] as const),
+  ),
+)
 
 // Destination runtime status is a read-only projection of the saved route's circuit state;
 // it refreshes on its own cadence and never writes back into the form draft.
@@ -430,7 +463,7 @@ async function selectModel(target: RouteTargetForm, modelId: string): Promise<vo
     ? { enabled: true, priority: target.priority }
     : { enabled: false }
   const peers = targets.filter((candidate) => candidate.key !== target.key)
-  const inherited = target.configMode === 'shared' && inheritGroupConfigForNewTarget(peers, target, scope)
+  const inherited = target.configMode === 'shared' && inheritGroupConfigForNewTarget(peers, target, scope, providers)
   if (!inherited || target.thinkingLevelMap.length === 0) {
     await loadThinkingMap(target)
   }
@@ -499,13 +532,14 @@ function closeTargetEditor(save: boolean): void {
       const scopeChanged =
         previous.enabled !== target.enabled ||
         previous.priority !== target.priority ||
-        previous.model.trim() !== target.model.trim()
+        previous.model.trim() !== target.model.trim() ||
+        targetProviderType(previous, providers) !== targetProviderType(target, providers)
       if (scopeChanged && target.configMode === 'shared') {
         const nextScope: RouteTargetGroupScope = target.enabled
           ? { enabled: true, priority: target.priority }
           : { enabled: false }
         const peers = targets.filter((candidate) => candidate.key !== target.key)
-        inheritGroupConfigForNewTarget(peers, target, nextScope)
+        inheritGroupConfigForNewTarget(peers, target, nextScope, providers)
       }
       Object.assign(targets[index], cloneTarget(target))
     } else if (!save && targetEditorIsNew && index >= 0) {
@@ -574,6 +608,76 @@ function targetProviderLabel(target: RouteTargetForm): string {
     providers.find((provider) => provider.id === target.providerId)?.name ||
     target.providerId ||
     m.model_editor_unconfigured_target()
+  )
+}
+
+function shortProtocolLabel(raw: string): string {
+  const resolved = resolveProtocol(raw)
+  switch (resolved) {
+    case 'openai-compatible':
+      return 'OpenAI Compatible'
+    case 'open-responses':
+      return 'Open Responses'
+    case 'anthropic-messages':
+      return 'Anthropic'
+    case 'google-gemini':
+      return 'Google Gemini'
+    case 'bedrock-converse':
+      return 'Bedrock'
+    case 'cohere-chat':
+      return 'Cohere'
+    case 'watsonx-text-chat':
+      return 'watsonx.ai'
+    case 'gateway-language-model':
+      return 'Vercel AI Gateway'
+    case 'command-code':
+      return 'Command Code'
+    case 'devin-connect':
+      return 'Devin'
+    default:
+      return protocolDisplayName(raw) ?? raw
+  }
+}
+
+function providerTypeLabel(providerType: string): string {
+  const normalized = providerType.trim()
+  if (!normalized) return ''
+  if (normalized === 'custom') return m.provider_options_custom()
+  if (normalized.startsWith('custom:')) {
+    const protocol = normalized.slice('custom:'.length).trim()
+    return protocol ? `${m.provider_options_custom()} · ${shortProtocolLabel(protocol)}` : m.provider_options_custom()
+  }
+  const descriptorName = providerDescriptorNames.get(normalized)
+  if (descriptorName) return descriptorName
+  if (normalized.startsWith('provider:') || normalized.startsWith('unknown:')) {
+    const id = normalized.slice(normalized.indexOf(':') + 1)
+    return providers.find((provider) => provider.id === id)?.name || id
+  }
+  if (resolveProtocol(normalized)) return shortProtocolLabel(normalized)
+  return normalized
+}
+
+function duplicatedModelsInGroups(groups: readonly RouteTargetModelGroup[]): Set<string> {
+  const counts: Record<string, number> = {}
+  for (const group of groups) {
+    const modelId = group.model.trim()
+    if (!modelId) continue
+    counts[modelId] = (counts[modelId] ?? 0) + 1
+  }
+  return new Set(
+    Object.entries(counts)
+      .filter(([, count]) => count > 1)
+      .map(([modelId]) => modelId),
+  )
+}
+
+function routeProviderIdsForModel(modelId: string): Set<string> {
+  const normalized = modelId.trim()
+  if (!normalized) return new Set<string>()
+  return new Set(
+    targets
+      .filter((candidate) => candidate.providerId && candidate.model.trim() === normalized)
+      .map((candidate) => candidate.providerId),
   )
 }
 
@@ -655,31 +759,44 @@ function layerNumberForScope(scope: RouteTargetGroupScope): number | null {
 // Derived state for TargetDetailSheet's group context
 const targetEditorGroupPeers = $derived.by(() => {
   const edited = targetEditorTarget
-  if (!edited || !edited.model.trim()) return { count: 0, sharedPeerConfig: undefined as TargetGroupConfig | undefined }
+  if (!edited || !edited.model.trim() || !edited.providerId.trim()) {
+    return { count: 0, sharedPeerConfig: undefined as TargetGroupConfig | undefined }
+  }
   const normalized = edited.model.trim()
+  const editedType = targetProviderType(edited, providers)
   const scope: RouteTargetGroupScope = edited.enabled
     ? { enabled: true, priority: edited.priority }
     : { enabled: false }
   const peers = targets.filter(
     (candidate) =>
-      candidate.key !== edited.key && matchesScope(candidate, scope) && candidate.model.trim() === normalized,
+      candidate.key !== edited.key &&
+      matchesScope(candidate, scope) &&
+      candidate.model.trim() === normalized &&
+      targetProviderType(candidate, providers) === editedType,
   )
   const sharedPeer = peers.find((candidate) => candidate.configMode === 'shared')
   return { count: peers.length + 1, sharedPeerConfig: sharedPeer ? extractTargetGroupConfig(sharedPeer) : undefined }
 })
+
+const targetEditorProviderTypeLabel = $derived(
+  targetEditorTarget?.providerId ? providerTypeLabel(targetProviderType(targetEditorTarget, providers)) : '',
+)
 
 // Derived state for GroupConfigSheet
 const activeGroupMembers = $derived.by(() => {
   if (!groupSheet.open) return [] as RouteTargetForm[]
   const normalized = groupSheet.model.trim()
   return targets.filter(
-    (candidate) => matchesScope(candidate, groupSheet.scope) && candidate.model.trim() === normalized,
+    (candidate) =>
+      matchesScope(candidate, groupSheet.scope) &&
+      candidate.model.trim() === normalized &&
+      targetProviderType(candidate, providers) === groupSheet.providerType,
   )
 })
 
 const activeGroupData = $derived.by(() => {
   if (activeGroupMembers.length === 0) return undefined
-  const groups = groupLaneTargetsByModel(activeGroupMembers, groupSheet.scope)
+  const groups = groupLaneTargetsByModel(activeGroupMembers, groupSheet.scope, providers)
   return groups[0]
 })
 
@@ -688,6 +805,7 @@ const activeGroupModelName = $derived(
   activeGroupData ? groupDisplayName(activeGroupData, activeGroupSummary) : groupSheet.model,
 )
 const activeGroupLayerNumber = $derived(layerNumberForScope(groupSheet.scope))
+const activeGroupProviderTypeLabel = $derived(providerTypeLabel(groupSheet.providerType))
 
 // Derived state for BatchAddSheet
 const batchAddExistingProviders = $derived.by(() => {
@@ -695,37 +813,65 @@ const batchAddExistingProviders = $derived.by(() => {
   const normalized = batchAddSheet.model.trim()
   return new Set(
     targets
-      .filter((candidate) => matchesScope(candidate, batchAddSheet.scope) && candidate.model.trim() === normalized)
+      .filter(
+        (candidate) =>
+          matchesScope(candidate, batchAddSheet.scope) &&
+          candidate.model.trim() === normalized &&
+          targetProviderType(candidate, providers) === batchAddSheet.providerType,
+      )
       .map((candidate) => candidate.providerId),
   )
 })
 
+const batchAddRouteProviders = $derived.by(() => {
+  if (!batchAddSheet.open) return new Set<string>()
+  return routeProviderIdsForModel(batchAddSheet.model)
+})
+
+const batchAddProviders = $derived.by(() => {
+  const availableIds = new Set(availableProviders.map((provider) => provider.id))
+  const extraBound = providers.filter(
+    (provider) => !availableIds.has(provider.id) && batchAddRouteProviders.has(provider.id),
+  )
+  return extraBound.length > 0 ? [...availableProviders, ...extraBound] : availableProviders
+})
+
 const batchAddModelName = $derived.by(() => {
   const normalized = batchAddSheet.model.trim()
-  const sample = targets.find((candidate) => candidate.model.trim() === normalized)
+  const sample =
+    targets.find(
+      (candidate) =>
+        candidate.model.trim() === normalized &&
+        targetProviderType(candidate, providers) === batchAddSheet.providerType,
+    ) ?? targets.find((candidate) => candidate.model.trim() === normalized)
   if (!sample) return normalized
   const summary = selectedSummary(sample)
   return summary?.name.trim() || sample.modelName?.trim() || normalized
 })
 const batchAddLayerNumber = $derived(layerNumberForScope(batchAddSheet.scope))
+const batchAddProviderTypeLabel = $derived(providerTypeLabel(batchAddSheet.providerType))
 
-function openGroupConfig(scope: RouteTargetGroupScope, modelId: string): void {
+function openGroupConfig(scope: RouteTargetGroupScope, modelId: string, providerType: string): void {
   targetEditorOpen = false
   targetEditorTarget = undefined
   batchAddSheet.open = false
-  groupSheet = { open: true, sessionId: groupSheet.sessionId + 1, scope, model: modelId }
+  groupSheet = { open: true, sessionId: groupSheet.sessionId + 1, scope, model: modelId, providerType }
 }
 
-function openBatchAdd(scope: RouteTargetGroupScope, modelId: string): void {
-  if (!modelId.trim()) return
+function openBatchAdd(scope: RouteTargetGroupScope, modelId: string, providerType: string): void {
+  if (!modelId.trim() || !providerType.trim()) return
   targetEditorOpen = false
   targetEditorTarget = undefined
   groupSheet.open = false
-  batchAddSheet = { open: true, sessionId: batchAddSheet.sessionId + 1, scope, model: modelId }
+  batchAddSheet = { open: true, sessionId: batchAddSheet.sessionId + 1, scope, model: modelId, providerType }
 }
 
 function handleApplyGroupConfig(nextConfig: TargetGroupConfig, overwriteCustom: boolean): void {
-  const result = updateModelGroupConfig(targets, groupSheet.scope, groupSheet.model, nextConfig, { overwriteCustom })
+  const result = updateModelGroupConfig(targets, groupSheet.scope, groupSheet.model, nextConfig, {
+    overwriteCustom,
+    providerType: groupSheet.providerType,
+    providers,
+  })
   groupSheet.open = false
   if (result.updatedCount > 0) {
     toast.success(m.model_editor_group_updated_toast({ count: result.updatedCount }))
@@ -776,6 +922,7 @@ async function handleRegenerateGroupThinking(overwriteCustom: boolean): Promise<
       enabled: groupSheet.scope.enabled,
       priority,
       model: groupSheet.model,
+      provider_type: groupSheet.providerType || undefined,
       include_custom: overwriteCustom,
     })
     const affectedIds = new Set(affected.map((member) => member.id).filter((id): id is string => Boolean(id)))
@@ -800,6 +947,7 @@ async function handleResetGroupThinkingRow(
       enabled: groupSheet.scope.enabled,
       priority,
       model: groupSheet.model,
+      provider_type: groupSheet.providerType || undefined,
       level,
       include_custom: overwriteCustom,
     })
@@ -832,7 +980,7 @@ function handleBatchAddSubmit(
       configMode: 'shared',
       inventory: preloaded ? [...preloaded] : [],
     })
-    const inherited = inheritGroupConfigForNewTarget(targets, draft, scope)
+    const inherited = inheritGroupConfigForNewTarget(targets, draft, scope, providers)
     targets.push(draft)
     created.push({ target: draft, inherited })
   }
@@ -894,7 +1042,7 @@ async function dropSingleTarget(key: string, zone: Element): Promise<void> {
     return
   }
   if (!target.enabled && (await blockEnableForUnwritableThinking(target))) return
-  const moved = moveTargetToLaneWithInheritance(targets, key, priority)
+  const moved = moveTargetToLaneWithInheritance(targets, key, priority, providers)
   if (!moved.ok) {
     toast.error(m.model_editor_complete_target_before_enabling())
     return
@@ -935,7 +1083,7 @@ async function dropModelGroup(keys: readonly string[], zone: Element): Promise<v
 
   const priority = Number(zone.closest('[data-slot="target-lane"]')?.getAttribute('data-priority'))
   if (!Number.isFinite(priority)) return
-  const moved = moveModelGroupToLane(targets, keys, priority)
+  const moved = moveModelGroupToLane(targets, keys, priority, providers)
   if (!moved.ok) {
     toast.error(m.model_editor_complete_target_before_enabling())
     return
@@ -992,7 +1140,7 @@ function startGroupPointerDrag(event: PointerEvent, group: RouteTargetModelGroup
     source,
     zoneSelector: DROP_ZONE_SELECTOR,
     onStart: () => {
-      activeDrag = { kind: 'group', keys, model: group.model }
+      activeDrag = { kind: 'group', key: group.key, keys, model: group.model }
     },
     onDrop: async (zone) => {
       try {
@@ -1007,6 +1155,21 @@ function startGroupPointerDrag(event: PointerEvent, group: RouteTargetModelGroup
   })
 }
 
+function handleStepSingleTarget(target: RouteTargetForm, direction: 'up' | 'down'): void {
+  const result = stepTargetSplitMerge(targets, target.key, direction, providers)
+  if (result.ok && result.inheritedFromGroup) {
+    toast.info(m.model_editor_group_inherited_toast({ provider: targetProviderLabel(target) }))
+  }
+}
+
+function handleRemoveTarget(target: RouteTargetForm): void {
+  const index = targets.findIndex((candidate) => candidate.key === target.key)
+  if (index < 0) return
+  if (!removeRouteTarget(targets, index)) {
+    toast.error(m.model_editor_last_enabled_target_required())
+  }
+}
+
 function handleTargetCardKeydown(event: KeyboardEvent, target: RouteTargetForm): void {
   if (event.target !== event.currentTarget) return
   if (event.key === 'Enter' || event.key === ' ') {
@@ -1014,12 +1177,15 @@ function handleTargetCardKeydown(event: KeyboardEvent, target: RouteTargetForm):
     editTarget(target)
     return
   }
-  if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown') && target.enabled) {
+  if (
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.shiftKey &&
+    (event.key === 'ArrowUp' || event.key === 'ArrowDown') &&
+    target.enabled
+  ) {
     event.preventDefault()
-    const result = stepTargetSplitMerge(targets, target.key, event.key === 'ArrowUp' ? 'up' : 'down')
-    if (result.ok && result.inheritedFromGroup) {
-      toast.info(m.model_editor_group_inherited_toast({ provider: targetProviderLabel(target) }))
-    }
+    handleStepSingleTarget(target, event.key === 'ArrowUp' ? 'up' : 'down')
   }
 }
 
@@ -1030,7 +1196,7 @@ function handleSwapLanes(upperPriority: number, lowerPriority: number): void {
 }
 
 function handleMergeLaneIntoUpper(lowerPriority: number, upperPriority: number): void {
-  const result = mergeLaneIntoUpper(targets, lowerPriority, upperPriority)
+  const result = mergeLaneIntoUpper(targets, lowerPriority, upperPriority, providers)
   if (result.syncedShared > 0) {
     toast.info(m.model_editor_group_synced_toast({ count: result.syncedShared }))
   }
@@ -1049,6 +1215,7 @@ function handleMoveGroupToExistingLayer(group: RouteTargetModelGroup, targetPrio
     targets,
     group.targets.map((member) => member.key),
     targetPriority,
+    providers,
   )
   if (!moved.ok) {
     toast.error(m.model_editor_complete_target_before_enabling())
@@ -1219,7 +1386,7 @@ async function saveModel(): Promise<void> {
     return
   }
   const targetsChanged = !initialModel || JSON.stringify(draftSnapshot().targets) !== JSON.stringify(savedDraft.targets)
-  const result = targetsChanged ? buildRouteTargets(targets) : undefined
+  const result = targetsChanged ? buildRouteTargets(targets, providers) : undefined
   if (result?.error && result.error !== 'incomplete-target' && result.error !== 'no-enabled-target') {
     toast.error(m.model_editor_invalid_target_controls())
     return
@@ -1354,7 +1521,36 @@ async function saveModel(): Promise<void> {
   </div>
 {/snippet}
 
-{#snippet disabledTargetCard(target: RouteTargetForm)}
+{#snippet targetStatus(target: RouteTargetForm)}
+  {@const status = targetRuntimeStatus(target)}
+  {@const mismatch = targetPurposeMismatch(target)}
+  {#if mismatch}
+    <StatusIndicator compact tone="error" label={m.route_purpose_mismatch()} />
+  {:else if status}
+    {@const statusLabel = status.credential_invalid
+      ? m.model_editor_target_status_credential_invalid()
+      : status.allowance_suspended
+        ? m.allowances_suspended()
+        : targetStateLabel(status.state, status.cooldown_remaining_ms)}
+    {@const statusTone = status.credential_invalid
+      ? 'error'
+      : status.allowance_suspended
+        ? 'warning'
+        : status.state === 'available'
+          ? 'healthy'
+          : 'warning'}
+    {#if statusTone === 'healthy'}
+      <span class="route-status route-status--compact" data-tone="healthy" role="status" title={statusLabel}>
+        <span class="route-status__mark" aria-hidden="true"></span>
+        <span class="sr-only">{statusLabel}</span>
+      </span>
+    {:else}
+      <StatusIndicator compact tone={statusTone} label={statusLabel} />
+    {/if}
+  {/if}
+{/snippet}
+
+{#snippet disabledTargetCard(target: RouteTargetForm, disambiguatingTypeLabel = '')}
   {@const summary = selectedSummary(target)}
   {@const issueLabels = targetIssueLabels(target, summary)}
   {@const modelIdentity = targetModelIdentity(target, summary)}
@@ -1397,6 +1593,13 @@ async function saveModel(): Promise<void> {
         <span class="min-w-0 truncate text-sm text-muted-foreground">
           {targetProviderLabel(target)}
         </span>
+        {#if disambiguatingTypeLabel}
+          <span
+            data-slot="target-provider-type"
+            class="inline-flex max-w-[12rem] shrink-0 items-center truncate rounded border border-border/75 bg-muted/40 px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
+            {disambiguatingTypeLabel}
+          </span>
+        {/if}
         {#if isCustom}
           <span
             class="inline-flex shrink-0 items-center rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warning">
@@ -1692,7 +1895,8 @@ async function saveModel(): Promise<void> {
               <div class="flex flex-col">
                 {#each targetLanes as lane, laneIndex (lane.priority)}
                   {@const laneScope = { enabled: true as const, priority: lane.priority }}
-                  {@const groups = groupLaneTargetsByModel(lane.targets, laneScope)}
+                  {@const groups = groupLaneTargetsByModel(lane.targets, laneScope, providers)}
+                  {@const laneDuplicatedModels = duplicatedModelsInGroups(groups)}
                   <section
                     data-slot="target-lane"
                     data-priority={lane.priority}
@@ -1755,117 +1959,170 @@ async function saveModel(): Promise<void> {
                     </div>
 
                     <div class="divide-y divide-border">
-                      {#each groups as group (group.model)}
+                      {#each groups as group (group.key)}
                         {@const groupSummary = groupModelSummary(group)}
                         {@const groupName = groupDisplayName(group, groupSummary)}
                         {@const showTechnicalId = Boolean(group.model.trim() && groupName !== group.model.trim())}
-                        {@const showGroupMetaRow = group.targets.length > 1 || group.customTargets.length > 0}
-                        {@const isSoloTopGroup = laneIndex === 0 && groups.length === 1}
-                        {@const isSoloBottomGroup = laneIndex === targetLanes.length - 1 && groups.length === 1}
-                        {@const disableGroupBlocked = enabledTargetCount <= group.targets.length}
-                        {@const groupBeingDragged =
-                          activeDrag?.kind === 'group' &&
-                          activeDrag.keys.every((key) => group.targets.some((member) => member.key === key))}
-                        <div
-                          data-slot="target-model-group"
-                          data-model={group.model}
-                          class={['min-w-0 transition-opacity', groupBeingDragged && 'opacity-50']}>
-                          <div class="flex flex-col gap-1 border-b border-border/60 px-2.5 py-1.5">
-                            <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-                              <div class="flex min-w-40 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                                <span
-                                  data-slot="target-group-drag-handle"
-                                  role="presentation"
-                                  title={m.model_editor_group_drag_hint()}
-                                  class="-ml-1 flex size-6 shrink-0 cursor-grab touch-none items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:cursor-grabbing"
-                                  onpointerdown={(event) => startGroupPointerDrag(event, group)}>
-                                  <GripVerticalIcon class="size-3.5" aria-hidden="true" />
-                                </span>
-                                <span
-                                  title={groupName}
-                                  class={[
-                                    'max-w-full truncate font-medium text-foreground',
-                                    !showTechnicalId && 'font-technical text-sm',
-                                  ]}>
-                                  {groupName}
-                                </span>
-                                {#if showTechnicalId}
-                                  <span class="max-w-full truncate font-technical text-xs text-muted-foreground">
-                                    {group.model}
-                                  </span>
-                                {/if}
-                                {#if groupSummary}
-                                  <ModelSpecification
-                                    specification={groupSummary.specification ?? {}}
-                                    density="target" />
-                                {/if}
-                                {#if !showGroupMetaRow}
-                                  <button
-                                    type="button"
-                                    class="inline-block max-w-full truncate whitespace-nowrap rounded px-1 py-0.5 text-left font-technical text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                                    onclick={() => openGroupConfig(laneScope, group.model)}>
-                                    {formatGroupConfigSummary(group.sharedConfig)}
-                                  </button>
-                                {/if}
-                              </div>
+                        {@const groupTypeLabel = providerTypeLabel(group.providerType)}
+                        {@const showDisambiguatingType = Boolean(
+                          groupTypeLabel && laneDuplicatedModels.has(group.model.trim()),
+                        )}
+                        {@const canBatchAdd =
+                          Boolean(group.model.trim()) &&
+                          hasOtherSameTypeProvidersForModel(
+                            availableProviders,
+                            group.providerType,
+                            routeProviderIdsForModel(group.model),
+                          )}
+                        {@const isPooled = group.targets.length >= 2}
+                        {#if !isPooled}
+                          {@const target = group.targets[0]}
+                          {@const summary = selectedSummary(target)}
+                          {@const status = targetRuntimeStatus(target)}
+                          {@const mismatch = targetPurposeMismatch(target)}
+                          {@const issueLabels = targetIssueLabels(target, summary)}
+                          {@const modelIdentity = targetModelIdentity(target, summary)}
+                          {@const isCustom = target.configMode === 'custom'}
+                          {@const hasError = mismatch || Boolean(status?.credential_invalid) || issueLabels.length > 0}
+                          {@const isSoloTopTarget = laneIndex === 0 && lane.targets.length === 1}
+                          {@const isSoloBottomTarget = laneIndex === targetLanes.length - 1 && lane.targets.length === 1}
+                          {@const disableTargetBlocked = enabledTargetCount <= 1}
+                          <div
+                            data-slot="target-model-group"
+                            data-model={group.model}
+                            data-provider-type={group.providerType}
+                            data-pooled="false"
+                            class="flex min-w-0 flex-wrap items-start justify-between gap-x-2 gap-y-1 px-2 py-1.5">
+                            <div
+                              role="button"
+                              tabindex="0"
+                              aria-label={m.model_editor_edit_destination_value({ index: targetIndex(target) + 1 })}
+                              data-slot="target-card"
+                              data-enabled="true"
+                              data-key={target.key}
+                              data-config-mode={target.configMode}
+                              class={[
+                                'group flex min-w-0 flex-1 basis-44 cursor-grab select-none items-start gap-1.5 rounded-md border px-1.5 py-1 text-left transition-[border-color,background-color,opacity] focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 active:cursor-grabbing data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none',
+                                hasError
+                                  ? 'border-destructive/45 bg-destructive/[0.04]'
+                                  : isCustom
+                                    ? 'border-warning/45 bg-warning/[0.04]'
+                                    : 'border-transparent hover:bg-muted/50',
+                                draggedKeys.has(target.key) && 'opacity-50',
+                              ]}
+                              onpointerdown={(event) => startTargetPointerDrag(event, target, false)}
+                              onclick={() => editTarget(target)}
+                              onkeydown={(event) => handleTargetCardKeydown(event, target)}>
+                              <span
+                                data-slot="target-drag-handle"
+                                role="presentation"
+                                class="-my-0.5 -ml-1 flex size-7 shrink-0 touch-none items-center justify-center rounded text-muted-foreground transition-colors group-hover:text-foreground"
+                                onpointerdown={(event) => startTargetPointerDrag(event, target, true)}>
+                                <GripVerticalIcon class="size-3.5" aria-hidden="true" />
+                              </span>
 
-                              <div class="flex shrink-0 flex-wrap items-center gap-1">
-                                <Button
-                                  type="button"
-                                  variant="outline"
-                                  size="xs"
-                                  class="h-6 gap-1 px-1.5 text-xs"
-                                  onclick={() => openGroupConfig(laneScope, group.model)}>
-                                  <SlidersHorizontalIcon data-icon="inline-start" />
-                                  {m.model_editor_group_config()}
-                                </Button>
+                              <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+                                <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                                  {@render targetStatus(target)}
+                                  <span
+                                    title={modelIdentity.label}
+                                    class={[
+                                      'max-w-full truncate text-sm font-medium text-foreground',
+                                      modelIdentity.technical && 'font-technical',
+                                    ]}>
+                                    {modelIdentity.label}
+                                  </span>
+                                  {#if showTechnicalId}
+                                    <span class="max-w-full truncate font-technical text-xs text-muted-foreground">
+                                      {group.model}
+                                    </span>
+                                  {/if}
+                                  <span
+                                    class="inline-flex max-w-[14rem] items-center truncate rounded border border-border/75 bg-muted/35 px-1.5 py-0.5 text-xs font-medium leading-tight text-foreground/90">
+                                    {targetProviderLabel(target)}
+                                  </span>
+                                  {#if showDisambiguatingType && groupTypeLabel}
+                                    <span
+                                      data-slot="target-provider-type"
+                                      class="inline-flex max-w-[12rem] items-center truncate rounded border border-border/75 bg-background px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
+                                      {groupTypeLabel}
+                                    </span>
+                                  {/if}
+                                  {#if isCustom}
+                                    <span
+                                      class="inline-flex shrink-0 items-center rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-warning">
+                                      {m.model_editor_custom_badge()}
+                                    </span>
+                                  {/if}
+                                </div>
+
+                                <div
+                                  class="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted-foreground">
+                                  {#if summary}
+                                    <ModelSpecification specification={summary.specification ?? {}} density="target" />
+                                  {/if}
+                                  <span class="font-technical text-xs text-muted-foreground tabular-nums">
+                                    {formatGroupConfigSummary(group.sharedConfig)}
+                                  </span>
+                                  {#each issueLabels as label (label)}
+                                    <Badge variant="destructive">{label}</Badge>
+                                  {/each}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div class="ml-auto flex shrink-0 items-center gap-0.5 pt-0.5">
+                              {#if canBatchAdd}
                                 <Button
                                   type="button"
                                   variant="ghost"
                                   size="xs"
-                                  class="h-6 gap-1 px-1.5 text-xs"
-                                  disabled={!group.model.trim()}
-                                  onclick={() => openBatchAdd(laneScope, group.model)}>
+                                  class="h-6 gap-1 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                                  onclick={() => openBatchAdd(laneScope, group.model, group.providerType)}>
                                   <PlusIcon data-icon="inline-start" />
                                   {m.model_editor_group_add_accounts()}
                                 </Button>
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-xs"
-                                  class="size-6"
-                                  disabled={isSoloTopGroup}
-                                  aria-label={m.model_editor_group_move_up({ model: groupName })}
-                                  title={m.model_editor_group_move_up({ model: groupName })}
-                                  onclick={() => handleStepGroup(group, 'up')}>
-                                  <ArrowUpIcon />
-                                </Button>
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-xs"
-                                  class="size-6"
-                                  disabled={isSoloBottomGroup}
-                                  aria-label={m.model_editor_group_move_down({ model: groupName })}
-                                  title={m.model_editor_group_move_down({ model: groupName })}
-                                  onclick={() => handleStepGroup(group, 'down')}>
-                                  <ArrowDownIcon />
-                                </Button>
-                                <DropdownMenu.Root>
-                                  <DropdownMenu.Trigger>
-                                    {#snippet child({ props })}
-                                      <Button
-                                        type="button"
-                                        variant="ghost"
-                                        size="icon-xs"
-                                        class="size-6"
-                                        aria-label={m.model_editor_group_more_actions({ model: groupName })}
-                                        {...props}>
-                                        <EllipsisIcon />
-                                      </Button>
-                                    {/snippet}
-                                  </DropdownMenu.Trigger>
-                                  <DropdownMenu.Content align="end">
+                              {/if}
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-xs"
+                                class="size-6"
+                                disabled={isSoloTopTarget}
+                                aria-label={m.model_editor_move_destination_value_up({ index: targetIndex(target) + 1 })}
+                                title={m.model_editor_move_destination_value_up({ index: targetIndex(target) + 1 })}
+                                onclick={() => handleStepSingleTarget(target, 'up')}>
+                                <ArrowUpIcon />
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-xs"
+                                class="size-6"
+                                disabled={isSoloBottomTarget}
+                                aria-label={m.model_editor_move_destination_value_down({
+                                  index: targetIndex(target) + 1,
+                                })}
+                                title={m.model_editor_move_destination_value_down({ index: targetIndex(target) + 1 })}
+                                onclick={() => handleStepSingleTarget(target, 'down')}>
+                                <ArrowDownIcon />
+                              </Button>
+                              <DropdownMenu.Root>
+                                <DropdownMenu.Trigger>
+                                  {#snippet child({ props })}
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="icon-xs"
+                                      class="size-6"
+                                      aria-label={m.model_editor_target_more_actions({ index: targetIndex(target) + 1 })}
+                                      {...props}>
+                                      <EllipsisIcon />
+                                    </Button>
+                                  {/snippet}
+                                </DropdownMenu.Trigger>
+                                <DropdownMenu.Content align="end">
+                                  {#if targetLanes.length > 1 || lane.targets.length > 1}
                                     <DropdownMenu.Group>
                                       {#each targetLanes as destLane, destIdx (destLane.priority)}
                                         {#if destLane.priority !== lane.priority}
@@ -1875,34 +2132,173 @@ async function saveModel(): Promise<void> {
                                           </DropdownMenu.Item>
                                         {/if}
                                       {/each}
-                                      {#if groups.length > 1}
+                                      {#if lane.targets.length > 1}
                                         <DropdownMenu.Item onclick={() => handleSplitGroupToNewLayer(group, laneIndex)}>
                                           {m.model_editor_group_split_layer()}
                                         </DropdownMenu.Item>
                                       {/if}
                                     </DropdownMenu.Group>
-                                    {#if targetLanes.length > 1 || groups.length > 1}
-                                      <DropdownMenu.Separator />
-                                    {/if}
-                                    <DropdownMenu.Group>
-                                      <DropdownMenu.Item
-                                        variant="destructive"
-                                        disabled={disableGroupBlocked}
-                                        onclick={() => handleDisableGroup(group)}>
-                                        {m.model_editor_group_disable()}
-                                      </DropdownMenu.Item>
-                                    </DropdownMenu.Group>
-                                  </DropdownMenu.Content>
-                                </DropdownMenu.Root>
-                              </div>
+                                    <DropdownMenu.Separator />
+                                  {/if}
+                                  <DropdownMenu.Group>
+                                    <DropdownMenu.Item
+                                      disabled={disableTargetBlocked}
+                                      onclick={() => handleDisableGroup(group)}>
+                                      {m.model_editor_target_disable()}
+                                    </DropdownMenu.Item>
+                                    <DropdownMenu.Item
+                                      variant="destructive"
+                                      disabled={disableTargetBlocked}
+                                      onclick={() => handleRemoveTarget(target)}>
+                                      {m.model_editor_target_remove()}
+                                    </DropdownMenu.Item>
+                                  </DropdownMenu.Group>
+                                </DropdownMenu.Content>
+                              </DropdownMenu.Root>
                             </div>
+                          </div>
+                        {:else}
+                          {@const isSoloTopGroup = laneIndex === 0 && groups.length === 1}
+                          {@const isSoloBottomGroup = laneIndex === targetLanes.length - 1 && groups.length === 1}
+                          {@const disableGroupBlocked = enabledTargetCount <= group.targets.length}
+                          {@const groupBeingDragged = activeDrag?.kind === 'group' && activeDrag.key === group.key}
+                          <div
+                            data-slot="target-model-group"
+                            data-model={group.model}
+                            data-provider-type={group.providerType}
+                            data-pooled="true"
+                            class={['min-w-0 transition-opacity', groupBeingDragged && 'opacity-50']}>
+                            <div class="flex flex-col gap-1 border-b border-border/60 bg-muted/15 px-2.5 py-1.5">
+                              <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                                <div class="flex min-w-40 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                                  <span
+                                    data-slot="target-group-drag-handle"
+                                    role="presentation"
+                                    title={m.model_editor_group_drag_hint()}
+                                    class="-ml-1 flex size-6 shrink-0 cursor-grab touch-none items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:cursor-grabbing"
+                                    onpointerdown={(event) => startGroupPointerDrag(event, group)}>
+                                    <GripVerticalIcon class="size-3.5" aria-hidden="true" />
+                                  </span>
+                                  <span
+                                    title={groupName}
+                                    class={[
+                                      'max-w-full truncate font-medium text-foreground',
+                                      !showTechnicalId && 'font-technical text-sm',
+                                    ]}>
+                                    {groupName}
+                                  </span>
+                                  {#if showTechnicalId}
+                                    <span class="max-w-full truncate font-technical text-xs text-muted-foreground">
+                                      {group.model}
+                                    </span>
+                                  {/if}
+                                  {#if groupTypeLabel}
+                                    <span
+                                      data-slot="target-provider-type"
+                                      class="inline-flex max-w-[12rem] shrink-0 items-center truncate rounded border border-border/75 bg-background px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
+                                      {groupTypeLabel}
+                                    </span>
+                                  {/if}
+                                  {#if groupSummary}
+                                    <ModelSpecification
+                                      specification={groupSummary.specification ?? {}}
+                                      density="target" />
+                                  {/if}
+                                </div>
 
-                            {#if showGroupMetaRow}
-                              <div class="flex flex-wrap items-center gap-x-2 gap-y-1 pl-7 text-xs">
+                                <div class="flex shrink-0 flex-wrap items-center gap-1">
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="xs"
+                                    class="h-6 gap-1 px-1.5 text-xs"
+                                    onclick={() => openGroupConfig(laneScope, group.model, group.providerType)}>
+                                    <SlidersHorizontalIcon data-icon="inline-start" />
+                                    {m.model_editor_group_config()}
+                                  </Button>
+                                  {#if canBatchAdd}
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="xs"
+                                      class="h-6 gap-1 px-1.5 text-xs"
+                                      onclick={() => openBatchAdd(laneScope, group.model, group.providerType)}>
+                                      <PlusIcon data-icon="inline-start" />
+                                      {m.model_editor_group_add_accounts()}
+                                    </Button>
+                                  {/if}
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    class="size-6"
+                                    disabled={isSoloTopGroup}
+                                    aria-label={m.model_editor_group_move_up({ model: groupName })}
+                                    title={m.model_editor_group_move_up({ model: groupName })}
+                                    onclick={() => handleStepGroup(group, 'up')}>
+                                    <ArrowUpIcon />
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    class="size-6"
+                                    disabled={isSoloBottomGroup}
+                                    aria-label={m.model_editor_group_move_down({ model: groupName })}
+                                    title={m.model_editor_group_move_down({ model: groupName })}
+                                    onclick={() => handleStepGroup(group, 'down')}>
+                                    <ArrowDownIcon />
+                                  </Button>
+                                  <DropdownMenu.Root>
+                                    <DropdownMenu.Trigger>
+                                      {#snippet child({ props })}
+                                        <Button
+                                          type="button"
+                                          variant="ghost"
+                                          size="icon-xs"
+                                          class="size-6"
+                                          aria-label={m.model_editor_group_more_actions({ model: groupName })}
+                                          {...props}>
+                                          <EllipsisIcon />
+                                        </Button>
+                                      {/snippet}
+                                    </DropdownMenu.Trigger>
+                                    <DropdownMenu.Content align="end">
+                                      <DropdownMenu.Group>
+                                        {#each targetLanes as destLane, destIdx (destLane.priority)}
+                                          {#if destLane.priority !== lane.priority}
+                                            <DropdownMenu.Item
+                                              onclick={() => handleMoveGroupToExistingLayer(group, destLane.priority)}>
+                                              {m.model_editor_group_move_to_layer({ index: destIdx + 1 })}
+                                            </DropdownMenu.Item>
+                                          {/if}
+                                        {/each}
+                                        {#if groups.length > 1}
+                                          <DropdownMenu.Item
+                                            onclick={() => handleSplitGroupToNewLayer(group, laneIndex)}>
+                                            {m.model_editor_group_split_layer()}
+                                          </DropdownMenu.Item>
+                                        {/if}
+                                      </DropdownMenu.Group>
+                                      {#if targetLanes.length > 1 || groups.length > 1}
+                                        <DropdownMenu.Separator />
+                                      {/if}
+                                      <DropdownMenu.Group>
+                                        <DropdownMenu.Item
+                                          variant="destructive"
+                                          disabled={disableGroupBlocked}
+                                          onclick={() => handleDisableGroup(group)}>
+                                          {m.model_editor_group_disable()}
+                                        </DropdownMenu.Item>
+                                      </DropdownMenu.Group>
+                                    </DropdownMenu.Content>
+                                  </DropdownMenu.Root>
+                                </div>
+                              </div>
+
+                              <div class="flex flex-wrap items-center gap-x-2 gap-y-1 pl-6 text-xs">
                                 <Badge variant="secondary" class="tabular-nums">
-                                  {group.targets.length === 1
-                                    ? m.model_editor_group_single_account()
-                                    : m.model_editor_group_accounts_count({ count: group.targets.length })}
+                                  {m.model_editor_group_accounts_count({ count: group.targets.length })}
                                 </Badge>
                                 {#if group.customTargets.length > 0}
                                   <span
@@ -1913,108 +2309,81 @@ async function saveModel(): Promise<void> {
                                 <button
                                   type="button"
                                   class="inline-block max-w-full truncate whitespace-nowrap rounded px-1 py-0.5 text-left font-technical text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                                  onclick={() => openGroupConfig(laneScope, group.model)}>
+                                  onclick={() => openGroupConfig(laneScope, group.model, group.providerType)}>
                                   {formatGroupConfigSummary(group.sharedConfig)}
                                 </button>
                               </div>
-                            {/if}
-                          </div>
+                            </div>
 
-                          <div class="flex flex-wrap gap-1.5 px-2 py-1.5">
-                            {#each group.targets as target (target.key)}
-                              {@const summary = selectedSummary(target)}
-                              {@const status = targetRuntimeStatus(target)}
-                              {@const mismatch = targetPurposeMismatch(target)}
-                              {@const issueLabels = targetIssueLabels(target, summary)}
-                              {@const modelIdentity = targetModelIdentity(target, summary)}
-                              {@const isCustom = target.configMode === 'custom'}
-                              {@const hasError =
-                                mismatch || Boolean(status?.credential_invalid) || issueLabels.length > 0}
-                              {@const timeoutDiffHint =
-                                isCustom &&
-                                target.firstTokenTimeoutSeconds !== group.sharedConfig.firstTokenTimeoutSeconds
-                                  ? `${target.firstTokenTimeoutSeconds}${m.model_editor_unit_seconds()}`
-                                  : ''}
-                              <div
-                                role="button"
-                                tabindex="0"
-                                aria-label={m.model_editor_edit_destination_value({ index: targetIndex(target) + 1 })}
-                                data-slot="target-card"
-                                data-enabled="true"
-                                data-key={target.key}
-                                data-config-mode={target.configMode}
-                                class={[
-                                  'group relative inline-flex max-w-full min-w-0 cursor-grab select-none flex-wrap items-center gap-1.5 rounded-md border px-2 py-1 text-sm transition-[border-color,background-color,opacity] hover:border-primary/50 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 active:cursor-grabbing data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none',
-                                  hasError
-                                    ? 'border-destructive/50 bg-destructive/[0.04]'
-                                    : isCustom
-                                      ? 'border-warning/50 bg-warning/[0.04]'
-                                      : 'border-border bg-card',
-                                  draggedKeys.has(target.key) && 'opacity-50',
-                                ]}
-                                onpointerdown={(event) => startTargetPointerDrag(event, target, false)}
-                                onclick={() => editTarget(target)}
-                                onkeydown={(event) => handleTargetCardKeydown(event, target)}>
-                                <span
-                                  data-slot="target-drag-handle"
-                                  role="presentation"
-                                  class="-my-1 -ml-1 flex size-7 shrink-0 touch-none items-center justify-center text-muted-foreground"
-                                  onpointerdown={(event) => startTargetPointerDrag(event, target, true)}>
-                                  <GripVerticalIcon class="size-3.5" aria-hidden="true" />
-                                </span>
-
-                                {#if mismatch}
-                                  <StatusIndicator compact tone="error" label={m.route_purpose_mismatch()} />
-                                {:else if status}
-                                  {@const statusLabel = status.credential_invalid
-                                    ? m.model_editor_target_status_credential_invalid()
-                                    : status.allowance_suspended
-                                      ? m.allowances_suspended()
-                                      : targetStateLabel(status.state, status.cooldown_remaining_ms)}
-                                  {@const statusTone = status.credential_invalid
-                                    ? 'error'
-                                    : status.allowance_suspended
-                                      ? 'warning'
-                                      : status.state === 'available'
-                                        ? 'healthy'
-                                        : 'warning'}
-                                  {#if statusTone === 'healthy'}
-                                    <span
-                                      class="route-status route-status--compact"
-                                      data-tone="healthy"
-                                      role="status"
-                                      title={statusLabel}>
-                                      <span class="route-status__mark" aria-hidden="true"></span>
-                                      <span class="sr-only">{statusLabel}</span>
-                                    </span>
-                                  {:else}
-                                    <StatusIndicator compact tone={statusTone} label={statusLabel} />
-                                  {/if}
-                                {/if}
-
-                                <span class="min-w-0 max-w-[14rem] truncate font-medium text-foreground">
-                                  {targetProviderLabel(target)}
-                                </span>
-
-                                <span class="sr-only">{modelIdentity.label}</span>
-
-                                {#if isCustom}
+                            <div class="flex flex-wrap gap-1.5 px-2.5 py-2">
+                              {#each group.targets as target (target.key)}
+                                {@const summary = selectedSummary(target)}
+                                {@const status = targetRuntimeStatus(target)}
+                                {@const mismatch = targetPurposeMismatch(target)}
+                                {@const issueLabels = targetIssueLabels(target, summary)}
+                                {@const modelIdentity = targetModelIdentity(target, summary)}
+                                {@const isCustom = target.configMode === 'custom'}
+                                {@const hasError =
+                                  mismatch || Boolean(status?.credential_invalid) || issueLabels.length > 0}
+                                {@const timeoutDiffHint =
+                                  isCustom &&
+                                  target.firstTokenTimeoutSeconds !== group.sharedConfig.firstTokenTimeoutSeconds
+                                    ? `${target.firstTokenTimeoutSeconds}${m.model_editor_unit_seconds()}`
+                                    : ''}
+                                <div
+                                  role="button"
+                                  tabindex="0"
+                                  aria-label={m.model_editor_edit_destination_value({ index: targetIndex(target) + 1 })}
+                                  data-slot="target-card"
+                                  data-enabled="true"
+                                  data-key={target.key}
+                                  data-config-mode={target.configMode}
+                                  class={[
+                                    'group relative inline-flex max-w-full min-w-0 cursor-grab select-none flex-wrap items-center gap-1.5 rounded-md border px-2 py-1 text-sm transition-[border-color,background-color,opacity] hover:border-primary/50 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 active:cursor-grabbing data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none',
+                                    hasError
+                                      ? 'border-destructive/50 bg-destructive/[0.04]'
+                                      : isCustom
+                                        ? 'border-warning/50 bg-warning/[0.04]'
+                                        : 'border-border bg-card',
+                                    activeDrag?.kind === 'target' && activeDrag.key === target.key && 'opacity-50',
+                                  ]}
+                                  onpointerdown={(event) => startTargetPointerDrag(event, target, false)}
+                                  onclick={() => editTarget(target)}
+                                  onkeydown={(event) => handleTargetCardKeydown(event, target)}>
                                   <span
-                                    class="inline-flex shrink-0 items-center gap-1 rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warning">
-                                    {m.model_editor_custom_badge()}
-                                    {#if timeoutDiffHint}
-                                      <span class="font-technical tabular-nums">{timeoutDiffHint}</span>
-                                    {/if}
+                                    data-slot="target-drag-handle"
+                                    role="presentation"
+                                    class="-my-1 -ml-1 flex size-7 shrink-0 touch-none items-center justify-center text-muted-foreground"
+                                    onpointerdown={(event) => startTargetPointerDrag(event, target, true)}>
+                                    <GripVerticalIcon class="size-3.5" aria-hidden="true" />
                                   </span>
-                                {/if}
 
-                                {#each issueLabels as label (label)}
-                                  <Badge variant="destructive">{label}</Badge>
-                                {/each}
-                              </div>
-                            {/each}
+                                  {@render targetStatus(target)}
+
+                                  <span class="min-w-0 max-w-[14rem] truncate font-medium text-foreground">
+                                    {targetProviderLabel(target)}
+                                  </span>
+
+                                  <span class="sr-only">{modelIdentity.label}</span>
+
+                                  {#if isCustom}
+                                    <span
+                                      class="inline-flex shrink-0 items-center gap-1 rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warning">
+                                      {m.model_editor_custom_badge()}
+                                      {#if timeoutDiffHint}
+                                        <span class="font-technical tabular-nums">{timeoutDiffHint}</span>
+                                      {/if}
+                                    </span>
+                                  {/if}
+
+                                  {#each issueLabels as label (label)}
+                                    <Badge variant="destructive">{label}</Badge>
+                                  {/each}
+                                </div>
+                              {/each}
+                            </div>
                           </div>
-                        </div>
+                        {/if}
                       {/each}
                     </div>
                   </section>
@@ -2052,16 +2421,26 @@ async function saveModel(): Promise<void> {
             </div>
             {#if disabledTargets.length > 0}
               <div class="flex flex-col gap-2">
-                {#each disabledGroups as group (group.model)}
+                {#each disabledGroups as group (group.key)}
+                  {@const groupTypeLabel = providerTypeLabel(group.providerType)}
+                  {@const showDisambiguatingType = Boolean(
+                    groupTypeLabel && disabledDuplicatedModels.has(group.model.trim()),
+                  )}
                   {#if group.targets.length >= 2}
                     {@const groupSummary = groupModelSummary(group)}
                     {@const groupName = groupDisplayName(group, groupSummary)}
+                    {@const groupBeingDragged = activeDrag?.kind === 'group' && activeDrag.key === group.key}
                     <div
                       data-slot="target-model-group"
                       data-model={group.model}
-                      class="flex flex-col gap-1.5 rounded-md border border-border/70 bg-muted/20 p-2">
+                      data-provider-type={group.providerType}
+                      data-pooled="true"
+                      class={[
+                        'flex flex-col gap-1.5 rounded-md border border-border/70 bg-muted/20 p-2 transition-opacity',
+                        groupBeingDragged && 'opacity-50',
+                      ]}>
                       <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-0.5">
-                        <div class="flex min-w-40 flex-1 items-center gap-1.5 text-xs">
+                        <div class="flex min-w-40 flex-1 flex-wrap items-center gap-1.5 text-xs">
                           <span
                             data-slot="target-group-drag-handle"
                             role="presentation"
@@ -2071,6 +2450,13 @@ async function saveModel(): Promise<void> {
                             <GripVerticalIcon class="size-3.5" aria-hidden="true" />
                           </span>
                           <span title={groupName} class="truncate font-medium text-muted-foreground">{groupName}</span>
+                          {#if groupTypeLabel}
+                            <span
+                              data-slot="target-provider-type"
+                              class="inline-flex max-w-[12rem] shrink-0 items-center truncate rounded border border-border/75 bg-background px-1.5 py-0.5 text-[11px] leading-tight text-muted-foreground">
+                              {groupTypeLabel}
+                            </span>
+                          {/if}
                           <Badge variant="secondary" class="shrink-0 tabular-nums">
                             {m.model_editor_group_accounts_count({ count: group.targets.length })}
                           </Badge>
@@ -2080,7 +2466,7 @@ async function saveModel(): Promise<void> {
                           variant="outline"
                           size="xs"
                           class="h-6 gap-1 px-1.5 text-xs"
-                          onclick={() => openGroupConfig({ enabled: false }, group.model)}>
+                          onclick={() => openGroupConfig({ enabled: false }, group.model, group.providerType)}>
                           <SlidersHorizontalIcon data-icon="inline-start" />
                           {m.model_editor_group_config()}
                         </Button>
@@ -2092,9 +2478,16 @@ async function saveModel(): Promise<void> {
                       </div>
                     </div>
                   {:else}
-                    {#each group.targets as target (target.key)}
-                      {@render disabledTargetCard(target)}
-                    {/each}
+                    <div
+                      data-slot="target-model-group"
+                      data-model={group.model}
+                      data-provider-type={group.providerType}
+                      data-pooled="false"
+                      class="min-w-0">
+                      {#each group.targets as target (target.key)}
+                        {@render disabledTargetCard(target, showDisambiguatingType ? groupTypeLabel : '')}
+                      {/each}
+                    </div>
                   {/if}
                 {/each}
               </div>
@@ -2117,6 +2510,7 @@ async function saveModel(): Promise<void> {
         ).length}
         groupMemberCount={targetEditorGroupPeers.count}
         sharedPeerConfig={targetEditorGroupPeers.sharedPeerConfig}
+        providerTypeLabel={targetEditorProviderTypeLabel}
         providerLabel={targetProviderLabel}
         modelDisplayName={(candidate: RouteTargetForm) =>
           targetModelIdentity(candidate, selectedSummary(candidate)).label}
@@ -2144,8 +2538,9 @@ async function saveModel(): Promise<void> {
             ? { enabled: true, priority: current.priority }
             : { enabled: false }
           const modelId = current.model
+          const providerType = targetProviderType(current, providers)
           closeTargetEditor(false)
-          openGroupConfig(scope, modelId)
+          openGroupConfig(scope, modelId, providerType)
         }} />
 
       <GroupConfigSheet
@@ -2153,6 +2548,7 @@ async function saveModel(): Promise<void> {
         sessionId={groupSheet.sessionId}
         model={groupSheet.model}
         modelDisplayName={activeGroupModelName}
+        providerTypeLabel={activeGroupProviderTypeLabel}
         scope={groupSheet.scope}
         layerNumber={activeGroupLayerNumber}
         members={activeGroupMembers}
@@ -2178,11 +2574,14 @@ async function saveModel(): Promise<void> {
         sessionId={batchAddSheet.sessionId}
         model={batchAddSheet.model}
         modelDisplayName={batchAddModelName}
+        providerType={batchAddSheet.providerType}
+        providerTypeLabel={batchAddProviderTypeLabel}
         scope={batchAddSheet.scope}
         layerNumber={batchAddLayerNumber}
         purpose={form.purpose}
-        providers={availableProviders}
+        providers={batchAddProviders}
         existingProviderIds={batchAddExistingProviders}
+        existingInRouteIds={batchAddRouteProviders}
         {knownInventories}
         onClose={() => (batchAddSheet.open = false)}
         onSubmit={handleBatchAddSubmit} />

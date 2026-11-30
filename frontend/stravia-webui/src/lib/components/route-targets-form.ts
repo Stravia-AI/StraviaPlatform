@@ -63,7 +63,12 @@ export interface TargetGroupConfig {
   thinkingLevelMap: ThinkingLevelMapping[]
 }
 
+export type ProviderTypeDescriptor = Pick<Provider, 'id' | 'vendor' | 'preset_key' | 'protocol'>
+
 export interface RouteTargetModelGroup {
+  /** 稳定的复合分组键（包含供应商类型与模型 ID），用于列表渲染 key 与组识别。 */
+  key: string
+  providerType: string
   model: string
   scope: RouteTargetGroupScope
   targets: RouteTargetForm[]
@@ -71,6 +76,14 @@ export interface RouteTargetModelGroup {
   customTargets: RouteTargetForm[]
   /** 优先取首个 `shared` 成员配置作为共享基线；若全组均为 `custom`，取首个成员用于预览与初始编辑。 */
   sharedConfig: TargetGroupConfig
+}
+
+export interface BatchAddCandidateEntry {
+  provider: Provider
+  alreadyInGroup: boolean
+  alreadyInOtherScope: boolean
+  hasSyncedModel: boolean
+  selectable: boolean
 }
 
 export interface GroupThinkingCompatibilityIssue {
@@ -88,10 +101,132 @@ export interface GroupEffortSupportSummary {
 
 export type SplitMergeStepAction = 'split-up' | 'merge-up' | 'split-down' | 'merge-down'
 
+/**
+ * 计算路由目标分组与批量加账号使用的供应商类型键（与后端 `target_group_provider_type` 保持一致）：
+ * - 优先使用 `vendor`（供应商 profile 类型 ID）；
+ * - `custom` 通用配置按线协议进一步区分，避免不同协议的自定义连接错误聚合；
+ * - 历史或缺失 `vendor` 时依次回退 `preset_key`、`protocol`、连接 ID。
+ */
+export function targetGroupProviderType(provider: ProviderTypeDescriptor | undefined): string {
+  if (!provider) return ''
+  const vendor = provider.vendor?.trim()
+  if (vendor) {
+    if (vendor === 'custom') {
+      const protocol = provider.protocol?.trim()
+      return protocol ? `custom:${protocol}` : 'custom'
+    }
+    return vendor
+  }
+  const preset = provider.preset_key?.trim()
+  if (preset) return preset
+  const protocol = provider.protocol?.trim()
+  return protocol || `provider:${provider.id.trim()}`
+}
+
+function buildProviderTypeMap(providers?: readonly ProviderTypeDescriptor[]): Map<string, string> | undefined {
+  if (!providers) return undefined
+  const map = new Map<string, string>()
+  for (const provider of providers) {
+    map.set(provider.id, targetGroupProviderType(provider))
+  }
+  return map
+}
+
+function resolveTargetProviderType(providerId: string, providerTypeById?: ReadonlyMap<string, string>): string {
+  if (!providerTypeById) return ''
+  const trimmed = providerId.trim()
+  if (!trimmed) return ''
+  return providerTypeById.get(trimmed) ?? `unknown:${trimmed}`
+}
+
+export function targetProviderType(
+  target: Pick<RouteTargetForm, 'providerId'>,
+  providers?: readonly ProviderTypeDescriptor[],
+): string {
+  return resolveTargetProviderType(target.providerId, buildProviderTypeMap(providers))
+}
+
+export function targetGroupKey(providerType: string, model: string): string {
+  return `${providerType}\u0000${model.trim()}`
+}
+
 /** 筛选包含支持当前路由用途的可用模型的供应商；不按启用状态过滤，允许为已停用供应商预配目标。 */
 export function providersForRoutePurpose(providers: readonly Provider[], purpose: RoutePurpose | null): Provider[] {
   if (!purpose) return []
   return providers.filter((provider) => provider.model_inventory?.route_purposes.includes(purpose) ?? false)
+}
+
+/** 返回与指定供应商类型一致的供应商列表（用于批量加账号的库存拉取与候选范围）。 */
+export function sameTypeProvidersForBatchAdd(providers: readonly Provider[], providerType: string): Provider[] {
+  const expectedType = providerType.trim()
+  if (!expectedType) return []
+  return providers.filter((provider) => targetGroupProviderType(provider) === expectedType)
+}
+
+/** 判断是否存在同供应商类型且尚未绑定该模型到本路由的其他可用供应商。 */
+export function hasOtherSameTypeProvidersForModel(
+  availableProviders: readonly Provider[],
+  providerType: string,
+  existingInRouteIds: ReadonlySet<string>,
+): boolean {
+  const expectedType = providerType.trim()
+  if (!expectedType) return false
+  return availableProviders.some(
+    (provider) => targetGroupProviderType(provider) === expectedType && !existingInRouteIds.has(provider.id),
+  )
+}
+
+/**
+ * 筛选批量添加账号候选列表：
+ * - 仅保留同一供应商类型；
+ * - 仅保留已在当前组内、已在同路由其他层/停用区，或上游可用模型中包含该精确 model ID（且匹配路由用途）的账号；
+ * - 不展示其他供应商类型或上游模型列表中不含该模型 ID 的供应商。
+ */
+export function filterBatchAddCandidates(params: {
+  providers: readonly Provider[]
+  providerType: string
+  model: string
+  purpose: RoutePurpose | null
+  existingInGroupIds: ReadonlySet<string>
+  existingInRouteIds: ReadonlySet<string>
+  inventories: ReadonlyMap<string, ProviderModelSummary[] | null | undefined>
+  search?: string
+}): BatchAddCandidateEntry[] {
+  const query = (params.search ?? '').trim().toLowerCase()
+  const normalizedModel = params.model.trim()
+  if (!normalizedModel) return []
+
+  const candidates = sameTypeProvidersForBatchAdd(params.providers, params.providerType)
+  const rows: BatchAddCandidateEntry[] = []
+
+  for (const provider of candidates) {
+    if (query && !provider.name.toLowerCase().includes(query) && !provider.id.toLowerCase().includes(query)) {
+      continue
+    }
+    const alreadyInGroup = params.existingInGroupIds.has(provider.id)
+    const alreadyInOtherScope = !alreadyInGroup && params.existingInRouteIds.has(provider.id)
+    const inventory = params.inventories.get(provider.id)
+    const matched = Array.isArray(inventory)
+      ? inventory.find((item) => item.id === normalizedModel && item.available)
+      : undefined
+    const hasSyncedModel = Boolean(matched && (!params.purpose || matched.route_purposes?.includes(params.purpose)))
+
+    if (!alreadyInGroup && !alreadyInOtherScope && !hasSyncedModel) continue
+
+    const selectable = !alreadyInGroup && !alreadyInOtherScope && hasSyncedModel
+    rows.push({ provider, alreadyInGroup, alreadyInOtherScope, hasSyncedModel, selectable })
+  }
+
+  return rows.toSorted((left, right) => {
+    const rank = (entry: BatchAddCandidateEntry) => {
+      if (entry.selectable) return 0
+      if (entry.alreadyInGroup) return 1
+      return 2
+    }
+    const rankDiff = rank(left) - rank(right)
+    if (rankDiff !== 0) return rankDiff
+    return left.provider.name.localeCompare(right.provider.name)
+  })
 }
 
 export const THINKING_LEVELS: ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
@@ -146,6 +281,8 @@ function findSharedPeerInScope(
   scope: RouteTargetGroupScope,
   model: string,
   excludeKeys?: ReadonlySet<string>,
+  providerType?: string,
+  providerTypeById?: ReadonlyMap<string, string>,
 ): RouteTargetForm | undefined {
   const normalized = model.trim()
   if (!normalized) return undefined
@@ -154,7 +291,8 @@ function findSharedPeerInScope(
       !excludeKeys?.has(candidate.key) &&
       matchesGroupScope(candidate, scope) &&
       candidate.model.trim() === normalized &&
-      candidate.configMode === 'shared',
+      candidate.configMode === 'shared' &&
+      (!providerTypeById || resolveTargetProviderType(candidate.providerId, providerTypeById) === providerType),
   )
 }
 
@@ -294,23 +432,30 @@ export function countDistinctTargetAccounts(targets: readonly Pick<RouteTargetFo
   return providerIds.size
 }
 
-/** 同一优先级层（或停用区）内按精确上游模型 ID 聚合为模型组，保留首次出现顺序。 */
+/** 同一优先级层（或停用区）内按「供应商类型 + 精确上游模型 ID」聚合为模型组，保留首次出现顺序。 */
 export function groupLaneTargetsByModel(
   targets: readonly RouteTargetForm[],
   scope: RouteTargetGroupScope,
+  providers?: readonly ProviderTypeDescriptor[],
 ): RouteTargetModelGroup[] {
-  const groups = new Map<string, RouteTargetForm[]>()
+  const providerTypeById = buildProviderTypeMap(providers)
+  const groups = new Map<string, { providerType: string; model: string; members: RouteTargetForm[] }>()
   for (const target of targets) {
     const modelKey = target.model.trim()
-    const list = groups.get(modelKey)
-    if (list) list.push(target)
-    else groups.set(modelKey, [target])
+    const providerType = resolveTargetProviderType(target.providerId, providerTypeById)
+    const unconfigured = !modelKey || (Boolean(providerTypeById) && !target.providerId.trim())
+    const groupKey = unconfigured ? `unconfigured:${target.key}` : targetGroupKey(providerType, modelKey)
+    const entry = groups.get(groupKey)
+    if (entry) entry.members.push(target)
+    else groups.set(groupKey, { providerType, model: modelKey, members: [target] })
   }
-  return [...groups.entries()].map(([model, members]) => {
+  return [...groups.entries()].map(([key, { providerType, model, members }]) => {
     const sharedTargets = members.filter((member) => member.configMode === 'shared')
     const customTargets = members.filter((member) => member.configMode === 'custom')
     const anchor = sharedTargets[0] ?? members[0]
     return {
+      key,
+      providerType,
       model,
       scope,
       targets: members,
@@ -329,20 +474,30 @@ export function moveRouteTargetToLane(targets: RouteTargetForm[], key: string, p
   return true
 }
 
-/** 单目标移入指定层；若处于 `shared` 且目标层已存在同模型共享组，则自动继承目标组配置。 */
+/** 单目标移入指定层；若处于 `shared` 且目标层已存在同供应商类型同模型共享组，则自动继承目标组配置。 */
 export function moveTargetToLaneWithInheritance(
   targets: RouteTargetForm[],
   key: string,
   priority: number,
+  providers?: readonly ProviderTypeDescriptor[],
 ): { ok: boolean; inheritedFromGroup: boolean } {
   const target = targets.find((candidate) => candidate.key === key)
   if (!target || !completeTarget(target) || !validInteger(priority, i32Minimum, i32Maximum)) {
     return { ok: false, inheritedFromGroup: false }
   }
   const alreadyThere = target.enabled && target.priority === priority
+  const providerTypeById = buildProviderTypeMap(providers)
+  const providerType = resolveTargetProviderType(target.providerId, providerTypeById)
   const peer =
     !alreadyThere && target.configMode === 'shared'
-      ? findSharedPeerInScope(targets, { enabled: true, priority }, target.model, new Set([key]))
+      ? findSharedPeerInScope(
+          targets,
+          { enabled: true, priority },
+          target.model,
+          new Set([key]),
+          providerType,
+          providerTypeById,
+        )
       : undefined
   target.enabled = true
   target.priority = priority
@@ -439,11 +594,12 @@ export function moveModelGroupToInsertion(
   return true
 }
 
-/** 整组移入既有层；若目标层已存在同模型共享组，则迁入的 `shared` 成员同步目标组共享配置，`custom` 保留独立。 */
+/** 整组移入既有层；若目标层已存在同供应商类型同模型共享组，则迁入的 `shared` 成员同步目标组共享配置，`custom` 保留独立。 */
 export function moveModelGroupToLane(
   targets: RouteTargetForm[],
   keys: readonly string[],
   targetPriority: number,
+  providers?: readonly ProviderTypeDescriptor[],
 ): { ok: boolean; syncedShared: number } {
   const movingSet = new Set(keys)
   const moving = targets.filter((candidate) => movingSet.has(candidate.key))
@@ -454,13 +610,15 @@ export function moveModelGroupToLane(
   ) {
     return { ok: false, syncedShared: 0 }
   }
+  const providerTypeById = buildProviderTypeMap(providers)
   const destScope: RouteTargetGroupScope = { enabled: true, priority: targetPriority }
   let syncedShared = 0
   for (const candidate of moving) {
     const alreadyThere = candidate.enabled && candidate.priority === targetPriority
+    const providerType = resolveTargetProviderType(candidate.providerId, providerTypeById)
     const peer =
       !alreadyThere && candidate.configMode === 'shared'
-        ? findSharedPeerInScope(targets, destScope, candidate.model, movingSet)
+        ? findSharedPeerInScope(targets, destScope, candidate.model, movingSet, providerType, providerTypeById)
         : undefined
     candidate.enabled = true
     candidate.priority = targetPriority
@@ -483,21 +641,24 @@ export function swapAdjacentLanes(targets: RouteTargetForm[], upperPriority: num
   return true
 }
 
-/** 将下层全部已启用目标并入上层；若两侧存在同模型共享组，下层 `shared` 成员自动采用上层组配置。 */
+/** 将下层全部已启用目标并入上层；若两侧存在同供应商类型同模型共享组，下层 `shared` 成员自动采用上层组配置。 */
 export function mergeLaneIntoUpper(
   targets: RouteTargetForm[],
   lowerPriority: number,
   upperPriority: number,
+  providers?: readonly ProviderTypeDescriptor[],
 ): { moved: number; syncedShared: number } {
   const lowerTargets = targets.filter((candidate) => candidate.enabled && candidate.priority === lowerPriority)
   if (lowerTargets.length === 0 || lowerPriority === upperPriority) return { moved: 0, syncedShared: 0 }
+  const providerTypeById = buildProviderTypeMap(providers)
   const lowerKeys = new Set(lowerTargets.map((candidate) => candidate.key))
   const upperScope: RouteTargetGroupScope = { enabled: true, priority: upperPriority }
   let syncedShared = 0
   for (const candidate of lowerTargets) {
+    const providerType = resolveTargetProviderType(candidate.providerId, providerTypeById)
     const upperPeer =
       candidate.configMode === 'shared'
-        ? findSharedPeerInScope(targets, upperScope, candidate.model, lowerKeys)
+        ? findSharedPeerInScope(targets, upperScope, candidate.model, lowerKeys, providerType, providerTypeById)
         : undefined
     candidate.priority = upperPriority
     if (upperPeer) {
@@ -511,12 +672,13 @@ export function mergeLaneIntoUpper(
 /**
  * 单目标严格可逆的 Split ↔ Merge 半步上下移动状态机：
  * - 层内有其他成员 → 先拆成独立相邻层（split-up / split-down）；
- * - 独自一层 → 并入相邻层（merge-up / merge-down），并按 `shared` 规则继承目标同模型组配置。
+ * - 独自一层 → 并入相邻层（merge-up / merge-down），并按 `shared` 规则继承目标同供应商类型同模型组配置。
  */
 export function stepTargetSplitMerge(
   targets: RouteTargetForm[],
   key: string,
   direction: 'up' | 'down',
+  providers?: readonly ProviderTypeDescriptor[],
 ): { ok: boolean; action?: SplitMergeStepAction; priority?: number; inheritedFromGroup?: boolean } {
   const target = targets.find((candidate) => candidate.key === key)
   if (!target || !target.enabled || !completeTarget(target)) return { ok: false }
@@ -546,7 +708,7 @@ export function stepTargetSplitMerge(
   const neighborIndex = direction === 'up' ? laneIndex - 1 : laneIndex + 1
   if (neighborIndex < 0 || neighborIndex >= lanes.length) return { ok: false }
   const destinationPriority = lanes[neighborIndex].priority
-  const moved = moveTargetToLaneWithInheritance(targets, key, destinationPriority)
+  const moved = moveTargetToLaneWithInheritance(targets, key, destinationPriority, providers)
   if (!moved.ok) return { ok: false }
   return {
     ok: true,
@@ -635,20 +797,28 @@ export function reorderRouteTargetBefore(targets: RouteTargetForm[], key: string
 /**
  * 更新某模型组的共享配置：默认仅同步所有 `configMode === 'shared'` 成员，保护已独立配置账号；
  * 当 `overwriteCustom: true` 时同时覆写所有 `custom` 成员并重置为 `shared`。
+ * 传入 `providerType` 与 `providers` 时严格限定到同一供应商类型，避免波及同名模型的其他供应商组。
  */
 export function updateModelGroupConfig(
   targets: RouteTargetForm[],
   scope: RouteTargetGroupScope,
   model: string,
   nextConfig: TargetGroupConfig,
-  options: { overwriteCustom?: boolean } = {},
+  options: { overwriteCustom?: boolean; providerType?: string; providers?: readonly ProviderTypeDescriptor[] } = {},
 ): { updatedCount: number; overwrittenCustomCount: number } {
   const normalized = model.trim()
   const overwriteCustom = options.overwriteCustom ?? false
+  const providerTypeById = options.providerType !== undefined ? buildProviderTypeMap(options.providers) : undefined
   let updatedCount = 0
   let overwrittenCustomCount = 0
   for (const candidate of targets) {
     if (!matchesGroupScope(candidate, scope) || candidate.model.trim() !== normalized) continue
+    if (
+      providerTypeById &&
+      resolveTargetProviderType(candidate.providerId, providerTypeById) !== options.providerType
+    ) {
+      continue
+    }
     if (candidate.configMode === 'custom') {
       if (!overwriteCustom) continue
       candidate.configMode = 'shared'
@@ -660,11 +830,12 @@ export function updateModelGroupConfig(
   return { updatedCount, overwrittenCustomCount }
 }
 
-/** 切换单个目标的配置归属；切回 `shared` 时立即从同组其他 `shared` 成员同步配置。 */
+/** 切换单个目标的配置归属；切回 `shared` 时立即从同供应商类型同组其他 `shared` 成员同步配置。 */
 export function setTargetConfigMode(
   targets: RouteTargetForm[],
   key: string,
   mode: TargetConfigMode,
+  providers?: readonly ProviderTypeDescriptor[],
 ): { ok: boolean; syncedFromGroup: boolean } {
   const target = targets.find((candidate) => candidate.key === key)
   if (!target) return { ok: false, syncedFromGroup: false }
@@ -674,7 +845,9 @@ export function setTargetConfigMode(
     const scope: RouteTargetGroupScope = target.enabled
       ? { enabled: true, priority: target.priority }
       : { enabled: false }
-    const peer = findSharedPeerInScope(targets, scope, target.model, new Set([key]))
+    const providerTypeById = buildProviderTypeMap(providers)
+    const providerType = resolveTargetProviderType(target.providerId, providerTypeById)
+    const peer = findSharedPeerInScope(targets, scope, target.model, new Set([key]), providerType, providerTypeById)
     if (peer) {
       applyTargetGroupConfig(target, extractTargetGroupConfig(peer))
       return { ok: true, syncedFromGroup: true }
@@ -683,13 +856,16 @@ export function setTargetConfigMode(
   return { ok: true, syncedFromGroup: false }
 }
 
-/** 为新加入某层同模型组的账号继承现有共享组配置（若有）。 */
+/** 为新加入某层同供应商类型同模型组的账号继承现有共享组配置（若有）。 */
 export function inheritGroupConfigForNewTarget(
   targets: readonly RouteTargetForm[],
   draft: RouteTargetForm,
   scope: RouteTargetGroupScope,
+  providers?: readonly ProviderTypeDescriptor[],
 ): boolean {
-  const peer = findSharedPeerInScope(targets, scope, draft.model, new Set([draft.key]))
+  const providerTypeById = buildProviderTypeMap(providers)
+  const providerType = resolveTargetProviderType(draft.providerId, providerTypeById)
+  const peer = findSharedPeerInScope(targets, scope, draft.model, new Set([draft.key]), providerType, providerTypeById)
   if (!peer) return false
   draft.configMode = 'shared'
   applyTargetGroupConfig(draft, extractTargetGroupConfig(peer))
@@ -770,16 +946,31 @@ export function commonGroupEffortSupport(
   return { common, differences }
 }
 
-function hasSharedGroupPeerWithThinkingMap(targets: readonly RouteTargetForm[], target: RouteTargetForm): boolean {
+function hasSharedGroupPeerWithThinkingMap(
+  targets: readonly RouteTargetForm[],
+  target: RouteTargetForm,
+  providerTypeById?: ReadonlyMap<string, string>,
+): boolean {
   if (target.configMode !== 'shared') return false
   const scope: RouteTargetGroupScope = target.enabled
     ? { enabled: true, priority: target.priority }
     : { enabled: false }
-  const peer = findSharedPeerInScope(targets, scope, target.model, new Set([target.key]))
+  const providerType = resolveTargetProviderType(target.providerId, providerTypeById)
+  const peer = findSharedPeerInScope(
+    targets,
+    scope,
+    target.model,
+    new Set([target.key]),
+    providerType,
+    providerTypeById,
+  )
   return Boolean(peer && peer.thinkingLevelMap.length > 0)
 }
 
-export function buildRouteTargets(targets: RouteTargetForm[]): {
+export function buildRouteTargets(
+  targets: RouteTargetForm[],
+  providers?: readonly ProviderTypeDescriptor[],
+): {
   targets: CreateTarget[]
   error?: RouteTargetsValidationError
 } {
@@ -793,6 +984,7 @@ export function buildRouteTargets(targets: RouteTargetForm[]): {
     return { targets: [], error: 'invalid-cooldown' }
   if (!targets.some((target) => target.enabled)) return { targets: [], error: 'no-enabled-target' }
 
+  const providerTypeById = buildProviderTypeMap(providers)
   const cleanTargets = [...targets]
     .sort((left, right) => targetKeyOrder(left) - targetKeyOrder(right))
     .filter((target) => target.providerId && target.model.trim())
@@ -806,7 +998,7 @@ export function buildRouteTargets(targets: RouteTargetForm[]): {
       target_cooldown_ms: secondsToMilliseconds(target.targetCooldownSeconds),
       config_mode: target.configMode,
       thinking_level_map:
-        target.persisted || hasSharedGroupPeerWithThinkingMap(targets, target)
+        target.persisted || hasSharedGroupPeerWithThinkingMap(targets, target, providerTypeById)
           ? target.thinkingLevelMap
           : target.thinkingLevelMap.filter((row) => row.source === 'overridden'),
     }))

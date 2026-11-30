@@ -41,6 +41,7 @@ interface Props {
   sessionId: number
   model: string
   modelDisplayName: string
+  providerTypeLabel?: string
   scope: RouteTargetGroupScope
   layerNumber: number | null
   members: RouteTargetForm[]
@@ -63,6 +64,7 @@ let {
   sessionId,
   model,
   modelDisplayName,
+  providerTypeLabel = '',
   scope,
   layerNumber,
   members,
@@ -245,6 +247,9 @@ function handleApply(): void {
       {/if}
       <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
         <Badge variant={scope.enabled && layerNumber === 1 ? 'default' : 'secondary'}>{scopeLabel()}</Badge>
+        {#if providerTypeLabel}
+          <Badge variant="outline" data-slot="group-provider-type">{providerTypeLabel}</Badge>
+        {/if}
         <span>
           {members.length === 1
             ? m.model_editor_group_single_account()

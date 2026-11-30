@@ -2398,6 +2398,9 @@
   "model_editor_group_move_to_layer": "移至第 {index} 层",
   "model_editor_group_split_layer": "拆为新层",
   "model_editor_group_disable": "停用整组",
+  "model_editor_target_more_actions": "请求目标 {index} 的更多操作",
+  "model_editor_target_disable": "停用此目标",
+  "model_editor_target_remove": "移除此目标",
   "model_editor_group_inherited_toast": "{provider} 已自动继承目标模型组的共享配置。",
   "model_editor_group_synced_toast": "已将 {count} 个跟随组配置的账号同步为目标模型组配置。",
   "model_editor_group_updated_toast": "已在草稿中将组配置同步至 {count} 个账号。",
@@ -2421,13 +2424,25 @@
   "model_editor_batch_add_select_all": "全选可用",
   "model_editor_batch_add_deselect_all": "取消全选",
   "model_editor_batch_add_already_in_group": "已加入",
+  "model_editor_batch_add_in_other_scope": "已在其他层/停用区",
   "model_editor_batch_add_synced_model": "已同步模型",
-  "model_editor_batch_add_not_in_synced_list": "未在同步列表中",
   "model_editor_batch_add_selected_count": "已选 {count} 个",
   "model_editor_batch_add_submit": "添加 {count} 个账号",
   "model_editor_batch_add_submit_single": "添加 1 个账号",
   "model_editor_batch_add_added_toast": "已向模型组添加 {count} 个账号。",
   "model_editor_batch_add_empty": "没有匹配的供应商。",
+  "model_editor_batch_add_all_added": "该供应商类型下所有提供此模型的账号均已加入。",
+  "model_editor_batch_add_no_other_with_model": "该供应商类型下没有其他账号提供此模型。",
+  "model_editor_batch_add_load_failed": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "未能加载 {count} 个供应商的模型列表。",
+        "countPlural=other": "未能加载 {count} 个供应商的模型列表。"
+      }
+    }
+  ],
   "model_editor_batch_add_loading_inventory": "正在检查供应商模型库存…",
   "currency_custom_currency": "自定义币种",
   "currency_display_currency": "显示币种",
