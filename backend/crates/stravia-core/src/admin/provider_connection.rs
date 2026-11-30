@@ -842,7 +842,7 @@ impl AdminService {
             )
             .await?;
         let copied = self
-            .update_provider(
+            .update_provider_record(
                 &copied.id,
                 UpdateProvider {
                     is_enabled: Some(false),
@@ -890,7 +890,9 @@ impl AdminService {
                     match provisioned {
                         Ok(provider) => provider,
                         Err(error) => {
-                            if let Err(cleanup_error) = self.delete_provider(&copied.id).await {
+                            if let Err(cleanup_error) =
+                                self.delete_provider_record(&copied.id).await
+                            {
                                 tracing::warn!(
                                     "failed to rollback copied oauth provider {} after provisioning error: {}",
                                     copied.id,

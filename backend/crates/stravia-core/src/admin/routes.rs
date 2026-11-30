@@ -329,12 +329,14 @@ impl<'a> RouteModule<'a> {
         copied_provider_id: &str,
     ) -> anyhow::Result<()> {
         let routes = self.list().await?;
-        for route in routes.into_iter().filter(|route| {
-            route
+        for route in routes {
+            if !route
                 .targets
                 .iter()
                 .any(|target| target.provider_id().as_str() == original_provider_id)
-        }) {
+            {
+                continue;
+            }
             let copied_targets = route
                 .targets
                 .iter()

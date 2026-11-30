@@ -196,13 +196,13 @@ impl RouteModule<'_> {
         Ok(())
     }
 
-    async fn resolve_provider_types<'a>(
+    async fn resolve_provider_types(
         &self,
-        provider_ids: impl IntoIterator<Item = &'a str>,
+        targets: &[CreateTarget],
     ) -> anyhow::Result<HashMap<String, String>> {
         let mut types = HashMap::new();
-        for raw_id in provider_ids {
-            let provider_id = raw_id.trim();
+        for target in targets {
+            let provider_id = target.provider_id.trim();
             if provider_id.is_empty() || types.contains_key(provider_id) {
                 continue;
             }
@@ -220,9 +220,7 @@ impl RouteModule<'_> {
         existing: &[TargetConfig],
         proposed: &mut [CreateTarget],
     ) -> anyhow::Result<()> {
-        let provider_types = self
-            .resolve_provider_types(proposed.iter().map(|target| target.provider_id.as_str()))
-            .await?;
+        let provider_types = self.resolve_provider_types(proposed).await?;
         let mut groups: BTreeMap<(bool, i32, String, String), Vec<usize>> = BTreeMap::new();
         for (index, target) in proposed.iter().enumerate() {
             let provider_type = provider_types
