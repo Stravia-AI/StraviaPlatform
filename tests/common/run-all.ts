@@ -339,6 +339,15 @@ try {
         postgres: {
           image: "postgres:16",
           pull_policy: "never",
+          command: [
+            "postgres",
+            "-c",
+            "synchronous_commit=off",
+            "-c",
+            "max_connections=300",
+            "-c",
+            "max_locks_per_transaction=256",
+          ],
           environment: {
             POSTGRES_USER: "stravia",
             POSTGRES_PASSWORD: password,
@@ -668,6 +677,11 @@ try {
               env: {
                 STRAVIA_BINARY: serviceServer,
                 STRAVIA_RUN_NATIVE_STORAGE_TESTS: "0",
+                STRAVIA_TEST_CACHE_DIR: join(
+                  repository,
+                  "target",
+                  "test-runtime-cache",
+                ),
                 STRAVIA_STORAGE_TEST_POSTGRES_URLS:
                   JSON.stringify(storagePostgresUrls),
               },

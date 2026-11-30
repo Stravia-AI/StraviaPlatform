@@ -731,8 +731,7 @@ fn response_preserves_upstream(original: &AiResponse, candidate: &AiResponse) ->
             .iter()
             .zip(&candidate.items)
             .all(|(left, right)| {
-                stravia_runtime_contract::protocol::ir::canonical::item_hash(left)
-                    == stravia_runtime_contract::protocol::ir::canonical::item_hash(right)
+                stravia_runtime_contract::protocol::ir::canonical::item_equal(left, right)
             })
 }
 

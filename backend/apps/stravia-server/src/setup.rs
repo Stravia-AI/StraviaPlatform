@@ -733,6 +733,7 @@ mod tests {
     use serde_json::{Value, json};
 
     fn startup(directory: &Path) -> ServerStartupConfig {
+        stravia_core::test_support::enable_shared_test_cache();
         ServerStartupConfig {
             config_path: directory.join("server.toml"),
             gateway: GatewayConfig {

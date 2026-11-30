@@ -5,6 +5,8 @@
 ### Changed
 
 - 合并 Core 集成测试目标，测试中跨进程复用隔离的 SQLite 迁移模板与 Wasmtime 编译缓存，减少重复迁移、编译与链接；保留升级测试的数据转换及大输入边界，普通生产启动不启用测试模板。开发依赖关闭调试信息但保留断言，发行构建不再强制单个 codegen unit。
+- 优化响应与历史维护热路径：规范响应上游保真比较改用结构相等代替全量序列化散列，纯文本助手历史摘要支持无额外分配的直接散列，`history_tail` 预算预检忽略非规范交付元数据，大 JSON 响应复用 `serde_json` 非泛型序列化路径，SQLite 过期清理预读按连接缓存索引查询计划并在内存库中跳过无效磁盘预读。
+- 新增数据库迁移 `0063_statement_level_release_triggers`（PostgreSQL 将引用释放触发器升级为基于 transition table 的语句级触发器，消除批量删除 `turn_node_*` / `native_compaction_sources` / `public_tool_executions` 时逐行触发的 $O(N^2)$ 放大；SQLite 记录对齐迁移版本），并将 PostgreSQL 测试隔离基础设施统一为 `IsolatedPostgresSchema` 与跨进程分块模板缓存。
 
 ## [0.7.9] - 2026-11-29
 

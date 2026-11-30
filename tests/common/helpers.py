@@ -322,6 +322,7 @@ def wait_until_ready(
     """Poll <url> until any non-connection-error response arrives (< 500)."""
     deadline = time.time() + timeout
     last_err: str = ""
+    delay = 0.03
     while time.time() < deadline:
         try:
             status, _ = http_request("GET", url, headers=headers, timeout=2.0)
@@ -330,7 +331,8 @@ def wait_until_ready(
             last_err = f"status={status}"
         except (URLError, TimeoutError, OSError) as exc:
             last_err = str(exc)
-        time.sleep(0.3)
+        time.sleep(delay)
+        delay = min(0.15, delay * 1.5)
     raise TimeoutError(f"server not ready at {url!r}: {last_err}")
 
 

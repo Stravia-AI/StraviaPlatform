@@ -130,33 +130,18 @@ async fn postgres_custom_rule_store_contract_when_configured() {
     else {
         return;
     };
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .expect("PostgreSQL admin pool");
-    let schema = format!("stravia_custom_rule_test_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .expect("create isolated PostgreSQL schema");
-    let options: sqlx::postgres::PgConnectOptions =
-        url.parse().expect("PostgreSQL connection options");
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(options.options([("search_path", schema.as_str())]))
-        .await
-        .expect("isolated PostgreSQL pool");
-    crate::migrations::migrate_postgres(&pool, None)
-        .await
-        .unwrap();
-    assert_store_contract(&SqlCustomRuleStore::postgres(pool.clone())).await;
-    pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
+    let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+        &url,
+        "stravia_custom_rule_test",
+        2,
+    )
+    .await
+    .expect("isolated PostgreSQL schema");
+    assert_store_contract(&SqlCustomRuleStore::postgres(isolated.pool.clone())).await;
+    isolated
+        .close()
         .await
         .expect("drop isolated PostgreSQL schema");
-    admin.close().await;
 }
 
 #[tokio::test]

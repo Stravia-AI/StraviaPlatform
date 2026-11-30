@@ -1276,8 +1276,10 @@ mod tests {
     async fn installation_identity_survives_concurrent_initialization_and_restart()
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
+        let db_path = directory.path().join("identity.sqlite");
+        crate::test_support::seed_sqlite_file_latest(&db_path).await?;
         let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(directory.path().join("identity.sqlite"))
+            .filename(&db_path)
             .create_if_missing(true)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5));
@@ -1285,7 +1287,6 @@ mod tests {
             .max_connections(4)
             .connect_with(options.clone())
             .await?;
-        migrations::migrate_sqlite(&pool, None).await?;
         let storage: DynStorage = Arc::new(SqliteStorage::from_pool(pool.clone()));
         let first_dir = tempfile::tempdir()?;
         let second_dir = tempfile::tempdir()?;

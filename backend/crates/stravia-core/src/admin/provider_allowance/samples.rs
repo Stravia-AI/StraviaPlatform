@@ -378,21 +378,13 @@ mod tests {
         else {
             return Ok(());
         };
-        let admin = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await?;
-        let schema = format!("stravia_allowance_test_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await?;
-        let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-        let options = options.options([("search_path", schema.as_str())]);
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .connect_with(options)
-            .await?;
-        crate::migrations::migrate_postgres(&pool, None).await?;
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_allowance_test",
+            2,
+        )
+        .await?;
+        let pool = isolated.pool.clone();
         sqlx::query(
             "INSERT INTO providers (id, name, protocol, base_url, api_key)
              VALUES ($1, $2, $3, $4, $5)",
@@ -418,10 +410,7 @@ mod tests {
                 .is_empty()
         );
 
-        pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await?;
+        isolated.close().await?;
         Ok(())
     }
 }

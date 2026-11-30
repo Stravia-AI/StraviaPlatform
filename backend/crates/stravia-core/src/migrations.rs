@@ -135,10 +135,11 @@ fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> 
     // 60 仅增删 providers/web_providers 的非外键列与触发器并更新 settings，不重建表、不改动外键，保持外键约束开启。
     // 61 仅给 model_backends 新增非外键列 config_mode、更新存量分歧标记与契约触发器，不重建表、不改动外键，保持外键约束开启。
     // 62 仅给 vendor_atomic_checkpoints 与 vendor_atomic_lineages 新增非外键列 fork_count、branched，不重建表、不改动外键，保持外键约束开启。
+    // 63 仅调整 PostgreSQL 释放触发器，SQLite 为空操作，保持外键约束开启。
     // 新迁移须审查后显式登记；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if !matches!(
         migration.version,
-        1 | 3..=6 | 9..=11 | 13..=23 | 25..=31 | 34..=36 | 39 | 41..=62
+        1 | 3..=6 | 9..=11 | 13..=23 | 25..=31 | 34..=36 | 39 | 41..=63
     ) {
         return false;
     }
@@ -200,6 +201,52 @@ pub(crate) async fn migrate_sqlite_through(
                     .collect(),
             );
             run_sqlite_migrator(pool, &prefix, None).await
+        }
+    }
+}
+
+/// 生成 PostgreSQL 模板缓存键：绑定迁移版本号、每条迁移校验和与前缀上限，
+/// 任何迁移改动都会自然失效旧模板。
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn postgres_template_cache_key(max_version: Option<i64>) -> String {
+    use sha2::Sha256;
+    let mut hasher = Sha256::new();
+    hasher.update(b"postgres-template-v1\0");
+    match max_version {
+        Some(limit) => {
+            hasher.update(b"prefix:");
+            hasher.update(limit.to_le_bytes());
+        }
+        None => hasher.update(b"full"),
+    }
+    for migration in POSTGRES_MIGRATOR
+        .iter()
+        .filter(|migration| max_version.is_none_or(|limit| migration.version <= limit))
+    {
+        hasher.update(migration.version.to_le_bytes());
+        hasher.update((migration.checksum.len() as u64).to_le_bytes());
+        hasher.update(migration.checksum.as_ref());
+    }
+    stravia_runtime_contract::protocol::ir::canonical::hash_hex(&hasher.finalize().into())
+}
+
+/// 将 PostgreSQL 数据库迁移到完整版本或指定版本前缀，仅供测试模板缓存构建使用。
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) async fn migrate_postgres_through(
+    pool: &PgPool,
+    max_version: Option<i64>,
+) -> anyhow::Result<()> {
+    match max_version {
+        None => migrate_postgres(pool, None).await,
+        Some(limit) => {
+            let prefix = Migrator::with_migrations(
+                POSTGRES_MIGRATOR
+                    .iter()
+                    .filter(|migration| migration.version <= limit)
+                    .cloned()
+                    .collect(),
+            );
+            run_postgres_migrator(pool, &prefix, None).await
         }
     }
 }
@@ -965,28 +1012,15 @@ mod tests {
         else {
             return;
         };
-        let admin = sqlx::PgPool::connect(&url).await.unwrap();
-        let schema = format!("route_purpose_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .connect_with(options.options([("search_path", schema.as_str())]))
-            .await
-            .unwrap();
-        let prefix = Migrator::with_migrations(
-            super::POSTGRES_MIGRATOR
-                .iter()
-                .filter(|m| m.version <= 56)
-                .cloned()
-                .collect(),
-        );
-        super::run_postgres_migrator(&pool, &prefix, None)
-            .await
-            .unwrap();
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "route_purpose",
+            56,
+            2,
+        )
+        .await
+        .unwrap();
+        let pool = isolated.pool.clone();
         sqlx::raw_sql(ROUTE_PURPOSE_FIXTURE)
             .execute(&pool)
             .await
@@ -995,11 +1029,7 @@ mod tests {
         assert_route_purpose_upgrade!(pool);
         migrate_postgres(&pool, None).await.unwrap();
         assert_route_purpose_upgrade!(pool);
-        pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await
-            .unwrap();
+        isolated.close().await.unwrap();
     }
 
     macro_rules! assert_unresolved_route_binding {
@@ -1067,37 +1097,20 @@ mod tests {
         else {
             return;
         };
-        let admin = sqlx::PgPool::connect(&url).await.unwrap();
-        let schema = format!("route_purpose_missing_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .connect_with(options.options([("search_path", schema.as_str())]))
-            .await
-            .unwrap();
-        let prefix = Migrator::with_migrations(
-            super::POSTGRES_MIGRATOR
-                .iter()
-                .filter(|m| m.version <= 56)
-                .cloned()
-                .collect(),
-        );
-        super::run_postgres_migrator(&pool, &prefix, None)
-            .await
-            .unwrap();
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "route_purpose_missing",
+            56,
+            2,
+        )
+        .await
+        .unwrap();
+        let pool = isolated.pool.clone();
         sqlx::raw_sql("INSERT INTO models(id,model_id,output_modality) VALUES ('r','public','image'); INSERT INTO settings(name,value) VALUES ('web_search_config','{\"enabled\":true,\"backend\":{\"kind\":\"external\",\"route_id\":\"missing-route\"}}');")
             .execute(&pool).await.unwrap();
         migrate_postgres(&pool, None).await.unwrap();
         assert_unresolved_route_binding!(pool);
-        pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await
-            .unwrap();
+        isolated.close().await.unwrap();
     }
 
     async fn sqlite_pool() -> sqlx::SqlitePool {
@@ -1464,26 +1477,15 @@ mod tests {
         else {
             return;
         };
-        let admin = sqlx::PgPool::connect(&url).await.unwrap();
-        let schema = format!("stravia_usage_upgrade_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .connect_with(options.options([("search_path", schema.as_str())]))
-            .await
-            .unwrap();
-        let prefix = Migrator::with_migrations(
-            super::POSTGRES_MIGRATOR
-                .iter()
-                .filter(|m| m.version <= 17)
-                .cloned()
-                .collect(),
-        );
-        prefix.run(pool.migration_pool()).await.unwrap();
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "stravia_usage_upgrade",
+            17,
+            2,
+        )
+        .await
+        .unwrap();
+        let pool = isolated.pool.clone();
         sqlx::raw_sql("INSERT INTO interaction_observations(id,principal,api_key_id,api_key_name,root_id,root_run_id,first_route_id,status,started_at,last_active_at,expires_at) VALUES ('historical','owner','deleted-key','Old Key','historical','historical','deleted-model','completed',900000,900100,1);\nINSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,finished_at,expires_at) VALUES ('historical','historical','responses','deleted-model','completed',FALSE,900000,900100,900100,1);\nINSERT INTO model_turn_observations(id,run_id,interaction_id,route_id,model_display_name,api_key_id,api_key_name,status,started_at,finished_at,last_event_sequence) VALUES ('turn','historical','historical','deleted-model','Old Model','deleted-key','Old Key','completed',1800000,1800200,1);\nINSERT INTO target_attempt_observations(id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,duration_ms,input_tokens,output_tokens,cache_read_tokens,last_event_sequence) VALUES ('known','turn','historical','historical','target','deleted-provider','Old Provider','upstream','responses','completed',1800000,100,10,0,2,1), ('unknown','turn','historical','historical','target','deleted-provider','Old Provider','upstream','responses','completed',1800000,NULL,NULL,NULL,NULL,2);\nINSERT INTO rejected_request_observations(id,occurred_at,method,path,ingress_protocol,stage,code,status_code,debug_enabled,last_event_sequence,expires_at) VALUES ('rejected',900000,'POST','/v1/responses','responses','admission','invalid_request',400,FALSE,3,1);")
             .execute(&pool).await.unwrap();
         let mut interrupted = pool.begin().await.unwrap();
@@ -1519,12 +1521,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(checkpoints, 0);
-        pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        admin.close().await;
+        isolated.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -1763,28 +1760,15 @@ mod tests {
         else {
             return;
         };
-        let admin = sqlx::PgPool::connect(&url).await.unwrap();
-        let schema = format!("api_key_injections_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .connect_with(options.options([("search_path", schema.as_str())]))
-            .await
-            .unwrap();
-        let prefix = Migrator::with_migrations(
-            super::POSTGRES_MIGRATOR
-                .iter()
-                .filter(|m| m.version <= 48)
-                .cloned()
-                .collect(),
-        );
-        super::run_postgres_migrator(&pool, &prefix, None)
-            .await
-            .unwrap();
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "api_key_injections",
+            48,
+            2,
+        )
+        .await
+        .unwrap();
+        let pool = isolated.pool.clone();
         for bits in 0..8 {
             sqlx::query("INSERT INTO api_keys (id, token, name, inject_web_search, inject_media_understanding, inject_media_generation, transparent_injection_enabled) VALUES ($1, $2, 'Key', $3, $4, $5, $6)")
                 .bind(format!("key-{bits}"))
@@ -1856,12 +1840,7 @@ mod tests {
                 .is_err()
             );
         }
-        pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        admin.close().await;
+        isolated.close().await.unwrap();
     }
 
     macro_rules! credential_expiry_upgrade_fixture {
@@ -1900,11 +1879,13 @@ mod tests {
                     sqlx::query("INSERT INTO redaction_mapping_gc(reference) VALUES($1)")
                         .bind(reference).execute(pool).await.unwrap();
                 }
+                let mut tx = pool.begin().await.unwrap();
                 for n in 0..1025 {
                     sqlx::query(r#"INSERT INTO reversible_redaction_mappings(reference,principal,secret,published_at,created_at,last_used_at,rule_ids) VALUES($1,'api-key:alice','secret',$2,$2,$3,'["generic-api-key"]')"#)
                         .bind(format!("batch-{n:04}")).bind(now - 8 * DAY).bind(now)
-                        .execute(pool).await.unwrap();
+                        .execute(&mut *tx).await.unwrap();
                 }
+                tx.commit().await.unwrap();
                 sqlx::query($setup).execute(pool).await.unwrap();
                 sqlx::query($trigger).execute(pool).await.unwrap();
                 let interrupted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1997,37 +1978,22 @@ mod tests {
         let Ok(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL") else {
             return;
         };
-        let admin = sqlx::PgPool::connect(&url).await.unwrap();
-        for days in [2, 7] {
-            let schema = format!("credential_expiry_{}", uuid::Uuid::new_v4().simple());
-            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-                .execute(&admin)
+        let run = |days: i64| {
+            let url = url.clone();
+            async move {
+                let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+                    &url,
+                    "credential_expiry",
+                    52,
+                    2,
+                )
                 .await
                 .unwrap();
-            let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
-            let pool = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(2)
-                .connect_with(options.options([("search_path", schema.as_str())]))
-                .await
-                .unwrap();
-            let prefix = Migrator::with_migrations(
-                super::POSTGRES_MIGRATOR
-                    .iter()
-                    .filter(|m| m.version <= 52)
-                    .cloned()
-                    .collect(),
-            );
-            super::run_postgres_migrator(&pool, &prefix, None)
-                .await
-                .unwrap();
-            postgres_credential_expiry_fixture(&pool, days).await;
-            pool.close().await;
-            sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-                .execute(&admin)
-                .await
-                .unwrap();
-        }
-        admin.close().await;
+                postgres_credential_expiry_fixture(&isolated.pool, days).await;
+                isolated.close().await.unwrap();
+            }
+        };
+        tokio::join!(run(2), run(7));
     }
 
     #[tokio::test]
@@ -2776,11 +2742,7 @@ mod tests {
 
     #[tokio::test]
     async fn sqlite_failover_turn_upgrade_merges_the_last_attempt_and_keeps_superseded_rows() {
-        let pool = sqlite_pool().await;
-        SQLITE_MIGRATOR
-            .run_to(36, pool.migration_pool())
-            .await
-            .unwrap();
+        let pool = sqlite_pool_through(36).await;
         sqlx::raw_sql(FAILOVER_PARENTS)
             .execute(&pool)
             .await
@@ -2819,29 +2781,15 @@ mod tests {
         else {
             return;
         };
-        let admin = sqlx::PgPool::connect(&url).await.unwrap();
-        let schema = format!("failover_upgrade_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .connect_with(options.options([("search_path", schema.as_str())]))
-            .await
-            .unwrap();
-        // 以 ADR-0089 之前的目录建库；数据转换钩子随 `run_postgres_migrator` 一起执行。
-        let prefix = Migrator::with_migrations(
-            super::POSTGRES_MIGRATOR
-                .iter()
-                .filter(|m| m.version <= 36)
-                .cloned()
-                .collect(),
-        );
-        super::run_postgres_migrator(&pool, &prefix, None)
-            .await
-            .unwrap();
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "failover_upgrade",
+            36,
+            2,
+        )
+        .await
+        .unwrap();
+        let pool = isolated.pool.clone();
         sqlx::raw_sql(FAILOVER_PARENTS)
             .execute(&pool)
             .await
@@ -2868,12 +2816,7 @@ mod tests {
         .await
         .unwrap();
         assert_failover_turn_upgraded(&rows);
-        pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        admin.close().await;
+        isolated.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -3662,35 +3605,17 @@ mod tests {
         else {
             return;
         };
-        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
-        let admin = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options.clone())
-            .await
-            .unwrap();
-        let database = format!("stravia_0059_test_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "CREATE DATABASE \"{database}\" WITH TEMPLATE template0 ENCODING 'UTF8'"
-        )))
-        .execute(&admin)
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "stravia_0059_test",
+            58,
+            2,
+        )
         .await
-        .expect("create isolated 0059 migration test database");
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .connect_with(options.database(&database))
-            .await
-            .expect("connect isolated 0059 migration test database");
-        let scenario_pool = pool.clone();
+        .expect("connect isolated 0059 migration test schema");
+        let scenario_pool = isolated.pool.clone();
         let result = tokio::spawn(async move {
             let pool = scenario_pool;
-            let mut to_0058 = super::unlocked_runner(&super::POSTGRES_MIGRATOR);
-            to_0058
-                .migrations
-                .to_mut()
-                .retain(|migration| migration.version <= 58);
-            super::run_postgres_migrator(&pool, &to_0058, None)
-                .await
-                .expect("migrate Postgres through 0058");
 
             sqlx::query(
                 "INSERT INTO providers (id, name, protocol, base_url, api_key) \
@@ -3801,12 +3726,10 @@ mod tests {
             );
         })
         .await;
-        pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE \"{database}\"")))
-            .execute(&admin)
+        isolated
+            .close()
             .await
-            .expect("drop isolated 0059 migration test database");
-        admin.close().await;
+            .expect("drop isolated 0059 migration test schema");
         if let Err(error) = result {
             if error.is_panic() {
                 std::panic::resume_unwind(error.into_panic());
@@ -4025,35 +3948,17 @@ mod tests {
         else {
             return;
         };
-        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
-        let admin = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options.clone())
-            .await
-            .unwrap();
-        let database = format!("stravia_0061_test_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "CREATE DATABASE \"{database}\" WITH TEMPLATE template0 ENCODING 'UTF8'"
-        )))
-        .execute(&admin)
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "stravia_0061_test",
+            60,
+            2,
+        )
         .await
-        .expect("create isolated 0061 migration test database");
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .connect_with(options.database(&database))
-            .await
-            .expect("connect isolated 0061 migration test database");
-        let scenario_pool = pool.clone();
+        .expect("connect isolated 0061 migration test schema");
+        let scenario_pool = isolated.pool.clone();
         let result = tokio::spawn(async move {
             let pool = scenario_pool;
-            let mut to_0060 = super::unlocked_runner(&super::POSTGRES_MIGRATOR);
-            to_0060
-                .migrations
-                .to_mut()
-                .retain(|migration| migration.version <= 60);
-            super::run_postgres_migrator(&pool, &to_0060, None)
-                .await
-                .expect("migrate Postgres through 0060");
 
             for pid in ["p1", "p2", "p3", "p4"] {
                 sqlx::query(
@@ -4134,12 +4039,10 @@ mod tests {
                 .expect("idempotent Postgres re-run at 0061");
         })
         .await;
-        pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE \"{database}\"")))
-            .execute(&admin)
+        isolated
+            .close()
             .await
-            .expect("drop isolated 0061 migration test database");
-        admin.close().await;
+            .expect("drop isolated 0061 migration test schema");
         if let Err(error) = result {
             if error.is_panic() {
                 std::panic::resume_unwind(error.into_panic());

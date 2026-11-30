@@ -18,7 +18,7 @@ struct Fixture {
     db: Db,
     observation: InteractionObservation,
     _directory: tempfile::TempDir,
-    admin: Option<(PgPool, String)>,
+    isolated: Option<crate::test_support::IsolatedPostgresSchema>,
 }
 
 impl Fixture {
@@ -30,24 +30,20 @@ impl Fixture {
     async fn postgres() -> anyhow::Result<Self> {
         let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
             .expect("set STRAVIA_TEST_POSTGRES_URL to an isolated PostgreSQL test database");
-        let admin = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await?;
-        let schema = format!("stravia_index_test_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await?;
-        let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(4)
-            .connect_with(options.options([("search_path", schema.as_str())]))
-            .await?;
-        crate::migrations::migrate_postgres(&pool, None).await?;
-        Self::new(Db::Postgres(pool), Some((admin, schema))).await
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_index_test",
+            4,
+        )
+        .await?;
+        let pool = isolated.pool.clone();
+        Self::new(Db::Postgres(pool), Some(isolated)).await
     }
 
-    async fn new(db: Db, admin: Option<(PgPool, String)>) -> anyhow::Result<Self> {
+    async fn new(
+        db: Db,
+        isolated: Option<crate::test_support::IsolatedPostgresSchema>,
+    ) -> anyhow::Result<Self> {
         let directory = tempfile::tempdir()?;
         let (sqlite, postgres) = match &db {
             Db::Sqlite(pool) => (Some(pool.clone()), None),
@@ -66,7 +62,7 @@ impl Fixture {
             db,
             observation,
             _directory: directory,
-            admin,
+            isolated,
         })
     }
 
@@ -179,11 +175,8 @@ impl Fixture {
             Db::Sqlite(pool) => pool.close().await,
             Db::Postgres(pool) => pool.close().await,
         }
-        if let Some((admin, schema)) = self.admin {
-            sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-                .execute(&admin)
-                .await?;
-            admin.close().await;
+        if let Some(isolated) = self.isolated {
+            isolated.close().await?;
         }
         Ok(())
     }

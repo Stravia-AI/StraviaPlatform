@@ -854,11 +854,7 @@ struct Fixture {
 
 enum Cleanup {
     Sqlite(sqlx::SqlitePool),
-    Postgres {
-        pool: sqlx::PgPool,
-        admin: sqlx::PgPool,
-        schema: String,
-    },
+    Postgres(crate::test_support::IsolatedPostgresSchema),
 }
 
 impl Fixture {
@@ -885,23 +881,15 @@ impl Fixture {
         let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
             .expect("set STRAVIA_TEST_POSTGRES_URL to run PostgreSQL read contracts");
         let directory = tempfile::tempdir()?;
-        let admin = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await?;
-        let schema = format!("stravia_read_test_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await?;
-        let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(4)
-            .connect_with(options.options([("search_path", schema.as_str())]))
-            .await?;
-        crate::migrations::migrate_postgres(&pool, None).await?;
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_read_test",
+            4,
+        )
+        .await?;
         let observation = InteractionObservation::new(
             None,
-            Some(pool.clone()),
+            Some(isolated.pool.clone()),
             directory.path().to_path_buf(),
             crate::history_retention::HistoryRetention::new(1),
             true,
@@ -910,11 +898,7 @@ impl Fixture {
         .await;
         Ok(Self {
             observation,
-            cleanup: Cleanup::Postgres {
-                pool,
-                admin,
-                schema,
-            },
+            cleanup: Cleanup::Postgres(isolated),
             _directory: directory,
         })
     }
@@ -923,19 +907,7 @@ impl Fixture {
         self.observation.shutdown().await;
         match self.cleanup {
             Cleanup::Sqlite(pool) => pool.close().await,
-            Cleanup::Postgres {
-                pool,
-                admin,
-                schema,
-            } => {
-                pool.close().await;
-                let cleanup =
-                    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-                        .execute(&admin)
-                        .await;
-                admin.close().await;
-                cleanup?;
-            }
+            Cleanup::Postgres(isolated) => isolated.close().await?,
         }
         Ok(())
     }

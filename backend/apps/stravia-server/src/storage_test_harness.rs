@@ -243,21 +243,30 @@ async fn prepare_usage_upgrade_fixture(fixture: &str) -> anyhow::Result<()> {
                 .max_connections(1)
                 .connect(&url)
                 .await?;
-            let migrations = sqlx::migrate!("../../crates/stravia-core/migrations/postgres");
-            let prefix = sqlx::migrate::Migrator::with_migrations(
-                migrations
-                    .iter()
-                    .filter(|m| m.version <= last_migration)
-                    .cloned()
-                    .collect(),
-            );
-            if matches!(
-                fixture,
-                "shared-content-history" | "legacy-credential-mappings"
-            ) {
-                stravia_core::migrations::run_postgres_migrator(&pool, &prefix, None).await?;
+            if stravia_core::test_support::is_shared_test_cache_active() {
+                stravia_core::test_support::seed_postgres_schema_through(
+                    &pool,
+                    &url,
+                    last_migration,
+                )
+                .await?;
             } else {
-                prefix.run(pool.migration_pool()).await?;
+                let migrations = sqlx::migrate!("../../crates/stravia-core/migrations/postgres");
+                let prefix = sqlx::migrate::Migrator::with_migrations(
+                    migrations
+                        .iter()
+                        .filter(|m| m.version <= last_migration)
+                        .cloned()
+                        .collect(),
+                );
+                if matches!(
+                    fixture,
+                    "shared-content-history" | "legacy-credential-mappings"
+                ) {
+                    stravia_core::migrations::run_postgres_migrator(&pool, &prefix, None).await?;
+                } else {
+                    prefix.run(pool.migration_pool()).await?;
+                }
             }
             if fixture == "retained" {
                 sqlx::raw_sql(RETAINED_USAGE_FIXTURE).execute(&pool).await?;
@@ -543,9 +552,9 @@ async fn main() -> anyhow::Result<()> {
             pool.close().await;
 
             let url_with_schema = if pg_url.contains('?') {
-                format!("{pg_url}&options=-csearch_path%3D{schema}")
+                format!("{pg_url}&options=-csearch_path%3D{schema}%20-csynchronous_commit%3Doff")
             } else {
-                format!("{pg_url}?options=-csearch_path%3D{schema}")
+                format!("{pg_url}?options=-csearch_path%3D{schema}%20-csynchronous_commit%3Doff")
             };
             config.storage.backend = StorageBackendKind::Postgres;
             config.storage.postgres = SqlStorageConfig {

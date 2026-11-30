@@ -293,39 +293,21 @@ where
 {
     let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
         .expect("set STRAVIA_TEST_POSTGRES_URL to run PostgreSQL content store scenarios");
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .expect("PostgreSQL admin pool");
-    let schema = format!("content_store_test_{}", uuid::Uuid::new_v4().simple());
-    let options: sqlx::postgres::PgConnectOptions =
-        url.parse().expect("PostgreSQL connection options");
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(8)
-        .connect_with(options.options([("search_path", schema.as_str())]))
-        .await
-        .expect("isolated PostgreSQL pool");
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .expect("create isolated PostgreSQL schema");
-
-    let scenario_pool = pool.clone();
-    let result = tokio::spawn(async move {
-        crate::migrations::migrate_postgres(&scenario_pool, None)
+    let isolated =
+        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "content_store_test", 4)
             .await
-            .expect("PostgreSQL migrations");
+            .expect("isolated PostgreSQL schema");
+
+    let scenario_pool = isolated.pool.clone();
+    let result = tokio::spawn(async move {
         scenario(scenario_pool).await;
     })
     .await;
 
-    pool.close().await;
-    let cleanup = sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await;
-    admin.close().await;
-    cleanup.expect("drop isolated PostgreSQL schema");
+    isolated
+        .close()
+        .await
+        .expect("drop isolated PostgreSQL schema");
     if let Err(error) = result {
         if error.is_panic() {
             std::panic::resume_unwind(error.into_panic());

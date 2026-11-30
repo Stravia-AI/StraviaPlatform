@@ -6288,40 +6288,24 @@ mod tests {
             eprintln!("跳过 PostgreSQL 动态验证：未显式设置 DB_URL");
             return Ok(());
         };
-        let admin = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await?;
-        let schema = format!("stravia_obs_wait_test_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await?;
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_obs_wait_test",
+            1,
+        )
+        .await?;
         let result = async {
-            let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-            let pool = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(1)
-                .connect_with(options.options([("search_path", schema.as_str())]))
-                .await?;
-            let result = async {
-                crate::migrations::migrate_postgres(&pool, None).await?;
-                let store = ObservationStore::Postgres(
-                    pool.clone(),
-                    Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-                );
-                confirmed_usage_scenario(&store).await?;
-                sibling_result_scenario(&store, "failed-sibling", "failed").await?;
-                restart_reconciliation_scenario(&store).await?;
-                close_and_priority_scenario(&store).await
-            }
-            .await;
-            pool.close().await;
-            result
+            let store = ObservationStore::Postgres(
+                isolated.pool.clone(),
+                Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
+            );
+            confirmed_usage_scenario(&store).await?;
+            sibling_result_scenario(&store, "failed-sibling", "failed").await?;
+            restart_reconciliation_scenario(&store).await?;
+            close_and_priority_scenario(&store).await
         }
         .await;
-        let cleanup = sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await;
-        admin.close().await;
+        let cleanup = isolated.close().await;
         result?;
         cleanup?;
         Ok(())
@@ -6714,38 +6698,22 @@ mod tests {
             eprintln!("跳过 PostgreSQL 动态验证：未显式设置 DB_URL");
             return Ok(());
         };
-        let admin = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await?;
-        let schema = format!("stravia_obs_batch_test_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await?;
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "stravia_obs_batch_test",
+            1,
+        )
+        .await?;
         let result = async {
-            let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-            let pool = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(1)
-                .connect_with(options.options([("search_path", schema.as_str())]))
-                .await?;
-            let result = async {
-                crate::migrations::migrate_postgres(&pool, None).await?;
-                let store = ObservationStore::Postgres(
-                    pool.clone(),
-                    Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-                );
-                interleaved_batch_scenario(&store).await?;
-                pending_tools_replacement_scenario(&store).await
-            }
-            .await;
-            pool.close().await;
-            result
+            let store = ObservationStore::Postgres(
+                isolated.pool.clone(),
+                Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
+            );
+            interleaved_batch_scenario(&store).await?;
+            pending_tools_replacement_scenario(&store).await
         }
         .await;
-        let cleanup = sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await;
-        admin.close().await;
+        let cleanup = isolated.close().await;
         result?;
         cleanup?;
         Ok(())

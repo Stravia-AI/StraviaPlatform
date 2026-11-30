@@ -266,9 +266,9 @@ def run_harness(
 
 
 def postgres_dsn_for_schema(pg_url: str, schema: str) -> str:
-    search_path = f"options=-csearch_path%3D{schema}"
+    options = f"options=-csearch_path%3D{schema}%20-csynchronous_commit%3Doff"
     separator = "&" if "?" in pg_url else "?"
-    return f"{pg_url}{separator}{search_path}"
+    return f"{pg_url}{separator}{options}"
 
 
 def run_schema_action(action: str, *, pg_url: str, schema: str) -> str:

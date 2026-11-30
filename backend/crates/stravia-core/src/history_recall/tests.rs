@@ -937,22 +937,11 @@ async fn history_search_matches_postgres_shared_corpus() -> anyhow::Result<()> {
     let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
         .or_else(|_| std::env::var("DB_URL"))
         .or_else(|_| std::env::var("DATABASE_URL"))?;
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await?;
-    let schema = format!("history_search_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await?;
-    let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(8)
-        .connect_with(options.options([("search_path", schema.as_str())]))
-        .await?;
-    let scenario_pool = pool.clone();
+    let isolated =
+        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "history_search", 4)
+            .await?;
+    let scenario_pool = isolated.pool.clone();
     let result = tokio::spawn(async move {
-        crate::migrations::migrate_postgres(&scenario_pool, None).await?;
         let directory = tempfile::tempdir()?;
         let observation = InteractionObservation::new(
             None,
@@ -971,11 +960,7 @@ async fn history_search_matches_postgres_shared_corpus() -> anyhow::Result<()> {
         anyhow::Ok(())
     })
     .await;
-    pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
-    admin.close().await;
+    isolated.close().await?;
     result??;
     Ok(())
 }

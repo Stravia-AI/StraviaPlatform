@@ -65,14 +65,28 @@ CREATE FUNCTION public.native_compaction_sources_release() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    IF OLD.source_id <> OLD.record_id THEN
-        PERFORM 1 FROM native_compactions WHERE id = OLD.source_id FOR NO KEY UPDATE;
-        IF FOUND AND NOT EXISTS (SELECT 1 FROM native_compaction_sources WHERE source_id = OLD.source_id) THEN
-            INSERT INTO native_compaction_gc(record_id) VALUES (OLD.source_id)
-            ON CONFLICT (record_id) DO NOTHING;
-        END IF;
+    IF NOT EXISTS (SELECT 1 FROM old_rows WHERE source_id <> record_id) THEN
+        RETURN NULL;
     END IF;
-    RETURN OLD;
+    PERFORM 1
+    FROM native_compactions c
+    WHERE c.id IN (
+        SELECT DISTINCT source_id FROM old_rows WHERE source_id <> record_id
+    )
+    ORDER BY c.id
+    FOR NO KEY UPDATE;
+
+    INSERT INTO native_compaction_gc(record_id)
+    SELECT c.id
+    FROM native_compactions c
+    WHERE c.id IN (
+        SELECT DISTINCT source_id FROM old_rows WHERE source_id <> record_id
+    )
+      AND NOT EXISTS (
+          SELECT 1 FROM native_compaction_sources r WHERE r.source_id = c.id
+      )
+    ON CONFLICT (record_id) DO NOTHING;
+    RETURN NULL;
 END $$;
 
 
@@ -84,18 +98,32 @@ CREATE FUNCTION public.native_compactions_release_source_node() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    IF OLD.source_generation_id IS NOT NULL THEN
-        PERFORM 1 FROM turn_nodes WHERE id = OLD.source_generation_id FOR NO KEY UPDATE;
-        IF FOUND AND NOT EXISTS (
-            SELECT 1 FROM native_compactions c
-            WHERE c.source_generation_id = OLD.source_generation_id
-        ) THEN
-            INSERT INTO turn_node_gc(node_pk)
-            SELECT n.node_pk FROM turn_nodes n WHERE n.id = OLD.source_generation_id
-            ON CONFLICT (node_pk) DO NOTHING;
-        END IF;
+    IF NOT EXISTS (SELECT 1 FROM old_rows WHERE source_generation_id IS NOT NULL) THEN
+        RETURN NULL;
     END IF;
-    RETURN OLD;
+    PERFORM 1
+    FROM turn_nodes n
+    WHERE n.id IN (
+        SELECT DISTINCT source_generation_id
+        FROM old_rows
+        WHERE source_generation_id IS NOT NULL
+    )
+    ORDER BY n.node_pk
+    FOR NO KEY UPDATE;
+
+    INSERT INTO turn_node_gc(node_pk)
+    SELECT n.node_pk
+    FROM turn_nodes n
+    WHERE n.id IN (
+        SELECT DISTINCT source_generation_id
+        FROM old_rows
+        WHERE source_generation_id IS NOT NULL
+    )
+      AND NOT EXISTS (
+          SELECT 1 FROM native_compactions c WHERE c.source_generation_id = n.id
+      )
+    ON CONFLICT (node_pk) DO NOTHING;
+    RETURN NULL;
 END $$;
 
 
@@ -107,12 +135,21 @@ CREATE FUNCTION public.public_tool_executions_release_marker() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    PERFORM 1 FROM history_markers WHERE reference = OLD.marker_reference FOR NO KEY UPDATE;
-    IF FOUND THEN
-        INSERT INTO history_marker_gc(reference) VALUES (OLD.marker_reference)
-        ON CONFLICT (reference) DO NOTHING;
+    IF NOT EXISTS (SELECT 1 FROM old_rows) THEN
+        RETURN NULL;
     END IF;
-    RETURN OLD;
+    PERFORM 1
+    FROM history_markers m
+    WHERE m.reference IN (SELECT DISTINCT marker_reference FROM old_rows)
+    ORDER BY m.reference
+    FOR NO KEY UPDATE;
+
+    INSERT INTO history_marker_gc(reference)
+    SELECT m.reference
+    FROM history_markers m
+    WHERE m.reference IN (SELECT DISTINCT marker_reference FROM old_rows)
+    ON CONFLICT (reference) DO NOTHING;
+    RETURN NULL;
 END $$;
 
 
@@ -1158,12 +1195,24 @@ CREATE FUNCTION public.turn_node_compactions_release() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    PERFORM 1 FROM native_compactions WHERE id = OLD.record_id FOR NO KEY UPDATE;
-    IF FOUND AND NOT EXISTS (SELECT 1 FROM turn_node_compactions WHERE record_id = OLD.record_id) THEN
-        INSERT INTO native_compaction_gc(record_id) VALUES (OLD.record_id)
-        ON CONFLICT (record_id) DO NOTHING;
+    IF NOT EXISTS (SELECT 1 FROM old_rows) THEN
+        RETURN NULL;
     END IF;
-    RETURN OLD;
+    PERFORM 1
+    FROM native_compactions c
+    WHERE c.id IN (SELECT DISTINCT record_id FROM old_rows)
+    ORDER BY c.id
+    FOR NO KEY UPDATE;
+
+    INSERT INTO native_compaction_gc(record_id)
+    SELECT c.id
+    FROM native_compactions c
+    WHERE c.id IN (SELECT DISTINCT record_id FROM old_rows)
+      AND NOT EXISTS (
+          SELECT 1 FROM turn_node_compactions r WHERE r.record_id = c.id
+      )
+    ON CONFLICT (record_id) DO NOTHING;
+    RETURN NULL;
 END $$;
 
 
@@ -1175,12 +1224,24 @@ CREATE FUNCTION public.turn_node_markers_release() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    PERFORM 1 FROM history_markers WHERE reference = OLD.reference FOR NO KEY UPDATE;
-    IF FOUND AND NOT EXISTS (SELECT 1 FROM turn_node_markers WHERE reference = OLD.reference) THEN
-        INSERT INTO history_marker_gc(reference) VALUES (OLD.reference)
-        ON CONFLICT (reference) DO NOTHING;
+    IF NOT EXISTS (SELECT 1 FROM old_rows) THEN
+        RETURN NULL;
     END IF;
-    RETURN OLD;
+    PERFORM 1
+    FROM history_markers m
+    WHERE m.reference IN (SELECT DISTINCT reference FROM old_rows)
+    ORDER BY m.reference
+    FOR NO KEY UPDATE;
+
+    INSERT INTO history_marker_gc(reference)
+    SELECT m.reference
+    FROM history_markers m
+    WHERE m.reference IN (SELECT DISTINCT reference FROM old_rows)
+      AND NOT EXISTS (
+          SELECT 1 FROM turn_node_markers r WHERE r.reference = m.reference
+      )
+    ON CONFLICT (reference) DO NOTHING;
+    RETURN NULL;
 END $$;
 
 
@@ -1192,12 +1253,24 @@ CREATE FUNCTION public.turn_node_redaction_mappings_release() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    PERFORM 1 FROM reversible_redaction_mappings WHERE reference = OLD.reference FOR NO KEY UPDATE;
-    IF FOUND AND NOT EXISTS (SELECT 1 FROM turn_node_redaction_mappings WHERE reference = OLD.reference) THEN
-        INSERT INTO redaction_mapping_gc(reference) VALUES (OLD.reference)
-        ON CONFLICT (reference) DO NOTHING;
+    IF NOT EXISTS (SELECT 1 FROM old_rows) THEN
+        RETURN NULL;
     END IF;
-    RETURN OLD;
+    PERFORM 1
+    FROM reversible_redaction_mappings m
+    WHERE m.reference IN (SELECT DISTINCT reference FROM old_rows)
+    ORDER BY m.reference
+    FOR NO KEY UPDATE;
+
+    INSERT INTO redaction_mapping_gc(reference)
+    SELECT m.reference
+    FROM reversible_redaction_mappings m
+    WHERE m.reference IN (SELECT DISTINCT reference FROM old_rows)
+      AND NOT EXISTS (
+          SELECT 1 FROM turn_node_redaction_mappings r WHERE r.reference = m.reference
+      )
+    ON CONFLICT (reference) DO NOTHING;
+    RETURN NULL;
 END $$;
 
 
@@ -1209,14 +1282,28 @@ CREATE FUNCTION public.turn_nodes_release_parent() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-    IF OLD.parent_pk IS NOT NULL THEN
-        PERFORM 1 FROM turn_nodes WHERE node_pk = OLD.parent_pk FOR NO KEY UPDATE;
-        IF FOUND AND NOT EXISTS (SELECT 1 FROM turn_nodes WHERE parent_pk = OLD.parent_pk) THEN
-            INSERT INTO turn_node_gc(node_pk) VALUES (OLD.parent_pk)
-            ON CONFLICT (node_pk) DO NOTHING;
-        END IF;
+    IF NOT EXISTS (SELECT 1 FROM old_rows WHERE parent_pk IS NOT NULL) THEN
+        RETURN NULL;
     END IF;
-    RETURN OLD;
+    PERFORM 1
+    FROM turn_nodes p
+    WHERE p.node_pk IN (
+        SELECT DISTINCT parent_pk FROM old_rows WHERE parent_pk IS NOT NULL
+    )
+    ORDER BY p.node_pk
+    FOR NO KEY UPDATE;
+
+    INSERT INTO turn_node_gc(node_pk)
+    SELECT p.node_pk
+    FROM turn_nodes p
+    WHERE p.node_pk IN (
+        SELECT DISTINCT parent_pk FROM old_rows WHERE parent_pk IS NOT NULL
+    )
+      AND NOT EXISTS (
+          SELECT 1 FROM turn_nodes c WHERE c.parent_pk = p.node_pk
+      )
+    ON CONFLICT (node_pk) DO NOTHING;
+    RETURN NULL;
 END $$;
 
 
@@ -5291,21 +5378,21 @@ CREATE TRIGGER api_key_spend_credit AFTER INSERT OR UPDATE OF billing_state ON p
 -- Name: native_compaction_sources native_compaction_sources_release; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER native_compaction_sources_release AFTER DELETE ON public.native_compaction_sources FOR EACH ROW EXECUTE FUNCTION public.native_compaction_sources_release();
+CREATE TRIGGER native_compaction_sources_release AFTER DELETE ON public.native_compaction_sources REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION public.native_compaction_sources_release();
 
 
 --
 -- Name: native_compactions native_compactions_release_source_node; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER native_compactions_release_source_node AFTER DELETE ON public.native_compactions FOR EACH ROW EXECUTE FUNCTION public.native_compactions_release_source_node();
+CREATE TRIGGER native_compactions_release_source_node AFTER DELETE ON public.native_compactions REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION public.native_compactions_release_source_node();
 
 
 --
 -- Name: public_tool_executions public_tool_executions_release_marker; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER public_tool_executions_release_marker AFTER DELETE ON public.public_tool_executions FOR EACH ROW EXECUTE FUNCTION public.public_tool_executions_release_marker();
+CREATE TRIGGER public_tool_executions_release_marker AFTER DELETE ON public.public_tool_executions REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION public.public_tool_executions_release_marker();
 
 
 --
@@ -5396,28 +5483,28 @@ CREATE TRIGGER stats_usage_turn_update AFTER UPDATE OF id, route_id, model_displ
 -- Name: turn_node_compactions turn_node_compactions_release; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER turn_node_compactions_release AFTER DELETE ON public.turn_node_compactions FOR EACH ROW EXECUTE FUNCTION public.turn_node_compactions_release();
+CREATE TRIGGER turn_node_compactions_release AFTER DELETE ON public.turn_node_compactions REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION public.turn_node_compactions_release();
 
 
 --
 -- Name: turn_node_markers turn_node_markers_release; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER turn_node_markers_release AFTER DELETE ON public.turn_node_markers FOR EACH ROW EXECUTE FUNCTION public.turn_node_markers_release();
+CREATE TRIGGER turn_node_markers_release AFTER DELETE ON public.turn_node_markers REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION public.turn_node_markers_release();
 
 
 --
 -- Name: turn_node_redaction_mappings turn_node_redaction_mappings_release; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER turn_node_redaction_mappings_release AFTER DELETE ON public.turn_node_redaction_mappings FOR EACH ROW EXECUTE FUNCTION public.turn_node_redaction_mappings_release();
+CREATE TRIGGER turn_node_redaction_mappings_release AFTER DELETE ON public.turn_node_redaction_mappings REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION public.turn_node_redaction_mappings_release();
 
 
 --
 -- Name: turn_nodes turn_nodes_release_parent; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER turn_nodes_release_parent AFTER DELETE ON public.turn_nodes FOR EACH ROW EXECUTE FUNCTION public.turn_nodes_release_parent();
+CREATE TRIGGER turn_nodes_release_parent AFTER DELETE ON public.turn_nodes REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION public.turn_nodes_release_parent();
 
 
 --

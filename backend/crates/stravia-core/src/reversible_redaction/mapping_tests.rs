@@ -470,28 +470,13 @@ async fn postgres_mapping_reclaims_only_after_pending_or_published_floor() {
     let url = std::env::var("DATABASE_URL")
         .or_else(|_| std::env::var("DB_URL"))
         .expect("DATABASE_URL");
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .expect("admin pool");
-    let schema = format!("stravia_mapping_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .expect("create schema");
+    let isolated =
+        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "stravia_mapping", 4)
+            .await
+            .expect("isolated schema");
     let options: sqlx::postgres::PgConnectOptions = url.parse().expect("options");
-    let options = options.options([("search_path", schema.as_str())]);
-    let options_for_restart = options.clone();
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(4)
-        .connect_with(options)
-        .await
-        .expect("isolated pool");
-    crate::migrations::migrate_postgres(&pool, None)
-        .await
-        .unwrap();
-    let store = SqlMappingStore::postgres(pool.clone());
+    let options_for_restart = options.options([("search_path", isolated.schema())]);
+    let store = SqlMappingStore::postgres(isolated.pool.clone());
     assert_unpublished_mapping_waits_for_pending_window(&store).await;
     assert_published_mapping_is_kept_for_retention(&store).await;
     assert_redetection_renews_the_window_at_most_once_per_hour(&store).await;
@@ -507,7 +492,7 @@ async fn postgres_mapping_reclaims_only_after_pending_or_published_floor() {
         .unwrap()
         .mappings
         .remove(0);
-    pool.close().await;
+    isolated.pool.close().await;
     // 重启后仍可读：同一 schema 重新连接。
     let reopened = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
@@ -520,9 +505,5 @@ async fn postgres_mapping_reclaims_only_after_pending_or_published_floor() {
         .unwrap();
     assert_eq!(restored[0].reference, restart_mapping.reference);
     reopened.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .expect("drop schema");
-    admin.close().await;
+    isolated.close().await.expect("drop schema");
 }

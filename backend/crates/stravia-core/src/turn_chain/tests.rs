@@ -1787,29 +1787,12 @@ async fn postgres_reusable_prefix_store_contract_when_configured() {
     else {
         return;
     };
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .expect("PostgreSQL admin pool");
-    let schema = format!("stravia_prefix_test_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .expect("create isolated PostgreSQL schema");
-    let options: sqlx::postgres::PgConnectOptions =
-        url.parse().expect("PostgreSQL connection options");
-    let options = options.options([("search_path", schema.as_str())]);
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(4)
-        .connect_with(options)
-        .await
-        .expect("isolated PostgreSQL pool");
-    crate::migrations::migrate_postgres(&pool, None)
-        .await
-        .expect("PostgreSQL migrations");
+    let isolated =
+        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "stravia_prefix_test", 4)
+            .await
+            .expect("isolated PostgreSQL schema");
     let store = SqlTurnChainStore::postgres(
-        pool.clone(),
+        isolated.pool.clone(),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     assert_prefix_rebuild_decodes_shared_ancestors_once(&store).await;
@@ -1822,9 +1805,8 @@ async fn postgres_reusable_prefix_store_contract_when_configured() {
     assert_deleting_retention_contract(&store).await;
     assert_node_kind_contract(&store).await;
     assert_redaction_references_contract(&store).await;
-    pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
+    isolated
+        .close()
         .await
         .expect("drop isolated PostgreSQL schema");
 }

@@ -916,31 +916,11 @@ async fn cancelled_retention_excludes_cleanup_until_its_sql_write_settles() {
 #[ignore = "requires an explicitly configured isolated PostgreSQL DB_URL"]
 async fn postgres_download_lifecycle_survives_reconstruction() {
     let url = std::env::var("DB_URL").expect("isolated PostgreSQL DB_URL");
-    let admin = PgPool::connect(&url).await.unwrap();
-    let schema = format!("artifact_test_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let search_path = schema.clone();
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(8)
-        .after_connect(move |connection, _| {
-            let search_path = search_path.clone();
-            Box::pin(async move {
-                sqlx::query("SELECT set_config('search_path',$1,false)")
-                    .bind(search_path)
-                    .execute(connection)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(&url)
-        .await
-        .unwrap();
-    crate::migrations::migrate_postgres(&pool, None)
-        .await
-        .unwrap();
+    let isolated =
+        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "artifact_test", 6)
+            .await
+            .unwrap();
+    let pool = isolated.pool.clone();
     let root = tempfile::tempdir().unwrap();
     let store = LocalArtifactStore::postgres(pool.clone(), root.path());
     let owner = Principal::new("pg-owner");
@@ -1034,11 +1014,7 @@ async fn postgres_download_lifecycle_survives_reconstruction() {
         .await
         .unwrap();
     assert_eq!(rebuilt.sweep_expired().await.unwrap(), 1);
-    pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    isolated.close().await.unwrap();
 }
 
 #[tokio::test]

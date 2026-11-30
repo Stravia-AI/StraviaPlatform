@@ -139,7 +139,14 @@ fn strip_content_images(blocks: &mut Vec<Value>) {
 }
 
 fn unadorned_text_exceeds_budget(item: &AiItem, budget: usize) -> bool {
-    if item.meta.is_some() || item.tool_calls.is_some() {
+    // 交付/图谱元数据（如 __stravia_graph）不进入规范投影，也不触发 private_control；
+    // 只有可能影响规范投影或包含私有控制字段的元数据才需要回退到完整投影。
+    let has_canonical_meta = item.meta.as_ref().is_some_and(|meta| {
+        meta.get("__open_responses_item_fields").is_some()
+            || meta.get("__open_responses_item").is_some()
+            || meta.get("__stravia_artifact_references").is_some()
+    });
+    if has_canonical_meta || item.tool_calls.is_some() {
         return false;
     }
     match &item.content {

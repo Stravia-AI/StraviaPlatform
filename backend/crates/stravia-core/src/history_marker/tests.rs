@@ -269,31 +269,16 @@ async fn postgres_history_marker_store_contract_when_configured() {
     else {
         return;
     };
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .expect("PostgreSQL admin pool");
-    let schema = format!("stravia_marker_test_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .expect("create isolated PostgreSQL schema");
-    let options: sqlx::postgres::PgConnectOptions =
-        url.parse().expect("PostgreSQL connection options");
-    let options = options.options([("search_path", schema.as_str())]);
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(options)
-        .await
-        .expect("isolated PostgreSQL pool");
-    crate::migrations::migrate_postgres(&pool, None)
-        .await
-        .expect("PostgreSQL migrations");
-    assert_store_contract(Arc::new(SqlHistoryMarkerStore::postgres(pool.clone()))).await;
-    pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
+    let isolated =
+        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "stravia_marker_test", 2)
+            .await
+            .expect("isolated PostgreSQL schema");
+    assert_store_contract(Arc::new(SqlHistoryMarkerStore::postgres(
+        isolated.pool.clone(),
+    )))
+    .await;
+    isolated
+        .close()
         .await
         .expect("drop isolated PostgreSQL schema");
 }
@@ -1648,33 +1633,15 @@ async fn postgres_marker_reclaims_only_after_pending_or_published_floor() {
     let url = std::env::var("DATABASE_URL")
         .or_else(|_| std::env::var("DB_URL"))
         .expect("DATABASE_URL");
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .expect("admin pool");
-    let schema = format!("stravia_marker_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .expect("create schema");
-    let options: sqlx::postgres::PgConnectOptions = url.parse().expect("options");
-    let options = options.options([("search_path", schema.as_str())]);
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(options)
-        .await
-        .expect("isolated pool");
-    crate::migrations::migrate_postgres(&pool, None)
-        .await
-        .unwrap();
-    assert_marker_retention_floor(Arc::new(SqlHistoryMarkerStore::postgres(pool.clone()))).await;
-    pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .expect("drop schema");
-    admin.close().await;
+    let isolated =
+        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "stravia_marker", 2)
+            .await
+            .expect("isolated schema");
+    assert_marker_retention_floor(Arc::new(SqlHistoryMarkerStore::postgres(
+        isolated.pool.clone(),
+    )))
+    .await;
+    isolated.close().await.expect("drop schema");
 }
 
 #[cfg(test)]

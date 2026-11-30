@@ -2039,21 +2039,10 @@ async fn sqlite_atomic_state_isolation_and_lifecycle() -> anyhow::Result<()> {
 #[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
 async fn postgres_atomic_operations_do_not_serialize_on_unrelated_provider() -> anyhow::Result<()> {
     let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
-    let admin = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await?;
-    let schema = format!("atomic_test_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await?;
-    let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(4)
-        .connect_with(options.options([("search_path", schema.as_str())]))
-        .await?;
+    let isolated =
+        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "atomic_test", 4).await?;
+    let pool = isolated.pool.clone();
     let result: anyhow::Result<()> = async {
-        crate::migrations::migrate_postgres(&pool, None).await?;
         let storage: DynStorage =
             Arc::new(crate::storage::PostgresStorage::from_pool(pool.clone()));
         model_turn_cursor_scenario(&storage).await?;
@@ -2167,9 +2156,7 @@ async fn postgres_atomic_operations_do_not_serialize_on_unrelated_provider() -> 
     }
     .await;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    isolated.close().await?;
     result
 }
 
