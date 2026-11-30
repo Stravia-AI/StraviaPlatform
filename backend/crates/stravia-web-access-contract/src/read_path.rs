@@ -8,6 +8,9 @@
 //! - `stravia://search`：搜索；搜索文本放在 `question`，`allowed_domains` 限定最终来源。
 //! - `stravia://turns/<28 lowercase>`：续接上一轮；问题放在 `question`，附加媒体放在 `attachments`，
 //!   域名限制放在 `allowed_domains`。解析器不知道 turn 的类型，两者由 core 在查明类型后校验。
+//! - `stravia://turns/<28 lowercase>/sources/<ordinal>[选择器]`：读取已有搜索轮中第 `ordinal`
+//!   （1-based，无前导零）条来源指向的公网资源；接受与公网资源相同的选择器与 `question`，
+//!   归属与存在性由 core 按当前 Principal 校验。
 //! - `stravia://tool-executions/<28 lowercase>`：观察已有执行；等待秒数放在 `wait`。
 //! - `stravia://artifacts/<55 lowercase>[选择器]`：Artifact 资源。
 //! - `http(s)://…[选择器]`：公网资源。
@@ -88,6 +91,7 @@ pub struct ReadBody {
 pub enum ReadTarget {
     Search(SearchTarget),
     Continuation(ContinuationTarget),
+    SearchSource(SearchSourcePath),
     Resource(ResourcePath),
     ToolExecution(ToolExecutionPath),
     History(HistoryPath),
@@ -174,6 +178,18 @@ pub struct ContinuationTarget {
     pub allowed_domains: Option<Vec<String>>,
 }
 
+/// 一次搜索来源读取：`stravia://turns/<turn-id>/sources/<ordinal>[选择器]`。
+///
+/// `turn_path` 是精确的 `stravia://turns/<turn-id>`，`ordinal` 为从 1 开始的来源序号。
+/// 归属、存在性与来源 URL 均由 core 从 Turn Chain 查验，路径本身不授予权限。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SearchSourcePath {
+    pub turn_path: String,
+    pub ordinal: u32,
+    #[serde(default)]
+    pub options: ReadOptions,
+}
+
 /// 一次资源读取：HTTP(S) URL 或 Artifact Reference。
 ///
 /// `url` 保留源 URL 的 path、query 与普通 fragment；只剥离末尾的 `:` 选择器。
@@ -245,7 +261,7 @@ pub enum ReadPathError {
     LegacySearchScheme,
     /// 不是受支持的 path 形式。
     #[error(
-        "read path must be `stravia://search`, a `stravia://turns/<turn-id>`, a `stravia://tool-executions/<id>`, a `stravia://artifacts/<artifact-id>`, or an absolute http(s) URL"
+        "read path must be `stravia://search`, a `stravia://turns/<turn-id>`, a `stravia://turns/<turn-id>/sources/<n>`, a `stravia://tool-executions/<id>`, a `stravia://artifacts/<artifact-id>`, or an absolute http(s) URL"
     )]
     InvalidScheme,
     /// HTTP(S) URL 结构非法。
@@ -298,6 +314,11 @@ pub enum ReadPathError {
         "invalid Turn Reference; use exactly `stravia://turns/<turn-id>` with a 28-character lowercase id"
     )]
     InvalidTurnReference,
+    /// Search Source 引用不是精确的稳定 URI 或序号非法。
+    #[error(
+        "invalid Search Source Reference; use `stravia://turns/<turn-id>/sources/<n>` with a 28-character lowercase id and a 1-based source number"
+    )]
+    InvalidSearchSourceReference,
     /// Tool Execution 引用不是精确的稳定 URI。
     #[error(
         "invalid Tool Execution Reference; use exactly `stravia://tool-executions/<id>` with a 28-character lowercase id"
@@ -468,7 +489,7 @@ pub fn parse_read_input(input: &ReadInput) -> Result<ReadTarget, ReadPathError> 
         });
     }
     if path.starts_with(TURN_REFERENCE_PREFIX) {
-        return parse_continuation(&fields, path);
+        return parse_turn_path(&fields, path);
     }
     if path.starts_with(TOOL_EXECUTION_PREFIX) {
         return parse_tool_execution(&fields, path);
@@ -542,6 +563,75 @@ fn parse_search(fields: &PresentFields) -> Result<ReadTarget, ReadPathError> {
         query,
         allowed_domains,
     }))
+}
+
+fn parse_turn_path(fields: &PresentFields, path: &str) -> Result<ReadTarget, ReadPathError> {
+    let rest = &path[TURN_REFERENCE_PREFIX.len()..];
+    if is_search_source_candidate(rest) {
+        return parse_search_source(fields, path);
+    }
+    parse_continuation(fields, path)
+}
+
+fn is_search_source_candidate(rest: &str) -> bool {
+    let Some((_, suffix)) = rest.split_once('/') else {
+        return false;
+    };
+    suffix == "sources"
+        || suffix.starts_with("sources/")
+        || suffix.starts_with("sources:")
+        || suffix.starts_with("sources?")
+        || suffix.starts_with("sources#")
+}
+
+fn parse_search_source(fields: &PresentFields, path: &str) -> Result<ReadTarget, ReadPathError> {
+    if path.contains('?') || path.contains('#') {
+        return Err(ReadPathError::InvalidSearchSourceReference);
+    }
+    let (address, selectors) = split_selectors(path, Some(TURN_REFERENCE_PREFIX.len()))?;
+    let rest = &address[TURN_REFERENCE_PREFIX.len()..];
+    let mut segments = rest.split('/');
+    let (Some(turn_id), Some("sources"), Some(ordinal_raw), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return Err(ReadPathError::InvalidSearchSourceReference);
+    };
+    if let Some((_, token)) = ordinal_raw.rsplit_once(':') {
+        if !token.is_empty()
+            && token
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b',' | b'-' | b'+'))
+        {
+            parse_line_selections(token)?;
+        }
+        return Err(ReadPathError::InvalidSearchSourceReference);
+    }
+    if !is_stable_id(turn_id) {
+        return Err(ReadPathError::InvalidSearchSourceReference);
+    }
+    let ordinal = parse_source_ordinal(ordinal_raw)?;
+    reject_resource_fields(fields)?;
+    let options = finish_resource_options(fields, selectors, false)?;
+    Ok(ReadTarget::SearchSource(SearchSourcePath {
+        turn_path: format!("{TURN_REFERENCE_PREFIX}{turn_id}"),
+        ordinal,
+        options,
+    }))
+}
+
+fn parse_source_ordinal(segment: &str) -> Result<u32, ReadPathError> {
+    if segment.is_empty()
+        || segment.starts_with('0')
+        || !segment.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(ReadPathError::InvalidSearchSourceReference);
+    }
+    segment
+        .parse()
+        .map_err(|_| ReadPathError::InvalidSearchSourceReference)
 }
 
 fn parse_continuation(fields: &PresentFields, path: &str) -> Result<ReadTarget, ReadPathError> {
@@ -2325,5 +2415,118 @@ mod tests {
             parse("stravia://historyx/").unwrap_err(),
             ReadPathError::InvalidScheme
         );
+    }
+
+    #[test]
+    fn search_source_path_parses_ordinal_selectors_and_question() {
+        let turn = turn_path();
+        assert_eq!(
+            parse(&format!("{turn}/sources/3")).unwrap(),
+            ReadTarget::SearchSource(SearchSourcePath {
+                turn_path: turn.clone(),
+                ordinal: 3,
+                options: ReadOptions::default(),
+            })
+        );
+        assert_eq!(
+            parse(&format!("{turn}/sources/12:1-50:raw")).unwrap(),
+            ReadTarget::SearchSource(SearchSourcePath {
+                turn_path: turn.clone(),
+                ordinal: 12,
+                options: ReadOptions {
+                    raw: true,
+                    lines: Some(vec![LineSelection::Inclusive { start: 1, end: 50 }]),
+                    ..ReadOptions::default()
+                },
+            })
+        );
+        assert_eq!(
+            parse(&format!("{turn}/sources/1:download")).unwrap(),
+            ReadTarget::SearchSource(SearchSourcePath {
+                turn_path: turn.clone(),
+                ordinal: 1,
+                options: ReadOptions {
+                    download: true,
+                    ..ReadOptions::default()
+                },
+            })
+        );
+        assert_eq!(
+            parse_read_input(&with_question(&format!("{turn}/sources/2"), "key facts")).unwrap(),
+            ReadTarget::SearchSource(SearchSourcePath {
+                turn_path: turn.clone(),
+                ordinal: 2,
+                options: ReadOptions {
+                    question: Some("key facts".to_owned()),
+                    ..ReadOptions::default()
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn search_source_path_rejects_invalid_references_and_disallowed_options() {
+        let turn = turn_path();
+        let short_turn = format!("{TURN_REFERENCE_PREFIX}{}", "a".repeat(TURN_ID_LEN - 1));
+        for invalid in [
+            format!("{turn}/sources"),
+            format!("{turn}/sources/"),
+            format!("{turn}/sources/0"),
+            format!("{turn}/sources/01"),
+            format!("{turn}/sources/abc"),
+            format!("{turn}/sources/1/extra"),
+            format!("{turn}/sources/1/"),
+            format!("{turn}/sources/1?x=1"),
+            format!("{turn}/sources/1#frag"),
+            format!("{turn}/sources/1:unknown"),
+            format!("{turn}/sources:raw"),
+            format!("{short_turn}/sources/1"),
+            format!("{turn}/sources/999999999999999999999"),
+        ] {
+            assert_eq!(
+                parse(&invalid).unwrap_err(),
+                ReadPathError::InvalidSearchSourceReference,
+                "{invalid}"
+            );
+        }
+        assert!(matches!(
+            parse(&format!("{turn}/sources/1:0-5")).unwrap_err(),
+            ReadPathError::InvalidLineSelection { .. }
+        ));
+        assert!(matches!(
+            parse(&format!("{turn}/sources/1:cursor=abc")).unwrap_err(),
+            ReadPathError::ConflictingOptions { .. }
+        ));
+        assert!(matches!(
+            parse_read_input(&with_question(&format!("{turn}/sources/1:raw"), "q")).unwrap_err(),
+            ReadPathError::ConflictingOptions { .. }
+        ));
+        for (field, input) in [
+            ("attachments", {
+                let mut input = read_input(&format!("{turn}/sources/1"));
+                input.body.as_mut().unwrap().attachments =
+                    Some(vec!["https://example.com/a.png".to_owned()]);
+                input
+            }),
+            ("allowed_domains", {
+                let mut input = read_input(&format!("{turn}/sources/1"));
+                input.body.as_mut().unwrap().allowed_domains = Some(vec!["example.com".to_owned()]);
+                input
+            }),
+            ("wait", {
+                let mut input = read_input(&format!("{turn}/sources/1"));
+                input.body.as_mut().unwrap().wait = Some(5);
+                input
+            }),
+        ] {
+            let error = parse_read_input(&input).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    ReadPathError::FieldNotAllowed { field: actual, .. } if actual == field
+                ),
+                "{field}: {error:?}"
+            );
+        }
     }
 }

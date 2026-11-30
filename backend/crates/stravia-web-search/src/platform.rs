@@ -419,7 +419,10 @@ where
                 .await
                 .then_some(continuation.question)
         }
-        ReadTarget::Resource(_) | ReadTarget::ToolExecution(_) | ReadTarget::History(_) => None,
+        ReadTarget::Resource(_)
+        | ReadTarget::SearchSource(_)
+        | ReadTarget::ToolExecution(_)
+        | ReadTarget::History(_) => None,
     }
 }
 
@@ -532,7 +535,10 @@ where
             let turn_id = SearchTurnId::from_reference(&continuation.turn_path).ok()?;
             is_search_turn(turn_id).await
         }
-        ReadTarget::Resource(_) | ReadTarget::ToolExecution(_) | ReadTarget::History(_) => false,
+        ReadTarget::Resource(_)
+        | ReadTarget::SearchSource(_)
+        | ReadTarget::ToolExecution(_)
+        | ReadTarget::History(_) => false,
     };
     if !applies {
         return None;
@@ -793,6 +799,7 @@ mod tests {
         );
         for path in [
             "https://example.com/page".to_owned(),
+            format!("{TURN_PATH}/sources/1"),
             format!("stravia://artifacts/{}", "a".repeat(55)),
             "stravia://tool-executions/abcdefghijklmnopqrstuvwxyzab".to_owned(),
             "search://plain".to_owned(),

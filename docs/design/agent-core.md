@@ -160,8 +160,9 @@ API Key 的 `transparent_injection_enabled` 是总开关；`transparent_injectio
 模型声明使用 `strict: false`，允许声明 `path` 与可空 `body` 均必填；MCP schema 只要求 `path`。
 描述按范围列出可用字段；宽松 schema 不替代运行时校验。
 
-`stravia://search`、`stravia://turns/<id>`、`stravia://artifacts/<id>`、HTTP(S)、`stravia://tool-executions/<id>` 与获授权的 `stravia://history/` 按已知目标路由。
+`stravia://search`、`stravia://turns/<id>`、`stravia://turns/<id>/sources/<n>`、`stravia://artifacts/<id>`、HTTP(S)、`stravia://tool-executions/<id>` 与获授权的 `stravia://history/` 按已知目标路由。
 续接直接用 Turn Reference，先查 Turn kind 再分派；Responses Turn 不是 Read 的续接目标。
+搜索来源路径按当前 Principal 从已提交的 Search Turn 解析出对应来源 URL 并走公网资源读取（支持与公网资源相同的 `:` 选择器，不路由到 Artifact 或内部命名空间）。
 不解析旧 query／fragment 平台选项或裸 ID。
 
 外层 Hook/Platform 和 MCP 装配公开 router；内层 Agent 单独装配同名基础读取 router。

@@ -11,14 +11,16 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use super::config::{WebSearchConfigStore, resolve_enabled_config};
 use super::{
-    ResolvedWebSearchBackend, SearchCompletion, SearchReport, SearchTurnId, WebSearchBackendKind,
-    WebSearchError, WebSearchEvent, WebSearchInput, WebSearchPhase, WebSearchResult,
-    WebSearchRunPolicy,
+    ResolvedWebSearchBackend, SearchCompletion, SearchReport, SearchSource, SearchTurnId,
+    WebSearchBackendKind, WebSearchError, WebSearchEvent, WebSearchInput, WebSearchPhase,
+    WebSearchResult, WebSearchRunPolicy,
 };
 use stravia_runtime_contract::CancellationToken;
 use stravia_runtime_contract::Principal;
 use stravia_runtime_contract::protocol::ir::Usage;
-use stravia_runtime_contract::turn_chain::{TurnChainStore, TurnCommit, TurnNodeKind};
+use stravia_runtime_contract::turn_chain::{
+    TurnChainStore, TurnCommit, TurnNodeKind, TurnUnavailable,
+};
 
 const SEARCH_PAYLOAD_VERSION: u32 = 1;
 const MAX_QUERY_BYTES: usize = 64 * 1024;
@@ -532,4 +534,129 @@ struct SearchTurnPayload {
     report: SearchReport,
     usage: Option<Usage>,
     elapsed_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct SearchTurnSourcesPayload {
+    report: SearchReportSources,
+}
+
+#[derive(Deserialize)]
+struct SearchReportSources {
+    sources: Vec<SearchSource>,
+}
+
+/// 解析归属 `principal` 的 Search Turn 中第 `ordinal`（1-based）条来源的 URL。
+///
+/// 不存在、过期、不属于当前 Principal、不是搜索轮或序号越界统一返回
+/// [`TurnUnavailable::Unavailable`]，不暴露存在性细节。
+pub async fn resolve_search_source_url(
+    turns: &dyn TurnChainStore,
+    principal: &Principal,
+    turn_id: &SearchTurnId,
+    ordinal: u32,
+) -> Result<String, TurnUnavailable> {
+    if ordinal == 0 {
+        return Err(TurnUnavailable::Unavailable);
+    }
+    let nodes = turns
+        .materialize(principal, TurnNodeKind::WebSearch, turn_id)
+        .await?;
+    let node = nodes.into_iter().last().ok_or(TurnUnavailable::Unavailable)?;
+    extract_search_source_url(node.payload, ordinal)
+}
+
+fn extract_search_source_url(
+    payload: serde_json::Value,
+    ordinal: u32,
+) -> Result<String, TurnUnavailable> {
+    let index = ordinal
+        .checked_sub(1)
+        .and_then(|idx| usize::try_from(idx).ok())
+        .ok_or(TurnUnavailable::Unavailable)?;
+    let parsed: SearchTurnSourcesPayload = serde_json::from_value(payload)
+        .map_err(|error| TurnUnavailable::Decode(error.to_string()))?;
+    let source = parsed
+        .report
+        .sources
+        .into_iter()
+        .nth(index)
+        .ok_or(TurnUnavailable::Unavailable)?;
+    let url = source.url.trim();
+    if url.is_empty() {
+        return Err(TurnUnavailable::Unavailable);
+    }
+    Ok(if url.len() == source.url.len() {
+        source.url
+    } else {
+        url.to_owned()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn extract_search_source_url_resolves_one_based_entries_and_tolerates_legacy_top_fields() {
+        let payload = json!({
+            "query": "news",
+            "legacy_extra_field": true,
+            "report": {
+                "answer": "summary [stravia://turns/aaaaaaaaaaaaaaaaaaaaaaaaaaaa/sources/1]",
+                "sources": [
+                    {
+                        "path": "stravia://turns/aaaaaaaaaaaaaaaaaaaaaaaaaaaa/sources/1",
+                        "url": "https://example.com/first",
+                        "title": "First"
+                    },
+                    {
+                        "path": "stravia://turns/aaaaaaaaaaaaaaaaaaaaaaaaaaaa/sources/2",
+                        "url": "https://example.com/second"
+                    }
+                ],
+                "limitations": []
+            }
+        });
+        assert_eq!(
+            extract_search_source_url(payload.clone(), 1).unwrap(),
+            "https://example.com/first"
+        );
+        assert_eq!(
+            extract_search_source_url(payload.clone(), 2).unwrap(),
+            "https://example.com/second"
+        );
+        assert_eq!(
+            extract_search_source_url(payload.clone(), 0).unwrap_err(),
+            TurnUnavailable::Unavailable
+        );
+        assert_eq!(
+            extract_search_source_url(payload, 3).unwrap_err(),
+            TurnUnavailable::Unavailable
+        );
+    }
+
+    #[test]
+    fn extract_search_source_url_rejects_blank_url_and_corrupt_payload() {
+        let blank = json!({
+            "report": {
+                "sources": [
+                    {
+                        "path": "stravia://turns/aaaaaaaaaaaaaaaaaaaaaaaaaaaa/sources/1",
+                        "url": "   "
+                    }
+                ]
+            }
+        });
+        assert_eq!(
+            extract_search_source_url(blank, 1).unwrap_err(),
+            TurnUnavailable::Unavailable
+        );
+        assert!(matches!(
+            extract_search_source_url(json!({"report": "bad"}), 1).unwrap_err(),
+            TurnUnavailable::Decode(_)
+        ));
+    }
 }
