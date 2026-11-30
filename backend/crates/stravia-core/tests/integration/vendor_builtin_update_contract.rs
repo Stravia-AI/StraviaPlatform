@@ -316,6 +316,7 @@ async fn connection(gateway: &Gateway, base_url: &str) -> anyhow::Result<Connect
             mcp_access_enabled: false,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![route.id.clone().into()],
             spend_limit: None,
         })

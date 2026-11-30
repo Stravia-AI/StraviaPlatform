@@ -104,6 +104,7 @@ async fn antigravity_discovered_search_route_through_stravia_read() -> anyhow::R
             transparent_injections: TransparentInjectionSet::from_items([
                 TransparentInjection::WebSearch,
             ]),
+            allow_all_models: None,
             model_ids: vec![route.id.into()],
             spend_limit: None,
         })

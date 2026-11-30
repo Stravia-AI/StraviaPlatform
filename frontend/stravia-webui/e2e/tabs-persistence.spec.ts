@@ -114,4 +114,175 @@ test.describe('multi-tab state persistence', () => {
     await expect(page).toHaveURL(/\/logs\?tab=client-errors$/)
     await expect(page.getByRole('tab', { name: 'Client Errors', exact: true })).toHaveAttribute('aria-selected', 'true')
   })
+
+  test('logs remembers filter options and time window across reload and sidebar navigation', async ({ page }) => {
+    await prepareApp(page)
+    const forestRequests: URL[] = []
+    await page.route('**/api/v1/providers', (route) =>
+      route.fulfill({
+        json: {
+          data: [
+            {
+              id: 'provider-alpha',
+              name: 'Alpha Provider',
+              vendor: 'openai',
+              channel: 'default',
+              protocol: 'openai-compatible',
+              base_url: 'https://alpha.example/v1',
+              proxy_mode: 'none',
+              is_enabled: true,
+              created_at: '2026-01-01T00:00:00Z',
+              updated_at: '2026-01-01T00:00:00Z',
+            },
+          ],
+        },
+      }),
+    )
+    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/observations/interactions**', (route) => {
+      const url = new URL(route.request().url())
+      if (url.pathname.endsWith('/observations/interactions')) {
+        forestRequests.push(url)
+        return route.fulfill({ json: { data: { roots: [], total: 0, next_cursor: null, snapshot_sequence: 1 } } })
+      }
+      return route.fallback()
+    })
+    await page.route('**/api/v1/observations/stream**', (route) =>
+      route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' }),
+    )
+
+    await page.goto('/logs')
+    await expect.poll(() => forestRequests.length).toBeGreaterThan(0)
+
+    // Switch time window preset from default 10 minutes to 1 hour.
+    const timeRange = page.getByRole('combobox', { name: 'Time range' })
+    await expect(timeRange).toContainText('10 minutes')
+    await timeRange.click()
+    await page.getByRole('option', { name: '1 hour', exact: true }).click()
+    await expect(timeRange).toContainText('1 hour')
+
+    // Open Filter sheet, clear min token slider to 0, select Status = Completed, apply.
+    await page.getByRole('button', { name: /^Filters/ }).click()
+    const filterSheet = page.getByRole('dialog')
+    await filterSheet.getByRole('button', { name: 'Clear filters', exact: true }).click()
+    await filterSheet.locator('#observation-status').click()
+    await page.getByRole('option', { name: 'Completed', exact: true }).click()
+    await filterSheet.getByRole('button', { name: 'Apply filters', exact: true }).click()
+
+    await expect.poll(() => forestRequests.at(-1)?.searchParams.get('status')).toBe('completed')
+
+    // Reload: remembered time window (1 hour) and filter (status=completed, minTokens=0) apply on first request.
+    forestRequests.length = 0
+    await page.reload()
+    await expect.poll(() => forestRequests.length).toBeGreaterThan(0)
+    expect(forestRequests[0].searchParams.get('status')).toBe('completed')
+    expect(forestRequests[0].searchParams.get('min_total_tokens')).toBeNull()
+    await expect(page.getByRole('combobox', { name: 'Time range' })).toContainText('1 hour')
+
+    // Navigate away via sidebar and return via sidebar: still remembered.
+    await page.getByRole('link', { name: 'Providers', exact: true }).click()
+    await expect(page).toHaveURL(/\/providers$/)
+    forestRequests.length = 0
+    await page.getByRole('link', { name: 'Request history', exact: true }).click()
+    await expect(page).toHaveURL(/\/logs$/)
+    await expect.poll(() => forestRequests.length).toBeGreaterThan(0)
+    expect(forestRequests[0].searchParams.get('status')).toBe('completed')
+    await expect(page.getByRole('combobox', { name: 'Time range' })).toContainText('1 hour')
+  })
+
+  test('stats remembers time window and table sorting across reload', async ({ page }) => {
+    await prepareApp(page)
+    const overviewRequests: URL[] = []
+    await page.route('**/api/v1/stats/**', async (route) => {
+      const url = new URL(route.request().url())
+      const endpoint = url.pathname.split('/').at(-1)
+      if (endpoint === 'overview') {
+        overviewRequests.push(url)
+        await route.fulfill({
+          json: {
+            data: {
+              total_requests: 5,
+              terminal_request_count: 5,
+              failed_request_count: 0,
+              recovered_request_count: 0,
+              recovery_known_request_count: 5,
+              upstream_request_count: 5,
+              upstream_error_count: 0,
+              total_input_tokens: 100,
+              total_output_tokens: 50,
+              total_cache_read_tokens: 0,
+              total_cache_write_tokens: 0,
+              total_reasoning_tokens: null,
+              avg_duration_ms: 100,
+              avg_first_token_ms: 30,
+              avg_output_tps: 20,
+              currency: { kind: 'usd', symbol: '$' },
+              actual_cost: { amount: '0.05', known_count: 5, unknown_count: 0 },
+            },
+          },
+        })
+      } else if (endpoint === 'providers') {
+        await route.fulfill({
+          json: {
+            data: [
+              {
+                provider_id: 'p-a',
+                provider: 'Alpha',
+                deleted: false,
+                upstream_request_count: 2,
+                upstream_error_count: 0,
+                avg_output_tps: 10,
+                currency: { kind: 'usd', symbol: '$' },
+                allocated_cost: { amount: '0.01', known_count: 2, unknown_count: 0 },
+              },
+              {
+                provider_id: 'p-b',
+                provider: 'Beta',
+                deleted: false,
+                upstream_request_count: 3,
+                upstream_error_count: 1,
+                avg_output_tps: 30,
+                currency: { kind: 'usd', symbol: '$' },
+                allocated_cost: { amount: '0.04', known_count: 3, unknown_count: 0 },
+              },
+            ],
+          },
+        })
+      } else {
+        await route.fulfill({ json: { data: [] } })
+      }
+    })
+
+    await page.goto('/stats')
+    const timeRange = page.getByRole('combobox', { name: 'Select time range' })
+    await expect(timeRange).toContainText('Last 24h')
+    await timeRange.click()
+    await page.getByRole('option', { name: 'Last 7d', exact: true }).click()
+    await expect(timeRange).toContainText('Last 7d')
+
+    // Sort provider table by Requests column.
+    const providerTable = page.getByRole('table').first()
+    await providerTable.getByRole('columnheader', { name: /Requests/i }).click()
+    const sortAfterClick = await providerTable
+      .getByRole('columnheader', { name: /Requests/i })
+      .getAttribute('aria-sort')
+    expect(sortAfterClick).toMatch(/ascending|descending/)
+
+    overviewRequests.length = 0
+    await page.reload()
+    await expect(page.getByRole('combobox', { name: 'Select time range' })).toContainText('Last 7d')
+    await expect(
+      page
+        .getByRole('table')
+        .first()
+        .getByRole('columnheader', { name: /Requests/i }),
+    ).toHaveAttribute('aria-sort', sortAfterClick!)
+    await expect.poll(() => overviewRequests.length).toBeGreaterThan(0)
+    const spanHours =
+      (Number(overviewRequests[0].searchParams.get('end_at')) -
+        Number(overviewRequests[0].searchParams.get('start_at'))) /
+      3_600_000
+    expect(spanHours).toBe(168)
+  })
 })

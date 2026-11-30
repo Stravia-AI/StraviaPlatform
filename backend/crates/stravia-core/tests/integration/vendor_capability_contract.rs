@@ -86,6 +86,7 @@ impl TestHarness {
                 mcp_access_enabled: true,
                 transparent_injection_enabled: false,
                 transparent_injections: Default::default(),
+                allow_all_models: None,
                 model_ids: Vec::new(),
                 spend_limit: None,
             })
@@ -128,6 +129,7 @@ impl TestHarness {
                 mcp_access_enabled: true,
                 transparent_injection_enabled: false,
                 transparent_injections: Default::default(),
+                allow_all_models: None,
                 model_ids: Vec::new(),
                 spend_limit: None,
             })
@@ -4204,6 +4206,7 @@ async fn newer_builtin_removes_bound_search_and_media_without_confirmation_or_re
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![image_route.id.clone().into()],
             spend_limit: None,
         })
@@ -4408,6 +4411,7 @@ async fn dedicated_profile_wholly_replaces_base_and_never_falls_back_when_its_ar
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![inference_route.id.clone().into()],
             spend_limit: None,
         })
@@ -4594,6 +4598,7 @@ async fn dedicated_profile_wholly_replaces_base_and_never_falls_back_when_its_ar
             mcp_access_enabled: false,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![openai_route.id.clone().into()],
             spend_limit: None,
         })

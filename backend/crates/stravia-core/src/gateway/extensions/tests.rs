@@ -79,6 +79,7 @@ async fn external_search_binding_uses_public_route_name_and_respects_enabled_sta
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: Vec::new(),
             spend_limit: None,
         })

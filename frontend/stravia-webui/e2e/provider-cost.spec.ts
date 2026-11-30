@@ -205,11 +205,11 @@ test('an invalid subscription price blocks saving and names the problem', async 
   const price = sheet.getByLabel('Subscription price')
   await price.fill('abc')
   await sheet.getByRole('button', { name: 'Save', exact: true }).click()
-  await expect(sheet.getByText('Enter a non-negative decimal amount.')).toBeVisible()
+  await expect(sheet.getByText('Enter an amount of 0 or more.')).toBeVisible()
   expect(posts).toEqual([])
 
   await price.fill('10')
-  await expect(sheet.getByText('Enter a non-negative decimal amount.')).toHaveCount(0)
+  await expect(sheet.getByText('Enter an amount of 0 or more.')).toHaveCount(0)
 })
 
 test('a failed append keeps the Sheet and the typed price, and the history unchanged', async ({ page }) => {
@@ -357,7 +357,7 @@ test('a detected plan without a list price leaves the amount to the user', async
   await expect(price).toHaveValue('')
   await expect(price).toBeFocused()
   await sheet.getByRole('button', { name: 'Save', exact: true }).click()
-  await expect(sheet.getByText('Enter a non-negative decimal amount.')).toBeVisible()
+  await expect(sheet.getByText('Enter an amount of 0 or more.')).toBeVisible()
   expect(posts).toEqual([])
 })
 

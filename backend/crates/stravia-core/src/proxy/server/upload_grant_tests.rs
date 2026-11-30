@@ -22,6 +22,7 @@ async fn create_key(gateway: &Gateway) -> crate::db::models::ApiKeyWithBindings 
             mcp_access_enabled: false,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })

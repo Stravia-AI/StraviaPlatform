@@ -54,6 +54,7 @@ test('API Key spend limit, spent amount, and reset use the display currency', as
     expires_at: null,
     created_at: '2026-10-01T00:00:00Z',
     updated_at: '2026-10-01T00:00:00Z',
+    allow_all_models: true,
     model_ids: [],
   }
   let savedInput: Record<string, unknown> | undefined
@@ -132,6 +133,7 @@ test('API Key list shows the available balance in the display currency and Unlim
     expires_at: null,
     created_at: '2026-10-01T00:00:00Z',
     updated_at: '2026-10-01T00:00:00Z',
+    allow_all_models: true,
     model_ids: [],
   }
   const apiKeys = [

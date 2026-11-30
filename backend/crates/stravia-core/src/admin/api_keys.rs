@@ -24,6 +24,8 @@ impl AdminService {
         }
         let rpm_limit = validate_rpm_limit(input.rpm_limit)?;
         let expires_at = normalize_api_key_expiry(input.expires_at)?;
+        let (allow_all_models, model_ids) =
+            crate::storage::resolve_create_model_scope(input.allow_all_models, &input.model_ids)?;
         let result = self
             .api_keys_store()?
             .create(crate::db::models::CreateApiKey {
@@ -34,7 +36,8 @@ impl AdminService {
                 transparent_injection_enabled: input.transparent_injection_enabled,
                 transparent_injections: input.transparent_injections,
                 expires_at,
-                model_ids: input.model_ids,
+                allow_all_models: Some(allow_all_models),
+                model_ids,
                 spend_limit: input.spend_limit,
             })
             .await?;
@@ -83,6 +86,11 @@ impl AdminService {
             Some(value) => Some(normalize_api_key_expiry(value)?),
             None => None,
         };
+        let (allow_all_models, model_ids) = crate::storage::resolve_update_model_scope(
+            current.allow_all_models,
+            input.allow_all_models,
+            input.model_ids.as_deref(),
+        )?;
 
         let result = self
             .api_keys_store()?
@@ -97,7 +105,8 @@ impl AdminService {
                     transparent_injection_enabled: Some(transparent_injection_enabled),
                     transparent_injections: Some(transparent_injections),
                     expires_at,
-                    model_ids: input.model_ids,
+                    allow_all_models: Some(allow_all_models),
+                    model_ids,
                     spend_limit: input.spend_limit,
                 },
             )
@@ -229,6 +238,7 @@ mod expiry_tests {
                 mcp_access_enabled: false,
                 transparent_injection_enabled: false,
                 transparent_injections: Default::default(),
+                allow_all_models: None,
                 model_ids: Vec::new(),
                 spend_limit: None,
             })
@@ -248,6 +258,7 @@ mod expiry_tests {
                     transparent_injection_enabled: None,
                     transparent_injections: None,
                     expires_at: None,
+                    allow_all_models: None,
                     model_ids: None,
                     spend_limit: None,
                 },
@@ -268,6 +279,7 @@ mod expiry_tests {
                     transparent_injection_enabled: None,
                     transparent_injections: None,
                     expires_at: None,
+                    allow_all_models: None,
                     model_ids: None,
                     spend_limit: None,
                 },
@@ -288,6 +300,7 @@ mod expiry_tests {
                     transparent_injection_enabled: None,
                     transparent_injections: None,
                     expires_at: None,
+                    allow_all_models: None,
                     model_ids: None,
                     spend_limit: None,
                 },
@@ -310,6 +323,7 @@ mod expiry_tests {
                         mcp_access_enabled: false,
                         transparent_injection_enabled: false,
                         transparent_injections: Default::default(),
+                        allow_all_models: None,
                         model_ids: Vec::new(),
                         spend_limit: None,
                     })
@@ -505,5 +519,115 @@ mod expiry_tests {
                 "{legacy_field} must not remain in the update contract"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn api_key_model_scope_distinguishes_allow_all_from_empty_allowlist() {
+        let data_dir = tempfile::tempdir().expect("temporary data dir");
+        let gateway = Gateway::new(crate::config::GatewayConfig {
+            data_dir: data_dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .await
+        .expect("gateway");
+        let admin = gateway.admin();
+        let auth = gateway.storage.auth().expect("auth store");
+
+        let zero_models = admin
+            .create_api_key(
+                serde_json::from_value(serde_json::json!({
+                    "name": "Zero models key",
+                    "allow_all_models": false,
+                    "model_ids": []
+                }))
+                .expect("zero-model key input"),
+            )
+            .await
+            .expect("create zero-model key");
+        assert!(!zero_models.allow_all_models);
+        assert!(zero_models.model_ids.is_empty());
+        assert!(!auth.model_access_allowed(&zero_models.id, "any-route").await.unwrap());
+
+        let unrestricted = admin
+            .create_api_key(
+                serde_json::from_value(serde_json::json!({
+                    "name": "Unrestricted key",
+                    "allow_all_models": true,
+                    "model_ids": []
+                }))
+                .expect("unrestricted key input"),
+            )
+            .await
+            .expect("create unrestricted key");
+        assert!(unrestricted.allow_all_models);
+        assert!(unrestricted.model_ids.is_empty());
+        assert!(auth.model_access_allowed(&unrestricted.id, "any-route").await.unwrap());
+
+        // Contradictory input is rejected on both create and update.
+        assert!(
+            admin
+                .create_api_key(
+                    serde_json::from_value(serde_json::json!({
+                        "name": "Contradictory key",
+                        "allow_all_models": true,
+                        "model_ids": ["route-1"]
+                    }))
+                    .expect("contradictory create input"),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            admin
+                .update_api_key(
+                    &zero_models.id,
+                    serde_json::from_value(serde_json::json!({
+                        "allow_all_models": true,
+                        "model_ids": ["route-1"]
+                    }))
+                    .expect("contradictory update input"),
+                )
+                .await
+                .is_err()
+        );
+
+        // Switching an unrestricted key to allow_all_models=false with empty model_ids denies access.
+        let narrowed = admin
+            .update_api_key(
+                &unrestricted.id,
+                serde_json::from_value(serde_json::json!({
+                    "allow_all_models": false,
+                    "model_ids": []
+                }))
+                .expect("narrow update"),
+            )
+            .await
+            .expect("narrow key");
+        assert!(!narrowed.allow_all_models);
+        assert!(narrowed.model_ids.is_empty());
+        assert!(!auth.model_access_allowed(&narrowed.id, "any-route").await.unwrap());
+
+        // Sending model_ids=[] without allow_all_models on a restricted key must not escalate.
+        let still_restricted = admin
+            .update_api_key(
+                &narrowed.id,
+                serde_json::from_value(serde_json::json!({ "model_ids": [] })).unwrap(),
+            )
+            .await
+            .expect("keep restricted");
+        assert!(!still_restricted.allow_all_models);
+        assert!(!auth.model_access_allowed(&still_restricted.id, "any-route").await.unwrap());
+
+        // Switching back to allow_all_models=true restores unrestricted access.
+        let widened = admin
+            .update_api_key(
+                &narrowed.id,
+                serde_json::from_value(serde_json::json!({ "allow_all_models": true })).unwrap(),
+            )
+            .await
+            .expect("widen key");
+        assert!(widened.allow_all_models);
+        assert!(widened.model_ids.is_empty());
+        assert!(auth.model_access_allowed(&widened.id, "any-route").await.unwrap());
     }
 }

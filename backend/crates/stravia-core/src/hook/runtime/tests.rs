@@ -423,6 +423,7 @@ async fn marker_reference_delivery_is_fixed_after_background_completion_and_hook
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })

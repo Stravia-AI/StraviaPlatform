@@ -24,26 +24,26 @@ async fn callback_success_copy_uses_only_the_supported_locale_allow_list() -> an
         (
             None,
             "en-US",
-            "OAuth complete",
-            "Authorization succeeded. Return to Stravia to save the provider.",
+            "Sign-in complete",
+            "Authorization succeeded. Return to Stravia to save this provider.",
         ),
         (
             Some("en-US"),
             "en-US",
-            "OAuth complete",
-            "Authorization succeeded. Return to Stravia to save the provider.",
+            "Sign-in complete",
+            "Authorization succeeded. Return to Stravia to save this provider.",
         ),
         (
             Some("zh-TW"),
             "en-US",
-            "OAuth complete",
-            "Authorization succeeded. Return to Stravia to save the provider.",
+            "Sign-in complete",
+            "Authorization succeeded. Return to Stravia to save this provider.",
         ),
         (
             Some("zh-CN"),
             "zh-CN",
-            "OAuth 已完成",
-            "授权成功。请返回 Stravia 保存 Provider。",
+            "登录授权已完成",
+            "授权成功。请返回 Stravia 保存此供应商。",
         ),
     ] {
         let copy = CallbackLocale::from_requested(requested).copy();

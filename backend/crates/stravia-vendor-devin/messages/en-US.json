@@ -1,6 +1,6 @@
 {
   "channel_devin": "Devin",
-  "channel_description": "Devin CLI OAuth and Connect-RPC API",
+  "channel_description": "Sign in with a Devin account to use Devin models",
   "manual_code": "Authorization code",
   "manual_code_description": "Paste the authorization code shown after you sign in to Devin."
 }

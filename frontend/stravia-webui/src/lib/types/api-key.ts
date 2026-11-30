@@ -26,6 +26,7 @@ export interface ApiKey {
   expires_at?: string | null
   created_at: string
   updated_at: string
+  allow_all_models: boolean
   model_ids: string[]
 }
 
@@ -38,6 +39,7 @@ export interface CreateApiKey {
   transparent_injection_enabled: boolean
   transparent_injections: TransparentInjection[]
   expires_at?: string
+  allow_all_models: boolean
   model_ids: string[]
 }
 
@@ -51,5 +53,6 @@ export interface UpdateApiKey {
   transparent_injection_enabled?: boolean
   transparent_injections?: TransparentInjection[]
   expires_at?: string
+  allow_all_models?: boolean
   model_ids?: string[]
 }

@@ -48,6 +48,7 @@ pub struct ApiKeyAccessRecord {
     pub spend_limit_nanos: Option<i64>,
     pub transparent_injection_enabled: bool,
     pub transparent_injections: TransparentInjectionSet,
+    pub allow_all_models: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -724,9 +725,10 @@ pub trait ApiKeyStore: Send + Sync {
 pub trait AuthAccessStore: Send + Sync {
     async fn find_api_key(&self, raw_key: &str) -> anyhow::Result<Option<ApiKeyAccessRecord>>;
     async fn find_api_key_by_id(&self, id: &str) -> anyhow::Result<Option<ApiKeyAccessRecord>>;
-    /// An existing API key without model bindings has unrestricted model access.
+    /// Returns whether the API key is authorized to access `model_id` (either
+    /// via `allow_all_models` or an explicit `api_key_models` binding).
     async fn model_access_allowed(&self, api_key_id: &str, model_id: &str) -> anyhow::Result<bool>;
-    /// An empty list represents unrestricted access, not an empty allowlist.
+    /// Returns the model IDs explicitly bound to the API key.
     async fn list_bound_model_ids(&self, api_key_id: &str) -> anyhow::Result<Vec<String>>;
 }
 

@@ -406,6 +406,7 @@ async function deleteModel(): Promise<void> {
           stripedRows
           sortMode="multiple"
           resizableColumns
+          stateKey="stravia:models:table-v1"
           onRowClick={handleModelTableRowClick} />
       </div>
       <div class="route-mobile-list">

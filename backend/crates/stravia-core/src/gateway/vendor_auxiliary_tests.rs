@@ -804,6 +804,7 @@ async fn antigravity_independent_image_recovery_case(
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: Vec::new(),
             spend_limit: None,
         })

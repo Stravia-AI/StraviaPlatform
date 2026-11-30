@@ -325,7 +325,7 @@ test('real management persists root and destination RPM limits and queue setting
   const openQueue = async () => {
     await queue.getByRole('button', { name: 'Edit', exact: true }).click()
     const sheet = page.locator('[data-slot="sheet-content"]')
-    await expect(sheet.getByRole('heading', { name: 'Upstream RPM queue' })).toBeVisible()
+    await expect(sheet.getByRole('heading', { name: 'Rate-limit queueing (RPM)' })).toBeVisible()
     return sheet
   }
   const saveQueueSettings = async (sheet: Locator) => {
@@ -490,7 +490,7 @@ test('real management persists root and destination RPM limits and queue setting
   await expect(queue).toContainText('16')
   await queue.getByRole('button', { name: '编辑', exact: true }).click()
   const zhQueueSheet = page.locator('[data-slot="sheet-content"]')
-  await expect(zhQueueSheet.getByRole('heading', { name: '上游 RPM 排队' })).toBeVisible()
+  await expect(zhQueueSheet.getByRole('heading', { name: '限速排队与等待（RPM）' })).toBeVisible()
   await zhQueueSheet.locator('#rpm-queue-capacity').fill('24')
   const [zhQueueResponse] = await Promise.all([
     page.waitForResponse(

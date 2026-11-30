@@ -216,6 +216,7 @@ async fn failed_background_search_is_a_successful_status_read_and_owner_is_not_d
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })

@@ -234,6 +234,7 @@ async fn codex_native_compaction_preserves_errors_and_account_identity() {
             mcp_access_enabled: false,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![route.id.into()],
             spend_limit: None,
         })

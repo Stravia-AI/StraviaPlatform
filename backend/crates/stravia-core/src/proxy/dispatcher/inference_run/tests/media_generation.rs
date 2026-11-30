@@ -408,6 +408,7 @@ async fn generation_http_fixture_with_usage(
             } else {
                 Default::default()
             },
+            allow_all_models: None,
             model_ids: vec![parent_route_id],
             spend_limit: None,
         })
@@ -475,6 +476,7 @@ async fn set_generation_injection(
                     Default::default()
                 }),
                 expires_at: None,
+                allow_all_models: None,
                 model_ids: None,
                 spend_limit: None,
             },

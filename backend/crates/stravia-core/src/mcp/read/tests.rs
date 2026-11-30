@@ -102,6 +102,7 @@ async fn document_fixture() -> (
             transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
                 crate::db::models::TransparentInjection::WebSearch,
             ]),
+            allow_all_models: None,
             model_ids: vec![],
             spend_limit: None,
         })

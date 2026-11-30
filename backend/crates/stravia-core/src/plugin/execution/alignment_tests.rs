@@ -946,6 +946,7 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
                         mcp_access_enabled: false,
                         transparent_injection_enabled: false,
                         transparent_injections: Default::default(),
+                        allow_all_models: None,
                         model_ids: Vec::new(),
                         spend_limit: None,
                     })

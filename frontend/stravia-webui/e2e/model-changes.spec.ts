@@ -370,7 +370,7 @@ test('manual no-change, saved partial result and saved failure expose truthful r
   await expect(page.getByRole('dialog')).toHaveCount(0)
   const sync = page.getByRole('button', { name: 'Sync models', exact: true }).first()
   await sync.click()
-  const unchanged = page.locator('[data-sonner-toast]').filter({ hasText: 'Check complete, model inventory unchanged' })
+  const unchanged = page.locator('[data-sonner-toast]').filter({ hasText: 'Check complete; model list unchanged' })
   await expect(unchanged).toBeVisible()
   await expect(unchanged.getByRole('button', { name: 'View details' })).toHaveCount(0)
   result = { ...summary, outcome: 'partial_success', error: 'Saved inventory; credential recovery unavailable' }

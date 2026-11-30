@@ -1103,7 +1103,7 @@ test('Provider list tests the saved connection over POST and localizes the faile
   expect(requests).toEqual([{ method: 'POST', body: {} }])
 })
 
-test('OAuth Provider connection view saves and binds automatically when authorization completes', async ({ page }) => {
+test('OAuth Provider connection view waits for Save connection after authorization completes', async ({ page }) => {
   const provider = {
     id: 'oauth-provider',
     name: 'Codex Account',
@@ -1149,6 +1149,11 @@ test('OAuth Provider connection view saves and binds automatically when authoriz
   await page.getByRole('button', { name: 'Sign in again' }).click()
   await (await popupPromise).close()
 
+  await expect(page.getByText('Authorization complete', { exact: true })).toBeVisible()
+  expect(updateBody).toBeUndefined()
+  expect(bindBody).toBeUndefined()
+
+  await page.getByRole('button', { name: 'Save connection', exact: true }).click()
   await expect.poll(() => updateBody).toMatchObject({ base_url: provider.base_url })
   await expect.poll(() => bindBody).toEqual({ session_id: 'oauth-session-1' })
   await expect(page.locator('[data-sonner-toast]')).toContainText('Connection settings saved')
@@ -1204,6 +1209,10 @@ test('Provider draft keeps partial save failure visible and blocks navigation du
   const popupPromise = page.waitForEvent('popup')
   await page.getByRole('button', { name: 'Sign in again' }).click()
   await (await popupPromise).close()
+  await expect(page.getByText('Authorization complete', { exact: true })).toBeVisible()
+  expect(writes).toBe(0)
+  expect(binds).toBe(0)
+  await page.getByRole('button', { name: 'Save connection', exact: true }).click()
   try {
     await expect.poll(() => binds).toBe(1)
     await expect(name).toBeDisabled()
@@ -1910,6 +1919,8 @@ test('OAuth Provider configuration allows manual completion while the localhost 
   expect((await completeRequest).postDataJSON()).toEqual({ input: { type: 'callback_url', value: callbackUrl } })
   await expect(page.getByText('Authorization complete', { exact: true })).toBeVisible()
   await expect(page.getByLabel('Callback URL')).toHaveCount(0)
+  expect(createBody).toBeUndefined()
+  await page.getByRole('button', { name: 'Connect', exact: true }).click()
   await expect.poll(() => createBody).toMatchObject({ session_id: 'oauth-session-1' })
   createGate.resolve()
 })
@@ -1987,6 +1998,9 @@ test('OAuth refresh-token tab verifies a token, preserves input on error, and ca
     proxy_mode: 'system',
     refresh_token: 'rt-valid-token',
   })
+  await expect(page.getByText('Authorization complete', { exact: true })).toBeVisible()
+  expect(createBody).toBeUndefined()
+  await page.getByRole('button', { name: 'Connect', exact: true }).click()
   await expect.poll(() => createBody).toMatchObject({ session_id: 'oauth-session-refresh-1' })
 })
 
@@ -2054,6 +2068,10 @@ test('OAuth reauthorize dialog and connection view support refresh-token authori
   await page.getByRole('tab', { name: 'Refresh token', exact: true }).click()
   await page.getByRole('textbox', { name: 'Refresh token', exact: true }).fill('rt-reconnect-token')
   await page.getByRole('button', { name: 'Verify & authorize', exact: true }).click()
+  await expect(page.getByText('Authorization complete', { exact: true })).toBeVisible()
+  expect(updateBody).toBeUndefined()
+  expect(bindBody).toBeUndefined()
+  await page.getByRole('button', { name: 'Save connection', exact: true }).click()
   await expect.poll(() => updateBody).toMatchObject({ base_url: provider.base_url })
   await expect.poll(() => bindBody).toEqual({ session_id: 'oauth-session-refresh-1' })
   await expect(page.locator('[data-sonner-toast]')).toContainText('Connection settings saved')
@@ -2224,7 +2242,9 @@ test('completed OAuth satisfies session credential fields and submits the provid
   await expect(sessionToken).not.toHaveAttribute('required', '')
   await expect.poll(() => providerForm.evaluate((form: HTMLFormElement) => form.checkValidity())).toBe(true)
 
-  // Authorization completion saves and binds the provider without a separate submit.
+  // Authorization completion waits for explicit Connect submit rather than auto-saving.
+  expect(createBody).toBeUndefined()
+  await page.getByRole('button', { name: 'Connect', exact: true }).click()
   await expect
     .poll(() => createBody)
     .toMatchObject({
@@ -2926,6 +2946,7 @@ test('dependency previews block referenced Provider deletion and explain Route d
             transparent_injections: [],
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
+            allow_all_models: false,
             model_ids: [routeModel.id],
           },
         ],

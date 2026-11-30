@@ -91,16 +91,30 @@ impl From<EffectiveInjections> for stravia_runtime_contract::hook::TransparentIn
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VisibleModels {
+    All,
+    Restricted(HashSet<String>),
+}
+
+impl VisibleModels {
+    pub(crate) fn allows(&self, route_id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Restricted(bound_route_ids) => bound_route_ids.contains(route_id),
+        }
+    }
+}
+
 /// 一个 Key 的客户端模型目录视图：可见 Route 范围与透明注入授权。
 pub(crate) struct ModelCatalogAccess {
-    bound_route_ids: HashSet<String>,
+    visible_models: VisibleModels,
     injections: EffectiveInjections,
 }
 
 impl ModelCatalogAccess {
-    /// 没有绑定任何 Route 的 Key 可使用全部 Route，与 `/v1/models` 一致。
     pub(crate) fn allows(&self, route_id: &str) -> bool {
-        self.bound_route_ids.is_empty() || self.bound_route_ids.contains(route_id)
+        self.visible_models.allows(route_id)
     }
 
     pub(crate) fn media_understanding(&self) -> bool {
@@ -138,14 +152,21 @@ impl<'a> Security<'a> {
         })
     }
 
-    pub(crate) async fn visible_model_ids(
+    pub(crate) async fn visible_models(
         &self,
         credential: &ClientCredential,
-    ) -> Result<Vec<String>, GatewayError> {
+    ) -> Result<VisibleModels, GatewayError> {
         let (auth, key) = self.authenticated_key(credential).await?;
-        auth.list_bound_model_ids(&key.id)
+        if key.allow_all_models {
+            return Ok(VisibleModels::All);
+        }
+        let bound_route_ids = auth
+            .list_bound_model_ids(&key.id)
             .await
-            .map_err(auth_storage_error)
+            .map_err(auth_storage_error)?
+            .into_iter()
+            .collect();
+        Ok(VisibleModels::Restricted(bound_route_ids))
     }
 
     /// 一次 Key 查询同时给出模型可见范围与透明注入授权，供客户端模型目录使用。
@@ -154,14 +175,19 @@ impl<'a> Security<'a> {
         credential: &ClientCredential,
     ) -> Result<ModelCatalogAccess, GatewayError> {
         let (auth, key) = self.authenticated_key(credential).await?;
-        let bound_route_ids = auth
-            .list_bound_model_ids(&key.id)
-            .await
-            .map_err(auth_storage_error)?
-            .into_iter()
-            .collect();
+        let visible_models = if key.allow_all_models {
+            VisibleModels::All
+        } else {
+            VisibleModels::Restricted(
+                auth.list_bound_model_ids(&key.id)
+                    .await
+                    .map_err(auth_storage_error)?
+                    .into_iter()
+                    .collect(),
+            )
+        };
         Ok(ModelCatalogAccess {
-            bound_route_ids,
+            visible_models,
             injections: EffectiveInjections {
                 enabled: key.transparent_injection_enabled,
                 selections: key.transparent_injections,
@@ -481,6 +507,7 @@ mod tests {
                     transparent_injections: super::TransparentInjectionSet::from_items([
                         super::TransparentInjection::WebSearch,
                     ]),
+                    allow_all_models: false,
                 }),
                 binding: true,
                 visible_model_ids: vec!["protected-model-id".into()],
@@ -517,7 +544,7 @@ mod tests {
             _api_key_id: &str,
             _model_id: &str,
         ) -> anyhow::Result<bool> {
-            Ok(self.visible_model_ids.is_empty() || self.binding)
+            Ok(self.key.as_ref().is_some_and(|key| key.allow_all_models) || self.binding)
         }
 
         async fn list_bound_model_ids(&self, _api_key_id: &str) -> anyhow::Result<Vec<String>> {
@@ -561,17 +588,38 @@ mod tests {
         let valid = TestStore::valid();
         assert_eq!(
             Security::new(Some(&valid))
-                .visible_model_ids(&credential)
+                .visible_models(&credential)
                 .await
                 .expect("valid key visibility"),
-            ["protected-model-id"]
+            super::VisibleModels::Restricted(["protected-model-id".into()].into_iter().collect())
+        );
+
+        let mut restricted_empty = TestStore::valid();
+        restricted_empty.visible_model_ids.clear();
+        assert_eq!(
+            Security::new(Some(&restricted_empty))
+                .visible_models(&credential)
+                .await
+                .expect("restricted empty visibility"),
+            super::VisibleModels::Restricted(Default::default())
+        );
+
+        let mut allow_all = TestStore::valid();
+        allow_all.key.as_mut().expect("test key").allow_all_models = true;
+        allow_all.visible_model_ids.clear();
+        assert_eq!(
+            Security::new(Some(&allow_all))
+                .visible_models(&credential)
+                .await
+                .expect("unrestricted visibility"),
+            super::VisibleModels::All
         );
 
         let mut invalid = TestStore::valid();
         invalid.key = None;
         assert!(matches!(
             Security::new(Some(&invalid))
-                .visible_model_ids(&credential)
+                .visible_models(&credential)
                 .await,
             Err(GatewayError::Unauthorized {
                 reason: AuthFailure::Invalid
@@ -582,7 +630,7 @@ mod tests {
         disabled.key.as_mut().expect("test key").is_enabled = false;
         assert!(matches!(
             Security::new(Some(&disabled))
-                .visible_model_ids(&credential)
+                .visible_models(&credential)
                 .await,
             Err(GatewayError::Forbidden { .. })
         ));
@@ -590,7 +638,7 @@ mod tests {
         let expired = TestStore::expired();
         assert!(matches!(
             Security::new(Some(&expired))
-                .visible_model_ids(&credential)
+                .visible_models(&credential)
                 .await,
             Err(GatewayError::Unauthorized {
                 reason: AuthFailure::Expired
@@ -599,7 +647,7 @@ mod tests {
 
         assert!(matches!(
             Security::new(Some(&valid))
-                .visible_model_ids(&ClientCredential { secret: None })
+                .visible_models(&ClientCredential { secret: None })
                 .await,
             Err(GatewayError::Unauthorized {
                 reason: AuthFailure::Missing
@@ -607,7 +655,7 @@ mod tests {
         ));
         assert!(
             Security::new(None)
-                .visible_model_ids(&credential)
+                .visible_models(&credential)
                 .await
                 .is_err()
         );
@@ -616,7 +664,7 @@ mod tests {
         lookup_unavailable.fail_lookup = true;
         assert!(
             Security::new(Some(&lookup_unavailable))
-                .visible_model_ids(&credential)
+                .visible_models(&credential)
                 .await
                 .is_err()
         );
@@ -624,7 +672,7 @@ mod tests {
         visibility_unavailable.fail_visibility = true;
         assert!(
             Security::new(Some(&visibility_unavailable))
-                .visible_model_ids(&credential)
+                .visible_models(&credential)
                 .await
                 .is_err()
         );
@@ -685,16 +733,29 @@ mod tests {
     #[tokio::test]
     async fn principal_model_authorization_allows_every_model_when_unrestricted() {
         let mut unrestricted = TestStore::valid();
+        unrestricted.key.as_mut().expect("test key").allow_all_models = true;
         unrestricted.binding = false;
         unrestricted.visible_model_ids.clear();
 
         let grant = Security::new(Some(&unrestricted))
             .authorize_principal_model(&Principal::new("key-id"), &protected_model())
             .await
-            .expect("an empty model scope authorizes every model");
+            .expect("allow_all_models authorizes every model");
 
         assert_eq!(grant.api_key_id.as_deref(), Some("key-id"));
         assert_eq!(grant.api_key_name.as_deref(), Some("Test key"));
+
+        let mut empty_restricted = TestStore::valid();
+        empty_restricted.binding = false;
+        empty_restricted.visible_model_ids.clear();
+        assert!(matches!(
+            Security::new(Some(&empty_restricted))
+                .authorize_principal_model(&Principal::new("key-id"), &protected_model())
+                .await,
+            Err(GatewayError::Forbidden {
+                reason: AccessDenial::ModelNotAllowed
+            })
+        ));
     }
 
     #[test]

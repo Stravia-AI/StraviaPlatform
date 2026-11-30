@@ -403,6 +403,7 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
             mcp_access_enabled: false,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![route.id.into()],
             spend_limit: None,
         })
@@ -732,6 +733,7 @@ async fn anthropic_native_web_search_cross_protocol_openai_upstream_non_stream()
             mcp_access_enabled: false,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![route_id],
             spend_limit: None,
         })

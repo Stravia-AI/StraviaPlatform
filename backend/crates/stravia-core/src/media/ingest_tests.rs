@@ -924,6 +924,7 @@ async fn public_model_input_snapshots_media_without_scanning_text() {
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![route.id.into()],
             spend_limit: None,
         })
@@ -1217,6 +1218,7 @@ async fn public_gemini_generated_media_is_reusable_without_inline_history() {
                 mcp_access_enabled: true,
                 transparent_injection_enabled: false,
                 transparent_injections: Default::default(),
+                allow_all_models: None,
                 model_ids: vec![route.id.clone().into()],
                 spend_limit: None,
             })

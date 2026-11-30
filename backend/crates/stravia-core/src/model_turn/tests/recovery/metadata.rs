@@ -156,6 +156,7 @@ async fn continuation_recovery_discards_failed_operation_metadata() {
             mcp_access_enabled: true,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: vec![model.id.into()],
             spend_limit: None,
         })

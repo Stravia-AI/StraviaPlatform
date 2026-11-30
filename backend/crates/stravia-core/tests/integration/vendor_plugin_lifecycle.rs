@@ -338,6 +338,7 @@ async fn api_key(gateway: &Gateway, routes: &[&str]) -> anyhow::Result<String> {
             mcp_access_enabled: false,
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
+            allow_all_models: None,
             model_ids: routes.iter().map(|route| (*route).into()).collect(),
             spend_limit: None,
         })

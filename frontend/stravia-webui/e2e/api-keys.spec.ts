@@ -22,6 +22,7 @@ test('API Key editor preserves disabled transparent injection selections', async
     expires_at: null,
     created_at: '2026-08-17T00:00:00Z',
     updated_at: '2026-08-17T00:00:00Z',
+    allow_all_models: true,
     model_ids: [],
   }
 
@@ -152,6 +153,7 @@ test('API Key editor saves injection selections in canonical order', async ({ pa
     expires_at: null,
     created_at: '2026-08-17T00:00:00Z',
     updated_at: '2026-08-17T00:00:00Z',
+    allow_all_models: true,
     model_ids: [],
   }
 
@@ -293,6 +295,7 @@ test('API Key editor groups and filters allowed model selections', async ({ page
   const secondModelId = 'd414f418-547e-4269-b917-fec9a10c39bb'
   const modelName = 'gpt-5.6-sol'
   const secondModelName = 'gpt-5.6-luna'
+  let allowAllModelsState = true
   let modelIds: string[] = []
   let rpmLimit: number | null = null
   const apiKey = {
@@ -336,13 +339,22 @@ test('API Key editor groups and filters allowed model selections', async ({ page
     })
   })
   await page.route('**/api/v1/api-keys', async (route) => {
-    await route.fulfill({ json: { data: [{ ...apiKey, rpm_limit: rpmLimit, model_ids: modelIds }] } })
+    await route.fulfill({
+      json: {
+        data: [{ ...apiKey, rpm_limit: rpmLimit, allow_all_models: allowAllModelsState, model_ids: modelIds }],
+      },
+    })
   })
   await page.route('**/api/v1/api-keys/key-test', async (route) => {
     const input = route.request().postDataJSON()
+    allowAllModelsState = input.allow_all_models
     modelIds = input.model_ids
     rpmLimit = input.rpm_limit
-    await route.fulfill({ json: { data: { ...apiKey, rpm_limit: rpmLimit, model_ids: modelIds } } })
+    await route.fulfill({
+      json: {
+        data: { ...apiKey, rpm_limit: rpmLimit, allow_all_models: allowAllModelsState, model_ids: modelIds },
+      },
+    })
   })
 
   await page.goto('/api-keys')
@@ -402,7 +414,138 @@ test('API Key editor groups and filters allowed model selections', async ({ page
   await expect(reopenedAllowAllModels).toBeChecked()
   await expect(page.locator('#api-key-model-picker')).toHaveCount(0)
   await page.getByRole('button', { name: 'Save API Key' }).click()
-  await expect.poll(() => modelIds).toEqual([])
+  await expect.poll(() => ({ allowAllModelsState, modelIds })).toEqual({ allowAllModelsState: true, modelIds: [] })
+})
+
+test('New API Key starts with zero models checked when Allow all models is turned off, and zero models can be saved', async ({
+  page,
+}) => {
+  const modelId = '4d93a8ac-0d1f-4891-8780-55c2f566c084'
+  const secondModelId = 'd414f418-547e-4269-b917-fec9a10c39bb'
+  let storedKeys: Record<string, unknown>[] = [
+    {
+      id: 'key-single',
+      key: 'sk-single-secret',
+      name: 'Single model key',
+      rpm_limit: null,
+      is_enabled: true,
+      mcp_access_enabled: false,
+      transparent_injection_enabled: false,
+      transparent_injections: [],
+      expires_at: null,
+      created_at: '2026-08-17T00:00:00Z',
+      updated_at: '2026-08-17T00:00:00Z',
+      allow_all_models: false,
+      model_ids: [modelId],
+    },
+  ]
+  let createdInput: Record<string, unknown> | undefined
+  let updatedInput: Record<string, unknown> | undefined
+
+  await page.route('**/api/v1/models', async (route) => {
+    await route.fulfill({
+      json: {
+        data: [
+          {
+            id: modelId,
+            model_id: 'gpt-5.6-sol',
+            display_name: 'GPT 5.6 Sol',
+            balance: 'weighted',
+            is_enabled: true,
+            created_at: '2026-08-17T00:00:00Z',
+            targets: [],
+          },
+          {
+            id: secondModelId,
+            model_id: 'gpt-5.6-luna',
+            display_name: null,
+            balance: 'priority',
+            is_enabled: true,
+            created_at: '2026-08-17T00:00:00Z',
+            targets: [],
+          },
+        ],
+      },
+    })
+  })
+  await page.route('**/api/v1/api-keys', async (route) => {
+    if (route.request().method() === 'POST') {
+      createdInput = route.request().postDataJSON()
+      const created = {
+        id: 'key-new-zero',
+        key: 'sk-new-zero-secret',
+        name: createdInput?.name,
+        rpm_limit: null,
+        is_enabled: true,
+        mcp_access_enabled: Boolean(createdInput?.mcp_access_enabled),
+        transparent_injection_enabled: Boolean(createdInput?.transparent_injection_enabled),
+        transparent_injections: createdInput?.transparent_injections ?? [],
+        expires_at: null,
+        created_at: '2026-08-17T00:00:00Z',
+        updated_at: '2026-08-17T00:00:00Z',
+        allow_all_models: Boolean(createdInput?.allow_all_models),
+        model_ids: (createdInput?.model_ids as string[]) ?? [],
+      }
+      storedKeys = [created, ...storedKeys]
+      await route.fulfill({ json: { data: created } })
+      return
+    }
+    await route.fulfill({ json: { data: storedKeys } })
+  })
+  await page.route('**/api/v1/api-keys/key-single', async (route) => {
+    updatedInput = route.request().postDataJSON()
+    storedKeys = storedKeys.map((item) => (item.id === 'key-single' ? { ...item, ...updatedInput } : item))
+    await route.fulfill({ json: { data: storedKeys.find((item) => item.id === 'key-single') } })
+  })
+
+  await page.goto('/api-keys')
+  await page.getByRole('button', { name: 'Create API Key' }).click()
+  const editor = page.locator('[data-slot="sheet-content"]')
+  await expect(editor.getByRole('heading', { name: 'Create API Key' })).toBeVisible()
+  await editor.getByLabel('Name', { exact: true }).fill('MCP only')
+  const allowAllModels = editor.getByRole('switch', { name: 'Allow all models' })
+  await expect(allowAllModels).toBeChecked()
+  await allowAllModels.click()
+  await expect(allowAllModels).not.toBeChecked()
+
+  const modelPicker = editor.locator('#api-key-model-picker')
+  await expect(modelPicker).toContainText('Allowed: 0')
+  await modelPicker.click()
+  const modelMenu = page.locator('[data-slot="popover-content"]')
+  await expect(modelMenu.getByRole('group', { name: 'Allowed models' })).toHaveCount(0)
+  await expect(modelMenu.getByRole('group', { name: 'Not allowed' })).toBeVisible()
+  await page.keyboard.press('Escape')
+
+  await editor.getByRole('button', { name: 'Save API Key' }).click()
+  await expect.poll(() => createdInput).toMatchObject({
+    name: 'MCP only',
+    allow_all_models: false,
+    model_ids: [],
+  })
+  await editor.getByRole('button', { name: 'Done' }).click()
+  await expect(editor).toBeHidden()
+
+  // Reopen the newly created 0-model key and verify it remains restricted with 0 allowed models.
+  await page.getByRole('row').filter({ hasText: 'MCP only' }).getByRole('cell').first().click()
+  await expect(editor.getByRole('switch', { name: 'Allow all models' })).not.toBeChecked()
+  await expect(editor.locator('#api-key-model-picker')).toContainText('Allowed: 0')
+  await editor.getByRole('button', { name: 'Cancel' }).click()
+  await expect(editor).toBeHidden()
+
+  // Existing restricted key with 1 model can uncheck that last model down to 0 and save.
+  await page.getByRole('row').filter({ hasText: 'Single model key' }).getByRole('cell').first().click()
+  await expect(editor.getByRole('switch', { name: 'Allow all models' })).not.toBeChecked()
+  await expect(editor.locator('#api-key-model-picker')).toContainText('Allowed: 1')
+  await editor.locator('#api-key-model-picker').click()
+  const singleMenu = page.locator('[data-slot="popover-content"]')
+  await singleMenu.getByText('GPT 5.6 Sol', { exact: true }).click()
+  await expect(editor.locator('#api-key-model-picker')).toContainText('Allowed: 0')
+  await page.keyboard.press('Escape')
+  await editor.getByRole('button', { name: 'Save API Key' }).click()
+  await expect.poll(() => updatedInput).toMatchObject({
+    allow_all_models: false,
+    model_ids: [],
+  })
 })
 
 test('API Key direct page titles itself with the key name, falls back to its ID, and keeps recovery when missing', async ({
@@ -421,6 +564,7 @@ test('API Key direct page titles itself with the key name, falls back to its ID,
     expires_at: null,
     created_at: '2026-08-17T00:00:00Z',
     updated_at: '2026-08-17T00:00:00Z',
+    allow_all_models: true,
     model_ids: [],
   }
   const unnamedKey = { ...apiKey, id: 'key-unnamed', key: 'sk-unnamed', name: '' }
@@ -453,6 +597,7 @@ const advancedKey = {
   expires_at: null,
   created_at: '2026-08-17T00:00:00Z',
   updated_at: '2026-08-17T00:00:00Z',
+  allow_all_models: true,
   model_ids: [],
 }
 

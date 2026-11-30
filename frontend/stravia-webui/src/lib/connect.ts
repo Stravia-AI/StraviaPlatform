@@ -100,8 +100,11 @@ export function defineClientModel(model: Route): ClientModelDefinition {
   }
 }
 
-export function apiKeyAllowsModel(modelIds: readonly string[], modelId: string): boolean {
-  return modelIds.length === 0 || modelIds.includes(modelId)
+export function apiKeyAllowsModel(
+  key: Pick<ApiKey, 'allow_all_models' | 'model_ids'>,
+  modelId: string,
+): boolean {
+  return key.allow_all_models || key.model_ids.includes(modelId)
 }
 
 export function apiKeyExpiryTime(expiresAt: ApiKey['expires_at']): number {
@@ -125,7 +128,7 @@ export function eligibleConnectKeys(keys: readonly ApiKey[], models: readonly Ro
   const now = Date.now()
   return keys.filter((key) => {
     if (apiKeyReadOnlyReason(key, now)) return false
-    return models.some((model) => model.is_enabled && apiKeyAllowsModel(key.model_ids, model.id))
+    return models.some((model) => model.is_enabled && apiKeyAllowsModel(key, model.id))
   })
 }
 
