@@ -1,0 +1,37 @@
+#![forbid(unsafe_code)]
+
+//! Pure transport-neutral wire protocol, DTOs, framing, and error contracts
+//! shared between Stravia Platform and StraviaWorker.
+
+pub mod constants;
+pub mod error;
+pub mod ids;
+pub mod secret;
+pub mod state;
+pub mod version;
+
+// Ticket 02 modules anchor (enrollment, entitlement, snapshot)
+// Ticket 03 modules anchor (stream, transfer)
+// Ticket 04 modules anchor (component, extension, task)
+// Ticket 05 modules anchor (model_download, model_ops)
+// Ticket 06 modules anchor (control, envelope)
+
+pub use constants::*;
+pub use error::{HelloRejectCode, TaskCancelReason, TaskError, TaskErrorCategory, TaskErrorCode};
+pub use ids::{
+    ComponentId, DeviceId, ExtSessionId, InstanceId, JobId, PlatformProcessId, RequestId,
+    RuntimeId, StreamId, TaskId, UploadReceipt, WorkerEngineId, WorkerId, WorkerModelId,
+};
+pub use secret::{REDACTED_PLACEHOLDER, RedactedSecret};
+pub use state::{
+    DeploymentMode, OffloadPolicy, WorkerAdminState, WorkerCapability, WorkerConnectionState,
+};
+pub use version::{
+    NegotiatedProtocol, ProtocolNegotiationError, ProtocolVersion, negotiate_protocol,
+};
+
+// Ticket 02 re-exports anchor
+// Ticket 03 re-exports anchor
+// Ticket 04 re-exports anchor
+// Ticket 05 re-exports anchor
+// Ticket 06 re-exports anchor
