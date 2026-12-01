@@ -82,7 +82,7 @@ docker run --rm \
 ### 服务端二进制与 Nix / NixOS
 
 - **发布压缩包：** 从 [Releases](https://github.com/Stravia-AI/StraviaPlatform/releases) 下载 Linux 或 Windows 服务端压缩包，并对照 `SHA256SUMS` 校验。
-- **Nix / NixOS（仅 Linux Server）：** 运行 `nix build .#stravia-server` 构建，或导入 `nixosModules.default` 并启用 `services.stravia`（预装全部官方 Wasm 插件）。详见 [Nix 部署说明](docs/design/architecture.md#nix-server-与-nixos-服务)。
+- **Nix / NixOS（仅 Linux Server）：** 运行 `nix build .#stravia-server` 获取（`x86_64-linux` 正式版通过 Cachix `stravia-platform` 提供预构建缓存，`aarch64-linux` 暂从源码构建），或导入 `nixosModules.default` 并启用 `services.stravia`（预装全部官方 Wasm 插件）。详见 [Nix 部署说明](docs/design/architecture.md#nix-server-与-nixos-服务)。
 
 ### 首次启动（四步上手）
 

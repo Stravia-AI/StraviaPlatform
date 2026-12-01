@@ -6,6 +6,8 @@
 #   (rcodesign + DMG tools), Wasm (wasm32-wasip2), and cargo-nextest.
 # - `arm64-desktop`: shares the compiled toolchain base with arm64 multiarch
 #   GTK/WebKit2GTK sysroot for cross-compiling & bundling Linux aarch64 AppImages.
+# - `nix`: standalone Ubuntu 24.04 + Node.js 24 + single-user Nix + Cachix image
+#   for Nix flake validation and x86_64-linux NixOS binary cache builds.
 
 FROM ubuntu:24.04 AS base
 
@@ -164,3 +166,61 @@ RUN set -eux; \
         --xwin-version "${XWIN_VERSION}" \
         --xwin-arch x86_64,aarch64; \
     fi
+
+# Standalone Linux x64 Nix + Cachix image for Nix flake checks and x86_64-linux binary cache builds.
+# Keeps Nix isolated from `base`/`x64` while keeping Node.js 24 and zstd for Forgejo Actions steps.
+FROM ubuntu:24.04 AS nix
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG NODE_VERSION=24.14.0
+ARG NIXPKGS_REV=8edc0c72e3a38faf5434e40d1f19431125fe4b30
+ARG APT_MIRROR=""
+ARG NODE_MIRROR=""
+
+ENV USER=root \
+    HOME=/root \
+    NIX_REMOTE="" \
+    NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    PATH=/nix/var/nix/profiles/default/bin:/root/.nix-profile/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN set -eux; \
+    amd64_uri="${APT_MIRROR:-http://archive.ubuntu.com/ubuntu/}"; \
+    printf '%s\n' \
+      'Types: deb' \
+      "URIs: ${amd64_uri}" \
+      'Suites: noble noble-updates noble-security' \
+      'Components: main universe restricted multiverse' \
+      'Architectures: amd64' \
+      'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+      > /etc/apt/sources.list.d/ubuntu.sources; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      ca-certificates curl git xz-utils zstd bzip2 tar; \
+    rm -rf /var/lib/apt/lists/*; \
+    git config --system --add safe.directory '*'
+
+RUN set -eux; \
+    node_base="${NODE_MIRROR:-https://nodejs.org/dist}"; \
+    curl -fsSL "${node_base%/}/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
+      | tar -xJ --strip-components=1 -C /usr/local; \
+    node -v
+
+# Single-user Nix with sandbox/syscall-filter disabled for unprivileged Docker Forgejo runners.
+# `nix/package.nix` uses fixed-output offline sources so store paths match sandboxed builds.
+RUN set -eux; \
+    mkdir -p /etc/nix; \
+    printf '%s\n' \
+      'experimental-features = nix-command flakes' \
+      'accept-flake-config = false' \
+      'sandbox = false' \
+      'filter-syscalls = false' \
+      'extra-substituters = https://stravia-platform.cachix.org https://nix-community.cachix.org' \
+      'extra-trusted-public-keys = stravia-platform.cachix.org-1:hL3Z7P4yIu42OshQ0TzlLRj23+lhujpq8l4gIH4C144= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=' \
+      > /etc/nix/nix.conf; \
+    curl -fsSL https://nixos.org/nix/install | sh -s -- --no-daemon --yes; \
+    nix profile add --profile /nix/var/nix/profiles/default "github:NixOS/nixpkgs/${NIXPKGS_REV}#cachix"; \
+    nix-collect-garbage -d; \
+    nix --version; \
+    cachix --version
+
+WORKDIR /workspace

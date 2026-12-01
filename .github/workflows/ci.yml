@@ -53,6 +53,7 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       web: ${{ steps.filter.outputs.web }}
+      nix: ${{ steps.filter.outputs.nix }}
       ci_scripts: ${{ steps.filter.outputs.ci_scripts }}
       full: ${{ steps.filter.outputs.full }}
       windows_kvm_runner: ${{ steps.filter.outputs.windows_kvm_runner }}
@@ -94,6 +95,7 @@ jobs:
             {
               echo "rust=false"
               echo "web=false"
+              echo "nix=false"
               echo "ci_scripts=false"
               echo "full=false"
               echo "windows_kvm_runner=ubuntu-latest"
@@ -114,6 +116,7 @@ jobs:
             {
               echo "rust=true"
               echo "web=true"
+              echo "nix=true"
               echo "ci_scripts=true"
               echo "full=true"
               echo "windows_kvm_runner=${windows_kvm_runner}"
@@ -131,26 +134,40 @@ jobs:
 
           rust="false"
           web="false"
+          nix="false"
           ci_scripts="false"
           while IFS= read -r f; do
             [[ -z "$f" ]] && continue
             case "$f" in
-              backend/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|patches/*|tests/e2e/*|tests/common/*|Taskfile.yml|Dockerfile)
+              flake.nix|flake.lock|nix/*)
+                nix="true"
+                ;;
+              Cargo.toml|Cargo.lock|rust-toolchain.toml|patches/*)
+                rust="true"
+                nix="true"
+                ;;
+              backend/*|tests/e2e/*|tests/common/*|Taskfile.yml|Dockerfile)
                 rust="true"
                 ;;
-              frontend/*|package.json|bun.lock)
+              package.json|bun.lock)
+                web="true"
+                nix="true"
+                ;;
+              frontend/*)
                 web="true"
                 ;;
               .github/scripts/*|.github/workflows/*|.github/cmake/*|.github/docker/*)
                 ci_scripts="true"
                 rust="true"
                 web="true"
+                nix="true"
                 ;;
               docs/*|*.md|LICENSE*)
                 ;;
               *)
                 rust="true"
                 web="true"
+                nix="true"
                 ;;
             esac
           done <<< "$changed"
@@ -166,6 +183,7 @@ jobs:
           {
             echo "rust=${rust}"
             echo "web=${web}"
+            echo "nix=${nix}"
             echo "ci_scripts=${ci_scripts}"
             echo "full=false"
             echo "windows_kvm_runner=${windows_kvm_runner}"
@@ -1767,3 +1785,31 @@ jobs:
         with:
           path: ~/.cache/sccache
           key: sccache-macos-${{ matrix.suffix }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}
+
+  # Lightweight Nix flake & lockfile guard so dependency/patch changes do not break releases.
+  nix-check:
+    name: Nix flake eval & bun.nix lock check
+    needs: changes
+    if: needs.changes.outputs.nix == 'true' || needs.changes.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:nix
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Evaluate Nix derivations and verify bun.nix consistency
+        shell: bash
+        run: |
+          set -euo pipefail
+          nix eval --no-warn-dirty --raw .#packages.x86_64-linux.stravia-server.drvPath
+          printf '\n'
+          nix eval --no-warn-dirty --raw .#packages.aarch64-linux.stravia-server.drvPath
+          printf '\n'
+          nix eval --no-warn-dirty --raw .#checks.x86_64-linux.service.drvPath
+          printf '\n'
+          nix build --no-warn-dirty --no-link .#checks.x86_64-linux.bun-lock

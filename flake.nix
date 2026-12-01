@@ -1,6 +1,13 @@
 {
   description = "Stravia Server and NixOS service";
 
+  nixConfig = {
+    extra-substituters = [ "https://stravia-platform.cachix.org" ];
+    extra-trusted-public-keys = [
+      "stravia-platform.cachix.org-1:hL3Z7P4yIu42OshQ0TzlLRj23+lhujpq8l4gIH4C144="
+    ];
+  };
+
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/8edc0c72e3a38faf5434e40d1f19431125fe4b30";
     crane.url = "github:ipetkov/crane/692f7e9ef2ece8125b466f66f2af532b3edaed0d";
