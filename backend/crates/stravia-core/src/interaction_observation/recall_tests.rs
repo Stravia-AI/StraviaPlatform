@@ -273,6 +273,7 @@ async fn events_contract(fixture: &Fixture) -> anyhow::Result<()> {
         status: "completed".into(),
         duration_ms: 5,
         content: Some(json!({"found":true})),
+        diagnostics: None,
     });
     run.record(RunEvent::ClientToolResult {
         tool_id: "client".into(),

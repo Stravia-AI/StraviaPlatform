@@ -9,6 +9,7 @@ use sqlx::{Pool, Postgres, types::Json};
 
 const SEARCH_IDS_KEY: &str = "web_access_search_provider_ids";
 const FETCH_IDS_KEY: &str = "web_access_fetch_provider_ids";
+const FETCH_PROXY_MODE_KEY: &str = "web_access_fetch_proxy_mode";
 const SELECT_WEB_PROVIDER: &str = "SELECT id, name, kind, api_key, proxy_mode, config_json, last_test_success, to_char(last_test_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS last_test_at, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at FROM web_providers";
 
 #[derive(Clone)]
@@ -163,10 +164,11 @@ impl WebProviderStore for PostgresWebProviderStore {
     }
     async fn load_settings(&self) -> anyhow::Result<WebAccessSettings> {
         let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT name, value FROM settings WHERE name IN ($1, $2)",
+            "SELECT name, value FROM settings WHERE name IN ($1, $2, $3)",
         )
         .bind(SEARCH_IDS_KEY)
         .bind(FETCH_IDS_KEY)
+        .bind(FETCH_PROXY_MODE_KEY)
         .fetch_all(&self.pool)
         .await?;
         let values = rows
@@ -175,6 +177,7 @@ impl WebProviderStore for PostgresWebProviderStore {
         Ok(WebAccessSettings {
             search_provider_ids: parse_ids(values.get(SEARCH_IDS_KEY)),
             fetch_provider_ids: parse_ids(values.get(FETCH_IDS_KEY)),
+            fetch_proxy_mode: parse_proxy_mode(values.get(FETCH_PROXY_MODE_KEY)),
         })
     }
 
@@ -187,10 +190,11 @@ impl WebProviderStore for PostgresWebProviderStore {
             .execute(&mut *tx)
             .await?;
         let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT name, value FROM settings WHERE name IN ($1, $2)",
+            "SELECT name, value FROM settings WHERE name IN ($1, $2, $3)",
         )
         .bind(SEARCH_IDS_KEY)
         .bind(FETCH_IDS_KEY)
+        .bind(FETCH_PROXY_MODE_KEY)
         .fetch_all(&mut *tx)
         .await?;
         let web_providers = sqlx::query_as::<_, WebProvider>(sqlx::AssertSqlSafe(format!(
@@ -213,6 +217,7 @@ impl WebProviderStore for PostgresWebProviderStore {
         let settings = WebAccessSettings {
             search_provider_ids: parse_ids(values.get(SEARCH_IDS_KEY)),
             fetch_provider_ids: parse_ids(values.get(FETCH_IDS_KEY)),
+            fetch_proxy_mode: parse_proxy_mode(values.get(FETCH_PROXY_MODE_KEY)),
         };
         Ok(WebAccessRuntimeConfig {
             settings,
@@ -222,6 +227,10 @@ impl WebProviderStore for PostgresWebProviderStore {
     }
 
     async fn save_settings(&self, settings: &WebAccessSettings) -> anyhow::Result<()> {
+        let fetch_proxy_mode =
+            crate::outbound_proxy::ProxySelection::parse(&settings.fetch_proxy_mode)?
+                .as_str()
+                .to_owned();
         let mut tx = self.pool.begin().await?;
         let providers = sqlx::query_as::<_, WebProvider>(sqlx::AssertSqlSafe(format!(
             "{SELECT_WEB_PROVIDER} FOR UPDATE"
@@ -238,6 +247,7 @@ impl WebProviderStore for PostgresWebProviderStore {
                 FETCH_IDS_KEY,
                 serde_json::to_string(&settings.fetch_provider_ids)?,
             ),
+            (FETCH_PROXY_MODE_KEY, fetch_proxy_mode),
         ] {
             sqlx::query(
                 "INSERT INTO settings (name, value) VALUES ($1, $2) ON CONFLICT(name) DO UPDATE SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP",
@@ -256,4 +266,13 @@ fn parse_ids(value: Option<&String>) -> Vec<String> {
     value
         .and_then(|value| serde_json::from_str::<Vec<String>>(value).ok())
         .unwrap_or_default()
+}
+
+fn parse_proxy_mode(value: Option<&String>) -> String {
+    value
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(crate::outbound_proxy::default_proxy_mode)
 }

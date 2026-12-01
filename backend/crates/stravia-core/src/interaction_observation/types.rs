@@ -584,6 +584,24 @@ pub(crate) enum CompactionPhase {
     Failed,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct PlatformToolDiagnostics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transferred_bytes: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum RunEvent {
@@ -695,6 +713,8 @@ pub(crate) enum RunEvent {
         duration_ms: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnostics: Option<PlatformToolDiagnostics>,
     },
     ClientToolHandoff {
         tool_id: String,

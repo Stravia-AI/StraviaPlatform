@@ -375,6 +375,16 @@ fn failure_bytes(value: &FailureDiagnostic) -> usize {
         + optional_len(&value.upstream_code)
 }
 
+fn diagnostics_bytes(value: &super::PlatformToolDiagnostics) -> usize {
+    optional_len(&value.execution_location)
+        + optional_len(&value.worker_id)
+        + optional_len(&value.web_provider_id)
+        + optional_len(&value.fetch_stage)
+        + optional_len(&value.fallback_reason)
+        + std::mem::size_of_val(&value.attempts)
+        + std::mem::size_of_val(&value.transferred_bytes)
+}
+
 fn event_bytes(event: &RunEvent) -> usize {
     use RunEvent::*;
     let payload = match event {
@@ -494,12 +504,14 @@ fn event_bytes(event: &RunEvent) -> usize {
             tool_id,
             status,
             content,
+            diagnostics,
             ..
         } => {
             model_turn_id.len()
                 + tool_id.len()
                 + status.len()
                 + content.as_ref().map_or(0, json_bytes)
+                + diagnostics.as_ref().map_or(0, diagnostics_bytes)
         }
         ClientToolHandoff {
             tool_id,

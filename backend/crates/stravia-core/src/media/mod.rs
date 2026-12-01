@@ -155,6 +155,23 @@ impl MediaHost for GatewayHost {
                 injections.contains(crate::db::models::TransparentInjection::MediaUnderstanding)
             })
     }
+    async fn fetch_public_file(
+        &self,
+        url: &str,
+        cancellation: &stravia_runtime_contract::CancellationToken,
+    ) -> Result<(String, Bytes), stravia_media::ingest::MediaBridgeError> {
+        let resolver = self
+            .0
+            .web_access()
+            .resolve_fetch_proxy()
+            .await
+            .map_err(|message| stravia_media::ingest::MediaBridgeError {
+                code: "proxy_unavailable".into(),
+                message,
+            })?;
+        crate::media::ingest::fetch_public_file_with_proxy(url, cancellation, resolver.as_ref())
+            .await
+    }
 }
 
 pub(crate) async fn route_metadata(

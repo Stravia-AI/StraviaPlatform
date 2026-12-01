@@ -269,6 +269,29 @@ export interface ObservationChange {
   error_source?: FailureDiagnostic['source']
 }
 
+export type ToolExecutionLocation = 'platform_local' | 'worker_offloaded' | 'fallback_to_platform'
+
+export type WebFetchStage = 'stage1_builtin_http' | 'stage2_web_provider'
+
+export interface PlatformToolDiagnostics {
+  execution_location?: ToolExecutionLocation | (string & {}) | null
+  worker_id?: string | null
+  web_provider_id?: string | null
+  fetch_stage?: WebFetchStage | (string & {}) | null
+  fallback_reason?: string | null
+  attempts?: number | null
+  transferred_bytes?: number | null
+}
+
+export interface PlatformToolFinishedPayload {
+  model_turn_id: string
+  tool_id: string
+  status: string
+  duration_ms: number
+  content?: unknown
+  diagnostics?: PlatformToolDiagnostics | null
+}
+
 export interface TraceManifest {
   trace_id: string
   enabled: boolean

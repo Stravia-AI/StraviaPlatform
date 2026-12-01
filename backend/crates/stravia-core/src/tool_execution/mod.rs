@@ -67,11 +67,32 @@ async fn enter_handoff_test_barrier(
 tokio::task_local! {
     static EXECUTION_DEADLINE: Instant;
     static ACCEPTED_AT: tokio::time::Instant;
+    static DIAGNOSTICS_SLOT: Arc<Mutex<Option<crate::interaction_observation::PlatformToolDiagnostics>>>;
 }
 
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static QUERY_WAITING: Arc<Notify>;
+}
+
+pub(crate) fn record_platform_tool_diagnostics(
+    diagnostics: crate::interaction_observation::PlatformToolDiagnostics,
+) {
+    let _ = DIAGNOSTICS_SLOT.try_with(|slot| {
+        *slot.lock() = Some(diagnostics);
+    });
+}
+
+pub(crate) async fn capture_platform_tool_diagnostics<F: Future>(
+    work: F,
+) -> (
+    F::Output,
+    Option<crate::interaction_observation::PlatformToolDiagnostics>,
+) {
+    let slot = Arc::new(Mutex::new(None));
+    let output = DIAGNOSTICS_SLOT.scope(slot.clone(), work).await;
+    let diagnostics = slot.lock().take();
+    (output, diagnostics)
 }
 
 pub(crate) fn current_deadline() -> Option<Instant> {
@@ -129,6 +150,7 @@ impl ToolExecutionOutput {
 pub(crate) struct ToolDelivery {
     pub(crate) result: stravia_runtime_contract::hook::PlatformToolResult,
     pub(crate) system_cancelled: bool,
+    pub(crate) diagnostics: Option<crate::interaction_observation::PlatformToolDiagnostics>,
 }
 
 struct LiveExecution {
@@ -406,6 +428,7 @@ impl Gateway {
         let parallel_safe = tool.parallel_safe();
         let observer = observer.map(|observer| observer.for_public_execution());
         let root_request = crate::rpm::current_root_request();
+        let diagnostics_slot = DIAGNOSTICS_SLOT.try_with(Clone::clone).ok();
         self.lifecycle.spawn(crate::rpm::scope_root_request(root_request, async move {
             let mut claimed = false;
             let operation = async {
@@ -417,7 +440,18 @@ impl Gateway {
                         return Err(failure("Tool execution could not be claimed"));
                     }
                     claimed = true;
-                    tool.execute(arguments, context).await.map(ToolExecutionOutput::ordinary)
+                    match diagnostics_slot {
+                        Some(slot) => {
+                            DIAGNOSTICS_SLOT
+                                .scope(slot, tool.execute(arguments, context))
+                                .await
+                                .map(ToolExecutionOutput::ordinary)
+                        }
+                        None => tool
+                            .execute(arguments, context)
+                            .await
+                            .map(ToolExecutionOutput::ordinary),
+                    }
                 };
                 if parallel_safe {
                     let _permit = gateway.history_marker_execution_gate.read().await;

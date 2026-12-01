@@ -147,6 +147,7 @@ impl PlatformToolRegistry {
         let Some(tool) = self.tools.get(id) else {
             return crate::tool_execution::ToolDelivery {
                 system_cancelled: false,
+                diagnostics: None,
                 result: PlatformToolResult {
                     tool_id: id.clone(),
                     call_id,
@@ -158,18 +159,25 @@ impl PlatformToolRegistry {
             };
         };
         let mut system_cancelled = false;
-        let result = match std::panic::AssertUnwindSafe(async {
-            let delivery = gateway
-                .dispatch_platform_tool(Arc::clone(tool), arguments, context, source)
-                .await?;
-            let output = delivery.output;
-            let (content, content_kind) = blocks_to_value(output.content)?;
-            system_cancelled = delivery.system_cancelled;
-            Ok::<_, PlatformToolError>((content, content_kind, output.is_error, output.metadata))
-        })
-        .catch_unwind()
-        .await
-        {
+        let (exec_result, diagnostics) = crate::tool_execution::capture_platform_tool_diagnostics(
+            std::panic::AssertUnwindSafe(async {
+                let delivery = gateway
+                    .dispatch_platform_tool(Arc::clone(tool), arguments, context, source)
+                    .await?;
+                let output = delivery.output;
+                let (content, content_kind) = blocks_to_value(output.content)?;
+                system_cancelled = delivery.system_cancelled;
+                Ok::<_, PlatformToolError>((
+                    content,
+                    content_kind,
+                    output.is_error,
+                    output.metadata,
+                ))
+            })
+            .catch_unwind(),
+        )
+        .await;
+        let result = match exec_result {
             Ok(Ok((content, content_kind, is_error, metadata))) => PlatformToolResult {
                 tool_id: id.clone(),
                 call_id,
@@ -198,6 +206,7 @@ impl PlatformToolRegistry {
         crate::tool_execution::ToolDelivery {
             result,
             system_cancelled,
+            diagnostics,
         }
     }
 }

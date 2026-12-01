@@ -1128,10 +1128,24 @@ pub struct WebProviderView {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WebAccessSettings {
+    #[serde(default)]
     pub search_provider_ids: Vec<String>,
+    #[serde(default)]
     pub fetch_provider_ids: Vec<String>,
+    #[serde(default = "crate::outbound_proxy::default_proxy_mode")]
+    pub fetch_proxy_mode: String,
+}
+
+impl Default for WebAccessSettings {
+    fn default() -> Self {
+        Self {
+            search_provider_ids: Vec::new(),
+            fetch_provider_ids: Vec::new(),
+            fetch_proxy_mode: crate::outbound_proxy::default_proxy_mode(),
+        }
+    }
 }
 
 /// Long-term Stats Usage uses UTC quarter-hour buckets and half-open windows.

@@ -187,7 +187,7 @@ pub async fn snapshot_and_rewrite(
                         )
                     })?
             } else {
-                let (mime_type, bytes) = ingest_source(source, cancellation).await?;
+                let (mime_type, bytes) = ingest_source(gateway, source, cancellation).await?;
                 derivatives
                     .create_source(principal, &mime_type, bytes, Duration::from_secs(60 * 60))
                     .await
@@ -246,6 +246,7 @@ pub fn apply_bridge_instructions(request: &mut AiRequest) {
 }
 
 async fn ingest_source(
+    gateway: &crate::host::MediaRuntime,
     source: &MediaSource,
     cancellation: &CancellationToken,
 ) -> Result<(String, Bytes), MediaBridgeError> {
@@ -264,7 +265,7 @@ async fn ingest_source(
             }
             Ok((media_type.clone(), Bytes::from(bytes)))
         }
-        MediaSource::Url(value) => fetch_public_file(value, cancellation).await,
+        MediaSource::Url(value) => gateway.host.fetch_public_file(value, cancellation).await,
         MediaSource::FileId { .. } => Err(MediaBridgeError::new(
             "media_source_unsupported",
             "Provider file IDs cannot be used by the Media bridge",
@@ -288,7 +289,20 @@ pub async fn fetch_public_file(
     value: &str,
     cancellation: &CancellationToken,
 ) -> Result<(String, Bytes), MediaBridgeError> {
-    match fetch_public_read_resource(value, cancellation, false).await? {
+    fetch_public_file_with_proxy(
+        value,
+        cancellation,
+        &stravia_web_access::fetch::resource::DirectProxyResolver,
+    )
+    .await
+}
+
+pub async fn fetch_public_file_with_proxy(
+    value: &str,
+    cancellation: &CancellationToken,
+    proxy: &dyn stravia_web_access::fetch::resource::FetchProxyResolver,
+) -> Result<(String, Bytes), MediaBridgeError> {
+    match fetch_public_read_resource_with_proxy(value, cancellation, false, proxy).await? {
         PublicReadResource::File {
             content_type,
             bytes,
@@ -310,14 +324,30 @@ pub async fn fetch_public_read_resource(
     cancellation: &CancellationToken,
     stop_at_html: bool,
 ) -> Result<PublicReadResource, MediaBridgeError> {
+    fetch_public_read_resource_with_proxy(
+        value,
+        cancellation,
+        stop_at_html,
+        &stravia_web_access::fetch::resource::DirectProxyResolver,
+    )
+    .await
+}
+
+pub async fn fetch_public_read_resource_with_proxy(
+    value: &str,
+    cancellation: &CancellationToken,
+    stop_at_html: bool,
+    proxy: &dyn stravia_web_access::fetch::resource::FetchProxyResolver,
+) -> Result<PublicReadResource, MediaBridgeError> {
     let resource = tokio::select! {
         biased;
         _ = cancellation.cancelled() => {
             return Err(MediaBridgeError::new("cancelled", "Media snapshot cancelled"));
         }
-        resource = stravia_web_access::fetch::resource::fetch_read_resource(
+        resource = stravia_web_access::fetch::resource::fetch_read_resource_with_proxy(
             value,
             stop_at_html,
+            proxy,
         ) => resource.map_err(resource_error)?,
     };
     let stravia_web_access::fetch::resource::ReadResource {

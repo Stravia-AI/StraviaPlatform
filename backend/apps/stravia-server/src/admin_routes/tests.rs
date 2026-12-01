@@ -2109,6 +2109,7 @@ async fn web_provider_kinds_and_factory_availability_http_flow() -> anyhow::Resu
     let settings = stravia_core::db::models::WebAccessSettings {
         search_provider_ids: vec![worker_id.clone()],
         fetch_provider_ids: vec![worker_id],
+        ..Default::default()
     };
     let rejected = app
         .clone()
@@ -2140,6 +2141,86 @@ async fn web_provider_kinds_and_factory_availability_http_flow() -> anyhow::Resu
     let body: serde_json::Value =
         serde_json::from_slice(&to_bytes(persisted.into_body(), usize::MAX).await?)?;
     assert_eq!(body["data"], serde_json::to_value(&settings)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn web_access_settings_routes_validate_and_persist_fetch_proxy_mode() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .await?;
+    let app = create_unprotected_router(gateway);
+
+    let initial = app
+        .clone()
+        .oneshot(Request::get("/api/v1/web-access/settings").body(Body::empty())?)
+        .await?;
+    assert_eq!(initial.status(), StatusCode::OK);
+    let initial_body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(initial.into_body(), usize::MAX).await?)?;
+    assert_eq!(initial_body["data"]["fetch_proxy_mode"], "system");
+
+    let proxy_res = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/settings/outbound_proxy")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "value": serde_json::json!({
+                            "proxies": [{ "id": "p1", "name": "Edge", "url": "http://127.0.0.1:8888" }]
+                        }).to_string()
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(proxy_res.status(), StatusCode::OK);
+
+    let invalid = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/web-access/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "search_provider_ids": [],
+                        "fetch_provider_ids": [],
+                        "fetch_proxy_mode": "unknown-proxy"
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    let updated = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/web-access/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "search_provider_ids": [],
+                        "fetch_provider_ids": [],
+                        "fetch_proxy_mode": "p1"
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(updated.status(), StatusCode::OK);
+
+    let reloaded = app
+        .oneshot(Request::get("/api/v1/web-access/settings").body(Body::empty())?)
+        .await?;
+    assert_eq!(reloaded.status(), StatusCode::OK);
+    let reloaded_body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(reloaded.into_body(), usize::MAX).await?)?;
+    assert_eq!(reloaded_body["data"]["fetch_proxy_mode"], "p1");
     Ok(())
 }
 
