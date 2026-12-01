@@ -21,6 +21,8 @@ pub mod component;
 pub mod extension;
 pub mod task;
 // Ticket 05 modules anchor (model_download, model_ops)
+pub mod model_download;
+pub mod model_ops;
 // Ticket 06 modules anchor (control, envelope)
 
 pub use constants::*;
@@ -73,4 +75,16 @@ pub use task::{
     TtsTaskPayload, validate_compressed_text_payload_bytes, validate_inline_payload_bytes,
 };
 // Ticket 05 re-exports anchor
+pub use model_download::{
+    ActiveDownloadJobSnapshot, DownloadJobState, FileChecksum, HubFileEntry, HubGatedCredential,
+    HubKind, HubRepoSummary, HubResolveOutcome, HubResolveQuery, HubResolveRequest,
+    HubResolveResponse, MirrorCandidate, MirrorPreference, ModelDownloadCancel, ModelDownloadFile,
+    ModelDownloadFinished, ModelDownloadOutcome, ModelDownloadPause, ModelDownloadProgress,
+    ModelDownloadResume, ModelDownloadStage, ModelDownloadStart,
+};
+pub use model_ops::{
+    LocalModelCandidate, ModelDeleteRequest, ModelDeleteResponse, ModelImportLocalRequest,
+    ModelImportLocalResponse, ModelProbeLocalRequest, ModelProbeLocalResponse, StorageGcRequest,
+    StorageGcResponse,
+};
 // Ticket 06 re-exports anchor
