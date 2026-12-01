@@ -162,6 +162,9 @@ pub struct Gateway {
     pub(crate) sidecar_bootstrap: crate::worker::SidecarBootstrapManager,
     pub(crate) worker_auth: crate::worker::WorkerAuthService,
     pub(crate) worker_connection_registry: Arc<dyn crate::worker::WorkerConnectionRegistry>,
+    pub(crate) worker_stream_broker: crate::worker::WorkerStreamBroker,
+    pub(crate) ephemeral_transfer_store: crate::worker::EphemeralTransferStore,
+    pub(crate) worker_transfer_service: crate::worker::WorkerTransferService,
     lifecycle_owner: bool,
 }
 
@@ -235,6 +238,9 @@ impl Gateway {
             sidecar_bootstrap: self.sidecar_bootstrap.clone(),
             worker_auth: self.worker_auth.clone(),
             worker_connection_registry: Arc::clone(&self.worker_connection_registry),
+            worker_stream_broker: self.worker_stream_broker.clone(),
+            ephemeral_transfer_store: self.ephemeral_transfer_store.clone(),
+            worker_transfer_service: self.worker_transfer_service.clone(),
             lifecycle_owner,
         }
     }
@@ -283,9 +289,23 @@ impl Gateway {
         &self.worker_connection_registry
     }
 
+    pub fn worker_stream_broker(&self) -> &crate::worker::WorkerStreamBroker {
+        &self.worker_stream_broker
+    }
+
+    pub fn ephemeral_transfer_store(&self) -> &crate::worker::EphemeralTransferStore {
+        &self.ephemeral_transfer_store
+    }
+
+    pub fn worker_transfer_service(&self) -> &crate::worker::WorkerTransferService {
+        &self.worker_transfer_service
+    }
+
     pub async fn run_short_lived_worker_sweep_at(&self, now_ms: i64) -> anyhow::Result<()> {
         let inactive_cutoff_ms = now_ms.saturating_sub(SHORT_LIVED_CONSUMED_GRACE_MS);
         let workers = self.storage.workers();
+
+        self.worker_stream_broker.sweep_expired(now_ms);
 
         if let Err(error) = workers
             .sweep_expired_enrollment_tokens(now_ms, inactive_cutoff_ms, WORKER_SWEEP_BATCH_LIMIT)
@@ -301,6 +321,10 @@ impl Gateway {
             Ok(swept) => {
                 let cleaner = self.orphan_ephemeral_cleaner();
                 for ephemeral_key in swept.ephemeral_keys {
+                    let _ = self
+                        .ephemeral_transfer_store
+                        .delete_key(&ephemeral_key)
+                        .await;
                     if let Err(error) = cleaner.delete_ephemeral_file(&ephemeral_key).await {
                         tracing::warn!(
                             ephemeral_key = %ephemeral_key,
@@ -313,6 +337,14 @@ impl Gateway {
             Err(error) => {
                 tracing::warn!(error = ?error, "worker transfer grant ttl sweep failed");
             }
+        }
+
+        if let Err(error) = self
+            .ephemeral_transfer_store
+            .sweep_stale_staging(Duration::from_secs(15 * 60))
+            .await
+        {
+            tracing::warn!(error = ?error, "ephemeral transfer staging sweep failed");
         }
 
         if let Err(error) = workers
@@ -373,7 +405,7 @@ impl Gateway {
     }
 
     /// 统一读取并解析 `log_retention_days`，同步内存保留期并返回时间窗口。
-    pub(crate) async fn load_retention_window(&self) -> anyhow::Result<std::time::Duration> {
+    pub async fn load_retention_window(&self) -> anyhow::Result<std::time::Duration> {
         let raw = self.storage.settings().get("log_retention_days").await?;
         let days = crate::history_retention::HistoryRetention::parse_setting_days(raw.as_deref());
         self.retention.set_days(days);

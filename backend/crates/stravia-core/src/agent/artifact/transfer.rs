@@ -40,6 +40,7 @@ impl LocalArtifactStore {
                             || settings.file_public_base_url.is_some()
                             || settings.s3.is_some()
                             || settings.external_signed_downloads
+                            || settings.worker_s3_presigned_downloads
                             || settings.upload_prompt_injection =>
                     {
                         settings.clone()
@@ -200,6 +201,92 @@ impl LocalArtifactStore {
     pub(super) async fn open_grant(&self, token: &str) -> Result<ArtifactReader, ArtifactError> {
         let id = self.grant_artifact(token).await?;
         self.open_authorized(None, &id, Some(token)).await
+    }
+
+    pub(super) async fn inspect_worker_metadata(
+        &self,
+        principal: &Principal,
+        id: &ArtifactId,
+    ) -> Result<ArtifactRef, ArtifactError> {
+        let _guard = self.read_guard(id).await?;
+        let row = self.object_row(id).await?;
+        if row.principal != principal.continuation_key() || row.expires_at <= self.now() {
+            return Err(ArtifactError::NotFound);
+        }
+        Ok(ArtifactRef {
+            id: id.clone(),
+            mime_type: row.mime_type,
+            size: row.size as u64,
+        })
+    }
+
+    pub(super) async fn presign_worker_s3_download(
+        &self,
+        principal: &Principal,
+        id: &ArtifactId,
+        lifetime: Duration,
+        settings: &ArtifactSettings,
+    ) -> Result<Option<ArtifactDownload>, ArtifactError> {
+        let settings = self.transfer_settings(Some(settings)).await?;
+        if !settings.worker_s3_presigned_downloads {
+            return Ok(None);
+        }
+        let Some(s3) = settings.s3.as_ref() else {
+            return Ok(None);
+        };
+        let _guard = self.read_guard(id).await?;
+        ArtifactStore::extend_retention(self, principal, id, lifetime).await?;
+        let row = self.object_row(id).await?;
+        if row.principal != principal.continuation_key() || row.expires_at <= self.now() {
+            return Err(ArtifactError::NotFound);
+        }
+        if row.storage_backend != "s3" {
+            return Ok(None);
+        }
+        if row.storage_endpoint.as_deref() != Some(s3.endpoint.as_str())
+            || row.storage_bucket.as_deref() != Some(s3.bucket.as_str())
+        {
+            return Err(ArtifactError::Storage(
+                "Artifact S3 storage configuration changed".into(),
+            ));
+        }
+        let now = self.now();
+        let lifetime_ms = i64::try_from(lifetime.as_millis()).unwrap_or(i64::MAX);
+        let mut expires_at = now.saturating_add(lifetime_ms);
+        if let Some(expiry) = s3.credentials_expires_at {
+            expires_at = expires_at.min(expiry);
+        }
+        expires_at = expires_at.div_euclid(1000) * 1000;
+        let now_sec = now.div_euclid(1000);
+        let exp_sec = expires_at.div_euclid(1000);
+        if exp_sec <= now_sec || expires_at.saturating_sub(now) < 60_000 {
+            // S3 temporary credentials do not leave enough validity; fall back to Platform bearer.
+            return Ok(None);
+        }
+        let effective_lifetime = Duration::from_secs((exp_sec - now_sec) as u64);
+        let object_id = ArtifactId::new(object_id_for_key(&row.backend_key)?);
+        let base_endpoint = settings
+            .file_public_base_url
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&s3.endpoint);
+        let url = self.s3_url(
+            s3,
+            base_endpoint,
+            &object_id,
+            "GET",
+            effective_lifetime,
+            std::time::UNIX_EPOCH + Duration::from_millis(now as u64),
+        )?;
+        Ok(Some(ArtifactDownload {
+            artifact: ArtifactRef {
+                id: id.clone(),
+                mime_type: row.mime_type,
+                size: row.size as u64,
+            },
+            url,
+            expires_at,
+        }))
     }
 
     pub(super) async fn issue_download(

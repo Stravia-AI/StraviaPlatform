@@ -1,7 +1,30 @@
 use aws_lc_rs::constant_time::verify_slices_are_equal;
-use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::digest::{Context, SHA256, digest};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use stravia_worker_contract::{ENROLLMENT_TOKEN_PREFIX, WORKER_CREDENTIAL_PREFIX};
+
+/// Streaming lowercase SHA-256 digest builder.
+pub struct Sha256Hasher(Context);
+
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self(Context::new(&SHA256))
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    pub fn finish_hex(self) -> String {
+        hex_bytes(self.0.finish().as_ref())
+    }
+}
+
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Generate an RFC 9562 UUIDv7 identifier without requiring extra crate features.
 pub fn new_uuid_v7() -> String {
@@ -15,16 +38,20 @@ pub fn new_uuid_v7() -> String {
     uuid::Uuid::from_bytes(bytes).to_string()
 }
 
-/// Compute lowercase 64-character hexadecimal SHA-256 digest.
-pub fn sha256_hex(input: &[u8]) -> String {
-    let sum = digest(&SHA256, input);
-    let bytes = sum.as_ref();
+/// Encode arbitrary bytes as lowercase hexadecimal.
+pub fn hex_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         use std::fmt::Write as _;
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// Compute lowercase 64-character hexadecimal SHA-256 digest.
+pub fn sha256_hex(input: &[u8]) -> String {
+    let sum = digest(&SHA256, input);
+    hex_bytes(sum.as_ref())
 }
 
 /// Constant-time slice equality check.
@@ -45,6 +72,12 @@ pub fn generate_enrollment_token() -> String {
 pub fn generate_transfer_token() -> String {
     let random_bytes = rand::random::<[u8; 32]>();
     format!("swt_{}", URL_SAFE_NO_PAD.encode(random_bytes))
+}
+
+/// Generate a high-entropy single-use binary stream token (`sws_<random>`).
+pub fn generate_stream_token() -> String {
+    let random_bytes = rand::random::<[u8; 32]>();
+    format!("sws_{}", URL_SAFE_NO_PAD.encode(random_bytes))
 }
 
 /// Generate a structured long-lived worker credential `(key_id, raw_credential, secret_hash)`.

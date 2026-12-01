@@ -708,6 +708,13 @@ impl Gateway {
         let catalog_base_url = config.catalog_base_url.clone();
         let custom_currency = storage.money().custom_currency().await?;
         let ephemeral_transfer_root = paths.artifacts().join("worker-ephemeral");
+        let ephemeral_transfer_store =
+            crate::worker::EphemeralTransferStore::new(&ephemeral_transfer_root);
+        let orphan_ephemeral_cleaner: Arc<
+            parking_lot::RwLock<Arc<dyn crate::worker::OrphanEphemeralFileCleaner>>,
+        > = Arc::new(parking_lot::RwLock::new(Arc::new(
+            crate::worker::LocalEphemeralTransferCleaner::new(ephemeral_transfer_root),
+        )));
         let worker_entitlement_provider: Arc<
             parking_lot::RwLock<Arc<dyn crate::worker::WorkerEntitlementProvider>>,
         > = Arc::new(parking_lot::RwLock::new(Arc::new(
@@ -721,6 +728,14 @@ impl Gateway {
         let worker_extension_registry = Arc::new(parking_lot::RwLock::new(
             crate::worker::WorkerExtensionRegistry::default(),
         ));
+        let worker_stream_broker =
+            crate::worker::WorkerStreamBroker::new(Arc::clone(&worker_extension_registry));
+        let worker_transfer_service = crate::worker::WorkerTransferService::new(
+            Arc::clone(&storage),
+            artifact_store.clone(),
+            ephemeral_transfer_store.clone(),
+            Arc::clone(&orphan_ephemeral_cleaner),
+        );
         let sidecar_bootstrap = crate::worker::SidecarBootstrapManager::new();
         let worker_auth = crate::worker::WorkerAuthService::new(
             Arc::clone(&storage),
@@ -813,12 +828,13 @@ impl Gateway {
             worker_entitlement_provider,
             worker_admission_policy,
             worker_extension_registry,
-            orphan_ephemeral_cleaner: Arc::new(parking_lot::RwLock::new(Arc::new(
-                crate::worker::LocalEphemeralTransferCleaner::new(ephemeral_transfer_root),
-            ))),
+            orphan_ephemeral_cleaner,
             sidecar_bootstrap,
             worker_auth,
             worker_connection_registry,
+            worker_stream_broker,
+            ephemeral_transfer_store,
+            worker_transfer_service,
             lifecycle_owner: true,
         };
         crate::startup_progress::report(
