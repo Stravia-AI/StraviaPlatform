@@ -10,7 +10,9 @@ pub mod secret;
 pub mod state;
 pub mod version;
 
-// Ticket 02 modules anchor (enrollment, entitlement, snapshot)
+pub mod enrollment;
+pub mod entitlement;
+pub mod snapshot;
 // Ticket 03 modules anchor (stream, transfer)
 pub mod stream;
 pub mod transfer;
@@ -32,7 +34,16 @@ pub use version::{
     NegotiatedProtocol, ProtocolNegotiationError, ProtocolVersion, negotiate_protocol,
 };
 
-// Ticket 02 re-exports anchor
+pub use enrollment::{EnrollRequest, EnrollResponse};
+pub use entitlement::{
+    EffectiveEntitlementBundle, NodePolicy, OfficialGrantEnvelope, OutboundProxyPolicy,
+};
+pub use snapshot::{
+    AcceleratorBackend, CapabilitySlot, GpuDeviceSnapshot, GpuDeviceTelemetry, HardwareSnapshot,
+    InstalledComponentSnapshot, InstalledEngineRuntimeSnapshot, ModelCapabilityMetadata,
+    ModelInstallState, ModelLicenseClass, ModelPurposeKind, ModelSourceKind, ModelSourceMetadata,
+    NodeSnapshot, RuntimeSnapshot, StorageSnapshot, TelemetrySnapshot, WorkerModelSnapshot,
+};
 // Ticket 03 re-exports anchor
 pub use stream::{
     AudioFormat, BINARY_FLAG_COMPRESSED, BINARY_FLAG_DISCONTINUITY, BINARY_FLAG_FINAL,
