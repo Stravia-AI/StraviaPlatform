@@ -2593,3 +2593,88 @@ test('in-app bilingual release notes switch locale without refetching and mark E
   await expect(zhDialog).toContainText('仅提供英文')
   expect(notesRequests).toBe(1)
 })
+
+test('signing in via /login loads current version before navigating to Settings', async ({ page }) => {
+  let authenticated = false
+  const { promise: checkDeferred, resolve: releaseCheck } = Promise.withResolvers<void>()
+  const updateRequests: string[] = []
+
+  await page.route('**/api/v1/auth/state', async (route) => {
+    await route.fulfill({
+      json: {
+        mode: 'server',
+        authenticated,
+        setup_authorized: false,
+        username: authenticated ? 'playwright-admin' : null,
+      },
+    })
+  })
+  await page.route('**/api/v1/auth/refresh', async (route) => {
+    await route.fulfill({ status: 401, json: { error: 'Unauthorized' } })
+  })
+  await page.route('**/api/v1/auth/login', async (route) => {
+    authenticated = true
+    await route.fulfill({
+      json: {
+        data: { username: 'playwright-admin', access_expires_at: 4_102_444_800, session_expires_at: 4_102_444_800 },
+      },
+    })
+  })
+  await page.route('**/api/v1/updates**', async (route) => {
+    const pathname = new URL(route.request().url()).pathname
+    updateRequests.push(`${route.request().method()} ${pathname}`)
+    if (pathname.endsWith('/updates/check')) {
+      await checkDeferred
+      await route.fulfill({
+        json: {
+          data: {
+            current_version: '0.7.9',
+            channel: 'release',
+            check_status: 'up-to-date',
+            last_success_at: '2026-12-01T00:00:00Z',
+            last_failure: null,
+            available_update: null,
+            skipped: false,
+            download_supported: false,
+          },
+        },
+      })
+      return
+    }
+    await route.fulfill({
+      json: {
+        data: {
+          current_version: '0.7.9',
+          channel: 'release',
+          check_status: 'idle',
+          last_success_at: null,
+          last_failure: null,
+          available_update: null,
+          skipped: false,
+          download_supported: false,
+        },
+      },
+    })
+  })
+
+  await page.goto('/login')
+  await expect(page.getByRole('heading', { level: 1, name: 'Sign in to Stravia' })).toBeVisible()
+  expect(updateRequests).toEqual([])
+
+  await page.getByLabel('Username').fill('playwright-admin')
+  await page.getByLabel('Password', { exact: true }).fill('secret-password')
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+  await expect(page).toHaveURL(/\/$/)
+
+  // Use client-side navigation to Settings so the root layout does not remount.
+  await page.locator('a[href="/settings"]').first().click()
+  await expect(page).toHaveURL(/\/settings$/)
+
+  const updates = page.locator('#updates')
+  await expect(updates.getByText('0.7.9', { exact: true })).toBeVisible()
+  await expect(updates.getByText('–', { exact: true })).toHaveCount(0)
+  await expect(page.locator('#update-channel').getByRole('radio', { name: 'Release', exact: true })).toBeEnabled()
+
+  releaseCheck()
+  await expect(updates.getByText('Up to date', { exact: true })).toBeVisible()
+})
