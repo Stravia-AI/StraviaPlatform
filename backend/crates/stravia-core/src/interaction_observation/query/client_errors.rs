@@ -251,7 +251,7 @@ impl ObservationStore {
         let rows: Vec<(String, String, String)> = match self {
             Self::Sqlite(pool, _) => {
                 let mut sql = QueryBuilder::<sqlx::Sqlite>::new(
-                    "SELECT DISTINCT run_id,provider_id,provider_name FROM target_attempt_observations WHERE run_id IN (",
+                    "SELECT DISTINCT run_id,provider_id,provider_name FROM target_attempt_observations WHERE provider_id IS NOT NULL AND provider_name IS NOT NULL AND run_id IN (",
                 );
                 let mut separated = sql.separated(",");
                 for id in &ids {
@@ -262,7 +262,7 @@ impl ObservationStore {
             }
             Self::Postgres(pool, _) => {
                 let mut sql = QueryBuilder::<sqlx::Postgres>::new(
-                    "SELECT DISTINCT run_id,provider_id,provider_name FROM target_attempt_observations WHERE run_id IN (",
+                    "SELECT DISTINCT run_id,provider_id,provider_name FROM target_attempt_observations WHERE provider_id IS NOT NULL AND provider_name IS NOT NULL AND run_id IN (",
                 );
                 let mut separated = sql.separated(",");
                 for id in &ids {

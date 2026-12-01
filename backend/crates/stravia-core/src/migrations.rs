@@ -125,13 +125,15 @@ async fn ensure_sqlite_foreign_keys(
 
 /// 已审查外键策略的 SQLite 迁移版本上界；新增迁移必须审查后推进该常量，
 /// 若涉及重建被外键引用的父表，须同时登记到 `SQLITE_FK_REBUILD_VERSIONS`。
-const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 66;
+const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 67;
 /// 需要关闭外键约束并在迁移前后做全库 `PRAGMA foreign_key_check` 审计的重构/重建迁移。
-const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40];
+const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40, 67];
 
 fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> bool {
     // 52/54/58 虽重建表，但目标表均无入站外键；65 仅升级 PostgreSQL 释放触发器（SQLite 为空操作）；
     // 66 仅给 api_keys 新增非外键列 allow_all_models、回填存量值并刷新布尔触发器；
+    // 67 重建被外键引用的 models 与 model_backends（且同步重建 target_attempt_observations），
+    // 已纳入 SQLITE_FK_REBUILD_VERSIONS 在迁移前后做全库 PRAGMA foreign_key_check 审计；
     // 其余已审查的非重建迁移不删除或重建父表，始终保持外键约束开启。
     // 新迁移须审查后推进 SQLITE_FK_POLICY_AUDITED_THROUGH；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if migration.version < 1
@@ -520,9 +522,14 @@ pub async fn run_sqlite_migrator(
         .fetch_one(pinned.connection())
         .await?;
         if !finalized {
-            // 前面的历史重建已完成，后续删除依赖 GC 外键级联。
+            // 清理映射依赖 GC 外键级联；若后续还有重建表迁移（如 0067），必须重新关闭外键约束。
             ensure_sqlite_foreign_keys(pinned.connection()).await?;
             crate::credential_mapping_upgrade::retire_sqlite(pinned.connection()).await?;
+            if requires_rebuild {
+                sqlx::query("PRAGMA foreign_keys=OFF")
+                    .execute(pinned.connection())
+                    .await?;
+            }
         }
     }
     report(
@@ -1660,8 +1667,18 @@ mod tests {
                 .bind(bits & 1 != 0)
                 .execute(&pool).await.unwrap();
         }
-        // 49..=59 全部保持外键开启，增量升级不扫描无关历史表的既有孤儿，但新写入仍强制校验外键。
-        migrate_sqlite(&pool, None).await.unwrap();
+        // 49..=66 全部保持外键开启，增量升级不扫描无关历史表的既有孤儿，但新写入仍强制校验外键。
+        // 0067 重建被外键引用的父表，按策略须在迁移前后执行全库 PRAGMA foreign_key_check 审计。
+        let non_rebuild_prefix = Migrator::with_migrations(
+            SQLITE_MIGRATOR
+                .iter()
+                .filter(|migration| migration.version <= 66)
+                .cloned()
+                .collect(),
+        );
+        super::run_sqlite_migrator(&pool, &non_rebuild_prefix, None)
+            .await
+            .unwrap();
         let retained: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM provider_models WHERE provider_id = 'missing-provider'",
         )
@@ -4291,5 +4308,945 @@ mod tests {
             !super::sqlite_migration_keeps_foreign_keys(&tampered),
             "modified SQL checksum must fall back to full audit"
         );
+    }
+
+    #[tokio::test]
+    async fn sqlite_worker_foundation_0067_constraints_stats_and_fk_integrity() {
+        let migration_67 = super::SQLITE_MIGRATOR
+            .iter()
+            .find(|m| m.version == 67)
+            .expect("0067 SQLite migration");
+        assert!(
+            !super::sqlite_migration_keeps_foreign_keys(migration_67),
+            "0067 rebuilds models/model_backends and must run under controlled FK rebuild audit"
+        );
+
+        let dir = std::env::temp_dir().join(format!("stravia-0067-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = sqlite_file_pool_through(&dir, 66).await;
+
+        // Seed pre-0067 data across api_keys, providers, models, model_backends,
+        // observations, stats_usage_buckets, stats_usage_checkpoints, and api_key_spend.
+        sqlx::query("INSERT INTO api_keys(id, token, name) VALUES ('k1', 'sk-test-1', 'Key 1')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO providers(id, name, protocol, base_url, api_key) VALUES ('p1', 'Provider One', 'openai', 'https://example.com', 'secret')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO models(id, model_id, purpose) VALUES ('m1', 'chat-1', 'inference')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO model_backends(id, model_id, provider_id, model) VALUES ('t1', 'm1', 'p1', 'gpt-4o')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO artifacts(id, principal, mime_type, size, backend_key, state, expires_at, created_at) VALUES ('art-src', 'user-1', 'audio/mpeg', 128, 'k-src', 'ready', 9999999, 1000), ('art-drv', 'user-1', 'text/plain; charset=utf-8', 64, 'k-drv', 'ready', 9999999, 1000)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO interaction_observations(id, principal, api_key_id, api_key_name, root_id, root_run_id, first_route_id, first_model_display_name, status, started_at, last_active_at, last_event_sequence, observation_gap) VALUES ('int1', 'owner', 'k1', 'Key 1', 'int1', 'run1', 'chat-1', 'Chat 1', 'completed', 900000, 902000, 1, 0)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO inference_run_observations(id, interaction_id, ingress_protocol, route_id, request_model, model_display_name, status, rejected_before_target, debug_enabled, started_at, last_active_at, finished_at, last_event_sequence) VALUES ('run1', 'int1', 'openai', 'chat-1', 'chat-1', 'Chat 1', 'completed', 0, 0, 900000, 902000, 902000, 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO model_turn_observations(id, run_id, interaction_id, route_id, model_display_name, api_key_id, api_key_name, status, started_at, finished_at, last_event_sequence) VALUES ('turn1', 'run1', 'int1', 'chat-1', 'Chat 1', 'k1', 'Key 1', 'completed', 900000, 902000, 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO target_attempt_observations(id, model_turn_id, run_id, interaction_id, target_id, provider_id, provider_name, upstream_model, protocol, status, started_at, finished_at, duration_ms, output_tokens, last_event_sequence, billing_state, billing_usd_nanos) VALUES ('att1', 'turn1', 'run1', 'int1', 't1', 'p1', 'Provider One', 'gpt-4o', 'openai', 'completed', 900000, 902000, 2000, 200, 1, 'charged', 5000)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let pre_provider_ok: i64 = sqlx::query_scalar(
+            "SELECT successful_attempt_count FROM stats_usage_buckets WHERE scope='provider' AND identity='p1' AND bucket_start=900000",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(pre_provider_ok, 1);
+
+        // Verify mid-migration failure rolls back atomically via real migrate_sqlite, then recovers cleanly.
+        sqlx::query("CREATE TABLE audio_transcript_derivatives (dummy INTEGER)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(migrate_sqlite(&pool, None).await.is_err());
+        let partial_workers: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('workers', 'target_attempt_observations_new')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(partial_workers, 0);
+        let applied_67: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 67 AND success = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(applied_67, 0);
+        sqlx::query("DROP TABLE audio_transcript_derivatives")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = progress.clone();
+        crate::startup_progress::observe_startup(
+            move |event| observed.lock().unwrap().push(event),
+            migrate_sqlite(&pool, None),
+        )
+        .await
+        .unwrap();
+        // Idempotent rerun must succeed cleanly without touching existing buckets.
+        migrate_sqlite(&pool, None).await.unwrap();
+        {
+            let events = progress.lock().unwrap();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.phase == "schema_migrations" && e.total.is_none())
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.phase == "migration_verify" && e.total.is_none())
+            );
+        }
+
+        // Verify foreign_key_check is clean and FK pragma remains enabled.
+        let fk_violations: Vec<(String, i64, String, i64)> =
+            sqlx::query_as("PRAGMA foreign_key_check")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(
+            fk_violations.is_empty(),
+            "unexpected FK violations: {fk_violations:?}"
+        );
+        let fk_enabled: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(fk_enabled, 1);
+
+        // Pre-0067 bucket totals and api_key_spend remain intact without backfill drift.
+        let post_provider_ok: i64 = sqlx::query_scalar(
+            "SELECT successful_attempt_count FROM stats_usage_buckets WHERE scope='provider' AND identity='p1' AND bucket_start=900000",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(post_provider_ok, 1);
+        let pre_spend: i64 = sqlx::query_scalar(
+            "SELECT spent_usd_unconverted_nanos FROM api_key_spend WHERE api_key_id='k1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(pre_spend, 5000);
+
+        // Verify 5-state models.purpose CHECK + invalid value rejection.
+        sqlx::query("INSERT INTO models(id, model_id, purpose) VALUES ('m-tts', 'tts-1', 'audio_speech'), ('m-stt', 'stt-1', 'audio_transcription')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query("INSERT INTO models(id, model_id, purpose) VALUES ('m-bad', 'bad-1', 'invalid_purpose')")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+
+        // Verify workers singleton sidecar & admin_state CHECK.
+        sqlx::query("INSERT INTO workers(id, deployment_mode, name, admin_state, created_at, updated_at) VALUES ('w-sidecar', 'managed_sidecar', 'Local Sidecar', 'active', 1000, 1000), ('w-remote', 'remote', 'GPU Worker', 'pending', 1000, 1000)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query("INSERT INTO workers(id, deployment_mode, name, admin_state, created_at, updated_at) VALUES ('w-sidecar-2', 'managed_sidecar', 'Dup Sidecar', 'active', 1000, 1000)")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+        assert!(
+            sqlx::query("INSERT INTO workers(id, deployment_mode, name, admin_state, created_at, updated_at) VALUES ('w-bad', 'remote', 'Bad', 'unknown_state', 1000, 1000)")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+
+        // Verify worker_credentials active uniqueness & retiring requires expires_at.
+        sqlx::query("INSERT INTO worker_credentials(key_id, worker_id, secret_hash, status, expires_at, created_at) VALUES ('k-act', 'w-remote', 'hash1', 'active', NULL, 1000), ('k-ret', 'w-remote', 'hash2', 'retiring', 2000, 1000)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query("INSERT INTO worker_credentials(key_id, worker_id, secret_hash, status, expires_at, created_at) VALUES ('k-act2', 'w-remote', 'hash3', 'active', NULL, 1000)")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+        assert!(
+            sqlx::query("INSERT INTO worker_credentials(key_id, worker_id, secret_hash, status, expires_at, created_at) VALUES ('k-ret-bad', 'w-remote', 'hash4', 'retiring', NULL, 1000)")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+
+        // Verify worker_enrollment_tokens consumed_at / revoked_at mutex.
+        sqlx::query("INSERT INTO worker_enrollment_tokens(token_hash, worker_id, expires_at, consumed_at, revoked_at, created_at) VALUES ('enr-ok', 'w-remote', 5000, 1500, NULL, 1000)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query("INSERT INTO worker_enrollment_tokens(token_hash, worker_id, expires_at, consumed_at, revoked_at, created_at) VALUES ('enr-bad', 'w-remote', 5000, 1500, 1600, 1000)")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+
+        // Verify worker_models read-only/selection_policy CHECK.
+        sqlx::query("INSERT INTO worker_models(worker_id, engine_id, model_id, install_state, capabilities_json, source_meta_json, disk_bytes, last_reported_at, selection_policy, updated_at) VALUES ('w-remote', 'kokoro', 'af_heart', 'ready', '{}', '{}', 1024, 1000, 'auto', 1000)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query("INSERT INTO worker_models(worker_id, engine_id, model_id, install_state, capabilities_json, source_meta_json, disk_bytes, last_reported_at, selection_policy, updated_at) VALUES ('w-remote', 'kokoro', 'bad', 'ready', '{}', '{}', 0, 1000, 'force_enabled', 1000)")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+
+        // Verify worker_transfer_grants download/upload mutex & source_kind mutex.
+        sqlx::query("INSERT INTO worker_transfer_grants(token_hash, direction, worker_id, task_id, source_kind, artifact_id, expires_at, created_at) VALUES ('g-dl-art', 'download', 'w-remote', 'task-1', 'artifact', 'art-src', 9999, 1000)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO worker_transfer_grants(token_hash, direction, worker_id, task_id, source_kind, ephemeral_key, expires_at, created_at) VALUES ('g-dl-eph', 'download', 'w-remote', 'task-2', 'ephemeral_file', 'eph-1', 9999, 1000)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO worker_transfer_grants(token_hash, direction, worker_id, task_id, principal, max_bytes, allowed_mime_prefixes_json, upload_receipt, result_artifact_id, expires_at, created_at) VALUES ('g-ul', 'upload', 'w-remote', 'task-3', 'user-1', 4096, '[\"audio/\"]', 'rcpt-1', 'art-drv', 9999, 1000)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query("INSERT INTO worker_transfer_grants(token_hash, direction, worker_id, task_id, source_kind, artifact_id, ephemeral_key, expires_at, created_at) VALUES ('g-bad', 'download', 'w-remote', 'task-4', 'artifact', 'art-src', 'eph-bad', 9999, 1000)")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+        assert!(
+            sqlx::query("INSERT INTO worker_transfer_grants(token_hash, direction, worker_id, task_id, expires_at, created_at) VALUES ('g-ul-bad', 'upload', 'w-remote', 'task-5', 9999, 1000)")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+
+        // Verify worker_engine_spec_caches, worker_model_license_acceptances, worker_model_download_jobs, audio_transcript_derivatives.
+        sqlx::query("INSERT INTO worker_engine_spec_caches(engine_id, engine_tag, specs_json, licenses_json, source_kind, fetched_at) VALUES ('kokoro', 'v1.0', '[]', '{}', 'github_upstream', 1000)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO worker_model_license_acceptances(model_source_key, license_id, accepted_by, accepted_at) VALUES ('hf:org/model', 'mit', 'admin', 1000)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO worker_model_download_jobs(id, worker_id, engine_id, worker_model_id, status, stage, request_spec_json, created_at, updated_at) VALUES ('dj-1', 'w-remote', 'kokoro', 'af_heart', 'running', 'downloading', '{}', 1000, 1000), ('dj-2', 'w-remote', 'kokoro', 'af_heart', 'completed', NULL, '{}', 900, 950)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query("INSERT INTO worker_model_download_jobs(id, worker_id, engine_id, worker_model_id, status, stage, request_spec_json, created_at, updated_at) VALUES ('dj-dup', 'w-remote', 'kokoro', 'af_heart', 'queued', 'preflight', '{}', 1001, 1001)")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+        sqlx::query("INSERT INTO audio_transcript_derivatives(source_artifact_id, stt_route_id, params_hash, principal, derivative_artifact_id, audio_duration_ms, created_at) VALUES ('art-src', 'm-stt', 'ph1', 'user-1', 'art-drv', 4200, 1000)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Verify model_backends worker target + RESTRICT deletion on both providers and workers.
+        sqlx::query("INSERT INTO model_backends(id, model_id, backend_kind, provider_id, worker_id, worker_engine_id, model, max_queue_wait_ms) VALUES ('t-w1', 'm-tts', 'worker', NULL, 'w-remote', 'kokoro', 'af_heart', 15000)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query("INSERT INTO model_backends(id, model_id, backend_kind, provider_id, worker_id, worker_engine_id, model) VALUES ('t-bad', 'm-tts', 'worker', 'p1', 'w-remote', 'kokoro', 'af_heart')")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+        assert!(
+            sqlx::query("DELETE FROM providers WHERE id='p1'")
+                .execute(&pool)
+                .await
+                .is_err(),
+            "model_backends.provider_id ON DELETE RESTRICT must reject deleting referenced provider"
+        );
+        assert!(
+            sqlx::query("DELETE FROM workers WHERE id='w-remote'")
+                .execute(&pool)
+                .await
+                .is_err(),
+            "model_backends.worker_id ON DELETE RESTRICT must reject deleting referenced worker"
+        );
+
+        // Verify target_attempt_observations mutex + worker stats + physical metrics + avg_output_tps denominator guard + api_key_spend.
+        assert!(
+            sqlx::query("INSERT INTO target_attempt_observations(id, model_turn_id, run_id, interaction_id, target_id, backend_kind, provider_id, provider_name, worker_id, worker_name, engine_id, upstream_model, protocol, status, started_at, last_event_sequence) VALUES ('att-bad', 'turn1', 'run1', 'int1', 't-w1', 'worker', 'p1', 'Provider One', 'w-remote', 'GPU Worker', 'kokoro', 'af_heart', 'worker_rpc', 'completed', 900000, 2)")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+        sqlx::query("INSERT INTO interaction_observations(id, principal, api_key_id, api_key_name, root_id, root_run_id, first_route_id, first_model_display_name, status, started_at, last_active_at, last_event_sequence, observation_gap) VALUES ('int2', 'owner', 'k1', 'Key 1', 'int2', 'run2', 'tts-1', 'TTS 1', 'completed', 900000, 905000, 1, 0)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO inference_run_observations(id, interaction_id, ingress_protocol, route_id, request_model, model_display_name, status, rejected_before_target, debug_enabled, started_at, last_active_at, finished_at, last_event_sequence) VALUES ('run2', 'int2', 'openai', 'tts-1', 'tts-1', 'TTS 1', 'completed', 0, 0, 900000, 905000, 905000, 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO model_turn_observations(id, run_id, interaction_id, route_id, model_display_name, api_key_id, api_key_name, status, started_at, finished_at, last_event_sequence) VALUES ('turn2', 'run2', 'int2', 'tts-1', 'TTS 1', 'k1', 'Key 1', 'completed', 900000, 905000, 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO target_attempt_observations(id, model_turn_id, run_id, interaction_id, target_id, backend_kind, provider_id, provider_name, worker_id, worker_name, engine_id, upstream_model, protocol, status, started_at, last_event_sequence) VALUES ('att-w1', 'turn2', 'run2', 'int2', 't-w1', 'worker', NULL, NULL, 'w-remote', 'GPU Worker', 'kokoro', 'af_heart', 'worker_rpc', 'running', 900000, 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE target_attempt_observations SET status='completed', finished_at=905000, duration_ms=5000, output_tokens=NULL, image_count=2, input_characters=150, audio_duration_ms=4200, last_event_sequence=2, billing_state='charged', billing_usd_nanos=2500 WHERE id='att-w1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Global bucket now has att1 (200 output tokens, 2000ms) + att-w1 (NULL output tokens, 5000ms, 2 images, 150 chars, 4200ms audio).
+        // avg_output_tps denominator MUST only include att1 (2000ms), NOT att-w1 (5000ms).
+        let (ok_count, out_known, dur_known, out_sum, dur_sum, img_sum, char_sum, aud_sum, aud_known): (i64, i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count FROM stats_usage_buckets WHERE scope='global' AND identity='' AND bucket_start=900000",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(ok_count, 2);
+        assert_eq!(out_known, 1);
+        assert_eq!(dur_known, 1);
+        assert_eq!(out_sum, 200);
+        assert_eq!(dur_sum, 2000);
+        assert_eq!(img_sum, 2);
+        assert_eq!(char_sum, 150);
+        assert_eq!(aud_sum, 4200);
+        assert_eq!(aud_known, 1);
+
+        // scope='provider' must NOT receive worker attempt and must have zero NULL identities.
+        let null_identities: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM stats_usage_buckets WHERE scope='provider' AND identity IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(null_identities, 0);
+        let provider_chars: i64 = sqlx::query_scalar(
+            "SELECT input_characters_sum FROM stats_usage_buckets WHERE scope='provider' AND identity='p1' AND bucket_start=900000",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(provider_chars, 0);
+
+        // scope='worker' accumulates run request_count + attempt physical metrics.
+        let (w_req, w_ok, w_img, w_char, w_aud, w_aud_known, w_bill): (i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT request_count, successful_attempt_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, billing_usd_unconverted_nanos FROM stats_usage_buckets WHERE scope='worker' AND identity='w-remote' AND bucket_start=900000",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (w_req, w_ok, w_img, w_char, w_aud, w_aud_known, w_bill),
+            (1, 1, 2, 150, 4200, 1, 2500)
+        );
+
+        // api_key_spend received att-w1 charge cleanly (5000 + 2500 = 7500).
+        let post_spend: i64 = sqlx::query_scalar(
+            "SELECT spent_usd_unconverted_nanos FROM api_key_spend WHERE api_key_id='k1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(post_spend, 7500);
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn postgres_worker_foundation_0067_when_configured() {
+        let Some(url) = std::env::var("DB_URL")
+            .ok()
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return;
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "worker_foundation",
+            66,
+            2,
+        )
+        .await
+        .unwrap();
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move {
+                sqlx::query("INSERT INTO api_keys(id, token, name) VALUES ('k1', 'sk-test-1', 'Key 1')")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO providers(id, name, protocol, base_url, api_key) VALUES ('p1', 'Provider One', 'openai', 'https://example.com', 'secret')")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO models(id, model_id, purpose) VALUES ('m1', 'chat-1', 'inference')")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO model_backends(id, model_id, provider_id, model) VALUES ('t1', 'm1', 'p1', 'gpt-4o')")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO artifacts(id, principal, mime_type, size, backend_key, state, expires_at, created_at) VALUES ('art-src', 'user-1', 'audio/mpeg', 128, 'k-src', 'ready', 9999999, 1000), ('art-drv', 'user-1', 'text/plain; charset=utf-8', 64, 'k-drv', 'ready', 9999999, 1000)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO interaction_observations(id, principal, api_key_id, api_key_name, root_id, root_run_id, first_route_id, first_model_display_name, status, started_at, last_active_at, last_event_sequence, observation_gap) VALUES ('int1', 'owner', 'k1', 'Key 1', 'int1', 'run1', 'chat-1', 'Chat 1', 'completed', 900000, 902000, 1, false)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO inference_run_observations(id, interaction_id, ingress_protocol, route_id, request_model, model_display_name, status, rejected_before_target, debug_enabled, started_at, last_active_at, finished_at, last_event_sequence) VALUES ('run1', 'int1', 'openai', 'chat-1', 'chat-1', 'Chat 1', 'completed', false, false, 900000, 902000, 902000, 1)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO model_turn_observations(id, run_id, interaction_id, route_id, model_display_name, api_key_id, api_key_name, status, started_at, finished_at, last_event_sequence) VALUES ('turn1', 'run1', 'int1', 'chat-1', 'Chat 1', 'k1', 'Key 1', 'completed', 900000, 902000, 1)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO target_attempt_observations(id, model_turn_id, run_id, interaction_id, target_id, provider_id, provider_name, upstream_model, protocol, status, started_at, finished_at, duration_ms, output_tokens, last_event_sequence, billing_state, billing_usd_nanos) VALUES ('att1', 'turn1', 'run1', 'int1', 't1', 'p1', 'Provider One', 'gpt-4o', 'openai', 'completed', 900000, 902000, 2000, 200, 1, 'charged', 5000)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+
+                // Verify mid-migration failure rolls back atomically, then recovers cleanly with real startup progress + idempotent rerun.
+                sqlx::query("CREATE TABLE audio_transcript_derivatives (dummy integer)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                assert!(migrate_postgres(&pool, None).await.is_err());
+                let partial_workers: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'workers')",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert!(!partial_workers);
+                let applied_67: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 67 AND success)",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert!(!applied_67);
+                sqlx::query("DROP TABLE audio_transcript_derivatives")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+
+                let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let observed = progress.clone();
+                crate::startup_progress::observe_startup(
+                    move |event| observed.lock().unwrap().push(event),
+                    migrate_postgres(&pool, None),
+                )
+                .await
+                .unwrap();
+                migrate_postgres(&pool, None).await.unwrap();
+                {
+                    let events = progress.lock().unwrap();
+                    assert!(events.iter().any(|e| e.phase == "schema_migrations" && e.total.is_none()));
+                    assert!(events.iter().any(|e| e.phase == "migration_verify" && e.total.is_none()));
+                }
+
+                let post_provider_ok: i64 = sqlx::query_scalar(
+                    "SELECT successful_attempt_count FROM stats_usage_buckets WHERE scope='provider' AND identity='p1' AND bucket_start=900000",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(post_provider_ok, 1);
+
+                sqlx::query("INSERT INTO models(id, model_id, purpose) VALUES ('m-tts', 'tts-1', 'audio_speech'), ('m-stt', 'stt-1', 'audio_transcription')")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                assert!(
+                    sqlx::query("INSERT INTO models(id, model_id, purpose) VALUES ('m-bad', 'bad-1', 'invalid_purpose')")
+                        .execute(&pool)
+                        .await
+                        .is_err()
+                );
+                sqlx::query("INSERT INTO workers(id, deployment_mode, name, admin_state, created_at, updated_at) VALUES ('w-sidecar', 'managed_sidecar', 'Local Sidecar', 'active', 1000, 1000), ('w-remote', 'remote', 'GPU Worker', 'pending', 1000, 1000)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                assert!(
+                    sqlx::query("INSERT INTO workers(id, deployment_mode, name, admin_state, created_at, updated_at) VALUES ('w-sidecar-2', 'managed_sidecar', 'Dup Sidecar', 'active', 1000, 1000)")
+                        .execute(&pool)
+                        .await
+                        .is_err()
+                );
+                sqlx::query("INSERT INTO worker_credentials(key_id, worker_id, secret_hash, status, expires_at, created_at) VALUES ('k-act', 'w-remote', 'hash1', 'active', NULL, 1000), ('k-ret', 'w-remote', 'hash2', 'retiring', 2000, 1000)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                assert!(
+                    sqlx::query("INSERT INTO worker_credentials(key_id, worker_id, secret_hash, status, expires_at, created_at) VALUES ('k-act2', 'w-remote', 'hash3', 'active', NULL, 1000)")
+                        .execute(&pool)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    sqlx::query("INSERT INTO worker_credentials(key_id, worker_id, secret_hash, status, expires_at, created_at) VALUES ('k-ret-bad', 'w-remote', 'hash4', 'retiring', NULL, 1000)")
+                        .execute(&pool)
+                        .await
+                        .is_err()
+                );
+                sqlx::query("INSERT INTO worker_enrollment_tokens(token_hash, worker_id, expires_at, consumed_at, revoked_at, created_at) VALUES ('enr-ok', 'w-remote', 5000, 1500, NULL, 1000)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                assert!(
+                    sqlx::query("INSERT INTO worker_enrollment_tokens(token_hash, worker_id, expires_at, consumed_at, revoked_at, created_at) VALUES ('enr-bad', 'w-remote', 5000, 1500, 1600, 1000)")
+                        .execute(&pool)
+                        .await
+                        .is_err()
+                );
+                sqlx::query("INSERT INTO worker_models(worker_id, engine_id, model_id, install_state, capabilities_json, source_meta_json, disk_bytes, last_reported_at, selection_policy, updated_at) VALUES ('w-remote', 'kokoro', 'af_heart', 'ready', '{}'::jsonb, '{}'::jsonb, 1024, 1000, 'auto', 1000)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                assert!(
+                    sqlx::query("INSERT INTO worker_models(worker_id, engine_id, model_id, install_state, capabilities_json, source_meta_json, disk_bytes, last_reported_at, selection_policy, updated_at) VALUES ('w-remote', 'kokoro', 'bad', 'ready', '[]'::jsonb, '{}'::jsonb, 0, 1000, 'auto', 1000)")
+                        .execute(&pool)
+                        .await
+                        .is_err()
+                );
+                sqlx::query("INSERT INTO worker_transfer_grants(token_hash, direction, worker_id, task_id, source_kind, artifact_id, expires_at, created_at) VALUES ('g-dl-art', 'download', 'w-remote', 'task-1', 'artifact', 'art-src', 9999, 1000)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO worker_transfer_grants(token_hash, direction, worker_id, task_id, principal, max_bytes, allowed_mime_prefixes_json, upload_receipt, result_artifact_id, expires_at, created_at) VALUES ('g-ul', 'upload', 'w-remote', 'task-3', 'user-1', 4096, '[\"audio/\"]'::jsonb, 'rcpt-1', 'art-drv', 9999, 1000)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                assert!(
+                    sqlx::query("INSERT INTO worker_transfer_grants(token_hash, direction, worker_id, task_id, source_kind, artifact_id, ephemeral_key, expires_at, created_at) VALUES ('g-bad', 'download', 'w-remote', 'task-4', 'artifact', 'art-src', 'eph-bad', 9999, 1000)")
+                        .execute(&pool)
+                        .await
+                        .is_err()
+                );
+                sqlx::query("INSERT INTO worker_engine_spec_caches(engine_id, engine_tag, specs_json, licenses_json, source_kind, fetched_at) VALUES ('kokoro', 'v1.0', '[]'::jsonb, '{}'::jsonb, 'github_upstream', 1000)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO worker_model_license_acceptances(model_source_key, license_id, accepted_by, accepted_at) VALUES ('hf:org/model', 'mit', 'admin', 1000)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO worker_model_download_jobs(id, worker_id, engine_id, worker_model_id, status, stage, request_spec_json, created_at, updated_at) VALUES ('dj-1', 'w-remote', 'kokoro', 'af_heart', 'running', 'downloading', '{}'::jsonb, 1000, 1000), ('dj-2', 'w-remote', 'kokoro', 'af_heart', 'completed', NULL, '{}'::jsonb, 900, 950)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                assert!(
+                    sqlx::query("INSERT INTO worker_model_download_jobs(id, worker_id, engine_id, worker_model_id, status, stage, request_spec_json, created_at, updated_at) VALUES ('dj-dup', 'w-remote', 'kokoro', 'af_heart', 'queued', 'preflight', '{}'::jsonb, 1001, 1001)")
+                        .execute(&pool)
+                        .await
+                        .is_err()
+                );
+                sqlx::query("INSERT INTO audio_transcript_derivatives(source_artifact_id, stt_route_id, params_hash, principal, derivative_artifact_id, audio_duration_ms, created_at) VALUES ('art-src', 'm-stt', 'ph1', 'user-1', 'art-drv', 4200, 1000)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+
+                sqlx::query("INSERT INTO model_backends(id, model_id, backend_kind, provider_id, worker_id, worker_engine_id, model, max_queue_wait_ms) VALUES ('t-w1', 'm-tts', 'worker', NULL, 'w-remote', 'kokoro', 'af_heart', 15000)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                assert!(
+                    sqlx::query("DELETE FROM providers WHERE id='p1'")
+                        .execute(&pool)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    sqlx::query("DELETE FROM workers WHERE id='w-remote'")
+                        .execute(&pool)
+                        .await
+                        .is_err()
+                );
+
+                sqlx::query("INSERT INTO interaction_observations(id, principal, api_key_id, api_key_name, root_id, root_run_id, first_route_id, first_model_display_name, status, started_at, last_active_at, last_event_sequence, observation_gap) VALUES ('int2', 'owner', 'k1', 'Key 1', 'int2', 'run2', 'tts-1', 'TTS 1', 'completed', 900000, 905000, 1, false)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO inference_run_observations(id, interaction_id, ingress_protocol, route_id, request_model, model_display_name, status, rejected_before_target, debug_enabled, started_at, last_active_at, finished_at, last_event_sequence) VALUES ('run2', 'int2', 'openai', 'tts-1', 'tts-1', 'TTS 1', 'completed', false, false, 900000, 905000, 905000, 1)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO model_turn_observations(id, run_id, interaction_id, route_id, model_display_name, api_key_id, api_key_name, status, started_at, finished_at, last_event_sequence) VALUES ('turn2', 'run2', 'int2', 'tts-1', 'TTS 1', 'k1', 'Key 1', 'completed', 900000, 905000, 1)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO target_attempt_observations(id, model_turn_id, run_id, interaction_id, target_id, backend_kind, provider_id, provider_name, worker_id, worker_name, engine_id, upstream_model, protocol, status, started_at, last_event_sequence) VALUES ('att-w1', 'turn2', 'run2', 'int2', 't-w1', 'worker', NULL, NULL, 'w-remote', 'GPU Worker', 'kokoro', 'af_heart', 'worker_rpc', 'running', 900000, 1)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE target_attempt_observations SET status='completed', finished_at=905000, duration_ms=5000, output_tokens=NULL, image_count=2, input_characters=150, audio_duration_ms=4200, last_event_sequence=2, billing_state='charged', billing_usd_nanos=2500 WHERE id='att-w1'")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+
+                let (ok_count, out_known, dur_known, out_sum, dur_sum, img_sum, char_sum, aud_sum, aud_known): (i64, i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+                    "SELECT successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count FROM stats_usage_buckets WHERE scope='global' AND identity='' AND bucket_start=900000",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!((ok_count, out_known, dur_known, out_sum, dur_sum, img_sum, char_sum, aud_sum, aud_known), (2, 1, 1, 200, 2000, 2, 150, 4200, 1));
+
+                let null_identities: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM stats_usage_buckets WHERE scope='provider' AND identity IS NULL",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(null_identities, 0);
+
+                let (w_req, w_ok, w_img, w_char, w_aud, w_aud_known, w_bill): (i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+                    "SELECT request_count, successful_attempt_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, billing_usd_unconverted_nanos FROM stats_usage_buckets WHERE scope='worker' AND identity='w-remote' AND bucket_start=900000",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!((w_req, w_ok, w_img, w_char, w_aud, w_aud_known, w_bill), (1, 1, 2, 150, 4200, 1, 2500));
+
+                let post_spend: i64 = sqlx::query_scalar(
+                    "SELECT spent_usd_unconverted_nanos FROM api_key_spend WHERE api_key_id='k1'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(post_spend, 7500);
+            }
+        })
+        .await;
+        isolated.close().await.unwrap();
+        if let Err(error) = result {
+            if error.is_panic() {
+                std::panic::resume_unwind(error.into_panic());
+            }
+            panic!("0067 Postgres migration test panicked: {error}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit large-DB benchmark for 0067 worker_foundation"]
+    async fn sqlite_worker_foundation_0067_large_db_benchmark() {
+        let rows: i64 = std::env::var("STRAVIA_0067_BENCH_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(250_000);
+        let dir = std::env::temp_dir().join(format!("stravia-0067-bench-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = sqlite_file_pool_through(&dir, 66).await;
+
+        sqlx::query("INSERT INTO api_keys(id, token, name) VALUES ('k1', 'sk-bench', 'Bench Key')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO providers(id, name, protocol, base_url, api_key) VALUES ('p1', 'Provider One', 'openai', 'https://example.com', 'secret')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO models(id, model_id, purpose) VALUES ('m1', 'chat-1', 'inference')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO model_backends(id, model_id, provider_id, model) VALUES ('t1', 'm1', 'p1', 'gpt-4o')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Seed 25,000 (interaction, run, turn) parents x 10 attempts = 250,000 attempts (realistic cardinality, O(N) setup).
+        let parent_runs = (rows / 10).max(1);
+        sqlx::query(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?1)
+             INSERT INTO interaction_observations(id, principal, api_key_id, api_key_name, root_id, root_run_id, first_route_id, first_model_display_name, status, started_at, last_active_at, last_event_sequence, observation_gap)
+             SELECT 'int-' || n, 'owner', 'k1', 'Bench Key', 'int-' || n, 'run-' || n, 'chat-1', 'Chat 1', 'completed', 900000, 902000, 1, 0 FROM seq",
+        )
+        .bind(parent_runs)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?1)
+             INSERT INTO inference_run_observations(id, interaction_id, ingress_protocol, route_id, request_model, model_display_name, status, rejected_before_target, debug_enabled, started_at, last_active_at, finished_at, last_event_sequence)
+             SELECT 'run-' || n, 'int-' || n, 'openai', 'chat-1', 'chat-1', 'Chat 1', 'completed', 0, 0, 900000, 902000, 902000, 1 FROM seq",
+        )
+        .bind(parent_runs)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?1)
+             INSERT INTO model_turn_observations(id, run_id, interaction_id, route_id, model_display_name, api_key_id, api_key_name, status, started_at, finished_at, last_event_sequence)
+             SELECT 'turn-' || n, 'run-' || n, 'int-' || n, 'chat-1', 'Chat 1', 'k1', 'Bench Key', 'completed', 900000, 902000, 1 FROM seq",
+        )
+        .bind(parent_runs)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?1)
+             INSERT INTO target_attempt_observations(id, model_turn_id, run_id, interaction_id, target_id, provider_id, provider_name, upstream_model, protocol, status, started_at, finished_at, duration_ms, input_tokens, output_tokens, cache_read_tokens, last_event_sequence, billing_state, billing_usd_nanos)
+             SELECT 'att-' || n, 'turn-' || (((n - 1) % ?2) + 1), 'run-' || (((n - 1) % ?2) + 1), 'int-' || (((n - 1) % ?2) + 1), 't1', 'p1', 'Provider One', 'gpt-4o', 'openai', 'completed', 900000, 901000, 1000, 100, 50, 10, n, CASE WHEN n <= 1000 THEN 'charged' ELSE NULL END, CASE WHEN n <= 1000 THEN 100 ELSE NULL END
+             FROM seq",
+        )
+        .bind(rows)
+        .bind(parent_runs)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let disk_bytes = |path: &std::path::Path| -> u64 {
+            ["gateway.db", "gateway.db-wal", "gateway.db-shm"]
+                .iter()
+                .map(|name| {
+                    std::fs::metadata(path.join(name))
+                        .map(|m| m.len())
+                        .unwrap_or(0)
+                })
+                .sum()
+        };
+        let pre_bytes = disk_bytes(&dir);
+        let pre_global: (i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum FROM stats_usage_buckets WHERE scope='global' AND identity='' AND bucket_start=900000",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let pre_spend: i64 = sqlx::query_scalar(
+            "SELECT spent_usd_unconverted_nanos FROM api_key_spend WHERE api_key_id='k1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        migrate_sqlite(&pool, None).await.unwrap();
+        let upgrade_elapsed = started.elapsed();
+
+        let rerun_started = std::time::Instant::now();
+        migrate_sqlite(&pool, None).await.unwrap();
+        let rerun_elapsed = rerun_started.elapsed();
+
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let post_bytes = disk_bytes(&dir);
+
+        let post_attempts: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM target_attempt_observations")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let post_global: (i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum FROM stats_usage_buckets WHERE scope='global' AND identity='' AND bucket_start=900000",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let post_spend: i64 = sqlx::query_scalar(
+            "SELECT spent_usd_unconverted_nanos FROM api_key_spend WHERE api_key_id='k1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(post_attempts, rows);
+        assert_eq!(post_global, pre_global);
+        assert_eq!(post_spend, pre_spend);
+
+        eprintln!(
+            "BENCH sqlite 0067 rows={rows} upgrade_ms={} rerun_ms={} pre_bytes={pre_bytes} post_bytes={post_bytes} delta_bytes={}",
+            upgrade_elapsed.as_millis(),
+            rerun_elapsed.as_millis(),
+            post_bytes as i64 - pre_bytes as i64
+        );
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit large-DB benchmark for 0067 worker_foundation"]
+    async fn postgres_worker_foundation_0067_large_db_benchmark() {
+        let Some(url) = std::env::var("DB_URL")
+            .ok()
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return;
+        };
+        let rows: i64 = std::env::var("STRAVIA_0067_BENCH_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(250_000);
+        let isolated =
+            crate::test_support::IsolatedPostgresSchema::connect_through(&url, "bench_0067", 66, 2)
+                .await
+                .unwrap();
+        let pool = isolated.pool.clone();
+        sqlx::query("INSERT INTO api_keys(id, token, name) VALUES ('k1', 'sk-bench', 'Bench Key')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO providers(id, name, protocol, base_url, api_key) VALUES ('p1', 'Provider One', 'openai', 'https://example.com', 'secret')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO models(id, model_id, purpose) VALUES ('m1', 'chat-1', 'inference')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO model_backends(id, model_id, provider_id, model) VALUES ('t1', 'm1', 'p1', 'gpt-4o')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO interaction_observations(id, principal, api_key_id, api_key_name, root_id, root_run_id, first_route_id, first_model_display_name, status, started_at, last_active_at, last_event_sequence, observation_gap) VALUES ('int1', 'owner', 'k1', 'Bench Key', 'int1', 'run1', 'chat-1', 'Chat 1', 'completed', 900000, 902000, 1, false)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO inference_run_observations(id, interaction_id, ingress_protocol, route_id, request_model, model_display_name, status, rejected_before_target, debug_enabled, started_at, last_active_at, finished_at, last_event_sequence) VALUES ('run1', 'int1', 'openai', 'chat-1', 'chat-1', 'Chat 1', 'completed', false, false, 900000, 902000, 902000, 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO model_turn_observations(id, run_id, interaction_id, route_id, model_display_name, api_key_id, api_key_name, status, started_at, finished_at, last_event_sequence) VALUES ('turn1', 'run1', 'int1', 'chat-1', 'Chat 1', 'k1', 'Bench Key', 'completed', 900000, 902000, 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO target_attempt_observations(id, model_turn_id, run_id, interaction_id, target_id, provider_id, provider_name, upstream_model, protocol, status, started_at, finished_at, duration_ms, input_tokens, output_tokens, cache_read_tokens, last_event_sequence, billing_state, billing_usd_nanos)
+             SELECT 'att-real-' || g, 'turn1', 'run1', 'int1', 't1', 'p1', 'Provider One', 'gpt-4o', 'openai', 'completed', 900000 + g, 901000 + g, 1000, 100, 50, 10, g, 'charged', 100
+             FROM generate_series(1, 1000) AS g",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        if rows > 1000 {
+            let bulk = rows - 1000;
+            sqlx::query("ALTER TABLE target_attempt_observations DISABLE TRIGGER stats_usage_attempt_change")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO target_attempt_observations(id, model_turn_id, run_id, interaction_id, target_id, provider_id, provider_name, upstream_model, protocol, status, started_at, finished_at, duration_ms, input_tokens, output_tokens, cache_read_tokens, last_event_sequence, billing_state, billing_usd_nanos)
+                 SELECT 'att-bulk-' || g, 'turn1', 'run1', 'int1', 't1', 'p1', 'Provider One', 'gpt-4o', 'openai', 'completed', 900000, 901000, 1000, 100, 50, 10, g + 1000, NULL, NULL
+                 FROM generate_series(1, $1) AS g",
+            )
+            .bind(bulk)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "ALTER TABLE target_attempt_observations ENABLE TRIGGER stats_usage_attempt_change",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let pre_bytes: i64 =
+            sqlx::query_scalar("SELECT pg_total_relation_size('target_attempt_observations')")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let pre_global: (i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum FROM stats_usage_buckets WHERE scope='global' AND identity='' AND bucket_start=900000",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let pre_spend: i64 = sqlx::query_scalar(
+            "SELECT spent_usd_unconverted_nanos FROM api_key_spend WHERE api_key_id='k1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        migrate_postgres(&pool, None).await.unwrap();
+        let upgrade_elapsed = started.elapsed();
+
+        let rerun_started = std::time::Instant::now();
+        migrate_postgres(&pool, None).await.unwrap();
+        let rerun_elapsed = rerun_started.elapsed();
+
+        let post_bytes: i64 =
+            sqlx::query_scalar("SELECT pg_total_relation_size('target_attempt_observations')")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let post_attempts: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM target_attempt_observations")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let post_global: (i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum FROM stats_usage_buckets WHERE scope='global' AND identity='' AND bucket_start=900000",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let post_spend: i64 = sqlx::query_scalar(
+            "SELECT spent_usd_unconverted_nanos FROM api_key_spend WHERE api_key_id='k1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(post_attempts, rows);
+        assert_eq!(post_global, pre_global);
+        assert_eq!(post_spend, pre_spend);
+
+        eprintln!(
+            "BENCH postgres 0067 rows={rows} upgrade_ms={} rerun_ms={} pre_rel_bytes={pre_bytes} post_rel_bytes={post_bytes} delta_bytes={}",
+            upgrade_elapsed.as_millis(),
+            rerun_elapsed.as_millis(),
+            post_bytes - pre_bytes
+        );
+        isolated.close().await.unwrap();
     }
 }
