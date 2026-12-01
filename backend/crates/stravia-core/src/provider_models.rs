@@ -776,7 +776,14 @@ pub(crate) fn has_explicit_operation_capabilities(values: &[Value]) -> bool {
     values.iter().any(|value| {
         matches!(
             value.as_str(),
-            Some("infer" | "search" | "media_image" | "image_output")
+            Some(
+                "infer"
+                    | "search"
+                    | "media_image"
+                    | "image_output"
+                    | "audio_speech"
+                    | "audio_transcription"
+            )
         )
     })
 }
@@ -794,11 +801,20 @@ fn supports_route_purpose_fields(
                     .any(|value| value.as_str() == Some(capability))
         })
     };
+    let declares_explicit = |capability| {
+        capabilities.is_some_and(|values| {
+            values
+                .iter()
+                .any(|value| value.as_str() == Some(capability))
+        })
+    };
     let output = match purpose {
         RoutePurpose::Inference if declares("infer") => "text",
         RoutePurpose::Inference => return false,
         RoutePurpose::ImageGeneration => "image",
         RoutePurpose::WebSearch => return declares("search"),
+        RoutePurpose::AudioSpeech => return declares_explicit("audio_speech"),
+        RoutePurpose::AudioTranscription => return declares_explicit("audio_transcription"),
     };
     output_modalities.is_some_and(|modalities| modalities.iter().any(|value| value == output))
 }
@@ -857,6 +873,8 @@ pub struct ProviderModelCounts {
     pub supports_inference: bool,
     pub supports_image_generation: bool,
     pub supports_web_search_model: bool,
+    pub supports_audio_speech: bool,
+    pub supports_audio_transcription: bool,
 }
 
 impl ProviderModelCounts {
@@ -865,6 +883,9 @@ impl ProviderModelCounts {
         self.supports_image_generation |=
             metadata.supports_route_purpose(RoutePurpose::ImageGeneration);
         self.supports_web_search_model |= metadata.supports_route_purpose(RoutePurpose::WebSearch);
+        self.supports_audio_speech |= metadata.supports_route_purpose(RoutePurpose::AudioSpeech);
+        self.supports_audio_transcription |=
+            metadata.supports_route_purpose(RoutePurpose::AudioTranscription);
     }
 
     pub fn route_purposes(self, search_channel: bool) -> Vec<RoutePurpose> {
@@ -877,6 +898,12 @@ impl ProviderModelCounts {
         }
         if search_channel && self.supports_web_search_model {
             purposes.push(RoutePurpose::WebSearch);
+        }
+        if self.supports_audio_speech {
+            purposes.push(RoutePurpose::AudioSpeech);
+        }
+        if self.supports_audio_transcription {
+            purposes.push(RoutePurpose::AudioTranscription);
         }
         purposes
     }
@@ -941,6 +968,16 @@ pub fn count_provider_models(
                 output_modalities.as_deref(),
                 capabilities.as_deref(),
                 RoutePurpose::WebSearch,
+            );
+            entry.supports_audio_speech |= supports_route_purpose_fields(
+                output_modalities.as_deref(),
+                capabilities.as_deref(),
+                RoutePurpose::AudioSpeech,
+            );
+            entry.supports_audio_transcription |= supports_route_purpose_fields(
+                output_modalities.as_deref(),
+                capabilities.as_deref(),
+                RoutePurpose::AudioTranscription,
             );
         }
     }

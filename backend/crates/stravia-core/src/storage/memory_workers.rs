@@ -261,7 +261,23 @@ impl WorkerStore for MemoryStorage {
         worker_id: &str,
     ) -> anyhow::Result<Vec<ResourceBlocker>> {
         let state = self.worker_state.read().await;
-        Ok(state.worker_blockers(worker_id))
+        let models = self.models.read().await;
+        let mut blockers = state.worker_blockers(worker_id);
+        for route in models.iter() {
+            for target in &route.targets {
+                if let Some((wid, eid, mid)) = target.destination.as_worker()
+                    && wid.as_str() == worker_id
+                {
+                    blockers.push(ResourceBlocker {
+                        kind: "route".to_owned(),
+                        id: target.id.to_string(),
+                        label: route.model_id.to_string(),
+                        detail: Some(format!("worker_engine={eid}, model={mid}")),
+                    });
+                }
+            }
+        }
+        Ok(blockers)
     }
 
     async fn delete_worker(
@@ -270,11 +286,27 @@ impl WorkerStore for MemoryStorage {
         guard: &dyn WorkerDeleteGuard,
     ) -> anyhow::Result<bool> {
         let guard_blockers = guard.check_delete(worker_id).await?;
+        let models = self.models.read().await;
         let mut state = self.worker_state.write().await;
         if !state.workers.contains_key(worker_id) {
             return Ok(false);
         }
         let mut blockers = state.worker_blockers(worker_id);
+        for route in models.iter() {
+            for target in &route.targets {
+                if let Some((wid, eid, mid)) = target.destination.as_worker()
+                    && wid.as_str() == worker_id
+                {
+                    blockers.push(ResourceBlocker {
+                        kind: "route".to_owned(),
+                        id: target.id.to_string(),
+                        label: route.model_id.to_string(),
+                        detail: Some(format!("worker_engine={eid}, model={mid}")),
+                    });
+                }
+            }
+        }
+        drop(models);
         blockers.extend(guard_blockers);
         if !blockers.is_empty() {
             return Err(ResourceInUseError::new("worker is still referenced", blockers).into());
@@ -743,7 +775,25 @@ impl WorkerStore for MemoryStorage {
         model_id: &str,
     ) -> anyhow::Result<Vec<ResourceBlocker>> {
         let state = self.worker_state.read().await;
-        Ok(state.model_blockers(worker_id, engine_id, model_id))
+        let models = self.models.read().await;
+        let mut blockers = state.model_blockers(worker_id, engine_id, model_id);
+        for route in models.iter() {
+            for target in &route.targets {
+                if let Some((wid, eid, mid)) = target.destination.as_worker()
+                    && wid.as_str() == worker_id
+                    && eid.as_str() == engine_id
+                    && mid.as_str() == model_id
+                {
+                    blockers.push(ResourceBlocker {
+                        kind: "route".to_owned(),
+                        id: target.id.to_string(),
+                        label: route.model_id.to_string(),
+                        detail: Some(format!("worker={worker_id}, engine={engine_id}")),
+                    });
+                }
+            }
+        }
+        Ok(blockers)
     }
 
     async fn issue_transfer_grant(

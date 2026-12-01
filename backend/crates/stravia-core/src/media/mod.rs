@@ -180,10 +180,13 @@ pub(crate) async fn route_metadata(
 ) -> MediaRoute {
     let mut targets = Vec::with_capacity(route.targets.len());
     for target in route.targets.iter().filter(|target| target.enabled) {
+        let Some((provider_id, model)) = target.destination.as_provider() else {
+            continue;
+        };
         let metadata = gateway
             .storage
             .provider_models()
-            .find(target.provider_id().as_str(), target.model().as_str())
+            .find(provider_id.as_str(), model.as_str())
             .await
             .ok()
             .flatten()
@@ -196,8 +199,8 @@ pub(crate) async fn route_metadata(
             continue;
         }
         targets.push(MediaTarget {
-            provider_id: target.provider_id().clone().into(),
-            model: target.model().clone().into(),
+            provider_id: provider_id.clone().into(),
+            model: model.clone().into(),
             input_modalities: metadata
                 .as_ref()
                 .map(|metadata| metadata.effective_modalities().input.clone())

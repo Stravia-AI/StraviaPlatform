@@ -799,23 +799,29 @@ mod tests {
                 targets: vec![
                     CreateTarget {
                         provider_id: primary.id.clone(),
+                        worker_id: None,
+                        worker_engine_id: None,
                         model: "primary-model".into(),
                         enabled: true,
                         priority: Some(1),
                         first_token_timeout_ms: None,
                         target_retry_budget: None,
                         target_cooldown_ms: None,
+                        max_queue_wait_ms: None,
                         config_mode: None,
                         thinking_level_map: Vec::new(),
                     },
                     CreateTarget {
                         provider_id: fallback.id.clone(),
+                        worker_id: None,
+                        worker_engine_id: None,
                         model: "fallback-model".into(),
                         enabled: true,
                         priority: Some(2),
                         first_token_timeout_ms: None,
                         target_retry_budget: None,
                         target_cooldown_ms: None,
+                        max_queue_wait_ms: None,
                         config_mode: None,
                         thinking_level_map: Vec::new(),
                     },
@@ -832,18 +838,18 @@ mod tests {
         assert_eq!(
             routes[0]
                 .primary_target()
-                .map(|target| target.provider_id().as_str()),
+                .and_then(|target| target.provider_id().map(|id| id.as_str())),
             Some(fallback.id.as_str())
         );
         assert_eq!(
             routes[0]
                 .primary_target()
-                .map(|target| target.model().as_str()),
+                .and_then(|target| target.model().map(|m| m.as_str())),
             Some("fallback-model")
         );
         assert_eq!(routes[0].targets.len(), 1);
         assert_eq!(
-            routes[0].targets[0].provider_id().as_str(),
+            routes[0].targets[0].provider_id().unwrap().as_str(),
             fallback.id.as_str()
         );
         assert!(

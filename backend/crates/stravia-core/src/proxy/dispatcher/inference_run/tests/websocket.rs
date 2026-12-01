@@ -194,6 +194,7 @@ async fn reusable_websocket_does_not_cross_effective_proxy_changes() {
         .expect("configured Route")
         .targets[0]
         .provider_id()
+        .unwrap()
         .clone();
     gateway
         .admin()

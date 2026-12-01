@@ -59,7 +59,7 @@ pub struct MemoryStorage {
     fallback_history_epoch: Arc<std::sync::atomic::AtomicI64>,
     prompt_admissions: Arc<RwLock<MemoryAdmissions>>,
     providers: Arc<RwLock<Vec<Provider>>>,
-    models: Arc<RwLock<Vec<RouteConfig>>>,
+    pub(super) models: Arc<RwLock<Vec<RouteConfig>>>,
     settings: Arc<RwLock<Vec<(String, String)>>>,
     provider_models: Arc<RwLock<Vec<ProviderModelRecord>>>,
     model_sync_states: Arc<RwLock<std::collections::HashMap<String, ProviderModelSyncState>>>,
@@ -534,7 +534,7 @@ impl ProviderStore for MemoryStorage {
         for route in routes.iter_mut() {
             route
                 .targets
-                .retain(|target| target.provider_id().as_str() != id);
+                .retain(|target| target.provider_id().is_none_or(|pid| pid.as_str() != id));
             route.refresh_supported_thinking_levels();
         }
         routes.retain(|route| !route.targets.is_empty());
@@ -840,6 +840,7 @@ impl RouteStore for MemoryStorage {
                 .default_thinking_level
                 .map(|level| level.as_str().to_owned());
             route.billing = billing;
+            route.refresh_supported_thinking_levels();
             return Ok(route.clone());
         }
         let created_at = routes
@@ -852,15 +853,29 @@ impl RouteStore for MemoryStorage {
             .find(|route| route.id == storage_id)
             .map(|route| route.targets.as_slice())
             .unwrap_or(&[]);
-        let targets = input
+        let resolved_targets = input
             .targets
             .expect("checked target replacement")
             .into_iter()
             .map(|target| {
-                let destination = crate::db::identity::TargetDestination::new(
-                    target.provider_id.trim().into(),
-                    target.model.trim().into(),
-                );
+                let destination = target.resolve_destination()?;
+                Ok((target, destination))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        {
+            let workers = self.worker_state.read().await;
+            for (_, destination) in &resolved_targets {
+                if let Some(worker_id) = destination.worker_id() {
+                    anyhow::ensure!(
+                        workers.workers.contains_key(worker_id.as_str()),
+                        "worker not found: {worker_id}"
+                    );
+                }
+            }
+        }
+        let targets = resolved_targets
+            .into_iter()
+            .map(|(target, destination)| {
                 let previous = existing_targets
                     .iter()
                     .find(|current| current.destination == destination);
@@ -881,6 +896,7 @@ impl RouteStore for MemoryStorage {
                     target_cooldown_ms: target
                         .target_cooldown_ms
                         .unwrap_or(DEFAULT_TARGET_COOLDOWN_MS),
+                    max_queue_wait_ms: target.max_queue_wait_ms,
                     config_mode: target.config_mode.unwrap_or_default(),
                     created_at: previous
                         .map(|current| current.created_at.clone())
@@ -1186,8 +1202,10 @@ impl ProviderModelStore for MemoryStorage {
                     for route in routes.iter_mut() {
                         let mut route_changed = false;
                         for target in route.targets.iter_mut() {
-                            if target.provider_id().as_str() != provider_id
-                                || target.model().as_str() != update.model_id
+                            if target
+                                .provider_id()
+                                .is_none_or(|id| id.as_str() != provider_id)
+                                || target.model().is_none_or(|m| m.as_str() != update.model_id)
                             {
                                 continue;
                             }
@@ -1320,8 +1338,10 @@ impl ProviderModelStore for MemoryStorage {
         if let Some(generated) = input.generated_thinking_level_map.as_deref() {
             for (route_index, route) in routes.iter().enumerate() {
                 for (target_index, target) in route.targets.iter().enumerate() {
-                    if target.provider_id().as_str() != provider_id
-                        || target.model().as_str() != model_id
+                    if target
+                        .provider_id()
+                        .is_none_or(|id| id.as_str() != provider_id)
+                        || target.model().is_none_or(|m| m.as_str() != model_id)
                     {
                         continue;
                     }
@@ -1937,11 +1957,14 @@ mod tests {
         crate::db::models::CreateTarget {
             enabled: true,
             provider_id: provider_id.into(),
+            worker_id: None,
+            worker_engine_id: None,
             model: model.into(),
             priority: Some(1),
             first_token_timeout_ms: None,
             target_retry_budget: None,
             target_cooldown_ms: None,
+            max_queue_wait_ms: None,
             config_mode: None,
             thinking_level_map: Vec::new(),
         }
@@ -2020,7 +2043,7 @@ mod tests {
             .await
             .expect("replace Route aggregate");
         assert_eq!(updated.targets.len(), 1);
-        assert_eq!(updated.targets[0].provider_id(), "p2");
+        assert_eq!(updated.targets[0].provider_id().unwrap(), "p2");
         assert_eq!(updated.targets[0].id, surviving_id);
         assert_eq!(updated.targets[0].created_at, surviving_created_at);
     }
@@ -2079,12 +2102,12 @@ mod tests {
             .expect("get")
             .expect("surviving Route");
         assert_eq!(survivor.targets.len(), 1);
-        assert_eq!(survivor.targets[0].provider_id(), "p2");
+        assert_eq!(survivor.targets[0].provider_id().unwrap(), "p2");
         assert!(!survivor.targets[0].enabled);
         assert_eq!(
             survivor
                 .primary_target()
-                .map(|target| target.provider_id().as_str()),
+                .and_then(|target| target.provider_id().map(|id| id.as_str())),
             Some("p2")
         );
     }
@@ -2949,7 +2972,7 @@ mod tests {
         // 不相关 Target 完全不动：map、Target ID 与其他字段保留。
         assert_eq!(active.targets[2].thinking_level_map, unrelated_map);
         assert_eq!(active.targets[2].id, unrelated_target_id);
-        assert_eq!(active.targets[2].provider_id().as_str(), "other");
+        assert_eq!(active.targets[2].provider_id().unwrap().as_str(), "other");
 
         assert_eq!(
             active.supported_thinking_levels,

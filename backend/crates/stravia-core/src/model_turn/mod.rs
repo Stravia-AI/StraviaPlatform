@@ -25,7 +25,14 @@ pub(crate) fn route_purpose_supports_capability(
     match capability {
         Capability::Search => purpose == RoutePurpose::WebSearch,
         Capability::MediaImage => purpose == RoutePurpose::ImageGeneration,
-        _ => purpose != RoutePurpose::WebSearch,
+        Capability::Infer | Capability::Compact => matches!(
+            purpose,
+            RoutePurpose::Inference | RoutePurpose::ImageGeneration
+        ),
+        _ => !matches!(
+            purpose,
+            RoutePurpose::WebSearch | RoutePurpose::AudioSpeech | RoutePurpose::AudioTranscription
+        ),
     }
 }
 
@@ -37,18 +44,20 @@ mod route_purpose_tests {
 
     #[test]
     fn operation_requires_matching_route_purpose() {
-        for purpose in [
-            RoutePurpose::Inference,
-            RoutePurpose::ImageGeneration,
-            RoutePurpose::WebSearch,
-        ] {
+        for purpose in RoutePurpose::ALL {
             assert_eq!(
                 route_purpose_supports_capability(purpose, Capability::Infer),
-                purpose != RoutePurpose::WebSearch
+                matches!(
+                    purpose,
+                    RoutePurpose::Inference | RoutePurpose::ImageGeneration
+                )
             );
             assert_eq!(
                 route_purpose_supports_capability(purpose, Capability::Compact),
-                purpose != RoutePurpose::WebSearch
+                matches!(
+                    purpose,
+                    RoutePurpose::Inference | RoutePurpose::ImageGeneration
+                )
             );
             assert_eq!(
                 route_purpose_supports_capability(purpose, Capability::Search),
@@ -289,14 +298,14 @@ pub(crate) fn normalize_request_headers<'a>(
 
 use stravia_runtime_contract::model_turn::{CanonicalEvent, CanonicalEventStream, ModelTurnError};
 
-fn allowance_suspended_error() -> ModelTurnError {
+pub(crate) fn allowance_suspended_error() -> ModelTurnError {
     ModelTurnError::new(
         "allowance_suspended",
         "All Targets for this model are paused because their upstream allowance is exhausted.",
     )
 }
 
-fn mixed_allowance_exclusions_error() -> ModelTurnError {
+pub(crate) fn mixed_allowance_exclusions_error() -> ModelTurnError {
     ModelTurnError::new("provider_unavailable", "No eligible Target remains")
 }
 

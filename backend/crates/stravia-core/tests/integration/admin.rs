@@ -669,12 +669,15 @@ async fn provider_models_persist_direct_edits_and_cost_rules() -> anyhow::Result
                 balance: None,
                 targets: vec![CreateTarget {
                     provider_id: provider.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: model.id.clone(),
                     enabled: true,
                     priority: Some(17),
                     first_token_timeout_ms: Some(31_000),
                     target_retry_budget: Some(3),
                     target_cooldown_ms: Some(42_000),
+                    max_queue_wait_ms: None,
                     config_mode: None,
                     thinking_level_map: Vec::new(),
                 }],
@@ -698,12 +701,15 @@ async fn provider_models_persist_direct_edits_and_cost_rules() -> anyhow::Result
                     is_enabled: Some(is_enabled),
                     targets: Some(vec![CreateTarget {
                         provider_id: provider.id.clone(),
+                        worker_id: None,
+                        worker_engine_id: None,
                         model: model.id.clone(),
                         enabled: true,
                         priority: Some(17),
                         first_token_timeout_ms: Some(31_000),
                         target_retry_budget: Some(3),
                         target_cooldown_ms: Some(42_000),
+                        max_queue_wait_ms: None,
                         config_mode: None,
                         thinking_level_map: mappings,
                     }]),
@@ -935,12 +941,15 @@ async fn manual_provider_models_are_partial_and_do_not_mutate_routes() -> anyhow
             balance: Some("traffic_equalization".to_string()),
             targets: vec![stravia_core::db::models::CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "private/model".to_string(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -1427,23 +1436,29 @@ async fn copy_provider_can_copy_matching_route_targets_to_copied_provider() -> a
             targets: vec![
                 CreateTarget {
                     provider_id: original.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "source-upstream-model".to_string(),
                     enabled: true,
                     priority: Some(100_000),
                     first_token_timeout_ms: None,
                     target_retry_budget: None,
                     target_cooldown_ms: None,
+                    max_queue_wait_ms: None,
                     config_mode: None,
                     thinking_level_map: Vec::new(),
                 },
                 CreateTarget {
                     provider_id: fallback.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "fallback-upstream-model".to_string(),
                     enabled: true,
                     priority: Some(0),
                     first_token_timeout_ms: None,
                     target_retry_budget: None,
                     target_cooldown_ms: None,
+                    max_queue_wait_ms: None,
                     config_mode: None,
                     thinking_level_map: Vec::new(),
                 },
@@ -1490,22 +1505,37 @@ async fn copy_provider_can_copy_matching_route_targets_to_copied_provider() -> a
     let primary = updated_model
         .primary_target()
         .expect("retained primary Target");
-    assert_eq!(primary.provider_id().as_str(), original.id.as_str());
-    assert_eq!(primary.model().as_str(), "source-upstream-model");
+    assert_eq!(
+        primary.provider_id().unwrap().as_str(),
+        original.id.as_str()
+    );
+    assert_eq!(primary.model().unwrap().as_str(), "source-upstream-model");
     assert_eq!(updated_model.targets.len(), 3);
     assert!(updated_model.targets.iter().any(|target| {
-        target.provider_id().as_str() == original.id.as_str()
-            && target.model().as_str() == "source-upstream-model"
+        target
+            .provider_id()
+            .is_some_and(|id| id.as_str() == original.id.as_str())
+            && target
+                .model()
+                .is_some_and(|m| m.as_str() == "source-upstream-model")
             && target.priority == 100_000
     }));
     assert!(updated_model.targets.iter().any(|target| {
-        target.provider_id().as_str() == copied.id.as_str()
-            && target.model().as_str() == "source-upstream-model"
+        target
+            .provider_id()
+            .is_some_and(|id| id.as_str() == copied.id.as_str())
+            && target
+                .model()
+                .is_some_and(|m| m.as_str() == "source-upstream-model")
             && target.priority == 100_000
     }));
     assert!(updated_model.targets.iter().any(|target| {
-        target.provider_id().as_str() == fallback.id.as_str()
-            && target.model().as_str() == "fallback-upstream-model"
+        target
+            .provider_id()
+            .is_some_and(|id| id.as_str() == fallback.id.as_str())
+            && target
+                .model()
+                .is_some_and(|m| m.as_str() == "fallback-upstream-model")
             && target.priority == 0
     }));
 
@@ -1532,12 +1562,15 @@ async fn copy_provider_does_not_append_targets_by_default() -> anyhow::Result<()
             balance: None,
             targets: vec![stravia_core::db::models::CreateTarget {
                 provider_id: original.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "source-upstream-model".to_string(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -1552,7 +1585,7 @@ async fn copy_provider_does_not_append_targets_by_default() -> anyhow::Result<()
     assert_eq!(models.len(), 1);
     assert_eq!(models[0].targets.len(), 1);
     assert_eq!(
-        models[0].targets[0].provider_id().as_str(),
+        models[0].targets[0].provider_id().unwrap().as_str(),
         original.id.as_str()
     );
 
@@ -2209,12 +2242,15 @@ async fn config_epoch_starts_at_zero_and_increments_on_model_create() -> anyhow:
             balance: Some("traffic_equalization".to_string()),
             targets: vec![stravia_core::db::models::CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "gpt-4".to_string(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -2259,12 +2295,15 @@ async fn config_epoch_increments_on_model_update_and_delete() -> anyhow::Result<
             balance: Some("traffic_equalization".to_string()),
             targets: vec![stravia_core::db::models::CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "gpt-4".to_string(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],

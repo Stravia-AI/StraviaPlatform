@@ -80,7 +80,11 @@ fn filter_identities(filter: &StatsFilter) -> Vec<String> {
 
 // 与 SQLite 一致：部分未知不丢弃已知用量，未报告缓存读取时不给派生输入折扣。
 const ROUTE_SCHEDULING_SQL: &str =
-    "SELECT provider_id || ':' || upstream_model AS target_key,
+    "SELECT CASE
+                WHEN backend_kind = 'worker'
+                THEN 'worker://' || length(worker_id) || '/' || worker_id || '/' || length(engine_id) || '/' || engine_id || '/' || upstream_model
+                ELSE provider_id || ':' || upstream_model
+            END AS target_key,
         SUM(input_tokens)::BIGINT AS input_tokens_1h,
         SUM(output_tokens)::BIGINT AS output_tokens_1h,
         SUM(cache_read_tokens)::BIGINT AS cache_read_tokens_1h,
@@ -95,14 +99,22 @@ const ROUTE_SCHEDULING_SQL: &str =
         CASE WHEN COUNT(*) FILTER (WHERE status = 'completed') > 0
                    AND COUNT(*) FILTER (WHERE status = 'completed' AND duration_ms IS NULL) = 0
              THEN (SUM(duration_ms) FILTER (WHERE status = 'completed'))::BIGINT END AS successful_upstream_ms_1h,
+        CASE WHEN COUNT(*) FILTER (WHERE status = 'completed') > 0
+                   AND COUNT(*) FILTER (WHERE status = 'completed' AND COALESCE(first_token_ms, duration_ms) IS NULL) = 0
+             THEN (SUM(COALESCE(first_token_ms, duration_ms)) FILTER (WHERE status = 'completed'))::BIGINT END AS successful_first_token_ms_1h,
+        (SUM(audio_duration_ms) FILTER (WHERE status = 'completed'))::BIGINT AS successful_audio_duration_ms_1h,
         NULL::DOUBLE PRECISION AS cost_input,
         NULL::DOUBLE PRECISION AS cost_output,
         NULL::DOUBLE PRECISION AS cost_cache_read,
         NULL::DOUBLE PRECISION AS cost_cache_write
              FROM target_attempt_observations
              WHERE started_at >= $1
-               AND provider_id <> '' AND upstream_model <> ''
-             GROUP BY provider_id, upstream_model";
+               AND upstream_model <> ''
+               AND (
+                   (backend_kind = 'provider' AND provider_id IS NOT NULL AND provider_id <> '')
+                   OR (backend_kind = 'worker' AND worker_id IS NOT NULL AND worker_id <> '' AND engine_id IS NOT NULL AND engine_id <> '')
+               )
+             GROUP BY backend_kind, provider_id, worker_id, engine_id, upstream_model";
 
 // Display buckets start at the selected boundary and retain the final partial bucket.
 fn display_bucket_ms(start: i64, end: i64, requested: i64) -> i64 {

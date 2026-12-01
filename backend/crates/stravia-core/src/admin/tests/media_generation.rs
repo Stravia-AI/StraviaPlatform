@@ -162,23 +162,29 @@ impl GenerationRouteFixture {
                 targets: vec![
                     CreateTarget {
                         provider_id: self.compatible_provider.id.clone(),
+                        worker_id: None,
+                        worker_engine_id: None,
                         model: CODEX_MODEL.into(),
                         enabled: true,
                         priority: Some(17),
                         first_token_timeout_ms: Some(1_234),
                         target_retry_budget: Some(2),
                         target_cooldown_ms: Some(5_678),
+                        max_queue_wait_ms: None,
                         config_mode: None,
                         thinking_level_map: Vec::new(),
                     },
                     CreateTarget {
                         provider_id: self.incompatible_provider.id.clone(),
+                        worker_id: None,
+                        worker_engine_id: None,
                         model: CODEX_MODEL.into(),
                         enabled: incompatible_enabled,
                         priority: Some(-3),
                         first_token_timeout_ms: Some(4_321),
                         target_retry_budget: Some(1),
                         target_cooldown_ms: Some(8_765),
+                        max_queue_wait_ms: None,
                         config_mode: None,
                         thinking_level_map: Vec::new(),
                     },
@@ -202,17 +208,13 @@ impl GenerationRouteFixture {
         route
             .targets
             .iter()
-            .map(|target| CreateTarget {
-                provider_id: target.provider_id().clone().into(),
-                model: target.model().clone().into(),
-                enabled: target.enabled
-                    || target.provider_id().as_str() == self.incompatible_provider.id.as_str(),
-                priority: Some(target.priority),
-                first_token_timeout_ms: Some(target.first_token_timeout_ms),
-                target_retry_budget: Some(target.target_retry_budget),
-                target_cooldown_ms: Some(target.target_cooldown_ms),
-                config_mode: Some(target.config_mode),
-                thinking_level_map: target.thinking_level_map.clone(),
+            .map(|target| {
+                let mut created = CreateTarget::from_target_config(target);
+                created.enabled = target.enabled
+                    || target
+                        .provider_id()
+                        .is_some_and(|id| id.as_str() == self.incompatible_provider.id.as_str());
+                created
             })
             .collect()
     }
@@ -257,7 +259,11 @@ async fn route_qualification_is_atomic_and_a_stale_binding_can_be_disabled() -> 
     let primary = persisted_route
         .targets
         .iter()
-        .find(|target| target.provider_id().as_str() == fixture.compatible_provider.id.as_str())
+        .find(|target| {
+            target
+                .provider_id()
+                .is_some_and(|id| id.as_str() == fixture.compatible_provider.id.as_str())
+        })
         .expect("image-capable Target");
     assert_eq!(
         (
@@ -271,7 +277,11 @@ async fn route_qualification_is_atomic_and_a_stale_binding_can_be_disabled() -> 
     let standby = persisted_route
         .targets
         .iter()
-        .find(|target| target.provider_id().as_str() == fixture.incompatible_provider.id.as_str())
+        .find(|target| {
+            target
+                .provider_id()
+                .is_some_and(|id| id.as_str() == fixture.incompatible_provider.id.as_str())
+        })
         .expect("disabled incompatible Target");
     assert!(!standby.enabled);
     assert_eq!(
@@ -421,7 +431,9 @@ async fn modality_filter_excludes_only_mismatches_before_real_adapter_validation
         retained
             .targets
             .iter()
-            .find(|target| target.provider_id().as_str() == provider_id)
+            .find(|target| target
+                .provider_id()
+                .is_some_and(|id| id.as_str() == provider_id))
             .unwrap()
             .purpose_mismatch
     );

@@ -26,9 +26,26 @@ impl Default for RpmConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DestinationRpmLimit {
+    #[serde(default)]
     pub provider_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_engine_id: Option<String>,
     pub model: String,
     pub rpm_limit: Option<i32>,
+}
+
+impl DestinationRpmLimit {
+    pub(crate) fn destination_key(&self) -> super::runtime::DestinationKey {
+        if let (Some(worker_id), Some(engine_id)) =
+            (self.worker_id.as_deref(), self.worker_engine_id.as_deref())
+        {
+            super::runtime::DestinationKey::for_worker(worker_id, engine_id, &self.model)
+        } else {
+            super::runtime::DestinationKey::for_provider(&self.provider_id, &self.model)
+        }
+    }
 }
 
 impl RpmConfig {
@@ -53,11 +70,35 @@ impl RpmConfig {
         anyhow::ensure!(self.queue_capacity > 0, "queue_capacity must be positive");
         let mut destinations = HashSet::new();
         for destination in &self.destinations {
-            anyhow::ensure!(
-                !destination.provider_id.trim().is_empty()
-                    && destination.provider_id.trim() == destination.provider_id,
-                "provider_id must be nonempty and trimmed"
-            );
+            let has_worker =
+                destination.worker_id.is_some() || destination.worker_engine_id.is_some();
+            if has_worker {
+                anyhow::ensure!(
+                    destination.provider_id.is_empty(),
+                    "destination cannot specify both provider_id and worker_id/worker_engine_id"
+                );
+                let worker_id = destination
+                    .worker_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("worker_id must be nonempty and trimmed"))?;
+                let engine_id = destination.worker_engine_id.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("worker_engine_id must be nonempty and trimmed")
+                })?;
+                anyhow::ensure!(
+                    !worker_id.trim().is_empty() && worker_id.trim() == worker_id,
+                    "worker_id must be nonempty and trimmed"
+                );
+                anyhow::ensure!(
+                    !engine_id.trim().is_empty() && engine_id.trim() == engine_id,
+                    "worker_engine_id must be nonempty and trimmed"
+                );
+            } else {
+                anyhow::ensure!(
+                    !destination.provider_id.trim().is_empty()
+                        && destination.provider_id.trim() == destination.provider_id,
+                    "provider_id must be nonempty and trimmed"
+                );
+            }
             anyhow::ensure!(
                 !destination.model.trim().is_empty()
                     && destination.model.trim() == destination.model,
@@ -68,7 +109,7 @@ impl RpmConfig {
                 "rpm_limit must be positive or null"
             );
             anyhow::ensure!(
-                destinations.insert((&destination.provider_id, &destination.model)),
+                destinations.insert(destination.destination_key()),
                 "duplicate destination RPM configuration"
             );
         }

@@ -192,6 +192,7 @@ async fn retry_window_fixture(
         gateway_with_captured_thinking(model, true, "backup response", None).await;
     let success = gateway.admin().get_model(model).await.unwrap().targets[0]
         .provider_id()
+        .unwrap()
         .to_string();
     let (url, calls) = serve_rate_limit_then_success(retry_after).await;
     let limited = add_captured_thinking_provider(&gateway, url).await;
@@ -270,6 +271,7 @@ async fn retry_after_within_window_respects_delay() {
         .unwrap()
         .targets[0]
         .provider_id()
+        .unwrap()
         .to_string();
     let mut configured = thinking_target(&provider, &[], 20);
     configured.first_token_timeout_ms = Some(2_000);
@@ -604,12 +606,15 @@ async fn gateway_with_captured_protocol(
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "upstream-model".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -629,12 +634,15 @@ async fn gateway_with_captured_protocol(
                 balance: None,
                 targets: vec![CreateTarget {
                     provider_id: provider.id,
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "upstream-model".into(),
                     enabled: true,
                     priority: None,
                     first_token_timeout_ms: None,
                     target_retry_budget: None,
                     target_cooldown_ms: None,
+                    max_queue_wait_ms: None,
                     config_mode: None,
                     thinking_level_map: Vec::new(),
                 }],
@@ -843,11 +851,14 @@ async fn first_token_timeout_fixture(
             targets: vec![CreateTarget {
                 enabled: true,
                 provider_id: provider.id,
+                worker_id: None,
+                worker_engine_id: None,
                 model: "upstream-model".into(),
                 priority: None,
                 first_token_timeout_ms: Some(timeout_ms),
                 target_retry_budget: Some(0),
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -1197,11 +1208,14 @@ async fn run_anthropic_reasoning_rejection(
             targets: vec![CreateTarget {
                 enabled: true,
                 provider_id: provider.id,
+                worker_id: None,
+                worker_engine_id: None,
                 model: "upstream-model".into(),
                 priority: None,
                 first_token_timeout_ms: Some(first_token_timeout_ms),
                 target_retry_budget: Some(target_retry_budget),
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -1332,12 +1346,15 @@ async fn request_scoped_http_errors_count_without_same_target_retries() {
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: provider.id,
+                worker_id: None,
+                worker_engine_id: None,
                 model: "upstream-model".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -1730,12 +1747,15 @@ mod rpm_admission {
     fn target(provider: &str) -> CreateTarget {
         CreateTarget {
             provider_id: provider.into(),
+            worker_id: None,
+            worker_engine_id: None,
             model: "upstream-model".into(),
             enabled: true,
             priority: Some(0),
             first_token_timeout_ms: Some(60_000),
             target_retry_budget: Some(0),
             target_cooldown_ms: Some(0),
+            max_queue_wait_ms: None,
             config_mode: None,
             thinking_level_map: Vec::new(),
         }
@@ -1826,6 +1846,8 @@ mod rpm_admission {
     fn destination(provider: &str, limit: i32) -> DestinationRpmLimit {
         DestinationRpmLimit {
             provider_id: provider.into(),
+            worker_id: None,
+            worker_engine_id: None,
             model: "upstream-model".into(),
             rpm_limit: Some(limit),
         }
@@ -2776,12 +2798,15 @@ async fn execute_tools_without_model_capability_declarations() {
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: provider.id,
+                worker_id: None,
+                worker_engine_id: None,
                 model: "upstream-model".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -2984,12 +3009,15 @@ fn restricted_thinking_map(levels: &[ThinkingLevel]) -> Vec<crate::thinking::Thi
 fn thinking_target(provider_id: &str, levels: &[ThinkingLevel], priority: i32) -> CreateTarget {
     CreateTarget {
         provider_id: provider_id.into(),
+        worker_id: None,
+        worker_engine_id: None,
         model: "upstream-model".into(),
         enabled: true,
         priority: Some(priority),
         first_token_timeout_ms: None,
         target_retry_budget: Some(0),
         target_cooldown_ms: None,
+        max_queue_wait_ms: None,
         config_mode: None,
         thinking_level_map: restricted_thinking_map(levels),
     }
@@ -3247,6 +3275,7 @@ async fn target_thinking_uses_selected_mapping_instead_of_route_intersection() {
             .expect("Route")
             .targets[0]
             .provider_id()
+            .unwrap()
             .to_string();
         let (second_url, second_capture) = serve_openai_capture_text("ok").await;
         let second_provider = add_captured_thinking_provider(&gateway, second_url).await;
@@ -3292,6 +3321,7 @@ async fn target_thinking_prefers_upward_then_falls_back_downward() {
             .expect("Route")
             .targets[0]
             .provider_id()
+            .unwrap()
             .to_string();
         set_thinking_targets(
             &gateway,
@@ -3328,6 +3358,7 @@ async fn target_thinking_filters_model_efforts_before_selecting_nearest_mapping(
             gateway_with_captured_thinking(model, true, "ok", None).await;
         let provider = gateway.admin().get_model(model).await.unwrap().targets[0]
             .provider_id()
+            .unwrap()
             .to_owned();
         set_thinking_metadata(&gateway, &provider, Some(&declared)).await;
         // 持久映射刻意保留 Medium：运行时模型授权比管理面的协议可写性校验更严格。
@@ -3360,6 +3391,7 @@ async fn target_thinking_distinguishes_unknown_efforts_from_explicit_empty_suppo
             gateway_with_captured_protocol(model, true, "ok", None, "open-responses").await;
         let provider = gateway.admin().get_model(model).await.unwrap().targets[0]
             .provider_id()
+            .unwrap()
             .to_owned();
         set_thinking_metadata(&gateway, &provider, declared).await;
         set_thinking_targets(
@@ -3391,6 +3423,7 @@ async fn target_thinking_sends_model_declared_future_native_effort() {
         gateway_with_captured_protocol(model, true, "ok", None, "anthropic-messages").await;
     let provider = gateway.admin().get_model(model).await.unwrap().targets[0]
         .provider_id()
+        .unwrap()
         .to_owned();
     set_thinking_metadata(&gateway, &provider, Some(&["future-native"])).await;
     let mut target = thinking_target(&provider, &[ThinkingLevel::High], 10);
@@ -3421,6 +3454,7 @@ async fn target_thinking_failover_restarts_from_original_level() {
         .expect("Route")
         .targets[0]
         .provider_id()
+        .unwrap()
         .to_string();
     let (failure_url, failure_calls) = serve_openai_status(
         429,
@@ -3468,6 +3502,7 @@ async fn target_thinking_unconfigured_target_sends_without_effort_instead_of_fai
         .expect("Route")
         .targets[0]
         .provider_id()
+        .unwrap()
         .to_string();
     let (second_url, second_capture) = serve_openai_capture_text("ok").await;
     let second_provider = add_captured_thinking_provider(&gateway, second_url).await;
@@ -3537,17 +3572,12 @@ async fn route_default_thinking_level_is_dropped_when_no_level_is_supported() {
         .update_model(
             "empty-support-model",
             crate::db::models::UpdateRoute {
-                targets: Some(vec![crate::db::models::CreateTarget {
-                    provider_id: target.provider_id().clone().into(),
-                    model: target.model().clone().into(),
-                    enabled: true,
-                    priority: None,
-                    first_token_timeout_ms: None,
-                    target_retry_budget: None,
-                    target_cooldown_ms: None,
-                    config_mode: None,
-                    thinking_level_map: hidden_map,
-                }]),
+                targets: Some(vec![crate::db::models::CreateTarget::from_target_config(
+                    &crate::db::models::TargetConfig {
+                        thinking_level_map: hidden_map,
+                        ..target
+                    },
+                )]),
                 ..Default::default()
             },
         )
@@ -3597,7 +3627,7 @@ async fn execute_capability_grant_preserves_internal_binding_after_rename_and_co
         )
         .await
         .expect("rename the bound Model");
-    let provider_id = model.targets[0].provider_id().as_str();
+    let provider_id = model.targets[0].provider_id().unwrap().as_str();
     admin
         .create_manual_provider_model(
             provider_id,
@@ -3620,12 +3650,15 @@ async fn execute_capability_grant_preserves_internal_binding_after_rename_and_co
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: provider_id.into(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "shadow-upstream".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: Some(0),
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],

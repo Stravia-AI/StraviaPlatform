@@ -608,12 +608,15 @@ async fn main() -> anyhow::Result<()> {
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "gpt-4o-mini".to_string(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -768,7 +771,7 @@ async fn main() -> anyhow::Result<()> {
     );
     ensure!(routes[0].targets.len() == 1, "Route aggregate Target count");
     ensure!(
-        routes[0].targets[0].provider_id().as_str() == provider.id,
+        routes[0].targets[0].provider_id().unwrap().as_str() == provider.id,
         "Route aggregate Provider"
     );
     let updated = admin
@@ -805,12 +808,15 @@ async fn main() -> anyhow::Result<()> {
             default_thinking_level: None,
             targets: Some(vec![CreateTarget {
                 provider_id: "missing-provider".to_string(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "missing-model".to_string(),
                 enabled: true,
                 priority: Some(1),
                 first_token_timeout_ms: Some(60_000),
                 target_retry_budget: Some(5),
                 target_cooldown_ms: Some(120_000),
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: vec![],
             }]),
@@ -837,7 +843,7 @@ async fn main() -> anyhow::Result<()> {
         "failed put preserves Target count"
     );
     ensure!(
-        preserved.targets[0].provider_id().as_str() == provider.id,
+        preserved.targets[0].provider_id().unwrap().as_str() == provider.id,
         "failed put preserves Target"
     );
     ensure!(admin.list_api_keys().await?.len() == 1, "api key count");

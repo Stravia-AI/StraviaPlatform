@@ -291,24 +291,42 @@ pub struct UpsertOAuthCredential {
     pub meta: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, sqlx::Type)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
 #[sqlx(type_name = "text", rename_all = "snake_case")]
 pub enum RoutePurpose {
     Inference,
     ImageGeneration,
     WebSearch,
+    AudioSpeech,
+    AudioTranscription,
 }
 
 impl RoutePurpose {
-    pub const ALL: [Self; 3] = [Self::Inference, Self::ImageGeneration, Self::WebSearch];
+    pub const ALL: [Self; 5] = [
+        Self::Inference,
+        Self::ImageGeneration,
+        Self::WebSearch,
+        Self::AudioSpeech,
+        Self::AudioTranscription,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Inference => "inference",
             Self::ImageGeneration => "image_generation",
             Self::WebSearch => "web_search",
+            Self::AudioSpeech => "audio_speech",
+            Self::AudioTranscription => "audio_transcription",
         }
+    }
+
+    pub const fn is_audio(self) -> bool {
+        matches!(self, Self::AudioSpeech | Self::AudioTranscription)
+    }
+
+    pub const fn supports_worker_engine_phase1(self) -> bool {
+        self.is_audio()
     }
 }
 
@@ -364,6 +382,10 @@ impl RouteConfig {
     }
 
     pub fn refresh_supported_thinking_levels(&mut self) {
+        if self.purpose != Some(RoutePurpose::Inference) {
+            self.supported_thinking_levels.clear();
+            return;
+        }
         self.supported_thinking_levels = ThinkingLevel::ALL
             .into_iter()
             .filter(|level| {
@@ -422,8 +444,10 @@ impl<'a> From<&'a RouteConfig> for RouteView<'a> {
             default_thinking_level: route.default_thinking_level.as_deref(),
             billing: route.billing.as_ref(),
             balance: &route.balance,
-            target_provider: primary.map_or("", |target| target.provider_id().as_str()),
-            target_model: primary.map(|target| target.model().as_str()),
+            target_provider: primary
+                .and_then(|target| target.provider_id())
+                .map_or("", |id| id.as_str()),
+            target_model: primary.map(|target| target.model_str()),
             is_enabled: route.is_enabled,
             created_at: &route.created_at,
             supported_thinking_levels: &route.supported_thinking_levels,
@@ -480,6 +504,7 @@ pub struct TargetConfig {
     pub first_token_timeout_ms: i64,
     pub target_retry_budget: i32,
     pub target_cooldown_ms: i64,
+    pub max_queue_wait_ms: Option<u64>,
     pub config_mode: TargetConfigMode,
     pub created_at: String,
     pub thinking_level_map: Vec<ThinkingLevelMapping>,
@@ -494,20 +519,46 @@ pub struct TargetConfig {
 }
 
 impl TargetConfig {
-    pub fn provider_id(&self) -> &super::identity::ProviderId {
+    pub fn provider_id(&self) -> Option<&super::identity::ProviderId> {
         self.destination.provider_id()
     }
 
-    pub fn model(&self) -> &super::identity::UpstreamModelId {
+    pub fn worker_id(&self) -> Option<&super::identity::WorkerId> {
+        self.destination.worker_id()
+    }
+
+    pub fn worker_engine_id(&self) -> Option<&super::identity::WorkerEngineId> {
+        self.destination.worker_engine_id()
+    }
+
+    pub fn model(&self) -> Option<&super::identity::UpstreamModelId> {
         self.destination.model()
     }
+
+    pub fn model_str(&self) -> &str {
+        self.destination.model_str()
+    }
+
+    pub fn is_worker(&self) -> bool {
+        self.destination.is_worker()
+    }
+}
+
+fn is_provider_backend_kind(kind: &&str) -> bool {
+    *kind == "provider"
 }
 
 #[derive(Serialize)]
 pub struct TargetView<'a> {
     pub id: &'a str,
     pub model_id: &'a str,
+    #[serde(skip_serializing_if = "is_provider_backend_kind")]
+    pub backend_kind: &'a str,
     pub provider_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_engine_id: Option<&'a str>,
     pub model: &'a str,
     pub model_name: Option<&'a str>,
     pub purpose_mismatch: bool,
@@ -517,6 +568,8 @@ pub struct TargetView<'a> {
     pub first_token_timeout_ms: i64,
     pub target_retry_budget: i32,
     pub target_cooldown_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_queue_wait_ms: Option<u64>,
     pub config_mode: TargetConfigMode,
     pub created_at: &'a str,
     pub thinking_level_map: &'a [ThinkingLevelMapping],
@@ -527,8 +580,11 @@ impl<'a> From<&'a TargetConfig> for TargetView<'a> {
         Self {
             id: &target.id,
             model_id: &target.model_id,
-            provider_id: target.provider_id().as_str(),
-            model: target.model().as_str(),
+            backend_kind: target.destination.backend_kind_str(),
+            provider_id: target.provider_id().map_or("", |id| id.as_str()),
+            worker_id: target.worker_id().map(|id| id.as_str()),
+            worker_engine_id: target.worker_engine_id().map(|id| id.as_str()),
+            model: target.model_str(),
             model_name: target.model_name.as_deref(),
             purpose_mismatch: target.purpose_mismatch,
             route_purposes: &target.route_purposes,
@@ -537,6 +593,7 @@ impl<'a> From<&'a TargetConfig> for TargetView<'a> {
             first_token_timeout_ms: target.first_token_timeout_ms,
             target_retry_budget: target.target_retry_budget,
             target_cooldown_ms: target.target_cooldown_ms,
+            max_queue_wait_ms: target.max_queue_wait_ms,
             config_mode: target.config_mode,
             created_at: &target.created_at,
             thinking_level_map: &target.thinking_level_map,
@@ -819,7 +876,12 @@ pub struct CreateRoute {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateTarget {
+    #[serde(default)]
     pub provider_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_engine_id: Option<String>,
     pub model: String,
     #[serde(default = "default_target_enabled")]
     pub enabled: bool,
@@ -827,10 +889,87 @@ pub struct CreateTarget {
     pub first_token_timeout_ms: Option<i64>,
     pub target_retry_budget: Option<i32>,
     pub target_cooldown_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_queue_wait_ms: Option<u64>,
     #[serde(default)]
     pub config_mode: Option<TargetConfigMode>,
     #[serde(default)]
     pub thinking_level_map: Vec<ThinkingLevelMapping>,
+}
+
+impl CreateTarget {
+    pub fn resolve_destination(&self) -> anyhow::Result<super::identity::TargetDestination> {
+        let model = self.model.trim();
+        if model.is_empty() {
+            anyhow::bail!("backend model cannot be empty");
+        }
+        let provider_id = self.provider_id.trim();
+        let worker_id = self
+            .worker_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let worker_engine_id = self
+            .worker_engine_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let has_worker_fields = self.worker_id.is_some() || self.worker_engine_id.is_some();
+
+        if !provider_id.is_empty() && has_worker_fields {
+            anyhow::bail!(
+                "a Target cannot specify both provider_id and worker_id/worker_engine_id"
+            );
+        }
+
+        if has_worker_fields {
+            let worker_id =
+                worker_id.ok_or_else(|| anyhow::anyhow!("worker_id cannot be empty"))?;
+            let worker_engine_id = worker_engine_id
+                .ok_or_else(|| anyhow::anyhow!("worker_engine_id cannot be empty"))?;
+            if let Some(wait_ms) = self.max_queue_wait_ms
+                && wait_ms > i64::MAX as u64
+            {
+                anyhow::bail!("max_queue_wait_ms exceeds the supported duration");
+            }
+            return Ok(super::identity::TargetDestination::worker(
+                worker_id.into(),
+                worker_engine_id.into(),
+                model.into(),
+            ));
+        }
+
+        if provider_id.is_empty() {
+            anyhow::bail!("backend provider_id cannot be empty");
+        }
+        if self.max_queue_wait_ms.is_some() {
+            anyhow::bail!("max_queue_wait_ms is only supported for worker targets");
+        }
+        Ok(super::identity::TargetDestination::new(
+            provider_id.into(),
+            model.into(),
+        ))
+    }
+
+    pub fn from_target_config(target: &TargetConfig) -> Self {
+        Self {
+            provider_id: target
+                .provider_id()
+                .map(|id| id.as_str().to_owned())
+                .unwrap_or_default(),
+            worker_id: target.worker_id().map(|id| id.as_str().to_owned()),
+            worker_engine_id: target.worker_engine_id().map(|id| id.as_str().to_owned()),
+            model: target.model_str().to_owned(),
+            enabled: target.enabled,
+            priority: Some(target.priority),
+            first_token_timeout_ms: Some(target.first_token_timeout_ms),
+            target_retry_budget: Some(target.target_retry_budget),
+            target_cooldown_ms: Some(target.target_cooldown_ms),
+            max_queue_wait_ms: target.max_queue_wait_ms,
+            config_mode: Some(target.config_mode),
+            thinking_level_map: target.thinking_level_map.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
