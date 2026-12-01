@@ -127,6 +127,7 @@ describe('ProductUpdateCoordinator', () => {
   test('Windows leaves install progress to the native NSIS window', () => {
     expect(supportsInAppInstallProgress('Windows NT 10.0')).toBeFalse()
     expect(supportsInAppInstallProgress('X11; Linux x86_64')).toBeTrue()
+    expect(supportsInAppInstallProgress('Macintosh; Intel Mac OS X 10_15_7')).toBeTrue()
   })
 
   test('automatic checks notify once per session and exact skip keeps Settings state', async () => {
@@ -338,5 +339,58 @@ describe('ProductUpdateCoordinator', () => {
     api.nextCheckResolver?.({ ...structuredClone(api.status), check_status: 'up-to-date' })
     expect(await checkPromise).toBe('up-to-date')
     expect(coordinator.state.phase).toBe('up-to-date')
+  })
+
+  test('reconnecting mid-download transitions to downloaded or error via desktop state events', async () => {
+    const api = new FakeApi()
+    let emitState: ((snapshot: DesktopUpdateSnapshot) => void) | null = null
+    let stateUnlistened = false
+    let progressUnlistened = false
+    const desktop: DesktopUpdateBridge = {
+      snapshot: () =>
+        Promise.resolve({
+          phase: 'downloading',
+          target_version: '1.2.0',
+          downloaded_bytes: 16,
+          total_bytes: 64,
+          error: null,
+        }),
+      download: () => Promise.reject(new Error('not expected')),
+      install: () => Promise.resolve(),
+      onProgress: () =>
+        Promise.resolve(() => {
+          progressUnlistened = true
+        }),
+      onState: (listener) => {
+        emitState = listener
+        return Promise.resolve(() => {
+          stateUnlistened = true
+        })
+      },
+    }
+
+    const coordinator = new ProductUpdateController(api, desktop)
+    const disconnect = await coordinator.connectDesktopBridge()
+    expect(coordinator.state.phase).toBe('downloading')
+    expect(coordinator.state.targetVersion).toBe('1.2.0')
+
+    emitState!({ phase: 'downloaded', target_version: '1.2.0', downloaded_bytes: 64, total_bytes: 64, error: null })
+    expect(coordinator.state.phase).toBe('downloaded')
+    expect(coordinator.state.installPromptOpen).toBeTrue()
+
+    emitState!({
+      phase: 'error',
+      target_version: '1.2.0',
+      downloaded_bytes: 0,
+      total_bytes: null,
+      error: 'signature verification failed',
+    })
+    expect(coordinator.state.phase).toBe('error')
+    expect(coordinator.state.error).toBe('signature verification failed')
+    expect(coordinator.state.installPromptOpen).toBeFalse()
+
+    disconnect()
+    expect(stateUnlistened).toBeTrue()
+    expect(progressUnlistened).toBeTrue()
   })
 })

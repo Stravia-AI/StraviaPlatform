@@ -15,7 +15,8 @@ use super::{
     BindScope, BindingFailureKind, DEFAULT_PORT, DesktopGatewayRuntime, DesktopPortMode,
     DesktopPreferenceStore, DesktopPreferences, OwnerLookupStatus, PortOperationErrorCode,
     PortOwner, PortOwnerResolver, PortPreferenceLoad, PortSwitchPublisher, TestBind,
-    args_include_background, e2e_data_dir, select_root_override, start_http_server,
+    args_include_background, e2e_data_dir, escape_macos_launch_agent_arg, select_root_override,
+    start_http_server,
 };
 
 #[test]
@@ -1053,4 +1054,15 @@ async fn external_access_survives_a_later_port_change() {
     assert!(runtime.current_local_addr().ip().is_unspecified());
     assert_reachable(new_port).await;
     runtime.shutdown().await.unwrap();
+}
+
+#[test]
+fn macos_launch_agent_argument_escapes_xml_special_characters_and_rejects_line_breaks() {
+    assert_eq!(
+        escape_macos_launch_agent_arg("/Users/me/Library/Application Support/R&D <stravia>")
+            .unwrap(),
+        "/Users/me/Library/Application Support/R&amp;D &lt;stravia&gt;"
+    );
+    assert!(escape_macos_launch_agent_arg("/Users/me/bad\npath").is_err());
+    assert!(escape_macos_launch_agent_arg("/Users/me/bad\rpath").is_err());
 }

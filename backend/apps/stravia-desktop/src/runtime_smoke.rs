@@ -5,6 +5,7 @@ pub(super) fn run() -> anyhow::Result<()> {
         std::env::args_os().len() == 2,
         "--smoke-test-runtime does not accept other arguments"
     );
+    stravia_desktop_lib::verify_packaged_context()?;
     // 新目录保证不会用准入记录跳过 guest 执行，也不会触碰用户实例。
     let directory = tempfile::Builder::new()
         .prefix("stravia-runtime-smoke-")

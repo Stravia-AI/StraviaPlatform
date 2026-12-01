@@ -62,9 +62,11 @@ let sidebarCollapsed = $state(false)
 let conversationGroupHovered = $state(false)
 let conversationGroupFocused = $state(false)
 let isWindowMaximized = $state(false)
+let isWindowFullscreen = $state(false)
 const showWindowFrame = $derived(
   windowChrome.controls === 'custom' && windowMaterial === 'opaque' && !isWindowMaximized,
 )
+const showNativeTrafficLights = $derived(windowChrome.controls === 'native' && !isWindowFullscreen)
 const hasNavigation = $derived(shellMode === 'navigation')
 
 const statusQuery = createQuery(() => ({
@@ -396,6 +398,13 @@ onMount(() => {
         if (disposed) stop()
         else stopWindowObservation = stop
       })
+  } else if (windowChrome.controls === 'native') {
+    void windowChrome
+      .observeFullscreen((fullscreen) => (isWindowFullscreen = fullscreen))
+      .then((stop) => {
+        if (disposed) stop()
+        else stopWindowObservation = stop
+      })
   }
 
   return () => {
@@ -554,9 +563,9 @@ onMount(() => {
     ondblclick={(event) => windowChrome.toggleMaximize(event)}>
     <div
       class={[
-        'flex min-w-0 items-center gap-1 px-1 transition-[width] duration-200 ease-[cubic-bezier(0.2,0,0,1)]',
-        hasNavigation ? (sidebarCollapsed ? 'md:w-12' : 'md:w-64') : 'w-auto',
-        windowChrome.controls === 'native' ? (sidebarCollapsed && hasNavigation ? 'md:w-32 md:ps-20' : 'ps-20') : '',
+        'flex min-w-0 items-center gap-1 px-1 transition-[width,padding] duration-200 ease-[cubic-bezier(0.2,0,0,1)]',
+        hasNavigation ? (sidebarCollapsed ? (showNativeTrafficLights ? 'md:w-32' : 'md:w-12') : 'md:w-64') : 'w-auto',
+        showNativeTrafficLights ? 'ps-20' : '',
       ]}>
       {#if !hasNavigation || !isDesktopNavigation || !sidebarCollapsed}
         <div class="flex min-w-0 items-center gap-2 pe-2" aria-label="Stravia 观策行">

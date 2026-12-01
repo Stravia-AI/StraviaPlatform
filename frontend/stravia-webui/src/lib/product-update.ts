@@ -89,6 +89,7 @@ export interface DesktopUpdateBridge {
   download(version: string): Promise<DesktopUpdateSnapshot>
   install(): Promise<void>
   onProgress(listener: (progress: DesktopUpdateProgress) => void): Promise<() => void>
+  onState?(listener: (snapshot: DesktopUpdateSnapshot) => void): Promise<() => void>
 }
 
 export interface ProductUpdateViewState {
@@ -295,12 +296,33 @@ export class ProductUpdateController {
 
   async connectDesktopBridge(): Promise<() => void> {
     if (!this.#desktop) return () => undefined
-    this.applyDesktopSnapshot(await this.#desktop.snapshot())
-    return this.#desktop.onProgress((progress) => {
+    const unlistenProgress = await this.#desktop.onProgress((progress) => {
       if (this.state.phase !== 'downloading' || this.state.targetVersion !== progress.target_version) return
       this.state = { ...this.state, downloadedBytes: progress.downloaded_bytes, totalBytes: progress.total_bytes }
       this.publish()
     })
+    let unlistenState: (() => void) | null = null
+    if (this.#desktop.onState) {
+      try {
+        unlistenState = await this.#desktop.onState((snapshot) => {
+          this.applyDesktopSnapshot(snapshot)
+        })
+      } catch (error) {
+        unlistenProgress()
+        throw error
+      }
+    }
+    try {
+      this.applyDesktopSnapshot(await this.#desktop.snapshot())
+    } catch (error) {
+      unlistenState?.()
+      unlistenProgress()
+      throw error
+    }
+    return () => {
+      unlistenState?.()
+      unlistenProgress()
+    }
   }
 
   async downloadAvailableUpdate(): Promise<void> {
@@ -443,6 +465,8 @@ export function createDesktopUpdateBridge(): DesktopUpdateBridge {
     },
     onProgress: (listener) =>
       listen<DesktopUpdateProgress>('stravia://product-update-progress', (event) => listener(event.payload)),
+    onState: (listener) =>
+      listen<DesktopUpdateSnapshot>('stravia://product-update-state', (event) => listener(event.payload)),
   }
 }
 
