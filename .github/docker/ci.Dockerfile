@@ -205,21 +205,33 @@ RUN set -eux; \
       | tar -xJ --strip-components=1 -C /usr/local; \
     node -v
 
-# Single-user Nix with sandbox/syscall-filter disabled for unprivileged Docker Forgejo runners.
-# `nix/package.nix` uses fixed-output offline sources so store paths match sandboxed builds.
+# Single-user Nix (no daemon) with dedicated unprivileged `nixbld` build users and
+# sandbox/syscall-filter disabled for unprivileged Docker Forgejo runners.
+# - Running builders as `nixbld` instead of root prevents derivations from creating
+#   `/homeless-shelter` (which triggers Nix's non-sandboxed purity check) while keeping
+#   `nix/package.nix` store paths identical to sandboxed builds via fixed-output sources.
+# - Use GID 39000 / UIDs 39001..39032 (away from NixOS's default 30000..30128 yet <65536
+#   for rootless userns) so a host `nix-daemon` calling `killUser` in the root PID namespace
+#   never sends SIGKILL to builds running inside this container.
 RUN set -eux; \
-    mkdir -p /etc/nix; \
+    groupadd -g 39000 nixbld; \
+    mkdir -p /etc/nix /var/empty; \
+    for i in $(seq 1 32); do \
+      useradd -M -N -g nixbld -G nixbld -d /var/empty -s /usr/sbin/nologin -u $((39000 + i)) "nixbld${i}"; \
+    done; \
     mkdir -m 0755 /nix; \
+    curl -fsSL https://nixos.org/nix/install | sh -s -- --no-daemon --yes; \
+    chown root:nixbld /nix/store; \
+    chmod 1775 /nix/store; \
     printf '%s\n' \
       'experimental-features = nix-command flakes' \
       'accept-flake-config = false' \
       'sandbox = false' \
       'filter-syscalls = false' \
-      'build-users-group =' \
+      'build-users-group = nixbld' \
       'extra-substituters = https://stravia-platform.cachix.org https://nix-community.cachix.org' \
       'extra-trusted-public-keys = stravia-platform.cachix.org-1:hL3Z7P4yIu42OshQ0TzlLRj23+lhujpq8l4gIH4C144= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=' \
       > /etc/nix/nix.conf; \
-    curl -fsSL https://nixos.org/nix/install | sh -s -- --no-daemon --yes; \
     nix profile add --profile /nix/var/nix/profiles/default "github:NixOS/nixpkgs/${NIXPKGS_REV}#cachix"; \
     nix-collect-garbage -d; \
     nix --version; \
