@@ -43,7 +43,10 @@ impl RouteRow {
 struct TargetRow {
     id: String,
     model_id: String,
-    provider_id: String,
+    backend_kind: String,
+    provider_id: Option<String>,
+    worker_id: Option<String>,
+    worker_engine_id: Option<String>,
     model: String,
     enabled: bool,
     priority: i32,
@@ -53,29 +56,70 @@ struct TargetRow {
     config_mode: TargetConfigMode,
     created_at: String,
     thinking_level_map: sqlx::types::Json<Vec<crate::thinking::ThinkingLevelMapping>>,
+    max_queue_wait_ms: Option<i64>,
 }
 
 impl TargetRow {
-    fn into_target(self) -> TargetConfig {
-        TargetConfig {
+    fn destination(&self) -> anyhow::Result<crate::db::identity::TargetDestination> {
+        match self.backend_kind.as_str() {
+            "provider" => {
+                let provider_id = self
+                    .provider_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .context("provider target missing provider_id")?;
+                Ok(crate::db::identity::TargetDestination::new(
+                    provider_id.into(),
+                    self.model.as_str().into(),
+                ))
+            }
+            "worker" => {
+                let worker_id = self
+                    .worker_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .context("worker target missing worker_id")?;
+                let engine_id = self
+                    .worker_engine_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .context("worker target missing worker_engine_id")?;
+                Ok(crate::db::identity::TargetDestination::worker(
+                    worker_id.into(),
+                    engine_id.into(),
+                    self.model.as_str().into(),
+                ))
+            }
+            other => anyhow::bail!("unknown target backend_kind: {other}"),
+        }
+    }
+
+    fn try_into_target(self) -> anyhow::Result<TargetConfig> {
+        let destination = self.destination()?;
+        let max_queue_wait_ms = self
+            .max_queue_wait_ms
+            .map(|value| u64::try_from(value).context("negative max_queue_wait_ms"))
+            .transpose()?;
+        Ok(TargetConfig {
             id: self.id.into(),
             model_id: self.model_id.into(),
-            destination: crate::db::identity::TargetDestination::new(
-                self.provider_id.into(),
-                self.model.into(),
-            ),
+            destination,
             enabled: self.enabled,
             priority: self.priority,
             first_token_timeout_ms: self.first_token_timeout_ms,
             target_retry_budget: self.target_retry_budget,
             target_cooldown_ms: self.target_cooldown_ms,
+            max_queue_wait_ms,
             config_mode: self.config_mode,
             created_at: self.created_at,
             thinking_level_map: self.thinking_level_map.0,
             model_name: None,
             purpose_mismatch: false,
             route_purposes: Vec::new(),
-        }
+        })
     }
 }
 
@@ -126,13 +170,19 @@ async fn load_targets(
     conn: &mut sqlx::PgConnection<'_>,
     route_storage_id: &str,
 ) -> anyhow::Result<Vec<TargetConfig>> {
-    Ok(sqlx::query_as::<_, TargetRow>("SELECT id, model_id, provider_id, model, enabled, priority, first_token_timeout_ms, target_retry_budget, target_cooldown_ms, config_mode, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, thinking_level_map FROM model_backends WHERE model_id = $1 ORDER BY priority DESC, created_at ASC")
+    sqlx::query_as::<_, TargetRow>(
+        "SELECT id, model_id, backend_kind, provider_id, worker_id, worker_engine_id, model, \
+         enabled, priority, first_token_timeout_ms, target_retry_budget, target_cooldown_ms, \
+         config_mode, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, \
+         thinking_level_map, max_queue_wait_ms \
+         FROM model_backends WHERE model_id = $1 ORDER BY priority DESC, created_at ASC",
+    )
     .bind(route_storage_id)
     .fetch_all(&mut *conn)
     .await?
     .into_iter()
-    .map(TargetRow::into_target)
-    .collect())
+    .map(TargetRow::try_into_target)
+    .collect()
 }
 
 pub(super) async fn load_route(
@@ -171,7 +221,7 @@ pub(super) async fn refresh_generated_target_maps(
         String,
         sqlx::types::Json<Vec<crate::thinking::ThinkingLevelMapping>>,
     )>(
-        "SELECT id, thinking_level_map FROM model_backends WHERE provider_id = $1 AND model = $2 ORDER BY id",
+        "SELECT id, thinking_level_map FROM model_backends WHERE backend_kind = 'provider' AND provider_id = $1 AND model = $2 ORDER BY id",
     )
     .bind(provider_id)
     .bind(provider_model_id)
@@ -279,39 +329,86 @@ impl RouteStore for PostgresRouteStore {
 
         if let Some(targets) = route.targets.as_ref() {
             let existing = sqlx::query_as::<_, TargetRow>(
-                "SELECT id, model_id, provider_id, model, enabled, priority, first_token_timeout_ms, target_retry_budget, target_cooldown_ms, config_mode, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, thinking_level_map FROM model_backends WHERE model_id = $1",
+                "SELECT id, model_id, backend_kind, provider_id, worker_id, worker_engine_id, model, \
+                 enabled, priority, first_token_timeout_ms, target_retry_budget, target_cooldown_ms, \
+                 config_mode, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, \
+                 thinking_level_map, max_queue_wait_ms FROM model_backends WHERE model_id = $1",
             )
             .bind(&route_storage_id)
             .fetch_all(&mut *tx)
             .await?;
-            for previous in &existing {
-                if !targets.iter().any(|target| {
-                    previous.provider_id == target.provider_id.trim()
-                        && previous.model == target.model.trim()
-                }) {
+            let existing_destinations = existing
+                .iter()
+                .map(|row| Ok((row.id.clone(), row.destination()?)))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let resolved_targets = targets
+                .iter()
+                .map(|target| Ok((target, target.resolve_destination()?)))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+
+            for (existing_id, existing_dest) in &existing_destinations {
+                if !resolved_targets
+                    .iter()
+                    .any(|(_, dest)| dest == existing_dest)
+                {
                     sqlx::query("DELETE FROM model_backends WHERE id = $1")
-                        .bind(&previous.id)
+                        .bind(existing_id)
                         .execute(&mut *tx)
                         .await?;
                 }
             }
 
-            for target in targets {
-                let id = existing
+            for (target, dest) in resolved_targets {
+                let id = existing_destinations
                     .iter()
-                    .find(|row| {
-                        row.provider_id == target.provider_id.trim()
-                            && row.model == target.model.trim()
-                    })
-                    .map(|row| row.id.clone())
+                    .find(|(_, existing_dest)| existing_dest == &dest)
+                    .map(|(existing_id, _)| existing_id.clone())
                     .unwrap_or_else(stravia_runtime_contract::identifier::new_id);
+                let (
+                    backend_kind,
+                    provider_id,
+                    worker_id,
+                    worker_engine_id,
+                    model,
+                    max_queue_wait_ms,
+                ) = match &dest {
+                    crate::db::identity::TargetDestination::Model {
+                        provider_id,
+                        model_id,
+                    } => (
+                        "provider",
+                        Some(provider_id.as_str()),
+                        None,
+                        None,
+                        model_id.as_str(),
+                        None,
+                    ),
+                    crate::db::identity::TargetDestination::WorkerEngine {
+                        worker_id,
+                        engine_id,
+                        model_id,
+                    } => (
+                        "worker",
+                        None,
+                        Some(worker_id.as_str()),
+                        Some(engine_id.as_str()),
+                        model_id.as_str(),
+                        target
+                            .max_queue_wait_ms
+                            .map(|v| i64::try_from(v).context("max_queue_wait_ms overflow"))
+                            .transpose()?,
+                    ),
+                };
                 sqlx::query(
-                    "INSERT INTO model_backends (id, model_id, provider_id, model, enabled, priority, first_token_timeout_ms, target_retry_budget, target_cooldown_ms, config_mode, thinking_level_map) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT(id) DO UPDATE SET provider_id = EXCLUDED.provider_id, model = EXCLUDED.model, enabled = EXCLUDED.enabled, priority = EXCLUDED.priority, first_token_timeout_ms = EXCLUDED.first_token_timeout_ms, target_retry_budget = EXCLUDED.target_retry_budget, target_cooldown_ms = EXCLUDED.target_cooldown_ms, config_mode = EXCLUDED.config_mode, thinking_level_map = EXCLUDED.thinking_level_map",
+                    "INSERT INTO model_backends (id, model_id, backend_kind, provider_id, worker_id, worker_engine_id, model, enabled, priority, first_token_timeout_ms, target_retry_budget, target_cooldown_ms, config_mode, thinking_level_map, max_queue_wait_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) ON CONFLICT(id) DO UPDATE SET backend_kind = EXCLUDED.backend_kind, provider_id = EXCLUDED.provider_id, worker_id = EXCLUDED.worker_id, worker_engine_id = EXCLUDED.worker_engine_id, model = EXCLUDED.model, enabled = EXCLUDED.enabled, priority = EXCLUDED.priority, first_token_timeout_ms = EXCLUDED.first_token_timeout_ms, target_retry_budget = EXCLUDED.target_retry_budget, target_cooldown_ms = EXCLUDED.target_cooldown_ms, config_mode = EXCLUDED.config_mode, thinking_level_map = EXCLUDED.thinking_level_map, max_queue_wait_ms = EXCLUDED.max_queue_wait_ms",
                 )
                 .bind(id)
                 .bind(&route_storage_id)
-                .bind(target.provider_id.trim())
-                .bind(target.model.trim())
+                .bind(backend_kind)
+                .bind(provider_id)
+                .bind(worker_id)
+                .bind(worker_engine_id)
+                .bind(model)
                 .bind(target.enabled)
                 .bind(target.priority.unwrap_or(DEFAULT_TARGET_PRIORITY))
                 .bind(
@@ -331,6 +428,7 @@ impl RouteStore for PostgresRouteStore {
                 )
                 .bind(target.config_mode.unwrap_or_default())
                 .bind(sqlx::types::Json(&target.thinking_level_map))
+                .bind(max_queue_wait_ms)
                 .execute(&mut *tx)
                 .await?;
             }

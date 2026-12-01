@@ -81,8 +81,8 @@ async fn upgrade_and_preserve(storage: &dyn Storage) -> anyhow::Result<()> {
         ),
     ] {
         assert_eq!(target.id.as_str(), id);
-        assert_eq!(target.provider_id().as_str(), "provider");
-        assert_eq!(target.model().as_str(), model);
+        assert_eq!(target.provider_id().unwrap().as_str(), "provider");
+        assert_eq!(target.model().unwrap().as_str(), model);
         assert_eq!(target.enabled, enabled);
         assert_eq!(target.priority, priority);
         assert_eq!(target.first_token_timeout_ms, timeout);

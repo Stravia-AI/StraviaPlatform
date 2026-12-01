@@ -466,8 +466,9 @@ pub(super) fn ensure_toml_table<'a>(
 pub(super) fn output_modalities(model: &ConnectClientModel) -> &'static [&'static str] {
     use crate::db::models::RoutePurpose;
     match model.purpose {
-        Some(RoutePurpose::Inference) => &["text"],
+        Some(RoutePurpose::Inference | RoutePurpose::AudioTranscription) => &["text"],
         Some(RoutePurpose::ImageGeneration) => &["image"],
+        Some(RoutePurpose::AudioSpeech) => &["audio"],
         Some(RoutePurpose::WebSearch) | None => &[],
     }
 }

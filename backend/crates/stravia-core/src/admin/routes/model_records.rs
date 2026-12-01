@@ -109,21 +109,24 @@ impl RouteModule<'_> {
             .targets
             .into_iter()
             .map(|target| {
-                let status = self
-                    .gw
-                    .route_policy_state
-                    .target_status(&crate::router::target_key(
-                        target.provider_id().as_str(),
-                        target.model().as_str(),
-                    ));
-                let credential_invalid = credential_invalid.contains(target.provider_id().as_str());
-                let allowance_suspended =
-                    allowance_suspended.contains(target.provider_id().as_str());
-                let (provider_id, model) = target.destination.into_parts();
+                let key = crate::router::persisted_target_key(&target);
+                let status = self.gw.route_policy_state.target_status(&key);
+                let credential_invalid = target
+                    .provider_id()
+                    .is_some_and(|id| credential_invalid.contains(id.as_str()));
+                let allowance_suspended = target
+                    .provider_id()
+                    .is_some_and(|id| allowance_suspended.contains(id.as_str()));
+                let model = target.model_str().to_owned();
+                let provider_id = target
+                    .destination
+                    .into_parts()
+                    .map(|(provider_id, _)| String::from(provider_id))
+                    .unwrap_or_default();
                 RouteTargetStatus {
                     target_id: target.id.into(),
-                    provider_id: provider_id.into(),
-                    model: model.into(),
+                    provider_id,
+                    model,
                     state: status.state,
                     credential_invalid,
                     allowance_suspended,
@@ -285,6 +288,8 @@ impl RouteModule<'_> {
 
         // 压缩开关覆盖全部配置的 Target，防止重新启用 Target 后客户端配置误报支持；
         // 图片输入和上下文窗口仍按已启用 Target 汇总。
+        let mut worker_models_cache: BTreeMap<String, Vec<crate::worker::WorkerModelRecord>> =
+            BTreeMap::new();
         for route in &mut *routes {
             route.image_generation_bound =
                 image_route_id.as_deref() == Some(route.model_id.as_str());
@@ -292,85 +297,159 @@ impl RouteModule<'_> {
             for target in &mut route.targets {
                 target.purpose_mismatch = true;
                 target.route_purposes.clear();
-                let model = target.model().as_str();
-                let key = format!("{}\u{0}{model}", target.provider_id());
-                if !projections.contains_key(&key) {
-                    let Some(record) = self
-                        .gw
-                        .storage
-                        .provider_models()
-                        .find(target.provider_id().as_str(), model)
-                        .await?
-                    else {
-                        continue;
-                    };
-                    let context_window = record
-                        .metadata
-                        .limit
-                        .as_ref()
-                        .and_then(|limit| limit.context);
-                    let modalities = record.metadata.effective_modalities();
-                    let search_channel = if probe_remote_compaction
-                        && record
-                            .metadata
-                            .supports_route_purpose(RoutePurpose::WebSearch)
-                    {
-                        let provider_id = target.provider_id().as_str();
-                        match search_channels.get(provider_id) {
-                            Some(&supported) => supported,
-                            None => {
-                                let supported = self
+                match &target.destination {
+                    crate::db::identity::TargetDestination::Model {
+                        provider_id,
+                        model_id,
+                    } => {
+                        let provider_id = provider_id.as_str();
+                        let model = model_id.as_str();
+                        let key = format!("provider\u{0}{provider_id}\u{0}{model}");
+                        if !projections.contains_key(&key) {
+                            let Some(record) = self
+                                .gw
+                                .storage
+                                .provider_models()
+                                .find(provider_id, model)
+                                .await?
+                            else {
+                                continue;
+                            };
+                            let context_window = record
+                                .metadata
+                                .limit
+                                .as_ref()
+                                .and_then(|limit| limit.context);
+                            let modalities = record.metadata.effective_modalities();
+                            let search_channel = if probe_remote_compaction
+                                && record
+                                    .metadata
+                                    .supports_route_purpose(RoutePurpose::WebSearch)
+                            {
+                                match search_channels.get(provider_id) {
+                                    Some(&supported) => supported,
+                                    None => {
+                                        let supported = self
+                                            .gw
+                                            .storage
+                                            .providers()
+                                            .get(provider_id)
+                                            .await?
+                                            .is_some_and(|provider| {
+                                                provider_supports_web_search(self.gw, &provider)
+                                            });
+                                        search_channels.insert(provider_id.to_owned(), supported);
+                                        supported
+                                    }
+                                }
+                            } else {
+                                false
+                            };
+                            let supports_remote_compaction = probe_remote_compaction
+                                && self
+                                    .target_supports_remote_compaction(
+                                        provider_id,
+                                        model,
+                                        &record,
+                                        &context,
+                                    )
+                                    .await;
+                            let mut purposes = crate::provider_models::eligible_route_purposes(
+                                &record.metadata,
+                                search_channel,
+                            );
+                            projections.insert(
+                                key.clone(),
+                                TargetModelProjection {
+                                    name: normalize_display_name(record.metadata.name.as_deref()),
+                                    context_window,
+                                    supports_image_input: modalities
+                                        .input
+                                        .iter()
+                                        .any(|modality| modality == "image"),
+                                    route_purposes: std::array::from_fn(|_| purposes.next()),
+                                    supports_remote_compaction,
+                                },
+                            );
+                        }
+                        if let Some(projection) = projections.get(&key) {
+                            target.model_name.clone_from(&projection.name);
+                            target
+                                .route_purposes
+                                .extend(projection.route_purposes.into_iter().flatten());
+                        }
+                        target.purpose_mismatch = route
+                            .purpose
+                            .is_none_or(|purpose| !target.route_purposes.contains(&purpose));
+                    }
+                    crate::db::identity::TargetDestination::WorkerEngine {
+                        worker_id,
+                        engine_id,
+                        model_id,
+                    } => {
+                        let w_id = worker_id.as_str();
+                        let e_id = engine_id.as_str();
+                        let m_id = model_id.as_str();
+                        let key = format!("worker\u{0}{w_id}\u{0}{e_id}\u{0}{m_id}");
+                        if !projections.contains_key(&key) {
+                            if !worker_models_cache.contains_key(w_id) {
+                                let models = self
                                     .gw
                                     .storage
-                                    .providers()
-                                    .get(provider_id)
-                                    .await?
-                                    .is_some_and(|provider| {
-                                        provider_supports_web_search(self.gw, &provider)
-                                    });
-                                search_channels.insert(provider_id.to_owned(), supported);
-                                supported
+                                    .workers()
+                                    .list_worker_models(Some(w_id), None)
+                                    .await?;
+                                worker_models_cache.insert(w_id.to_owned(), models);
                             }
+                            let Some(record) = worker_models_cache.get(w_id).and_then(|models| {
+                                models
+                                    .iter()
+                                    .find(|m| m.engine_id == e_id && m.model_id == m_id)
+                            }) else {
+                                continue;
+                            };
+                            let mut route_purposes = [None; RoutePurpose::ALL.len()];
+                            let mut idx = 0;
+                            for p in &record.capabilities.supported_purposes {
+                                let mapped = match p {
+                                    stravia_worker_contract::ModelPurposeKind::AudioSpeech => {
+                                        Some(RoutePurpose::AudioSpeech)
+                                    }
+                                    stravia_worker_contract::ModelPurposeKind::AudioTranscription => {
+                                        Some(RoutePurpose::AudioTranscription)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(rp) = mapped
+                                    && !route_purposes[..idx].contains(&Some(rp))
+                                    && idx < route_purposes.len()
+                                {
+                                    route_purposes[idx] = Some(rp);
+                                    idx += 1;
+                                }
+                            }
+                            projections.insert(
+                                key.clone(),
+                                TargetModelProjection {
+                                    name: normalize_display_name(record.display_name.as_deref()),
+                                    context_window: None,
+                                    supports_image_input: false,
+                                    route_purposes,
+                                    supports_remote_compaction: false,
+                                },
+                            );
                         }
-                    } else {
-                        false
-                    };
-                    let supports_remote_compaction = probe_remote_compaction
-                        && self
-                            .target_supports_remote_compaction(
-                                target.provider_id().as_str(),
-                                model,
-                                &record,
-                                &context,
-                            )
-                            .await;
-                    let mut purposes = crate::provider_models::eligible_route_purposes(
-                        &record.metadata,
-                        search_channel,
-                    );
-                    projections.insert(
-                        key.clone(),
-                        TargetModelProjection {
-                            name: normalize_display_name(record.metadata.name.as_deref()),
-                            context_window,
-                            supports_image_input: modalities
-                                .input
-                                .iter()
-                                .any(|modality| modality == "image"),
-                            route_purposes: std::array::from_fn(|_| purposes.next()),
-                            supports_remote_compaction,
-                        },
-                    );
+                        if let Some(projection) = projections.get(&key) {
+                            target.model_name.clone_from(&projection.name);
+                            target
+                                .route_purposes
+                                .extend(projection.route_purposes.into_iter().flatten());
+                        }
+                        target.purpose_mismatch = route
+                            .purpose
+                            .is_none_or(|purpose| !target.route_purposes.contains(&purpose));
+                    }
                 }
-                if let Some(projection) = projections.get(&key) {
-                    target.model_name.clone_from(&projection.name);
-                    target
-                        .route_purposes
-                        .extend(projection.route_purposes.into_iter().flatten());
-                }
-                target.purpose_mismatch = route
-                    .purpose
-                    .is_none_or(|purpose| !target.route_purposes.contains(&purpose));
             }
         }
 
@@ -462,8 +541,26 @@ fn target_capabilities<'a>(
     target: &TargetConfig,
     projections: &'a BTreeMap<String, TargetModelProjection>,
 ) -> Option<&'a TargetModelProjection> {
-    let model = target.model().as_str();
-    projections.get(&format!("{}\u{0}{model}", target.provider_id()))
+    match &target.destination {
+        crate::db::identity::TargetDestination::Model {
+            provider_id,
+            model_id,
+        } => projections.get(&format!(
+            "provider\u{0}{}\u{0}{}",
+            provider_id.as_str(),
+            model_id.as_str()
+        )),
+        crate::db::identity::TargetDestination::WorkerEngine {
+            worker_id,
+            engine_id,
+            model_id,
+        } => projections.get(&format!(
+            "worker\u{0}{}\u{0}{}\u{0}{}",
+            worker_id.as_str(),
+            engine_id.as_str(),
+            model_id.as_str()
+        )),
+    }
 }
 
 fn common_target_limit(

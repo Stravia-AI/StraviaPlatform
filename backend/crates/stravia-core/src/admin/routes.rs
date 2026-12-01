@@ -154,9 +154,15 @@ impl<'a> RouteModule<'a> {
             .await?;
         self.ensure_targets_match(input.purpose, &[], &input.targets, true)
             .await?;
-        self.prepare_thinking_maps(&[], &mut input.targets).await?;
-        self.ensure_thinking_controls_representable(&input.targets)
-            .await?;
+        if input.purpose == RoutePurpose::Inference {
+            self.prepare_thinking_maps(&[], &mut input.targets).await?;
+            self.ensure_thinking_controls_representable(&input.targets)
+                .await?;
+        } else {
+            for target in &mut input.targets {
+                target.thinking_level_map.clear();
+            }
+        }
         self.resolve_target_config_modes(&[], &mut input.targets)
             .await?;
         self.create_record(input).await
@@ -207,10 +213,13 @@ impl<'a> RouteModule<'a> {
                 .await?;
         } else if let Some(targets) = input.targets.as_deref() {
             let adds_target = targets.iter().any(|target| {
-                !current.targets.iter().any(|existing| {
-                    existing.provider_id().as_str() == target.provider_id.trim()
-                        && existing.model().as_str() == target.model.trim()
-                })
+                let Ok(dest) = target.resolve_destination() else {
+                    return true;
+                };
+                !current
+                    .targets
+                    .iter()
+                    .any(|existing| existing.destination == dest)
             });
             if let Some(purpose) = current.purpose {
                 self.ensure_targets_match(purpose, &current.targets, targets, false)
@@ -219,15 +228,36 @@ impl<'a> RouteModule<'a> {
                 return Err(route_unconfigured_error(route_id));
             }
         }
+        let effective_purpose = input.purpose.or(current.purpose);
+        if input.targets.is_none()
+            && input.purpose.is_some()
+            && effective_purpose != Some(RoutePurpose::Inference)
+            && current
+                .targets
+                .iter()
+                .any(|target| !target.thinking_level_map.is_empty())
+        {
+            let mut cleared = route_targets_for_update(&current);
+            for target in &mut cleared {
+                target.thinking_level_map.clear();
+            }
+            input.targets = Some(cleared);
+        }
         if let Some(targets) = input.targets.as_mut() {
             if input.purpose.is_none() {
                 ensure_route_targets_valid(targets)?;
                 self.ensure_new_targets_available(&current.targets, targets)
                     .await?;
             }
-            self.prepare_thinking_maps(&current.targets, targets)
-                .await?;
-            self.ensure_thinking_controls_representable(targets).await?;
+            if effective_purpose == Some(RoutePurpose::Inference) {
+                self.prepare_thinking_maps(&current.targets, targets)
+                    .await?;
+                self.ensure_thinking_controls_representable(targets).await?;
+            } else {
+                for target in targets.iter_mut() {
+                    target.thinking_level_map.clear();
+                }
+            }
             self.resolve_target_config_modes(&current.targets, targets)
                 .await?;
         }
@@ -241,40 +271,100 @@ impl<'a> RouteModule<'a> {
         proposed: &[CreateTarget],
         validate_all: bool,
     ) -> anyhow::Result<()> {
+        use crate::db::identity::TargetDestination;
+
         for target in proposed {
-            if !validate_all
-                && existing.iter().any(|current| {
-                    current.provider_id().as_str() == target.provider_id.trim()
-                        && current.model().as_str() == target.model.trim()
-                })
-            {
+            let dest = target.resolve_destination()?;
+            if !validate_all && existing.iter().any(|current| current.destination == dest) {
                 continue;
             }
-            let provider_id = target.provider_id.trim();
-            let model_id = normalize_model_id(&target.model)?;
-            let record = self
-                .gw
-                .storage
-                .provider_models()
-                .find(provider_id, &model_id)
-                .await?;
-            let matches =
-                record.is_some_and(|record| record.metadata.supports_route_purpose(purpose));
-            if !matches
-                || (purpose == RoutePurpose::WebSearch
-                    && !provider_supports_web_search(
-                        self.gw,
-                        &self.get_provider(provider_id).await?,
-                    ))
-            {
-                return Err(coded_error(
-                    "ROUTE_PURPOSE_MISMATCH",
-                    "Select a Target that supports this Route purpose",
-                    serde_json::json!({
-                        "provider_id": provider_id, "model_id": model_id,
-                        "purpose": purpose, "action": "repair_target_purpose"
-                    }),
-                ));
+            match dest {
+                TargetDestination::Model {
+                    provider_id,
+                    model_id,
+                } => {
+                    let provider_id = provider_id.as_str();
+                    let model_id = normalize_model_id(model_id.as_str())?;
+                    let record = self
+                        .gw
+                        .storage
+                        .provider_models()
+                        .find(provider_id, &model_id)
+                        .await?;
+                    let matches = record
+                        .is_some_and(|record| record.metadata.supports_route_purpose(purpose));
+                    if !matches
+                        || (purpose == RoutePurpose::WebSearch
+                            && !provider_supports_web_search(
+                                self.gw,
+                                &self.get_provider(provider_id).await?,
+                            ))
+                    {
+                        return Err(coded_error(
+                            "ROUTE_PURPOSE_MISMATCH",
+                            "Select a Target that supports this Route purpose",
+                            serde_json::json!({
+                                "provider_id": provider_id, "model_id": model_id,
+                                "purpose": purpose, "action": "repair_target_purpose"
+                            }),
+                        ));
+                    }
+                }
+                TargetDestination::WorkerEngine {
+                    worker_id,
+                    engine_id,
+                    model_id,
+                } => {
+                    let worker_id_str = worker_id.as_str();
+                    let engine_id_str = engine_id.as_str();
+                    let model_id_str = model_id.as_str();
+                    let expected_purpose = match purpose {
+                        RoutePurpose::AudioSpeech => {
+                            stravia_worker_contract::ModelPurposeKind::AudioSpeech
+                        }
+                        RoutePurpose::AudioTranscription => {
+                            stravia_worker_contract::ModelPurposeKind::AudioTranscription
+                        }
+                        _ => {
+                            return Err(coded_error(
+                                "ROUTE_PURPOSE_MISMATCH",
+                                "Worker engine targets are only supported on audio routes",
+                                serde_json::json!({
+                                    "worker_id": worker_id_str,
+                                    "worker_engine_id": engine_id_str,
+                                    "model_id": model_id_str,
+                                    "purpose": purpose,
+                                    "action": "repair_target_purpose"
+                                }),
+                            ));
+                        }
+                    };
+                    let matches = self
+                        .gw
+                        .storage
+                        .workers()
+                        .get_worker_model(worker_id_str, engine_id_str, model_id_str)
+                        .await?
+                        .is_some_and(|model| {
+                            model
+                                .capabilities
+                                .supported_purposes
+                                .contains(&expected_purpose)
+                        });
+                    if !matches {
+                        return Err(coded_error(
+                            "ROUTE_PURPOSE_MISMATCH",
+                            "Select a Worker Model that supports this Route purpose",
+                            serde_json::json!({
+                                "worker_id": worker_id_str,
+                                "worker_engine_id": engine_id_str,
+                                "model_id": model_id_str,
+                                "purpose": purpose,
+                                "action": "repair_target_purpose"
+                            }),
+                        ));
+                    }
+                }
             }
         }
         Ok(())
@@ -285,40 +375,111 @@ impl<'a> RouteModule<'a> {
         existing: &[TargetConfig],
         proposed: &[CreateTarget],
     ) -> anyhow::Result<()> {
+        use crate::db::identity::TargetDestination;
+
         for target in proposed {
-            let provider_id = target.provider_id.trim();
-            let provider_model_id = normalize_model_id(&target.model)?;
-            if existing.iter().any(|current| {
-                current.provider_id().as_str() == provider_id
-                    && same_target_model(current.model().as_str(), &provider_model_id)
-            }) {
-                continue;
-            }
-            let Some(provider_model) = self
-                .gw
-                .storage
-                .provider_models()
-                .find(provider_id, &provider_model_id)
-                .await?
-            else {
-                return Err(coded_error(
-                    "PROVIDER_MODEL_NOT_FOUND",
-                    "Provider Model not found",
-                    serde_json::json!({
-                        "provider_id": provider_id,
-                        "model_id": provider_model_id,
-                    }),
-                ));
-            };
-            if !provider_model.effective_available() {
-                return Err(coded_error(
-                    "PROVIDER_MODEL_UNAVAILABLE",
-                    "Provider Model is not available for a new Target",
-                    serde_json::json!({
-                        "provider_id": provider_id,
-                        "model_id": provider_model_id,
-                    }),
-                ));
+            match target.resolve_destination()? {
+                TargetDestination::Model {
+                    provider_id,
+                    model_id,
+                } => {
+                    let provider_id = provider_id.as_str();
+                    let provider_model_id = normalize_model_id(model_id.as_str())?;
+                    if existing.iter().any(|current| {
+                        current
+                            .provider_id()
+                            .is_some_and(|p| p.as_str() == provider_id)
+                            && current
+                                .model()
+                                .is_some_and(|m| same_target_model(m.as_str(), &provider_model_id))
+                    }) {
+                        continue;
+                    }
+                    let Some(provider_model) = self
+                        .gw
+                        .storage
+                        .provider_models()
+                        .find(provider_id, &provider_model_id)
+                        .await?
+                    else {
+                        return Err(coded_error(
+                            "PROVIDER_MODEL_NOT_FOUND",
+                            "Provider Model not found",
+                            serde_json::json!({
+                                "provider_id": provider_id,
+                                "model_id": provider_model_id,
+                            }),
+                        ));
+                    };
+                    if !provider_model.effective_available() {
+                        return Err(coded_error(
+                            "PROVIDER_MODEL_UNAVAILABLE",
+                            "Provider Model is not available for a new Target",
+                            serde_json::json!({
+                                "provider_id": provider_id,
+                                "model_id": provider_model_id,
+                            }),
+                        ));
+                    }
+                }
+                TargetDestination::WorkerEngine {
+                    worker_id,
+                    engine_id,
+                    model_id,
+                } => {
+                    let dest = TargetDestination::WorkerEngine {
+                        worker_id: worker_id.clone(),
+                        engine_id: engine_id.clone(),
+                        model_id: model_id.clone(),
+                    };
+                    if existing.iter().any(|current| current.destination == dest) {
+                        continue;
+                    }
+                    let Some(_worker) = self
+                        .gw
+                        .storage
+                        .workers()
+                        .get_worker(worker_id.as_str())
+                        .await?
+                    else {
+                        return Err(coded_error(
+                            "WORKER_NOT_FOUND",
+                            "Worker not found",
+                            serde_json::json!({ "worker_id": worker_id.as_str() }),
+                        ));
+                    };
+                    let Some(model) = self
+                        .gw
+                        .storage
+                        .workers()
+                        .get_worker_model(worker_id.as_str(), engine_id.as_str(), model_id.as_str())
+                        .await?
+                    else {
+                        return Err(coded_error(
+                            "WORKER_MODEL_NOT_FOUND",
+                            "Worker Model not found",
+                            serde_json::json!({
+                                "worker_id": worker_id.as_str(),
+                                "worker_engine_id": engine_id.as_str(),
+                                "model_id": model_id.as_str(),
+                            }),
+                        ));
+                    };
+                    if model.install_state != stravia_worker_contract::ModelInstallState::Ready
+                        || model.selection_policy
+                            == crate::worker::WorkerModelSelectionPolicy::ForceDisabled
+                    {
+                        return Err(coded_error(
+                            "WORKER_MODEL_UNAVAILABLE",
+                            "Worker Model is not available for a new Target",
+                            serde_json::json!({
+                                "worker_id": worker_id.as_str(),
+                                "worker_engine_id": engine_id.as_str(),
+                                "model_id": model_id.as_str(),
+                            }),
+                        ));
+                    }
+                }
             }
         }
         Ok(())
@@ -331,54 +492,52 @@ impl<'a> RouteModule<'a> {
     ) -> anyhow::Result<()> {
         let routes = self.list().await?;
         for route in routes {
-            if !route
-                .targets
-                .iter()
-                .any(|target| target.provider_id().as_str() == original_provider_id)
-            {
+            if !route.targets.iter().any(|target| {
+                target
+                    .provider_id()
+                    .is_some_and(|id| id.as_str() == original_provider_id)
+            }) {
                 continue;
             }
             let copied_targets = route
                 .targets
                 .iter()
-                .filter(|target| target.provider_id().as_str() == original_provider_id)
+                .filter(|target| {
+                    target
+                        .provider_id()
+                        .is_some_and(|id| id.as_str() == original_provider_id)
+                })
                 .cloned()
                 .collect::<Vec<_>>();
 
             for target in &copied_targets {
-                self.copy_provider_model(
-                    original_provider_id,
-                    copied_provider_id,
-                    target.model().as_str(),
-                )
-                .await?;
+                if let Some(model) = target.model() {
+                    self.copy_provider_model(
+                        original_provider_id,
+                        copied_provider_id,
+                        model.as_str(),
+                    )
+                    .await?;
+                }
             }
 
-            let mut targets = route
-                .targets
-                .iter()
-                .map(|target| CreateTarget {
-                    provider_id: target.provider_id().clone().into(),
-                    model: target.model().clone().into(),
-                    enabled: target.enabled,
-                    priority: Some(target.priority),
-                    first_token_timeout_ms: Some(target.first_token_timeout_ms),
-                    target_retry_budget: Some(target.target_retry_budget),
-                    target_cooldown_ms: Some(target.target_cooldown_ms),
-                    config_mode: Some(target.config_mode),
-                    thinking_level_map: target.thinking_level_map.clone(),
-                })
-                .collect::<Vec<_>>();
+            let mut targets = route_targets_for_update(&route);
             targets.extend(copied_targets.into_iter().map(|target| {
-                let (_, model) = target.destination.into_parts();
+                let (_, model) = target
+                    .destination
+                    .into_parts()
+                    .expect("filtered to provider targets");
                 CreateTarget {
                     provider_id: copied_provider_id.to_string(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: model.into(),
                     enabled: target.enabled,
                     priority: Some(target.priority),
                     first_token_timeout_ms: Some(target.first_token_timeout_ms),
                     target_retry_budget: Some(target.target_retry_budget),
                     target_cooldown_ms: Some(target.target_cooldown_ms),
+                    max_queue_wait_ms: target.max_queue_wait_ms,
                     config_mode: Some(target.config_mode),
                     thinking_level_map: target.thinking_level_map,
                 }
@@ -490,12 +649,15 @@ impl<'a> RouteModule<'a> {
             } => {
                 let target = CreateTarget {
                     provider_id: provider_id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: provider_model_id.clone(),
                     enabled: true,
                     priority: Some(priority),
                     first_token_timeout_ms: Some(first_token_timeout_ms),
                     target_retry_budget: Some(target_retry_budget),
                     target_cooldown_ms: Some(target_cooldown_ms),
+                    max_queue_wait_ms: None,
                     config_mode: None,
                     thinking_level_map: Vec::new(),
                 };
@@ -573,8 +735,12 @@ impl<'a> RouteModule<'a> {
         }
         if let Some(route) = existing.as_ref()
             && route.targets.iter().any(|target| {
-                target.provider_id().as_str() == provider_id
-                    && same_target_model(target.model().as_str(), &provider_model_id)
+                target
+                    .provider_id()
+                    .is_some_and(|id| id.as_str() == provider_id)
+                    && target
+                        .model()
+                        .is_some_and(|m| same_target_model(m.as_str(), &provider_model_id))
             })
         {
             return Ok(route.clone());
@@ -598,12 +764,15 @@ impl<'a> RouteModule<'a> {
                     billing: None,
                     targets: vec![CreateTarget {
                         provider_id,
+                        worker_id: None,
+                        worker_engine_id: None,
                         model: provider_model_id,
                         enabled: true,
                         priority: Some(priority),
                         first_token_timeout_ms: Some(first_token_timeout_ms),
                         target_retry_budget: Some(target_retry_budget),
                         target_cooldown_ms: Some(target_cooldown_ms),
+                        max_queue_wait_ms: None,
                         config_mode: Some(TargetConfigMode::Shared),
                         thinking_level_map: Vec::new(),
                     }],
@@ -614,35 +783,24 @@ impl<'a> RouteModule<'a> {
         let mut shared_peer = None;
         if one_click {
             for target in &existing.targets {
+                let Some((peer_provider_id, peer_model)) = target.destination.as_provider() else {
+                    continue;
+                };
                 if !target.enabled
                     || target.priority != priority
-                    || target.model().as_str() != provider_model_id
+                    || peer_model.as_str() != provider_model_id
                     || target.config_mode != TargetConfigMode::Shared
                 {
                     continue;
                 }
-                let peer_provider = self.get_provider(target.provider_id().as_str()).await?;
+                let peer_provider = self.get_provider(peer_provider_id.as_str()).await?;
                 if thinking_map::target_group_provider_type(&peer_provider) == provider_type {
                     shared_peer = Some(target);
                     break;
                 }
             }
         }
-        let mut targets = existing
-            .targets
-            .iter()
-            .map(|target| CreateTarget {
-                provider_id: target.provider_id().clone().into(),
-                model: target.model().clone().into(),
-                enabled: target.enabled,
-                priority: Some(target.priority),
-                first_token_timeout_ms: Some(target.first_token_timeout_ms),
-                target_retry_budget: Some(target.target_retry_budget),
-                target_cooldown_ms: Some(target.target_cooldown_ms),
-                config_mode: Some(target.config_mode),
-                thinking_level_map: target.thinking_level_map.clone(),
-            })
-            .collect::<Vec<_>>();
+        let mut targets = route_targets_for_update(&existing);
         let (bound_timeout_ms, bound_retry_budget, bound_cooldown_ms, bound_thinking_map) =
             if let Some(peer) = shared_peer {
                 let compatible = thinking_map::ensure_thinking_map_representable(
@@ -677,12 +835,15 @@ impl<'a> RouteModule<'a> {
             };
         targets.push(CreateTarget {
             provider_id,
+            worker_id: None,
+            worker_engine_id: None,
             model: provider_model_id,
             enabled: true,
             priority: Some(priority),
             first_token_timeout_ms: Some(bound_timeout_ms),
             target_retry_budget: Some(bound_retry_budget),
             target_cooldown_ms: Some(bound_cooldown_ms),
+            max_queue_wait_ms: None,
             config_mode: None,
             thinking_level_map: bound_thinking_map,
         });
@@ -712,20 +873,14 @@ impl<'a> RouteModule<'a> {
             .targets
             .iter()
             .filter(|target| {
-                target.provider_id().as_str() != provider_id
-                    || !same_target_model(target.model().as_str(), &provider_model_id)
+                !target
+                    .provider_id()
+                    .is_some_and(|id| id.as_str() == provider_id)
+                    || !target
+                        .model()
+                        .is_some_and(|m| same_target_model(m.as_str(), &provider_model_id))
             })
-            .map(|target| CreateTarget {
-                provider_id: target.provider_id().clone().into(),
-                model: target.model().clone().into(),
-                enabled: target.enabled,
-                priority: Some(target.priority),
-                first_token_timeout_ms: Some(target.first_token_timeout_ms),
-                target_retry_budget: Some(target.target_retry_budget),
-                target_cooldown_ms: Some(target.target_cooldown_ms),
-                config_mode: Some(target.config_mode),
-                thinking_level_map: target.thinking_level_map.clone(),
-            })
+            .map(CreateTarget::from_target_config)
             .collect::<Vec<_>>();
         if targets.len() == route.targets.len() {
             return Ok(Some(route));
@@ -843,17 +998,7 @@ fn route_targets_for_update(route: &RouteConfig) -> Vec<CreateTarget> {
     route
         .targets
         .iter()
-        .map(|target| CreateTarget {
-            provider_id: target.provider_id().clone().into(),
-            model: target.model().clone().into(),
-            enabled: target.enabled,
-            priority: Some(target.priority),
-            first_token_timeout_ms: Some(target.first_token_timeout_ms),
-            target_retry_budget: Some(target.target_retry_budget),
-            target_cooldown_ms: Some(target.target_cooldown_ms),
-            config_mode: Some(target.config_mode),
-            thinking_level_map: target.thinking_level_map.clone(),
-        })
+        .map(CreateTarget::from_target_config)
         .collect()
 }
 

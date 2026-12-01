@@ -59,7 +59,8 @@ impl LiveModelTurnExecutor {
             continuation.clone(),
             gateway.route_policy_state.clone(),
             gateway.custom_currency.clone(),
-        );
+        )
+        .with_worker_registry(gateway.worker_connection_registry.clone());
         Self {
             gateway,
             continuation,
@@ -817,11 +818,17 @@ fn execute_inner(
                     }
                     Ok(_) if !attempts.retry_current() => break,
                     Ok(prepared) => {
+                        let Some((provider_id, model_id)) = target.destination.as_provider() else {
+                            attempts.release_unsent_exception();
+                            attempts.skip_current();
+                            excluded.insert(selected_target_key(&target));
+                            continue 'targets;
+                        };
                         if !gateway
                             .route_target_output_matches(
                                 &route.model_id,
-                                target.provider_id().as_str(),
-                                target.model().as_str(),
+                                provider_id.as_str(),
+                                model_id.as_str(),
                                 stravia_vendor_sdk::Capability::Infer,
                             )
                             .await
@@ -1022,83 +1029,24 @@ async fn select_with_rpm(
     routing_estimate: u64,
     excluded: &std::collections::HashSet<String>,
 ) -> Result<crate::router::RouteAttemptPolicy, ModelTurnError> {
-    let admission = &executor.gateway.rpm_admission;
-    loop {
-        let version = admission.version();
-        let routes = executor.gateway.model_cache.read().await;
-        let current_route = routes
-            .models
-            .iter()
-            .find(|current| current.id == route.id && current.is_enabled)
-            .ok_or_else(|| {
-                ModelTurnError::new("model_unavailable", "Model is no longer available")
-            })?;
-        let mut policy = executor
-            .selector
-            .select(
-                &input.principal,
-                current_route,
-                &input.request,
-                input.request.meta.media_routing.as_ref(),
-                input.observer.as_ref(),
-                routing_estimate,
-                &input.root_request.cooldown,
-                lineage.generation_parent_target(),
-            )
-            .await
-            .map_err(|error| match error {
-                crate::router::SelectionError::SchedulingEvidence(source) => ModelTurnError::new(
-                    "route_scheduling_unavailable",
-                    format!("Route scheduling snapshot is unavailable: {source}"),
-                ),
-                crate::router::SelectionError::UnconfiguredRoute => ModelTurnError::new(
-                    "route_purpose_unconfigured",
-                    "Select and save a purpose to reconfigure this Route",
-                ),
-                crate::router::SelectionError::MediaPlanExhausted => ModelTurnError::new(
-                    "input_modality_unsupported",
-                    "No eligible Target remains for the fixed Media routing plan",
-                ),
-                crate::router::SelectionError::NoEligibleTarget => {
-                    ModelTurnError::new("model_unavailable", "Model has no eligible Target")
-                }
-                crate::router::SelectionError::MixedAllowanceExclusions => {
-                    super::mixed_allowance_exclusions_error()
-                }
-                crate::router::SelectionError::AllowanceSuspended => {
-                    super::allowance_suspended_error()
-                }
-            })?;
-        drop(routes);
-        let wait = admission.filter_candidates(&mut policy, &input.root_request, excluded);
-        if let Some((next, preferred)) = wait {
-            // 排队等待可能持续很久：此前缓冲的 Turn 开始先落盘，等待期间 Turn 即可读。
-            if let Some(observer) = input.observer.as_ref() {
-                observer.commit_turn_start();
-            }
-            admission
-                .wait(
-                    &input.root_request,
-                    next,
-                    preferred,
-                    &input.cancellation,
-                    &input.deadline,
-                    version,
-                )
-                .instrument(tracing::info_span!(
-                    target: "stravia::perf", "rpm.candidate.wait"
-                ))
-                .await
-                .map_err(|error| error.model_error())?;
-        } else if !policy.is_empty() {
-            return Ok(policy);
-        } else {
-            return Err(ModelTurnError::new(
-                "provider_unavailable",
-                "No eligible Target remains",
-            ));
-        }
-    }
+    executor
+        .selector
+        .select_with_worker_queue(
+            &executor.gateway.model_cache,
+            &executor.gateway.rpm_admission,
+            &input.root_request,
+            &input.principal,
+            &route.id,
+            &input.request,
+            input.request.meta.media_routing.as_ref(),
+            input.observer.as_ref(),
+            routing_estimate,
+            lineage.generation_parent_target(),
+            excluded,
+            &input.cancellation,
+            &input.deadline,
+        )
+        .await
 }
 
 const UPSTREAM_NOT_STARTED: u8 = 0;
@@ -1299,7 +1247,13 @@ async fn prepare_attempt(
 ) -> Result<PreparedAttempt, AttemptFailure> {
     let gateway = &executor.gateway;
     let target_key = selected_target_key(target);
-    let actual_model = match target.model().as_str().trim() {
+    let Some((target_provider_id, target_model_id)) = target.destination.as_provider() else {
+        return Err(AttemptFailure::reroutable(
+            "provider_unavailable",
+            "Worker targets cannot execute chat inference",
+        ));
+    };
+    let actual_model = match target_model_id.as_str().trim() {
         "*" => route.model_id.to_string(),
         model if !model.is_empty() => model.to_owned(),
         _ => {
@@ -1323,7 +1277,7 @@ async fn prepare_attempt(
     preparation_context.response_continuation_available = response_continuation_available.clone();
     let mut execution = gateway
         .prepare_vendor_execution(
-            target.provider_id().as_str(),
+            target_provider_id.as_str(),
             Some(&actual_model),
             if compact {
                 stravia_vendor_sdk::Operation::Compact
@@ -1350,7 +1304,7 @@ async fn prepare_attempt(
     let provider = gateway
         .storage
         .providers()
-        .get(target.provider_id().as_str())
+        .get(target_provider_id.as_str())
         .await
         .map_err(|_| {
             AttemptFailure::reroutable(
@@ -1361,7 +1315,7 @@ async fn prepare_attempt(
         .ok_or_else(|| {
             AttemptFailure::reroutable(
                 "provider_unavailable",
-                format!("provider unavailable: {}", target.provider_id()),
+                format!("provider unavailable: {target_provider_id}"),
             )
         })?;
     let provider_model = execution.provider().model_metadata.as_ref();
@@ -1486,7 +1440,7 @@ async fn prepare_attempt(
         .find(|channel| channel.id == provider_snapshot.channel)
         .is_some_and(|channel| channel.capabilities.contains(&Capability::AuthOauth));
     let target_namespace = target_namespace(
-        target.provider_id().as_str(),
+        target_provider_id.as_str(),
         &supplier_id,
         &provider_snapshot,
         execution.oauth_connection_id(),
@@ -1541,7 +1495,7 @@ async fn prepare_attempt(
             gateway.redaction.mappings.as_ref(),
             &input.principal,
             &supplier_id,
-            target.provider_id().as_str(),
+            target_provider_id.as_str(),
             &provider_request,
         )
         .await
@@ -1710,7 +1664,7 @@ async fn prepare_attempt(
         authorization: input.authorization,
         route: RouteContext {
             model_id: route.id.to_string(),
-            provider_id: target.provider_id().to_string(),
+            provider_id: target_provider_id.to_string(),
             target_id: target_key,
             egress,
         },
@@ -2613,9 +2567,10 @@ async fn finish_vendor_failure(
     if failure.error.code == "provider_auth_error"
         && failure.is_upstream()
         && let Some(version) = credential_version
+        && let Some(provider_id) = target.provider_id()
     {
         gateway
-            .mark_provider_credential_invalid(target.provider_id().as_str(), version)
+            .mark_provider_credential_invalid(provider_id.as_str(), version)
             .await;
     }
     if lifecycle.committed() && failure.is_upstream() && failure.error.code == "upstream_error" {

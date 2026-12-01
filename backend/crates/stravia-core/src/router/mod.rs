@@ -9,13 +9,14 @@ pub(crate) use continuation::{
     parent_id_from_request, stamp_previous_response_id,
 };
 pub use matcher::RouteCache;
-pub(crate) use selection::{RouteSelector, SelectionError};
+pub(crate) use selection::RouteSelector;
+#[cfg(test)]
 pub(crate) use selector::target_key;
 pub use selector::{
     AttemptFailureDisposition, ConversationIdentity, RouteAttemptContext, RouteAttemptPolicy,
     RouteAttemptReservation, RoutePolicyState, RouteSchedulingSnapshot, SelectedTarget,
     TargetRuntimeState, TargetRuntimeStatus, TargetSchedulingSnapshot, conversation_identity,
-    selected_target_key,
+    persisted_target_key, selected_target_key,
 };
 
 use crate::db::models::RouteConfig;

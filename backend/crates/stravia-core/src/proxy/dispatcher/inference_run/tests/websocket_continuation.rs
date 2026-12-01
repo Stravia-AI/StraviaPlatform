@@ -233,6 +233,7 @@ async fn responses_websocket_fixture() -> ResponsesContinuationFixture {
         .expect("fixture route")
         .targets[0]
         .provider_id()
+        .unwrap()
         .clone()
         .into();
     let headers = authorized_headers(&gateway).await;

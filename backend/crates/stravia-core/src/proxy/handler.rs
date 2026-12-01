@@ -36,7 +36,12 @@ pub async fn models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Respo
         .models
         .iter()
         .filter(|model| visible_models.allows(model.id.as_str()))
-        .filter(|model| model.purpose != Some(RoutePurpose::WebSearch))
+        .filter(|model| {
+            !matches!(
+                model.purpose,
+                Some(RoutePurpose::WebSearch | RoutePurpose::ImageGeneration)
+            )
+        })
         .filter(|model| !model.model_id.trim().is_empty())
         .map(|model| {
             (
@@ -205,12 +210,15 @@ mod tests {
             balance: Some("traffic_equalization".into()),
             targets: vec![CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "provider-model".into(),
                 enabled: true,
                 priority: Some(1),
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -363,21 +371,11 @@ mod tests {
             .targets
             .iter()
             .map(|target| {
-                let mut map = target.thinking_level_map.clone();
-                for row in &mut map {
+                let mut created = crate::db::models::CreateTarget::from_target_config(target);
+                for row in &mut created.thinking_level_map {
                     row.control = stravia_runtime_contract::thinking::TargetThinkingControl::Hidden;
                 }
-                crate::db::models::CreateTarget {
-                    provider_id: target.provider_id().clone().into(),
-                    model: target.model().clone().into(),
-                    enabled: target.enabled,
-                    priority: Some(target.priority),
-                    first_token_timeout_ms: Some(target.first_token_timeout_ms),
-                    target_retry_budget: Some(target.target_retry_budget),
-                    target_cooldown_ms: Some(target.target_cooldown_ms),
-                    config_mode: None,
-                    thinking_level_map: map,
-                }
+                created
             })
             .collect();
         gateway
@@ -594,12 +592,15 @@ mod tests {
                     balance: Some("traffic_equalization".into()),
                     targets: vec![CreateTarget {
                         provider_id: provider.id.clone(),
+                        worker_id: None,
+                        worker_engine_id: None,
                         model: upstream.into(),
                         enabled: true,
                         priority: Some(1),
                         first_token_timeout_ms: None,
                         target_retry_budget: None,
                         target_cooldown_ms: None,
+                        max_queue_wait_ms: None,
                         config_mode: None,
                         thinking_level_map: Vec::new(),
                     }],
@@ -691,5 +692,278 @@ mod tests {
             serde_json::json!(["text", "image"]),
             "Media Understanding injection lets text-only Routes accept images"
         );
+    }
+
+    #[tokio::test]
+    async fn v1_models_exposes_audio_purposes_while_codex_models_remains_inference_only() {
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let config = crate::config::GatewayConfig {
+            data_dir: data_dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let gateway = Gateway::new(config).await.expect("gateway init");
+        let provider = gateway
+            .admin()
+            .create_provider(CreateProvider {
+                name: Some("Models Visibility Provider".into()),
+                source: ProviderSourceInput::Custom {
+                    vendor: "custom".into(),
+                    channel: "default".into(),
+                    protocol: Some("openai-compatible".into()),
+                    base_url: "http://127.0.0.1:9/v1".into(),
+                    models_source: None,
+                    static_models: None,
+                },
+                credential: ProviderCredentialInput::ApiKey {
+                    value: "provider-secret".into(),
+                },
+                vendor_options: Default::default(),
+                proxy_mode: "none".into(),
+            })
+            .await
+            .expect("provider");
+        for (upstream, meta) in [
+            (
+                "inf-model",
+                serde_json::json!({"id":"inf-model","modalities":{"input":["text"],"output":["text"]}}),
+            ),
+            (
+                "img-model",
+                serde_json::json!({"id":"img-model","modalities":{"input":["text"],"output":["image"]}}),
+            ),
+            (
+                "tts-model",
+                serde_json::json!({"id":"tts-model","modalities":{"input":["text"],"output":["audio"]},"capabilities":{"audio_speech":true}}),
+            ),
+            (
+                "stt-model",
+                serde_json::json!({"id":"stt-model","modalities":{"input":["audio"],"output":["text"]},"capabilities":{"audio_transcription":true}}),
+            ),
+        ] {
+            gateway
+                .admin()
+                .create_manual_provider_model(
+                    &provider.id,
+                    upstream,
+                    CreateManualProviderModel {
+                        metadata: meta,
+                        template_id: None,
+                    },
+                )
+                .await
+                .expect("provider model");
+        }
+
+        // Also register a Worker with ready TTS + STT models to mount WorkerEngine targets.
+        let worker = gateway
+            .storage
+            .workers()
+            .create_worker(crate::worker::CreateWorker {
+                deployment_mode: stravia_worker_contract::DeploymentMode::Remote,
+                name: "Audio Worker".into(),
+                notes: String::new(),
+                tags: Vec::new(),
+                admin_state: stravia_worker_contract::WorkerAdminState::Active,
+                node_policy: stravia_worker_contract::NodePolicy::default(),
+                cost_config_json: None,
+            })
+            .await
+            .expect("worker");
+        gateway
+            .storage
+            .workers()
+            .sync_worker_models(
+                &worker.id,
+                &[
+                    crate::worker::ReportedWorkerModel {
+                        engine_id: "kokoro".into(),
+                        model_id: "kokoro-82m".into(),
+                        install_state: stravia_worker_contract::ModelInstallState::Ready,
+                        capabilities: stravia_worker_contract::ModelCapabilityMetadata {
+                            supported_purposes: vec![
+                                stravia_worker_contract::ModelPurposeKind::AudioSpeech,
+                            ],
+                            ..Default::default()
+                        },
+                        source: None,
+                        disk_bytes: 1024,
+                        last_reported_at: 1_000,
+                    },
+                    crate::worker::ReportedWorkerModel {
+                        engine_id: "whisper".into(),
+                        model_id: "large-v3".into(),
+                        install_state: stravia_worker_contract::ModelInstallState::Ready,
+                        capabilities: stravia_worker_contract::ModelCapabilityMetadata {
+                            supported_purposes: vec![
+                                stravia_worker_contract::ModelPurposeKind::AudioTranscription,
+                            ],
+                            ..Default::default()
+                        },
+                        source: None,
+                        disk_bytes: 2048,
+                        last_reported_at: 1_000,
+                    },
+                ],
+                1_000,
+            )
+            .await
+            .expect("sync worker models");
+
+        let route_specs = [
+            (
+                "chat-route",
+                RoutePurpose::Inference,
+                CreateTarget {
+                    provider_id: provider.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
+                    model: "inf-model".into(),
+                    enabled: true,
+                    priority: Some(0),
+                    first_token_timeout_ms: None,
+                    target_retry_budget: None,
+                    target_cooldown_ms: None,
+                    max_queue_wait_ms: None,
+                    config_mode: None,
+                    thinking_level_map: Vec::new(),
+                },
+            ),
+            (
+                "tts-route",
+                RoutePurpose::AudioSpeech,
+                CreateTarget {
+                    provider_id: String::new(),
+                    worker_id: Some(worker.id.clone()),
+                    worker_engine_id: Some("kokoro".into()),
+                    model: "kokoro-82m".into(),
+                    enabled: true,
+                    priority: Some(0),
+                    first_token_timeout_ms: None,
+                    target_retry_budget: None,
+                    target_cooldown_ms: None,
+                    max_queue_wait_ms: Some(1_500),
+                    config_mode: None,
+                    thinking_level_map: Vec::new(),
+                },
+            ),
+            (
+                "stt-route",
+                RoutePurpose::AudioTranscription,
+                CreateTarget {
+                    provider_id: String::new(),
+                    worker_id: Some(worker.id.clone()),
+                    worker_engine_id: Some("whisper".into()),
+                    model: "large-v3".into(),
+                    enabled: true,
+                    priority: Some(0),
+                    first_token_timeout_ms: None,
+                    target_retry_budget: None,
+                    target_cooldown_ms: None,
+                    max_queue_wait_ms: None,
+                    config_mode: None,
+                    thinking_level_map: Vec::new(),
+                },
+            ),
+            (
+                "img-route",
+                RoutePurpose::ImageGeneration,
+                CreateTarget {
+                    provider_id: provider.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
+                    model: "img-model".into(),
+                    enabled: true,
+                    priority: Some(0),
+                    first_token_timeout_ms: None,
+                    target_retry_budget: None,
+                    target_cooldown_ms: None,
+                    max_queue_wait_ms: None,
+                    config_mode: None,
+                    thinking_level_map: Vec::new(),
+                },
+            ),
+        ];
+        for (model_id, purpose, target) in route_specs {
+            gateway
+                .admin()
+                .create_model(CreateRoute {
+                    purpose,
+                    model_id: model_id.into(),
+                    display_name: None,
+                    balance: Some("traffic_equalization".into()),
+                    targets: vec![target],
+                    default_thinking_level: None,
+                    billing: None,
+                })
+                .await
+                .expect("create route");
+        }
+
+        // Also seed a WebSearch route directly in cache/storage to verify exclusion from /v1/models and /codex/models.
+        let search_route = gateway
+            .storage
+            .routes()
+            .put(crate::db::models::PutRoute {
+                id: None,
+                model_id: "search-route".into(),
+                display_name: None,
+                purpose: Some(RoutePurpose::WebSearch),
+                selection_strategy: "traffic_equalization".into(),
+                is_enabled: true,
+                targets: Some(vec![CreateTarget {
+                    provider_id: provider.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
+                    model: "inf-model".into(),
+                    enabled: true,
+                    priority: Some(0),
+                    first_token_timeout_ms: None,
+                    target_retry_budget: None,
+                    target_cooldown_ms: None,
+                    max_queue_wait_ms: None,
+                    config_mode: None,
+                    thinking_level_map: Vec::new(),
+                }]),
+                default_thinking_level: None,
+                billing: None,
+            })
+            .await
+            .expect("search route");
+        gateway.model_cache.write().await.models.push(search_route);
+
+        let api_key = gateway
+            .admin()
+            .create_api_key(crate::db::models::CreateApiKey {
+                key: None,
+                name: "All routes key".into(),
+                rpm_limit: None,
+                expires_at: None,
+                mcp_access_enabled: false,
+                transparent_injection_enabled: false,
+                transparent_injections: Default::default(),
+                allow_all_models: Some(true),
+                model_ids: Vec::new(),
+                spend_limit: None,
+            })
+            .await
+            .expect("api key");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", api_key.token)).expect("auth header"),
+        );
+
+        let v1_ids =
+            listed_model_ids(models_list(State(gateway.clone()), headers.clone()).await).await;
+        assert_eq!(v1_ids, vec!["chat-route", "stt-route", "tts-route"]);
+
+        let codex_models =
+            codex_catalog_models(codex_models_list(State(gateway), headers).await).await;
+        let codex_slugs: Vec<&str> = codex_models
+            .iter()
+            .map(|m| m["slug"].as_str().expect("slug"))
+            .collect();
+        assert_eq!(codex_slugs, vec!["chat-route"]);
     }
 }

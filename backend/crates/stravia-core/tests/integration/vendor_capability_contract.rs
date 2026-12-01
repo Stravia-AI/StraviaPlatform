@@ -593,12 +593,15 @@ async fn create_route(
                 .into_iter()
                 .map(|(provider, model, priority)| CreateTarget {
                     provider_id: provider.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: model.to_owned(),
                     enabled: true,
                     priority: Some(priority),
                     first_token_timeout_ms: None,
                     target_retry_budget: Some(target_retry_budget),
                     target_cooldown_ms: Some(0),
+                    max_queue_wait_ms: None,
                     config_mode: None,
                     thinking_level_map: Vec::new(),
                 })
@@ -994,13 +997,15 @@ async fn external_search_half_open_probe_sends_once_and_recovers_the_target() ->
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "research-model".into(),
                 enabled: true,
                 priority: Some(0),
                 first_token_timeout_ms: None,
                 target_retry_budget: Some(0),
                 target_cooldown_ms: Some(60_000),
-
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -2951,12 +2956,15 @@ async fn model_turn_guest_input_error(
         .into_iter()
         .map(|(provider, model, priority)| CreateTarget {
             provider_id: provider.id.clone(),
+            worker_id: None,
+            worker_engine_id: None,
             model: model.into(),
             enabled: true,
             priority: Some(priority),
             first_token_timeout_ms: None,
             target_retry_budget: Some(5),
             target_cooldown_ms: Some(60_000),
+            max_queue_wait_ms: None,
             config_mode: None,
             thinking_level_map: ThinkingLevel::ALL
                 .into_iter()
@@ -4296,7 +4304,7 @@ async fn newer_builtin_removes_bound_search_and_media_without_confirmation_or_re
         let retained = restarted.admin().get_model(&route.model_id).await?;
         assert_eq!(retained.targets.len(), 1);
         assert_eq!(
-            retained.targets[0].provider_id().as_str(),
+            retained.targets[0].provider_id().unwrap().as_str(),
             provider.id.as_str()
         );
     }

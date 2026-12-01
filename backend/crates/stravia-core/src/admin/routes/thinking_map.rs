@@ -98,6 +98,10 @@ impl RouteModule<'_> {
         proposed: &mut [CreateTarget],
     ) -> anyhow::Result<()> {
         for target in proposed {
+            if target.worker_id.is_some() {
+                target.thinking_level_map.clear();
+                continue;
+            }
             let model = target.model.clone();
             let provider_model = self
                 .gw
@@ -108,8 +112,12 @@ impl RouteModule<'_> {
                 .ok_or_else(|| anyhow::anyhow!("Provider Model not found"))?;
             let provider = self.get_provider(target.provider_id.trim()).await?;
             let current = existing.iter().find(|current| {
-                current.provider_id().as_str() == target.provider_id.trim()
-                    && current.model().as_str() == model.as_str()
+                current
+                    .provider_id()
+                    .is_some_and(|id| id.as_str() == target.provider_id.trim())
+                    && current
+                        .model()
+                        .is_some_and(|m| m.as_str() == model.as_str())
             });
             if let Some(current) = current {
                 if target.thinking_level_map.is_empty() {
@@ -226,10 +234,18 @@ impl RouteModule<'_> {
         let provider_types = self.resolve_provider_types(proposed).await?;
         let mut groups: BTreeMap<(bool, i32, String, String), Vec<usize>> = BTreeMap::new();
         for (index, target) in proposed.iter().enumerate() {
-            let provider_type = provider_types
-                .get(target.provider_id.trim())
-                .cloned()
-                .unwrap_or_default();
+            let provider_type = if let Some(worker_id) = target.worker_id.as_deref() {
+                format!(
+                    "worker:{}:{}",
+                    worker_id.trim(),
+                    target.worker_engine_id.as_deref().unwrap_or("").trim()
+                )
+            } else {
+                provider_types
+                    .get(target.provider_id.trim())
+                    .cloned()
+                    .unwrap_or_default()
+            };
             let key = (
                 target.enabled,
                 target.priority.unwrap_or(DEFAULT_TARGET_PRIORITY),
@@ -303,10 +319,10 @@ impl RouteModule<'_> {
                 if proposed[idx].config_mode.is_some() {
                     continue;
                 }
-                let previous = existing.iter().find(|current| {
-                    current.provider_id().as_str() == proposed[idx].provider_id.trim()
-                        && current.model().as_str() == proposed[idx].model.trim()
-                });
+                let previous = proposed[idx]
+                    .resolve_destination()
+                    .ok()
+                    .and_then(|dest| existing.iter().find(|current| current.destination == dest));
                 let resolved = if let Some(prev) = previous {
                     let unchanged = effective_saved_target_profile(prev) == profiles[pos];
                     if unchanged && prev.config_mode == TargetConfigMode::Custom {
@@ -332,6 +348,9 @@ impl RouteModule<'_> {
         targets: &[CreateTarget],
     ) -> anyhow::Result<()> {
         for target in targets {
+            if target.worker_id.is_some() {
+                continue;
+            }
             let model = target.model.as_str();
             let provider = self.get_provider(target.provider_id.trim()).await?;
             let provider_model = self
@@ -411,28 +430,35 @@ impl RouteModule<'_> {
         only_level: Option<ThinkingLevel>,
     ) -> anyhow::Result<RouteConfig> {
         let route = self.get(route_id).await?;
+        anyhow::ensure!(
+            route.purpose == Some(RoutePurpose::Inference),
+            "Non-inference routes do not support thinking level mappings"
+        );
         let target = route
             .targets
             .iter()
             .find(|target| target.id == target_id)
             .ok_or_else(|| anyhow::anyhow!("Target not found: {target_id}"))?;
-        let model = target.model().as_str();
+        let Some((target_provider_id, target_model_id)) = target.destination.as_provider() else {
+            anyhow::bail!("Worker targets do not support thinking level mappings");
+        };
+        let model = target_model_id.as_str();
         let provider_model = self
             .gw
             .storage
             .provider_models()
-            .find(target.provider_id().as_str(), model)
+            .find(target_provider_id.as_str(), model)
             .await?
             .ok_or_else(|| anyhow::anyhow!("Provider Model not found"))?;
-        let provider = self.get_provider(target.provider_id().as_str()).await?;
+        let provider = self.get_provider(target_provider_id.as_str()).await?;
         let mut generated = generate_thinking_level_map(&provider_model.metadata);
         hide_unwritable_generated_controls(&provider, &provider_model.metadata, &mut generated);
         let mut targets = route_targets_for_update(&route);
         let edited_index = targets
             .iter()
             .position(|candidate| {
-                candidate.provider_id == target.provider_id().as_str()
-                    && candidate.model == target.model().as_str()
+                candidate.provider_id == target_provider_id.as_str()
+                    && candidate.model == target_model_id.as_str()
             })
             .expect("target was loaded from this Route");
         for row in &mut targets[edited_index].thinking_level_map {
@@ -503,6 +529,10 @@ impl RouteModule<'_> {
     ) -> anyhow::Result<RouteConfig> {
         let _guard = self.gw.route_media_mutation.lock().await;
         let route = self.get(route_id).await?;
+        anyhow::ensure!(
+            route.purpose == Some(RoutePurpose::Inference),
+            "Non-inference routes do not support thinking level mappings"
+        );
         let model = normalize_model_id(model)?;
         let provider_type = provider_type
             .map(str::trim)
@@ -511,15 +541,19 @@ impl RouteModule<'_> {
 
         let mut matched_indices = Vec::new();
         for (idx, target) in route.targets.iter().enumerate() {
+            let Some((target_provider_id, target_model_id)) = target.destination.as_provider()
+            else {
+                continue;
+            };
             let in_scope = target.enabled == enabled
                 && target.priority == priority
-                && target.model().as_str() == model;
+                && target_model_id.as_str() == model;
             let selected = include_custom || target.config_mode == TargetConfigMode::Shared;
             if !in_scope || !selected {
                 continue;
             }
             if let Some(expected_type) = provider_type {
-                let target_provider = self.get_provider(target.provider_id().as_str()).await?;
+                let target_provider = self.get_provider(target_provider_id.as_str()).await?;
                 if target_group_provider_type(&target_provider) != expected_type {
                     continue;
                 }
@@ -543,12 +577,16 @@ impl RouteModule<'_> {
         let mut member_specs = Vec::with_capacity(matched_indices.len());
         for &idx in &matched_indices {
             let target = &route.targets[idx];
-            let provider = self.get_provider(target.provider_id().as_str()).await?;
+            let (target_provider_id, target_model_id) = target
+                .destination
+                .as_provider()
+                .expect("matched_indices filtered to provider targets");
+            let provider = self.get_provider(target_provider_id.as_str()).await?;
             let provider_model = self
                 .gw
                 .storage
                 .provider_models()
-                .find(target.provider_id().as_str(), target.model().as_str())
+                .find(target_provider_id.as_str(), target_model_id.as_str())
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("Provider Model not found"))?;
             let mut generated = generate_thinking_level_map(&provider_model.metadata);

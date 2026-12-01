@@ -396,7 +396,7 @@ async fn route_modality_switch_validates_disabled_targets_and_is_atomic() -> any
     let retained_dual_id = original
         .targets
         .iter()
-        .find(|target| target.model().as_str() == "dual")
+        .find(|target| target.model().is_some_and(|m| m.as_str() == "dual"))
         .expect("dual Target")
         .id
         .clone();
@@ -422,7 +422,7 @@ async fn route_modality_switch_validates_disabled_targets_and_is_atomic() -> any
         switched
             .targets
             .iter()
-            .find(|target| target.model().as_str() == "dual")
+            .find(|target| target.model().is_some_and(|m| m.as_str() == "dual"))
             .expect("retained dual Target")
             .id,
         retained_dual_id
@@ -475,7 +475,7 @@ async fn new_target_with_same_model_suffix_must_match_route_output() -> anyhow::
         persisted.targets[0].provider_id(),
         original.targets[0].provider_id()
     );
-    assert_eq!(persisted.targets[0].model().as_str(), "a/model");
+    assert_eq!(persisted.targets[0].model().unwrap().as_str(), "a/model");
     assert!(persisted.targets[0].enabled);
     Ok(())
 }
@@ -731,7 +731,7 @@ async fn unconfigured_route_rejects_new_same_suffix_target_but_retains_legacy_al
         .await?;
     assert!(saved.purpose.is_none());
     assert_eq!(saved.targets[0].id, original.targets[0].id);
-    assert_eq!(saved.targets[0].model().as_str(), "a/model");
+    assert_eq!(saved.targets[0].model().unwrap().as_str(), "a/model");
     let mut proposed = route_targets_for_update(&saved);
     proposed.extend(
         modality_route_input("unused", &provider.id, Inference, &[("b/model", true)]).targets,
@@ -751,7 +751,7 @@ async fn unconfigured_route_rejects_new_same_suffix_target_but_retains_legacy_al
     assert!(persisted.purpose.is_none());
     assert_eq!(persisted.targets.len(), 1);
     assert_eq!(persisted.targets[0].id, original.targets[0].id);
-    assert_eq!(persisted.targets[0].model().as_str(), "a/model");
+    assert_eq!(persisted.targets[0].model().unwrap().as_str(), "a/model");
     Ok(())
 }
 
@@ -1116,12 +1116,15 @@ async fn route_default_thinking_level_round_trips_and_updates() -> anyhow::Resul
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "upstream-model".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -1201,11 +1204,14 @@ async fn route_configuration_supports_three_targets_priorities_and_failure_defau
     let create_target = |model: &str, priority: i32| CreateTarget {
         enabled: true,
         provider_id: provider.id.clone(),
+        worker_id: None,
+        worker_engine_id: None,
         model: model.into(),
         priority: Some(priority),
         first_token_timeout_ms: None,
         target_retry_budget: None,
         target_cooldown_ms: None,
+        max_queue_wait_ms: None,
         config_mode: None,
         thinking_level_map: Vec::new(),
     };
@@ -1288,12 +1294,15 @@ async fn route_configuration_round_trips_disabled_targets_and_requires_one_enabl
         .await?;
     let target = |model: &str, enabled: bool| CreateTarget {
         provider_id: provider.id.clone(),
+        worker_id: None,
+        worker_engine_id: None,
         model: model.into(),
         enabled,
         priority: Some(if enabled { -1 } else { i32::MAX }),
         first_token_timeout_ms: None,
         target_retry_budget: None,
         target_cooldown_ms: None,
+        max_queue_wait_ms: None,
         config_mode: None,
         thinking_level_map: Vec::new(),
     };
@@ -1318,18 +1327,24 @@ async fn route_configuration_round_trips_disabled_targets_and_requires_one_enabl
         route
             .targets
             .iter()
-            .find(|target| target.model().as_str() == "upstream-model")
+            .find(|target| target
+                .model()
+                .is_some_and(|m| m.as_str() == "upstream-model"))
             .is_some_and(|target| target.enabled)
     );
     assert!(
         route
             .targets
             .iter()
-            .find(|target| target.model().as_str() == "standby-model")
+            .find(|target| target
+                .model()
+                .is_some_and(|m| m.as_str() == "standby-model"))
             .is_some_and(|target| !target.enabled)
     );
     assert_eq!(
-        route.primary_target().map(|target| target.model().as_str()),
+        route
+            .primary_target()
+            .and_then(|target| target.model().map(|m| m.as_str())),
         Some("upstream-model")
     );
 
@@ -1366,12 +1381,15 @@ async fn listed_routes_project_provider_model_names_for_every_target() -> anyhow
         .await?;
     let target = |model: &str, enabled: bool| CreateTarget {
         provider_id: provider.id.clone(),
+        worker_id: None,
+        worker_engine_id: None,
         model: model.into(),
         enabled,
         priority: None,
         first_token_timeout_ms: None,
         target_retry_budget: None,
         target_cooldown_ms: None,
+        max_queue_wait_ms: None,
         config_mode: None,
         thinking_level_map: Vec::new(),
     };
@@ -1441,10 +1459,13 @@ async fn one_click_bind_is_idempotent_and_uses_upstream_id_as_route_id() -> anyh
     assert_eq!(first.display_name.as_deref(), Some("Upstream Model"));
     assert_eq!(second.targets.len(), 1);
     assert_eq!(
-        second.targets[0].provider_id().as_str(),
+        second.targets[0].provider_id().unwrap().as_str(),
         provider.id.as_str()
     );
-    assert_eq!(second.targets[0].model().as_str(), "upstream-model");
+    assert_eq!(
+        second.targets[0].model().unwrap().as_str(),
+        "upstream-model"
+    );
     assert!(second.targets[0].enabled);
     assert_eq!(second.context_window, Some(200_000));
     assert!(second.supports_image_input);
@@ -1513,11 +1534,14 @@ async fn target_models_match_inventory_by_segment_and_case() -> anyhow::Result<(
     let create_target = |model: &str| CreateTarget {
         enabled: true,
         provider_id: provider.id.clone(),
+        worker_id: None,
+        worker_engine_id: None,
         model: model.into(),
         priority: None,
         first_token_timeout_ms: None,
         target_retry_budget: None,
         target_cooldown_ms: None,
+        max_queue_wait_ms: None,
         config_mode: None,
         thinking_level_map: Vec::new(),
     };
@@ -1536,7 +1560,7 @@ async fn target_models_match_inventory_by_segment_and_case() -> anyhow::Result<(
         })
         .await?;
     assert_eq!(route.targets.len(), 1);
-    assert_eq!(route.targets[0].model().as_str(), "GLM-4.6");
+    assert_eq!(route.targets[0].model().unwrap().as_str(), "GLM-4.6");
     assert_eq!(
         route.targets[0].route_purposes,
         vec![crate::db::models::RoutePurpose::Inference]
@@ -1584,7 +1608,7 @@ async fn target_models_match_inventory_by_segment_and_case() -> anyhow::Result<(
     let retained = &repaired.targets[0];
     assert_eq!(retained.id, historical.targets[0].id);
     assert_eq!(retained.provider_id(), historical.targets[0].provider_id());
-    assert_eq!(retained.model().as_str(), "GLM-4.6");
+    assert_eq!(retained.model().unwrap().as_str(), "GLM-4.6");
     assert!(retained.enabled);
     assert_eq!(retained.priority, 17);
     assert_eq!(retained.first_token_timeout_ms, 45_000);
@@ -1617,11 +1641,14 @@ async fn ambiguous_inventory_segments_keep_target_errors_visible() -> anyhow::Re
     let create_target = |model: &str| CreateTarget {
         enabled: true,
         provider_id: provider.id.clone(),
+        worker_id: None,
+        worker_engine_id: None,
         model: model.into(),
         priority: None,
         first_token_timeout_ms: None,
         target_retry_budget: None,
         target_cooldown_ms: None,
+        max_queue_wait_ms: None,
         config_mode: None,
         thinking_level_map: Vec::new(),
     };
@@ -1683,7 +1710,7 @@ async fn bind_treats_case_variants_of_one_inventory_model_as_a_single_target() -
 
     let route = routes.get("cased-route").await?;
     assert_eq!(route.targets.len(), 1);
-    assert_eq!(route.targets[0].model().as_str(), "upstream-model");
+    assert_eq!(route.targets[0].model().unwrap().as_str(), "upstream-model");
     Ok(())
 }
 
@@ -1752,12 +1779,15 @@ async fn route_display_name_is_optional_normalized_and_not_an_identity() -> anyh
         balance: Some("priority".into()),
         targets: vec![CreateTarget {
             provider_id: provider.id.clone(),
+            worker_id: None,
+            worker_engine_id: None,
             model: "upstream-model".into(),
             enabled: true,
             priority: None,
             first_token_timeout_ms: None,
             target_retry_budget: None,
             target_cooldown_ms: None,
+            max_queue_wait_ms: None,
             config_mode: None,
             thinking_level_map: Vec::new(),
         }],
@@ -1855,12 +1885,15 @@ async fn unavailable_provider_model_cannot_be_bound_as_a_new_target() -> anyhow:
 
             targets: vec![CreateTarget {
                 provider_id: provider.id,
+                worker_id: None,
+                worker_engine_id: None,
                 model: "upstream-model".into(),
                 enabled: true,
                 priority: Some(1),
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -1887,12 +1920,15 @@ async fn missing_provider_model_cannot_be_added_as_a_new_target() -> anyhow::Res
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "missing-model".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -1958,12 +1994,15 @@ async fn route_generates_seven_rows_seeds_levels_and_resets_one_override() -> an
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "effort-model".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -2068,12 +2107,15 @@ async fn open_responses_accepts_max_effort_map() -> anyhow::Result<()> {
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "max-effort-model".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -2159,12 +2201,15 @@ async fn create_effort_route(
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: model.into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: submit_efforts.unwrap_or_default(),
             }],
@@ -2330,12 +2375,15 @@ async fn gemini_accepts_generated_effort_maps() -> anyhow::Result<()> {
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "gemini-effort-model".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -2401,23 +2449,29 @@ async fn supported_levels_are_the_union_of_enabled_targets() -> anyhow::Result<(
             targets: vec![
                 CreateTarget {
                     provider_id: provider.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "wide-effort-model".into(),
                     enabled: true,
                     priority: Some(1),
                     first_token_timeout_ms: None,
                     target_retry_budget: None,
                     target_cooldown_ms: None,
+                    max_queue_wait_ms: None,
                     config_mode: None,
                     thinking_level_map: Vec::new(),
                 },
                 CreateTarget {
                     provider_id: provider.id,
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "narrow-effort-model".into(),
                     enabled: true,
                     priority: Some(1),
                     first_token_timeout_ms: None,
                     target_retry_budget: None,
                     target_cooldown_ms: None,
+                    max_queue_wait_ms: None,
                     config_mode: None,
                     thinking_level_map: Vec::new(),
                 },
@@ -2483,12 +2537,15 @@ async fn regenerate_updates_derived_supported_levels() -> anyhow::Result<()> {
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "toggle-model".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -2617,23 +2674,29 @@ async fn target_config_mode_round_trips_rejects_shared_conflicts_and_regenerates
             targets: vec![
                 CreateTarget {
                     provider_id: provider_a.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "gemini-4-neon".into(),
                     enabled: true,
                     priority: Some(0),
                     first_token_timeout_ms: Some(300_000),
                     target_retry_budget: Some(5),
                     target_cooldown_ms: Some(120_000),
+                    max_queue_wait_ms: None,
                     config_mode: Some(TargetConfigMode::Shared),
                     thinking_level_map: Vec::new(),
                 },
                 CreateTarget {
                     provider_id: provider_b.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "gemini-4-neon".into(),
                     enabled: true,
                     priority: Some(0),
                     first_token_timeout_ms: Some(60_000),
                     target_retry_budget: Some(5),
                     target_cooldown_ms: Some(120_000),
+                    max_queue_wait_ms: None,
                     config_mode: Some(TargetConfigMode::Shared),
                     thinking_level_map: Vec::new(),
                 },
@@ -2696,34 +2759,43 @@ async fn target_config_mode_round_trips_rejects_shared_conflicts_and_regenerates
             targets: vec![
                 CreateTarget {
                     provider_id: provider_a.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "gemini-4-neon".into(),
                     enabled: true,
                     priority: Some(0),
                     first_token_timeout_ms: Some(300_000),
                     target_retry_budget: Some(5),
                     target_cooldown_ms: Some(120_000),
+                    max_queue_wait_ms: None,
                     config_mode: Some(TargetConfigMode::Shared),
                     thinking_level_map: shared_map.clone(),
                 },
                 CreateTarget {
                     provider_id: provider_b.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "gemini-4-neon".into(),
                     enabled: true,
                     priority: Some(0),
                     first_token_timeout_ms: Some(60_000),
                     target_retry_budget: Some(3),
                     target_cooldown_ms: Some(90_000),
+                    max_queue_wait_ms: None,
                     config_mode: Some(TargetConfigMode::Custom),
                     thinking_level_map: shared_map.clone(),
                 },
                 CreateTarget {
                     provider_id: provider_c.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "gemini-4-neon".into(),
                     enabled: true,
                     priority: Some(0),
                     first_token_timeout_ms: Some(300_000),
                     target_retry_budget: Some(5),
                     target_cooldown_ms: Some(120_000),
+                    max_queue_wait_ms: None,
                     config_mode: Some(TargetConfigMode::Shared),
                     thinking_level_map: shared_map,
                 },
@@ -2740,7 +2812,7 @@ async fn target_config_mode_round_trips_rejects_shared_conflicts_and_regenerates
         route
             .targets
             .iter()
-            .find(|t| t.provider_id().as_str() == pid)
+            .find(|t| t.provider_id().is_some_and(|id| id.as_str() == pid))
             .expect("target")
     }
     assert_eq!(
@@ -2902,34 +2974,43 @@ async fn target_groups_are_scoped_by_provider_type_and_model_id() -> anyhow::Res
             targets: vec![
                 CreateTarget {
                     provider_id: anth_a.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "shared-model-id".into(),
                     enabled: true,
                     priority: Some(0),
                     first_token_timeout_ms: Some(300_000),
                     target_retry_budget: Some(5),
                     target_cooldown_ms: Some(120_000),
+                    max_queue_wait_ms: None,
                     config_mode: Some(TargetConfigMode::Shared),
                     thinking_level_map: hidden_all.clone(),
                 },
                 CreateTarget {
                     provider_id: anth_b.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "shared-model-id".into(),
                     enabled: true,
                     priority: Some(0),
                     first_token_timeout_ms: Some(300_000),
                     target_retry_budget: Some(5),
                     target_cooldown_ms: Some(120_000),
+                    max_queue_wait_ms: None,
                     config_mode: Some(TargetConfigMode::Shared),
                     thinking_level_map: hidden_all.clone(),
                 },
                 CreateTarget {
                     provider_id: oai_a.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "shared-model-id".into(),
                     enabled: true,
                     priority: Some(0),
                     first_token_timeout_ms: Some(45_000),
                     target_retry_budget: Some(2),
                     target_cooldown_ms: Some(30_000),
+                    max_queue_wait_ms: None,
                     config_mode: Some(TargetConfigMode::Shared),
                     thinking_level_map: hidden_all,
                 },
@@ -2957,7 +3038,7 @@ async fn target_groups_are_scoped_by_provider_type_and_model_id() -> anyhow::Res
         regenerated
             .targets
             .iter()
-            .find(|t| t.provider_id().as_str() == pid)
+            .find(|t| t.provider_id().is_some_and(|id| id.as_str() == pid))
             .expect("target")
     };
     assert_eq!(
@@ -2991,6 +3072,243 @@ async fn target_groups_are_scoped_by_provider_type_and_model_id() -> anyhow::Res
     );
     assert_eq!(target_by(&oai_a.id).first_token_timeout_ms, 45_000);
     assert_eq!(target_by(&oai_a.id).config_mode, TargetConfigMode::Shared);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_engine_routes_enforce_capabilities_and_skip_non_inference_thinking_maps()
+-> anyhow::Result<()> {
+    use stravia_worker_contract::{
+        DeploymentMode, ModelCapabilityMetadata, ModelInstallState, ModelPurposeKind, NodePolicy,
+        WorkerAdminState,
+    };
+
+    let (_dir, gateway, provider) = route_fixture_with_protocol("anthropic-messages").await?;
+    let admin = gateway.admin();
+
+    let worker = gateway
+        .storage
+        .workers()
+        .create_worker(crate::worker::CreateWorker {
+            deployment_mode: DeploymentMode::Remote,
+            name: "Audio Node".into(),
+            notes: String::new(),
+            tags: Vec::new(),
+            admin_state: WorkerAdminState::Active,
+            node_policy: NodePolicy::default(),
+            cost_config_json: None,
+        })
+        .await?;
+    gateway
+        .storage
+        .workers()
+        .sync_worker_models(
+            &worker.id,
+            &[
+                crate::worker::ReportedWorkerModel {
+                    engine_id: "kokoro".into(),
+                    model_id: "kokoro-82m".into(),
+                    install_state: ModelInstallState::Ready,
+                    capabilities: ModelCapabilityMetadata {
+                        supported_purposes: vec![ModelPurposeKind::AudioSpeech],
+                        ..Default::default()
+                    },
+                    source: None,
+                    disk_bytes: 1024,
+                    last_reported_at: 1_000,
+                },
+                crate::worker::ReportedWorkerModel {
+                    engine_id: "whisper".into(),
+                    model_id: "large-v3".into(),
+                    install_state: ModelInstallState::Ready,
+                    capabilities: ModelCapabilityMetadata {
+                        supported_purposes: vec![ModelPurposeKind::AudioTranscription],
+                        ..Default::default()
+                    },
+                    source: None,
+                    disk_bytes: 2048,
+                    last_reported_at: 1_000,
+                },
+            ],
+            1_000,
+        )
+        .await?;
+
+    // 1. Explicit capability check rejects STT model on Inference and AudioSpeech routes.
+    let err_inf = admin
+        .create_model(CreateRoute {
+            purpose: RoutePurpose::Inference,
+            model_id: "bad-stt-inf".into(),
+            display_name: None,
+            balance: Some("traffic_equalization".into()),
+            targets: vec![CreateTarget {
+                provider_id: String::new(),
+                worker_id: Some(worker.id.clone()),
+                worker_engine_id: Some("whisper".into()),
+                model: "large-v3".into(),
+                enabled: true,
+                priority: Some(0),
+                first_token_timeout_ms: None,
+                target_retry_budget: None,
+                target_cooldown_ms: None,
+                max_queue_wait_ms: None,
+                config_mode: None,
+                thinking_level_map: Vec::new(),
+            }],
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await
+        .expect_err("STT worker model must be rejected for Inference route");
+    assert!(err_inf.to_string().contains("ROUTE_PURPOSE_MISMATCH"));
+
+    let err_tts = admin
+        .create_model(CreateRoute {
+            purpose: RoutePurpose::AudioSpeech,
+            model_id: "bad-stt-tts".into(),
+            display_name: None,
+            balance: Some("traffic_equalization".into()),
+            targets: vec![CreateTarget {
+                provider_id: String::new(),
+                worker_id: Some(worker.id.clone()),
+                worker_engine_id: Some("whisper".into()),
+                model: "large-v3".into(),
+                enabled: true,
+                priority: Some(0),
+                first_token_timeout_ms: None,
+                target_retry_budget: None,
+                target_cooldown_ms: None,
+                max_queue_wait_ms: None,
+                config_mode: None,
+                thinking_level_map: Vec::new(),
+            }],
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await
+        .expect_err("STT worker model must be rejected for AudioSpeech route");
+    assert!(err_tts.to_string().contains("ROUTE_PURPOSE_MISMATCH"));
+
+    // 2. Valid AudioSpeech route with WorkerEngine + max_queue_wait_ms preserves binding and skips thinking map.
+    let tts_route = admin
+        .create_model(CreateRoute {
+            purpose: RoutePurpose::AudioSpeech,
+            model_id: "tts-local".into(),
+            display_name: Some("Local Kokoro TTS".into()),
+            balance: Some("latency_preference".into()),
+            targets: vec![CreateTarget {
+                provider_id: String::new(),
+                worker_id: Some(worker.id.clone()),
+                worker_engine_id: Some("kokoro".into()),
+                model: "kokoro-82m".into(),
+                enabled: true,
+                priority: Some(10),
+                first_token_timeout_ms: None,
+                target_retry_budget: None,
+                target_cooldown_ms: None,
+                max_queue_wait_ms: Some(2_500),
+                config_mode: None,
+                thinking_level_map: Vec::new(),
+            }],
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await?;
+    assert_eq!(tts_route.purpose, Some(RoutePurpose::AudioSpeech));
+    assert!(tts_route.supported_thinking_levels.is_empty());
+    assert_eq!(tts_route.targets[0].provider_id(), None);
+    assert_eq!(
+        tts_route.targets[0].worker_id().map(|id| id.as_str()),
+        Some(worker.id.as_str())
+    );
+    assert_eq!(
+        tts_route.targets[0]
+            .worker_engine_id()
+            .map(|id| id.as_str()),
+        Some("kokoro")
+    );
+    assert_eq!(tts_route.targets[0].max_queue_wait_ms, Some(2_500));
+    assert!(tts_route.targets[0].thinking_level_map.is_empty());
+
+    // Thinking map regeneration is forbidden on non-inference routes.
+    assert!(
+        admin
+            .regenerate_target_group_thinking_map(
+                &tts_route.model_id,
+                TargetGroupThinkingRegenerateInput {
+                    enabled: true,
+                    priority: 10,
+                    model: "kokoro-82m".into(),
+                    provider_type: None,
+                    include_custom: false,
+                },
+            )
+            .await
+            .is_err()
+    );
+
+    // 3. Switching an Inference route's purpose -> AudioSpeech without re-supplying targets clears thinking maps.
+    register_output_model(
+        &admin,
+        &provider.id,
+        "dual-model",
+        json!({
+            "modalities": {"input": ["text"], "output": ["text", "audio"]},
+            "capabilities": {"audio_speech": true},
+            "thinking": {"supported": true}
+        }),
+    )
+    .await?;
+    let inf_route = admin
+        .create_model(CreateRoute {
+            purpose: RoutePurpose::Inference,
+            model_id: "switch-purpose".into(),
+            display_name: None,
+            balance: Some("traffic_equalization".into()),
+            targets: vec![CreateTarget {
+                provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
+                model: "dual-model".into(),
+                enabled: true,
+                priority: Some(0),
+                first_token_timeout_ms: None,
+                target_retry_budget: None,
+                target_cooldown_ms: None,
+                max_queue_wait_ms: None,
+                config_mode: Some(TargetConfigMode::Custom),
+                thinking_level_map: vec![crate::thinking::ThinkingLevelMapping {
+                    level: ThinkingLevel::High,
+                    control: stravia_runtime_contract::thinking::TargetThinkingControl::Hidden,
+                    source: crate::thinking::ThinkingMappingSource::Overridden,
+                }],
+            }],
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await?;
+    assert!(!inf_route.supported_thinking_levels.is_empty());
+    assert!(!inf_route.targets[0].thinking_level_map.is_empty());
+
+    let switched = admin
+        .update_model(
+            &inf_route.model_id,
+            UpdateRoute {
+                purpose: Some(RoutePurpose::AudioSpeech),
+                model_id: None,
+                display_name: None,
+                balance: None,
+                is_enabled: None,
+                targets: None,
+                default_thinking_level: None,
+                billing: None,
+            },
+        )
+        .await?;
+    assert_eq!(switched.purpose, Some(RoutePurpose::AudioSpeech));
+    assert!(switched.supported_thinking_levels.is_empty());
+    assert!(switched.targets[0].thinking_level_map.is_empty());
 
     Ok(())
 }

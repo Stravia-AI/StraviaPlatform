@@ -97,11 +97,18 @@ identity!(
     TargetId
 );
 
+pub use stravia_worker_contract::{WorkerEngineId, WorkerId, WorkerModelId};
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TargetDestination {
     Model {
         provider_id: ProviderId,
         model_id: UpstreamModelId,
+    },
+    WorkerEngine {
+        worker_id: WorkerId,
+        engine_id: WorkerEngineId,
+        model_id: WorkerModelId,
     },
 }
 
@@ -113,24 +120,110 @@ impl TargetDestination {
         }
     }
 
-    pub fn provider_id(&self) -> &ProviderId {
-        match self {
-            Self::Model { provider_id, .. } => provider_id,
+    pub fn worker(worker_id: WorkerId, engine_id: WorkerEngineId, model_id: WorkerModelId) -> Self {
+        Self::WorkerEngine {
+            worker_id,
+            engine_id,
+            model_id,
         }
     }
 
-    pub fn model(&self) -> &UpstreamModelId {
+    pub fn is_provider(&self) -> bool {
+        matches!(self, Self::Model { .. })
+    }
+
+    pub fn is_worker(&self) -> bool {
+        matches!(self, Self::WorkerEngine { .. })
+    }
+
+    pub fn backend_kind_str(&self) -> &'static str {
         match self {
-            Self::Model { model_id, .. } => model_id,
+            Self::Model { .. } => "provider",
+            Self::WorkerEngine { .. } => "worker",
         }
     }
 
-    pub fn into_parts(self) -> (ProviderId, UpstreamModelId) {
+    pub fn as_provider(&self) -> Option<(&ProviderId, &UpstreamModelId)> {
         match self {
             Self::Model {
                 provider_id,
                 model_id,
-            } => (provider_id, model_id),
+            } => Some((provider_id, model_id)),
+            Self::WorkerEngine { .. } => None,
+        }
+    }
+
+    pub fn as_worker(&self) -> Option<(&WorkerId, &WorkerEngineId, &WorkerModelId)> {
+        match self {
+            Self::Model { .. } => None,
+            Self::WorkerEngine {
+                worker_id,
+                engine_id,
+                model_id,
+            } => Some((worker_id, engine_id, model_id)),
+        }
+    }
+
+    pub fn provider_id(&self) -> Option<&ProviderId> {
+        match self {
+            Self::Model { provider_id, .. } => Some(provider_id),
+            Self::WorkerEngine { .. } => None,
+        }
+    }
+
+    pub fn worker_id(&self) -> Option<&WorkerId> {
+        match self {
+            Self::Model { .. } => None,
+            Self::WorkerEngine { worker_id, .. } => Some(worker_id),
+        }
+    }
+
+    pub fn worker_engine_id(&self) -> Option<&WorkerEngineId> {
+        match self {
+            Self::Model { .. } => None,
+            Self::WorkerEngine { engine_id, .. } => Some(engine_id),
+        }
+    }
+
+    pub fn model(&self) -> Option<&UpstreamModelId> {
+        match self {
+            Self::Model { model_id, .. } => Some(model_id),
+            Self::WorkerEngine { .. } => None,
+        }
+    }
+
+    pub fn worker_model(&self) -> Option<&WorkerModelId> {
+        match self {
+            Self::Model { .. } => None,
+            Self::WorkerEngine { model_id, .. } => Some(model_id),
+        }
+    }
+
+    pub fn model_str(&self) -> &str {
+        match self {
+            Self::Model { model_id, .. } => model_id.as_str(),
+            Self::WorkerEngine { model_id, .. } => model_id.as_str(),
+        }
+    }
+
+    pub fn into_parts(self) -> Option<(ProviderId, UpstreamModelId)> {
+        match self {
+            Self::Model {
+                provider_id,
+                model_id,
+            } => Some((provider_id, model_id)),
+            Self::WorkerEngine { .. } => None,
+        }
+    }
+
+    pub fn into_worker_parts(self) -> Option<(WorkerId, WorkerEngineId, WorkerModelId)> {
+        match self {
+            Self::Model { .. } => None,
+            Self::WorkerEngine {
+                worker_id,
+                engine_id,
+                model_id,
+            } => Some((worker_id, engine_id, model_id)),
         }
     }
 }

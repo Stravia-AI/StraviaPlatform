@@ -282,6 +282,7 @@ pub struct WorkerRuntimeSnapshot {
     pub runtime_snapshot: Option<RuntimeSnapshot>,
     pub models: Vec<WorkerModelSnapshot>,
     pub capability_slots: Vec<CapabilitySlot>,
+    pub capacity_version: u64,
     pub available_capabilities: Vec<WorkerCapability>,
     pub telemetry: Option<TelemetrySnapshot>,
     pub active_task_ids: Vec<TaskId>,

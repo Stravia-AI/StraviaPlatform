@@ -77,7 +77,10 @@ async fn validate_targets(gateway: &Gateway, route: &RouteConfig) -> Result<(), 
     match route.purpose {
         Some(crate::db::models::RoutePurpose::ImageGeneration) => {}
         Some(
-            crate::db::models::RoutePurpose::Inference | crate::db::models::RoutePurpose::WebSearch,
+            crate::db::models::RoutePurpose::Inference
+            | crate::db::models::RoutePurpose::WebSearch
+            | crate::db::models::RoutePurpose::AudioSpeech
+            | crate::db::models::RoutePurpose::AudioTranscription,
         ) => {
             return Err(GenerationError::new(
                 "media_generation_route_purpose_mismatch",
@@ -105,10 +108,13 @@ async fn validate_targets(gateway: &Gateway, route: &RouteConfig) -> Result<(), 
     }
     let mut matching = false;
     for target in route.targets.iter().filter(|target| target.enabled) {
+        let Some((provider_id, model)) = target.destination.as_provider() else {
+            continue;
+        };
         if gateway
             .storage
             .provider_models()
-            .find(target.provider_id().as_str(), target.model().as_str())
+            .find(provider_id.as_str(), model.as_str())
             .await?
             .is_some_and(|model| {
                 model

@@ -79,6 +79,7 @@ struct WorkerSlotState {
     runtime_snapshot: Option<RuntimeSnapshot>,
     models: Vec<WorkerModelSnapshot>,
     capability_slots: Vec<CapabilitySlot>,
+    capacity_version: u64,
     available_capabilities: Vec<WorkerCapability>,
     telemetry: Option<TelemetrySnapshot>,
     last_heartbeat_seq: Option<u64>,
@@ -119,6 +120,7 @@ impl WorkerSlotState {
             runtime_snapshot: worker.runtime_snapshot.clone(),
             models: Vec::new(),
             capability_slots: Vec::new(),
+            capacity_version: 0,
             available_capabilities: Vec::new(),
             telemetry: None,
             last_heartbeat_seq: None,
@@ -173,6 +175,7 @@ impl WorkerSlotState {
             runtime_snapshot: self.runtime_snapshot.clone(),
             models: self.models.clone(),
             capability_slots: self.capability_slots.clone(),
+            capacity_version: self.capacity_version,
             available_capabilities: self.available_capabilities.clone(),
             telemetry: self.telemetry.clone(),
             active_task_ids,
@@ -571,6 +574,7 @@ impl InMemoryWorkerConnectionRegistry {
                     slot.last_capacity_seq = Some(cap.seq);
                     slot.last_seen_at_ms = Some(now_ms);
                     slot.capability_slots = cap.capability_slots;
+                    slot.capacity_version = slot.capacity_version.wrapping_add(1);
                     (
                         slot.capability_slots.clone(),
                         slot.available_capabilities.clone(),
@@ -1114,6 +1118,7 @@ impl InMemoryWorkerConnectionRegistry {
             let conn = slot.active_conn.take().expect("checked active_conn");
             slot.disconnected_at_ms = Some(now_ms);
             slot.capability_slots.clear();
+            slot.capacity_version = slot.capacity_version.wrapping_add(1);
             slot.telemetry = None;
 
             if !self.config.reconnect_grace.is_zero() {
@@ -1596,6 +1601,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 slot.runtime_snapshot = Some(hello.snapshot.runtime.clone());
                 slot.models = hello.snapshot.models.clone();
                 slot.capability_slots = hello.snapshot.capability_slots.clone();
+                slot.capacity_version = slot.capacity_version.wrapping_add(1);
                 slot.available_capabilities = hello.snapshot.available_capabilities.clone();
                 slot.telemetry = None;
                 slot.last_heartbeat_seq = None;
