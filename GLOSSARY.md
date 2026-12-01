@@ -16,8 +16,8 @@
   路由（Route，以 Route ID 对外暴露，限定单一路由用途）
         │ 按 亲和性 → 目标优先级 → 调度策略 选路
         ▼
-  路由目标（Target = 上游连接 Provider + 供应商模型 Provider Model）
-        │ 经由 供应商插件（Vendor Plugin / Wasm）发往上游服务
+  路由目标（Target = 上游连接 Provider + 供应商模型 ｜ 执行节点 Worker + 节点引擎 + 节点模型）
+        │ 经由 供应商插件（Vendor Plugin / Wasm）发往上游，或经由 节点连接（Worker Connection）派发至执行节点
         ▼
   推理运行（Inference Run）
     ├── 模型轮次（Model Turn）── 可逆脱敏 / Hook / 协议转换 / 客户端投影
@@ -30,7 +30,8 @@
 
 | 容易混淆的几组概念 | 一句话区分 |
 | --- | --- |
-| **模型厂商（Lab） / 供应商（Vendor） / 上游连接（Provider） / 路由（Route）** | **Lab** 是模型作者（如 Anthropic）；**Vendor** 是对接协议与认证的代码插件；**Provider** 是管理员保存的一条带凭据的账号连接；**Route** 是暴露给客户端调用的逻辑模型名。 |
+| **模型厂商（Lab） / 供应商（Vendor） / 上游连接（Provider） / 路由（Route）** | **Lab** 是模型作者（如 Anthropic）；**Vendor** 是对接协议与认证的代码插件；**Provider** 是管理员保存的一条带凭据的外部上游账号连接；**Route** 是暴露给客户端调用的逻辑模型名。 |
+| **上游连接（Provider） / 执行节点（Worker） / 路由目标（Target）** | **Provider** 是外部云端上游账号连接；**Worker** 是平台自管的宿主机算力与工具执行节点；**Target** 是 Route 绑定的多态执行目的地，可在同一 Route 内平等混排绑定 Provider 模型与 Worker 引擎模型。 |
 | **失败的请求 / 错误的请求 / 上游错误** | **错误的请求**在发往上游前被平台校验拒绝（不计入可用率）；**失败的请求**是客户端最终因平台或上游故障失败；**上游错误**是单次发往上游的尝试失败（可能已被重试或切换吸收）。 |
 | **估算成本 / 计费 / 供应商额度** | **估算成本**按上游价格估算本实例应付给上游的钱；**计费**按 Route 定价向 API Key 内部记账并驱动消费上限；**供应商额度**是上游账户实时上报的配额或余额。 |
 | **可逆脱敏 / 调试抓包过滤** | **可逆脱敏**在发给模型前把凭据换成占位符、回来后再还原；**调试抓包过滤**只遮盖 HTTP `Authorization` 请求头，不保证清理其他凭据。 |
@@ -46,6 +47,7 @@
 6. [内置 Agent、平台工具与文件资产](#6-内置-agent平台工具与文件资产)
 7. [凭据保护（可逆脱敏）](#7-凭据保护可逆脱敏)
 8. [交互观测、调试、用量与计费](#8-交互观测调试用量与计费)
+9. [执行节点（StraviaWorker）与受管浏览器](#9-执行节点straviaworker与受管浏览器)
 
 ---
 
@@ -105,7 +107,7 @@
 - **避免混用**：并发数上限（Concurrency Limit）、连接数、TPM、RPD。
 
 ### 目的地限流（Destination RPM）
-同一「上游连接（Provider）+ 上游模型」组合在严格滑动 60 秒内可发出的上游请求数。跨 Route 共享同一目的地的计数，每次实际上游请求（含重试）各计一次。限流不改变目标的健康状态、失败计数或冷却状态。
+按目的地身份（云端 `Provider + Model` 或自管节点 `Worker + Engine + Model`）在严格滑动 60 秒内可发出的请求数。跨 Route 共享同一目的地的计数，每次实际请求（含重试）各计一次；Worker 目标默认不设 RPM 上限，主要由物理能力槽位与显存预算约束。限流不改变目标的健康状态、失败计数或冷却状态。
 - **避免混用**：Target 健康状态、Route 限流、并发池。
 
 ### 出站代理列表与代理选择（Outbound Proxy List / Proxy Selection）
@@ -198,13 +200,13 @@
 - **避免混用**：把展示名当调用键、用数据库主键兜底查找。
 
 ### 路由用途（Route Purpose）
-一条路由执行的单一任务类型：**对话推理**、**图片生成**或**联网搜索**。同一个 Provider Model 可以具备多种能力，但每条 Route 只服务一种用途。
+一条路由执行的单一任务类型：**对话推理（`inference`）**、**图片生成（`image_generation`）**、**联网搜索（`web_search`）**、**语音合成（`audio_speech`）**或**语音转写（`audio_transcription`）**。同一个上游模型或节点模型可以具备多种能力，但每条 Route 只服务一种用途。
 - **避免混用**：模型全部能力、路由多选模态。
 
 ### 路由目标与启停状态（Target / Enabled Target / Disabled Target）
-- **路由目标（Target）**：Route 上绑定的一个具体上游目的地（绑定一条 Provider，并在能力需要时绑定上游模型 ID）。
+- **路由目标（Target）**：Route 上绑定的一个具体执行目的地，采用多态形式：既可绑定外部云端上游（`Provider` + `Provider Model`），也可绑定平台自管执行节点上的本地引擎模型（`Worker` + `Worker Engine` + `Worker Model`）。两者在同一 `Route` 的优先级泳道内平等混排。
 - **已启用 / 已禁用目标**：已启用目标参与选路、亲和与冷却；已禁用目标仍保留在路由配置中，但不参与调度，也不等于已删除。
-- **避免混用**：把 Provider 直接等同于 Target；把禁用目标当成已删除目标。
+- **避免混用**：把 Provider 或 Worker 直接等同于 Target；把禁用目标当成已删除目标。
 
 ### 目标优先级与路由调度策略（Target Priority / Route Scheduling Strategy）
 - **目标优先级（Target Priority）**：有符号 32 位整数（默认 `0`，数值越大越优先），同数值的已启用目标组成同一优先级泳道。它不是列表顺序或权重。
@@ -317,14 +319,14 @@
 ### 联网搜索、网页读取与外部 Web Provider
 - **联网搜索（Web Search）**：将查询转为带来源校验的 **搜索报告（Search Report）** 的能力，提交不可变的 **搜索轮次（Search Turn）**，每个经核验的引用条目为 **搜索来源（Search Source）**（`stravia://turns/<id>/sources/<ordinal>`）。
 - **搜索后端（Search Backend）**：由具备完整搜索能力的供应商插件路由（**External Route**，用途为 `web_search`）单次执行，不支持续接。
-- **网页读取（Web Fetch）**：外层模型经 `StraviaRead` 读取指定公网 URL 并提取正文（**Fetched Page**）的能力，与联网搜索共用平台门禁与透明注入项。
+- **网页读取（Web Fetch）**：外层模型经 `StraviaRead` 读取指定公网 URL 并提取正文（**Fetched Page**）的能力，与联网搜索共用平台门禁与透明注入项。全版本 Platform 均内置轻量 HTTP 抓取与 Markdown 正文提取（遵守联网搜索独立抓取代理配置）；商业版（EE）可在此基础上通过 `WebProviderFactory` 叠加 `StraviaIris` 动态渲染补强与域名级强制规则（支持匿名临时上下文与受控已登录命名 Profile）。
 - **Web Access 与 Web Provider**：管理员配置的内部联网来源层，由宿主通过扩展缝（`WebProviderFactory`）注入实现；开源核心默认不内置本地搜索/浏览器适配器，外部搜索路由通过供应商插件使用。
 - **避免混用**：把普通网页读取当成完整研究搜索；把底层 Web Provider 当成模型路由 Target。
 
 ### 多模态理解与媒体生成（Media Understanding / Media Generation）
-- **多模态理解（Media Understanding）**：针对图片（JPEG/PNG/WebP）或 Office 文档回答开放问题的能力，返回带引用校验的 **多模态报告（Media Report）**，提交不可变的 **理解轮次（Media Understanding Turn）**；为源资产生成并复用的规范化图或文档提取清单称为 **媒体派生物（Media Derivative）**。
-- **媒体生成（Media Generation）与图片生成绑定**：按提示词及可选参考图生成新媒体 Artifact 的能力。管理面通过 **图片生成绑定** 引用一条「图片生成」用途的 Route（解除绑定前不得修改该路由用途）。
-- **避免混用**：把多模态理解局限称为 OCR；把图片生成与多模态理解混淆；把「图片生成绑定」混同于 Route 内的 Target 绑定。
+- **多模态理解（Media Understanding）**：针对图片（JPEG/PNG/WebP）、Office 文档或音频回答开放问题的能力，返回带引用校验的 **多模态报告（Media Report）**，提交不可变的 **理解轮次（Media Understanding Turn）**；为源资产生成并复用的规范化图、文档提取清单或转写文本称为 **媒体派生物（Media Derivative / Transcript Derivative）**。音频理解支持「原生多模态音频推理（`native_inference`）」与「语音转写桥接（`stt_bridge`，经 `audio_transcription` Route 产出不可变转写派生物再交文本推理）」双模式。
+- **媒体生成（Media Generation）**：按提示词及可选参考素材生成新媒体 Artifact 的能力，按子类型（图片 `image`、语音 `speech`）独立启停并分别绑定对应用途的 Route（`image_generation` / `audio_speech`），统一经公开工具 `StraviaGenerate` 暴露，API Key 共用 `media_generation` 透明注入项并按已启用子类型动态裁剪工具声明。解除绑定前不得修改关联路由用途。
+- **避免混用**：把多模态理解局限称为 OCR；把媒体生成与多模态理解混淆；把媒体生成路由绑定混同于 Route 内的 Target 绑定。
 
 ### 历史回看与交互转录（History Recall / Interaction Transcript）
 - **历史回看（History Recall）**：允许开启该透明注入项的 API Key 通过 `StraviaRead` 的 `stravia://history/` 路径，只读浏览、读取与检索同一 Principal 在保留期内的交互链路。默认关闭，绝不经 MCP 提供；共用同一 Key 的人可见彼此对话。
@@ -393,3 +395,62 @@
 - **估算成本（Estimated Cost）与按量成本（Usage-Based Cost）**：依据本地登记的上游价格（含上下文分档与**峰谷定价 Peak Pricing** 时段倍率）或订阅费，对本实例应向上游支付金额的本地估计；不是上游官方账单。
 - **计费（Billing）与消费上限（Spend Limit）**：按 Route 计费价格对 API Key 发起的调用做的内部记账；累计达到消费上限后拒绝新请求但不禁用 Key，调高上限或清零已消费后立即恢复。
 - **避免混用**：把估算成本当成计费或上游账单；把消费上限混同于上游额度（Provider Allowance）；把净输入当成总输入。
+
+---
+
+## 9. 执行节点（StraviaWorker）与受管浏览器
+
+执行节点（`StraviaWorker`）与商业版受管浏览器运行时（`StraviaIris`）统一由闭源 `StraviaPlatformEE` 交付；独立的 `stravia-worker` 二进制零 `AGPL-3.0-only` 传递依赖，同时服务社区版（CE）与商业版（EE）。
+
+### 执行节点（Worker）
+Platform 持久纳管的一台宿主机算力与工具执行节点身份（以 UUID 区分，可附带轻量 `tags`），区别于上游账号连接（Provider）与内置 Agent；系统不设独立的持久化节点池（Worker Pool），模型层池化由 `Route` / `Target` 承担。
+- **避免混用**：Provider、Agent、宿主机（Host）、Worker Pool。
+
+### 托管侧车节点与远程节点（Managed Sidecar Worker / Remote Worker）
+- **托管侧车节点（Managed Sidecar Worker）**：与单机 Platform 伴生、持稳定 `worker_id` 与每进程/轮换引导密钥的本机 Worker——Desktop 侧由 Tauri 宿主经专属 IPC 与 stdin 通道直管子进程，Server 侧由外部编排经 `0600` 原子引导文件（`sidecar-bootstrap.json`）绑定。
+- **远程节点（Remote Worker）**：跨网络经 WebSocket 反向连入、由管理员预注册并持长期节点凭据的独立 Worker。
+- **避免混用**：把 Sidecar 当成每次重启换身份的无状态临时进程。
+
+### 节点连接（Worker Connection）
+单个 `Worker` 当前活跃的一条控制面 WebSocket 连接（含进程 `runtime_id`、协商协议版本、心跳与实时槽位），同节点新连接鉴权通过后原子替换旧连接。
+- **避免混用**：Worker Session、Browser Session、Admin Session、Client Session。
+
+### 节点管理态与排空（Worker Admin State / Draining）
+- **节点管理态（Worker Admin State）**：由管理员控制的持久化节点意愿（`pending`、`active`、`draining`、`disabled`、`revoked`），与内存连接态（`online` / `offline`）和按能力分槽位的实时负载三轴正交。
+- **排空（Draining）**：拒绝新任务与新会话，放行在途任务与活跃接管优雅收尾，且不因短暂断连重连丢失。
+- **避免混用**：把在线、忙碌、排空、离线、禁用、吊销混为一维单一状态。
+
+### 节点注册令牌与节点凭据（Worker Enrollment Token / Worker Credential）
+- **节点注册令牌（Worker Enrollment Token）**：管理员预注册远程节点时生成的一次性短期绑定凭据。
+- **节点凭据（Worker Credential）**：首次绑定后签发给单节点的长期认证秘密（Platform 仅存哈希，支持 5 分钟双密钥轮换、吊销与保留 `worker_id` 的重绑）。
+- **避免混用**：Stravia API Key、Setup Token、Adapter Credentials。
+
+### 有效能力授权（Worker Effective Entitlement）
+由 `StraviaWorker` 用内置官方公钥验证通过的官方商业凭证（`Pro` 24 小时在线续签订阅租约或 `Enterprise` 离线买断 License；CE 下为内置基线）、Platform 管理员下发节点策略与宿主机本地配置三方取交集后生效的能力与配额集合；Platform 策略只能收紧、不能越权放大。
+- **避免混用**：EE License 文件原件本身、无验签的 Platform 单方声明。
+
+### 节点运行时组件与上游引擎动态库（Worker Runtime Component / Upstream Engine Runtime）
+- **节点运行时组件（Worker Runtime Component）**：由 Stravia 官方 Minisign 签名并版本化按需热装载的自研组件（如 `stravia-worker` 主程序、商业版 `iris-bundle`）。
+- **上游引擎动态库（Upstream Engine Runtime）**：遵循稳定 C ABI（如 `audio.cpp` `libaudiocpp`）、由 Worker 在运行期经 `dlopen`/`LoadLibrary` 加载并校验摘要与 ABI 版本的第三方开源推理引擎（CE 直连上游 GitHub Releases，EE Pro 经 `StraviaUpdater` 无状态验签加速）。
+- **避免混用**：Wasm Vendor Plugin、`Worker Model`。
+
+### 节点模型快照与下载任务（Worker Model / Worker Model Download Job）
+- **节点模型快照（Worker Model）**：归属某台 `Worker`、以具体安装变体为唯一标识（`WorkerModelId`）、由节点校验入池后同步到 Platform 的只读事实记录（不做逐字段 Pinning，仅支持平台侧 `auto`/`force_disabled` 策略与默认参数覆写）。
+- **节点模型下载任务（Worker Model Download Job）**：由 Platform 持久排队、由目标 Worker 直接向远端 Hub 拉取并落入内容寻址池（`blobs/sha256`）的长生命周期后台任务。
+- **避免混用**：云端 `Provider Model`、受 60 秒断连约束的短时推理任务。
+
+### 节点传输授权与节点扩展通道（Worker Transfer Grant / Worker Extension Channel）
+- **节点传输授权（Worker Transfer Grant）**：Platform 为单次 Worker 任务签发的短期、最小权限大对象传输凭据（双向校验 Worker 凭据或走受控 S3 预签名），区别于面向客户端的 Artifact Grant。
+- **节点扩展通道（Worker Extension Channel）**：`stravia-worker-contract` 提供的命名空间化通用 RPC 与按需零拷贝二进制流原语，使 EE 在零侵入 CE 核心协议下挂载专有能力。
+
+### 能力卸载策略（Offload Policy）
+针对可卸载至 Worker 的平台预处理能力，规定 `local_only`、`prefer_worker`（不可用时回退本地并在观测中可见）与 `worker_only`（显式失败）三档运行意愿；仅 Worker 具备的重媒体能力恒 fail-closed。
+
+### 浏览器会话与命名浏览器 Profile（Browser Session / Named Browser Profile）
+- **浏览器会话（Browser Session）**：商业版中由 `StraviaBrowser` 创建、严格归属单个 `Principal` 的受管 `StraviaIris` 逻辑会话（`stravia://browser-sessions/<id>`），隔离标签页、视频流、人工接管与会话临时文件。
+- **命名浏览器 Profile（Named Browser Profile）**：管理员预置并物理落在指定 Worker 磁盘上的持久化浏览器环境（含反检测指纹、登录态、独立代理、可选受信内网白名单及 `shared`/`exclusive` 并发策略），按 API Key 显式授权给 `StraviaBrowser` 与动态网页抓取。
+- **避免混用**：Worker Connection、Admin Session、Generation Chain、Provider、Egress Shape。
+
+### 接管授权（Takeover Grant）
+商业版为单个 `Browser Session` 签发的短有效期（默认 15 分钟）、仅存哈希的一次性人工接管凭据（AI `request_takeover` 或管理员签发），首次认领即绑定浏览器（`HttpOnly` Cookie + `history.replaceState` 隐去 URL Token）并在交还后永久消费，允许终端用户在免登录独立页完成登录/2FA/验证码后交还 AI 且零暴露管理面。
+- **避免混用**：Artifact Download Grant、Worker Transfer Grant、Admin Session。
