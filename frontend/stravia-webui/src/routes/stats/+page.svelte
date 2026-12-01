@@ -67,7 +67,7 @@ import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
 const STATS_STORAGE_KEY = 'stravia:stats:view-v1'
 const HOUR_MS = 3_600_000
-const STATS_PRESET_HOURS = ['6', '24', '72', '168'] as const
+const STATS_PRESET_HOURS = ['6', '24', '72', '168', '360', '720', '2160', '8760'] as const
 type StatsPresetHours = (typeof STATS_PRESET_HOURS)[number]
 type StatsHours = StatsPresetHours | ''
 const PROVIDER_SORT_IDS = [
@@ -735,28 +735,28 @@ function retryAll(): void {
     modelsQuery.refetch(),
   ])
 }
+const windowPresets = $derived([
+  { value: '6', label: m.stats_last_6h() },
+  { value: '24', label: m.stats_last_24h() },
+  { value: '72', label: m.stats_last_3d() },
+  { value: '168', label: m.stats_last_7d() },
+  { value: '360', label: m.stats_last_15d() },
+  { value: '720', label: m.stats_last_30d() },
+  { value: '2160', label: m.stats_last_90d() },
+  { value: '8760', label: m.stats_last_1y() },
+])
+const selectedPresetLabel = $derived(
+  windowPresets.find((preset) => preset.value === hours)?.label ?? m.observation_custom_range(),
+)
 </script>
 
 <svelte:head><title>{m.stats_usage()} · Stravia</title></svelte:head>
 
 {#snippet rangeAction()}
   <TimeWindowControls
-    presets={[
-      { value: '6', label: m.stats_last_6h() },
-      { value: '24', label: m.stats_last_24h() },
-      { value: '72', label: m.stats_last_3d() },
-      { value: '168', label: m.stats_last_7d() },
-    ]}
+    presets={windowPresets}
     value={hours}
-    selectedLabel={hours === '6'
-      ? m.stats_last_6h()
-      : hours === '24'
-        ? m.stats_last_24h()
-        : hours === '72'
-          ? m.stats_last_3d()
-          : hours === '168'
-            ? m.stats_last_7d()
-            : m.observation_custom_range()}
+    selectedLabel={selectedPresetLabel}
     startMs={window.start_at}
     endMs={window.end_at}
     {live}
