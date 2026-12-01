@@ -275,7 +275,23 @@ nix run . -- --help
 Flake 同次构建并嵌入生产 WebUI、翻译和随包官方 Wasm Vendor；普通非 Nix 构建默认只内嵌 `base`。
 随包装载及市场或本地覆盖遵循[插件安装生命周期](plugin-marketplace.md)。Flake 不包含 Desktop、开发 shell 或浏览器运行时。
 
-在系统 flake 中增加 `stravia.url = "github:Stravia-AI/StraviaPlatform";` 输入并导入 `stravia.nixosModules.default`。
+每个正式发布 tag 会自动将 **`x86_64-linux`** 的 `stravia-server` 运行时闭包预构建结果推送至公开 Cachix 缓存 `https://stravia-platform.cachix.org`（`aarch64-linux` 暂不提供预构建缓存，仍通过本机源码构建）。
+
+- 一次性命令行构建可使用 `nix build --accept-flake-config github:Stravia-AI/StraviaPlatform/v<version>#stravia-server` 复用 `flake.nix` 中声明的 `nixConfig`。
+- NixOS 生产部署建议在系统配置中显式信任该缓存，并在系统 flake 中固定引用发布 tag（且**不要**设置 `inputs.stravia.inputs.nixpkgs.follows = "nixpkgs"`，否则覆盖锁定的 `nixpkgs` 会改变 derivation 哈希、导致绕过缓存回退到本机编译）：
+
+```nix
+{
+  nix.settings = {
+    extra-substituters = [ "https://stravia-platform.cachix.org" ];
+    extra-trusted-public-keys = [
+      "stravia-platform.cachix.org-1:hL3Z7P4yIu42OshQ0TzlLRj23+lhujpq8l4gIH4C144="
+    ];
+  };
+}
+```
+
+在系统 flake 中增加 `stravia.url = "github:Stravia-AI/StraviaPlatform";`（或指向具体发布 tag，如 `github:Stravia-AI/StraviaPlatform/v<version>`）输入并导入 `stravia.nixosModules.default`。
 启用 `services.stravia.enable` 即运行 `stravia.service`；默认以非 root `stravia` 用户监听 `127.0.0.1:23471`，不开放防火墙，持久根是私有的 `/var/lib/stravia`。
 初次配置从 `journalctl -u stravia.service -b` 安全获取 Setup Token；`/healthz` 和 `/readyz` 分别检查存活与就绪。
 

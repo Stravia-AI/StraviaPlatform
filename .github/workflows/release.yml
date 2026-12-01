@@ -31,6 +31,7 @@ env:
   GITHUB_RELEASE_API_URL: https://api.github.com
   CONTAINER_REGISTRY: ${{ vars.CONTAINER_REGISTRY || 'ghcr.io' }}
   IMAGE_NAME: ${{ vars.CONTAINER_IMAGE_NAME || 'ghcr.io/stravia-ai/straviaplatform' }}
+  CACHIX_CACHE_NAME: ${{ vars.CACHIX_CACHE_NAME || 'stravia-platform' }}
 
 jobs:
   prepare:
@@ -54,12 +55,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Require GitHub release and registry credentials
+      - name: Require GitHub release, registry, and Cachix credentials
         if: github.event_name == 'push'
         shell: bash
         env:
           RELEASE_GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
           REGISTRY_PASS: ${{ secrets.CONTAINER_REGISTRY_TOKEN || secrets.RELEASE_GITHUB_TOKEN }}
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
         run: |
           [[ -n "${RELEASE_GITHUB_TOKEN}" ]] || {
             echo 'Missing RELEASE_GITHUB_TOKEN secret for GitHub release publication' >&2
@@ -67,6 +69,10 @@ jobs:
           }
           [[ -n "${REGISTRY_PASS}" ]] || {
             echo 'Missing CONTAINER_REGISTRY_TOKEN (or RELEASE_GITHUB_TOKEN) secret for container image publication' >&2
+            exit 1
+          }
+          [[ -n "${CACHIX_AUTH_TOKEN}" ]] || {
+            echo 'Missing CACHIX_AUTH_TOKEN secret for NixOS binary cache publication' >&2
             exit 1
           }
 
@@ -1694,12 +1700,79 @@ jobs:
             "${tags[@]}" \
             docker-context
 
+  # Build the x86_64-linux NixOS server package in parallel with other platform builds
+  # and push only its final runtime closure to Cachix (never build-time intermediate artifacts).
+  publish-nix-cache:
+    name: NixOS prebuild & Cachix push (x86_64-linux)
+    needs:
+      - prepare
+    runs-on: ubuntu-latest
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:nix
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Build Nix x86_64-linux stravia-server
+        id: build
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          out_path="$(nix build --no-link --print-out-paths .#packages.x86_64-linux.stravia-server)"
+          line_count="$(printf '%s\n' "${out_path}" | wc -l)"
+          if [[ -z "${out_path}" || "${line_count}" -ne 1 ]]; then
+            echo "Expected exactly one Nix output path, got: ${out_path}" >&2
+            exit 1
+          fi
+          actual_version="$("${out_path}/bin/stravia-server" --version)"
+          if [[ "${actual_version}" != "stravia-server ${VERSION}" ]]; then
+            echo "Nix binary version mismatch: expected 'stravia-server ${VERSION}', got '${actual_version}'" >&2
+            exit 1
+          fi
+          nix path-info -Sh "${out_path}"
+          echo "out_path=${out_path}" >> "$GITHUB_OUTPUT"
+
+      - name: Push x86_64-linux runtime closure to Cachix
+        if: needs.prepare.outputs.publish == 'true'
+        shell: bash
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          CACHIX_CACHE_NAME: ${{ env.CACHIX_CACHE_NAME }}
+          OUT_PATH: ${{ steps.build.outputs.out_path }}
+        run: |
+          set -euo pipefail
+          [[ -n "${CACHIX_AUTH_TOKEN}" ]] || {
+            echo 'Missing CACHIX_AUTH_TOKEN secret for Cachix push' >&2
+            exit 1
+          }
+          [[ -n "${CACHIX_CACHE_NAME}" ]] || {
+            echo 'Missing CACHIX_CACHE_NAME for Cachix push' >&2
+            exit 1
+          }
+          for attempt in 1 2 3; do
+            if cachix push "${CACHIX_CACHE_NAME}" "${OUT_PATH}"; then
+              exit 0
+            fi
+            if [[ "${attempt}" -eq 3 ]]; then
+              echo "Cachix push failed after ${attempt} attempts for ${OUT_PATH}" >&2
+              exit 1
+            fi
+            sleep "$((attempt * 5))"
+          done
+
   publish-release:
     name: Publish release
     if: needs.prepare.outputs.publish == 'true'
     needs:
       - prepare
       - publish-image
+      - publish-nix-cache
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -82,7 +82,7 @@ docker run --rm \
 ### Server Binary & Nix / NixOS
 
 - **Release archives:** Download a Linux or Windows server archive from [Releases](https://github.com/Stravia-AI/StraviaPlatform/releases) and verify against `SHA256SUMS`.
-- **Nix / NixOS (Linux Server only):** Build with `nix build .#stravia-server`, or import `nixosModules.default` and enable `services.stravia` (preinstalls official Wasm plugins). See [Nix deployment](docs/design/architecture.md#nix-server-与-nixos-服务).
+- **Nix / NixOS (Linux Server only):** Build with `nix build .#stravia-server` (prebuilt `x86_64-linux` release binaries are cached on Cachix `stravia-platform`; `aarch64-linux` builds from source), or import `nixosModules.default` and enable `services.stravia` (preinstalls official Wasm plugins). See [Nix deployment](docs/design/architecture.md#nix-server-与-nixos-服务).
 
 ### First Run
 
