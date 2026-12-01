@@ -4,7 +4,7 @@ status: accepted
 
 # StraviaWorker 分层按需分发、内容寻址模型池与跨平台 Sidecar 托管
 
-对齐 [ADR-0039](0039-pin-tauri-updater-signing-key.md)、[ADR-0058](0058-own-connect-client-apply-in-desktop.md) 与 [ADR-0091](0091-authenticate-plugin-catalogs-and-pin-install-origins.md)。
+对齐 [ADR-0039](0039-pin-tauri-updater-signing-key.md)、[ADR-0058](0058-own-connect-client-apply-in-desktop.md) 与 [0091-authenticate-plugin-catalogs-and-pin-install-origins.md](0091-authenticate-plugin-catalogs-and-pin-install-origins.md)。
 
 `StraviaWorker` 需要同时覆盖多 OS/GPU 加速后端、体积超过 1 GiB 的商业版 `StraviaIris` 运行时、数 GB 级开源本地模型权重，以及 `Stravia Desktop` 桌面自管与单机 `Server` 容器/服务伴生两类单机形态。将重型资产随主程序打包、人工维护模型目录或重打包第三方推理引擎，都会导致分发膨胀、发版耦合与持续维护负担。
 
@@ -12,7 +12,7 @@ status: accepted
 
 - **两层按需分发与信任根分层**：
   - **第一层（极轻纯 Rust `stravia-worker` 主程序）**：不含 C++ 引擎与 CEF，每个 OS/Arch 仅单一产物；Desktop 安装器始终保持零闭源二进制与零重型资产，官方容器收敛为唯一极简非 root（UID `65532`）镜像。
-  - **第二层 A（Stravia 自研 `Worker Runtime Component`：`stravia-worker` 核心与 EE `iris-bundle`）**：设立独立于 [ADR-0039](0039-pin-tauri-updater-signing-key.md) 桌面更新公钥与 [ADR-0091](0091-authenticate-plugin-catalogs-and-pin-install-origins.md) 插件市场公钥的官方 **Worker Runtime Minisign 公钥**强验签（含离线导入）。所有升级写入不可变版本目录并经 `active.json` 原子切换，新版本完成 `HelloAck` 验活后再垃圾回收旧目录、连续启动失败自动回滚；热切换内部组件仅排空对应能力槽位，不重启主进程。
+  - **第二层 A（Stravia 自研 `Worker Runtime Component`：`stravia-worker` 核心与 EE `iris-bundle`）**：设立独立于 [ADR-0039](0039-pin-tauri-updater-signing-key.md) 桌面更新公钥与 [0091-authenticate-plugin-catalogs-and-pin-install-origins.md](0091-authenticate-plugin-catalogs-and-pin-install-origins.md) 插件市场公钥的官方 **Worker Runtime Minisign 公钥**强验签（含离线导入）。所有升级写入不可变版本目录并经 `active.json` 原子切换，新版本完成 `HelloAck` 验活后再垃圾回收旧目录、连续启动失败自动回滚；热切换内部组件仅排空对应能力槽位，不重启主进程。
   - **第二层 B（第三方 `Upstream Engine Runtime`：`audio.cpp` `libaudiocpp`）**：**零重打包、零发版耦合**。由薄子进程 `--internal-audio-runner` 在运行期经 `dlopen`/`LoadLibrary` 加载官方预编译动态库，校验上游 GitHub Releases 原生 `sha256` 摘要与 `audiocpp_abi_version()` 主版本兼容。CE 直连上游 GitHub Releases（支持标准出站代理与离线导入，不支持自定义 GitHub 镜像前缀）；EE Pro（及有效维护期可选联网 Enterprise）经无状态验签 `StraviaUpdater` 按数字仓库 ID 白名单加速（按 tag 聚合不可变 `specs-bundle.json` 全地域直出，二进制资产大陆边回源边缓存、境外 `302` 零出站带宽，并单设 `worker-engines` 缓存子配额防止大型 CUDA 包冲刷既有缓存）。
 - **`iris-bundle` Linux 两级 `syslibs/` 隔离与 `Preflight Doctor`**：
   - 正式 `iris-bundle` 剔除开发期重复副本，**严禁**捆绑 `glibc` 与高版本 `libstdc++`，并在低基线 glibc 环境构建。

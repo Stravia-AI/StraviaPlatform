@@ -12,7 +12,7 @@ use crate::secret::RedactedSecret;
 use crate::snapshot::{
     AcceleratorBackend, InstalledComponentSnapshot, InstalledEngineRuntimeSnapshot,
 };
-use crate::transfer::TransferGrant;
+use crate::transfer::{RedactedUrlListDebug, TransferGrant, redact_url};
 
 /// Drain behavior applied when replacing or removing an active runtime component.
 #[derive(
@@ -106,9 +106,27 @@ pub struct ComponentPreflightResult {
     pub checks: Vec<PreflightCheck>,
 }
 
+/// Companion artifact bundle required alongside a [`ComponentInstallSource::UpstreamRelease`]
+/// package.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamCompanionArchive {
+    #[serde(default)]
+    pub download_urls: Vec<String>,
+    pub expected_sha256: String,
+}
+
+impl fmt::Debug for UpstreamCompanionArchive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpstreamCompanionArchive")
+            .field("download_urls", &RedactedUrlListDebug(&self.download_urls))
+            .field("expected_sha256", &self.expected_sha256)
+            .finish()
+    }
+}
+
 /// Extensible installation source descriptor for runtime components and
 /// third-party native engine packages.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ComponentInstallSource {
     /// Official Minisign-verified release manifest and detached `.minisig` signature.
@@ -119,15 +137,13 @@ pub enum ComponentInstallSource {
         mirror_urls: Vec<String>,
     },
     /// Upstream third-party release archive verified by SHA-256 and optional ABI major,
-    /// with optional redacted acceleration credential.
+    /// with optional companion archive and redacted acceleration credential.
     UpstreamRelease {
         #[serde(default)]
         download_urls: Vec<String>,
         expected_sha256: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        companion_download_urls: Option<Vec<String>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        companion_expected_sha256: Option<String>,
+        companion: Option<UpstreamCompanionArchive>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_abi_major: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,6 +159,51 @@ pub enum ComponentInstallSource {
     },
     /// Platform-brokered temporary transfer download grant.
     TransferGrant { grant: Box<TransferGrant> },
+}
+
+impl fmt::Debug for ComponentInstallSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OfficialSignedManifest {
+                manifest_url,
+                signature_url,
+                mirror_urls,
+            } => f
+                .debug_struct("OfficialSignedManifest")
+                .field("manifest_url", &redact_url(manifest_url))
+                .field("signature_url", &redact_url(signature_url))
+                .field("mirror_urls", &RedactedUrlListDebug(mirror_urls))
+                .finish(),
+            Self::UpstreamRelease {
+                download_urls,
+                expected_sha256,
+                companion,
+                expected_abi_major,
+                accelerator_credential,
+            } => f
+                .debug_struct("UpstreamRelease")
+                .field("download_urls", &RedactedUrlListDebug(download_urls))
+                .field("expected_sha256", expected_sha256)
+                .field("companion", companion)
+                .field("expected_abi_major", expected_abi_major)
+                .field("accelerator_credential", accelerator_credential)
+                .finish(),
+            Self::LocalOfflinePath {
+                path,
+                signature_path,
+                expected_sha256,
+            } => f
+                .debug_struct("LocalOfflinePath")
+                .field("path", path)
+                .field("signature_path", signature_path)
+                .field("expected_sha256", expected_sha256)
+                .finish(),
+            Self::TransferGrant { grant } => f
+                .debug_struct("TransferGrant")
+                .field("grant", grant)
+                .finish(),
+        }
+    }
 }
 
 /// Platform-to-Worker directive to install or hot-upgrade a component or engine runtime.
@@ -397,10 +458,13 @@ mod tests {
                         .to_owned(),
                 ],
                 expected_sha256: "deadbeef".repeat(8),
-                companion_download_urls: Some(vec![
-                    "https://updates.example.com/audio-cpp/v0.9.1/specs-bundle.json".to_owned(),
-                ]),
-                companion_expected_sha256: Some("cafebabe".repeat(8)),
+                companion: Some(UpstreamCompanionArchive {
+                    download_urls: vec![
+                        "https://updates.example.com/audio-cpp/v0.9.1/specs-bundle.json"
+                            .to_owned(),
+                    ],
+                    expected_sha256: "cafebabe".repeat(8),
+                }),
                 expected_abi_major: Some(1),
                 accelerator_credential: Some(RedactedSecret::new(
                     "STRAVIA2.accel_payload_secret.accel_sig_secret",
@@ -616,8 +680,7 @@ mod tests {
             source: ComponentInstallSource::UpstreamRelease {
                 download_urls: vec!["https://updates.example.com/audio.tar.gz".to_owned()],
                 expected_sha256: "abcdef01".repeat(8),
-                companion_download_urls: None,
-                companion_expected_sha256: None,
+                companion: None,
                 expected_abi_major: Some(1),
                 accelerator_credential: Some(RedactedSecret::new(
                     "STRAVIA2.super_secret_accel_token.sig_bytes",
@@ -665,6 +728,124 @@ mod tests {
         assert!(
             grant_debug.contains(REDACTED_PLACEHOLDER),
             "expected redacted placeholder in ComponentInstall Debug: {grant_debug}"
+        );
+    }
+
+    #[test]
+    fn component_install_source_debug_redacts_all_url_credentials_and_queries() {
+        let official_install = ComponentInstall {
+            job_id: JobId::new("job_redact_official"),
+            component_id: ComponentId::new("runtime-core-addon"),
+            version: "1.0.0".to_owned(),
+            variant: None,
+            source: ComponentInstallSource::OfficialSignedManifest {
+                manifest_url:
+                    "https://u1:p1_secret@updates.example.com/m.json?sig=s1&token=t1_secret"
+                        .to_owned(),
+                signature_url:
+                    "https://u2:p2_secret@updates.example.com/m.minisig?sig=s2&token=t2_secret"
+                        .to_owned(),
+                mirror_urls: vec![
+                    "https://u3:p3_secret@mirror.example.com/m.json?sig=s3&token=t3_secret"
+                        .to_owned(),
+                ],
+            },
+            drain_mode: ComponentDrainMode::Graceful,
+        };
+        let official_dbg = format!("{official_install:?}");
+        for secret in [
+            "p1_secret",
+            "t1_secret",
+            "p2_secret",
+            "t2_secret",
+            "p3_secret",
+            "t3_secret",
+            "u1:",
+            "u2:",
+            "u3:",
+            "sig=s1",
+            "sig=s2",
+            "sig=s3",
+        ] {
+            assert!(
+                !official_dbg.contains(secret),
+                "OfficialSignedManifest Debug leaked {secret}: {official_dbg}"
+            );
+        }
+
+        let upstream_urls_install = ComponentInstall {
+            job_id: JobId::new("job_redact_upstream_urls"),
+            component_id: ComponentId::new(COMPONENT_ID_ENGINE_AUDIO),
+            version: "0.9.1".to_owned(),
+            variant: None,
+            source: ComponentInstallSource::UpstreamRelease {
+                download_urls: vec![
+                    "https://u4:p4_secret@releases.example.com/pkg.tar.gz?sig=s4&token=t4_secret"
+                        .to_owned(),
+                ],
+                expected_sha256: "ab".repeat(32),
+                companion: Some(UpstreamCompanionArchive {
+                    download_urls: vec![
+                        "https://u5:p5_secret@updates.example.com/specs.json?sig=s5&token=t5_secret"
+                            .to_owned(),
+                    ],
+                    expected_sha256: "cd".repeat(32),
+                }),
+                expected_abi_major: None,
+                accelerator_credential: None,
+            },
+            drain_mode: ComponentDrainMode::Graceful,
+        };
+        let upstream_dbg = format!("{upstream_urls_install:?}");
+        for secret in [
+            "u4:",
+            "p4_secret",
+            "sig=s4",
+            "t4_secret",
+            "u5:",
+            "p5_secret",
+            "sig=s5",
+            "t5_secret",
+        ] {
+            assert!(
+                !upstream_dbg.contains(secret),
+                "UpstreamRelease Debug leaked {secret}: {upstream_dbg}"
+            );
+        }
+        assert!(upstream_dbg.contains(REDACTED_PLACEHOLDER));
+
+        let companion = UpstreamCompanionArchive {
+            download_urls: vec![
+                "https://u6:p6_secret@updates.example.com/c.json?sig=s6&token=t6_secret".to_owned(),
+            ],
+            expected_sha256: "ef".repeat(32),
+        };
+        let companion_dbg = format!("{companion:?}");
+        for secret in ["u6:", "p6_secret", "sig=s6", "t6_secret"] {
+            assert!(
+                !companion_dbg.contains(secret),
+                "UpstreamCompanionArchive Debug leaked {secret}: {companion_dbg}"
+            );
+        }
+        assert!(companion_dbg.contains(REDACTED_PLACEHOLDER));
+
+        // Half-populated companion without expected_sha256 is rejected on deserialization.
+        assert!(
+            serde_json::from_value::<ComponentInstallSource>(json!({
+                "kind": "upstream_release",
+                "download_urls": ["https://releases.example.com/a.tar.gz"],
+                "expected_sha256": "ab".repeat(32),
+                "companion": {
+                    "download_urls": ["https://updates.example.com/specs.json"]
+                }
+            }))
+            .is_err()
+        );
+
+        let upstream_val = serde_json::to_value(&upstream_urls_install).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ComponentInstall>(upstream_val).unwrap(),
+            upstream_urls_install
         );
     }
 }

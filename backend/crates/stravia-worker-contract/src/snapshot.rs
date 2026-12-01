@@ -1,101 +1,24 @@
 //! Full node hardware/runtime/model/slot snapshot DTOs (`NodeSnapshot`) and
 //! lightweight periodic heartbeat telemetry DTOs (`TelemetrySnapshot`).
 
-use std::fmt;
-
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 use crate::ids::{ComponentId, DeviceId, WorkerEngineId, WorkerModelId};
-use crate::state::WorkerCapability;
+use crate::state::{WorkerCapability, define_open_string_enum};
 use crate::version::ProtocolVersion;
 
-/// Compute acceleration backend exposed by a device or supported by an engine runtime.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum AcceleratorBackend {
-    Cuda,
-    Vulkan,
-    Metal,
-    Cpu,
+define_open_string_enum! {
+    /// Compute acceleration backend exposed by a device or supported by an engine runtime.
+    pub enum AcceleratorBackend {
+        Cuda => "cuda",
+        Vulkan => "vulkan",
+        Metal => "metal",
+        Cpu => "cpu",
+    }
     /// Future or vendor-specific acceleration backend string.
-    Other(String),
-}
-
-impl AcceleratorBackend {
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Cuda => "cuda",
-            Self::Vulkan => "vulkan",
-            Self::Metal => "metal",
-            Self::Cpu => "cpu",
-            Self::Other(value) => value.as_str(),
-        }
-    }
-}
-
-impl fmt::Display for AcceleratorBackend {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl From<&str> for AcceleratorBackend {
-    fn from(value: &str) -> Self {
-        match value {
-            "cuda" => Self::Cuda,
-            "vulkan" => Self::Vulkan,
-            "metal" => Self::Metal,
-            "cpu" => Self::Cpu,
-            _ => Self::Other(value.to_owned()),
-        }
-    }
-}
-
-impl From<String> for AcceleratorBackend {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "cuda" => Self::Cuda,
-            "vulkan" => Self::Vulkan,
-            "metal" => Self::Metal,
-            "cpu" => Self::Cpu,
-            _ => Self::Other(value),
-        }
-    }
-}
-
-impl Serialize for AcceleratorBackend {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for AcceleratorBackend {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct BackendVisitor;
-
-        impl serde::de::Visitor<'_> for BackendVisitor {
-            type Value = AcceleratorBackend;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a non-empty accelerator backend string")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                if value.trim().is_empty() {
-                    return Err(E::custom("accelerator backend must not be empty"));
-                }
-                Ok(AcceleratorBackend::from(value))
-            }
-
-            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
-                if value.trim().is_empty() {
-                    return Err(E::custom("accelerator backend must not be empty"));
-                }
-                Ok(AcceleratorBackend::from(value))
-            }
-        }
-
-        deserializer.deserialize_string(BackendVisitor)
-    }
+    fallback: Other(String),
+    expecting: "a non-empty accelerator backend string",
+    empty_error: "accelerator backend must not be empty",
 }
 
 /// Static and initial memory inventory for a single compute/GPU device.
@@ -214,93 +137,18 @@ pub enum ModelLicenseClass {
     Unknown,
 }
 
-/// Open purpose tag describing what task families a worker model serves.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ModelPurposeKind {
-    AudioSpeech,
-    AudioTranscription,
-    ImageGeneration,
-    MediaPreprocess,
+define_open_string_enum! {
+    /// Open purpose tag describing what task families a worker model serves.
+    pub enum ModelPurposeKind {
+        AudioSpeech => "audio_speech",
+        AudioTranscription => "audio_transcription",
+        ImageGeneration => "image_generation",
+        MediaPreprocess => "media_preprocess",
+    }
     /// Future or extension model purpose string.
-    Other(String),
-}
-
-impl ModelPurposeKind {
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::AudioSpeech => "audio_speech",
-            Self::AudioTranscription => "audio_transcription",
-            Self::ImageGeneration => "image_generation",
-            Self::MediaPreprocess => "media_preprocess",
-            Self::Other(value) => value.as_str(),
-        }
-    }
-}
-
-impl fmt::Display for ModelPurposeKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl From<&str> for ModelPurposeKind {
-    fn from(value: &str) -> Self {
-        match value {
-            "audio_speech" => Self::AudioSpeech,
-            "audio_transcription" => Self::AudioTranscription,
-            "image_generation" => Self::ImageGeneration,
-            "media_preprocess" => Self::MediaPreprocess,
-            _ => Self::Other(value.to_owned()),
-        }
-    }
-}
-
-impl From<String> for ModelPurposeKind {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "audio_speech" => Self::AudioSpeech,
-            "audio_transcription" => Self::AudioTranscription,
-            "image_generation" => Self::ImageGeneration,
-            "media_preprocess" => Self::MediaPreprocess,
-            _ => Self::Other(value),
-        }
-    }
-}
-
-impl Serialize for ModelPurposeKind {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for ModelPurposeKind {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct PurposeVisitor;
-
-        impl serde::de::Visitor<'_> for PurposeVisitor {
-            type Value = ModelPurposeKind;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a non-empty model purpose string")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                if value.trim().is_empty() {
-                    return Err(E::custom("model purpose must not be empty"));
-                }
-                Ok(ModelPurposeKind::from(value))
-            }
-
-            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
-                if value.trim().is_empty() {
-                    return Err(E::custom("model purpose must not be empty"));
-                }
-                Ok(ModelPurposeKind::from(value))
-            }
-        }
-
-        deserializer.deserialize_string(PurposeVisitor)
-    }
+    fallback: Other(String),
+    expecting: "a non-empty model purpose string",
+    empty_error: "model purpose must not be empty",
 }
 
 /// Read-only capability and resource metadata advertised for a worker model.

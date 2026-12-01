@@ -19,8 +19,9 @@ use crate::control::{
 };
 use crate::extension::{ExtCancel, ExtEvent, ExtRequest, ExtResponse};
 use crate::model_download::{
-    HubResolveRequest, HubResolveResponse, ModelDownloadCancel, ModelDownloadFinished,
-    ModelDownloadPause, ModelDownloadProgress, ModelDownloadResume, ModelDownloadStart,
+    HubResolveRequest, HubResolveResponse, ModelDownloadAck, ModelDownloadCancel,
+    ModelDownloadFinished, ModelDownloadPause, ModelDownloadProgress, ModelDownloadResume,
+    ModelDownloadStart,
 };
 use crate::model_ops::{
     ModelDeleteRequest, ModelDeleteResponse, ModelImportLocalRequest, ModelImportLocalResponse,
@@ -55,6 +56,7 @@ pub enum PlatformToWorkerMessage {
     ModelDownloadPause(ModelDownloadPause),
     ModelDownloadResume(ModelDownloadResume),
     ModelDownloadCancel(ModelDownloadCancel),
+    ModelDownloadAck(ModelDownloadAck),
     ModelDeleteRequest(ModelDeleteRequest),
     ModelProbeLocalRequest(ModelProbeLocalRequest),
     ModelImportLocalRequest(ModelImportLocalRequest),

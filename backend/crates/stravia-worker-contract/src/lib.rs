@@ -30,9 +30,7 @@ pub use ids::{
     RuntimeId, StreamId, TaskId, UploadReceipt, WorkerEngineId, WorkerId, WorkerModelId,
 };
 pub use secret::{REDACTED_PLACEHOLDER, RedactedSecret};
-pub use state::{
-    DeploymentMode, OffloadPolicy, WorkerAdminState, WorkerCapability, WorkerConnectionState,
-};
+pub use state::{DeploymentMode, WorkerAdminState, WorkerCapability, WorkerConnectionState};
 pub use version::{
     NegotiatedProtocol, ProtocolNegotiationError, ProtocolVersion, negotiate_protocol,
 };
@@ -41,6 +39,7 @@ pub use component::{
     ComponentDrainMode, ComponentFinished, ComponentInstall, ComponentInstallSource,
     ComponentOutcome, ComponentPreflight, ComponentPreflightResult, ComponentProgress,
     ComponentProgressStage, ComponentUninstall, PreflightCheck, PreflightSeverity,
+    UpstreamCompanionArchive,
 };
 pub use control::{
     ActiveExtSessionSummary, CapacityUpdate, CredentialRotate, CredentialRotated, DrainNotice,
@@ -60,9 +59,9 @@ pub use extension::{ExtCancel, ExtEvent, ExtOutcome, ExtRequest, ExtResponse, Pa
 pub use model_download::{
     ActiveDownloadJobSnapshot, DownloadJobState, FileChecksum, HubFileEntry, HubGatedCredential,
     HubKind, HubRepoSummary, HubResolveOutcome, HubResolveQuery, HubResolveRequest,
-    HubResolveResponse, MirrorCandidate, MirrorPreference, ModelDownloadCancel, ModelDownloadFile,
-    ModelDownloadFinished, ModelDownloadOutcome, ModelDownloadPause, ModelDownloadProgress,
-    ModelDownloadResume, ModelDownloadStage, ModelDownloadStart,
+    HubResolveResponse, MirrorCandidate, MirrorPreference, ModelDownloadAck, ModelDownloadCancel,
+    ModelDownloadFile, ModelDownloadFinished, ModelDownloadOutcome, ModelDownloadPause,
+    ModelDownloadProgress, ModelDownloadResume, ModelDownloadStage, ModelDownloadStart,
 };
 pub use model_ops::{
     LocalModelCandidate, ModelDeleteRequest, ModelDeleteResponse, ModelImportLocalRequest,

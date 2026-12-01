@@ -14,23 +14,24 @@ use stravia_worker_contract::{
     HubResolveOutcome, HubResolveQuery, HubResolveRequest, HubResolveResponse,
     InstalledComponentSnapshot, InstalledEngineRuntimeSnapshot, InstanceId, InventoryUpdate, JobId,
     LocalModelCandidate, MAX_CONTROL_FRAME_BYTES, MirrorCandidate, MirrorPreference,
-    ModelCapabilityMetadata, ModelDeleteRequest, ModelDeleteResponse, ModelDownloadCancel,
-    ModelDownloadFile, ModelDownloadFinished, ModelDownloadOutcome, ModelDownloadPause,
-    ModelDownloadProgress, ModelDownloadResume, ModelDownloadStage, ModelDownloadStart,
-    ModelImportLocalRequest, ModelImportLocalResponse, ModelInstallState, ModelLicenseClass,
-    ModelProbeLocalRequest, ModelProbeLocalResponse, ModelPurposeKind, ModelSourceKind,
-    ModelSourceMetadata, NegotiatedProtocol, NodePolicy, NodeSnapshot, OfficialGrantEnvelope,
-    OpenStream, OpenStreamAck, OpenStreamRejected, OutboundProxyPolicy, PayloadEncoding,
-    PlatformProcessId, PlatformToWorkerMessage, PreflightCheck, PreflightSeverity,
+    ModelCapabilityMetadata, ModelDeleteRequest, ModelDeleteResponse, ModelDownloadAck,
+    ModelDownloadCancel, ModelDownloadFile, ModelDownloadFinished, ModelDownloadOutcome,
+    ModelDownloadPause, ModelDownloadProgress, ModelDownloadResume, ModelDownloadStage,
+    ModelDownloadStart, ModelImportLocalRequest, ModelImportLocalResponse, ModelInstallState,
+    ModelLicenseClass, ModelProbeLocalRequest, ModelProbeLocalResponse, ModelPurposeKind,
+    ModelSourceKind, ModelSourceMetadata, NegotiatedProtocol, NodePolicy, NodeSnapshot,
+    OfficialGrantEnvelope, OpenStream, OpenStreamAck, OpenStreamRejected, OutboundProxyPolicy,
+    PayloadEncoding, PlatformProcessId, PlatformToWorkerMessage, PreflightCheck, PreflightSeverity,
     ProtocolNegotiationError, ProtocolVersion, REDACTED_PLACEHOLDER, ReconcileDirectives,
     RedactedSecret, RequestId, RuntimeId, RuntimeSnapshot, ServerGoingAway, StorageGcRequest,
     StorageGcResponse, StorageSnapshot, StreamId, TaskAck, TaskCancel, TaskCancelReason, TaskError,
     TaskErrorCategory, TaskErrorCode, TaskFinished, TaskId, TaskOutcome, TaskPayload, TaskProgress,
     TaskProgressStage, TaskResultOutput, TaskSubmit, TaskUsageMetrics, TelemetrySnapshot,
     TranscriptStreamEvent, TransferAuthMode, TransferGrant, TransferMethod, TtsTaskPayload,
-    UploadReceipt, WorkerCapability, WorkerEngineId, WorkerId, WorkerModelId, WorkerModelSnapshot,
-    WorkerToPlatformMessage, decode_control_frame, decode_platform_message, decode_worker_message,
-    encode_control_frame, encode_platform_message, encode_worker_message, negotiate_protocol,
+    UploadReceipt, UpstreamCompanionArchive, WorkerCapability, WorkerEngineId, WorkerId,
+    WorkerModelId, WorkerModelSnapshot, WorkerToPlatformMessage, decode_control_frame,
+    decode_platform_message, decode_worker_message, encode_control_frame, encode_platform_message,
+    encode_worker_message, negotiate_protocol,
 };
 
 fn sample_model_snapshot() -> WorkerModelSnapshot {
@@ -212,6 +213,7 @@ fn control_handshake_reconcile_and_ops_messages_roundtrip() {
             retain_ext_sessions: vec![ExtSessionId::new("ext-sess-1")],
             terminate_ext_sessions: vec![ExtSessionId::new("ext-sess-old")],
             resume_download_job_ids: vec![JobId::new("job-dl-1")],
+            resend_completed_download_job_ids: vec![JobId::new("job-dl-done-2")],
             cancel_download_job_ids: vec![JobId::new("job-dl-old")],
         }),
     };
@@ -360,6 +362,7 @@ fn expected_platform_message_tag(msg: &PlatformToWorkerMessage) -> &'static str 
         PlatformToWorkerMessage::ModelDownloadPause(_) => "model_download_pause",
         PlatformToWorkerMessage::ModelDownloadResume(_) => "model_download_resume",
         PlatformToWorkerMessage::ModelDownloadCancel(_) => "model_download_cancel",
+        PlatformToWorkerMessage::ModelDownloadAck(_) => "model_download_ack",
         PlatformToWorkerMessage::ModelDeleteRequest(_) => "model_delete_request",
         PlatformToWorkerMessage::ModelProbeLocalRequest(_) => "model_probe_local_request",
         PlatformToWorkerMessage::ModelImportLocalRequest(_) => "model_import_local_request",
@@ -407,7 +410,7 @@ fn sample_bearer_grant() -> TransferGrant {
 }
 
 #[test]
-fn platform_to_worker_envelope_all_24_variants_roundtrip() {
+fn platform_to_worker_envelope_all_25_variants_roundtrip() {
     let mut task_grants = BTreeMap::new();
     task_grants.insert("output".to_string(), sample_bearer_grant());
 
@@ -431,6 +434,7 @@ fn platform_to_worker_envelope_all_24_variants_roundtrip() {
                 retain_ext_sessions: vec![ExtSessionId::new("ext-retain")],
                 terminate_ext_sessions: vec![ExtSessionId::new("ext-term")],
                 resume_download_job_ids: vec![JobId::new("dl-resume")],
+                resend_completed_download_job_ids: vec![JobId::new("dl-resend")],
                 cancel_download_job_ids: vec![JobId::new("dl-cancel")],
             }),
         })),
@@ -510,8 +514,12 @@ fn platform_to_worker_envelope_all_24_variants_roundtrip() {
             source: ComponentInstallSource::UpstreamRelease {
                 download_urls: vec!["https://releases.example.com/engine-audio.tar.gz".to_string()],
                 expected_sha256: "aaaaaaaaaaaaaaaa".to_string(),
-                companion_download_urls: None,
-                companion_expected_sha256: None,
+                companion: Some(UpstreamCompanionArchive {
+                    download_urls: vec![
+                        "https://updates.example.com/audio-cpp/specs-bundle.json".to_string(),
+                    ],
+                    expected_sha256: "cccccccccccccccc".to_string(),
+                }),
                 expected_abi_major: Some(1),
                 accelerator_credential: Some(RedactedSecret::new("acc_secret_key")),
             },
@@ -591,6 +599,9 @@ fn platform_to_worker_envelope_all_24_variants_roundtrip() {
             job_id: JobId::new("job-dl-1"),
             cleanup_staging: true,
         }),
+        PlatformToWorkerMessage::ModelDownloadAck(ModelDownloadAck {
+            job_id: JobId::new("job-dl-1"),
+        }),
         PlatformToWorkerMessage::ModelDeleteRequest(ModelDeleteRequest {
             request_id: RequestId::new("req-del-1"),
             engine_id: WorkerEngineId::new("audio.cpp"),
@@ -618,8 +629,8 @@ fn platform_to_worker_envelope_all_24_variants_roundtrip() {
 
     assert_eq!(
         messages.len(),
-        25,
-        "24 variants including both HelloAck arms"
+        26,
+        "25 variants including both HelloAck arms"
     );
 
     let mut seen_tags = BTreeSet::new();
@@ -639,7 +650,7 @@ fn platform_to_worker_envelope_all_24_variants_roundtrip() {
         assert_eq!(&decoded, msg, "round-trip mismatch for {expected_tag}");
     }
 
-    assert_eq!(seen_tags.len(), 24);
+    assert_eq!(seen_tags.len(), 25);
 }
 
 #[test]
@@ -1692,20 +1703,94 @@ fn full_contract_redaction_covers_all_10_secret_bearing_types_standalone_and_env
         &[amz_sig],
     );
 
-    // 8. ComponentInstallSource::UpstreamRelease (accelerator_credential, standalone + enveloped)
+    // 8. ComponentInstallSource::OfficialSignedManifest & UpstreamRelease (URLs + companion + accelerator_credential, standalone + enveloped)
+    let official_manifest_secret = "manifest_tok_08";
+    let official_sig_secret = "minisig_tok_08";
+    let official_mirror_secret = "mirror_tok_08";
+    let official_source = ComponentInstallSource::OfficialSignedManifest {
+        manifest_url: format!(
+            "https://user_m:pass_m@updates.example.com/manifest.json?sig=s_m&token={official_manifest_secret}"
+        ),
+        signature_url: format!(
+            "https://user_s:pass_s@updates.example.com/manifest.minisig?sig=s_s&token={official_sig_secret}"
+        ),
+        mirror_urls: vec![format!(
+            "https://user_mir:pass_mir@mirror.example.com/manifest.json?sig=s_mir&token={official_mirror_secret}"
+        )],
+    };
+    assert_redacted(
+        "ComponentInstallSource::OfficialSignedManifest Debug",
+        &format!("{official_source:?}"),
+        &[
+            "user_m",
+            "pass_m",
+            official_manifest_secret,
+            "user_s",
+            "pass_s",
+            official_sig_secret,
+            "user_mir",
+            "pass_mir",
+            official_mirror_secret,
+        ],
+    );
+    let comp_official_env = PlatformToWorkerMessage::ComponentInstall(Box::new(ComponentInstall {
+        job_id: JobId::new("job-08-official"),
+        component_id: ComponentId::new("runtime-core-addon"),
+        version: "1.0.0".to_string(),
+        variant: None,
+        source: official_source,
+        drain_mode: ComponentDrainMode::Graceful,
+    }));
+    assert_redacted(
+        "PlatformToWorkerMessage::ComponentInstall(OfficialSignedManifest) Debug",
+        &format!("{comp_official_env:?}"),
+        &[
+            "pass_m",
+            official_manifest_secret,
+            "pass_s",
+            official_sig_secret,
+            "pass_mir",
+            official_mirror_secret,
+        ],
+    );
+
     let accel_secret = "accel_cdn_secret_08";
+    let upstream_dl_secret = "upstream_dl_tok_08";
+    let companion_dl_secret = "companion_dl_tok_08";
+    let companion = UpstreamCompanionArchive {
+        download_urls: vec![format!(
+            "https://comp_u:comp_p@updates.example.com/specs.json?sig=csig&token={companion_dl_secret}"
+        )],
+        expected_sha256: "cafebabe".to_string(),
+    };
+    assert_redacted(
+        "UpstreamCompanionArchive Debug",
+        &format!("{companion:?}"),
+        &["comp_u", "comp_p", "csig", companion_dl_secret],
+    );
     let upstream_source = ComponentInstallSource::UpstreamRelease {
-        download_urls: vec!["https://releases.example.com/pkg.tar.gz".to_string()],
+        download_urls: vec![format!(
+            "https://up_u:up_p@releases.example.com/pkg.tar.gz?sig=usig&token={upstream_dl_secret}"
+        )],
         expected_sha256: "deadbeef".to_string(),
-        companion_download_urls: None,
-        companion_expected_sha256: None,
+        companion: Some(companion),
         expected_abi_major: Some(1),
         accelerator_credential: Some(RedactedSecret::new(accel_secret)),
     };
     assert_redacted(
         "ComponentInstallSource::UpstreamRelease Debug",
         &format!("{upstream_source:?}"),
-        &[accel_secret],
+        &[
+            accel_secret,
+            "up_u",
+            "up_p",
+            "usig",
+            upstream_dl_secret,
+            "comp_u",
+            "comp_p",
+            "csig",
+            companion_dl_secret,
+        ],
     );
     let comp_upstream_env = PlatformToWorkerMessage::ComponentInstall(Box::new(ComponentInstall {
         job_id: JobId::new("job-08"),
@@ -1718,10 +1803,16 @@ fn full_contract_redaction_covers_all_10_secret_bearing_types_standalone_and_env
     assert_redacted(
         "PlatformToWorkerMessage::ComponentInstall(UpstreamRelease) Debug",
         &format!("{comp_upstream_env:?}"),
-        &[accel_secret],
+        &[
+            accel_secret,
+            "up_p",
+            upstream_dl_secret,
+            "comp_p",
+            companion_dl_secret,
+        ],
     );
 
-    // 9. HubGatedCredential, HubResolveRequest, ModelDownloadStart (standalone + enveloped)
+    // 9. HubGatedCredential, HubResolveRequest, MirrorCandidate, ModelDownloadFile, ModelDownloadStart (standalone + enveloped)
     let hub_secret = "hf_gated_secret_token_09";
     let hub_cred = HubGatedCredential {
         token: RedactedSecret::new(hub_secret),
@@ -1738,10 +1829,13 @@ fn full_contract_redaction_covers_all_10_secret_bearing_types_standalone_and_env
         &[hub_secret],
     );
 
+    let hub_endpoint_secret = "ep_tok_09";
     let hub_resolve = HubResolveRequest {
         request_id: RequestId::new("req-09"),
         hub: HubKind::HuggingFace,
-        endpoint_base_url: None,
+        endpoint_base_url: Some(format!(
+            "https://ep_u:ep_p@hub.internal/api?sig=epsig&token={hub_endpoint_secret}"
+        )),
         query: HubResolveQuery::InspectRepo {
             repo_id: "private-org/gated-model".to_string(),
             revision: Some("main".to_string()),
@@ -1753,27 +1847,58 @@ fn full_contract_redaction_covers_all_10_secret_bearing_types_standalone_and_env
     assert_redacted(
         "HubResolveRequest Debug",
         &format!("{hub_resolve:?}"),
-        &[hub_secret],
+        &[hub_secret, "ep_u", "ep_p", "epsig", hub_endpoint_secret],
     );
     assert_redacted(
         "HubResolveRequest Display",
         &format!("{hub_resolve}"),
-        &[hub_secret],
+        &[hub_secret, "ep_u", "ep_p", "epsig", hub_endpoint_secret],
     );
     let hub_resolve_env = PlatformToWorkerMessage::HubResolveRequest(Box::new(hub_resolve));
     assert_redacted(
         "PlatformToWorkerMessage::HubResolveRequest Debug",
         &format!("{hub_resolve_env:?}"),
-        &[hub_secret],
+        &[hub_secret, "ep_p", hub_endpoint_secret],
+    );
+
+    let mirror_secret = "mirror_tok_09";
+    let mirror = MirrorCandidate {
+        name: "private-mirror".to_string(),
+        base_url: format!("https://mir_u:mir_p@mirror.internal/hf?sig=msig&token={mirror_secret}"),
+        official: false,
+        mapped_repo_id: None,
+    };
+    assert_redacted(
+        "MirrorCandidate Debug",
+        &format!("{mirror:?}"),
+        &["mir_u", "mir_p", "msig", mirror_secret],
+    );
+
+    let file_secret = "file_tok_09";
+    let dl_file = ModelDownloadFile {
+        file_key: "model.gguf".to_string(),
+        size_bytes: 1024,
+        checksum: FileChecksum::Sha256 {
+            sha256: "a".repeat(64),
+        },
+        candidate_urls: vec![format!(
+            "https://file_u:file_p@cdn.internal/model.gguf?sig=fsig&token={file_secret}"
+        )],
+        hub_path: Some("model.gguf".to_string()),
+    };
+    assert_redacted(
+        "ModelDownloadFile Debug",
+        &format!("{dl_file:?}"),
+        &["file_u", "file_p", "fsig", file_secret],
     );
 
     let dl_start = ModelDownloadStart {
         job_id: JobId::new("job-09"),
         engine_id: WorkerEngineId::new("audio.cpp"),
         worker_model_id: WorkerModelId::new("hf/private-org/gated-model@main"),
-        files: vec![],
+        files: vec![dl_file],
         mirror_preference: MirrorPreference::Auto,
-        candidate_mirrors: vec![],
+        candidate_mirrors: vec![mirror],
         concurrency: Some(2),
         max_download_bytes_per_sec: None,
         gated_credential: Some(hub_cred),
@@ -1782,7 +1907,7 @@ fn full_contract_redaction_covers_all_10_secret_bearing_types_standalone_and_env
     assert_redacted(
         "ModelDownloadStart Debug",
         &format!("{dl_start:?}"),
-        &[hub_secret],
+        &[hub_secret, "mir_p", mirror_secret, "file_p", file_secret],
     );
     assert_redacted(
         "ModelDownloadStart Display",
@@ -1793,7 +1918,7 @@ fn full_contract_redaction_covers_all_10_secret_bearing_types_standalone_and_env
     assert_redacted(
         "PlatformToWorkerMessage::ModelDownloadStart Debug",
         &format!("{dl_start_env:?}"),
-        &[hub_secret],
+        &[hub_secret, "mir_p", mirror_secret, "file_p", file_secret],
     );
 
     // 10. CredentialRotate (standalone + inside PlatformToWorkerMessage::CredentialRotate)
