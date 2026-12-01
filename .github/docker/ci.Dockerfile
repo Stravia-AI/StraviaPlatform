@@ -147,17 +147,20 @@ RUN set -eux; \
       librsvg2-dev \
       libxml2-dev uuid-dev zlib1g-dev libbz2-dev liblzma-dev hfsprogs \
       nsis wine64 wine \
-      qemu-system-x86 qemu-utils genisoimage openssh-client; \
+      qemu-system-x86 qemu-utils genisoimage openssh-client \
+      xvfb libnspr4 libnss3 libasound2t64 libxt6t64 libxmu6 libxaw7 \
+      libxfont2 libxkbfile1 x11-xkb-utils xauth xfonts-encodings xfonts-utils \
+      xfonts-scalable xserver-common fonts-liberation fonts-noto-color-emoji fonts-wqy-zenhei; \
     rm -rf /var/lib/apt/lists/*; \
     makensis -VERSION; wine --version; qemu-system-x86_64 --version; qemu-img --version; genisoimage --version; ssh -V
 
-# Pre-populate Windows MSVC CRT + Windows SDK cache (x86_64 & aarch64) so CI jobs
-# do not depend on live Microsoft download availability at build time.
+# Pre-populate Windows MSVC CRT + Windows SDK splat cache (x86_64 & aarch64) in cargo-xwin's
+# expected layout (`$XWIN_CACHE_DIR/xwin/`) so CI jobs skip live Microsoft downloads.
 RUN set -eux; \
     if [ "${PREFETCH_XWIN}" = "1" ]; then \
-      export CARGO_HOME=/usr/local/cargo; \
       mkdir -p "${XWIN_CACHE_DIR}"; \
-      cargo install --locked xwin; \
-      xwin --accept-license --cache-dir "${XWIN_CACHE_DIR}" --manifest-version "${XWIN_VERSION}" --arch x86_64,aarch64 download; \
-      rm -rf "${CARGO_HOME}/registry/cache" "${CARGO_HOME}/registry/src"; \
+      cargo xwin cache xwin \
+        --xwin-cache-dir "${XWIN_CACHE_DIR}" \
+        --xwin-version "${XWIN_VERSION}" \
+        --xwin-arch x86_64,aarch64; \
     fi
