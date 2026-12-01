@@ -765,7 +765,7 @@ async fn apply_discovered_metadata_update(
            WHERE provider_id = ? AND model_id = ? AND source_kind = 'discovered' AND revision = ?"#,
     )
     .bind(update.presence.as_str())
-    .bind(&metadata.status)
+    .bind(metadata.lifecycle_status())
     .bind(&metadata.name)
     .bind(&metadata.family)
     .bind(metadata.open_weights)
@@ -824,7 +824,7 @@ async fn insert_record(
     )
     .bind(&input.metadata_source_provider_id)
     .bind(input.presence.as_str())
-    .bind(&input.metadata.status)
+    .bind(input.metadata.lifecycle_status())
     .bind(input.selection_policy.as_str())
     .bind(&input.metadata.name)
     .bind(&input.metadata.family)
@@ -862,7 +862,7 @@ async fn update_record_metadata(
                cost_cache_write = ?, metadata_json = ?, snapshot_state = ?, revision = revision + 1, updated_at = datetime('now')
            WHERE provider_id = ? AND model_id = ? AND revision = ?"#,
     )
-    .bind(&metadata.status)
+    .bind(metadata.lifecycle_status())
     .bind(&metadata.name)
     .bind(&metadata.family)
     .bind(metadata.open_weights)

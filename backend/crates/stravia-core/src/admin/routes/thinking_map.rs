@@ -623,9 +623,36 @@ pub(super) fn ensure_thinking_map_representable(
     metadata: &crate::provider_models::ProviderModelMetadata,
     map: &[crate::thinking::ThinkingLevelMapping],
 ) -> anyhow::Result<()> {
+    ensure_thinking_rows_representable(provider, model_id, metadata, map.iter())
+}
+
+/// 上游清单同步仅校验重算后的 Generated 行；已保存的 Overridden 行原样保留，
+/// 不得因上游收窄 `reasoning_efforts` 而阻塞整个 Provider 的模型同步（运行期
+/// 会自动跳过并 clamp，管理界面高亮提示管理员调整或重置）。
+pub(super) fn ensure_generated_thinking_map_representable(
+    provider: &crate::db::models::Provider,
+    model_id: &str,
+    metadata: &crate::provider_models::ProviderModelMetadata,
+    map: &[crate::thinking::ThinkingLevelMapping],
+) -> anyhow::Result<()> {
+    ensure_thinking_rows_representable(
+        provider,
+        model_id,
+        metadata,
+        map.iter()
+            .filter(|row| row.source == ThinkingMappingSource::Generated),
+    )
+}
+
+fn ensure_thinking_rows_representable<'a>(
+    provider: &crate::db::models::Provider,
+    model_id: &str,
+    metadata: &crate::provider_models::ProviderModelMetadata,
+    rows: impl IntoIterator<Item = &'a crate::thinking::ThinkingLevelMapping>,
+) -> anyhow::Result<()> {
     let mut levels = Vec::new();
     let mut controls = Vec::new();
-    for row in map {
+    for row in rows {
         if thinking_control_writable(provider, metadata, &row.control) {
             continue;
         }

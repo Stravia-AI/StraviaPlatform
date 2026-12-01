@@ -167,7 +167,12 @@ impl Gateway {
                     let connection = gw.background_clone();
                     gw.lifecycle.spawn(async move {
                         if let Err(error) = connection.sync_provider_inventory(&provider.id, ModelChangeSource::AutomaticSync).await {
-                            tracing::warn!(provider_id = %provider.id, error = %error, "automatic model inventory synchronization failed");
+                            tracing::warn!(
+                                provider_id = %provider.id,
+                                cause = %crate::admin::routes::sync_failure_cause(&error),
+                                error = %error,
+                                "automatic model inventory synchronization failed"
+                            );
                         }
                     });
                 }

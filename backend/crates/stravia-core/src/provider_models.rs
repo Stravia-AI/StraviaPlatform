@@ -366,12 +366,23 @@ impl ProviderModelMetadata {
             "knowledge",
             "release_date",
             "last_updated",
-            "status",
         ] {
             if let Some(Value::String(text)) = object.get_mut(field) {
                 let trimmed = text.trim();
                 if trimmed.len() != text.len() {
                     *text = trimmed.to_string();
+                }
+            }
+        }
+        // 上游发现/目录中的 status 仅接受数据库约束允许的生命周期枚举，
+        // 其余第三方状态值（如 active/ga/空串）归并为空以免中断库存同步。
+        if let Some(Value::String(raw_status)) = object.get("status") {
+            match normalize_lifecycle_status(Some(raw_status)) {
+                Some(canonical) => {
+                    object.insert("status".into(), Value::String(canonical.to_owned()));
+                }
+                None => {
+                    object.remove("status");
                 }
             }
         }
@@ -439,7 +450,7 @@ impl ProviderModelMetadata {
     }
 
     pub fn lifecycle_status(&self) -> Option<&str> {
-        self.status.as_deref()
+        normalize_lifecycle_status(self.status.as_deref())
     }
 
     pub fn cost_rules(&self) -> Vec<ProviderModelCostRule> {
@@ -1888,6 +1899,15 @@ pub struct UpdateProviderModelSelection {
     pub revision: i64,
 }
 
+pub(crate) fn normalize_lifecycle_status(status: Option<&str>) -> Option<&'static str> {
+    match status?.trim().to_ascii_lowercase().as_str() {
+        "alpha" => Some("alpha"),
+        "beta" => Some("beta"),
+        "deprecated" => Some("deprecated"),
+        _ => None,
+    }
+}
+
 pub fn normalize_model_id(model_id: &str) -> anyhow::Result<String> {
     let model_id = model_id.trim();
     if model_id.is_empty() {
@@ -2085,5 +2105,24 @@ mod tests {
         .unwrap();
         assert!(!search_only.supports_route_purpose(RoutePurpose::Inference));
         assert!(search_only.supports_route_purpose(RoutePurpose::WebSearch));
+    }
+
+    #[test]
+    fn source_status_normalizes_known_lifecycle_values_and_drops_unknown_strings() {
+        for (raw, expected) in [
+            ("alpha", Some("alpha")),
+            (" BETA ", Some("beta")),
+            ("Deprecated", Some("deprecated")),
+            ("active", None),
+            ("ga", None),
+            ("", None),
+            ("   ", None),
+        ] {
+            let metadata =
+                ProviderModelMetadata::from_source_value("model", json!({ "status": raw }))
+                    .unwrap();
+            assert_eq!(metadata.status.as_deref(), expected, "raw={raw:?}");
+            assert_eq!(metadata.lifecycle_status(), expected, "raw={raw:?}");
+        }
     }
 }

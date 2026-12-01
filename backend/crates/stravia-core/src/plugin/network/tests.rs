@@ -1886,6 +1886,112 @@ async fn gzip_response_is_decoded_in_bounded_chunks() {
 }
 
 #[tokio::test]
+async fn multi_member_zstd_and_gzip_responses_decode_completely_and_reject_truncated_tail() {
+    use tokio::io::AsyncWriteExt;
+
+    async fn zstd_frame(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = async_compression::tokio::write::ZstdEncoder::new(Vec::new());
+        encoder.write_all(bytes).await.unwrap();
+        encoder.shutdown().await.unwrap();
+        encoder.into_inner()
+    }
+    async fn gzip_member(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = async_compression::tokio::write::GzipEncoder::new(Vec::new());
+        encoder.write_all(bytes).await.unwrap();
+        encoder.shutdown().await.unwrap();
+        encoder.into_inner()
+    }
+
+    let part_one = br#"{"models":[{"slug":"gpt-6.2-sol","description":""#;
+    let part_two = br#"multi-frame-body"}]}"#;
+    let expected = [part_one.as_slice(), part_two.as_slice()].concat();
+
+    let mut multi_zstd = zstd_frame(part_one).await;
+    multi_zstd.extend(zstd_frame(part_two).await);
+
+    let mut truncated_tail_zstd = zstd_frame(part_one).await;
+    let second_frame = zstd_frame(part_two).await;
+    truncated_tail_zstd.extend(&second_frame[..second_frame.len() - 3]);
+
+    let mut multi_gzip = gzip_member(part_one).await;
+    multi_gzip.extend(gzip_member(part_two).await);
+    let multi_xgzip = multi_gzip.clone();
+
+    let app = Router::new()
+        .route(
+            "/zstd-multi",
+            get(move || {
+                let body = multi_zstd.clone();
+                async move { ([("content-encoding", "zstd")], body) }
+            }),
+        )
+        .route(
+            "/zstd-truncated-tail",
+            get(move || {
+                let body = truncated_tail_zstd.clone();
+                async move { ([("content-encoding", "zstd")], body) }
+            }),
+        )
+        .route(
+            "/gzip-multi",
+            get(move || {
+                let body = multi_gzip.clone();
+                async move { ([("content-encoding", "gzip")], body) }
+            }),
+        )
+        .route(
+            "/xgzip-multi",
+            get(move || {
+                let body = multi_xgzip.clone();
+                async move { ([("content-encoding", "x-gzip")], body) }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let network = network(&base, Arc::new(VendorWebSocketPool::default()));
+
+    let mut fields = Fields::new();
+    fields.append("Accept-Encoding", b"zstd,gzip".to_vec());
+    let mut options = http1();
+    options
+        .response_decoding(&[Coding::Zstd, Coding::Gzip])
+        .unwrap();
+
+    for path in ["/zstd-multi", "/gzip-multi", "/xgzip-multi"] {
+        let response = network
+            .http_start(
+                Request::new("GET", format!("{base}{path}")).fields(fields.clone()),
+                options.clone(),
+            )
+            .unwrap();
+        assert_eq!(response.status().await.unwrap(), 200);
+        let mut decoded = Vec::new();
+        while let Some(chunk) = response.read_body().await.unwrap() {
+            decoded.extend(chunk);
+        }
+        assert_eq!(decoded, expected, "{path} must decode all members/frames");
+    }
+
+    let truncated = network
+        .http_start(
+            Request::new("GET", format!("{base}/zstd-truncated-tail")).fields(fields),
+            options,
+        )
+        .unwrap();
+    assert_eq!(truncated.status().await.unwrap(), 200);
+    loop {
+        match truncated.read_body().await {
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("truncated second zstd frame must not report EOF"),
+            Err(_) => break,
+        }
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn host_validates_options_before_http_or_websocket_io() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
