@@ -3,10 +3,7 @@ import type { WebAccessSettings } from '#lib/types/web.js'
 
 export const WEB_SEARCH_FETCH_EXTENSIONS_SLOT = 'web-search:fetch-extensions' as const
 
-export type WebUiExtensionSlotName =
-  | 'shell:top'
-  | typeof WEB_SEARCH_FETCH_EXTENSIONS_SLOT
-  | (string & {})
+export type WebUiExtensionSlotName = 'shell:top' | typeof WEB_SEARCH_FETCH_EXTENSIONS_SLOT | (string & {})
 
 export interface WebSearchFetchExtensionSlotProps {
   settings?: WebAccessSettings

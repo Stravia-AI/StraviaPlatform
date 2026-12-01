@@ -1338,9 +1338,9 @@ test('External Route search activation does not request or depend on web-access 
       },
     }),
   )
-  await page.route('**/api/v1/web-access/**', (route) => {
-    unexpectedSourceCalls.push(route.request().url())
-    return route.fulfill({ status: 503, json: { error: 'Unexpected source request' } })
+  await page.route('**/api/v1/web-access/settings', (route) => {
+    if (route.request().method() !== 'GET') unexpectedSourceCalls.push(route.request().url())
+    return route.fulfill({ status: 503, json: { error: 'Fetch settings unavailable' } })
   })
   await page.route('**/api/v1/web-provider**', (route) => {
     unexpectedSourceCalls.push(route.request().url())

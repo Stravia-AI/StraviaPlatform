@@ -274,10 +274,10 @@ export type ToolExecutionLocation = 'platform_local' | 'worker_offloaded' | 'fal
 export type WebFetchStage = 'stage1_builtin_http' | 'stage2_web_provider'
 
 export interface PlatformToolDiagnostics {
-  execution_location?: ToolExecutionLocation | string | null
+  execution_location?: ToolExecutionLocation | (string & {}) | null
   worker_id?: string | null
   web_provider_id?: string | null
-  fetch_stage?: WebFetchStage | string | null
+  fetch_stage?: WebFetchStage | (string & {}) | null
   fallback_reason?: string | null
   attempts?: number | null
   transferred_bytes?: number | null
