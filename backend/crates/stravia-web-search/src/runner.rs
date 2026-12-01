@@ -562,7 +562,10 @@ pub async fn resolve_search_source_url(
     let nodes = turns
         .materialize(principal, TurnNodeKind::WebSearch, turn_id)
         .await?;
-    let node = nodes.into_iter().last().ok_or(TurnUnavailable::Unavailable)?;
+    let node = nodes
+        .into_iter()
+        .last()
+        .ok_or(TurnUnavailable::Unavailable)?;
     extract_search_source_url(node.payload, ordinal)
 }
 

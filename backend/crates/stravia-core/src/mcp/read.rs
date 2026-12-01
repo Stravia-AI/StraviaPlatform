@@ -556,7 +556,11 @@ impl ReadTool {
         )?;
         let resource = self
             .public_fetcher
-            .fetch(&url, &context.cancellation, !options.raw && !options.download)
+            .fetch(
+                &url,
+                &context.cancellation,
+                !options.raw && !options.download,
+            )
             .await
             .map_err(|error| PlatformToolError::new(error.to_string()))?;
         match resource {
@@ -603,15 +607,8 @@ impl ReadTool {
                     },
                     "The required reading capability is unavailable in this run",
                 )?;
-                self.read_bytes(
-                    content_type,
-                    bytes,
-                    Some(final_url),
-                    None,
-                    options,
-                    context,
-                )
-                .await
+                self.read_bytes(content_type, bytes, Some(final_url), None, options, context)
+                    .await
             }
         }
     }
