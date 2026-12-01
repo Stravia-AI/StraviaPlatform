@@ -209,11 +209,13 @@ RUN set -eux; \
 # `nix/package.nix` uses fixed-output offline sources so store paths match sandboxed builds.
 RUN set -eux; \
     mkdir -p /etc/nix; \
+    mkdir -m 0755 /nix; \
     printf '%s\n' \
       'experimental-features = nix-command flakes' \
       'accept-flake-config = false' \
       'sandbox = false' \
       'filter-syscalls = false' \
+      'build-users-group =' \
       'extra-substituters = https://stravia-platform.cachix.org https://nix-community.cachix.org' \
       'extra-trusted-public-keys = stravia-platform.cachix.org-1:hL3Z7P4yIu42OshQ0TzlLRj23+lhujpq8l4gIH4C144= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=' \
       > /etc/nix/nix.conf; \
