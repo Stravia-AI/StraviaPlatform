@@ -28,4 +28,5 @@ container:
   network: ""
   privileged: false
   options: "--device /dev/kvm -v /var/lib/stravia-win-vm:/opt/stravia-win-vm:ro -v /var/cache/stravia-win-vm:/var/cache/stravia-win-vm"
-  force_pull: false
+  # Pull mutable CI image tags (e.g. git.stravia.cn/stravia/stravia-ci:x64) so ci-image updates propagate to every runner.
+  force_pull: true
