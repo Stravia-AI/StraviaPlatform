@@ -265,10 +265,15 @@ impl UpstreamResponse {
         }
         let coding = std::str::from_utf8(field.bytes.trim_ascii())
             .map_err(|_| response_failure("upstream Content-Encoding is not text"))?;
-        let known = ["identity", "gzip", "deflate", "br", "zstd"]
-            .into_iter()
-            .find(|v| coding.eq_ignore_ascii_case(v))
-            .ok_or_else(|| response_failure("unknown or layered upstream Content-Encoding"))?;
+        // RFC 9110 §8.4.1.3: x-gzip is an alias for gzip.
+        let known = if coding.eq_ignore_ascii_case("x-gzip") {
+            "gzip"
+        } else {
+            ["identity", "gzip", "deflate", "br", "zstd"]
+                .into_iter()
+                .find(|v| coding.eq_ignore_ascii_case(v))
+                .ok_or_else(|| response_failure("unknown or layered upstream Content-Encoding"))?
+        };
         if known != "identity" && !decoding.split(',').any(|v| v == known) {
             return Err(response_failure(
                 "upstream Content-Encoding was not accepted",
@@ -278,11 +283,21 @@ impl UpstreamResponse {
             Body::Plain(body)
         } else {
             let reader = BufReader::new(BodyReader::new(body));
+            // RFC 1952 §2.2 (gzip) / RFC 8878 §3.1.1 (zstd): streaming proxies and CDNs
+            // may emit concatenated members/frames; decode all of them instead of truncating at EOF.
             let decoder: Decoder = match known {
-                "gzip" => Box::pin(GzipDecoder::new(reader)),
+                "gzip" => {
+                    let mut decoder = GzipDecoder::new(reader);
+                    decoder.multiple_members(true);
+                    Box::pin(decoder)
+                }
                 "deflate" => Box::pin(ZlibDecoder::new(reader)),
                 "br" => Box::pin(BrotliDecoder::new(reader)),
-                "zstd" => Box::pin(ZstdDecoder::new(reader)),
+                "zstd" => {
+                    let mut decoder = ZstdDecoder::new(reader);
+                    decoder.multiple_members(true);
+                    Box::pin(decoder)
+                }
                 _ => unreachable!(),
             };
             Body::Decoded(decoder)

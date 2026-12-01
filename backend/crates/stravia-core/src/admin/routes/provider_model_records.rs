@@ -678,9 +678,17 @@ impl RouteModule<'_> {
         match result {
             Ok(()) => Ok(summary),
             Err(error) => {
+                let safe_error = safe_sync_error(&error);
+                tracing::warn!(
+                    provider_id,
+                    source = ?origin,
+                    cause = %sync_failure_cause(&error),
+                    summary = %safe_error,
+                    "provider model inventory synchronization failed"
+                );
                 summary = empty_summary(origin);
                 summary.outcome = ModelChangeOutcome::Failure;
-                summary.error = Some(safe_sync_error(&error));
+                summary.error = Some(safe_error);
                 let record = sync_record(&provider, &summary, false, vec![]);
                 summary.record_id = Some(record.id.clone());
                 if let Err(storage_error) = self
@@ -868,7 +876,7 @@ impl RouteModule<'_> {
                     ));
                 }
                 if current.presence != ProviderModelPresence::Present
-                    || current.metadata.status != metadata.status
+                    || current.metadata.lifecycle_status() != metadata.lifecycle_status()
                     || current.metadata_source_provider_id != metadata_source_provider_id
                     || metadata_changed
                     || source_metadata_changed
@@ -880,7 +888,7 @@ impl RouteModule<'_> {
                         snapshot_state,
                         metadata_source_provider_id,
                         presence: ProviderModelPresence::Present,
-                        lifecycle_status: metadata.status.clone(),
+                        lifecycle_status: metadata.lifecycle_status().map(str::to_owned),
                         metadata: metadata_changed.then_some(merged),
                         source_metadata: source_metadata.filter(|_| source_metadata_changed),
                         generated_thinking_level_map,
@@ -941,7 +949,7 @@ impl RouteModule<'_> {
                     snapshot_state: None,
                     metadata_source_provider_id: current.metadata_source_provider_id.clone(),
                     presence: ProviderModelPresence::Missing,
-                    lifecycle_status: current.metadata.status.clone(),
+                    lifecycle_status: current.metadata.lifecycle_status().map(str::to_owned),
                     metadata: None,
                     source_metadata: None,
                     generated_thinking_level_map: None,
@@ -963,11 +971,13 @@ impl RouteModule<'_> {
         }
         reconciliation.sync_summary = Some(summary.clone());
         let committed_record = reconciliation.change_record.clone();
+        // 上游发现同步仅校验重算后的 Generated 行，保留历史 Overridden 行以防
+        // 上游收窄 reasoning_efforts 时永久阻塞库存恢复。
         let validate_map =
             |model_id: &str,
              metadata: &ProviderModelMetadata,
              map: &[crate::thinking::ThinkingLevelMapping]| {
-                super::thinking_map::ensure_thinking_map_representable(
+                super::thinking_map::ensure_generated_thinking_map_representable(
                     provider, model_id, metadata, map,
                 )
             };
@@ -1201,6 +1211,22 @@ fn empty_summary(source: ModelChangeSource) -> ProviderModelSyncSummary {
 fn safe_sync_error(error: &anyhow::Error) -> String {
     // Upstream diagnostics can contain arbitrary response bodies and credentials.
     // Persist only a bounded category, never plugin/network error text.
+    for cause in error.chain() {
+        if let Some(runtime) = cause.downcast_ref::<stravia_vendor_runtime::RuntimeError>() {
+            match runtime {
+                stravia_vendor_runtime::RuntimeError::Cancelled
+                | stravia_vendor_runtime::RuntimeError::Plugin {
+                    kind: stravia_vendor_sdk::ErrorKind::Cancelled,
+                    ..
+                } => return "Model discovery was cancelled".into(),
+                stravia_vendor_runtime::RuntimeError::Plugin {
+                    kind: stravia_vendor_sdk::ErrorKind::Auth,
+                    ..
+                } => return "Discovery could not authenticate; check provider credentials".into(),
+                _ => {}
+            }
+        }
+    }
     let text = error.to_string().to_ascii_lowercase();
     if text.contains("changed") || text.contains("conflict") || text.contains("revision") {
         "Provider or model changed during discovery; check current settings and sync again".into()
@@ -1217,6 +1243,91 @@ fn safe_sync_error(error: &anyhow::Error) -> String {
     } else {
         "Model discovery or persistence failed; check provider settings and try again".into()
     }
+}
+
+/// 仅供服务端日志使用的脱敏失败分类：只提取宿主侧枚举、静态错误码与数据库错误类，
+/// 绝不输出插件诊断文本、上游响应体、SQL 语句或凭据。
+pub(crate) fn sync_failure_cause(error: &anyhow::Error) -> String {
+    for cause in error.chain() {
+        if let Some(runtime) = cause.downcast_ref::<stravia_vendor_runtime::RuntimeError>() {
+            return match runtime.upstream_status() {
+                Some(status) => format!("vendor:{runtime} (upstream_status={status})"),
+                None => format!("vendor:{runtime}"),
+            };
+        }
+        if let Some(sqlx_error) = cause.downcast_ref::<sqlx::Error>() {
+            return match sqlx_error {
+                sqlx::Error::Database(database) => match database.code() {
+                    Some(code) => format!("database:{:?}:{code}", database.kind()),
+                    None => format!("database:{:?}", database.kind()),
+                },
+                _ => "sqlx".to_owned(),
+            };
+        }
+        if let Some(catalog) = cause.downcast_ref::<crate::provider_catalog::CatalogError>() {
+            return match catalog {
+                crate::provider_catalog::CatalogError::ScopeRefresh { .. } => {
+                    "catalog:scope_refresh"
+                }
+                crate::provider_catalog::CatalogError::ModelNotFound { .. } => {
+                    "catalog:model_not_found"
+                }
+                crate::provider_catalog::CatalogError::ProviderNotFound { .. } => {
+                    "catalog:provider_not_found"
+                }
+                crate::provider_catalog::CatalogError::ChannelNotFound { .. } => {
+                    "catalog:channel_not_found"
+                }
+                crate::provider_catalog::CatalogError::ChannelChanged { .. } => {
+                    "catalog:channel_changed"
+                }
+            }
+            .to_owned();
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return format!("io:{:?}", io.kind());
+        }
+        if let Ok(payload) = serde_json::from_str::<Value>(&cause.to_string())
+            && let Some(code) = payload.get("code").and_then(Value::as_str)
+            && !code.is_empty()
+            && code
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+        {
+            return format!("coded:{code}");
+        }
+    }
+    for cause in error.chain() {
+        if cause.downcast_ref::<ProviderModelSyncFailure>().is_some() {
+            continue;
+        }
+        let text = cause.to_string().to_ascii_lowercase();
+        if text.contains("changed") || text.contains("conflict") || text.contains("revision") {
+            return "conflict".to_owned();
+        }
+        if text.contains("pagination") {
+            return "discovery:pagination".to_owned();
+        }
+        if text.contains("duplicate") {
+            return "discovery:duplicate_model_id".to_owned();
+        }
+        if text.contains("no models") || text.contains("empty") {
+            return "discovery:empty_inventory".to_owned();
+        }
+        if text.contains("invalid") {
+            return "discovery:invalid_model".to_owned();
+        }
+        if text.contains("deadline") || text.contains("timed out") || text.contains("timeout") {
+            return "discovery:timeout".to_owned();
+        }
+        if text.contains("credential") || text.contains("auth") {
+            return "auth".to_owned();
+        }
+        if text.contains("cancel") {
+            return "cancelled".to_owned();
+        }
+    }
+    "internal".to_owned()
 }
 
 fn change_item(
@@ -1533,4 +1644,59 @@ fn provider_model_conflict(provider_id: &str, model_id: &str) -> anyhow::Error {
         "Provider Model has changed; reload it and retry",
         serde_json::json!({ "provider_id": provider_id, "model_id": model_id }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stravia_vendor_runtime::RuntimeError;
+    use stravia_vendor_sdk::ErrorKind;
+
+    #[test]
+    fn sync_failure_cause_redacts_secrets_and_extracts_nested_causes() {
+        let upstream = anyhow::Error::new(RuntimeError::from_guest(
+            ErrorKind::upstream_unknown(),
+            "Authorization: Bearer sk-secret-token body".into(),
+            Some(502),
+        ));
+        let wrapped = upstream.context(ProviderModelSyncFailure {
+            summary: empty_summary(ModelChangeSource::AutomaticSync),
+        });
+        let cause = sync_failure_cause(&wrapped);
+        assert_eq!(
+            cause,
+            "vendor:vendor upstream request failed (upstream_status=502)"
+        );
+        assert!(!cause.contains("sk-secret-token"));
+
+        let auth = anyhow::Error::new(RuntimeError::from_guest(
+            ErrorKind::Auth,
+            "refresh_token=secret".into(),
+            Some(401),
+        ))
+        .context("model discovery setup");
+        assert_eq!(
+            safe_sync_error(&auth),
+            "Discovery could not authenticate; check provider credentials"
+        );
+        let auth_cause = sync_failure_cause(&auth);
+        assert_eq!(
+            auth_cause,
+            "vendor:vendor authentication failed (upstream_status=401)"
+        );
+        assert!(!auth_cause.contains("secret"));
+
+        let coded = coded_error(
+            "THINKING_CONTROL_UNREPRESENTABLE",
+            "Target protocol cannot write this Target Thinking Control",
+            serde_json::json!({ "provider_id": "p1", "model_id": "gpt-6.2-sol" }),
+        )
+        .context(ProviderModelSyncFailure {
+            summary: empty_summary(ModelChangeSource::AutomaticSync),
+        });
+        assert_eq!(
+            sync_failure_cause(&coded),
+            "coded:THINKING_CONTROL_UNREPRESENTABLE"
+        );
+    }
 }

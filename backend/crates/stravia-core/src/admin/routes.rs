@@ -15,6 +15,7 @@ mod provider_model_records;
 mod thinking_map;
 use model_discovery::RouteModelDiscoveryError;
 pub use model_records::RouteTargetStatus;
+pub(crate) use provider_model_records::sync_failure_cause;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

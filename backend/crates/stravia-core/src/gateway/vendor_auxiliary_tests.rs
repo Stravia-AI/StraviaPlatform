@@ -3626,3 +3626,197 @@ async fn refresh_token_login_rejects_kiro_and_invalid_tokens_without_leaking_ses
     server.task.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn model_sync_recovers_missing_model_when_route_keeps_stale_overridden_effort_and_unknown_status()
+-> anyhow::Result<()> {
+    use crate::db::models::{CreateRoute, CreateTarget, RoutePurpose};
+    use crate::provider_models::ProviderModelPresence;
+    use crate::thinking::{
+        ThinkingLevelMapping, ThinkingMappingSource, mapping_control,
+        resolve_runtime_thinking_level,
+    };
+    use stravia_runtime_contract::thinking::{TargetThinkingControl, ThinkingLevel};
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server_calls = Arc::clone(&calls);
+    let server = local_tls_server(3, move |request| {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/v1/models");
+        match server_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => LocalResponse::json(json!({
+                "data": [
+                    {
+                        "id": "gpt-6.2-sol",
+                        "status": "active",
+                        "modalities": { "input": ["text"], "output": ["text"] },
+                        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+                    },
+                    { "id": "gpt-5.4" }
+                ]
+            })),
+            // 模拟订阅降级后模型从上游清单短暂消失。
+            1 => LocalResponse::json(json!({
+                "data": [{ "id": "gpt-5.4" }]
+            })),
+            // 模拟恢复订阅且插件升级后收窄 reasoning_efforts（移除 ultra），同时带有大写 status。
+            2 => LocalResponse::json(json!({
+                "data": [
+                    {
+                        "id": "gpt-6.2-sol",
+                        "status": "BETA",
+                        "modalities": { "input": ["text"], "output": ["text"] },
+                        "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"]
+                    },
+                    { "id": "gpt-5.4" }
+                ]
+            })),
+            _ => unreachable!("unexpected discovery request"),
+        }
+    })
+    .await?;
+
+    let (_directory, gateway) = gateway_for(&server, &[]).await?;
+    let provider = create_vendor_provider(
+        &gateway,
+        "Narrowed effort recovery",
+        "custom",
+        "default",
+        "open-responses",
+        "https://api.deepseek.com",
+        ProviderCredentialInput::ApiKey {
+            value: "sync-recovery-secret".into(),
+        },
+    )
+    .await?;
+
+    let first = gateway.admin().sync_provider_models(&provider.id).await?;
+    assert_eq!(first.added, 2);
+    let initial_model = gateway
+        .admin()
+        .get_provider_model(&provider.id, "gpt-6.2-sol")
+        .await?;
+    assert_eq!(initial_model.metadata.status, None);
+
+    // 绑定路由并在旧规格下写入 Overridden 映射 effort("ultra")。
+    gateway
+        .admin()
+        .create_model(CreateRoute {
+            purpose: RoutePurpose::Inference,
+            model_id: "gpt-6.2-sol-route".into(),
+            display_name: None,
+            balance: None,
+            targets: vec![CreateTarget {
+                provider_id: provider.id.clone(),
+                model: "gpt-6.2-sol".into(),
+                enabled: true,
+                priority: Some(0),
+                first_token_timeout_ms: None,
+                target_retry_budget: None,
+                target_cooldown_ms: None,
+                config_mode: None,
+                thinking_level_map: vec![ThinkingLevelMapping {
+                    level: ThinkingLevel::Max,
+                    control: TargetThinkingControl::Effort {
+                        value: "ultra".into(),
+                    },
+                    source: ThinkingMappingSource::Overridden,
+                }],
+            }],
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await?;
+
+    let dropped = gateway.admin().sync_provider_models(&provider.id).await?;
+    assert_eq!(dropped.missing, 1);
+    assert!(
+        !gateway
+            .admin()
+            .get_provider_model(&provider.id, "gpt-6.2-sol")
+            .await?
+            .available
+    );
+    assert_eq!(
+        gateway
+            .storage
+            .provider_models()
+            .get(&provider.id, "gpt-6.2-sol")
+            .await?
+            .expect("missing provider model")
+            .presence,
+        ProviderModelPresence::Missing
+    );
+
+    // 恢复后即使 Route 保留旧的 Overridden ultra，模型同步仍须成功并恢复 present。
+    let restored = gateway.admin().sync_provider_models(&provider.id).await?;
+    assert_eq!(restored.restored, 1);
+    assert_eq!(restored.specification_updated, 1);
+
+    let after_model = gateway
+        .admin()
+        .get_provider_model(&provider.id, "gpt-6.2-sol")
+        .await?;
+    assert!(after_model.available);
+    assert_eq!(
+        gateway
+            .storage
+            .provider_models()
+            .get(&provider.id, "gpt-6.2-sol")
+            .await?
+            .expect("restored provider model")
+            .presence,
+        ProviderModelPresence::Present
+    );
+    assert_eq!(after_model.metadata.status.as_deref(), Some("beta"));
+    assert_eq!(
+        after_model.metadata.reasoning_efforts.as_deref(),
+        Some(
+            &[
+                "low".to_owned(),
+                "medium".to_owned(),
+                "high".to_owned(),
+                "xhigh".to_owned(),
+                "max".to_owned(),
+            ][..]
+        )
+    );
+
+    let route = gateway.admin().get_model("gpt-6.2-sol-route").await?;
+    let map = &route.targets[0].thinking_level_map;
+    // Overridden 行原样保留；Generated 行按新规格刷新；运行期跳过失效 Overridden 并安全 clamp。
+    assert_eq!(
+        mapping_control(map, ThinkingLevel::Max),
+        Some(&TargetThinkingControl::Effort {
+            value: "ultra".into()
+        })
+    );
+    assert_eq!(
+        mapping_control(map, ThinkingLevel::Off),
+        Some(&TargetThinkingControl::Hidden)
+    );
+    assert_eq!(
+        mapping_control(map, ThinkingLevel::Xhigh),
+        Some(&TargetThinkingControl::Effort {
+            value: "xhigh".into()
+        })
+    );
+    assert_eq!(
+        resolve_runtime_thinking_level(
+            map,
+            ThinkingLevel::Max,
+            &after_model.metadata,
+            Some("open-responses"),
+        ),
+        Some((
+            ThinkingLevel::Xhigh,
+            &TargetThinkingControl::Effort {
+                value: "xhigh".into()
+            }
+        ))
+    );
+
+    gateway.shutdown().await;
+    server.task.await??;
+    Ok(())
+}
