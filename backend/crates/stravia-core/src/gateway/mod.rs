@@ -27,6 +27,11 @@ pub struct GatewayExtensions {
     pub mcp_tools: Vec<Arc<dyn McpTool>>,
     pub mcp_catalog_provider: Option<Arc<dyn crate::mcp::McpCatalogProvider>>,
     pub policy_resolver: Option<Arc<dyn crate::policy::PolicyResolver>>,
+    pub worker_delete_guard: Option<Arc<dyn crate::worker::WorkerDeleteGuard>>,
+    pub maintenance_sweep_hook: Option<Arc<dyn crate::worker::MaintenanceSweepHook>>,
+    pub worker_entitlement_provider: Option<Arc<dyn crate::worker::WorkerEntitlementProvider>>,
+    pub worker_admission_policy: Option<Arc<dyn crate::worker::WorkerAdmissionPolicy>>,
+    pub worker_extension_handlers: Vec<Arc<dyn crate::worker::WorkerExtensionHandler>>,
 }
 
 /// Factory invoked with a background-owned [`Gateway`] clone after storage and pools are
@@ -57,6 +62,9 @@ use stravia_runtime_contract::hook::Hook;
 use stravia_runtime_contract::hook::PlatformTool;
 
 const STORE_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const WORKER_SHORT_LIVED_SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const WORKER_SWEEP_BATCH_LIMIT: u64 = 200;
+const SHORT_LIVED_CONSUMED_GRACE_MS: i64 = 15 * 60 * 1000;
 type StorageRuntime = (
     RuntimeStorageKind,
     DynStorage,
@@ -83,6 +91,7 @@ pub struct Gateway {
     pub storage: DynStorage,
     pub storage_kind: RuntimeStorageKind,
     pub(crate) client_installation_id: Arc<str>,
+    pub(crate) instance_id: Arc<str>,
     pub(crate) runtime_cache: crate::runtime_cache::RuntimeCache,
     pub(crate) http_client: reqwest::Client,
     pub(crate) vendor_transport: Arc<crate::plugin::network::transport::VendorTransport>,
@@ -138,6 +147,18 @@ pub struct Gateway {
     pub(crate) lifecycle: Arc<GatewayLifecycle>,
     pub(crate) provider_model_sync: Arc<provider_model_sync::ProviderModelSyncRuntime>,
     pub(crate) oauth_refresh: Arc<crate::admin::OAuthRefreshRuntime>,
+    pub(crate) worker_delete_guard:
+        Arc<parking_lot::RwLock<Arc<dyn crate::worker::WorkerDeleteGuard>>>,
+    pub(crate) maintenance_sweep_hook:
+        Arc<parking_lot::RwLock<Arc<dyn crate::worker::MaintenanceSweepHook>>>,
+    pub(crate) worker_entitlement_provider:
+        Arc<parking_lot::RwLock<Arc<dyn crate::worker::WorkerEntitlementProvider>>>,
+    pub(crate) worker_admission_policy:
+        Arc<parking_lot::RwLock<Arc<dyn crate::worker::WorkerAdmissionPolicy>>>,
+    pub(crate) worker_extension_registry:
+        Arc<parking_lot::RwLock<crate::worker::WorkerExtensionRegistry>>,
+    pub(crate) orphan_ephemeral_cleaner:
+        Arc<parking_lot::RwLock<Arc<dyn crate::worker::OrphanEphemeralFileCleaner>>>,
     lifecycle_owner: bool,
 }
 
@@ -151,6 +172,7 @@ impl Gateway {
             storage: Arc::clone(&self.storage),
             storage_kind: self.storage_kind,
             client_installation_id: Arc::clone(&self.client_installation_id),
+            instance_id: Arc::clone(&self.instance_id),
             runtime_cache: self.runtime_cache.clone(),
             http_client: self.http_client.clone(),
             vendor_transport: Arc::clone(&self.vendor_transport),
@@ -201,12 +223,119 @@ impl Gateway {
             lifecycle: Arc::clone(&self.lifecycle),
             provider_model_sync: Arc::clone(&self.provider_model_sync),
             oauth_refresh: Arc::clone(&self.oauth_refresh),
+            worker_delete_guard: Arc::clone(&self.worker_delete_guard),
+            maintenance_sweep_hook: Arc::clone(&self.maintenance_sweep_hook),
+            worker_entitlement_provider: Arc::clone(&self.worker_entitlement_provider),
+            worker_admission_policy: Arc::clone(&self.worker_admission_policy),
+            worker_extension_registry: Arc::clone(&self.worker_extension_registry),
+            orphan_ephemeral_cleaner: Arc::clone(&self.orphan_ephemeral_cleaner),
             lifecycle_owner,
         }
     }
 
     pub fn background_clone(&self) -> Self {
         self.clone_with_owner(false)
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    pub fn worker_delete_guard(&self) -> Arc<dyn crate::worker::WorkerDeleteGuard> {
+        Arc::clone(&self.worker_delete_guard.read())
+    }
+
+    pub fn maintenance_sweep_hook(&self) -> Arc<dyn crate::worker::MaintenanceSweepHook> {
+        Arc::clone(&self.maintenance_sweep_hook.read())
+    }
+
+    pub fn worker_entitlement_provider(&self) -> Arc<dyn crate::worker::WorkerEntitlementProvider> {
+        Arc::clone(&self.worker_entitlement_provider.read())
+    }
+
+    pub fn worker_admission_policy(&self) -> Arc<dyn crate::worker::WorkerAdmissionPolicy> {
+        Arc::clone(&self.worker_admission_policy.read())
+    }
+
+    pub fn worker_extension_registry(&self) -> crate::worker::WorkerExtensionRegistry {
+        self.worker_extension_registry.read().clone()
+    }
+
+    pub fn orphan_ephemeral_cleaner(&self) -> Arc<dyn crate::worker::OrphanEphemeralFileCleaner> {
+        Arc::clone(&self.orphan_ephemeral_cleaner.read())
+    }
+
+    pub async fn run_short_lived_worker_sweep_at(&self, now_ms: i64) -> anyhow::Result<()> {
+        let inactive_cutoff_ms = now_ms.saturating_sub(SHORT_LIVED_CONSUMED_GRACE_MS);
+        let workers = self.storage.workers();
+
+        if let Err(error) = workers
+            .sweep_expired_enrollment_tokens(now_ms, inactive_cutoff_ms, WORKER_SWEEP_BATCH_LIMIT)
+            .await
+        {
+            tracing::warn!(error = ?error, "worker enrollment token ttl sweep failed");
+        }
+
+        match workers
+            .sweep_expired_transfer_grants(now_ms, inactive_cutoff_ms, WORKER_SWEEP_BATCH_LIMIT)
+            .await
+        {
+            Ok(swept) => {
+                let cleaner = self.orphan_ephemeral_cleaner();
+                for ephemeral_key in swept.ephemeral_keys {
+                    if let Err(error) = cleaner.delete_ephemeral_file(&ephemeral_key).await {
+                        tracing::warn!(
+                            ephemeral_key = %ephemeral_key,
+                            error = ?error,
+                            "failed to clean orphan ephemeral transfer file"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(error = ?error, "worker transfer grant ttl sweep failed");
+            }
+        }
+
+        if let Err(error) = workers
+            .sweep_expired_worker_credentials(now_ms, inactive_cutoff_ms, WORKER_SWEEP_BATCH_LIMIT)
+            .await
+        {
+            tracing::warn!(error = ?error, "worker credential ttl sweep failed");
+        }
+
+        if let Err(error) = self
+            .maintenance_sweep_hook()
+            .sweep_short_lived(now_ms)
+            .await
+        {
+            tracing::warn!(error = ?error, "maintenance sweep hook short_lived failed");
+        }
+        Ok(())
+    }
+
+    pub async fn run_retention_worker_sweep_at(&self, now_ms: i64) -> anyhow::Result<()> {
+        let retention = self.retention.window();
+        let retention_ms = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
+        let cutoff_ms = now_ms.saturating_sub(retention_ms);
+
+        if let Err(error) = self
+            .storage
+            .workers()
+            .sweep_terminal_download_jobs(cutoff_ms, WORKER_SWEEP_BATCH_LIMIT)
+            .await
+        {
+            tracing::warn!(error = ?error, "worker terminal download job retention sweep failed");
+        }
+
+        if let Err(error) = self
+            .maintenance_sweep_hook()
+            .sweep_retention(now_ms, retention)
+            .await
+        {
+            tracing::warn!(error = ?error, "maintenance sweep hook retention failed");
+        }
+        Ok(())
     }
 
     pub fn storage(&self) -> &DynStorage {

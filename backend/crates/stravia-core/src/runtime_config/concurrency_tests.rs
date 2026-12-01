@@ -72,6 +72,12 @@ impl Storage for ControlledStorage {
     fn settings(&self) -> &dyn SettingsStore {
         self
     }
+    fn workers(&self) -> &dyn crate::storage::WorkerStore {
+        self.source.workers()
+    }
+    fn audio_transcript_derivatives(&self) -> &dyn crate::storage::AudioTranscriptDerivativeStore {
+        self.source.audio_transcript_derivatives()
+    }
     fn money(&self) -> &dyn crate::storage::traits::MoneyStore {
         self.source.money()
     }

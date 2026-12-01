@@ -72,6 +72,7 @@ pub struct MemoryStorage {
     provider_cost_plans: Arc<RwLock<Vec<ProviderCostPlan>>>,
     api_key_spends: Arc<RwLock<std::collections::HashMap<String, ApiKeySpend>>>,
     plugin_store: PluginStore,
+    pub(super) worker_state: Arc<RwLock<super::memory_workers::MemoryWorkerState>>,
 }
 
 impl MemoryStorage {
@@ -120,6 +121,9 @@ impl MemoryStorage {
             provider_cost_plans: Arc::new(RwLock::new(Vec::new())),
             api_key_spends: Arc::new(RwLock::new(std::collections::HashMap::new())),
             plugin_store,
+            worker_state: Arc::new(RwLock::new(
+                super::memory_workers::MemoryWorkerState::default(),
+            )),
         }
     }
 }
@@ -336,6 +340,12 @@ impl Storage for MemoryStorage {
         self
     }
     fn settings(&self) -> &dyn SettingsStore {
+        self
+    }
+    fn workers(&self) -> &dyn super::traits::WorkerStore {
+        self
+    }
+    fn audio_transcript_derivatives(&self) -> &dyn super::traits::AudioTranscriptDerivativeStore {
         self
     }
     fn money(&self) -> &dyn MoneyStore {

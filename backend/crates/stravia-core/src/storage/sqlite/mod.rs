@@ -106,6 +106,16 @@ impl Storage for SqliteStorage {
         self.settings_store.as_ref()
     }
 
+    fn workers(&self) -> &dyn crate::storage::traits::WorkerStore {
+        self
+    }
+
+    fn audio_transcript_derivatives(
+        &self,
+    ) -> &dyn crate::storage::traits::AudioTranscriptDerivativeStore {
+        self
+    }
+
     fn money(&self) -> &dyn crate::storage::traits::MoneyStore {
         self
     }
@@ -147,6 +157,7 @@ mod providers;
 mod routes;
 mod settings;
 mod usage_stats;
+mod workers;
 
 use admin_identity::*;
 use api_keys::*;

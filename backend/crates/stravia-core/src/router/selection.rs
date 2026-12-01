@@ -880,6 +880,16 @@ mod tests {
             self.delegate.settings()
         }
 
+        fn workers(&self) -> &dyn crate::storage::WorkerStore {
+            self.delegate.workers()
+        }
+
+        fn audio_transcript_derivatives(
+            &self,
+        ) -> &dyn crate::storage::AudioTranscriptDerivativeStore {
+            self.delegate.audio_transcript_derivatives()
+        }
+
         fn money(&self) -> &dyn crate::storage::traits::MoneyStore {
             self.delegate.money()
         }
