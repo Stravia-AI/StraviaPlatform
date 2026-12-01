@@ -17,6 +17,9 @@ pub mod snapshot;
 pub mod stream;
 pub mod transfer;
 // Ticket 04 modules anchor (component, extension, task)
+pub mod component;
+pub mod extension;
+pub mod task;
 // Ticket 05 modules anchor (model_download, model_ops)
 // Ticket 06 modules anchor (control, envelope)
 
@@ -57,5 +60,17 @@ pub use transfer::{
     UrlResolutionError, redact_url, resolve_stream_url, resolve_transfer_url,
 };
 // Ticket 04 re-exports anchor
+pub use component::{
+    ComponentDrainMode, ComponentFinished, ComponentInstall, ComponentInstallSource,
+    ComponentOutcome, ComponentPreflight, ComponentPreflightResult, ComponentProgress,
+    ComponentProgressStage, ComponentUninstall, PreflightCheck, PreflightSeverity,
+};
+pub use extension::{ExtCancel, ExtEvent, ExtOutcome, ExtRequest, ExtResponse, PayloadEncoding};
+pub use task::{
+    InlinePayloadError, MediaPreprocessTaskPayload, SttResponseFormat, SttTaskPayload, TaskAck,
+    TaskCancel, TaskFinished, TaskOutcome, TaskPayload, TaskProgress, TaskProgressStage,
+    TaskResultOutput, TaskSubmit, TaskUsageMetrics, TimestampGranularity, TranscriptStreamEvent,
+    TtsTaskPayload, validate_compressed_text_payload_bytes, validate_inline_payload_bytes,
+};
 // Ticket 05 re-exports anchor
 // Ticket 06 re-exports anchor
