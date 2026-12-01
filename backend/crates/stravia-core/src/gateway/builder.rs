@@ -17,6 +17,7 @@ pub struct GatewayBuilder {
     worker_entitlement_provider: Option<Arc<dyn crate::worker::WorkerEntitlementProvider>>,
     worker_admission_policy: Option<Arc<dyn crate::worker::WorkerAdmissionPolicy>>,
     worker_extension_handlers: Vec<Arc<dyn crate::worker::WorkerExtensionHandler>>,
+    worker_control_plane_config: Option<crate::worker::WorkerControlPlaneConfig>,
 }
 
 impl GatewayBuilder {
@@ -39,6 +40,7 @@ impl GatewayBuilder {
             worker_entitlement_provider: None,
             worker_admission_policy: None,
             worker_extension_handlers: Vec::new(),
+            worker_control_plane_config: None,
         }
     }
 
@@ -144,6 +146,14 @@ impl GatewayBuilder {
         self
     }
 
+    pub fn worker_control_plane_config(
+        mut self,
+        config: crate::worker::WorkerControlPlaneConfig,
+    ) -> Self {
+        self.worker_control_plane_config = Some(config);
+        self
+    }
+
     pub async fn build(self) -> anyhow::Result<Gateway> {
         let Self {
             config,
@@ -162,6 +172,7 @@ impl GatewayBuilder {
             mut worker_entitlement_provider,
             mut worker_admission_policy,
             mut worker_extension_handlers,
+            worker_control_plane_config,
         } = self;
         let mut registry = stravia_web_access::WebProviderRegistry::new();
         for factory in web_provider_factories {
@@ -220,6 +231,19 @@ impl GatewayBuilder {
         if !worker_extension_handlers.is_empty() {
             *gateway.worker_extension_registry.write() =
                 crate::worker::WorkerExtensionRegistry::new(worker_extension_handlers)?;
+        }
+        if let Some(control_config) = worker_control_plane_config {
+            gateway.worker_connection_registry =
+                Arc::new(crate::worker::InMemoryWorkerConnectionRegistry::new(
+                    Arc::clone(&gateway.storage),
+                    Arc::clone(&gateway.instance_id),
+                    crate::worker::WorkerControlSeams {
+                        admission_policy: Arc::clone(&gateway.worker_admission_policy),
+                        entitlement_provider: Arc::clone(&gateway.worker_entitlement_provider),
+                        extension_registry: Arc::clone(&gateway.worker_extension_registry),
+                    },
+                    control_config,
+                ));
         }
         gateway.generation_chains = generation_chain::GenerationChain::from_turn_chain(
             Arc::clone(&gateway.turn_chains),

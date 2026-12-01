@@ -63,12 +63,18 @@ pub use gateway::{
 };
 pub(crate) use tool_execution::{PreparedMarkerExecution, StartedMarkerDelivery};
 pub use worker::{
-    CE_MAX_ONLINE_WORKERS, CeSingleWorkerAdmissionPolicy, CeWorkerEntitlementProvider,
+    AuthenticatedWorker, CE_MAX_ONLINE_WORKERS, CeSingleWorkerAdmissionPolicy,
+    CeWorkerEntitlementProvider, ControlCloseFrame, ControlFrame, ControlFrameSink,
+    ControlFrameSource, ControlTransportError, InMemoryWorkerConnectionRegistry,
     LocalEphemeralTransferCleaner, MaintenanceSweepHook, NoopEphemeralTransferCleaner,
     NoopMaintenanceSweepHook, NoopWorkerDeleteGuard, OrphanEphemeralFileCleaner,
-    WorkerAdmissionPolicy, WorkerAdmissionRejection, WorkerAdmissionRequest, WorkerDeleteGuard,
-    WorkerEntitlementContext, WorkerEntitlementProvider, WorkerExtensionContext,
-    WorkerExtensionHandler, WorkerExtensionReconcileDecision, WorkerExtensionRegistry,
-    WorkerExtensionStreamInfo, WorkerStream, WorkerStreamFrame, WorkerStreamSink,
-    WorkerStreamSource,
+    SidecarBootstrapManager, WorkerAdmissionPolicy, WorkerAdmissionRejection,
+    WorkerAdmissionRequest, WorkerAuthError, WorkerAuthKind, WorkerAuthService,
+    WorkerCapacityChanged, WorkerComponentJobHandle, WorkerConnectionRegistry,
+    WorkerControlPlaneConfig, WorkerControlSeams, WorkerControlStream, WorkerDeleteGuard,
+    WorkerDispatchError, WorkerEntitlementContext, WorkerEntitlementProvider, WorkerEvent,
+    WorkerExtensionContext, WorkerExtensionHandler, WorkerExtensionReconcileDecision,
+    WorkerExtensionRegistry, WorkerExtensionStreamInfo, WorkerRuntimeConnectionState,
+    WorkerRuntimeSnapshot, WorkerStream, WorkerStreamFrame, WorkerStreamSink, WorkerStreamSource,
+    WorkerTaskHandle,
 };
