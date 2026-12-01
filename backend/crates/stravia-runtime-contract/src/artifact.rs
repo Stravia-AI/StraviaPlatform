@@ -80,6 +80,7 @@ impl ArtifactRef {
 pub struct ArtifactSettings {
     pub client_base_url: String,
     pub external_signed_downloads: bool,
+    pub worker_s3_presigned_downloads: bool,
     pub file_public_base_url: Option<String>,
     pub upload_prompt_injection: bool,
     pub s3: Option<ArtifactS3Settings>,
@@ -251,6 +252,26 @@ pub trait ArtifactStore: Send + Sync {
         principal: &Principal,
         id: &ArtifactId,
     ) -> Result<ArtifactReader, ArtifactError>;
+    /// Reads verified artifact metadata without downloading remote object bytes.
+    async fn inspect_metadata(
+        &self,
+        _principal: &Principal,
+        _id: &ArtifactId,
+    ) -> Result<Option<ArtifactRef>, ArtifactError> {
+        Ok(None)
+    }
+    /// Issues a short-lived S3 SigV4 presigned GET URL for a Worker transfer when
+    /// admin settings enable `worker_s3_presigned_downloads` and the object lives in S3.
+    /// Returns `Ok(None)` to fall back to Platform-hosted `/worker/v1/transfers/{token}`.
+    async fn presign_worker_download(
+        &self,
+        _principal: &Principal,
+        _id: &ArtifactId,
+        _lifetime: Duration,
+        _settings: &ArtifactSettings,
+    ) -> Result<Option<ArtifactDownload>, ArtifactError> {
+        Ok(None)
+    }
     async fn extend_retention(
         &self,
         principal: &Principal,

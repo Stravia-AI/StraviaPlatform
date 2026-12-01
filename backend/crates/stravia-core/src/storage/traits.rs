@@ -1049,6 +1049,10 @@ pub trait WorkerStore: Send + Sync {
         &self,
         token_hash: &str,
     ) -> anyhow::Result<Option<crate::worker::WorkerTransferGrantRecord>>;
+    async fn get_transfer_grant_by_upload_receipt(
+        &self,
+        upload_receipt: &str,
+    ) -> anyhow::Result<Option<crate::worker::WorkerTransferGrantRecord>>;
     async fn mark_download_transfer_grant_consumed(
         &self,
         token_hash: &str,
@@ -1665,6 +1669,14 @@ pub(crate) async fn verify_worker_storage_contract(
         .await?
         .expect("upload grant consumed");
     assert_eq!(consumed_upload.upload_receipt.as_deref(), Some("rcpt-123"));
+    assert_eq!(
+        workers
+            .get_transfer_grant_by_upload_receipt("rcpt-123")
+            .await?
+            .as_ref()
+            .map(|g| g.token_hash.as_str()),
+        Some(upload_grant.record.token_hash.as_str())
+    );
 
     let revoked_grant = workers
         .issue_transfer_grant(
