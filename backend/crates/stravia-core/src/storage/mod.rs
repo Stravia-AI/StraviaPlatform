@@ -1,5 +1,6 @@
 pub mod maintenance;
 pub mod memory;
+mod memory_workers;
 mod model_changes;
 pub mod money;
 pub mod postgres;
@@ -8,6 +9,8 @@ mod prompt_admission_tests;
 pub mod sql;
 pub mod sqlite;
 pub mod traits;
+#[cfg(test)]
+mod worker_tests;
 
 pub use money::CUSTOM_CURRENCY_SETTING_KEY;
 
@@ -267,10 +270,10 @@ impl RouteSnapshotCache {
 
 pub use traits::{
     AdminIdentityRecord, AdminIdentityStore, AdminSessionRecord, ApiKeyAccessRecord, ApiKeySpend,
-    ApiKeyStore, AuthAccessStore, DynStorage, MoneyStore, NewAdminIdentity, NewAdminSession,
-    NewProviderCostPlan, PromptAdmission, PromptAdmissionStore, ProviderCostPlan,
-    ProviderModelStore, ProviderStore, RouteSchedulingUsage, RouteStore, SettingsStore, Storage,
-    StorageBootstrap, UsageStatsStore,
+    ApiKeyStore, AudioTranscriptDerivativeStore, AuthAccessStore, DynStorage, MoneyStore,
+    NewAdminIdentity, NewAdminSession, NewProviderCostPlan, PromptAdmission, PromptAdmissionStore,
+    ProviderCostPlan, ProviderModelStore, ProviderStore, RouteSchedulingUsage, RouteStore,
+    SettingsStore, Storage, StorageBootstrap, UsageStatsStore, WorkerStore,
 };
 
 #[cfg(test)]

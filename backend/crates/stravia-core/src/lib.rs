@@ -54,9 +54,21 @@ pub(crate) mod tool_execution;
 pub mod turn_chain;
 pub(crate) mod web_access;
 pub(crate) mod web_search;
+pub mod worker;
 
+pub use error::{ResourceBlocker, ResourceInUseError};
 pub use gateway::{
     Gateway, GatewayBuilder, GatewayExtensionFactory, GatewayExtensions, PreparedGateway,
     RuntimeStorageKind,
 };
 pub(crate) use tool_execution::{PreparedMarkerExecution, StartedMarkerDelivery};
+pub use worker::{
+    CE_MAX_ONLINE_WORKERS, CeSingleWorkerAdmissionPolicy, CeWorkerEntitlementProvider,
+    LocalEphemeralTransferCleaner, MaintenanceSweepHook, NoopEphemeralTransferCleaner,
+    NoopMaintenanceSweepHook, NoopWorkerDeleteGuard, OrphanEphemeralFileCleaner,
+    WorkerAdmissionPolicy, WorkerAdmissionRejection, WorkerAdmissionRequest, WorkerDeleteGuard,
+    WorkerEntitlementContext, WorkerEntitlementProvider, WorkerExtensionContext,
+    WorkerExtensionHandler, WorkerExtensionReconcileDecision, WorkerExtensionRegistry,
+    WorkerExtensionStreamInfo, WorkerStream, WorkerStreamFrame, WorkerStreamSink,
+    WorkerStreamSource,
+};

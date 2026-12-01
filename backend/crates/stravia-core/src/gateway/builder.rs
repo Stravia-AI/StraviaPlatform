@@ -12,6 +12,11 @@ pub struct GatewayBuilder {
     web_provider_factories: Vec<Arc<dyn stravia_web_access::WebProviderFactory>>,
     policy_resolver: Option<Arc<dyn crate::policy::PolicyResolver>>,
     extension_factory: Option<Arc<dyn GatewayExtensionFactory>>,
+    worker_delete_guard: Option<Arc<dyn crate::worker::WorkerDeleteGuard>>,
+    maintenance_sweep_hook: Option<Arc<dyn crate::worker::MaintenanceSweepHook>>,
+    worker_entitlement_provider: Option<Arc<dyn crate::worker::WorkerEntitlementProvider>>,
+    worker_admission_policy: Option<Arc<dyn crate::worker::WorkerAdmissionPolicy>>,
+    worker_extension_handlers: Vec<Arc<dyn crate::worker::WorkerExtensionHandler>>,
 }
 
 impl GatewayBuilder {
@@ -29,6 +34,11 @@ impl GatewayBuilder {
             web_provider_factories: Vec::new(),
             policy_resolver: None,
             extension_factory: None,
+            worker_delete_guard: None,
+            maintenance_sweep_hook: None,
+            worker_entitlement_provider: None,
+            worker_admission_policy: None,
+            worker_extension_handlers: Vec::new(),
         }
     }
 
@@ -97,6 +107,43 @@ impl GatewayBuilder {
         self
     }
 
+    pub fn worker_delete_guard(mut self, guard: Arc<dyn crate::worker::WorkerDeleteGuard>) -> Self {
+        self.worker_delete_guard = Some(guard);
+        self
+    }
+
+    pub fn maintenance_sweep_hook(
+        mut self,
+        hook: Arc<dyn crate::worker::MaintenanceSweepHook>,
+    ) -> Self {
+        self.maintenance_sweep_hook = Some(hook);
+        self
+    }
+
+    pub fn worker_entitlement_provider(
+        mut self,
+        provider: Arc<dyn crate::worker::WorkerEntitlementProvider>,
+    ) -> Self {
+        self.worker_entitlement_provider = Some(provider);
+        self
+    }
+
+    pub fn worker_admission_policy(
+        mut self,
+        policy: Arc<dyn crate::worker::WorkerAdmissionPolicy>,
+    ) -> Self {
+        self.worker_admission_policy = Some(policy);
+        self
+    }
+
+    pub fn worker_extension_handler(
+        mut self,
+        handler: Arc<dyn crate::worker::WorkerExtensionHandler>,
+    ) -> Self {
+        self.worker_extension_handlers.push(handler);
+        self
+    }
+
     pub async fn build(self) -> anyhow::Result<Gateway> {
         let Self {
             config,
@@ -110,6 +157,11 @@ impl GatewayBuilder {
             web_provider_factories,
             mut policy_resolver,
             extension_factory,
+            mut worker_delete_guard,
+            mut maintenance_sweep_hook,
+            mut worker_entitlement_provider,
+            mut worker_admission_policy,
+            mut worker_extension_handlers,
         } = self;
         let mut registry = stravia_web_access::WebProviderRegistry::new();
         for factory in web_provider_factories {
@@ -133,12 +185,41 @@ impl GatewayBuilder {
             if policy_resolver.is_none() {
                 policy_resolver = ext.policy_resolver;
             }
+            if worker_delete_guard.is_none() {
+                worker_delete_guard = ext.worker_delete_guard;
+            }
+            if maintenance_sweep_hook.is_none() {
+                maintenance_sweep_hook = ext.maintenance_sweep_hook;
+            }
+            if worker_entitlement_provider.is_none() {
+                worker_entitlement_provider = ext.worker_entitlement_provider;
+            }
+            if worker_admission_policy.is_none() {
+                worker_admission_policy = ext.worker_admission_policy;
+            }
+            worker_extension_handlers.extend(ext.worker_extension_handlers);
         }
         if let Some(resolver) = policy_resolver {
             gateway.policy_resolver = resolver;
         }
         if let Some(provider) = mcp_catalog_provider {
             gateway.mcp_catalog_provider = provider;
+        }
+        if let Some(guard) = worker_delete_guard {
+            *gateway.worker_delete_guard.write() = guard;
+        }
+        if let Some(hook) = maintenance_sweep_hook {
+            *gateway.maintenance_sweep_hook.write() = hook;
+        }
+        if let Some(provider) = worker_entitlement_provider {
+            *gateway.worker_entitlement_provider.write() = provider;
+        }
+        if let Some(policy) = worker_admission_policy {
+            *gateway.worker_admission_policy.write() = policy;
+        }
+        if !worker_extension_handlers.is_empty() {
+            *gateway.worker_extension_registry.write() =
+                crate::worker::WorkerExtensionRegistry::new(worker_extension_handlers)?;
         }
         gateway.generation_chains = generation_chain::GenerationChain::from_turn_chain(
             Arc::clone(&gateway.turn_chains),

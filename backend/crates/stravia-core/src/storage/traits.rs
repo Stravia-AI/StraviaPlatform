@@ -919,6 +919,1156 @@ pub trait PromptAdmissionStore: Send + Sync {
     async fn clear(&self) -> anyhow::Result<u64>;
 }
 
+#[async_trait]
+pub trait WorkerStore: Send + Sync {
+    async fn create_worker(
+        &self,
+        input: crate::worker::CreateWorker,
+    ) -> anyhow::Result<crate::worker::WorkerRecord>;
+    async fn get_or_create_managed_sidecar(
+        &self,
+        input: crate::worker::CreateManagedSidecarWorker,
+    ) -> anyhow::Result<crate::worker::WorkerRecord>;
+    async fn get_worker(
+        &self,
+        worker_id: &str,
+    ) -> anyhow::Result<Option<crate::worker::WorkerRecord>>;
+    async fn list_workers(
+        &self,
+        filter: crate::worker::WorkerListFilter,
+    ) -> anyhow::Result<Vec<crate::worker::WorkerRecord>>;
+    async fn update_worker(
+        &self,
+        worker_id: &str,
+        input: crate::worker::UpdateWorker,
+    ) -> anyhow::Result<Option<crate::worker::WorkerRecord>>;
+    async fn update_worker_snapshots(
+        &self,
+        worker_id: &str,
+        hardware_snapshot: Option<&stravia_worker_contract::HardwareSnapshot>,
+        runtime_snapshot: Option<&stravia_worker_contract::RuntimeSnapshot>,
+        last_seen_at: Option<i64>,
+    ) -> anyhow::Result<bool>;
+    async fn find_worker_delete_blockers(
+        &self,
+        worker_id: &str,
+    ) -> anyhow::Result<Vec<crate::error::ResourceBlocker>>;
+    async fn delete_worker(
+        &self,
+        worker_id: &str,
+        guard: &dyn crate::worker::WorkerDeleteGuard,
+    ) -> anyhow::Result<bool>;
+
+    async fn issue_enrollment_token(
+        &self,
+        worker_id: &str,
+        ttl_ms: i64,
+        now_ms: i64,
+    ) -> anyhow::Result<crate::worker::IssuedEnrollmentToken>;
+    async fn list_enrollment_tokens(
+        &self,
+        worker_id: &str,
+    ) -> anyhow::Result<Vec<crate::worker::WorkerEnrollmentTokenRecord>>;
+    async fn revoke_enrollment_token(&self, token_hash: &str, now_ms: i64) -> anyhow::Result<bool>;
+    async fn revoke_all_enrollment_tokens(
+        &self,
+        worker_id: &str,
+        now_ms: i64,
+    ) -> anyhow::Result<u64>;
+    async fn consume_enrollment_token(
+        &self,
+        raw_token: &str,
+        now_ms: i64,
+    ) -> anyhow::Result<Option<crate::worker::ConsumeEnrollmentResult>>;
+
+    async fn list_worker_credentials(
+        &self,
+        worker_id: &str,
+    ) -> anyhow::Result<Vec<crate::worker::WorkerCredentialRecord>>;
+    async fn verify_worker_credential(
+        &self,
+        raw_credential: &str,
+        now_ms: i64,
+        touch_last_used: bool,
+    ) -> anyhow::Result<Option<crate::worker::VerifiedWorkerCredential>>;
+    async fn rotate_worker_credential(
+        &self,
+        worker_id: &str,
+        grace_ms: i64,
+        now_ms: i64,
+    ) -> anyhow::Result<crate::worker::IssuedWorkerCredential>;
+    async fn confirm_worker_credential_rotation(
+        &self,
+        worker_id: &str,
+        active_key_id: &str,
+    ) -> anyhow::Result<bool>;
+    async fn revoke_all_worker_credentials(&self, worker_id: &str) -> anyhow::Result<u64>;
+
+    async fn sync_worker_models(
+        &self,
+        worker_id: &str,
+        reported: &[crate::worker::ReportedWorkerModel],
+        now_ms: i64,
+    ) -> anyhow::Result<Vec<crate::worker::WorkerModelRecord>>;
+    async fn list_worker_models(
+        &self,
+        worker_id: Option<&str>,
+        engine_id: Option<&str>,
+    ) -> anyhow::Result<Vec<crate::worker::WorkerModelRecord>>;
+    async fn get_worker_model(
+        &self,
+        worker_id: &str,
+        engine_id: &str,
+        model_id: &str,
+    ) -> anyhow::Result<Option<crate::worker::WorkerModelRecord>>;
+    async fn update_worker_model_operations(
+        &self,
+        worker_id: &str,
+        engine_id: &str,
+        model_id: &str,
+        patch: crate::worker::UpdateWorkerModelOperations,
+        now_ms: i64,
+    ) -> anyhow::Result<Option<crate::worker::WorkerModelRecord>>;
+    async fn find_worker_model_delete_blockers(
+        &self,
+        worker_id: &str,
+        engine_id: &str,
+        model_id: &str,
+    ) -> anyhow::Result<Vec<crate::error::ResourceBlocker>>;
+
+    async fn issue_transfer_grant(
+        &self,
+        input: crate::worker::IssueTransferGrant,
+        now_ms: i64,
+    ) -> anyhow::Result<crate::worker::IssuedTransferGrant>;
+    async fn get_transfer_grant_by_token(
+        &self,
+        raw_token: &str,
+    ) -> anyhow::Result<Option<crate::worker::WorkerTransferGrantRecord>>;
+    async fn get_transfer_grant_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> anyhow::Result<Option<crate::worker::WorkerTransferGrantRecord>>;
+    async fn mark_download_transfer_grant_consumed(
+        &self,
+        token_hash: &str,
+        worker_id: &str,
+        now_ms: i64,
+    ) -> anyhow::Result<Option<crate::worker::WorkerTransferGrantRecord>>;
+    async fn consume_upload_transfer_grant(
+        &self,
+        token_hash: &str,
+        worker_id: &str,
+        upload_receipt: &str,
+        result_artifact_id: Option<&str>,
+        now_ms: i64,
+    ) -> anyhow::Result<Option<crate::worker::WorkerTransferGrantRecord>>;
+    async fn revoke_transfer_grants_for_task(
+        &self,
+        worker_id: &str,
+        task_id: &str,
+    ) -> anyhow::Result<crate::worker::TransferGrantSweepResult>;
+
+    async fn upsert_engine_spec_cache(
+        &self,
+        input: crate::worker::UpsertWorkerEngineSpecCache,
+    ) -> anyhow::Result<crate::worker::WorkerEngineSpecCacheRecord>;
+    async fn get_engine_spec_cache(
+        &self,
+        engine_id: &str,
+        engine_tag: &str,
+    ) -> anyhow::Result<Option<crate::worker::WorkerEngineSpecCacheRecord>>;
+    async fn get_latest_engine_spec_cache(
+        &self,
+        engine_id: &str,
+    ) -> anyhow::Result<Option<crate::worker::WorkerEngineSpecCacheRecord>>;
+
+    async fn record_model_license_acceptance(
+        &self,
+        model_source_key: &str,
+        license_id: &str,
+        accepted_by: &str,
+        now_ms: i64,
+    ) -> anyhow::Result<crate::worker::WorkerModelLicenseAcceptanceRecord>;
+    async fn get_model_license_acceptance(
+        &self,
+        model_source_key: &str,
+        license_id: &str,
+    ) -> anyhow::Result<Option<crate::worker::WorkerModelLicenseAcceptanceRecord>>;
+    async fn list_model_license_acceptances(
+        &self,
+        model_source_key: Option<&str>,
+    ) -> anyhow::Result<Vec<crate::worker::WorkerModelLicenseAcceptanceRecord>>;
+
+    async fn create_download_job(
+        &self,
+        input: crate::worker::CreateWorkerModelDownloadJob,
+        now_ms: i64,
+    ) -> anyhow::Result<crate::worker::WorkerModelDownloadJobRecord>;
+    async fn get_download_job(
+        &self,
+        job_id: &str,
+    ) -> anyhow::Result<Option<crate::worker::WorkerModelDownloadJobRecord>>;
+    async fn list_download_jobs(
+        &self,
+        worker_id: Option<&str>,
+        statuses: Option<&[crate::worker::WorkerDownloadJobStatus]>,
+    ) -> anyhow::Result<Vec<crate::worker::WorkerModelDownloadJobRecord>>;
+    async fn update_download_job_progress(
+        &self,
+        job_id: &str,
+        progress: crate::worker::UpdateDownloadJobProgress,
+        now_ms: i64,
+    ) -> anyhow::Result<Option<crate::worker::WorkerModelDownloadJobRecord>>;
+    async fn transition_download_job(
+        &self,
+        job_id: &str,
+        transition: crate::worker::TransitionDownloadJob,
+        now_ms: i64,
+    ) -> anyhow::Result<Option<crate::worker::WorkerModelDownloadJobRecord>>;
+
+    async fn sweep_expired_enrollment_tokens(
+        &self,
+        now_ms: i64,
+        inactive_cutoff_ms: i64,
+        limit: u64,
+    ) -> anyhow::Result<u64>;
+    async fn sweep_expired_transfer_grants(
+        &self,
+        now_ms: i64,
+        inactive_cutoff_ms: i64,
+        limit: u64,
+    ) -> anyhow::Result<crate::worker::TransferGrantSweepResult>;
+    async fn sweep_expired_worker_credentials(
+        &self,
+        now_ms: i64,
+        revoked_cutoff_ms: i64,
+        limit: u64,
+    ) -> anyhow::Result<u64>;
+    async fn sweep_terminal_download_jobs(
+        &self,
+        finished_before_ms: i64,
+        limit: u64,
+    ) -> anyhow::Result<u64>;
+}
+
+#[async_trait]
+pub trait AudioTranscriptDerivativeStore: Send + Sync {
+    async fn find_derivative(
+        &self,
+        principal: &str,
+        source_artifact_id: &str,
+        stt_route_id: &str,
+        params_hash: &str,
+    ) -> anyhow::Result<Option<crate::worker::AudioTranscriptDerivativeRecord>>;
+    async fn insert_ignore(
+        &self,
+        input: crate::worker::UpsertAudioTranscriptDerivative,
+    ) -> anyhow::Result<bool>;
+    async fn purge_principal(&self, principal: &str) -> anyhow::Result<u64>;
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_worker_storage_contract(
+    workers: Arc<dyn WorkerStore>,
+    artifact_id_for_download: Option<&str>,
+) -> anyhow::Result<()> {
+    use crate::error::{ResourceBlocker, ResourceInUseError};
+    use crate::worker::{
+        CreateManagedSidecarWorker, CreateWorker, CreateWorkerModelDownloadJob,
+        DownloadTransferSource, EngineSpecSourceKind, IssueTransferGrant, ReportedWorkerModel,
+        TransitionDownloadJob, UpdateDownloadJobProgress, UpdateWorker,
+        UpdateWorkerModelOperations, UpsertWorkerEngineSpecCache, WorkerDeleteGuard,
+        WorkerDownloadJobStage, WorkerDownloadJobStatus, WorkerListFilter,
+        WorkerModelSelectionPolicy, token_hash_for_raw,
+    };
+    use stravia_worker_contract::{
+        AcceleratorBackend, DeploymentMode, HardwareSnapshot, InstalledEngineRuntimeSnapshot,
+        ModelCapabilityMetadata, ModelInstallState, ModelPurposeKind, ModelSourceKind,
+        ModelSourceMetadata, NodePolicy, ProtocolVersion, RuntimeSnapshot, StorageSnapshot,
+        WorkerAdminState, WorkerEngineId,
+    };
+
+    // 1. Managed sidecar singleton idempotency + concurrency.
+    let (s1, s2) = tokio::join!(
+        workers.get_or_create_managed_sidecar(CreateManagedSidecarWorker::default()),
+        workers.get_or_create_managed_sidecar(CreateManagedSidecarWorker::default()),
+    );
+    let sidecar1 = s1?;
+    let sidecar2 = s2?;
+    assert_eq!(sidecar1.id, sidecar2.id);
+    assert_eq!(sidecar1.deployment_mode, DeploymentMode::ManagedSidecar);
+    assert!(
+        workers
+            .create_worker(CreateWorker {
+                deployment_mode: DeploymentMode::ManagedSidecar,
+                name: "Duplicate Sidecar".to_owned(),
+                notes: String::new(),
+                tags: Vec::new(),
+                admin_state: WorkerAdminState::Active,
+                node_policy: NodePolicy::default(),
+                cost_config_json: None,
+            })
+            .await
+            .is_err(),
+        "must reject creating a second managed_sidecar worker"
+    );
+
+    // 2. Remote worker CRUD, filter & snapshots.
+    let remote = workers
+        .create_worker(CreateWorker {
+            deployment_mode: DeploymentMode::Remote,
+            name: "GPU Worker A".to_owned(),
+            notes: "rack-1".to_owned(),
+            tags: vec!["gpu".to_owned(), "audio".to_owned()],
+            admin_state: WorkerAdminState::Pending,
+            node_policy: NodePolicy {
+                max_concurrent_tasks: Some(4),
+                ..Default::default()
+            },
+            cost_config_json: Some(serde_json::json!({ "hourly_usd": 1.25 })),
+        })
+        .await?;
+    assert_eq!(remote.admin_state, WorkerAdminState::Pending);
+    assert_eq!(remote.tags, vec!["gpu", "audio"]);
+
+    let pending_list = workers
+        .list_workers(WorkerListFilter {
+            admin_states: Some(vec![WorkerAdminState::Pending]),
+            deployment_mode: Some(DeploymentMode::Remote),
+        })
+        .await?;
+    assert_eq!(pending_list.len(), 1);
+    assert_eq!(pending_list[0].id, remote.id);
+
+    let updated = workers
+        .update_worker(
+            &remote.id,
+            UpdateWorker {
+                name: Some("GPU Worker Alpha".to_owned()),
+                notes: Some("rack-2".to_owned()),
+                tags: Some(vec!["gpu".to_owned()]),
+                ..Default::default()
+            },
+        )
+        .await?
+        .expect("worker exists");
+    assert_eq!(updated.name, "GPU Worker Alpha");
+    assert_eq!(updated.notes, "rack-2");
+
+    let hw = HardwareSnapshot {
+        os: "linux".to_owned(),
+        arch: "x86_64".to_owned(),
+        hostname: Some("worker-a".to_owned()),
+        cpu_model: "EPYC".to_owned(),
+        cpu_cores: 16,
+        total_memory_bytes: 64 * 1024 * 1024 * 1024,
+        available_memory_bytes: 48 * 1024 * 1024 * 1024,
+        gpu_devices: Vec::new(),
+        storage: StorageSnapshot {
+            runtime_root_total_bytes: 500 * 1024 * 1024 * 1024,
+            runtime_root_available_bytes: 250 * 1024 * 1024 * 1024,
+            state_dir_available_bytes: None,
+        },
+    };
+    let rt = RuntimeSnapshot {
+        worker_software_version: "1.0.0".to_owned(),
+        protocol_version: ProtocolVersion::CURRENT,
+        supported_features: vec!["audio_transcription".to_owned()],
+        installed_components: Vec::new(),
+        installed_engines: vec![InstalledEngineRuntimeSnapshot {
+            engine_id: WorkerEngineId::new("llama.cpp"),
+            version: "b5000".to_owned(),
+            variant: "cpu".to_owned(),
+            abi_version: Some("1".to_owned()),
+            source_sha256: None,
+            supported_backends: vec![AcceleratorBackend::Cpu],
+            disk_bytes: Some(100_000_000),
+        }],
+    };
+    assert!(
+        workers
+            .update_worker_snapshots(&remote.id, Some(&hw), Some(&rt), Some(1_000_000))
+            .await?
+    );
+    let fetched = workers.get_worker(&remote.id).await?.expect("worker");
+    assert_eq!(fetched.hardware_snapshot.as_ref(), Some(&hw));
+    assert_eq!(fetched.runtime_snapshot.as_ref(), Some(&rt));
+    assert_eq!(fetched.last_seen_at, Some(1_000_000));
+
+    // 3. Enrollment token issuance, revocation, and atomic concurrent replay prevention.
+    let revoked_token = workers
+        .issue_enrollment_token(&remote.id, 60_000, 1_000_000)
+        .await?;
+    assert!(
+        workers
+            .revoke_enrollment_token(&revoked_token.record.token_hash, 1_000_500)
+            .await?
+    );
+    assert!(
+        workers
+            .consume_enrollment_token(revoked_token.token.expose_secret(), 1_001_000)
+            .await?
+            .is_none(),
+        "revoked enrollment token must not be consumable"
+    );
+
+    let live_token = workers
+        .issue_enrollment_token(&remote.id, 60_000, 1_001_000)
+        .await?;
+    let listed_tokens = workers.list_enrollment_tokens(&remote.id).await?;
+    assert!(
+        listed_tokens
+            .iter()
+            .any(|t| t.token_hash == live_token.record.token_hash)
+    );
+    assert_ne!(
+        live_token.record.token_hash,
+        live_token.token.expose_secret()
+    );
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let store = Arc::clone(&workers);
+        let raw = live_token.token.expose_secret().to_owned();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            store.consume_enrollment_token(&raw, 1_002_000).await
+        }));
+    }
+    let mut wins = Vec::new();
+    for handle in handles {
+        if let Some(win) = handle.await?? {
+            wins.push(win);
+        }
+    }
+    assert_eq!(wins.len(), 1, "concurrent replay must admit exactly once");
+    let enrolled = wins.into_iter().next().unwrap();
+    assert_eq!(enrolled.worker.admin_state, WorkerAdminState::Active);
+
+    // Disabled workers reject enrollment token consumption without consuming the token.
+    let disabled_worker = workers
+        .create_worker(CreateWorker {
+            deployment_mode: DeploymentMode::Remote,
+            name: "Disabled Worker".to_owned(),
+            notes: String::new(),
+            tags: Vec::new(),
+            admin_state: WorkerAdminState::Disabled,
+            node_policy: NodePolicy::default(),
+            cost_config_json: None,
+        })
+        .await?;
+    let disabled_token = workers
+        .issue_enrollment_token(&disabled_worker.id, 60_000, 1_002_000)
+        .await?;
+    assert!(
+        workers
+            .consume_enrollment_token(disabled_token.token.expose_secret(), 1_002_500)
+            .await
+            .is_err()
+    );
+    // Token remains unconsumed when worker is re-enabled.
+    workers
+        .update_worker(
+            &disabled_worker.id,
+            UpdateWorker {
+                admin_state: Some(WorkerAdminState::Pending),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(
+        workers
+            .consume_enrollment_token(disabled_token.token.expose_secret(), 1_003_000)
+            .await?
+            .is_some()
+    );
+
+    // 4. Credential verification + 5-minute dual-key rotation + confirmation + revocation.
+    let cred1 = enrolled.credential;
+    let verified1 = workers
+        .verify_worker_credential(cred1.credential.expose_secret(), 1_005_000, true)
+        .await?
+        .expect("initial credential verifies");
+    assert_eq!(verified1.worker.id, remote.id);
+    assert_eq!(verified1.credential.last_used_at, Some(1_005_000));
+    assert!(
+        workers
+            .verify_worker_credential("swk_invalid.wrong", 1_005_000, false)
+            .await?
+            .is_none()
+    );
+    assert!(
+        workers
+            .verify_worker_credential(
+                &format!("swk_{}.wrong-secret", cred1.record.key_id),
+                1_005_000,
+                false
+            )
+            .await?
+            .is_none()
+    );
+
+    let grace_ms = 300_000;
+    let cred2 = workers
+        .rotate_worker_credential(&remote.id, grace_ms, 1_010_000)
+        .await?;
+    assert_ne!(cred2.record.key_id, cred1.record.key_id);
+    // Both old retiring key (within grace window) and new active key verify.
+    assert!(
+        workers
+            .verify_worker_credential(cred1.credential.expose_secret(), 1_309_999, false)
+            .await?
+            .is_some()
+    );
+    assert!(
+        workers
+            .verify_worker_credential(cred2.credential.expose_secret(), 1_309_999, false)
+            .await?
+            .is_some()
+    );
+    // Past grace expiry, retiring key stops verifying.
+    assert!(
+        workers
+            .verify_worker_credential(cred1.credential.expose_secret(), 1_310_000, false)
+            .await?
+            .is_none()
+    );
+
+    // Rotate again + explicit confirmation revokes retiring key immediately.
+    let cred3 = workers
+        .rotate_worker_credential(&remote.id, grace_ms, 1_020_000)
+        .await?;
+    assert!(
+        workers
+            .confirm_worker_credential_rotation(&remote.id, &cred3.record.key_id)
+            .await?
+    );
+    assert!(
+        workers
+            .verify_worker_credential(cred2.credential.expose_secret(), 1_020_100, false)
+            .await?
+            .is_none()
+    );
+    assert!(
+        workers
+            .verify_worker_credential(cred3.credential.expose_secret(), 1_020_100, false)
+            .await?
+            .is_some()
+    );
+
+    // Re-enrolling a Revoked worker transitions back to Active and revokes old credentials.
+    workers
+        .update_worker(
+            &remote.id,
+            UpdateWorker {
+                admin_state: Some(WorkerAdminState::Revoked),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let rebind_token = workers
+        .issue_enrollment_token(&remote.id, 60_000, 1_030_000)
+        .await?;
+    let rebound = workers
+        .consume_enrollment_token(rebind_token.token.expose_secret(), 1_031_000)
+        .await?
+        .expect("rebind succeeds for revoked worker");
+    assert_eq!(rebound.worker.admin_state, WorkerAdminState::Active);
+    assert!(
+        workers
+            .verify_worker_credential(cred3.credential.expose_secret(), 1_031_100, false)
+            .await?
+            .is_none(),
+        "prior credentials must be revoked when rebinding a worker"
+    );
+
+    assert_eq!(workers.revoke_all_worker_credentials(&remote.id).await?, 1);
+    assert!(
+        workers
+            .verify_worker_credential(
+                rebound.credential.credential.expose_secret(),
+                1_032_000,
+                false
+            )
+            .await?
+            .is_none()
+    );
+
+    // 5. Worker models sync + uninstall drift + operational overrides preservation.
+    let model_a = ReportedWorkerModel {
+        engine_id: "llama.cpp".to_owned(),
+        model_id: "qwen3-8b".to_owned(),
+        install_state: ModelInstallState::Ready,
+        capabilities: ModelCapabilityMetadata {
+            supported_purposes: vec![ModelPurposeKind::AudioSpeech],
+            supports_streaming: true,
+            ..Default::default()
+        },
+        source: Some(ModelSourceMetadata {
+            source_kind: ModelSourceKind::HuggingFace,
+            source_repo: Some("Qwen/Qwen3-8B-GGUF".to_owned()),
+            source_revision: None,
+            license_id: None,
+            license_class: None,
+            gated: false,
+            manifest_digest: None,
+        }),
+        disk_bytes: 5_000_000_000,
+        last_reported_at: 1_040_000,
+    };
+    let model_b = ReportedWorkerModel {
+        engine_id: "whisper.cpp".to_owned(),
+        model_id: "large-v3".to_owned(),
+        install_state: ModelInstallState::Ready,
+        capabilities: ModelCapabilityMetadata {
+            supported_purposes: vec![ModelPurposeKind::AudioTranscription],
+            supports_timestamps: true,
+            ..Default::default()
+        },
+        source: None,
+        disk_bytes: 3_000_000_000,
+        last_reported_at: 1_040_000,
+    };
+    let synced = workers
+        .sync_worker_models(&remote.id, &[model_a.clone(), model_b.clone()], 1_040_000)
+        .await?;
+    assert_eq!(synced.len(), 2);
+
+    let patched_model = workers
+        .update_worker_model_operations(
+            &remote.id,
+            "llama.cpp",
+            "qwen3-8b",
+            UpdateWorkerModelOperations {
+                selection_policy: Some(WorkerModelSelectionPolicy::ForceDisabled),
+                display_name: Some(Some("Qwen3 Local".to_owned())),
+                defaults_json: Some(serde_json::json!({ "temperature": 0.2 })),
+                cost_config_json: Some(Some(serde_json::json!({ "per_million_tokens": 0.0 }))),
+            },
+            1_041_000,
+        )
+        .await?
+        .expect("model exists");
+    assert_eq!(
+        patched_model.selection_policy,
+        WorkerModelSelectionPolicy::ForceDisabled
+    );
+    assert_eq!(patched_model.display_name.as_deref(), Some("Qwen3 Local"));
+
+    // Uninstall drift: omit `qwen3-8b` from next sync -> marked unavailable while overrides remain.
+    let drifted = workers
+        .sync_worker_models(&remote.id, &[model_b], 1_042_000)
+        .await?;
+    let drifted_a = drifted
+        .iter()
+        .find(|m| m.model_id == "qwen3-8b")
+        .expect("unavailable model retained");
+    assert_eq!(drifted_a.install_state, ModelInstallState::Unavailable);
+    assert_eq!(
+        drifted_a.selection_policy,
+        WorkerModelSelectionPolicy::ForceDisabled
+    );
+    assert_eq!(drifted_a.display_name.as_deref(), Some("Qwen3 Local"));
+    assert_eq!(
+        drifted_a.defaults_json,
+        serde_json::json!({ "temperature": 0.2 })
+    );
+
+    // 6. Transfer grants: download/upload issuance, atomic consumption, and task revocation.
+    let eph_grant = workers
+        .issue_transfer_grant(
+            IssueTransferGrant::Download {
+                worker_id: remote.id.clone(),
+                task_id: "task-1".to_owned(),
+                principal: Some("user-1".to_owned()),
+                source: DownloadTransferSource::EphemeralFile {
+                    ephemeral_key: "eph-file-1.wav".to_owned(),
+                },
+                ttl_ms: 60_000,
+            },
+            1_050_000,
+        )
+        .await?;
+    assert_eq!(
+        eph_grant.record.token_hash,
+        token_hash_for_raw(eph_grant.token.expose_secret())
+    );
+    assert!(
+        workers
+            .mark_download_transfer_grant_consumed(
+                &eph_grant.record.token_hash,
+                &remote.id,
+                1_051_000
+            )
+            .await?
+            .is_some()
+    );
+    assert!(
+        workers
+            .mark_download_transfer_grant_consumed(
+                &eph_grant.record.token_hash,
+                &remote.id,
+                1_052_000
+            )
+            .await?
+            .is_none(),
+        "download transfer grant can only be consumed once"
+    );
+
+    if let Some(artifact_id) = artifact_id_for_download {
+        let art_grant = workers
+            .issue_transfer_grant(
+                IssueTransferGrant::Download {
+                    worker_id: remote.id.clone(),
+                    task_id: "task-art".to_owned(),
+                    principal: Some("user-1".to_owned()),
+                    source: DownloadTransferSource::Artifact {
+                        artifact_id: artifact_id.to_owned(),
+                    },
+                    ttl_ms: 60_000,
+                },
+                1_050_000,
+            )
+            .await?;
+        assert!(
+            workers
+                .get_transfer_grant_by_token(art_grant.token.expose_secret())
+                .await?
+                .is_some()
+        );
+    }
+
+    let upload_grant = workers
+        .issue_transfer_grant(
+            IssueTransferGrant::Upload {
+                worker_id: remote.id.clone(),
+                task_id: "task-2".to_owned(),
+                principal: "user-1".to_owned(),
+                max_bytes: 1024 * 1024,
+                allowed_mime_prefixes: vec!["audio/".to_owned()],
+                ttl_ms: 60_000,
+            },
+            1_050_000,
+        )
+        .await?;
+    let consumed_upload = workers
+        .consume_upload_transfer_grant(
+            &upload_grant.record.token_hash,
+            &remote.id,
+            "rcpt-123",
+            None,
+            1_053_000,
+        )
+        .await?
+        .expect("upload grant consumed");
+    assert_eq!(consumed_upload.upload_receipt.as_deref(), Some("rcpt-123"));
+
+    let revoked_grant = workers
+        .issue_transfer_grant(
+            IssueTransferGrant::Download {
+                worker_id: remote.id.clone(),
+                task_id: "task-cancel".to_owned(),
+                principal: None,
+                source: DownloadTransferSource::EphemeralFile {
+                    ephemeral_key: "eph-cancel.bin".to_owned(),
+                },
+                ttl_ms: 60_000,
+            },
+            1_050_000,
+        )
+        .await?;
+    let revoked_res = workers
+        .revoke_transfer_grants_for_task(&remote.id, "task-cancel")
+        .await?;
+    assert_eq!(revoked_res.deleted_count, 1);
+    assert_eq!(revoked_res.ephemeral_keys, vec!["eph-cancel.bin"]);
+    assert_eq!(
+        workers
+            .get_transfer_grant_by_hash(&revoked_grant.record.token_hash)
+            .await?
+            .unwrap()
+            .status,
+        crate::worker::TransferGrantStatus::Revoked
+    );
+
+    // 7. Engine spec caches & license acceptances.
+    workers
+        .upsert_engine_spec_cache(UpsertWorkerEngineSpecCache {
+            engine_id: "llama.cpp".to_owned(),
+            engine_tag: "b5000".to_owned(),
+            specs_json: serde_json::json!([{ "id": "qwen3-8b" }]),
+            licenses_json: serde_json::json!({ "apache-2.0": { "name": "Apache 2.0" } }),
+            etag: Some("W/\"123\"".to_owned()),
+            source_kind: EngineSpecSourceKind::GithubUpstream,
+            fetched_at: 1_060_000,
+        })
+        .await?;
+    let latest_spec = workers
+        .get_latest_engine_spec_cache("llama.cpp")
+        .await?
+        .expect("latest spec cache");
+    assert_eq!(latest_spec.engine_tag, "b5000");
+
+    let acceptance = workers
+        .record_model_license_acceptance("hf:Qwen/Qwen3-8B", "apache-2.0", "admin", 1_065_000)
+        .await?;
+    assert_eq!(acceptance.accepted_by, "admin");
+    assert!(
+        workers
+            .get_model_license_acceptance("hf:Qwen/Qwen3-8B", "apache-2.0")
+            .await?
+            .is_some()
+    );
+    assert_eq!(
+        workers
+            .list_model_license_acceptances(Some("hf:Qwen/Qwen3-8B"))
+            .await?
+            .len(),
+        1
+    );
+
+    // 8. Model download jobs: secret redaction rejection, active uniqueness, transitions, progress.
+    assert!(
+        workers
+            .create_download_job(
+                CreateWorkerModelDownloadJob {
+                    worker_id: remote.id.clone(),
+                    engine_id: "llama.cpp".to_owned(),
+                    worker_model_id: "secret-check".to_owned(),
+                    request_spec_json: serde_json::json!({ "hf_token": "hf_secret" }),
+                    total_bytes: 100,
+                    selected_mirror: None,
+                },
+                1_070_000
+            )
+            .await
+            .is_err(),
+        "download job must refuse persisting secrets inside request_spec_json"
+    );
+
+    let job = workers
+        .create_download_job(
+            CreateWorkerModelDownloadJob {
+                worker_id: remote.id.clone(),
+                engine_id: "llama.cpp".to_owned(),
+                worker_model_id: "qwen3-8b".to_owned(),
+                request_spec_json: serde_json::json!({ "repo": "Qwen/Qwen3-8B-GGUF" }),
+                total_bytes: 1000,
+                selected_mirror: None,
+            },
+            1_070_000,
+        )
+        .await?;
+    assert!(
+        workers
+            .create_download_job(
+                CreateWorkerModelDownloadJob {
+                    worker_id: remote.id.clone(),
+                    engine_id: "llama.cpp".to_owned(),
+                    worker_model_id: "qwen3-8b".to_owned(),
+                    request_spec_json: serde_json::json!({ "repo": "Qwen/Qwen3-8B-GGUF" }),
+                    total_bytes: 1000,
+                    selected_mirror: None,
+                },
+                1_070_100
+            )
+            .await
+            .is_err(),
+        "duplicate active download job for same model must be rejected"
+    );
+    let running = workers
+        .transition_download_job(
+            &job.id,
+            TransitionDownloadJob {
+                expected_statuses: vec![WorkerDownloadJobStatus::Queued],
+                next_status: WorkerDownloadJobStatus::Running,
+                stage: Some(Some(WorkerDownloadJobStage::Downloading)),
+                downloaded_bytes: None,
+                total_bytes: None,
+                selected_mirror: Some(Some("https://hf-mirror.com".to_owned())),
+                increment_retry_count: false,
+                error_code: None,
+                error_message: None,
+            },
+            1_071_000,
+        )
+        .await?
+        .expect("running job");
+    assert_eq!(running.status, WorkerDownloadJobStatus::Running);
+    let progressed = workers
+        .update_download_job_progress(
+            &job.id,
+            UpdateDownloadJobProgress {
+                stage: Some(WorkerDownloadJobStage::Downloading),
+                downloaded_bytes: 500,
+                total_bytes: Some(1000),
+                selected_mirror: None,
+            },
+            1_072_000,
+        )
+        .await?
+        .expect("progressed");
+    assert_eq!(progressed.downloaded_bytes, 500);
+
+    let failed = workers
+        .transition_download_job(
+            &job.id,
+            TransitionDownloadJob {
+                expected_statuses: vec![WorkerDownloadJobStatus::Running],
+                next_status: WorkerDownloadJobStatus::Failed,
+                stage: None,
+                downloaded_bytes: None,
+                total_bytes: None,
+                selected_mirror: None,
+                increment_retry_count: false,
+                error_code: Some(Some("network".to_owned())),
+                error_message: Some(Some("timeout".to_owned())),
+            },
+            1_073_000,
+        )
+        .await?
+        .unwrap();
+    assert_eq!(failed.finished_at, Some(1_073_000));
+
+    let retried = workers
+        .transition_download_job(
+            &job.id,
+            TransitionDownloadJob {
+                expected_statuses: vec![WorkerDownloadJobStatus::Failed],
+                next_status: WorkerDownloadJobStatus::Queued,
+                stage: Some(Some(WorkerDownloadJobStage::Preflight)),
+                downloaded_bytes: None,
+                total_bytes: None,
+                selected_mirror: None,
+                increment_retry_count: true,
+                error_code: Some(None),
+                error_message: Some(None),
+            },
+            1_074_000,
+        )
+        .await?
+        .unwrap();
+    assert_eq!(retried.retry_count, 1);
+    assert_eq!(retried.finished_at, None);
+
+    let retried_running = workers
+        .transition_download_job(
+            &job.id,
+            TransitionDownloadJob {
+                expected_statuses: vec![WorkerDownloadJobStatus::Queued],
+                next_status: WorkerDownloadJobStatus::Running,
+                stage: Some(Some(WorkerDownloadJobStage::Downloading)),
+                downloaded_bytes: None,
+                total_bytes: None,
+                selected_mirror: None,
+                increment_retry_count: false,
+                error_code: None,
+                error_message: None,
+            },
+            1_074_500,
+        )
+        .await?
+        .unwrap();
+    assert_eq!(retried_running.status, WorkerDownloadJobStatus::Running);
+
+    let completed = workers
+        .transition_download_job(
+            &job.id,
+            TransitionDownloadJob {
+                expected_statuses: vec![WorkerDownloadJobStatus::Running],
+                next_status: WorkerDownloadJobStatus::Completed,
+                stage: Some(Some(WorkerDownloadJobStage::Committing)),
+                downloaded_bytes: Some(1000),
+                total_bytes: None,
+                selected_mirror: None,
+                increment_retry_count: false,
+                error_code: None,
+                error_message: None,
+            },
+            1_075_000,
+        )
+        .await?
+        .unwrap();
+    assert_eq!(completed.finished_at, Some(1_075_000));
+    assert!(
+        workers
+            .transition_download_job(
+                &job.id,
+                TransitionDownloadJob {
+                    expected_statuses: vec![WorkerDownloadJobStatus::Completed],
+                    next_status: WorkerDownloadJobStatus::Running,
+                    stage: None,
+                    downloaded_bytes: None,
+                    total_bytes: None,
+                    selected_mirror: None,
+                    increment_retry_count: false,
+                    error_code: None,
+                    error_message: None,
+                },
+                1_076_000,
+            )
+            .await
+            .is_err(),
+        "terminal completed job cannot transition back to running"
+    );
+
+    // 9. Bounded sweeps (LIMIT + ephemeral_keys + retention).
+    let swept_tokens = workers
+        .sweep_expired_enrollment_tokens(2_000_000, 1_900_000, 1)
+        .await?;
+    assert_eq!(swept_tokens, 1);
+    assert!(
+        workers
+            .sweep_expired_enrollment_tokens(2_000_000, 1_900_000, 100)
+            .await?
+            >= 1
+    );
+    let swept_grants = workers
+        .sweep_expired_transfer_grants(2_000_000, 1_900_000, 100)
+        .await?;
+    assert!(swept_grants.deleted_count >= 3);
+    assert!(
+        swept_grants
+            .ephemeral_keys
+            .contains(&"eph-file-1.wav".to_owned())
+    );
+    assert!(
+        swept_grants
+            .ephemeral_keys
+            .contains(&"eph-cancel.bin".to_owned())
+    );
+    assert!(
+        workers
+            .sweep_expired_worker_credentials(2_000_000, 1_900_000, 100)
+            .await?
+            >= 1
+    );
+    assert_eq!(
+        workers.sweep_terminal_download_jobs(2_000_000, 100).await?,
+        1
+    );
+
+    // 10. Delete guard blocker propagation + cascade delete.
+    struct BlockingGuard;
+    #[async_trait]
+    impl WorkerDeleteGuard for BlockingGuard {
+        async fn check_delete(&self, worker_id: &str) -> anyhow::Result<Vec<ResourceBlocker>> {
+            Ok(vec![ResourceBlocker {
+                kind: "extension_session".to_owned(),
+                id: format!("ext-{worker_id}"),
+                label: "Active Extension Session".to_owned(),
+                detail: Some("busy".to_owned()),
+            }])
+        }
+    }
+
+    let err = workers
+        .delete_worker(&remote.id, &BlockingGuard)
+        .await
+        .expect_err("guard blocker must prevent deletion");
+    let in_use = err
+        .downcast_ref::<ResourceInUseError>()
+        .expect("must return ResourceInUseError");
+    assert_eq!(in_use.blockers.len(), 1);
+    assert_eq!(in_use.blockers[0].kind, "extension_session");
+
+    assert!(
+        workers
+            .delete_worker(&remote.id, &crate::worker::NoopWorkerDeleteGuard)
+            .await?
+    );
+    assert!(
+        !workers
+            .delete_worker(&remote.id, &crate::worker::NoopWorkerDeleteGuard)
+            .await?
+    );
+    assert!(workers.get_worker(&remote.id).await?.is_none());
+
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_audio_transcript_derivative_storage_contract(
+    store: &dyn AudioTranscriptDerivativeStore,
+    source_artifact_id: &str,
+    derivative_artifact_id: &str,
+    second_derivative_artifact_id: &str,
+) -> anyhow::Result<()> {
+    use crate::worker::UpsertAudioTranscriptDerivative;
+
+    assert!(
+        store
+            .insert_ignore(UpsertAudioTranscriptDerivative {
+                source_artifact_id: source_artifact_id.to_owned(),
+                stt_route_id: "whisper-route".to_owned(),
+                params_hash: "params-abc".to_owned(),
+                principal: "principal-a".to_owned(),
+                derivative_artifact_id: derivative_artifact_id.to_owned(),
+                audio_duration_ms: Some(12_345),
+                created_at: 1_000_000,
+            })
+            .await?
+    );
+    assert!(
+        !store
+            .insert_ignore(UpsertAudioTranscriptDerivative {
+                source_artifact_id: source_artifact_id.to_owned(),
+                stt_route_id: "whisper-route".to_owned(),
+                params_hash: "params-abc".to_owned(),
+                principal: "principal-a".to_owned(),
+                derivative_artifact_id: second_derivative_artifact_id.to_owned(),
+                audio_duration_ms: Some(99_999),
+                created_at: 2_000_000,
+            })
+            .await?,
+        "insert_ignore must preserve existing transcript derivative on key conflict"
+    );
+
+    let found_a = store
+        .find_derivative(
+            "principal-a",
+            source_artifact_id,
+            "whisper-route",
+            "params-abc",
+        )
+        .await?
+        .expect("derivative visible to owning principal");
+    assert_eq!(found_a.derivative_artifact_id, derivative_artifact_id);
+    assert_eq!(found_a.audio_duration_ms, Some(12_345));
+
+    assert!(
+        store
+            .find_derivative(
+                "principal-b",
+                source_artifact_id,
+                "whisper-route",
+                "params-abc"
+            )
+            .await?
+            .is_none(),
+        "transcript derivative lookup must be isolated by principal"
+    );
+
+    assert_eq!(store.purge_principal("principal-b").await?, 0);
+    assert_eq!(store.purge_principal("principal-a").await?, 1);
+    assert!(
+        store
+            .find_derivative(
+                "principal-a",
+                source_artifact_id,
+                "whisper-route",
+                "params-abc"
+            )
+            .await?
+            .is_none()
+    );
+
+    Ok(())
+}
+
 pub trait Storage: Send + Sync {
     fn prompt_admissions(&self) -> Arc<dyn PromptAdmissionStore>;
     fn vendor_plugins(&self) -> &crate::plugin::PluginStore;
@@ -929,6 +2079,8 @@ pub trait Storage: Send + Sync {
     fn routes(&self) -> &dyn RouteStore;
     fn provider_models(&self) -> &dyn ProviderModelStore;
     fn settings(&self) -> &dyn SettingsStore;
+    fn workers(&self) -> &dyn WorkerStore;
+    fn audio_transcript_derivatives(&self) -> &dyn AudioTranscriptDerivativeStore;
     fn money(&self) -> &dyn MoneyStore {
         &UNSUPPORTED_MONEY
     }

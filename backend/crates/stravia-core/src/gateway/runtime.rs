@@ -447,6 +447,8 @@ impl Gateway {
             None,
         );
         let client_installation_id = load_client_installation_id(storage.settings()).await?;
+        let instance_id =
+            crate::worker::load_instance_id(storage.settings(), &client_installation_id).await?;
         let storage = if storage_kind == RuntimeStorageKind::Postgres {
             storage
         } else {
@@ -702,11 +704,13 @@ impl Gateway {
         }
         let catalog_base_url = config.catalog_base_url.clone();
         let custom_currency = storage.money().custom_currency().await?;
+        let ephemeral_transfer_root = paths.artifacts().join("worker-ephemeral");
         let mut gw = Self {
             config,
             storage,
             storage_kind,
             client_installation_id,
+            instance_id,
             runtime_cache: runtime_cache.clone(),
             http_client,
             vendor_transport: Arc::clone(&vendor_transport),
@@ -767,6 +771,24 @@ impl Gateway {
             oauth_refresh: Arc::new(crate::admin::OAuthRefreshRuntime::default()),
             principal_admission: Arc::new(admission::PrincipalAdmission::new()),
             rpm_admission,
+            worker_delete_guard: Arc::new(parking_lot::RwLock::new(Arc::new(
+                crate::worker::NoopWorkerDeleteGuard,
+            ))),
+            maintenance_sweep_hook: Arc::new(parking_lot::RwLock::new(Arc::new(
+                crate::worker::NoopMaintenanceSweepHook,
+            ))),
+            worker_entitlement_provider: Arc::new(parking_lot::RwLock::new(Arc::new(
+                crate::worker::CeWorkerEntitlementProvider,
+            ))),
+            worker_admission_policy: Arc::new(parking_lot::RwLock::new(Arc::new(
+                crate::worker::CeSingleWorkerAdmissionPolicy,
+            ))),
+            worker_extension_registry: Arc::new(parking_lot::RwLock::new(
+                crate::worker::WorkerExtensionRegistry::default(),
+            )),
+            orphan_ephemeral_cleaner: Arc::new(parking_lot::RwLock::new(Arc::new(
+                crate::worker::LocalEphemeralTransferCleaner::new(ephemeral_transfer_root),
+            ))),
             lifecycle_owner: true,
         };
         crate::startup_progress::report(
@@ -803,6 +825,22 @@ impl Gateway {
         }
         if let Some(provider) = ext.mcp_catalog_provider.take() {
             gw.mcp_catalog_provider = provider;
+        }
+        if let Some(guard) = ext.worker_delete_guard.take() {
+            *gw.worker_delete_guard.write() = guard;
+        }
+        if let Some(hook) = ext.maintenance_sweep_hook.take() {
+            *gw.maintenance_sweep_hook.write() = hook;
+        }
+        if let Some(provider) = ext.worker_entitlement_provider.take() {
+            *gw.worker_entitlement_provider.write() = provider;
+        }
+        if let Some(policy) = ext.worker_admission_policy.take() {
+            *gw.worker_admission_policy.write() = policy;
+        }
+        if !ext.worker_extension_handlers.is_empty() {
+            *gw.worker_extension_registry.write() =
+                crate::worker::WorkerExtensionRegistry::new(ext.worker_extension_handlers)?;
         }
         configure_gateway_extensions(
             &mut gw,
@@ -1030,8 +1068,32 @@ impl Gateway {
         }
 
         {
+            let gw_short_sweep = gw.background_clone();
+            let cancellation = gw.lifecycle.cancellation.clone();
+            gw.lifecycle.spawn(async move {
+                let mut interval = tokio::time::interval(WORKER_SHORT_LIVED_SWEEP_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = cancellation.cancelled() => return,
+                        _ = interval.tick() => {}
+                    }
+                    let now = chrono::Utc::now().timestamp_millis();
+                    let sweep = tokio::select! {
+                        _ = cancellation.cancelled() => return,
+                        result = gw_short_sweep.run_short_lived_worker_sweep_at(now) => result,
+                    };
+                    if let Err(error) = sweep {
+                        tracing::warn!(error = ?error, "short-lived worker ttl sweep failed");
+                    }
+                }
+            });
+        }
+
+        {
             let maintenance = gw.history_maintenance();
             let artifact_store = gw.artifact_store.clone();
+            let gw_retention_sweep = gw.background_clone();
             let cancellation = gw.lifecycle.cancellation.clone();
             let (sweep_sender, sweep_receiver) = tokio::sync::mpsc::channel(1);
             gw.lifecycle.spawn(
@@ -1072,6 +1134,14 @@ impl Gateway {
                         if let Err(error) = artifact_result {
                             tracing::warn!(error = ?error, "artifact ttl cleanup failed");
                         }
+                    }
+
+                    let worker_retention = tokio::select! {
+                        _ = cancellation.cancelled() => return,
+                        result = gw_retention_sweep.run_retention_worker_sweep_at(now) => result,
+                    };
+                    if let Err(error) = worker_retention {
+                        tracing::warn!(error = ?error, "worker retention sweep failed");
                     }
                 }
             });

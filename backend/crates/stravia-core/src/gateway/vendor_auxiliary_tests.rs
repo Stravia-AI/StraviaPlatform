@@ -1660,6 +1660,12 @@ impl crate::storage::Storage for PeerRefreshObservedStorage {
     fn settings(&self) -> &dyn crate::storage::SettingsStore {
         self.inner.settings()
     }
+    fn workers(&self) -> &dyn crate::storage::WorkerStore {
+        self.inner.workers()
+    }
+    fn audio_transcript_derivatives(&self) -> &dyn crate::storage::AudioTranscriptDerivativeStore {
+        self.inner.audio_transcript_derivatives()
+    }
     fn money(&self) -> &dyn crate::storage::traits::MoneyStore {
         self.inner.money()
     }

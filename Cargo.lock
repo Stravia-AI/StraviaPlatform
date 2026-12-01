@@ -8022,6 +8022,7 @@ dependencies = [
  "stravia-web-access",
  "stravia-web-access-contract",
  "stravia-web-search",
+ "stravia-worker-contract",
  "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
