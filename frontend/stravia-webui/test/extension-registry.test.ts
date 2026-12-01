@@ -1,6 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 import type { Component } from 'svelte'
-import { ensureBuildExtensionsRegistered, WebUiExtensionRegistry } from '#lib/extensions/index.js'
+import {
+  ensureBuildExtensionsRegistered,
+  WEB_SEARCH_FETCH_EXTENSIONS_SLOT,
+  WebUiExtensionRegistry,
+} from '#lib/extensions/index.js'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const dummyComponent = (() => null) as unknown as Component<any>
@@ -170,5 +174,29 @@ describe('WebUiExtensionRegistry', () => {
 
     // Unknown path returns null
     expect(registry.matchRoute(['audit_log'], '/reports/unknown/path')).toBeNull()
+  })
+
+  test('supports web-search:fetch-extensions slot contract without registering anything in CE', () => {
+    const registry = ensureBuildExtensionsRegistered()
+    expect(WEB_SEARCH_FETCH_EXTENSIONS_SLOT).toBe('web-search:fetch-extensions')
+    expect(registry.activeSlots(['web_fetch_ext'], WEB_SEARCH_FETCH_EXTENSIONS_SLOT)).toEqual([])
+
+    const custom = new WebUiExtensionRegistry()
+    custom.register({
+      id: 'ext-fetch',
+      slots: [
+        {
+          id: 'fetch-ext-panel',
+          slot: WEB_SEARCH_FETCH_EXTENSIONS_SLOT,
+          capability: 'web_fetch_ext',
+          component: () => Promise.resolve({ default: dummyComponent }),
+          order: 10,
+        },
+      ],
+    })
+    expect(custom.activeSlots([], WEB_SEARCH_FETCH_EXTENSIONS_SLOT)).toEqual([])
+    expect(custom.activeSlots(['web_fetch_ext'], WEB_SEARCH_FETCH_EXTENSIONS_SLOT).map((s) => s.id)).toEqual([
+      'fetch-ext-panel',
+    ])
   })
 })

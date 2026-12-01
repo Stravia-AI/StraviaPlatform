@@ -630,6 +630,7 @@ async fn bundle_detached_activity_outlives_child_delivery_at_ticket_watermark() 
         status: "completed".into(),
         duration_ms: 1,
         content: None,
+        diagnostics: None,
     });
     let finished = ticket(&observation).await?;
     let (old_manifest, old) = download(&observation, &active).await?;

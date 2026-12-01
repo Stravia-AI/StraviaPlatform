@@ -15,6 +15,19 @@ fn search_failure_message(code: WebAccessErrorCode) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FetchProviderExecutionDiagnostics {
+    pub web_provider_id: Option<String>,
+    pub worker_id: Option<String>,
+    pub attempts: u32,
+    pub transferred_bytes: u64,
+}
+
+pub(crate) struct FetchExecutionReport {
+    pub response: FetchResponse,
+    pub diagnostics: FetchProviderExecutionDiagnostics,
+}
+
 #[derive(Clone)]
 pub(super) struct WebAccessEngine {
     search_providers: Vec<Arc<dyn WebProviderAdapter>>,
@@ -59,6 +72,7 @@ impl WebAccessEngine {
                 Ok(Ok(AdapterSuccess {
                     result: mut response,
                     native_usage,
+                    ..
                 })) => {
                     apply_domain_filters(&request, &mut response);
                     tracing::info!(
@@ -115,7 +129,7 @@ impl WebAccessEngine {
     pub(super) async fn fetch(
         &self,
         request: FetchRequest,
-    ) -> Result<FetchResponse, WebAccessError> {
+    ) -> Result<FetchExecutionReport, WebAccessError> {
         let deadline = tokio::time::Instant::now() + self.deadline;
         let request = tokio::time::timeout_at(deadline, validate_fetch_request(request))
             .await
@@ -137,6 +151,7 @@ impl WebAccessEngine {
             .min(MAX_FETCH_TOTAL_CHARACTERS.max(request.max_characters) / request.urls.len());
         let mut pending: Vec<usize> = (0..request.urls.len()).collect();
         let mut completed: Vec<Option<FetchResult>> = vec![None; request.urls.len()];
+        let mut diagnostics = FetchProviderExecutionDiagnostics::default();
 
         for (attempt_index, provider) in self.fetch_providers.iter().enumerate() {
             if pending.is_empty() {
@@ -145,6 +160,8 @@ impl WebAccessEngine {
             if !provider.supports_fetch() {
                 continue;
             }
+            diagnostics.attempts = diagnostics.attempts.saturating_add(1);
+            diagnostics.web_provider_id = Some(provider.provider_id().to_owned());
             let attempt_request = FetchRequest {
                 urls: pending
                     .iter()
@@ -158,17 +175,28 @@ impl WebAccessEngine {
                 Ok(Ok(AdapterSuccess {
                     result: results,
                     native_usage,
+                    worker_id,
                 })) if results.len() == pending.len() => {
                     let mut failed = Vec::new();
+                    let mut any_succeeded = false;
                     for (index, mut result) in pending.into_iter().zip(results) {
                         result.url = request.urls[index].clone();
                         if result.status == FetchStatus::Success {
                             enforce_content_limit(&mut result, effective_limit);
+                            if let Some(content) = &result.content {
+                                diagnostics.transferred_bytes = diagnostics
+                                    .transferred_bytes
+                                    .saturating_add(content.len() as u64);
+                            }
+                            any_succeeded = true;
                             completed[index] = Some(result);
                         } else {
                             completed[index] = Some(result);
                             failed.push(index);
                         }
+                    }
+                    if any_succeeded {
+                        diagnostics.worker_id = worker_id;
                     }
                     pending = failed;
                     tracing::info!(
@@ -237,20 +265,23 @@ impl WebAccessEngine {
                 ));
             }
         }
-        Ok(FetchResponse {
-            results: completed
-                .into_iter()
-                .enumerate()
-                .map(|(index, result)| {
-                    result.unwrap_or_else(|| {
-                        failed_fetch_result(
-                            request.urls[index].clone(),
-                            WebAccessErrorCode::Unavailable,
-                            None,
-                        )
+        Ok(FetchExecutionReport {
+            response: FetchResponse {
+                results: completed
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, result)| {
+                        result.unwrap_or_else(|| {
+                            failed_fetch_result(
+                                request.urls[index].clone(),
+                                WebAccessErrorCode::Unavailable,
+                                None,
+                            )
+                        })
                     })
-                })
-                .collect(),
+                    .collect(),
+            },
+            diagnostics,
         })
     }
 }

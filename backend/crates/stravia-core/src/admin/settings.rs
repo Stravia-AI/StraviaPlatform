@@ -97,6 +97,10 @@ impl AdminService {
                     Some(store) => store.list().await?,
                     None => Vec::new(),
                 };
+                let web_access_settings = match self.gw.storage.web_providers() {
+                    Some(store) => store.load_settings().await?,
+                    None => Default::default(),
+                };
                 let update_mode =
                     crate::outbound_proxy::update_proxy_mode(self.gw.storage.settings()).await?;
                 for entry in removed {
@@ -110,6 +114,9 @@ impl AdminService {
                         if wp.proxy_mode == entry.id {
                             consumers.push(wp.name.clone());
                         }
+                    }
+                    if web_access_settings.fetch_proxy_mode == entry.id {
+                        consumers.push("Web Fetch".to_owned());
                     }
                     if update_mode.proxy_id() == Some(entry.id.as_str()) {
                         consumers.push("Product Updates".to_owned());

@@ -3554,6 +3554,7 @@ mod snapshot_tests {
             status: "completed".into(),
             duration_ms: 1,
             content: None,
+            diagnostics: None,
         });
         drop(background);
         observation.flush().await?;
@@ -4185,6 +4186,7 @@ mod snapshot_tests {
             status: "completed".into(),
             duration_ms: 1,
             content: None,
+            diagnostics: None,
         });
         parent.record(visible_item("burst-parent", &"文".repeat(16384)));
         parent.finish(RunOutcome {
@@ -7934,6 +7936,7 @@ mod snapshot_tests {
                 "downloadURL": text,
                 "literal": "known-mapping"
             })),
+            diagnostics: None,
         });
         run.record(RunEvent::RequestFailed {
             error: FailureDiagnostic {
@@ -8110,6 +8113,7 @@ mod snapshot_tests {
             content: Some(serde_json::json!({
                 "error": "restored-tool-secret", "access_token": "PLATFORM_RESULT_SECRET",
             })),
+            diagnostics: None,
         });
         observer.record(RunEvent::ModelThinking {
             model_turn_id: "turn".into(),
@@ -8213,5 +8217,126 @@ mod snapshot_tests {
         assert_eq!(cache.get("b"), Some("root-b2"));
         assert_eq!(cache.get("c"), Some("root-c"));
         assert_eq!(cache.get("d"), Some("root-d"));
+    }
+
+    #[tokio::test]
+    async fn platform_tool_finished_persists_diagnostics_and_preserves_legacy_events_and_recall_isolation()
+    -> anyhow::Result<()> {
+        let legacy: RunEvent = serde_json::from_value(serde_json::json!({
+            "kind": "platform_tool_finished",
+            "model_turn_id": "turn-legacy",
+            "tool_id": "tool-legacy",
+            "status": "completed",
+            "duration_ms": 12,
+            "content": { "content": "ok" }
+        }))?;
+        assert!(matches!(
+            legacy,
+            RunEvent::PlatformToolFinished {
+                diagnostics: None,
+                ..
+            }
+        ));
+
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_support::migrated_sqlite_pool().await?;
+        let observation = test_observation(&pool, directory.path(), true).await;
+        let input = vec![stravia_runtime_contract::protocol::ir::AiItem {
+            role: stravia_runtime_contract::protocol::ir::Role::User,
+            content: stravia_runtime_contract::protocol::ir::MessageContent::Text(Arc::new(
+                "fetch page".into(),
+            )),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }];
+        let run = test_run(&observation, "diag-run", facts(input.clone()));
+        run.capture_user_input(&input);
+        run.publish_user_input();
+        run.record(RunEvent::PlatformToolStarted {
+            model_turn_id: "turn-1".into(),
+            tool_id: "tool-1".into(),
+            name: "StraviaRead".into(),
+            input: Some(serde_json::json!({"path": "https://8.8.8.8/page"})),
+        });
+        run.record(RunEvent::PlatformToolFinished {
+            model_turn_id: "turn-1".into(),
+            tool_id: "tool-1".into(),
+            status: "completed".into(),
+            duration_ms: 45,
+            content: Some(serde_json::json!({"content": "clean webpage markdown"})),
+            diagnostics: Some(PlatformToolDiagnostics {
+                execution_location: Some("worker_offloaded".into()),
+                worker_id: Some("worker-99".into()),
+                web_provider_id: Some("prov-7".into()),
+                fetch_stage: Some("stage2_web_provider".into()),
+                fallback_reason: Some("http_403_upgraded".into()),
+                attempts: Some(2),
+                transferred_bytes: Some(4096),
+            }),
+        });
+        run.record(visible_item("diag-answer", "clean webpage answer"));
+        run.finish(RunOutcome {
+            client_output_committed: true,
+            delivery: None,
+            delivery_completed_at: Some(writer::now()),
+            status: "completed".into(),
+            terminal_reason: None,
+            generation_node_id: None,
+            generation_root_id: None,
+        });
+        observation.flush().await?;
+
+        let interaction_id: String = sqlx::query_scalar(
+            "SELECT interaction_id FROM inference_run_observations WHERE id='diag-run'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let page = observation
+            .get_interaction_events(
+                &interaction_id,
+                InteractionEventsQuery {
+                    after_sequence: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .expect("detail events");
+        let finished = page
+            .runs
+            .iter()
+            .flat_map(|run| &run.events)
+            .find(|event| event.kind == "platform_tool_finished")
+            .expect("platform_tool_finished");
+        assert_eq!(
+            finished.payload["diagnostics"],
+            serde_json::json!({
+                "execution_location": "worker_offloaded",
+                "worker_id": "worker-99",
+                "web_provider_id": "prov-7",
+                "fetch_stage": "stage2_web_provider",
+                "fallback_reason": "http_403_upgraded",
+                "attempts": 2,
+                "transferred_bytes": 4096
+            })
+        );
+
+        let recall_tool = observation
+            .recall("owner", 0)
+            .interaction(&interaction_id, &interaction_id)
+            .await?
+            .expect("recall interaction")
+            .tool(1)
+            .await?
+            .expect("recall tool");
+        assert_eq!(recall_tool.results.len(), 1);
+        assert_eq!(
+            recall_tool.results[0].payload["content"],
+            serde_json::json!({"content": "clean webpage markdown"})
+        );
+
+        observation.shutdown().await;
+        pool.close().await;
+        Ok(())
     }
 }

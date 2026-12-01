@@ -9,6 +9,7 @@ use sqlx::{SqlitePool, types::Json};
 
 const SEARCH_IDS_KEY: &str = "web_access_search_provider_ids";
 const FETCH_IDS_KEY: &str = "web_access_fetch_provider_ids";
+const FETCH_PROXY_MODE_KEY: &str = "web_access_fetch_proxy_mode";
 
 #[derive(Clone)]
 pub(super) struct SqliteWebProviderStore {
@@ -177,10 +178,11 @@ impl WebProviderStore for SqliteWebProviderStore {
 
     async fn load_settings(&self) -> anyhow::Result<WebAccessSettings> {
         let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT name, value FROM settings WHERE name IN (?, ?)",
+            "SELECT name, value FROM settings WHERE name IN (?, ?, ?)",
         )
         .bind(SEARCH_IDS_KEY)
         .bind(FETCH_IDS_KEY)
+        .bind(FETCH_PROXY_MODE_KEY)
         .fetch_all(&self.pool)
         .await?;
         let values = rows
@@ -189,6 +191,7 @@ impl WebProviderStore for SqliteWebProviderStore {
         Ok(WebAccessSettings {
             search_provider_ids: parse_ids(values.get(SEARCH_IDS_KEY)),
             fetch_provider_ids: parse_ids(values.get(FETCH_IDS_KEY)),
+            fetch_proxy_mode: parse_proxy_mode(values.get(FETCH_PROXY_MODE_KEY)),
         })
     }
 
@@ -198,10 +201,11 @@ impl WebProviderStore for SqliteWebProviderStore {
     ) -> anyhow::Result<WebAccessRuntimeConfig> {
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT name, value FROM settings WHERE name IN (?, ?)",
+            "SELECT name, value FROM settings WHERE name IN (?, ?, ?)",
         )
         .bind(SEARCH_IDS_KEY)
         .bind(FETCH_IDS_KEY)
+        .bind(FETCH_PROXY_MODE_KEY)
         .fetch_all(&mut *tx)
         .await?;
         let web_providers = sqlx::query_as::<_, WebProvider>(
@@ -224,6 +228,7 @@ impl WebProviderStore for SqliteWebProviderStore {
         let settings = WebAccessSettings {
             search_provider_ids: parse_ids(values.get(SEARCH_IDS_KEY)),
             fetch_provider_ids: parse_ids(values.get(FETCH_IDS_KEY)),
+            fetch_proxy_mode: parse_proxy_mode(values.get(FETCH_PROXY_MODE_KEY)),
         };
         Ok(WebAccessRuntimeConfig {
             settings,
@@ -233,6 +238,10 @@ impl WebProviderStore for SqliteWebProviderStore {
     }
 
     async fn save_settings(&self, settings: &WebAccessSettings) -> anyhow::Result<()> {
+        let fetch_proxy_mode =
+            crate::outbound_proxy::ProxySelection::parse(&settings.fetch_proxy_mode)?
+                .as_str()
+                .to_owned();
         let values = [
             (
                 SEARCH_IDS_KEY,
@@ -242,6 +251,7 @@ impl WebProviderStore for SqliteWebProviderStore {
                 FETCH_IDS_KEY,
                 serde_json::to_string(&settings.fetch_provider_ids)?,
             ),
+            (FETCH_PROXY_MODE_KEY, fetch_proxy_mode),
         ];
         let mut tx = self.pool.begin_write().await?;
         let result: anyhow::Result<()> = async {
@@ -282,4 +292,13 @@ fn parse_ids(value: Option<&String>) -> Vec<String> {
     value
         .and_then(|value| serde_json::from_str::<Vec<String>>(value).ok())
         .unwrap_or_default()
+}
+
+fn parse_proxy_mode(value: Option<&String>) -> String {
+    value
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(crate::outbound_proxy::default_proxy_mode)
 }

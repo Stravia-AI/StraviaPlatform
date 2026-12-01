@@ -155,6 +155,10 @@ impl StandaloneMcpObservationScope {
         self.observer.clone()
     }
 
+    pub(crate) fn is_standalone(&self) -> bool {
+        self.standalone
+    }
+
     pub(crate) async fn run<T, E, Fut, Classify>(
         self,
         work: Fut,

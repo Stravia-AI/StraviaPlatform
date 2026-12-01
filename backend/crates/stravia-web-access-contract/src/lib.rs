@@ -219,6 +219,7 @@ impl ProviderUsage {
 pub struct AdapterSuccess<T> {
     pub result: T,
     pub native_usage: Option<ProviderUsage>,
+    pub worker_id: Option<String>,
 }
 
 impl<T> AdapterSuccess<T> {
@@ -227,7 +228,14 @@ impl<T> AdapterSuccess<T> {
         Self {
             result,
             native_usage,
+            worker_id: None,
         }
+    }
+
+    /// 标记执行本次任务的 Worker 标识（由在 Worker 上执行的适配器调用）。
+    pub fn with_worker_id(mut self, worker_id: impl Into<String>) -> Self {
+        self.worker_id = Some(worker_id.into());
+        self
     }
 }
 

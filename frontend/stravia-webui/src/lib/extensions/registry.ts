@@ -1,4 +1,17 @@
 import type { Component } from 'svelte'
+import type { WebAccessSettings } from '#lib/types/web.js'
+
+export const WEB_SEARCH_FETCH_EXTENSIONS_SLOT = 'web-search:fetch-extensions' as const
+
+export type WebUiExtensionSlotName =
+  | 'shell:top'
+  | typeof WEB_SEARCH_FETCH_EXTENSIONS_SLOT
+  | (string & {})
+
+export interface WebSearchFetchExtensionSlotProps {
+  settings?: WebAccessSettings
+  saving?: boolean
+}
 
 export type ExtensionNavSection = 'setup' | 'advanced' | 'monitor' | 'system'
 
@@ -24,7 +37,7 @@ export interface ExtensionSettingsGroup {
 
 export interface ExtensionSlotContribution {
   id: string
-  slot: string
+  slot: WebUiExtensionSlotName
   capability: ExtensionCapabilityRequirement
   order?: number
   title?: () => string

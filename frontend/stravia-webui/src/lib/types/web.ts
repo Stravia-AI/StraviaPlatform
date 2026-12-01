@@ -51,6 +51,7 @@ export interface UpdateWebProvider {
 export interface WebAccessSettings {
   search_provider_ids: string[]
   fetch_provider_ids: string[]
+  fetch_proxy_mode: string
 }
 
 export type WebSearchBackend = { kind: 'external'; route_id?: string | null }

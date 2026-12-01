@@ -84,6 +84,13 @@ pub trait MediaHost: Send + Sync {
     async fn active_route(&self, id: &str) -> Option<MediaRoute>;
     async fn authorize_capability(&self, principal: &Principal) -> bool;
     async fn transparent_injection_enabled(&self, principal: &Principal) -> bool;
+    async fn fetch_public_file(
+        &self,
+        url: &str,
+        cancellation: &stravia_runtime_contract::CancellationToken,
+    ) -> Result<(String, Bytes), crate::ingest::MediaBridgeError> {
+        crate::ingest::fetch_public_file(url, cancellation).await
+    }
 }
 
 #[derive(Clone)]
