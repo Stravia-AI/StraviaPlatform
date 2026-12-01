@@ -139,6 +139,19 @@ impl ResolvedWorkerUrl {
     }
 }
 
+/// Zero-allocation `Debug` adapter that redacts every URL in a slice via [`redact_url`].
+pub(crate) struct RedactedUrlListDebug<'a>(pub(crate) &'a [String]);
+
+impl fmt::Debug for RedactedUrlListDebug<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        for url in self.0 {
+            list.entry(&redact_url(url));
+        }
+        list.finish()
+    }
+}
+
 impl fmt::Debug for ResolvedWorkerUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResolvedWorkerUrl")
@@ -271,6 +284,9 @@ fn validate_relative_path(path: &str) -> Result<(), UrlResolutionError> {
     let path_only = path_without_fragment
         .split_once('?')
         .map_or(path_without_fragment, |(head, _)| head);
+    if path_only.contains("//") {
+        return Err(UrlResolutionError::InvalidRelativePath(redact_url(path)));
+    }
     for segment in path_only.split('/') {
         if is_dot_dot_segment(segment) {
             return Err(UrlResolutionError::InvalidRelativePath(redact_url(path)));
@@ -466,12 +482,19 @@ fn push_redacted_worker_path(path: &str, out: &mut String) {
         out.push_str(&path[cursor..token_start]);
 
         let after_prefix = &path[token_start..];
-        let token_len = after_prefix.find('/').unwrap_or(after_prefix.len());
+        let extra_slashes = after_prefix.bytes().take_while(|&b| b == b'/').count();
+        if extra_slashes > 0 {
+            out.push_str(&after_prefix[..extra_slashes]);
+        }
+
+        let token_pos = token_start + extra_slashes;
+        let after_slashes = &path[token_pos..];
+        let token_len = after_slashes.find('/').unwrap_or(after_slashes.len());
         if token_len > 0 {
             out.push_str(REDACTED_PLACEHOLDER);
-            cursor = token_start + token_len;
+            cursor = token_pos + token_len;
         } else {
-            cursor = token_start;
+            cursor = token_pos;
         }
     }
 }
@@ -971,5 +994,88 @@ mod tests {
         .unwrap_err();
         assert!(!format!("{err}").contains(transfer_token));
         assert!(!format!("{err:?}").contains(transfer_token));
+    }
+
+    #[test]
+    fn duplicate_slashes_are_redacted_and_rejected_by_resolution() {
+        let transfer_token = "secret-token-dup-1";
+        let stream_token = "secret-token-dup-2";
+
+        let transfer_dup = format!("/worker/v1/transfers//{transfer_token}");
+        let transfer_triple = format!("/worker/v1/transfers///{transfer_token}/extra?sig=abc");
+        let stream_dup = format!("/worker/v1/streams//{stream_token}");
+        let stream_triple =
+            format!("https://platform.example.com/worker/v1/streams///{stream_token}?a=1");
+
+        for (raw, secret) in [
+            (&transfer_dup, transfer_token),
+            (&transfer_triple, transfer_token),
+            (&stream_dup, stream_token),
+            (&stream_triple, stream_token),
+        ] {
+            let redacted = redact_url(raw);
+            assert!(
+                !redacted.contains(secret),
+                "redact_url leaked token for {raw:?}: {redacted}"
+            );
+            assert!(
+                redacted.contains(REDACTED_PLACEHOLDER),
+                "redact_url missing placeholder for {raw:?}: {redacted}"
+            );
+        }
+
+        assert_eq!(
+            redact_url("/worker/v1/transfers//"),
+            "/worker/v1/transfers//"
+        );
+        assert_eq!(
+            redact_url(&transfer_dup),
+            "/worker/v1/transfers//[REDACTED]"
+        );
+        assert_eq!(
+            redact_url(&stream_triple),
+            "https://platform.example.com/worker/v1/streams///[REDACTED]?[REDACTED]"
+        );
+
+        for bad_transfer in [
+            format!("/worker/v1/transfers//{transfer_token}"),
+            format!("/worker/v1/transfers///{transfer_token}"),
+            "/worker/v1/transfers//".to_owned(),
+            "/a//b".to_owned(),
+        ] {
+            let err = resolve_transfer_url(
+                "https://platform.example.com",
+                &TransferGrant {
+                    url: bad_transfer.clone(),
+                    method: TransferMethod::Get,
+                    auth_mode: TransferAuthMode::WorkerBearer,
+                    expires_in_ms: 900_000,
+                    expires_at_unix_ms: None,
+                    expected_sha256: None,
+                    max_bytes: None,
+                    allowed_mime_prefixes: Vec::new(),
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, UrlResolutionError::InvalidRelativePath(_)),
+                "expected InvalidRelativePath for {bad_transfer:?}, got {err:?}"
+            );
+            assert!(!format!("{err}").contains(transfer_token));
+            assert!(!format!("{err:?}").contains(transfer_token));
+        }
+
+        for bad_stream in [
+            format!("/worker/v1/streams//{stream_token}"),
+            format!("/worker/v1/streams///{stream_token}"),
+        ] {
+            let err = resolve_stream_url("https://platform.example.com", &bad_stream).unwrap_err();
+            assert!(
+                matches!(err, UrlResolutionError::InvalidRelativePath(_)),
+                "expected InvalidRelativePath for stream {bad_stream:?}, got {err:?}"
+            );
+            assert!(!format!("{err}").contains(stream_token));
+            assert!(!format!("{err:?}").contains(stream_token));
+        }
     }
 }

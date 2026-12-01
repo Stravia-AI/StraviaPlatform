@@ -4,7 +4,7 @@ status: accepted
 
 # 音频网关接入、STT Bridge 与受管引擎子进程隔离
 
-补充 [ADR-0061](0061-bind-media-generation-to-routes.md)；对齐 [ADR-0009](0009-add-media-understanding-as-capability-tool.md)、[ADR-0082](0082-expose-queryable-tool-executions-after-bounded-wait.md)、[ADR-0091](0091-read-paths-with-colon-selectors-and-plain-fields.md) 与 [ADR-0097](0097-store-api-key-transparent-injections-as-a-set.md)。
+补充 [ADR-0061](0061-bind-media-generation-to-routes.md)；对齐 [ADR-0009](0009-add-media-understanding-as-capability-tool.md)、[ADR-0082](0082-expose-queryable-tool-executions-after-bounded-wait.md)、[0091-read-paths-with-colon-selectors-and-plain-fields.md](0091-read-paths-with-colon-selectors-and-plain-fields.md) 与 [ADR-0097](0097-store-api-key-transparent-injections-as-a-set.md)。
 
 首期本地算力引擎聚焦 `audio.cpp`（TTS / STT），需要同时打通 OpenAI 兼容音频网关、平台内置生成与音频理解工具，并根治原生 C++ `ggml` 引擎的三项工程硬约束：上游外部编解码依赖冲突、CUDA 主上下文滞留显存（仅退出进程方能彻底归还）以及非流式 C API 缺失运行中取消原语。
 
@@ -19,7 +19,7 @@ status: accepted
   - `StraviaGenerate(type: "speech")` 不暴露模型或推理超参，`input.voice` 省略时采用目标 `default_voice`；输出限定自描述容器格式（禁止无头 `pcm` 进入持久化 `ArtifactStore`），经 `Worker Transfer Grant` 上传校验入库并返回实际 `duration_ms` 与下载链接，全程对齐 [ADR-0082](0082-expose-queryable-tool-executions-after-bounded-wait.md) 有界同步等待与后台交接。
   - API Key 透明注入集合（[ADR-0097](0097-store-api-key-transparent-injections-as-a-set.md)）继续复用单一 `media_generation` 项，按已启用子类型动态裁剪公开工具声明，零破坏既有 Key 配置。
 - **`audio-understanding` 双模式与 write-once `Transcript Derivative`**：
-  - 在 [ADR-0009](0009-add-media-understanding-as-capability-tool.md) 既有原生多模态音频推理（`native_inference`）之外新增语音转写桥接（`stt_bridge`），分别绑定 `audio_transcription` Route 与文本 `inference` Route，使任意纯文本推理路由均可承接音频理解；上层 `StraviaRead` 契约保持不变，不新增 `:transcribe` 文本选择器（守住 [ADR-0091](0091-read-paths-with-colon-selectors-and-plain-fields.md)）。
+  - 在 [ADR-0009](0009-add-media-understanding-as-capability-tool.md) 既有原生多模态音频推理（`native_inference`）之外新增语音转写桥接（`stt_bridge`），分别绑定 `audio_transcription` Route 与文本 `inference` Route，使任意纯文本推理路由均可承接音频理解；上层 `StraviaRead` 契约保持不变，不新增 `:transcribe` 文本选择器（守住 [0091-read-paths-with-colon-selectors-and-plain-fields.md](0091-read-paths-with-colon-selectors-and-plain-fields.md)）。
   - 转写稿以 `(source_artifact_id, stt_route_id, params_hash)` 为键持久化为不可变 `Transcript Derivative`（正文复用 `ArtifactStore` 外置存放，与 Office Markdown Derivative 同构，绝不暴露在 `report.artifacts` 中），既避免多轮追问重复转写，又在切换 STT Route 时自然产出新转写稿；同时补齐移动端/浏览器常见的 `m4a` 与 `webm` 音频容器。
 - **薄受管引擎子进程、8 字节 Runner IPC 与取消零冷却污染**：
   - Worker 主进程绝不链接任何 C++ `ggml` 库；通过任务级 `LocalEngineDriver` 抽象按需拉起隔离的薄子进程 `--internal-audio-runner`（运行期 `dlopen(libaudiocpp)`，见 [ADR-0109](0109-tiered-worker-distribution-content-addressed-models-and-sidecar.md)），走 8 字节大端头长度前缀二进制 IPC（Linux/macOS `0700`/`0600` UDS、Windows 当前用户 SID DACL Named Pipe + 32 字节随机会话 nonce 鉴权），并纳入跨平台进程树托管防孤儿残留。

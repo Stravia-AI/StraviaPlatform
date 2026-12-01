@@ -1,4 +1,4 @@
-//! Control-plane session handshake, reconnect reconciliation, periodic telemetry,
+//! Control-plane connection handshake, reconnect reconciliation, periodic telemetry,
 //! incremental capacity/inventory updates, entitlement push, dual-key credential
 //! rotation, draining, and graceful shutdown DTOs.
 
@@ -66,6 +66,8 @@ pub struct ReconcileDirectives {
     pub terminate_ext_sessions: Vec<ExtSessionId>,
     #[serde(default)]
     pub resume_download_job_ids: Vec<JobId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resend_completed_download_job_ids: Vec<JobId>,
     #[serde(default)]
     pub cancel_download_job_ids: Vec<JobId>,
 }
@@ -307,5 +309,34 @@ mod tests {
         assert_eq!(wire["new_credential"], raw_secret);
         let decoded: CredentialRotate = serde_json::from_value(wire).unwrap();
         assert_eq!(decoded.new_credential.expose_secret(), raw_secret);
+    }
+
+    #[test]
+    fn reconcile_directives_resend_completed_download_job_ids_defaults_skips_empty_and_roundtrips()
+    {
+        let empty = ReconcileDirectives::default();
+        let empty_json = serde_json::to_value(&empty).unwrap();
+        assert!(
+            empty_json
+                .get("resend_completed_download_job_ids")
+                .is_none(),
+            "empty resend_completed_download_job_ids should be omitted: {empty_json}"
+        );
+        let decoded_empty: ReconcileDirectives = serde_json::from_value(json!({})).unwrap();
+        assert!(decoded_empty.resend_completed_download_job_ids.is_empty());
+
+        let populated = ReconcileDirectives {
+            resend_completed_download_job_ids: vec![JobId::new("dl-done-1")],
+            ..ReconcileDirectives::default()
+        };
+        let pop_json = serde_json::to_value(&populated).unwrap();
+        assert_eq!(
+            pop_json["resend_completed_download_job_ids"],
+            json!(["dl-done-1"])
+        );
+        assert_eq!(
+            serde_json::from_value::<ReconcileDirectives>(pop_json).unwrap(),
+            populated
+        );
     }
 }

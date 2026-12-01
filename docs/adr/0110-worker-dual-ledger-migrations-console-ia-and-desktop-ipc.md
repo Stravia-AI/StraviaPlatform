@@ -4,7 +4,7 @@ status: accepted
 
 # Worker 双账本数据库演进、控制台信息架构与 Desktop IPC 边界
 
-对齐 [ADR-0058](0058-own-connect-client-apply-in-desktop.md)、[ADR-0073](0073-cutover-to-single-baseline-schema.md) 与 [ADR-0099](0099-centralized-mcp-management-and-http-bridge.md)。
+对齐 [ADR-0058](0058-own-connect-client-apply-in-desktop.md)、[0073-cutover-to-single-baseline-schema.md](0073-cutover-to-single-baseline-schema.md) 与 [ADR-0099](0099-centralized-mcp-management-and-http-bridge.md)。
 
 将 `StraviaWorker` 纳入平台持久层、管理控制台与桌面端后，必须同步锁死四条高返工成本的跨层边界：开源 CE 与商业 EE 的数据库迁移物理隔离、SQLite 与 PostgreSQL 双后端对观测大表多态演进的性能一致性、控制台页面组织与扩展缝，以及 Desktop 宿主操作与局域网 HTTP 管理面之间的安全隔离。
 
@@ -16,7 +16,7 @@ status: accepted
 - **原地多态演进与双后端迁移性能策略**：
   - `model_backends` 与 `target_attempt_observations` 采用原地多态扩展（`backend_kind` + 可空 `provider_id` / `worker_id` + 互斥 `CHECK` 与局部索引），不拆平行表以保留单一主键、统一混排查询与外键保护；`audio_transcript_derivatives` 与 `worker_transfer_grants`（单表区分持久化 `artifact` 与请求级 `ephemeral_file`）独立建表，零破坏既有 `media_derivatives` 与 `artifacts`。
   - PostgreSQL 通过 `DROP NOT NULL`、`ADD COLUMN ... DEFAULT` 与 `NOT VALID` 约束实现毫秒级零表重写；SQLite 对需改可空性与约束的表纳入受控 12 步表重建通道（`PRAGMA foreign_keys = OFF` + 前后 `foreign_key_check`），换取双后端完全一致的 `NULL` 与 `CHECK` 语义（拒绝空串哨兵）。
-  - `stats_usage_buckets` 与 `stats_usage_checkpoints` 以 O(1) 增量加列（不回填历史桶）并重建统计视图与触发器（新增 `scope = 'worker'`、结转物理计量列并修复 `avg_output_tps` 过滤条件）。全部结构迁移复用不定进度启动报告并同步刷新双端参考 Schema（对齐 [ADR-0073](0073-cutover-to-single-baseline-schema.md)）。
+  - `stats_usage_buckets` 与 `stats_usage_checkpoints` 以 O(1) 增量加列（不回填历史桶）并重建统计视图与触发器（新增 `scope = 'worker'`、结转物理计量列并修复 `avg_output_tps` 过滤条件）。全部结构迁移复用不定进度启动报告并同步刷新双端参考 Schema（对齐 [0073-cutover-to-single-baseline-schema.md](0073-cutover-to-single-baseline-schema.md)）。
 - **控制台信息架构对标 `Providers`、单一 SSE 与 4 处中性 WebUI 缝**：
   - 侧栏 `Setup` 新增 `Workers`（`/workers` → `/workers/[id]?view=overview|models|routes|tasks`），与 `Model Services`（`/providers` → `/providers/[id]`）1:1 同构；本地模型的三态工作流（`已安装` | `发现与添加` | `下载队列`）原生收口于单节点上下文 `/workers/[id]?view=models`，消除跨节点下拉切换的割裂感。
   - CE 通过单一 `GET /api/v1/workers/events` SSE 通道承接节点状态、按需节流遥测、组件作业与模型下载进度；`/stats` 与 `/logs` 按需渐进呈现 Worker 维度与非 Token 物理计量，纯云端零 Worker 实例保持零冗余列。

@@ -1,6 +1,4 @@
-use std::fmt;
-
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,100 +30,118 @@ pub enum WorkerConnectionState {
     Online,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OffloadPolicy {
-    LocalOnly,
-    PreferWorker,
-    WorkerOnly,
+macro_rules! define_open_string_enum {
+    (
+        $(#[$enum_meta:meta])*
+        pub enum $name:ident {
+            $(
+                $(#[$variant_meta:meta])*
+                $variant:ident => $wire:literal,
+            )+
+        }
+        $(#[$fallback_meta:meta])*
+        fallback: $fallback:ident(String),
+        expecting: $expecting:literal,
+        empty_error: $empty_error:literal $(,)?
+    ) => {
+        $(#[$enum_meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum $name {
+            $(
+                $(#[$variant_meta])*
+                $variant,
+            )+
+            $(#[$fallback_meta])*
+            $fallback(String),
+        }
+
+        impl $name {
+            pub fn as_str(&self) -> &str {
+                match self {
+                    $(Self::$variant => $wire,)+
+                    Self::$fallback(value) => value.as_str(),
+                }
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl From<&str> for $name {
+            fn from(value: &str) -> Self {
+                match value {
+                    $($wire => Self::$variant,)+
+                    _ => Self::$fallback(value.to_owned()),
+                }
+            }
+        }
+
+        impl From<String> for $name {
+            fn from(value: String) -> Self {
+                match value.as_str() {
+                    $($wire => Self::$variant,)+
+                    _ => Self::$fallback(value),
+                }
+            }
+        }
+
+        impl serde::Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct OpenStringVisitor;
+
+                impl serde::de::Visitor<'_> for OpenStringVisitor {
+                    type Value = $name;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        formatter.write_str($expecting)
+                    }
+
+                    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                        if value.trim().is_empty() {
+                            return Err(E::custom($empty_error));
+                        }
+                        Ok($name::from(value))
+                    }
+
+                    fn visit_string<E: serde::de::Error>(
+                        self,
+                        value: String,
+                    ) -> Result<Self::Value, E> {
+                        if value.trim().is_empty() {
+                            return Err(E::custom($empty_error));
+                        }
+                        Ok($name::from(value))
+                    }
+                }
+
+                deserializer.deserialize_string(OpenStringVisitor)
+            }
+        }
+    };
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum WorkerCapability {
-    Tts,
-    Stt,
-    MediaPreprocess,
-    ImageGeneration,
+pub(crate) use define_open_string_enum;
+
+define_open_string_enum! {
+    pub enum WorkerCapability {
+        Tts => "tts",
+        Stt => "stt",
+        MediaPreprocess => "media_preprocess",
+        ImageGeneration => "image_generation",
+    }
     /// Extension or future capability string (never hardcoded in CE).
-    Custom(String),
-}
-
-impl WorkerCapability {
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Tts => "tts",
-            Self::Stt => "stt",
-            Self::MediaPreprocess => "media_preprocess",
-            Self::ImageGeneration => "image_generation",
-            Self::Custom(value) => value.as_str(),
-        }
-    }
-}
-
-impl fmt::Display for WorkerCapability {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl From<&str> for WorkerCapability {
-    fn from(value: &str) -> Self {
-        match value {
-            "tts" => Self::Tts,
-            "stt" => Self::Stt,
-            "media_preprocess" => Self::MediaPreprocess,
-            "image_generation" => Self::ImageGeneration,
-            _ => Self::Custom(value.to_owned()),
-        }
-    }
-}
-
-impl From<String> for WorkerCapability {
-    fn from(value: String) -> Self {
-        match value.as_str() {
-            "tts" => Self::Tts,
-            "stt" => Self::Stt,
-            "media_preprocess" => Self::MediaPreprocess,
-            "image_generation" => Self::ImageGeneration,
-            _ => Self::Custom(value),
-        }
-    }
-}
-
-impl Serialize for WorkerCapability {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for WorkerCapability {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct CapabilityVisitor;
-
-        impl serde::de::Visitor<'_> for CapabilityVisitor {
-            type Value = WorkerCapability;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a non-empty worker capability string")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                if value.trim().is_empty() {
-                    return Err(E::custom("worker capability must not be empty"));
-                }
-                Ok(WorkerCapability::from(value))
-            }
-
-            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
-                if value.trim().is_empty() {
-                    return Err(E::custom("worker capability must not be empty"));
-                }
-                Ok(WorkerCapability::from(value))
-            }
-        }
-
-        deserializer.deserialize_string(CapabilityVisitor)
-    }
+    fallback: Custom(String),
+    expecting: "a non-empty worker capability string",
+    empty_error: "worker capability must not be empty",
 }
 
 #[cfg(test)]
@@ -166,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_connection_state_and_offload_policy_json_roundtrip() {
+    fn worker_connection_state_json_roundtrip() {
         for (variant, expected) in [
             (WorkerConnectionState::Offline, r#""offline""#),
             (WorkerConnectionState::Online, r#""online""#),
@@ -174,18 +190,6 @@ mod tests {
             assert_eq!(serde_json::to_string(&variant).unwrap(), expected);
             assert_eq!(
                 serde_json::from_str::<WorkerConnectionState>(expected).unwrap(),
-                variant
-            );
-        }
-
-        for (variant, expected) in [
-            (OffloadPolicy::LocalOnly, r#""local_only""#),
-            (OffloadPolicy::PreferWorker, r#""prefer_worker""#),
-            (OffloadPolicy::WorkerOnly, r#""worker_only""#),
-        ] {
-            assert_eq!(serde_json::to_string(&variant).unwrap(), expected);
-            assert_eq!(
-                serde_json::from_str::<OffloadPolicy>(expected).unwrap(),
                 variant
             );
         }

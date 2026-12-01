@@ -9,6 +9,7 @@ use crate::error::TaskError;
 use crate::ids::{JobId, RequestId, WorkerEngineId, WorkerModelId};
 use crate::secret::RedactedSecret;
 use crate::snapshot::{ModelSourceMetadata, WorkerModelSnapshot};
+use crate::transfer::{RedactedUrlListDebug, redact_url};
 
 const fn default_true() -> bool {
     true
@@ -102,7 +103,7 @@ pub enum HubResolveQuery {
 }
 
 /// Platform-to-Worker delegated remote hub metadata/tree resolution request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubResolveRequest {
     pub request_id: RequestId,
     pub hub: HubKind,
@@ -114,6 +115,20 @@ pub struct HubResolveRequest {
     pub timeout_ms: u64,
 }
 
+impl fmt::Debug for HubResolveRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_endpoint = self.endpoint_base_url.as_deref().map(redact_url);
+        f.debug_struct("HubResolveRequest")
+            .field("request_id", &self.request_id)
+            .field("hub", &self.hub)
+            .field("endpoint_base_url", &redacted_endpoint)
+            .field("query", &self.query)
+            .field("gated_credential", &self.gated_credential)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
 impl fmt::Display for HubResolveRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -121,6 +136,9 @@ impl fmt::Display for HubResolveRequest {
             "HubResolveRequest(request_id={}, hub={}, timeout_ms={}",
             self.request_id, self.hub, self.timeout_ms
         )?;
+        if let Some(endpoint) = &self.endpoint_base_url {
+            write!(f, ", endpoint_base_url={}", redact_url(endpoint))?;
+        }
         if let Some(cred) = &self.gated_credential {
             write!(f, ", gated_credential={cred}")?;
         }
@@ -202,7 +220,7 @@ pub enum MirrorPreference {
 }
 
 /// Candidate download mirror endpoint considered during mirror probing and failover.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirrorCandidate {
     pub name: String,
     pub base_url: String,
@@ -212,8 +230,19 @@ pub struct MirrorCandidate {
     pub mapped_repo_id: Option<String>,
 }
 
+impl fmt::Debug for MirrorCandidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MirrorCandidate")
+            .field("name", &self.name)
+            .field("base_url", &redact_url(&self.base_url))
+            .field("official", &self.official)
+            .field("mapped_repo_id", &self.mapped_repo_id)
+            .finish()
+    }
+}
+
 /// Single component file specification inside a [`ModelDownloadStart`] job.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelDownloadFile {
     pub file_key: String,
     pub size_bytes: u64,
@@ -222,6 +251,21 @@ pub struct ModelDownloadFile {
     pub candidate_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_path: Option<String>,
+}
+
+impl fmt::Debug for ModelDownloadFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelDownloadFile")
+            .field("file_key", &self.file_key)
+            .field("size_bytes", &self.size_bytes)
+            .field("checksum", &self.checksum)
+            .field(
+                "candidate_urls",
+                &RedactedUrlListDebug(&self.candidate_urls),
+            )
+            .field("hub_path", &self.hub_path)
+            .finish()
+    }
 }
 
 /// Platform-to-Worker command to start a long-lived resumable model download job.
@@ -331,10 +375,19 @@ pub enum ModelDownloadOutcome {
 }
 
 /// Worker-to-Platform terminal completion event for a model download job.
+///
+/// Worker retains the terminal record during the reconnect grace window until
+/// Platform confirms receipt with [`ModelDownloadAck`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelDownloadFinished {
     pub job_id: JobId,
     pub outcome: ModelDownloadOutcome,
+}
+
+/// Platform-to-Worker acknowledgment releasing Worker's retained terminal download job record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelDownloadAck {
+    pub job_id: JobId,
 }
 
 /// Lifecycle state of an active or unacknowledged download job reported on reconnect.
@@ -487,6 +540,84 @@ mod tests {
         );
         assert!(req_debug.contains(REDACTED_PLACEHOLDER));
         assert!(req_display.contains(REDACTED_PLACEHOLDER));
+    }
+
+    #[test]
+    fn model_download_types_redact_url_credentials_and_queries_in_debug_and_display() {
+        let ep_user = "ep_user_secret";
+        let ep_pass = "ep_pass_secret";
+        let ep_sig = "ep_sig_secret";
+        let ep_tok = "ep_tok_secret";
+        let req = HubResolveRequest {
+            request_id: RequestId::new("req-url-redact"),
+            hub: HubKind::Custom,
+            endpoint_base_url: Some(format!(
+                "https://{ep_user}:{ep_pass}@hub.internal:8443/v1?sig={ep_sig}&token={ep_tok}"
+            )),
+            query: HubResolveQuery::Search {
+                query: "kokoro".to_owned(),
+                tags: vec![],
+                limit: None,
+            },
+            gated_credential: None,
+            timeout_ms: 5_000,
+        };
+        let req_dbg = format!("{req:?}");
+        let req_disp = format!("{req}");
+        for secret in [ep_user, ep_pass, ep_sig, ep_tok] {
+            assert!(
+                !req_dbg.contains(secret),
+                "HubResolveRequest Debug leaked {secret}: {req_dbg}"
+            );
+            assert!(
+                !req_disp.contains(secret),
+                "HubResolveRequest Display leaked {secret}: {req_disp}"
+            );
+        }
+        assert!(req_dbg.contains(REDACTED_PLACEHOLDER));
+
+        let m_user = "mirror_user_secret";
+        let m_pass = "mirror_pass_secret";
+        let m_sig = "mirror_sig_secret";
+        let mirror = MirrorCandidate {
+            name: "private-mirror".to_owned(),
+            base_url: format!(
+                "https://{m_user}:{m_pass}@mirror.internal/hf?sig={m_sig}&token=mtok"
+            ),
+            official: false,
+            mapped_repo_id: None,
+        };
+        let mirror_dbg = format!("{mirror:?}");
+        for secret in [m_user, m_pass, m_sig, "mtok"] {
+            assert!(
+                !mirror_dbg.contains(secret),
+                "MirrorCandidate Debug leaked {secret}: {mirror_dbg}"
+            );
+        }
+        assert!(mirror_dbg.contains(REDACTED_PLACEHOLDER));
+
+        let f_user = "file_user_secret";
+        let f_pass = "file_pass_secret";
+        let f_sig = "file_sig_secret";
+        let file = ModelDownloadFile {
+            file_key: "weights".to_owned(),
+            size_bytes: 1024,
+            checksum: FileChecksum::Sha256 {
+                sha256: "a".repeat(64),
+            },
+            candidate_urls: vec![format!(
+                "https://{f_user}:{f_pass}@cdn.internal/model.gguf?sig={f_sig}&token=ftok"
+            )],
+            hub_path: Some("model.gguf".to_owned()),
+        };
+        let file_dbg = format!("{file:?}");
+        for secret in [f_user, f_pass, f_sig, "ftok"] {
+            assert!(
+                !file_dbg.contains(secret),
+                "ModelDownloadFile Debug leaked {secret}: {file_dbg}"
+            );
+        }
+        assert!(file_dbg.contains(REDACTED_PLACEHOLDER));
     }
 
     #[test]
@@ -993,5 +1124,15 @@ mod tests {
         assert_eq!(future_active.state, DownloadJobState::Unknown);
         assert_eq!(future_active.stage, Some(ModelDownloadStage::Unknown));
         assert!(future_active.selected_mirror.is_none());
+
+        let ack = ModelDownloadAck {
+            job_id: JobId::new("job-dl-01"),
+        };
+        let ack_json = serde_json::to_value(&ack).unwrap();
+        assert_eq!(ack_json, serde_json::json!({ "job_id": "job-dl-01" }));
+        assert_eq!(
+            serde_json::from_value::<ModelDownloadAck>(ack_json).unwrap(),
+            ack
+        );
     }
 }

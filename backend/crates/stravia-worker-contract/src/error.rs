@@ -151,7 +151,10 @@ impl TaskError {
     }
 
     pub fn effective_category(&self) -> TaskErrorCategory {
-        self.category.unwrap_or_else(|| self.code.category())
+        match self.code {
+            TaskErrorCode::Unknown => self.category.unwrap_or(TaskErrorCategory::ExecutionFailure),
+            known => known.category(),
+        }
     }
 
     pub fn allows_fast_failover(&self) -> bool {
@@ -444,6 +447,84 @@ mod tests {
             TaskErrorCategory::CallerInvalidInput
         );
         assert!(no_cat.is_client_error());
+    }
+
+    #[test]
+    fn known_task_error_code_ignores_conflicting_wire_category_while_unknown_uses_it() {
+        let spoofed_direct = TaskError {
+            code: TaskErrorCode::EngineCrashed,
+            category: Some(TaskErrorCategory::CapacityOrState),
+            message: "worker crashed".to_owned(),
+            details: None,
+            retry_after_ms: None,
+        };
+        assert_eq!(
+            spoofed_direct.effective_category(),
+            TaskErrorCategory::ExecutionFailure
+        );
+        assert!(spoofed_direct.counts_toward_cooldown());
+        assert!(!spoofed_direct.allows_fast_failover());
+        assert!(spoofed_direct.is_retryable_by_routing());
+        assert!(!spoofed_direct.is_client_error());
+
+        let spoofed_wire: TaskError = serde_json::from_str(
+            r#"{
+                "code": "engine_crashed",
+                "category": "capacity_or_state",
+                "message": "segfault"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            spoofed_wire.effective_category(),
+            TaskErrorCategory::ExecutionFailure
+        );
+        assert!(spoofed_wire.counts_toward_cooldown());
+        assert!(!spoofed_wire.allows_fast_failover());
+
+        let spoofed_invalid_input: TaskError = serde_json::from_str(
+            r#"{
+                "code": "invalid_input",
+                "category": "capacity_or_state",
+                "message": "bad param"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            spoofed_invalid_input.effective_category(),
+            TaskErrorCategory::CallerInvalidInput
+        );
+        assert!(spoofed_invalid_input.is_client_error());
+        assert!(!spoofed_invalid_input.allows_fast_failover());
+        assert!(!spoofed_invalid_input.counts_toward_cooldown());
+
+        for wire_cat in [
+            TaskErrorCategory::CapacityOrState,
+            TaskErrorCategory::ExecutionFailure,
+            TaskErrorCategory::CallerInvalidInput,
+            TaskErrorCategory::AuthorizationOrCancelled,
+        ] {
+            let err = TaskError {
+                code: TaskErrorCode::Unknown,
+                category: Some(wire_cat),
+                message: "future code".to_owned(),
+                details: None,
+                retry_after_ms: None,
+            };
+            assert_eq!(err.effective_category(), wire_cat);
+        }
+
+        let unknown_no_cat = TaskError {
+            code: TaskErrorCode::Unknown,
+            category: None,
+            message: "future code without category".to_owned(),
+            details: None,
+            retry_after_ms: None,
+        };
+        assert_eq!(
+            unknown_no_cat.effective_category(),
+            TaskErrorCategory::ExecutionFailure
+        );
     }
 
     #[test]
