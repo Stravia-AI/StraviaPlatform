@@ -1,0 +1,15 @@
+[package]
+name = "stravia-worker-contract"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Pure transport-neutral wire protocol, DTOs, framing, and error contracts shared between Stravia Platform and StraviaWorker"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
