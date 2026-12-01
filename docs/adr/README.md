@@ -45,6 +45,7 @@
 - [0073-register-runtime-catalog-profiles-through-base-vendor.md](0073-register-runtime-catalog-profiles-through-base-vendor.md)：由 base Vendor 注册运行时目录 Profile。
 - [ADR-0078](0078-suspend-provider-routing-on-guarded-allowance-exhaustion.md)：受守护额度耗尽可暂停 Provider 路由。
 - [ADR-0084](0084-pin-provider-model-fields-individually.md)：逐字段钉住 Provider Model 快照。
+- [ADR-0104](0104-worker-engine-targets-and-physical-unit-billing.md)：平台自管算力节点作为一等路由目标，与云端 Wasm Vendor 平等混排并支持非 Token 物理单位计费。
 
 ## Vendor 插件与网络
 
@@ -60,6 +61,7 @@
 - [ADR-0094](0094-own-vendor-egress-with-rama-and-patched-rustls.md)：用 rama 和补丁版 rustls 统一 Vendor 出站。
 - [ADR-0095](0095-describe-client-egress-as-host-shapes.md)：通过宿主 Egress Shape 配置客户端出站。
 - [ADR-0101](0101-host-native-vendor-codec-and-platform-interfaces.md)：由宿主原生提供标准协议 Codec 与共享平台能力。
+- [ADR-0106](0106-builtin-web-fetch-iris-offload-and-offload-policy.md)：全版本内置轻量 Web Fetch，EE 经 `WebProviderFactory` 叠加 `StraviaIris` 动态补强并确立三档卸载策略。
 
 ## 平台工具与内置 Agent
 
@@ -79,6 +81,7 @@
 - [ADR-0092](0092-replace-multipart-artifact-upload-with-single-request.md)：用单次请求上传 Artifact。
 - [ADR-0097](0097-store-api-key-transparent-injections-as-a-set.md)：将 API Key 的透明注入选择保存为集合。
 - [ADR-0099](0099-centralized-mcp-management-and-http-bridge.md)：集中管理 MCP 服务、多作用域入口与 HTTP 转 MCP 桥接。
+- [ADR-0105](0105-audio-gateway-stt-bridge-and-managed-engine-runners.md)：接入音频网关、`StraviaGenerate(speech)`、`audio-understanding` STT 桥接与受管引擎子进程隔离。
 
 ## 凭据保护
 
@@ -115,3 +118,10 @@
 - [ADR-0059](0059-connect-client-apply-upserts-provider-not-model.md)：Connect Client Apply 更新 Provider 而非逻辑 Model。
 - [0073-cutover-to-single-baseline-schema.md](0073-cutover-to-single-baseline-schema.md)：每种数据库仅维护一个建库基线。
 - [ADR-0079](0079-keep-console-chat-history-in-the-admin-client.md)：对话历史留在管理客户端本地。
+
+## 执行节点（StraviaWorker）
+
+- [ADR-0102](0102-monorepo-worker-boundary-and-offline-entitlements.md)：收敛 StraviaWorker 跨仓边界，守住零 AGPL 传递依赖红线并采用 Worker 内置公钥离线验签三方交集授权。
+- [ADR-0103](0103-reverse-ws-worker-protocol-streams-and-transfer-grants.md)：确立反向 WebSocket 控制面、按需独立二进制数据流、相对路径双向鉴权 Transfer Grant 与 60 秒闪断对账。
+- [ADR-0109](0109-tiered-worker-distribution-content-addressed-models-and-sidecar.md)：采用两层按需分发与上游引擎运行期 `dlopen` 解耦、内容寻址模型池及跨平台 Sidecar 进程树托管。
+- [ADR-0110](0110-worker-dual-ledger-migrations-console-ia-and-desktop-ipc.md)：确立 CE/EE 物理双账本迁移、观测大表原地多态演进、控制台信息架构与 Desktop IPC 零重叠边界。
