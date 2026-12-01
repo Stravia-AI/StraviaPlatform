@@ -15,7 +15,8 @@ pub mod entitlement;
 pub mod snapshot;
 // Ticket 03 modules anchor (stream, transfer)
 // Ticket 04 modules anchor (component, extension, task)
-// Ticket 05 modules anchor (model_download, model_ops)
+pub mod model_download;
+pub mod model_ops;
 // Ticket 06 modules anchor (control, envelope)
 
 pub use constants::*;
@@ -44,5 +45,16 @@ pub use snapshot::{
 };
 // Ticket 03 re-exports anchor
 // Ticket 04 re-exports anchor
-// Ticket 05 re-exports anchor
+pub use model_download::{
+    ActiveDownloadJobSnapshot, DownloadJobState, FileChecksum, HubFileEntry, HubGatedCredential,
+    HubKind, HubRepoSummary, HubResolveOutcome, HubResolveQuery, HubResolveRequest,
+    HubResolveResponse, MirrorCandidate, MirrorPreference, ModelDownloadCancel, ModelDownloadFile,
+    ModelDownloadFinished, ModelDownloadOutcome, ModelDownloadPause, ModelDownloadProgress,
+    ModelDownloadResume, ModelDownloadStage, ModelDownloadStart,
+};
+pub use model_ops::{
+    LocalModelCandidate, ModelDeleteRequest, ModelDeleteResponse, ModelImportLocalRequest,
+    ModelImportLocalResponse, ModelProbeLocalRequest, ModelProbeLocalResponse, StorageGcRequest,
+    StorageGcResponse,
+};
 // Ticket 06 re-exports anchor
