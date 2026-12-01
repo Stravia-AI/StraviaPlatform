@@ -12,6 +12,8 @@ pub mod version;
 
 // Ticket 02 modules anchor (enrollment, entitlement, snapshot)
 // Ticket 03 modules anchor (stream, transfer)
+pub mod stream;
+pub mod transfer;
 // Ticket 04 modules anchor (component, extension, task)
 // Ticket 05 modules anchor (model_download, model_ops)
 // Ticket 06 modules anchor (control, envelope)
@@ -32,6 +34,17 @@ pub use version::{
 
 // Ticket 02 re-exports anchor
 // Ticket 03 re-exports anchor
+pub use stream::{
+    AudioFormat, BINARY_FLAG_COMPRESSED, BINARY_FLAG_DISCONTINUITY, BINARY_FLAG_FINAL,
+    BINARY_STREAM_HEADER_LEN, BINARY_STREAM_HEADER_VERSION, BinaryFrameKind, BinaryHeaderError,
+    BinaryStreamHeader, MAX_BINARY_FRAME_PAYLOAD_BYTES, OpenStream, OpenStreamAck,
+    OpenStreamRejected, STREAM_NAMESPACE_CORE_TTS, StreamControlMessage, StreamEof, StreamError,
+    StreamMeta,
+};
+pub use transfer::{
+    ResolvedWorkerUrl, TransferAuthMode, TransferGrant, TransferMethod, TransferUploadResponse,
+    UrlResolutionError, redact_url, resolve_stream_url, resolve_transfer_url,
+};
 // Ticket 04 re-exports anchor
 // Ticket 05 re-exports anchor
 // Ticket 06 re-exports anchor
