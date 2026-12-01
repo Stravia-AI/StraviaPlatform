@@ -1,9 +1,28 @@
+pub mod auth;
+pub mod bootstrap;
+#[cfg(test)]
+mod control_plane_tests;
 pub mod crypto;
+pub mod in_memory;
+pub mod registry;
 pub mod seams;
 pub mod settings;
 #[cfg(test)]
 mod tests;
 pub mod types;
+
+pub use auth::{
+    AuthenticatedWorker, WorkerAuthError, WorkerAuthKind, WorkerAuthService, parse_bearer_header,
+    query_contains_forbidden_credential,
+};
+pub use bootstrap::SidecarBootstrapManager;
+pub use in_memory::InMemoryWorkerConnectionRegistry;
+pub use registry::{
+    ControlCloseFrame, ControlFrame, ControlFrameSink, ControlFrameSource, ControlTransportError,
+    WorkerCapacityChanged, WorkerComponentJobHandle, WorkerConnectionRegistry,
+    WorkerControlPlaneConfig, WorkerControlSeams, WorkerControlStream, WorkerDispatchError,
+    WorkerEvent, WorkerRuntimeConnectionState, WorkerRuntimeSnapshot, WorkerTaskHandle,
+};
 
 pub use seams::{
     CE_MAX_ONLINE_WORKERS, CeSingleWorkerAdmissionPolicy, CeWorkerEntitlementProvider,

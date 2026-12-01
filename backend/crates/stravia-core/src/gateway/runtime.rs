@@ -306,6 +306,9 @@ impl Gateway {
     }
 
     pub async fn shutdown(&self) {
+        self.worker_connection_registry
+            .broadcast_server_going_away(1000, Some("platform gateway shutting down".to_owned()))
+            .await;
         self.lifecycle.shutdown().await;
         self.observation.shutdown().await;
         self.runtime_cache.shutdown().await;
@@ -705,6 +708,36 @@ impl Gateway {
         let catalog_base_url = config.catalog_base_url.clone();
         let custom_currency = storage.money().custom_currency().await?;
         let ephemeral_transfer_root = paths.artifacts().join("worker-ephemeral");
+        let worker_entitlement_provider: Arc<
+            parking_lot::RwLock<Arc<dyn crate::worker::WorkerEntitlementProvider>>,
+        > = Arc::new(parking_lot::RwLock::new(Arc::new(
+            crate::worker::CeWorkerEntitlementProvider,
+        )));
+        let worker_admission_policy: Arc<
+            parking_lot::RwLock<Arc<dyn crate::worker::WorkerAdmissionPolicy>>,
+        > = Arc::new(parking_lot::RwLock::new(Arc::new(
+            crate::worker::CeSingleWorkerAdmissionPolicy,
+        )));
+        let worker_extension_registry = Arc::new(parking_lot::RwLock::new(
+            crate::worker::WorkerExtensionRegistry::default(),
+        ));
+        let sidecar_bootstrap = crate::worker::SidecarBootstrapManager::new();
+        let worker_auth = crate::worker::WorkerAuthService::new(
+            Arc::clone(&storage),
+            Arc::clone(&instance_id),
+            sidecar_bootstrap.clone(),
+        );
+        let worker_connection_registry: Arc<dyn crate::worker::WorkerConnectionRegistry> =
+            Arc::new(crate::worker::InMemoryWorkerConnectionRegistry::new(
+                Arc::clone(&storage),
+                Arc::clone(&instance_id),
+                crate::worker::WorkerControlSeams {
+                    admission_policy: Arc::clone(&worker_admission_policy),
+                    entitlement_provider: Arc::clone(&worker_entitlement_provider),
+                    extension_registry: Arc::clone(&worker_extension_registry),
+                },
+                crate::worker::WorkerControlPlaneConfig::default(),
+            ));
         let mut gw = Self {
             config,
             storage,
@@ -777,18 +810,15 @@ impl Gateway {
             maintenance_sweep_hook: Arc::new(parking_lot::RwLock::new(Arc::new(
                 crate::worker::NoopMaintenanceSweepHook,
             ))),
-            worker_entitlement_provider: Arc::new(parking_lot::RwLock::new(Arc::new(
-                crate::worker::CeWorkerEntitlementProvider,
-            ))),
-            worker_admission_policy: Arc::new(parking_lot::RwLock::new(Arc::new(
-                crate::worker::CeSingleWorkerAdmissionPolicy,
-            ))),
-            worker_extension_registry: Arc::new(parking_lot::RwLock::new(
-                crate::worker::WorkerExtensionRegistry::default(),
-            )),
+            worker_entitlement_provider,
+            worker_admission_policy,
+            worker_extension_registry,
             orphan_ephemeral_cleaner: Arc::new(parking_lot::RwLock::new(Arc::new(
                 crate::worker::LocalEphemeralTransferCleaner::new(ephemeral_transfer_root),
             ))),
+            sidecar_bootstrap,
+            worker_auth,
+            worker_connection_registry,
             lifecycle_owner: true,
         };
         crate::startup_progress::report(

@@ -159,6 +159,9 @@ pub struct Gateway {
         Arc<parking_lot::RwLock<crate::worker::WorkerExtensionRegistry>>,
     pub(crate) orphan_ephemeral_cleaner:
         Arc<parking_lot::RwLock<Arc<dyn crate::worker::OrphanEphemeralFileCleaner>>>,
+    pub(crate) sidecar_bootstrap: crate::worker::SidecarBootstrapManager,
+    pub(crate) worker_auth: crate::worker::WorkerAuthService,
+    pub(crate) worker_connection_registry: Arc<dyn crate::worker::WorkerConnectionRegistry>,
     lifecycle_owner: bool,
 }
 
@@ -229,6 +232,9 @@ impl Gateway {
             worker_admission_policy: Arc::clone(&self.worker_admission_policy),
             worker_extension_registry: Arc::clone(&self.worker_extension_registry),
             orphan_ephemeral_cleaner: Arc::clone(&self.orphan_ephemeral_cleaner),
+            sidecar_bootstrap: self.sidecar_bootstrap.clone(),
+            worker_auth: self.worker_auth.clone(),
+            worker_connection_registry: Arc::clone(&self.worker_connection_registry),
             lifecycle_owner,
         }
     }
@@ -263,6 +269,18 @@ impl Gateway {
 
     pub fn orphan_ephemeral_cleaner(&self) -> Arc<dyn crate::worker::OrphanEphemeralFileCleaner> {
         Arc::clone(&self.orphan_ephemeral_cleaner.read())
+    }
+
+    pub fn sidecar_bootstrap(&self) -> &crate::worker::SidecarBootstrapManager {
+        &self.sidecar_bootstrap
+    }
+
+    pub fn worker_auth(&self) -> &crate::worker::WorkerAuthService {
+        &self.worker_auth
+    }
+
+    pub fn worker_connection_registry(&self) -> &Arc<dyn crate::worker::WorkerConnectionRegistry> {
+        &self.worker_connection_registry
     }
 
     pub async fn run_short_lived_worker_sweep_at(&self, now_ms: i64) -> anyhow::Result<()> {
