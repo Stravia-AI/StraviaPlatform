@@ -38,16 +38,30 @@ class FakeApi implements UpdateApi {
   checks = 0
   channelChanges: UpdateChannel[] = []
   failChannelChange: Error | null = null
+  failNextCheck: Error | null = null
+  nextGetResolver: ((status: UpdateStatus) => void) | null = null
+  deferNextGet = false
   nextCheckResolver: ((status: UpdateStatus) => void) | null = null
   deferNextCheck = false
   status = structuredClone(available)
 
   get(): Promise<UpdateStatus> {
+    if (this.deferNextGet) {
+      this.deferNextGet = false
+      const { promise, resolve } = Promise.withResolvers<UpdateStatus>()
+      this.nextGetResolver = resolve
+      return promise
+    }
     return Promise.resolve(structuredClone(this.status))
   }
 
   check(): Promise<UpdateStatus> {
     this.checks += 1
+    if (this.failNextCheck) {
+      const error = this.failNextCheck
+      this.failNextCheck = null
+      return Promise.reject(error)
+    }
     if (this.deferNextCheck) {
       this.deferNextCheck = false
       const { promise, resolve } = Promise.withResolvers<UpdateStatus>()
@@ -274,5 +288,55 @@ describe('ProductUpdateCoordinator', () => {
     coordinator.closeNotesDialog()
     expect(coordinator.notesDialog).toBeNull()
     expect(snapshots).toEqual(['1.2.0', null])
+  })
+
+  test('automaticCheck failure recovers from checking phase and preserves loaded version', async () => {
+    const api = new FakeApi()
+    api.status = {
+      ...structuredClone(available),
+      current_version: '0.7.9',
+      check_status: 'idle',
+      last_success_at: null,
+      available_update: null,
+    }
+    const coordinator = new ProductUpdateController(api)
+    await coordinator.load()
+    expect(coordinator.status?.current_version).toBe('0.7.9')
+
+    api.failNextCheck = new Error('gateway timeout')
+    await coordinator.automaticCheck()
+    expect(coordinator.state.phase).toBe('idle')
+    expect(coordinator.status?.current_version).toBe('0.7.9')
+
+    api.status = { ...api.status, check_status: 'up-to-date', last_success_at: '2026-12-01T00:00:00Z' }
+    expect(await coordinator.manualCheck()).toBe('up-to-date')
+    expect(coordinator.state.phase).toBe('up-to-date')
+  })
+
+  test('load resolving during an in-flight check populates status without clearing checking phase', async () => {
+    const api = new FakeApi()
+    api.status = {
+      ...structuredClone(available),
+      current_version: '0.7.9',
+      check_status: 'idle',
+      last_success_at: null,
+      available_update: null,
+    }
+    const coordinator = new ProductUpdateController(api)
+
+    api.deferNextGet = true
+    api.deferNextCheck = true
+    const loadPromise = coordinator.load()
+    const checkPromise = coordinator.manualCheck()
+    expect(coordinator.state.phase).toBe('checking')
+
+    api.nextGetResolver?.(structuredClone(api.status))
+    await loadPromise
+    expect(coordinator.status?.current_version).toBe('0.7.9')
+    expect(coordinator.state.phase).toBe('checking')
+
+    api.nextCheckResolver?.({ ...structuredClone(api.status), check_status: 'up-to-date' })
+    expect(await checkPromise).toBe('up-to-date')
+    expect(coordinator.state.phase).toBe('up-to-date')
   })
 })

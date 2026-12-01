@@ -163,6 +163,7 @@ export class ProductUpdateController {
   readonly #listener: SnapshotListener
   readonly #notifiedVersions = new Set<string>()
   #automaticStarted = false
+  #loadInFlight: Promise<void> | null = null
   #checkInFlight: Promise<UpdateStatus> | null = null
   #stateEpoch = 0
 
@@ -177,11 +178,39 @@ export class ProductUpdateController {
   }
 
   async load(): Promise<void> {
+    if (this.#loadInFlight) return this.#loadInFlight
+    const task = this.executeLoad(this.#stateEpoch)
+    this.#loadInFlight = task
     try {
-      this.applyStatus(await this.#api.get())
+      await task
+    } finally {
+      if (this.#loadInFlight === task) {
+        this.#loadInFlight = null
+      }
+    }
+  }
+
+  private async executeLoad(epoch: number): Promise<void> {
+    try {
+      const status = await this.#api.get()
+      if (epoch !== this.#stateEpoch) return
+      if (this.#checkInFlight) {
+        if (!this.status) {
+          this.status = status
+          this.publish()
+        }
+        return
+      }
+      this.applyStatus(status)
     } catch (error) {
-      this.state = { ...initialViewState, phase: 'error', error: errorMessage(error) }
-      this.publish()
+      if (
+        epoch === this.#stateEpoch &&
+        !this.#checkInFlight &&
+        !['downloading', 'downloaded', 'installing'].includes(this.state.phase)
+      ) {
+        this.state = { ...initialViewState, phase: 'error', error: errorMessage(error) }
+        this.publish()
+      }
     }
   }
 
@@ -232,6 +261,7 @@ export class ProductUpdateController {
     }
     const status = await this.#api.setChannel(channel)
     this.#stateEpoch += 1
+    this.#loadInFlight = null
     this.#checkInFlight = null
     this.notification = null
     if (
@@ -345,6 +375,16 @@ export class ProductUpdateController {
         this.applyStatus(status)
       }
       return this.status ?? status
+    } catch (error) {
+      if (epoch === this.#stateEpoch && this.state.phase === 'checking') {
+        this.state = {
+          ...initialViewState,
+          phase: this.status?.check_status ?? 'idle',
+          targetVersion: this.status?.available_update?.version ?? null,
+        }
+        this.publish()
+      }
+      throw error
     } finally {
       if (this.#checkInFlight === request) {
         this.#checkInFlight = null

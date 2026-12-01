@@ -71,8 +71,9 @@ afterNavigate(({ from, shallow, type }) => {
 })
 
 let authReady = $state(false)
+const isPublicAuthRoute = $derived(page.url.pathname === '/login' || page.url.pathname === '/setup')
 $effect(() => {
-  if (authReady && page.url.pathname !== '/login' && page.url.pathname !== '/setup') void chat.start()
+  if (authReady && !isPublicAuthRoute) void chat.start()
 })
 $effect(() => {
   if (!browser || !authReady) return
@@ -89,6 +90,7 @@ let desktopStartup = $state.raw<DesktopStartupState>(initialDesktopStartupState)
 let serverStartup = $state.raw<ServerStartupState>(initialServerStartupState)
 let serverConnectionError = $state(false)
 let serverAuthenticationError = $state<'unavailable' | 'forbidden'>()
+const updatesReady = $derived(authReady && !isPublicAuthRoute && (!isTauri || desktopStartup.status === 'ready'))
 const serverSurfaceState = $derived<ServerStartupState>(
   serverStartup.status === 'ready' && !authReady
     ? {
@@ -112,6 +114,38 @@ const updates = new ProductUpdateCoordinator(admin.updates, browser && isTauri ?
 
 setProductUpdateCoordinator(updates)
 
+// 登录页与初始化页不会触发更新查询；登录后通过 SPA 跳转离开公开鉴权页时再加载本地状态并触发自动检查。
+$effect(() => {
+  if (!updatesReady) return
+
+  let active = true
+  let disconnect: (() => void) | undefined
+
+  void (async () => {
+    try {
+      await updates.load()
+      if (!active) return
+
+      const stop = await updates.connectDesktopBridge()
+      if (!active) {
+        stop()
+        return
+      }
+      disconnect = stop
+
+      if (import.meta.env.MODE !== 'desktop-e2e') await updates.automaticCheck()
+    } catch {
+      // Product update integration is optional and must not hide an otherwise ready gateway.
+      console.warn('Stravia product update integration is unavailable')
+    }
+  })()
+
+  return () => {
+    active = false
+    disconnect?.()
+  }
+})
+
 // The WDIO plugin installs a desktop automation bridge as a module side effect, so desktop-e2e must load it before startup/auth work.
 const desktopE2eBridge =
   browser && isTauri && import.meta.env.MODE === 'desktop-e2e' ? import('@wdio/tauri-plugin') : Promise.resolve()
@@ -123,7 +157,6 @@ onMount(() => {
   let applicationInitializationStarted = false
   let disconnectDesktopStartup: (() => void) | undefined
   let disconnectServerStartup: (() => void) | undefined
-  let disconnectDesktopUpdates: (() => void) | undefined
 
   const failDesktopStartup = (stage: 'session' | 'desktop', details: string) => {
     if (disposed) return
@@ -184,20 +217,6 @@ onMount(() => {
     if (desktop && desktopStartup.status !== 'ready') return
 
     authReady = true
-
-    if (window.location.pathname === '/login' || window.location.pathname === '/setup') return
-
-    try {
-      if (import.meta.env.MODE === 'desktop-e2e') await updates.load()
-      else await updates.automaticCheck()
-
-      const disconnect = await updates.connectDesktopBridge()
-      if (disposed) disconnect()
-      else disconnectDesktopUpdates = disconnect
-    } catch {
-      // Product update integration is optional and must not hide an otherwise ready gateway.
-      console.warn('Stravia product update integration is unavailable')
-    }
   }
 
   const applyDesktopStartup = (state: DesktopStartupState) => {
@@ -244,7 +263,6 @@ onMount(() => {
     disposed = true
     disconnectDesktopStartup?.()
     disconnectServerStartup?.()
-    disconnectDesktopUpdates?.()
   }
 })
 </script>
