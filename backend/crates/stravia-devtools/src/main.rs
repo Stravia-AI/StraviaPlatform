@@ -13,7 +13,6 @@ mod scenarios;
 
 mod schema;
 mod verify_egress_shape;
-mod wit_compat;
 
 #[derive(Parser)]
 #[command(
@@ -58,7 +57,7 @@ async fn main() -> Result<()> {
     init_tracing();
     let cli = Cli::parse();
     match cli.command {
-        Command::WitCompat => wit_compat::run(),
+        Command::WitCompat => stravia_devtools::wit_compat::run(),
         Command::CaptureClient(args) => capture_client::run(args).await,
         Command::VerifyEgressShape(args) => verify_egress_shape::run(args).await,
         Command::PluginCatalog(args) => plugin_catalog::run(args).await,

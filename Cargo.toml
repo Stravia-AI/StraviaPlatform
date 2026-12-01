@@ -205,12 +205,82 @@ debug = true
 split-debuginfo = "unpacked"
 incremental = true
 
+# 工作区 build.rs 保持不优化；第三方 proc-macro 因 package."*" 优先级高于 build-override，
+# 需在下方按 crate 显式覆盖，避免无法被 sccache 缓存的 proc-macro 在每次 CI 中以 -O3 重编。
+[profile.dev.build-override]
+opt-level = 0
+
 [profile.dev.package."*"]
 opt-level = 3
 # 工作区保留完整变量调试；外部依赖关闭调试信息，降低增量构建体积与链接/PDB 耗时。
 # 不在此处关闭 debug-assertions：sqlx-core::rt::timeout 依赖 #[cfg(debug_assertions)]
 # 对内部 Future 做 Box::pin，关闭会导致 opt-level = 0 工作区测试在默认 2MB 线程栈上溢出。
 debug = 0
+
+# sccache 无法缓存 proc-macro（调用系统链接器）；将主要跨平台 proc-macro 保持 opt-level = 0，
+# 同时保留 syn / quote / sqlx-macros-core 等可缓存 rlib 的 -O3 以维持宏展开速度。
+[profile.dev.package.async-recursion]
+opt-level = 0
+[profile.dev.package.async-trait]
+opt-level = 0
+[profile.dev.package.clap_derive]
+opt-level = 0
+[profile.dev.package.cssparser-macros]
+opt-level = 0
+[profile.dev.package.darling_macro]
+opt-level = 0
+[profile.dev.package.derive_builder_macro]
+opt-level = 0
+[profile.dev.package.derive_more-impl]
+opt-level = 0
+[profile.dev.package.displaydoc]
+opt-level = 0
+[profile.dev.package.futures-macro]
+opt-level = 0
+[profile.dev.package.phf_macros]
+opt-level = 0
+[profile.dev.package.pulley-macros]
+opt-level = 0
+[profile.dev.package.rama-macros]
+opt-level = 0
+[profile.dev.package.rust-embed-impl]
+opt-level = 0
+[profile.dev.package.schemars_derive]
+opt-level = 0
+[profile.dev.package.serde_derive]
+opt-level = 0
+[profile.dev.package.serde_repr]
+opt-level = 0
+[profile.dev.package.serde_with_macros]
+opt-level = 0
+[profile.dev.package.sqlx-macros]
+opt-level = 0
+[profile.dev.package.strum_macros]
+opt-level = 0
+[profile.dev.package.tauri-macros]
+opt-level = 0
+[profile.dev.package.thiserror-impl]
+opt-level = 0
+[profile.dev.package.time-macros]
+opt-level = 0
+[profile.dev.package.tokio-macros]
+opt-level = 0
+[profile.dev.package.tracing-attributes]
+opt-level = 0
+[profile.dev.package.wasmtime-internal-component-macro]
+opt-level = 0
+[profile.dev.package.wit-bindgen-rust-macro]
+opt-level = 0
+[profile.dev.package.yoke-derive]
+opt-level = 0
+[profile.dev.package.zerocopy-derive]
+opt-level = 0
+[profile.dev.package.zerofrom-derive]
+opt-level = 0
+[profile.dev.package.zeroize_derive]
+opt-level = 0
+[profile.dev.package.zerovec-derive]
+opt-level = 0
 
 # Cargo 是否复用运行期产物会影响 bindgen 依赖的默认 debuginfo；
 # 固定这两个包，避免仅切换 workspace 成员就让原生 TLS 构建失效。

@@ -264,7 +264,11 @@ jobs:
         with:
           path: |
             target/vendor-plugins
+            target/vendor-plugins-all
+            target/vendor-test-fixtures
             .task/checksum/build-vendors
+            .task/checksum/build-vendors-all
+            .task/checksum/build-vendor-fixtures
           key: vendor-fixtures-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', '.cargo/config.toml', 'backend/crates/stravia-vendor-*/**', 'backend/crates/stravia-protocol-codec/**', 'backend/crates/stravia-runtime-contract/**', 'backend/crates/stravia-core/assets/providers.stravia.json', 'frontend/stravia-webui/src/assets/icons/*.svg', 'tests/common/build-plugin-marketplace-fixtures.ts') }}
 
       - name: Build WebUI dist and bundled base Wasm vendor once
@@ -452,7 +456,7 @@ jobs:
           REPOSITORY_ID: ${{ vars.OFFICIAL_REPOSITORY_ID || '1350654373' }}
         run: |
           # Use dev profile (dependencies stay opt-level=3 per Cargo.toml, workspace avoids thin-LTO/CGU=1
-          # rebuilds and reuses warm CI dev sccache from `wit-compat`).
+          # rebuilds and reuses warm CI dev sccache).
           cargo run --locked -p stravia-devtools --bin stravia-tools -- plugin-catalog \
             --repository-id "${REPOSITORY_ID}" --release-tag "${RELEASE_TAG}" \
             --host-version-req ">=${RELEASE_VERSION}" --published-at "${PUBLISHED_AT}" \
@@ -758,6 +762,13 @@ jobs:
           key: tauri-tools-v1-${{ matrix.suffix }}-cli2.12.6
           restore-keys: |
             tauri-tools-v1-${{ matrix.suffix }}-
+
+      - name: Cache cargo-xwin MSVC CRT & Windows SDK (when not prebuilt in image)
+        if: steps.bootstrap.outputs.xwin_prebuilt != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.XWIN_CACHE_DIR }}
+          key: xwin-msvc-v1-${{ env.XWIN_VERSION }}-${{ env.CARGO_XWIN_VERSION }}
 
       - name: Restore Windows sccache (rolling)
         id: sccache-cache

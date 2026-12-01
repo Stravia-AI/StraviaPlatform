@@ -321,7 +321,7 @@ tasks:
     deps: [check:web, build:vendors]
     cmds:
       - cargo fmt --all -- --check
-      - cargo run --locked -p stravia-devtools --bin stravia-tools -- wit-compat
+      - cargo run --locked -p stravia-devtools --no-default-features --bin stravia-wit-compat
       - cargo clippy --locked --workspace --exclude stravia-vendor-capability-contract-fixture --exclude stravia-vendor-lifecycle-contract-fixture --exclude stravia-vendor-management-contract-fixture --exclude stravia-vendor-manual-contract-fixture --exclude stravia-vendor-net-1-0-compat-fixture --exclude stravia-vendor-state-contract-fixture --all-targets -- -D warnings
 
   test:

@@ -234,8 +234,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/eslint
-          key: ci-eslint-v1-${{ hashFiles('frontend/stravia-webui/eslint.config.js', 'frontend/stravia-webui/tsconfig*.json') }}
+          key: ci-eslint-v1-${{ hashFiles('frontend/stravia-webui/eslint.config.js', 'frontend/stravia-webui/tsconfig*.json') }}-${{ hashFiles('frontend/stravia-webui/src/**', 'frontend/stravia-webui/test/**', 'frontend/stravia-webui/e2e/**') }}
           restore-keys: |
+            ci-eslint-v1-${{ hashFiles('frontend/stravia-webui/eslint.config.js', 'frontend/stravia-webui/tsconfig*.json') }}-
             ci-eslint-v1-
 
       - name: Run CI script unit tests (GitHub & Forgejo)
@@ -329,8 +330,24 @@ jobs:
         with:
           path: |
             target/vendor-plugins
+            target/vendor-plugins-all
+            target/vendor-test-fixtures
             .task/checksum/build-vendors
+            .task/checksum/build-vendors-all
+            .task/checksum/build-vendor-fixtures
           key: vendor-fixtures-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', '.cargo/config.toml', 'backend/crates/stravia-vendor-*/**', 'backend/crates/stravia-protocol-codec/**', 'backend/crates/stravia-runtime-contract/**', 'backend/crates/stravia-core/assets/providers.stravia.json', 'frontend/stravia-webui/src/assets/icons/*.svg', 'tests/common/build-plugin-marketplace-fixtures.ts') }}
+
+      - name: Restore Linux x64 clippy Cargo target cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: cargo-target-v1-linux-x64-clippy-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+          restore-keys: |
+            cargo-target-v1-linux-x64-clippy-
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
@@ -344,7 +361,7 @@ jobs:
 
       - name: Check WIT compatibility and clippy
         run: |
-          cargo run --locked -p stravia-devtools --bin stravia-tools -- wit-compat
+          cargo run --locked -p stravia-devtools --no-default-features --bin stravia-wit-compat
           cargo clippy --locked --workspace \
             --exclude stravia-vendor-capability-contract-fixture \
             --exclude stravia-vendor-lifecycle-contract-fixture \
@@ -353,6 +370,24 @@ jobs:
             --exclude stravia-vendor-net-1-0-compat-fixture \
             --exclude stravia-vendor-state-contract-fixture \
             --all-targets -- -D warnings
+
+      - name: Prune Linux x64 clippy Cargo target cache
+        id: target-cache-prune
+        if: always()
+        env:
+          TARGET_CACHE_HIT: ${{ steps.target-cache.outputs.cache-hit }}
+        run: python3 .github/scripts/cargo_target_cache.py prune --profile-dir target/debug
+
+      - name: Save Linux x64 clippy Cargo target cache
+        if: always() && steps.target-cache-prune.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: |
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: cargo-target-v1-linux-x64-clippy-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
 
       - name: Show sccache stats
         id: sccache-stats
@@ -370,19 +405,18 @@ jobs:
           path: ~/.cache/sccache
           key: sccache-linux-x64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}-clippy
 
-  # Unified Linux Rust test & E2E artifact lane: unit tests (via cargo-nextest), doc tests,
-  # and shared E2E service binaries reuse target/, sccache, and prepared Wasm vendors.
+  # Linux Rust unit & doc test lane (runs in parallel with build-e2e-services so E2E jobs do not wait on nextest).
   rust-ci:
-    name: Rust unit tests & shared E2E build
+    name: Rust unit tests
     needs: changes
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.full == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     container:
       image: git.stravia.cn/stravia/stravia-ci:x64
       credentials:
         username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
         password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
-    timeout-minutes: 120
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -391,8 +425,8 @@ jobs:
         id: bootstrap
         env:
           NEED_LINUX_DESKTOP: "0"
-          NEED_NEXTEST: ${{ (needs.changes.outputs.rust == 'true' || needs.changes.outputs.full == 'true') && '1' || '0' }}
-          NEED_UV: "1"
+          NEED_NEXTEST: "1"
+          NEED_UV: "0"
           RUST_TARGETS: "wasm32-wasip2"
         run: bash .github/scripts/bootstrap_toolchain.sh
 
@@ -443,6 +477,18 @@ jobs:
             .task/checksum/build-vendor-fixtures
           key: vendor-fixtures-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', '.cargo/config.toml', 'backend/crates/stravia-vendor-*/**', 'backend/crates/stravia-protocol-codec/**', 'backend/crates/stravia-runtime-contract/**', 'backend/crates/stravia-core/assets/providers.stravia.json', 'frontend/stravia-webui/src/assets/icons/*.svg', 'tests/common/build-plugin-marketplace-fixtures.ts') }}
 
+      - name: Restore Linux x64 unit-test Cargo target cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: cargo-target-v1-linux-x64-test-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+          restore-keys: |
+            cargo-target-v1-linux-x64-test-
+
       - name: Prepare patched crates and vendor fixtures
         env:
           CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
@@ -478,7 +524,6 @@ jobs:
           key: vendor-fixtures-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', '.cargo/config.toml', 'backend/crates/stravia-vendor-*/**', 'backend/crates/stravia-protocol-codec/**', 'backend/crates/stravia-runtime-contract/**', 'backend/crates/stravia-core/assets/providers.stravia.json', 'frontend/stravia-webui/src/assets/icons/*.svg', 'tests/common/build-plugin-marketplace-fixtures.ts') }}
 
       - name: Run locked Rust unit test suite
-        if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.full == 'true'
         run: |
           bun tests/common/run-in-tempdir.ts cargo nextest run --locked --workspace \
             --exclude stravia-desktop \
@@ -497,6 +542,159 @@ jobs:
             --exclude stravia-vendor-manual-contract-fixture \
             --exclude stravia-vendor-net-1-0-compat-fixture \
             --exclude stravia-vendor-state-contract-fixture
+
+      - name: Prune Linux x64 unit-test Cargo target cache
+        id: target-cache-prune
+        if: always()
+        env:
+          TARGET_CACHE_HIT: ${{ steps.target-cache.outputs.cache-hit }}
+        run: python3 .github/scripts/cargo_target_cache.py prune --profile-dir target/debug
+
+      - name: Save Linux x64 unit-test Cargo target cache
+        if: always() && steps.target-cache-prune.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: |
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: cargo-target-v1-linux-x64-test-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+
+      - name: Show sccache stats
+        id: sccache-stats
+        if: always()
+        env:
+          CACHE_MATCHED_KEY: ${{ steps.sccache-cache.outputs.cache-matched-key }}
+          EXPECTED_KEY_PREFIX: sccache-linux-x64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
+        run: bash .github/scripts/sccache_check_save.sh
+
+      - name: Save Linux x64 sccache (rolling, even on test failure)
+        if: always() && steps.sccache-stats.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ~/.cache/sccache
+          key: sccache-linux-x64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}
+
+  # Parallel shared E2E artifact build: compiles WebUI dist + `--profile e2e` service binaries
+  # concurrently with `rust-ci` unit tests so downstream E2E suites start as soon as binaries are ready.
+  build-e2e-services:
+    name: Build shared E2E services & WebUI
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:x64
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Bootstrap Linux x64 Rust & Bun toolchain
+        id: bootstrap
+        env:
+          NEED_LINUX_DESKTOP: "0"
+          NEED_NEXTEST: "0"
+          NEED_UV: "0"
+          RUST_TARGETS: "wasm32-wasip2"
+        run: bash .github/scripts/bootstrap_toolchain.sh
+
+      - name: Restore Cargo registry and patched crates cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/patch
+            .task/checksum/prepare-crates
+          key: deps-cargo-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'patches/*+*.patch') }}
+          restore-keys: |
+            deps-cargo-v2-
+
+      - name: Restore Bun package cache
+        id: bun-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.bun/install/cache
+          key: deps-bun-v2-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            deps-bun-v2-
+
+      - name: Restore Linux x64 sccache (rolling)
+        id: sccache-cache
+        if: steps.bootstrap.outputs.sccache_remote != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/sccache
+          key: sccache-linux-x64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}-e2e
+          restore-keys: |
+            sccache-linux-x64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
+            sccache-linux-x64-
+
+      - name: Restore compiled Wasm vendor plugins & fixtures
+        id: vendor-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/vendor-plugins
+            target/vendor-plugins-all
+            target/vendor-test-fixtures
+            .task/checksum/build-vendors
+            .task/checksum/build-vendors-all
+            .task/checksum/build-vendor-fixtures
+          key: vendor-fixtures-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', '.cargo/config.toml', 'backend/crates/stravia-vendor-*/**', 'backend/crates/stravia-protocol-codec/**', 'backend/crates/stravia-runtime-contract/**', 'backend/crates/stravia-core/assets/providers.stravia.json', 'frontend/stravia-webui/src/assets/icons/*.svg', 'tests/common/build-plugin-marketplace-fixtures.ts') }}
+
+      - name: Restore Linux x64 E2E Cargo target cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/e2e/deps
+            target/e2e/build
+            target/e2e/.fingerprint
+          key: cargo-target-v1-linux-x64-e2e-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+          restore-keys: |
+            cargo-target-v1-linux-x64-e2e-
+
+      - name: Prepare patched crates and vendor fixtures
+        env:
+          CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
+        run: |
+          bash .github/scripts/prepare_cargo_deps.sh
+          task build:vendor-fixtures
+
+      - name: Save Cargo registry and patched crates cache
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/patch
+            .task/checksum/prepare-crates
+          key: deps-cargo-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'patches/*+*.patch') }}
+
+      - name: Save compiled Wasm vendor plugins & fixtures
+        if: steps.vendor-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: |
+            target/vendor-plugins
+            target/vendor-plugins-all
+            target/vendor-test-fixtures
+            .task/checksum/build-vendors
+            .task/checksum/build-vendors-all
+            .task/checksum/build-vendor-fixtures
+          key: vendor-fixtures-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', '.cargo/config.toml', 'backend/crates/stravia-vendor-*/**', 'backend/crates/stravia-protocol-codec/**', 'backend/crates/stravia-runtime-contract/**', 'backend/crates/stravia-core/assets/providers.stravia.json', 'frontend/stravia-webui/src/assets/icons/*.svg', 'tests/common/build-plugin-marketplace-fixtures.ts') }}
 
       - name: Build shared E2E services
         run: |
@@ -526,6 +724,24 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Prune Linux x64 E2E Cargo target cache
+        id: target-cache-prune
+        if: always()
+        env:
+          TARGET_CACHE_HIT: ${{ steps.target-cache.outputs.cache-hit }}
+        run: python3 .github/scripts/cargo_target_cache.py prune --profile-dir target/e2e
+
+      - name: Save Linux x64 E2E Cargo target cache
+        if: always() && steps.target-cache-prune.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: |
+            target/e2e/deps
+            target/e2e/build
+            target/e2e/.fingerprint
+          key: cargo-target-v1-linux-x64-e2e-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+
       - name: Show sccache stats
         id: sccache-stats
         if: always()
@@ -534,17 +750,17 @@ jobs:
           EXPECTED_KEY_PREFIX: sccache-linux-x64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
         run: bash .github/scripts/sccache_check_save.sh
 
-      - name: Save Linux x64 sccache (rolling, even on test failure)
+      - name: Save Linux x64 sccache (rolling, even on build failure)
         if: always() && steps.sccache-stats.outputs.should_save == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         continue-on-error: true
         with:
           path: ~/.cache/sccache
-          key: sccache-linux-x64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}
+          key: sccache-linux-x64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}-e2e
 
   backend-e2e:
     name: Backend E2E (${{ matrix.suite }})
-    needs: [changes, rust-ci]
+    needs: [changes, build-e2e-services]
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     container:
@@ -606,7 +822,7 @@ jobs:
 
   admin-e2e:
     name: Backend E2E (admin)
-    needs: [changes, rust-ci]
+    needs: [changes, build-e2e-services]
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     container:
@@ -614,7 +830,57 @@ jobs:
       credentials:
         username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
         password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
-    timeout-minutes: 75
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Bootstrap uv & Bun (no Rust needed)
+        id: bootstrap
+        env:
+          NEED_RUST: "0"
+          NEED_UV: "1"
+          NEED_BUN: "1"
+          NEED_TASK: "0"
+        run: bash .github/scripts/bootstrap_toolchain.sh
+
+      - name: Cache uv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/uv
+          key: ci-uv-v1-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            ci-uv-v1-
+
+      - name: Download shared E2E binaries
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: e2e-binaries-linux-x64
+          path: .
+
+      - name: Ensure executable permissions
+        run: chmod +x target/test-artifacts/services/*
+
+      - name: Run admin E2E suite
+        env:
+          STRAVIA_BINARY: ${{ github.workspace }}/target/test-artifacts/services/stravia-server
+          STRAVIA_STORAGE_HARNESS_BINARY: ${{ github.workspace }}/target/test-artifacts/services/stravia-storage-test-harness
+        run: |
+          bun tests/common/run-in-tempdir.ts uv run --locked --group test python -m pytest tests/e2e/admin -q -n 4 --dist loadscope -m admin \
+            --deselect tests/e2e/admin/test_auth.py::test_development_task_accepts_vite_origin_without_bypassing_csrf
+
+  # Isolated dev:server origin regression: runs in parallel from T=0 without blocking the main admin E2E suite.
+  admin-dev-origin-e2e:
+    name: Backend E2E (admin dev:server origin)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:x64
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -669,36 +935,58 @@ jobs:
             sccache-linux-x64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
             sccache-linux-x64-
 
-      - name: Download shared E2E binaries
-        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+      - name: Restore compiled Wasm vendor plugins & fixtures
+        id: vendor-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          name: e2e-binaries-linux-x64
-          path: .
+          path: |
+            target/vendor-plugins
+            target/vendor-plugins-all
+            target/vendor-test-fixtures
+            .task/checksum/build-vendors
+            .task/checksum/build-vendors-all
+            .task/checksum/build-vendor-fixtures
+          key: vendor-fixtures-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', '.cargo/config.toml', 'backend/crates/stravia-vendor-*/**', 'backend/crates/stravia-protocol-codec/**', 'backend/crates/stravia-runtime-contract/**', 'backend/crates/stravia-core/assets/providers.stravia.json', 'frontend/stravia-webui/src/assets/icons/*.svg', 'tests/common/build-plugin-marketplace-fixtures.ts') }}
 
-      - name: Ensure executable permissions
-        run: chmod +x target/test-artifacts/services/*
+      - name: Restore Linux x64 dev-origin Cargo target cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/test-development/debug/deps
+            target/test-development/debug/build
+            target/test-development/debug/.fingerprint
+          key: cargo-target-v1-linux-x64-dev-origin-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+          restore-keys: |
+            cargo-target-v1-linux-x64-dev-origin-
 
-      - name: Prepare development-origin server profile & run admin E2E
+      - name: Prepare development-origin server profile & run dev:server origin E2E
         env:
           CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         run: |
-          if [[ -d target/test-artifacts/task-checksums ]]; then
-            mkdir -p .task/checksum
-            cp -f target/test-artifacts/task-checksums/* .task/checksum/
-          fi
           bash .github/scripts/prepare_cargo_deps.sh
-          task install:web
           task build:test:development
           CARGO_TARGET_DIR="${{ github.workspace }}/target/test-development" \
-            STRAVIA_BINARY="${{ github.workspace }}/target/test-artifacts/services/stravia-server" \
-            STRAVIA_STORAGE_HARNESS_BINARY="${{ github.workspace }}/target/test-artifacts/services/stravia-storage-test-harness" \
             bun tests/common/run-in-tempdir.ts uv run --locked --group test python -m pytest \
               tests/e2e/admin/test_auth.py::test_development_task_accepts_vite_origin_without_bypassing_csrf -q
-          CARGO_TARGET_DIR="${{ github.workspace }}/target/test-development" \
-            STRAVIA_BINARY="${{ github.workspace }}/target/test-artifacts/services/stravia-server" \
-            STRAVIA_STORAGE_HARNESS_BINARY="${{ github.workspace }}/target/test-artifacts/services/stravia-storage-test-harness" \
-            bun tests/common/run-in-tempdir.ts uv run --locked --group test python -m pytest tests/e2e/admin -q -n 4 --dist loadscope -m admin \
-              --deselect tests/e2e/admin/test_auth.py::test_development_task_accepts_vite_origin_without_bypassing_csrf
+
+      - name: Prune Linux x64 dev-origin Cargo target cache
+        id: target-cache-prune
+        if: always()
+        env:
+          TARGET_CACHE_HIT: ${{ steps.target-cache.outputs.cache-hit }}
+        run: python3 .github/scripts/cargo_target_cache.py prune --profile-dir target/test-development/debug
+
+      - name: Save Linux x64 dev-origin Cargo target cache
+        if: always() && steps.target-cache-prune.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: |
+            target/test-development/debug/deps
+            target/test-development/debug/build
+            target/test-development/debug/.fingerprint
+          key: cargo-target-v1-linux-x64-dev-origin-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
 
       - name: Show sccache stats
         id: sccache-stats
@@ -718,7 +1006,7 @@ jobs:
 
   postgres-e2e:
     name: PostgreSQL E2E
-    needs: [changes, rust-ci]
+    needs: [changes, build-e2e-services]
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     container:
@@ -850,7 +1138,7 @@ jobs:
 
   webui-e2e:
     name: WebUI E2E
-    needs: [changes, rust-ci]
+    needs: [changes, build-e2e-services]
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     container:
@@ -905,7 +1193,12 @@ jobs:
           else
             bun run --filter stravia-webui i18n:compile
           fi
-          bun run playwright:install:web -- --with-deps chromium
+          if dpkg-query -W -f='${Status}' xvfb 2>/dev/null | grep -q "install ok installed" \
+            && dpkg-query -W -f='${Status}' libnss3 2>/dev/null | grep -q "install ok installed"; then
+            bun run playwright:install:web -- chromium
+          else
+            bun run playwright:install:web -- --with-deps chromium
+          fi
 
       - name: Save Playwright browsers
         if: steps.playwright-cache.outputs.cache-hit != 'true'
@@ -958,6 +1251,13 @@ jobs:
           restore-keys: |
             deps-cargo-v2-
 
+      - name: Cache cargo-xwin MSVC CRT & Windows SDK (when not prebuilt in image)
+        if: steps.bootstrap.outputs.xwin_prebuilt != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.XWIN_CACHE_DIR }}
+          key: xwin-msvc-v1-${{ env.XWIN_VERSION }}-${{ env.CARGO_XWIN_VERSION }}
+
       - name: Restore Windows x86_64 sccache (rolling)
         id: sccache-cache
         if: steps.bootstrap.outputs.sccache_remote != 'true'
@@ -975,8 +1275,27 @@ jobs:
         with:
           path: |
             target/vendor-plugins
+            target/vendor-plugins-all
+            target/vendor-test-fixtures
             .task/checksum/build-vendors
+            .task/checksum/build-vendors-all
+            .task/checksum/build-vendor-fixtures
           key: vendor-fixtures-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', '.cargo/config.toml', 'backend/crates/stravia-vendor-*/**', 'backend/crates/stravia-protocol-codec/**', 'backend/crates/stravia-runtime-contract/**', 'backend/crates/stravia-core/assets/providers.stravia.json', 'frontend/stravia-webui/src/assets/icons/*.svg', 'tests/common/build-plugin-marketplace-fixtures.ts') }}
+
+      - name: Restore Windows x86_64 smoke Cargo target cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+            target/x86_64-pc-windows-msvc/debug/deps
+            target/x86_64-pc-windows-msvc/debug/build
+            target/x86_64-pc-windows-msvc/debug/.fingerprint
+          key: cargo-target-v1-windows-x86_64-smoke-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+          restore-keys: |
+            cargo-target-v1-windows-x86_64-smoke-
 
       - name: Prepare patched crates & bundled Wasm vendors
         env:
@@ -1017,6 +1336,30 @@ jobs:
           trap cleanup EXIT
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="${WINE_BIN}" \
             cargo xwin test --locked -p stravia-web-access --target x86_64-pc-windows-msvc --lib
+
+      - name: Prune Windows x86_64 smoke Cargo target cache
+        id: target-cache-prune
+        if: always()
+        env:
+          TARGET_CACHE_HIT: ${{ steps.target-cache.outputs.cache-hit }}
+        run: |
+          python3 .github/scripts/cargo_target_cache.py prune \
+            --profile-dir target/debug \
+            --profile-dir target/x86_64-pc-windows-msvc/debug
+
+      - name: Save Windows x86_64 smoke Cargo target cache
+        if: always() && steps.target-cache-prune.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: |
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+            target/x86_64-pc-windows-msvc/debug/deps
+            target/x86_64-pc-windows-msvc/debug/build
+            target/x86_64-pc-windows-msvc/debug/.fingerprint
+          key: cargo-target-v1-windows-x86_64-smoke-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
 
       - name: Show sccache stats
         id: sccache-stats
@@ -1091,6 +1434,13 @@ jobs:
             .task/checksum/build-vendor-fixtures
           key: vendor-fixtures-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', '.cargo/config.toml', 'backend/crates/stravia-vendor-*/**', 'backend/crates/stravia-protocol-codec/**', 'backend/crates/stravia-runtime-contract/**', 'backend/crates/stravia-core/assets/providers.stravia.json', 'frontend/stravia-webui/src/assets/icons/*.svg', 'tests/common/build-plugin-marketplace-fixtures.ts') }}
 
+      - name: Cache cargo-xwin MSVC CRT & Windows SDK (when not prebuilt in image)
+        if: steps.bootstrap.outputs.xwin_prebuilt != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ env.XWIN_CACHE_DIR }}
+          key: xwin-msvc-v1-${{ env.XWIN_VERSION }}-${{ env.CARGO_XWIN_VERSION }}
+
       - name: Restore Windows x86_64 sccache (rolling)
         id: sccache-cache
         if: steps.bootstrap.outputs.sccache_remote != 'true'
@@ -1101,6 +1451,21 @@ jobs:
           restore-keys: |
             sccache-windows-x86_64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
             sccache-windows-x86_64-
+
+      - name: Restore Windows x86_64 KVM Cargo target cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+            target/x86_64-pc-windows-msvc/debug/deps
+            target/x86_64-pc-windows-msvc/debug/build
+            target/x86_64-pc-windows-msvc/debug/.fingerprint
+          key: cargo-target-v1-windows-x86_64-kvm-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+          restore-keys: |
+            cargo-target-v1-windows-x86_64-kvm-
 
       - name: Prepare patched crates and fixtures
         env:
@@ -1117,10 +1482,16 @@ jobs:
             --ci --debug --no-bundle \
             --runner cargo-xwin \
             --target x86_64-pc-windows-msvc \
-            --config tauri.e2e.conf.json -- --locked
+            --config tauri.e2e.conf.json \
+            --config '{"build":{"beforeBuildCommand":""}}' -- --locked
 
       - name: Cross-compile Windows storage test harness
-        run: cargo xwin build --locked -p stravia-server --bin stravia-storage-test-harness --features stravia-server/test-harness --target x86_64-pc-windows-msvc
+        run: |
+          cargo xwin build --locked \
+            -p stravia-desktop --features stravia-desktop/desktop-e2e \
+            -p stravia-server --no-default-features --features stravia-server/test-harness \
+            --bin stravia-storage-test-harness \
+            --target x86_64-pc-windows-msvc
 
       - name: Run Windows Desktop E2E inside ephemeral KVM Windows guest
         env:
@@ -1141,6 +1512,30 @@ jobs:
             export WINDOWS_DEPS_CACHE_DIR=/var/cache/stravia-win-vm/deps-cache
           fi
           bash .github/scripts/kvm_windows_e2e.sh
+
+      - name: Prune Windows x86_64 KVM Cargo target cache
+        id: target-cache-prune
+        if: always()
+        env:
+          TARGET_CACHE_HIT: ${{ steps.target-cache.outputs.cache-hit }}
+        run: |
+          python3 .github/scripts/cargo_target_cache.py prune \
+            --profile-dir target/debug \
+            --profile-dir target/x86_64-pc-windows-msvc/debug
+
+      - name: Save Windows x86_64 KVM Cargo target cache
+        if: always() && steps.target-cache-prune.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: |
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+            target/x86_64-pc-windows-msvc/debug/deps
+            target/x86_64-pc-windows-msvc/debug/build
+            target/x86_64-pc-windows-msvc/debug/.fingerprint
+          key: cargo-target-v1-windows-x86_64-kvm-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
 
       - name: Show sccache stats
         id: sccache-stats
@@ -1218,7 +1613,11 @@ jobs:
         with:
           path: |
             target/vendor-plugins
+            target/vendor-plugins-all
+            target/vendor-test-fixtures
             .task/checksum/build-vendors
+            .task/checksum/build-vendors-all
+            .task/checksum/build-vendor-fixtures
           key: vendor-fixtures-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', '.cargo/config.toml', 'backend/crates/stravia-vendor-*/**', 'backend/crates/stravia-protocol-codec/**', 'backend/crates/stravia-runtime-contract/**', 'backend/crates/stravia-core/assets/providers.stravia.json', 'frontend/stravia-webui/src/assets/icons/*.svg', 'tests/common/build-plugin-marketplace-fixtures.ts') }}
 
       - name: Build WebUI dist and bundled base Wasm vendor once
