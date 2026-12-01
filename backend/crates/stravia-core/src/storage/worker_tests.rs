@@ -366,7 +366,7 @@ async fn verify_polymorphic_route_roundtrip(storage: &dyn Storage) -> anyhow::Re
             .await?;
         let fetched = storage
             .routes()
-            .get(&created.id)
+            .get(&created.model_id)
             .await?
             .expect("route get roundtrip");
         assert_eq!(fetched.purpose, Some(purpose));
@@ -461,7 +461,7 @@ async fn verify_polymorphic_route_roundtrip(storage: &dyn Storage) -> anyhow::Re
     assert_eq!(updated.balance, "latency_preference");
 
     for r in listed {
-        storage.routes().delete(&r.id).await?;
+        storage.routes().delete(&r.model_id).await?;
     }
     assert!(
         storage

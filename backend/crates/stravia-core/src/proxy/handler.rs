@@ -733,11 +733,11 @@ mod tests {
             ),
             (
                 "tts-model",
-                serde_json::json!({"id":"tts-model","modalities":{"input":["text"],"output":["audio"]},"capabilities":{"audio_speech":true}}),
+                serde_json::json!({"id":"tts-model","modalities":{"input":["text"],"output":["audio"]},"capabilities":["audio_speech"]}),
             ),
             (
                 "stt-model",
-                serde_json::json!({"id":"stt-model","modalities":{"input":["audio"],"output":["text"]},"capabilities":{"audio_transcription":true}}),
+                serde_json::json!({"id":"stt-model","modalities":{"input":["audio"],"output":["text"]},"capabilities":["audio_transcription"]}),
             ),
         ] {
             gateway

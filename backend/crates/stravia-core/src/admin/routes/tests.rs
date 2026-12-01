@@ -3248,15 +3248,53 @@ async fn worker_engine_routes_enforce_capabilities_and_skip_non_inference_thinki
             .is_err()
     );
 
-    // 3. Switching an Inference route's purpose -> AudioSpeech without re-supplying targets clears thinking maps.
+    // 3. Cloud STT-only model (["audio_transcription"]) must also be rejected on Inference routes.
+    register_output_model(
+        &admin,
+        &provider.id,
+        "stt-cloud",
+        json!({
+            "modalities": {"input": ["audio"], "output": ["text"]},
+            "capabilities": ["audio_transcription"]
+        }),
+    )
+    .await?;
+    let err_cloud_stt = admin
+        .create_model(CreateRoute {
+            purpose: RoutePurpose::Inference,
+            model_id: "bad-cloud-stt-inf".into(),
+            display_name: None,
+            balance: Some("traffic_equalization".into()),
+            targets: vec![CreateTarget {
+                provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
+                model: "stt-cloud".into(),
+                enabled: true,
+                priority: Some(0),
+                first_token_timeout_ms: None,
+                target_retry_budget: None,
+                target_cooldown_ms: None,
+                max_queue_wait_ms: None,
+                config_mode: None,
+                thinking_level_map: Vec::new(),
+            }],
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await
+        .expect_err("cloud STT-only model must be rejected on Inference route");
+    assert!(err_cloud_stt.to_string().contains("ROUTE_PURPOSE_MISMATCH"));
+
+    // 4. Switching an Inference route's purpose -> AudioSpeech without re-supplying targets clears thinking maps.
     register_output_model(
         &admin,
         &provider.id,
         "dual-model",
         json!({
             "modalities": {"input": ["text"], "output": ["text", "audio"]},
-            "capabilities": {"audio_speech": true},
-            "thinking": {"supported": true}
+            "capabilities": ["infer", "audio_speech"],
+            "reasoning_efforts": ["low", "medium", "high"]
         }),
     )
     .await?;
@@ -3278,11 +3316,7 @@ async fn worker_engine_routes_enforce_capabilities_and_skip_non_inference_thinki
                 target_cooldown_ms: None,
                 max_queue_wait_ms: None,
                 config_mode: Some(TargetConfigMode::Custom),
-                thinking_level_map: vec![crate::thinking::ThinkingLevelMapping {
-                    level: ThinkingLevel::High,
-                    control: stravia_runtime_contract::thinking::TargetThinkingControl::Hidden,
-                    source: crate::thinking::ThinkingMappingSource::Overridden,
-                }],
+                thinking_level_map: Vec::new(),
             }],
             default_thinking_level: None,
             billing: None,
