@@ -176,6 +176,7 @@ ARG NODE_VERSION=24.14.0
 ARG NIXPKGS_REV=8edc0c72e3a38faf5434e40d1f19431125fe4b30
 ARG APT_MIRROR=""
 ARG NODE_MIRROR=""
+ARG NIX_SUBSTITUTER_MIRROR=""
 
 ENV USER=root \
     HOME=/root \
@@ -223,15 +224,31 @@ RUN set -eux; \
     curl -fsSL https://nixos.org/nix/install | sh -s -- --no-daemon --yes; \
     chown root:nixbld /nix/store; \
     chmod 1775 /nix/store; \
-    printf '%s\n' \
-      'experimental-features = nix-command flakes' \
-      'accept-flake-config = false' \
-      'sandbox = false' \
-      'filter-syscalls = false' \
-      'build-users-group = nixbld' \
-      'extra-substituters = https://stravia-platform.cachix.org https://nix-community.cachix.org' \
-      'extra-trusted-public-keys = stravia-platform.cachix.org-1:hL3Z7P4yIu42OshQ0TzlLRj23+lhujpq8l4gIH4C144= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=' \
-      > /etc/nix/nix.conf; \
+    { \
+      printf '%s\n' \
+        'experimental-features = nix-command flakes' \
+        'accept-flake-config = false' \
+        'sandbox = false' \
+        'filter-syscalls = false' \
+        'build-users-group = nixbld' \
+        'max-jobs = 8' \
+        'max-substitution-jobs = 32' \
+        'http-connections = 50'; \
+      if [ -n "${NIX_SUBSTITUTER_MIRROR}" ]; then \
+        mirror_subs=""; \
+        for mirror in ${NIX_SUBSTITUTER_MIRROR}; do \
+          mirror="${mirror%/}"; \
+          case "${mirror}" in \
+            *\?*) mirror_subs="${mirror_subs} ${mirror}" ;; \
+            *) mirror_subs="${mirror_subs} ${mirror}?priority=30" ;; \
+          esac; \
+        done; \
+        printf 'substituters =%s https://cache.nixos.org\n' "${mirror_subs}"; \
+      fi; \
+      printf '%s\n' \
+        'extra-substituters = https://stravia-platform.cachix.org https://nix-community.cachix.org' \
+        'extra-trusted-public-keys = stravia-platform.cachix.org-1:hL3Z7P4yIu42OshQ0TzlLRj23+lhujpq8l4gIH4C144= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs='; \
+    } > /etc/nix/nix.conf; \
     nix profile add --profile /nix/var/nix/profiles/default "github:NixOS/nixpkgs/${NIXPKGS_REV}#cachix"; \
     nix-collect-garbage -d; \
     nix --version; \

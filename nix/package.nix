@@ -294,6 +294,16 @@ stdenv.mkDerivation (
       install -Dm644 LICENSE-PLUGINS "$out/share/licenses/stravia-server/LICENSE-PLUGINS"
       runHook postInstall
     '';
+    passthru = {
+      inherit
+        bun2nix
+        patchCrate
+        webui
+        cargoArtifacts
+        ;
+      bunDeps = webui.bunDeps;
+      cargoDeps = rustBuild.cargoDeps;
+    };
     meta = {
       description = "Stravia Server with embedded production WebUI and official Wasm vendors";
       homepage = "https://github.com/Stravia-AI/StraviaPlatform";

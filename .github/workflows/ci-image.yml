@@ -89,6 +89,7 @@ jobs:
             --target nix \
             --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu/ \
             --build-arg NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
+            --build-arg "NIX_SUBSTITUTER_MIRROR=https://mirror.sjtu.edu.cn/nix-channels/store?priority=25 https://mirrors.ustc.edu.cn/nix-channels/store?priority=30" \
             --cache-from="type=registry,ref=${IMAGE}:buildcache-nix" \
             --cache-to="type=registry,ref=${IMAGE}:buildcache-nix,mode=max" \
             --tag "${IMAGE}:nix" \

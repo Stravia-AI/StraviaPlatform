@@ -1802,14 +1802,44 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Restore Nix bun2nix local cache
+        id: nix-bun2nix-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/nix-cache/bun2nix
+          key: nix-bun2nix-v1-${{ hashFiles('flake.lock', 'nix/bun2nix.nix', 'nix/bun2nix-lockfile-v2.diff') }}
+
       - name: Evaluate Nix derivations and verify bun.nix consistency
+        id: nix-check
         shell: bash
+        env:
+          BUN2NIX_CACHE_DIR: ${{ runner.temp }}/nix-cache/bun2nix
+          BUN2NIX_CACHE_HIT: ${{ steps.nix-bun2nix-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
+          extra_subs="$(bash .github/scripts/nix_local_cache.sh substituters "${BUN2NIX_CACHE_DIR}")"
+          nix_args=(--no-warn-dirty)
+          if [[ -n "${extra_subs}" ]]; then
+            nix_args+=(--extra-substituters "${extra_subs}")
+          fi
+
           nix eval --no-warn-dirty --raw .#packages.x86_64-linux.stravia-server.drvPath
           printf '\n'
           nix eval --no-warn-dirty --raw .#packages.aarch64-linux.stravia-server.drvPath
           printf '\n'
           nix eval --no-warn-dirty --raw .#checks.x86_64-linux.service.drvPath
           printf '\n'
-          nix build --no-warn-dirty --no-link .#checks.x86_64-linux.bun-lock
+          nix build "${nix_args[@]}" --no-link .#checks.x86_64-linux.bun-lock
+
+          if [[ "${BUN2NIX_CACHE_HIT}" != "true" ]]; then
+            bun2nix_out="$(nix eval --no-warn-dirty --raw .#packages.x86_64-linux.stravia-server.bun2nix.outPath)"
+            OUTPUT_KEY=save_bun2nix bash .github/scripts/nix_local_cache.sh export "${BUN2NIX_CACHE_DIR}" "${bun2nix_out}"
+          fi
+
+      - name: Save Nix bun2nix local cache
+        if: steps.nix-check.outputs.save_bun2nix == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nix-cache/bun2nix
+          key: nix-bun2nix-v1-${{ hashFiles('flake.lock', 'nix/bun2nix.nix', 'nix/bun2nix-lockfile-v2.diff') }}

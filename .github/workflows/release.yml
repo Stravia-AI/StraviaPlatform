@@ -1728,14 +1728,65 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Restore Nix bun2nix local cache
+        id: nix-bun2nix-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/nix-cache/bun2nix
+          key: nix-bun2nix-v1-${{ hashFiles('flake.lock', 'nix/bun2nix.nix', 'nix/bun2nix-lockfile-v2.diff') }}
+
+      - name: Restore Nix patch-crate local cache
+        id: nix-patch-crate-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/nix-cache/patch-crate
+          key: nix-patch-crate-v1-${{ hashFiles('flake.lock', 'nix/patch-crate.nix') }}
+
+      - name: Restore Nix bun-deps local cache
+        id: nix-bun-deps-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/nix-cache/bun-deps
+          key: nix-bun-deps-v1-${{ hashFiles('flake.lock', 'nix/bun.nix', 'package.json', 'patches/**') }}
+          restore-keys: |
+            nix-bun-deps-v1-
+
+      - name: Restore Nix cargo-vendor local cache
+        id: nix-cargo-vendor-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/nix-cache/cargo-vendor
+          key: nix-cargo-vendor-v1-${{ hashFiles('flake.lock', 'Cargo.lock', 'nix/package.nix') }}
+          restore-keys: |
+            nix-cargo-vendor-v1-
+
+      - name: Restore Nix rust-deps local cache
+        id: nix-rust-deps-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/nix-cache/rust-deps
+          key: nix-rust-deps-v1-${{ hashFiles('flake.lock', 'Cargo.toml', 'backend/**/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', 'backend/crates/stravia-vendor-base/src/bin/stravia-build-vendors.rs') }}
+
       - name: Build Nix x86_64-linux stravia-server
         id: build
         shell: bash
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
+          NIX_CACHE_ROOT: ${{ runner.temp }}/nix-cache
         run: |
           set -euo pipefail
-          out_path="$(nix build --no-link --print-out-paths .#packages.x86_64-linux.stravia-server)"
+          extra_subs="$(bash .github/scripts/nix_local_cache.sh substituters \
+            "${NIX_CACHE_ROOT}/bun2nix" \
+            "${NIX_CACHE_ROOT}/patch-crate" \
+            "${NIX_CACHE_ROOT}/bun-deps" \
+            "${NIX_CACHE_ROOT}/cargo-vendor" \
+            "${NIX_CACHE_ROOT}/rust-deps")"
+          nix_args=(--no-link --print-out-paths)
+          if [[ -n "${extra_subs}" ]]; then
+            nix_args+=(--extra-substituters "${extra_subs}")
+          fi
+
+          out_path="$(nix build "${nix_args[@]}" .#packages.x86_64-linux.stravia-server)"
           line_count="$(printf '%s\n' "${out_path}" | wc -l)"
           if [[ -z "${out_path}" || "${line_count}" -ne 1 ]]; then
             echo "Expected exactly one Nix output path, got: ${out_path}" >&2
@@ -1776,6 +1827,79 @@ jobs:
             fi
             sleep "$((attempt * 5))"
           done
+
+      - name: Export updated local Nix build caches
+        id: export-nix-caches
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        env:
+          NIX_CACHE_ROOT: ${{ runner.temp }}/nix-cache
+          HIT_BUN2NIX: ${{ steps.nix-bun2nix-cache.outputs.cache-hit }}
+          HIT_PATCH_CRATE: ${{ steps.nix-patch-crate-cache.outputs.cache-hit }}
+          HIT_BUN_DEPS: ${{ steps.nix-bun-deps-cache.outputs.cache-hit }}
+          HIT_CARGO_VENDOR: ${{ steps.nix-cargo-vendor-cache.outputs.cache-hit }}
+          HIT_RUST_DEPS: ${{ steps.nix-rust-deps-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          export_layer() {
+            local hit="$1"
+            local output_key="$2"
+            local dir="$3"
+            local attr="$4"
+            if [[ "${hit}" == "true" ]]; then
+              return 0
+            fi
+            local store_path
+            store_path="$(nix eval --raw ".#packages.x86_64-linux.stravia-server.${attr}.outPath")"
+            OUTPUT_KEY="${output_key}" bash .github/scripts/nix_local_cache.sh export "${dir}" "${store_path}"
+          }
+
+          export_layer "${HIT_BUN2NIX}" save_bun2nix "${NIX_CACHE_ROOT}/bun2nix" bun2nix
+          export_layer "${HIT_PATCH_CRATE}" save_patch_crate "${NIX_CACHE_ROOT}/patch-crate" patchCrate
+          export_layer "${HIT_BUN_DEPS}" save_bun_deps "${NIX_CACHE_ROOT}/bun-deps" bunDeps
+          export_layer "${HIT_CARGO_VENDOR}" save_cargo_vendor "${NIX_CACHE_ROOT}/cargo-vendor" cargoDeps
+          export_layer "${HIT_RUST_DEPS}" save_rust_deps "${NIX_CACHE_ROOT}/rust-deps" cargoArtifacts
+
+      - name: Save Nix bun2nix local cache
+        if: ${{ !cancelled() && steps.export-nix-caches.outputs.save_bun2nix == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nix-cache/bun2nix
+          key: nix-bun2nix-v1-${{ hashFiles('flake.lock', 'nix/bun2nix.nix', 'nix/bun2nix-lockfile-v2.diff') }}
+
+      - name: Save Nix patch-crate local cache
+        if: ${{ !cancelled() && steps.export-nix-caches.outputs.save_patch_crate == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nix-cache/patch-crate
+          key: nix-patch-crate-v1-${{ hashFiles('flake.lock', 'nix/patch-crate.nix') }}
+
+      - name: Save Nix bun-deps local cache
+        if: ${{ !cancelled() && steps.export-nix-caches.outputs.save_bun_deps == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nix-cache/bun-deps
+          key: nix-bun-deps-v1-${{ hashFiles('flake.lock', 'nix/bun.nix', 'package.json', 'patches/**') }}
+
+      - name: Save Nix cargo-vendor local cache
+        if: ${{ !cancelled() && steps.export-nix-caches.outputs.save_cargo_vendor == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nix-cache/cargo-vendor
+          key: nix-cargo-vendor-v1-${{ hashFiles('flake.lock', 'Cargo.lock', 'nix/package.nix') }}
+
+      - name: Save Nix rust-deps local cache
+        if: ${{ !cancelled() && steps.export-nix-caches.outputs.save_rust_deps == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nix-cache/rust-deps
+          key: nix-rust-deps-v1-${{ hashFiles('flake.lock', 'Cargo.toml', 'backend/**/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', 'backend/crates/stravia-vendor-base/src/bin/stravia-build-vendors.rs') }}
 
   publish-release:
     name: Publish release
