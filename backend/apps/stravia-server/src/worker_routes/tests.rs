@@ -4,24 +4,34 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use stravia_core::admin::identity::AdminAuth;
 use stravia_core::config::GatewayConfig;
 use stravia_core::storage::MemoryStorage;
-use stravia_core::worker::{CreateManagedSidecarWorker, CreateWorker, UpdateWorker};
+use stravia_core::worker::crypto::sha256_hex;
+use stravia_core::worker::types::{DownloadTransferSource, TransferGrantStatus};
+use stravia_core::worker::{
+    CreateManagedSidecarWorker, CreateWorker, IssueDownloadGrantRequest, IssueUploadGrantRequest,
+    OpenStreamRequest, UpdateWorker,
+};
 use stravia_core::{
     Gateway, GatewayBuilder, WorkerControlPlaneConfig, WorkerExtensionContext,
     WorkerExtensionHandler, WorkerExtensionStreamInfo, WorkerRuntimeConnectionState, WorkerStream,
+    WorkerStreamFrame,
 };
+use stravia_runtime_contract::Principal;
+use stravia_runtime_contract::artifact::{ArtifactId, ArtifactSource};
 use stravia_worker_contract::{
     CapabilitySlot, CredentialRotated, DeploymentMode, EnrollRequest, EnrollResponse, ExtEvent,
     ExtOutcome, ExtRequest, ExtResponse, HardwareSnapshot, Hello, HelloAck, HelloRejectCode,
-    MAX_CONTROL_FRAME_BYTES, ModelCapabilityMetadata, ModelInstallState, ModelPurposeKind,
-    NodePolicy, NodeSnapshot, PlatformToWorkerMessage, ProtocolVersion, RequestId, RuntimeId,
-    RuntimeSnapshot, StorageSnapshot, TaskErrorCode, TaskFinished, TaskId, TaskOutcome,
-    TaskPayload, TaskResultOutput, TaskSubmit, TaskUsageMetrics, TtsTaskPayload, WorkerAdminState,
-    WorkerCapability, WorkerEngineId, WorkerModelId, WorkerModelSnapshot, WorkerToPlatformMessage,
-    decode_platform_message, encode_worker_message,
+    MAX_CONTROL_FRAME_BYTES, MAX_TRANSFER_OBJECT_BYTES, ModelCapabilityMetadata, ModelInstallState,
+    ModelPurposeKind, NodePolicy, NodeSnapshot, PlatformToWorkerMessage, ProtocolVersion,
+    RequestId, RuntimeId, RuntimeSnapshot, STREAM_NAMESPACE_CORE_TTS, StorageSnapshot,
+    TaskErrorCode, TaskFinished, TaskId, TaskOutcome, TaskPayload, TaskResultOutput, TaskSubmit,
+    TaskUsageMetrics, TransferAuthMode, TransferMethod, TransferUploadResponse, TtsTaskPayload,
+    WorkerAdminState, WorkerCapability, WorkerEngineId, WorkerModelId, WorkerModelSnapshot,
+    WorkerToPlatformMessage, decode_platform_message, encode_worker_message,
 };
 use tokio::net::TcpStream;
 use tokio_tungstenite_deflate::WebSocketStream;
@@ -747,5 +757,998 @@ async fn ws_rotation_grace_ext_oversized_and_server_going_away() -> anyhow::Resu
     tokio::join!(shutdown_fut, ws4_fut);
 
     server.shutdown().await?;
+    Ok(())
+}
+
+async fn test_sqlite_gateway_and_server(
+    control_config: WorkerControlPlaneConfig,
+    handlers: Vec<Arc<dyn WorkerExtensionHandler>>,
+) -> anyhow::Result<(Gateway, crate::RunningHttpServer, tempfile::TempDir)> {
+    stravia_core::test_support::enable_shared_test_cache();
+    let tmp = tempfile::tempdir()?;
+    let mut builder = GatewayBuilder::new(GatewayConfig {
+        data_dir: tmp.path().to_path_buf(),
+        ..Default::default()
+    })
+    .worker_control_plane_config(control_config);
+    for h in handlers {
+        builder = builder.worker_extension_handler(h);
+    }
+    let gateway = builder.build().await?;
+    let admin_auth = AdminAuth::new(gateway.storage.clone());
+    let admin_entry = AdminEntryPolicy::new(&["https://strict-admin.example.com".to_owned()], &[])?;
+    let router = build_http_app(
+        gateway.clone(),
+        HttpAppConfig {
+            admin_auth,
+            admin_mode: AdminMode::Server,
+            admin_entry,
+            desktop_cors_origins: Vec::new(),
+            proxy_cors_origins: Vec::new(),
+            serve_embedded_webui: false,
+            extensions: Default::default(),
+        },
+    );
+    let server = start_http_server("127.0.0.1:0", router).await?;
+    Ok((gateway, server, tmp))
+}
+
+async fn ws_connect_path(
+    addr: std::net::SocketAddr,
+    path: &str,
+    bearer: &str,
+) -> Result<
+    (
+        WebSocketStream<TcpStream>,
+        tungstenite_deflate::handshake::client::Response,
+    ),
+    tungstenite_deflate::Error,
+> {
+    let url = format!("ws://{addr}{path}");
+    let mut req = url.into_client_request()?;
+    req.headers_mut()
+        .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+    let stream = TcpStream::connect(addr).await?;
+    let mut cfg = tungstenite_deflate::protocol::WebSocketConfig::default();
+    cfg.max_message_size = Some(20 * 1024 * 1024);
+    cfg.max_frame_size = Some(20 * 1024 * 1024);
+    tokio_tungstenite_deflate::client_async_with_config(req, stream, Some(cfg)).await
+}
+
+async fn enroll_remote_worker(
+    gateway: &Gateway,
+    name: &str,
+    admin_state: WorkerAdminState,
+) -> anyhow::Result<(stravia_core::worker::WorkerRecord, String)> {
+    let worker = gateway
+        .storage()
+        .workers()
+        .create_worker(CreateWorker {
+            deployment_mode: DeploymentMode::Remote,
+            name: name.to_owned(),
+            notes: String::new(),
+            tags: Vec::new(),
+            admin_state,
+            node_policy: NodePolicy::default(),
+            cost_config_json: None,
+        })
+        .await?;
+    let issued = gateway
+        .storage()
+        .workers()
+        .issue_enrollment_token(&worker.id, 60_000, chrono::Utc::now().timestamp_millis())
+        .await?;
+    let enrolled = gateway
+        .worker_auth()
+        .enroll_worker(issued.token.expose_secret(), None)
+        .await?;
+    Ok((
+        worker,
+        enrolled.worker_credential.expose_secret().to_owned(),
+    ))
+}
+
+#[tokio::test]
+async fn stream_bridge_single_use_zero_copy_extension_and_security() -> anyhow::Result<()> {
+    struct StreamEchoExt {
+        seen: Arc<tokio::sync::Mutex<Option<WorkerExtensionStreamInfo>>>,
+    }
+
+    #[async_trait]
+    impl WorkerExtensionHandler for StreamEchoExt {
+        fn namespace(&self) -> &str {
+            "ext.stream.v1"
+        }
+
+        async fn handle_event(
+            &self,
+            _ctx: &WorkerExtensionContext,
+            _event: ExtEvent,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn handle_stream(
+            &self,
+            info: WorkerExtensionStreamInfo,
+            mut stream: WorkerStream,
+        ) -> anyhow::Result<()> {
+            *self.seen.lock().await = Some(info);
+            while let Some(frame) = stream.source.recv().await? {
+                let is_eof = matches!(&frame, WorkerStreamFrame::Text(t) if t == "EXT_EOF");
+                stream.sink.send(frame).await?;
+                if is_eof {
+                    break;
+                }
+            }
+            let _ = stream.sink.close().await;
+            Ok(())
+        }
+    }
+
+    let logs = LogCapture::default();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_writer(logs.clone())
+            .with_ansi(false),
+    );
+    let _log_guard = tracing::subscriber::set_default(subscriber);
+
+    let ext_seen = Arc::new(tokio::sync::Mutex::new(None));
+    let ext_handler = Arc::new(StreamEchoExt {
+        seen: Arc::clone(&ext_seen),
+    });
+
+    let (gateway, server, _tmp) =
+        test_sqlite_gateway_and_server(WorkerControlPlaneConfig::default(), vec![ext_handler])
+            .await?;
+    let addr = server.local_addr();
+    let client = reqwest::Client::builder().no_proxy().build()?;
+
+    let (w1, cred1) =
+        enroll_remote_worker(&gateway, "w-stream-1", WorkerAdminState::Active).await?;
+    let (_w2, cred2) =
+        enroll_remote_worker(&gateway, "w-stream-2", WorkerAdminState::Active).await?;
+
+    // Connect w1 to control plane WS.
+    let (mut ctrl_ws, _) = ws_connect(addr, &cred1).await?;
+    send_ws(&mut ctrl_ws, &sample_hello("rt-stream-1", 1)).await?;
+    assert!(matches!(
+        recv_ws(&mut ctrl_ws).await?,
+        PlatformToWorkerMessage::HelloAck(ack) if matches!(*ack, HelloAck::Accepted { .. })
+    ));
+
+    // Unknown token on WS Upgrade -> 404.
+    let unknown_err = ws_connect_path(addr, "/worker/v1/streams/sws_does_not_exist", &cred1)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        unknown_err,
+        tungstenite_deflate::Error::Http(r) if r.status() == reqwest::StatusCode::NOT_FOUND
+    ));
+
+    // 1. Core TTS stream bridge via WorkerStreamBroker::open_core_stream.
+    let broker = gateway.worker_stream_broker().clone();
+    let reg = gateway.worker_connection_registry().clone();
+    let w1_id = w1.id.clone();
+    let open_fut = tokio::spawn(async move {
+        broker
+            .open_core_stream(
+                reg.as_ref(),
+                &w1_id,
+                OpenStreamRequest {
+                    stream_id: None,
+                    namespace: STREAM_NAMESPACE_CORE_TTS.to_owned(),
+                    task_id: Some(TaskId::new("tts-task-1")),
+                    params: Some(serde_json::json!({ "codec": "pcm_s16le" })),
+                    metadata: Some(serde_json::json!({ "voice": "alloy" })),
+                    ttl_ms: None,
+                },
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+    });
+
+    let open_cmd = match recv_ws(&mut ctrl_ws).await? {
+        PlatformToWorkerMessage::OpenStream(cmd) => cmd,
+        other => panic!("expected OpenStream, got {other:?}"),
+    };
+    assert_eq!(open_cmd.namespace, STREAM_NAMESPACE_CORE_TTS);
+    assert_eq!(open_cmd.expires_in_ms, 30_000);
+    assert!(open_cmd.stream_path.starts_with("/worker/v1/streams/sws_"));
+    let stream_token = open_cmd
+        .stream_path
+        .strip_prefix("/worker/v1/streams/")
+        .unwrap()
+        .to_owned();
+
+    // Send OpenStreamAck back on control plane WS.
+    send_ws(
+        &mut ctrl_ws,
+        &WorkerToPlatformMessage::OpenStreamAck(stravia_worker_contract::OpenStreamAck {
+            stream_id: open_cmd.stream_id.clone(),
+        }),
+    )
+    .await?;
+
+    // Query-string credentials MUST be rejected (400) without consuming token.
+    let q_resp = client
+        .get(format!(
+            "http://{addr}{}?token={stream_token}",
+            open_cmd.stream_path
+        ))
+        .header("authorization", format!("Bearer {cred1}"))
+        .send()
+        .await?;
+    assert_eq!(q_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Missing Authorization MUST be rejected (401) without consuming token.
+    let unauth_resp = client
+        .get(format!("http://{addr}{}", open_cmd.stream_path))
+        .send()
+        .await?;
+    assert_eq!(unauth_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Non-WS GET MUST be rejected (400) without consuming token.
+    let plain_get_resp = client
+        .get(format!("http://{addr}{}", open_cmd.stream_path))
+        .header("authorization", format!("Bearer {cred1}"))
+        .send()
+        .await?;
+    assert_eq!(plain_get_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Cross-worker attempt with w2 MUST be rejected (403) without consuming token.
+    let cross_err = ws_connect_path(addr, &open_cmd.stream_path, &cred2)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        cross_err,
+        tungstenite_deflate::Error::Http(r) if r.status() == reqwest::StatusCode::FORBIDDEN
+    ));
+
+    // Legitimate worker w1 connects over raw WS -> zero-copy passthrough.
+    let (mut data_ws, data_resp) = ws_connect_path(addr, &open_cmd.stream_path, &cred1).await?;
+    assert!(
+        data_resp
+            .headers()
+            .get("sec-websocket-extensions")
+            .is_none()
+    );
+    assert!(data_resp.headers().get("content-encoding").is_none());
+
+    let mut opened = open_fut.await??;
+    assert_eq!(opened.stream_id, open_cmd.stream_id);
+    assert_eq!(opened.binding.namespace, STREAM_NAMESPACE_CORE_TTS);
+
+    // Verify large raw Binary frame + Text control frames roundtrip verbatim without outer headers.
+    let big_audio = vec![0xA5u8; 256 * 1024 + 17];
+    data_ws
+        .send(WsMessage::Text(
+            r#"{"type":"stream_meta","codec":"pcm"}"#.into(),
+        ))
+        .await?;
+    data_ws
+        .send(WsMessage::Binary(big_audio.clone().into()))
+        .await?;
+    data_ws
+        .send(WsMessage::Text(r#"{"type":"stream_eof"}"#.into()))
+        .await?;
+
+    assert_eq!(
+        opened.stream.source.recv().await?.unwrap(),
+        WorkerStreamFrame::Text(r#"{"type":"stream_meta","codec":"pcm"}"#.to_owned())
+    );
+    assert_eq!(
+        opened.stream.source.recv().await?.unwrap(),
+        WorkerStreamFrame::Binary(Bytes::from(big_audio))
+    );
+    assert_eq!(
+        opened.stream.source.recv().await?.unwrap(),
+        WorkerStreamFrame::Text(r#"{"type":"stream_eof"}"#.to_owned())
+    );
+
+    // Core -> Worker bidirectional zero-copy frame.
+    let core_reply = Bytes::from_static(b"RIFF\x04\x00\x00\x00WAVEchunk");
+    opened
+        .stream
+        .sink
+        .send(WorkerStreamFrame::Binary(core_reply.clone()))
+        .await?;
+    opened
+        .stream
+        .sink
+        .send(WorkerStreamFrame::Text("CORE_ACK".to_owned()))
+        .await?;
+    assert_eq!(
+        data_ws.next().await.unwrap()?,
+        WsMessage::Binary(core_reply.to_vec().into())
+    );
+    assert_eq!(
+        data_ws.next().await.unwrap()?,
+        WsMessage::Text("CORE_ACK".into())
+    );
+    drop(data_ws);
+    drop(opened);
+
+    // Replay of consumed single-use stream token -> 410 Gone.
+    let replay_err = ws_connect_path(addr, &open_cmd.stream_path, &cred1)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        replay_err,
+        tungstenite_deflate::Error::Http(r) if r.status() == reqwest::StatusCode::GONE
+    ));
+
+    // 2. Custom extension namespace handoff + verify permessage-deflate is NEVER negotiated.
+    let ext_fut = {
+        let broker = gateway.worker_stream_broker().clone();
+        let reg = gateway.worker_connection_registry().clone();
+        let w1_id = w1.id.clone();
+        tokio::spawn(async move {
+            broker
+                .open_extension_stream(
+                    reg.as_ref(),
+                    &w1_id,
+                    OpenStreamRequest {
+                        stream_id: None,
+                        namespace: "ext.stream.v1".to_owned(),
+                        task_id: None,
+                        params: None,
+                        metadata: Some(serde_json::json!({ "channel": "stereo" })),
+                        ttl_ms: None,
+                    },
+                    Duration::from_secs(3),
+                )
+                .await
+        })
+    };
+    let ext_cmd = match recv_ws(&mut ctrl_ws).await? {
+        PlatformToWorkerMessage::OpenStream(cmd) => cmd,
+        other => panic!("expected OpenStream for ext, got {other:?}"),
+    };
+    send_ws(
+        &mut ctrl_ws,
+        &WorkerToPlatformMessage::OpenStreamAck(stravia_worker_contract::OpenStreamAck {
+            stream_id: ext_cmd.stream_id.clone(),
+        }),
+    )
+    .await?;
+    let ext_open = ext_fut.await??;
+
+    // Issue raw HTTP upgrade offering Sec-WebSocket-Extensions: permessage-deflate on a spare token
+    // OR check raw TCP handshake response directly on ext_cmd after sending an invalid offer:
+    let (mut ext_ws, ext_resp) = ws_connect_path(addr, &ext_open.stream_path, &cred1).await?;
+    assert!(ext_resp.headers().get("sec-websocket-extensions").is_none());
+    assert!(ext_resp.headers().get("content-encoding").is_none());
+
+    let ext_payload = vec![0x42u8; 4096];
+    ext_ws
+        .send(WsMessage::Binary(ext_payload.clone().into()))
+        .await?;
+    ext_ws.send(WsMessage::Text("EXT_EOF".into())).await?;
+    assert_eq!(
+        ext_ws.next().await.unwrap()?,
+        WsMessage::Binary(ext_payload.into())
+    );
+    assert_eq!(
+        ext_ws.next().await.unwrap()?,
+        WsMessage::Text("EXT_EOF".into())
+    );
+
+    let seen_info = ext_seen.lock().await.clone().expect("extension info");
+    assert_eq!(seen_info.namespace, "ext.stream.v1");
+    assert_eq!(seen_info.worker_id, w1.id);
+    assert_eq!(seen_info.stream_id, ext_cmd.stream_id);
+    assert_eq!(seen_info.runtime_id.as_str(), "rt-stream-1");
+    assert_eq!(
+        seen_info.metadata,
+        Some(serde_json::json!({ "channel": "stereo" }))
+    );
+
+    // 3. Managed sidecar swb_ token works on /worker/v1/streams/* + expired token returns 410 + permessage-deflate refused.
+    let sidecar = gateway
+        .storage()
+        .workers()
+        .get_or_create_managed_sidecar(CreateManagedSidecarWorker::default())
+        .await?;
+    let sb_token = gateway.sidecar_bootstrap().issue_for_worker(&sidecar.id)?;
+
+    let issued_short = gateway.worker_stream_broker().prepare_core_stream(
+        &sidecar.id,
+        None,
+        OpenStreamRequest {
+            stream_id: None,
+            namespace: STREAM_NAMESPACE_CORE_TTS.to_owned(),
+            task_id: None,
+            params: None,
+            metadata: None,
+            ttl_ms: Some(15),
+        },
+    )?;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let exp_err = ws_connect_path(
+        addr,
+        &issued_short.open_stream.stream_path,
+        sb_token.expose_secret(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        exp_err,
+        tungstenite_deflate::Error::Http(r) if r.status() == reqwest::StatusCode::GONE
+    ));
+
+    // Verify permessage-deflate offer on a valid sidecar stream is NOT accepted in 101 response.
+    let deflate_probe = gateway.worker_stream_broker().prepare_core_stream(
+        &sidecar.id,
+        None,
+        OpenStreamRequest {
+            stream_id: None,
+            namespace: STREAM_NAMESPACE_CORE_TTS.to_owned(),
+            task_id: None,
+            params: None,
+            metadata: None,
+            ttl_ms: Some(10_000),
+        },
+    )?;
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut tcp = TcpStream::connect(addr).await?;
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n",
+            deflate_probe.open_stream.stream_path,
+            sb_token.expose_secret()
+        );
+        tcp.write_all(req.as_bytes()).await?;
+        let mut buf = vec![0u8; 2048];
+        let n = tcp.read(&mut buf).await?;
+        let head = String::from_utf8_lossy(&buf[..n]);
+        assert!(head.starts_with("HTTP/1.1 101"), "got: {head}");
+        let lower = head.to_ascii_lowercase();
+        assert!(!lower.contains("sec-websocket-extensions"));
+        assert!(!lower.contains("content-encoding"));
+        let _core_rx = deflate_probe.receiver;
+    }
+
+    // No plaintext stream tokens in logs.
+    let captured = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(!captured.contains(&stream_token));
+    assert!(!captured.contains(sb_token.expose_secret()));
+
+    drop(ctrl_ws);
+    server.shutdown().await?;
+    gateway.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn transfer_download_artifact_ephemeral_range_multiread_and_task_revocation()
+-> anyhow::Result<()> {
+    let (gateway, server, _tmp) =
+        test_sqlite_gateway_and_server(WorkerControlPlaneConfig::default(), Vec::new()).await?;
+    let addr = server.local_addr();
+    let client = reqwest::Client::builder().no_proxy().build()?;
+
+    let (w1, cred1) = enroll_remote_worker(&gateway, "w-dl-1", WorkerAdminState::Active).await?;
+    let (_w2, cred2) = enroll_remote_worker(&gateway, "w-dl-2", WorkerAdminState::Active).await?;
+
+    let owner = Principal::new("dl-owner-key");
+    let store = gateway.artifact_store().expect("artifact store");
+    let artifact_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let artifact = store
+        .ingest(
+            &owner,
+            "audio/wav",
+            None,
+            Box::pin(futures::stream::once(async {
+                Ok::<_, stravia_runtime_contract::artifact::ArtifactError>(Bytes::from_static(
+                    artifact_bytes,
+                ))
+            })),
+            Duration::from_secs(600),
+        )
+        .await?;
+
+    let eph_bytes = b"EPHEMERAL_STT_AUDIO_PAYLOAD_0123456789abcdefghijklmnopqrstuvwxyz";
+    let eph = gateway
+        .ephemeral_transfer_store()
+        .put_bytes(eph_bytes, 1024 * 1024)
+        .await?;
+
+    // Verify ephemeral file is completely isolated from the `artifacts` SQLite table.
+    let sqlite = gateway.sqlite_pool().expect("sqlite pool");
+    let artifact_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifacts")
+        .fetch_one(sqlite)
+        .await?;
+    assert_eq!(artifact_count, 1);
+
+    let dl_service = gateway.worker_transfer_service();
+    let art_grant = dl_service
+        .issue_download_grant(IssueDownloadGrantRequest {
+            worker_id: w1.id.clone(),
+            task_id: "dl-task-1".to_owned(),
+            principal: Some(owner.continuation_key()),
+            source: DownloadTransferSource::Artifact {
+                artifact_id: artifact.id.as_str().to_owned(),
+            },
+            expected_sha256: Some(sha256_hex(artifact_bytes)),
+            ttl_ms: None,
+        })
+        .await?;
+    assert_eq!(art_grant.grant.method, TransferMethod::Get);
+    assert_eq!(art_grant.grant.auth_mode, TransferAuthMode::WorkerBearer);
+    assert_eq!(art_grant.grant.expires_in_ms, 900_000);
+    assert_eq!(art_grant.grant.max_bytes, Some(artifact_bytes.len() as u64));
+    assert!(art_grant.grant.url.starts_with("/worker/v1/transfers/swt_"));
+
+    let eph_grant = dl_service
+        .issue_download_grant(IssueDownloadGrantRequest {
+            worker_id: w1.id.clone(),
+            task_id: "dl-task-1".to_owned(),
+            principal: None,
+            source: DownloadTransferSource::EphemeralFile {
+                ephemeral_key: eph.ephemeral_key.clone(),
+            },
+            expected_sha256: None,
+            ttl_ms: None,
+        })
+        .await?;
+    assert_eq!(
+        eph_grant.grant.expected_sha256.as_deref(),
+        Some(eph.sha256.as_str())
+    );
+    assert_eq!(eph_grant.grant.max_bytes, Some(eph_bytes.len() as u64));
+
+    // Full download with Accept-Encoding: gzip, br, deflate -> NO Content-Encoding header!
+    let full_art = client
+        .get(format!("http://{addr}{}", art_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .header("accept-encoding", "gzip, br, deflate")
+        .send()
+        .await?;
+    assert_eq!(full_art.status(), reqwest::StatusCode::OK);
+    assert!(full_art.headers().get("content-encoding").is_none());
+    assert_eq!(
+        full_art
+            .headers()
+            .get("accept-ranges")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    assert_eq!(full_art.bytes().await?.as_ref(), artifact_bytes);
+
+    // Multi-read within 15m TTL succeeds for the same worker.
+    let second_read = client
+        .get(format!("http://{addr}{}", art_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .send()
+        .await?;
+    assert_eq!(second_read.status(), reqwest::StatusCode::OK);
+    assert_eq!(second_read.bytes().await?.as_ref(), artifact_bytes);
+
+    // Ephemeral Range resume: prefix, middle, open-end, suffix, and 416 invalid range.
+    let r1 = client
+        .get(format!("http://{addr}{}", eph_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .header("range", "bytes=0-9")
+        .send()
+        .await?;
+    assert_eq!(r1.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        r1.headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("bytes 0-9/{}", eph_bytes.len()).as_str())
+    );
+    assert_eq!(r1.bytes().await?.as_ref(), &eph_bytes[0..10]);
+
+    let r2 = client
+        .get(format!("http://{addr}{}", eph_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .header("range", "bytes=10-19")
+        .send()
+        .await?;
+    assert_eq!(r2.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r2.bytes().await?.as_ref(), &eph_bytes[10..20]);
+
+    let r3 = client
+        .get(format!("http://{addr}{}", eph_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .header("range", "bytes=20-")
+        .send()
+        .await?;
+    assert_eq!(r3.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r3.bytes().await?.as_ref(), &eph_bytes[20..]);
+
+    let r4 = client
+        .get(format!("http://{addr}{}", eph_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .header("range", "bytes=-6")
+        .send()
+        .await?;
+    assert_eq!(r4.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        r4.bytes().await?.as_ref(),
+        &eph_bytes[eph_bytes.len() - 6..]
+    );
+
+    let r416 = client
+        .get(format!("http://{addr}{}", eph_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .header("range", "bytes=99999-")
+        .send()
+        .await?;
+    assert_eq!(r416.status(), reqwest::StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(
+        r416.headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("bytes */{}", eph_bytes.len()).as_str())
+    );
+
+    // Security & method guards: query creds -> 400, missing auth -> 401, cross-worker -> 403,
+    // unknown -> 404, PUT on download grant -> 405 Allow: GET.
+    let q_resp = client
+        .get(format!("http://{addr}{}?token=abc", eph_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .send()
+        .await?;
+    assert_eq!(q_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let unauth = client
+        .get(format!("http://{addr}{}", eph_grant.grant.url))
+        .send()
+        .await?;
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let cross = client
+        .get(format!("http://{addr}{}", eph_grant.grant.url))
+        .header("authorization", format!("Bearer {cred2}"))
+        .send()
+        .await?;
+    assert_eq!(cross.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let unknown = client
+        .get(format!("http://{addr}/worker/v1/transfers/swt_unknown"))
+        .header("authorization", format!("Bearer {cred1}"))
+        .send()
+        .await?;
+    assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let wrong_method = client
+        .put(format!("http://{addr}{}", eph_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .body("data")
+        .send()
+        .await?;
+    assert_eq!(
+        wrong_method.status(),
+        reqwest::StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        wrong_method
+            .headers()
+            .get("allow")
+            .and_then(|v| v.to_str().ok()),
+        Some("GET")
+    );
+
+    // Terminal task revocation revokes grants immediately AND removes ephemeral backing file.
+    let swept = dl_service.revoke_task_grants(&w1.id, "dl-task-1").await?;
+    assert_eq!(swept.deleted_count, 2);
+    assert!(matches!(
+        gateway
+            .ephemeral_transfer_store()
+            .inspect(&eph.ephemeral_key)
+            .await,
+        Err(stravia_core::worker::EphemeralStoreError::NotFound)
+    ));
+    let revoked_get = client
+        .get(format!("http://{addr}{}", art_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .send()
+        .await?;
+    assert_eq!(revoked_get.status(), reqwest::StatusCode::GONE);
+
+    // Background 5-minute short-lived sweep removes expired ephemeral grants and orphan files.
+    let eph2 = gateway
+        .ephemeral_transfer_store()
+        .put_bytes(b"orphan-ephemeral-payload", 1024)
+        .await?;
+    let eph2_grant = dl_service
+        .issue_download_grant(IssueDownloadGrantRequest {
+            worker_id: w1.id.clone(),
+            task_id: "dl-task-2".to_owned(),
+            principal: None,
+            source: DownloadTransferSource::EphemeralFile {
+                ephemeral_key: eph2.ephemeral_key.clone(),
+            },
+            expected_sha256: None,
+            ttl_ms: Some(1_000),
+        })
+        .await?;
+    let exp_ms = eph2_grant.grant.expires_at_unix_ms.unwrap();
+    gateway
+        .run_short_lived_worker_sweep_at(exp_ms + 300_001)
+        .await?;
+    assert!(matches!(
+        gateway
+            .ephemeral_transfer_store()
+            .inspect(&eph2.ephemeral_key)
+            .await,
+        Err(stravia_core::worker::EphemeralStoreError::NotFound)
+    ));
+
+    server.shutdown().await?;
+    gateway.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn transfer_upload_100mib_compression_bypass_magic_retry_and_replay() -> anyhow::Result<()> {
+    let logs = LogCapture::default();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_writer(logs.clone())
+            .with_ansi(false),
+    );
+    let _log_guard = tracing::subscriber::set_default(subscriber);
+
+    let (gateway, server, _tmp) =
+        test_sqlite_gateway_and_server(WorkerControlPlaneConfig::default(), Vec::new()).await?;
+    let addr = server.local_addr();
+    let client = reqwest::Client::builder().no_proxy().build()?;
+
+    let (w1, cred1) = enroll_remote_worker(&gateway, "w-ul-1", WorkerAdminState::Active).await?;
+    let owner = Principal::new("ul-owner-key");
+    let dl_service = gateway.worker_transfer_service();
+
+    // 1. Compression bypass: send gzipped payload with `Content-Encoding: gzip` -> MUST NOT decompress.
+    let gz_grant = dl_service
+        .issue_upload_grant(IssueUploadGrantRequest {
+            worker_id: w1.id.clone(),
+            task_id: "ul-task-gz".to_owned(),
+            principal: owner.continuation_key(),
+            max_bytes: Some(1024 * 1024),
+            allowed_mime_prefixes: vec!["application/gzip".to_owned(), "audio/".to_owned()],
+            ttl_ms: None,
+        })
+        .await?;
+    let raw_gz_bytes: Vec<u8> = vec![
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 75, 206, 207, 45, 40, 74, 45, 46, 78, 77, 209, 45, 72,
+        172, 204, 201, 79, 76, 209, 205, 45, 45, 46, 209, 45, 46, 73, 172, 212, 77, 70, 72, 150,
+        165, 22, 37, 37, 150, 100, 230, 2, 0, 0, 109, 112, 12, 48, 0, 0, 0,
+    ];
+
+    // Wrong method GET on upload grant -> 405 Allow: PUT.
+    let wrong_get = client
+        .get(format!("http://{addr}{}", gz_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .send()
+        .await?;
+    assert_eq!(wrong_get.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        wrong_get
+            .headers()
+            .get("allow")
+            .and_then(|v| v.to_str().ok()),
+        Some("PUT")
+    );
+
+    let gz_resp = client
+        .put(format!("http://{addr}{}", gz_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .header("content-type", "application/gzip")
+        .header("content-encoding", "gzip")
+        .body(raw_gz_bytes.clone())
+        .send()
+        .await?;
+    assert_eq!(gz_resp.status(), reqwest::StatusCode::OK);
+    assert!(gz_resp.headers().get("content-encoding").is_none());
+    let gz_body: TransferUploadResponse = gz_resp.json().await?;
+    assert_eq!(gz_body.size_bytes, raw_gz_bytes.len() as u64);
+    assert_eq!(gz_body.artifact_sha256, sha256_hex(&raw_gz_bytes));
+    assert_eq!(gz_body.mime_type, "application/gzip");
+    let parsed_uuid = uuid::Uuid::parse_str(gz_body.upload_receipt.as_str())?;
+    assert_eq!(parsed_uuid.get_version_num(), 7);
+
+    // Lookup by upload_receipt confirms atomic consumption + ArtifactStore contains raw gzip bytes.
+    let grant_row = gateway
+        .storage()
+        .workers()
+        .get_transfer_grant_by_upload_receipt(gz_body.upload_receipt.as_str())
+        .await?
+        .expect("consumed grant by receipt");
+    assert_eq!(grant_row.status, TransferGrantStatus::Consumed);
+    let stored_id = grant_row.result_artifact_id.expect("result_artifact_id");
+    let opened = gateway
+        .artifact_store()
+        .unwrap()
+        .open(&owner, &ArtifactId::new(&stored_id))
+        .await?;
+    let ArtifactSource::LocalPath(stored_path) = &opened.source else {
+        panic!("expected local path");
+    };
+    assert_eq!(tokio::fs::read(stored_path).await?, raw_gz_bytes);
+    drop(opened);
+
+    // Replay of consumed upload grant -> 409 Conflict.
+    let replay_resp = client
+        .put(format!("http://{addr}{}", gz_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .header("content-type", "application/gzip")
+        .body(raw_gz_bytes)
+        .send()
+        .await?;
+    assert_eq!(replay_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // 2. Disallowed MIME prefix, forged magic bytes, size limit, and mid-stream abort -> retry succeeds!
+    let retry_grant = dl_service
+        .issue_upload_grant(IssueUploadGrantRequest {
+            worker_id: w1.id.clone(),
+            task_id: "ul-task-retry".to_owned(),
+            principal: owner.continuation_key(),
+            max_bytes: Some(256),
+            allowed_mime_prefixes: vec!["audio/".to_owned()],
+            ttl_ms: None,
+        })
+        .await?;
+
+    // Disallowed MIME prefix -> 415.
+    let bad_prefix = client
+        .put(format!("http://{addr}{}", retry_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .header("content-type", "image/png")
+        .body(b"\x89PNG\r\n\x1a\nfake".to_vec())
+        .send()
+        .await?;
+    assert_eq!(
+        bad_prefix.status(),
+        reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+
+    // Forged magic: declares audio/wav but sends PNG header -> 415 (staging cleaned, grant preserved).
+    let forged_magic = client
+        .put(format!("http://{addr}{}", retry_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .header("content-type", "audio/wav")
+        .body(b"\x89PNG\r\n\x1a\nnot-a-wav".to_vec())
+        .send()
+        .await?;
+    assert_eq!(
+        forged_magic.status(),
+        reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+
+    // Content-Length pre-reject > max_bytes -> 413.
+    let too_big_cl = client
+        .put(format!("http://{addr}{}", retry_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .header("content-type", "audio/wav")
+        .body(vec![0u8; 300])
+        .send()
+        .await?;
+    assert_eq!(too_big_cl.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Streaming chunked overflow (no Content-Length) -> 413.
+    let overflow_stream = futures::stream::iter(vec![
+        Ok::<Bytes, io::Error>(Bytes::from_static(b"RIFF\x00\x02\x00\x00WAVE")),
+        Ok(Bytes::from(vec![0u8; 300])),
+    ]);
+    let too_big_stream = client
+        .put(format!("http://{addr}{}", retry_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .header("content-type", "audio/wav")
+        .body(reqwest::Body::wrap_stream(overflow_stream))
+        .send()
+        .await?;
+    assert_eq!(
+        too_big_stream.status(),
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    // Aborted stream mid-transfer -> client drops / stream errors -> staging cleaned & grant STILL Active!
+    let abort_stream = futures::stream::iter(vec![
+        Ok::<Bytes, io::Error>(Bytes::from_static(b"RIFF\x24\x00\x00\x00WAVE")),
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "worker dropped")),
+    ]);
+    let aborted = client
+        .put(format!("http://{addr}{}", retry_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .header("content-type", "audio/wav")
+        .body(reqwest::Body::wrap_stream(abort_stream))
+        .send()
+        .await;
+    // Either server returned 400 or reqwest aborted the request on chunk stream error — both leave grant Active.
+    if let Ok(resp) = aborted {
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+
+    // Staging directory must have zero leftover temp files after all errors/aborts!
+    let mut staging_entries =
+        tokio::fs::read_dir(gateway.ephemeral_transfer_store().staging_dir()).await?;
+    assert!(staging_entries.next_entry().await?.is_none());
+
+    // Retry with the SAME upload token succeeds cleanly!
+    let valid_wav = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00data";
+    let retry_ok = client
+        .put(format!("http://{addr}{}", retry_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .header("content-type", "audio/wav")
+        .body(valid_wav.to_vec())
+        .send()
+        .await?;
+    assert_eq!(retry_ok.status(), reqwest::StatusCode::OK);
+    let retry_parsed: TransferUploadResponse = retry_ok.json().await?;
+    assert_eq!(retry_parsed.size_bytes, valid_wav.len() as u64);
+
+    // 3. Exact 100 MiB streaming upload succeeds (DefaultBodyLimit disabled), 100 MiB + 1 -> 413!
+    let huge_grant = dl_service
+        .issue_upload_grant(IssueUploadGrantRequest {
+            worker_id: w1.id.clone(),
+            task_id: "ul-task-100mib".to_owned(),
+            principal: owner.continuation_key(),
+            max_bytes: Some(MAX_TRANSFER_OBJECT_BYTES),
+            allowed_mime_prefixes: vec!["audio/".to_owned()],
+            ttl_ms: None,
+        })
+        .await?;
+    let wav_prefix = Bytes::from_static(b"RIFF\x00\x00\x40\x06WAVEfmt ");
+    let one_mib_zeros = Bytes::from(vec![0u8; 1024 * 1024]);
+    let mut chunks: Vec<Result<Bytes, io::Error>> = Vec::with_capacity(101);
+    chunks.push(Ok(wav_prefix.clone()));
+    for _ in 0..99 {
+        chunks.push(Ok(one_mib_zeros.clone()));
+    }
+    chunks.push(Ok(Bytes::from(vec![0u8; 1024 * 1024 - wav_prefix.len()])));
+    let exact_100_mib = client
+        .put(format!("http://{addr}{}", huge_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .header("content-type", "audio/wav")
+        .body(reqwest::Body::wrap_stream(futures::stream::iter(chunks)))
+        .send()
+        .await?;
+    assert_eq!(exact_100_mib.status(), reqwest::StatusCode::OK);
+    let huge_parsed: TransferUploadResponse = exact_100_mib.json().await?;
+    assert_eq!(huge_parsed.size_bytes, MAX_TRANSFER_OBJECT_BYTES);
+
+    let over_grant = dl_service
+        .issue_upload_grant(IssueUploadGrantRequest {
+            worker_id: w1.id.clone(),
+            task_id: "ul-task-over".to_owned(),
+            principal: owner.continuation_key(),
+            max_bytes: Some(MAX_TRANSFER_OBJECT_BYTES),
+            allowed_mime_prefixes: vec!["audio/".to_owned()],
+            ttl_ms: None,
+        })
+        .await?;
+    let mut over_chunks: Vec<Result<Bytes, io::Error>> = Vec::with_capacity(102);
+    over_chunks.push(Ok(wav_prefix));
+    for _ in 0..100 {
+        over_chunks.push(Ok(one_mib_zeros.clone()));
+    }
+    let over_100_mib = client
+        .put(format!("http://{addr}{}", over_grant.grant.url))
+        .header("authorization", format!("Bearer {cred1}"))
+        .header("content-type", "audio/wav")
+        .body(reqwest::Body::wrap_stream(futures::stream::iter(
+            over_chunks,
+        )))
+        .send()
+        .await?;
+    assert_eq!(
+        over_100_mib.status(),
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    // Ensure no plaintext transfer token leaked to tracing logs.
+    let captured = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(!captured.contains(gz_grant.raw_token.expose_secret()));
+    assert!(!captured.contains(retry_grant.raw_token.expose_secret()));
+    assert!(!captured.contains(huge_grant.raw_token.expose_secret()));
+
+    server.shutdown().await?;
+    gateway.shutdown().await;
     Ok(())
 }

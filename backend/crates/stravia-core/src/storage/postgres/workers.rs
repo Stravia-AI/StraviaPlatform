@@ -1429,6 +1429,21 @@ impl WorkerStore for PostgresStorage {
         row.map(TransferGrantRow::try_into_record).transpose()
     }
 
+    async fn get_transfer_grant_by_upload_receipt(
+        &self,
+        upload_receipt: &str,
+    ) -> anyhow::Result<Option<WorkerTransferGrantRecord>> {
+        let row = sqlx::query_as::<_, TransferGrantRow>(concat!(
+            "SELECT ",
+            transfer_grant_columns!(),
+            " FROM worker_transfer_grants WHERE upload_receipt = $1"
+        ))
+        .bind(upload_receipt)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(TransferGrantRow::try_into_record).transpose()
+    }
+
     async fn mark_download_transfer_grant_consumed(
         &self,
         token_hash: &str,

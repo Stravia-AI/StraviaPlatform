@@ -739,6 +739,25 @@ impl ArtifactStore for LocalArtifactStore {
         self.open_authorized(Some(principal), id, None).await
     }
 
+    async fn inspect_metadata(
+        &self,
+        principal: &Principal,
+        id: &ArtifactId,
+    ) -> Result<Option<ArtifactRef>, ArtifactError> {
+        self.inspect_worker_metadata(principal, id).await.map(Some)
+    }
+
+    async fn presign_worker_download(
+        &self,
+        principal: &Principal,
+        id: &ArtifactId,
+        lifetime: Duration,
+        settings: &ArtifactSettings,
+    ) -> Result<Option<ArtifactDownload>, ArtifactError> {
+        self.presign_worker_s3_download(principal, id, lifetime, settings)
+            .await
+    }
+
     async fn extend_retention(
         &self,
         principal: &Principal,

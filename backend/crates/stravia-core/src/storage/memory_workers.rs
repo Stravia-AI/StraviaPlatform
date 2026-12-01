@@ -832,6 +832,18 @@ impl WorkerStore for MemoryStorage {
         Ok(state.transfer_grants.get(token_hash).cloned())
     }
 
+    async fn get_transfer_grant_by_upload_receipt(
+        &self,
+        upload_receipt: &str,
+    ) -> anyhow::Result<Option<WorkerTransferGrantRecord>> {
+        let state = self.worker_state.read().await;
+        Ok(state
+            .transfer_grants
+            .values()
+            .find(|g| g.upload_receipt.as_deref() == Some(upload_receipt))
+            .cloned())
+    }
+
     async fn mark_download_transfer_grant_consumed(
         &self,
         token_hash: &str,
