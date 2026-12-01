@@ -117,42 +117,79 @@ test.describe('statistics absolute time windows', () => {
     await expect(trigger).toContainText('最近 24 小时')
     expect(await trigger.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
     expect(await trigger.locator('span').evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
+
+    await trigger.click()
+    await expect(page.getByRole('option')).toHaveText([
+      '最近 6 小时',
+      '最近 24 小时',
+      '最近 3 天',
+      '最近 7 天',
+      '最近半个月',
+      '最近一个月',
+      '最近一季度',
+      '最近一年',
+    ])
+    for (const label of ['最近半个月', '最近一个月', '最近一季度', '最近一年']) {
+      await expect(page.getByRole('option', { name: label, exact: true })).toBeVisible()
+    }
+    await page.getByRole('option', { name: '最近半个月', exact: true }).click()
+    await expect(trigger).toContainText('最近半个月')
+    expect(await trigger.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
+    expect(await trigger.locator('span').evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
   })
 
   test('selected views retain each preset while activity independently queries earlier history', async ({ page }) => {
     await page.clock.setFixedTime(NOW)
     const requests = await fixture(page)
     await page.goto('/stats')
-    for (const [label, hours, bucket] of [
-      ['Last 6h', 6, '900'],
-      ['Last 24h', 24, '3600'],
-      ['Last 3d', 72, '21600'],
-      ['Last 7d', 168, '86400'],
-    ] as const) {
+    const presets = [
+      ['Last 6h', 6, '900', '3600'],
+      ['Last 24h', 24, '3600', '3600'],
+      ['Last 3d', 72, '21600', '3600'],
+      ['Last 7d', 168, '86400', '3600'],
+      ['Last 15d', 360, '86400', '3600'],
+      ['Last 30d', 720, '86400', '7200'],
+      ['Last 90d', 2160, '86400', '18000'],
+      ['Last 1y', 8760, '86400', '64800'],
+    ] as const
+    for (const [index, [label, hours, expectedActivityBucket, seriesBucket]] of presets.entries()) {
       await page.locator('[data-slot="select-trigger"]').click()
+      if (index === 0) {
+        await expect(page.getByRole('option')).toHaveText(presets.map(([optionLabel]) => optionLabel))
+      }
       await page.getByRole('option', { name: label, exact: true }).click()
       const window = { start: LIVE_END - hours * HOUR, end: LIVE_END }
       await expectWindow(requests, window)
-      const series = requests.filter(
-        (url) => url.pathname.endsWith('/series') && Number(url.searchParams.get('end_at')) === window.end,
-      )
+      await expect
+        .poll(() =>
+          requests.some((url) => {
+            if (
+              !url.pathname.endsWith('/series') ||
+              Number(url.searchParams.get('end_at')) !== window.end ||
+              Number(url.searchParams.get('start_at')) > window.start
+            ) {
+              return false
+            }
+            const bucket = url.searchParams.get('bucket')
+            if (hours === 8760) {
+              const seconds = Number(bucket)
+              return Number.isFinite(seconds) && seconds >= Number(expectedActivityBucket) && seconds % 900 === 0
+            }
+            return bucket === expectedActivityBucket
+          }),
+        )
+        .toBe(true)
       await expect
         .poll(() =>
           requests.some(
             (url) =>
               url.pathname.endsWith('/series') &&
+              Number(url.searchParams.get('start_at')) === window.start &&
               Number(url.searchParams.get('end_at')) === window.end &&
-              Number(url.searchParams.get('start_at')) <= window.start &&
-              url.searchParams.get('bucket') === bucket,
+              url.searchParams.get('bucket') === seriesBucket,
           ),
         )
         .toBe(true)
-      expect(
-        series.some(
-          (url) =>
-            url.searchParams.get('bucket') === '3600' && Number(url.searchParams.get('start_at')) === window.start,
-        ),
-      ).toBe(true)
     }
   })
 
