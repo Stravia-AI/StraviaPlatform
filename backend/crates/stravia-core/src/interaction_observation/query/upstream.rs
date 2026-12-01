@@ -8,7 +8,7 @@ fn upstream_error_select() -> String {
         "
 SELECT a.id,a.run_id,a.interaction_id,i.root_id,r.route_id,
 r.request_model AS model,r.model_display_name,
-a.started_at,a.duration_ms,a.provider_id,a.provider_name,a.upstream_model,
+a.started_at,a.duration_ms,a.provider_id,COALESCE(a.provider_name,'') AS provider_name,a.upstream_model,
 i.api_key_id,i.api_key_name,
 CAST(a.status_code AS BIGINT) AS status_code,
 a.error_code,a.error_source,a.error_message,a.upstream_error_code,
@@ -291,9 +291,9 @@ impl ObservationStore {
     /// 同一运行内的全部尝试（含本地失败、取消与 capability 尝试），按开始时间升序。
     async fn run_attempts(&self, run_id: &str) -> anyhow::Result<Vec<UpstreamAttemptTiming>> {
         let rows: Vec<UpstreamAttemptTiming> = match self {
-            Self::Sqlite(pool, _) => sqlx::query_as("SELECT id,started_at,duration_ms,status,provider_id,provider_name,upstream_model,CAST(status_code AS BIGINT) AS status_code,error_code,error_source FROM target_attempt_observations WHERE run_id=? ORDER BY started_at,id")
+            Self::Sqlite(pool, _) => sqlx::query_as("SELECT id,started_at,duration_ms,status,provider_id,COALESCE(provider_name,'') AS provider_name,upstream_model,CAST(status_code AS BIGINT) AS status_code,error_code,error_source FROM target_attempt_observations WHERE run_id=? ORDER BY started_at,id")
                 .bind(run_id).fetch_all(pool).await?,
-            Self::Postgres(pool, _) => sqlx::query_as("SELECT id,started_at,duration_ms,status,provider_id,provider_name,upstream_model,CAST(status_code AS BIGINT) AS status_code,error_code,error_source FROM target_attempt_observations WHERE run_id=$1 ORDER BY started_at,id")
+            Self::Postgres(pool, _) => sqlx::query_as("SELECT id,started_at,duration_ms,status,provider_id,COALESCE(provider_name,'') AS provider_name,upstream_model,CAST(status_code AS BIGINT) AS status_code,error_code,error_source FROM target_attempt_observations WHERE run_id=$1 ORDER BY started_at,id")
                 .bind(run_id).fetch_all(pool).await?,
         };
         Ok(rows)
