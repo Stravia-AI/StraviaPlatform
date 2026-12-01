@@ -24,7 +24,7 @@ def main() -> None:
     if flags is None or not int(flags[1], 16) & 0x10000:
         raise SystemExit("The desktop executable must retain Hardened Runtime")
     entitlements = subprocess.run(
-        ["codesign", "-d", "--entitlements", ":-", str(executable)],
+        ["codesign", "-d", "--entitlements", "-", "--xml", str(executable)],
         check=True, capture_output=True,
     )
     if plistlib.loads(entitlements.stdout) != {

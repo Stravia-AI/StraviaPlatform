@@ -26,9 +26,11 @@ const windowChrome = createWindowChrome()
 const windowMaterial = windowChrome.material
 const translucentChrome = windowMaterial !== 'opaque'
 let isWindowMaximized = $state(false)
+let isWindowFullscreen = $state(false)
 const showWindowFrame = $derived(
   windowChrome.controls === 'custom' && windowMaterial === 'opaque' && !isWindowMaximized,
 )
+const showNativeTrafficLights = $derived(windowChrome.controls === 'native' && !isWindowFullscreen)
 let pendingAction = $state<'restart' | 'exit' | 'logs' | null>(null)
 let feedback = $state.raw<{ message: string; error: boolean } | null>(null)
 
@@ -140,6 +142,13 @@ onMount(() => {
         if (disposed) stop()
         else stopWindowObservation = stop
       })
+  } else if (windowChrome.controls === 'native') {
+    void windowChrome
+      .observeFullscreen((fullscreen) => (isWindowFullscreen = fullscreen))
+      .then((stop) => {
+        if (disposed) stop()
+        else stopWindowObservation = stop
+      })
   }
 
   return () => {
@@ -164,7 +173,10 @@ onMount(() => {
     onmousedown={(event) => windowChrome.startDrag(event)}
     ondblclick={(event) => windowChrome.toggleMaximize(event)}>
     <div
-      class={['flex min-w-0 items-center gap-2 px-2', windowChrome.controls === 'native' ? 'ps-20' : '']}
+      class={[
+        'flex min-w-0 items-center gap-2 px-2 transition-[padding] duration-200 ease-[cubic-bezier(0.2,0,0,1)]',
+        showNativeTrafficLights ? 'ps-20' : '',
+      ]}
       aria-label="Stravia 观策行">
       <BrandMark class="size-6" state={startup.status === 'starting' ? 'running' : 'static'} />
       <BrandWordmark class="text-sm" />

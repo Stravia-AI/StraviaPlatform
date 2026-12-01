@@ -350,9 +350,21 @@ pub(crate) fn autostart_root_argument(root: &Path) -> anyhow::Result<String> {
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        // LaunchAgent stores each argument as a separate plist string.
-        Ok(root.to_owned())
+        escape_macos_launch_agent_arg(root)
     }
+}
+
+#[cfg(any(test, not(any(target_os = "windows", target_os = "linux"))))]
+fn escape_macos_launch_agent_arg(root: &str) -> anyhow::Result<String> {
+    // auto-launch interpolates ProgramArguments verbatim into `<string>{arg}</string>`.
+    anyhow::ensure!(
+        !root.contains(['\n', '\r']),
+        "autostart data directory cannot contain line breaks"
+    );
+    Ok(root
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;"))
 }
 
 pub(crate) fn desktop_runtime_dir(

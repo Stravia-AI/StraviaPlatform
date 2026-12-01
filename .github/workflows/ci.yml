@@ -1757,7 +1757,7 @@ jobs:
       - name: Cross-compile macOS desktop binary via osxcross
         env:
           CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}/${{ matrix.cmake_file }}
-        run: cargo build --locked -p stravia-desktop --release --target ${{ matrix.target }}
+        run: cargo build --locked -p stravia-desktop --release --features tauri/custom-protocol --target ${{ matrix.target }}
 
       - name: Assemble .app, codesign (Hardened Runtime + entitlements), and build .dmg
         run: |

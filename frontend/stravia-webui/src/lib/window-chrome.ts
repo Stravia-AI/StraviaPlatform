@@ -15,11 +15,20 @@ export interface WindowChrome {
   close: () => void
   isMaximized: () => Promise<boolean>
   observeMaximized: (listener: (maximized: boolean) => void) => Promise<() => void>
+  isFullscreen: () => Promise<boolean>
+  observeFullscreen: (listener: (fullscreen: boolean) => void) => Promise<() => void>
 }
 
-interface MaximizedWindowObserverTarget {
-  isMaximized: () => Promise<boolean>
+interface ResizedWindowObserverTarget {
   onResized: (handler: () => void) => Promise<() => void>
+}
+
+interface MaximizedWindowObserverTarget extends ResizedWindowObserverTarget {
+  isMaximized: () => Promise<boolean>
+}
+
+interface FullscreenWindowObserverTarget extends ResizedWindowObserverTarget {
+  isFullscreen: () => Promise<boolean>
 }
 
 const DRAG_SUPPRESSION_SELECTOR =
@@ -45,9 +54,10 @@ export function resolveWindowMaterial(platform: ShellPlatform, hostMaterial: unk
   return platform === 'macos' ? 'sidebar' : 'opaque'
 }
 
-export async function observeWindowMaximized(
-  target: MaximizedWindowObserverTarget,
-  listener: (maximized: boolean) => void,
+async function observeWindowFlag(
+  target: ResizedWindowObserverTarget,
+  readState: () => Promise<boolean>,
+  listener: (active: boolean) => void,
 ): Promise<() => void> {
   let disposed = false
   let unlistenResize: (() => void) | undefined
@@ -66,10 +76,10 @@ export async function observeWindowMaximized(
       do {
         pending = false
         try {
-          const maximized = await target.isMaximized()
-          if (!disposed && maximized !== lastReported) {
-            lastReported = maximized
-            listener(maximized)
+          const active = await readState()
+          if (!disposed && active !== lastReported) {
+            lastReported = active
+            listener(active)
           }
         } catch (error) {
           console.error('Stravia window state read failed', error)
@@ -81,7 +91,7 @@ export async function observeWindowMaximized(
   }
 
   try {
-    // 仅监听 onResized：最大化/还原与贴边均伴随尺寸变化；不监听 onMoved，避免拖拽时触发高频 IPC。
+    // 仅监听 onResized：最大化/还原、贴边与原生全屏切换均伴随尺寸变化；不监听 onMoved，避免拖拽时触发高频 IPC。
     unlistenResize = await target.onResized(() => {
       void sync()
     })
@@ -97,6 +107,20 @@ export async function observeWindowMaximized(
   }
 }
 
+export function observeWindowMaximized(
+  target: MaximizedWindowObserverTarget,
+  listener: (maximized: boolean) => void,
+): Promise<() => void> {
+  return observeWindowFlag(target, () => target.isMaximized(), listener)
+}
+
+export function observeWindowFullscreen(
+  target: FullscreenWindowObserverTarget,
+  listener: (fullscreen: boolean) => void,
+): Promise<() => void> {
+  return observeWindowFlag(target, () => target.isFullscreen(), listener)
+}
+
 function isEligibleTitlebarEvent(event: MouseEvent, allowDoubleClick: boolean): boolean {
   if (event.button !== 0 || (!allowDoubleClick && event.detail >= 2)) return false
   return !(event.target instanceof Element && event.target.closest(DRAG_SUPPRESSION_SELECTOR) !== null)
@@ -110,6 +134,15 @@ async function withCurrentWindow(operation: string, action: (current: TauriWindo
   }
 }
 
+async function readWindowFlag(readState: (current: TauriWindow) => Promise<boolean>): Promise<boolean> {
+  try {
+    return await readState(getCurrentWindow())
+  } catch (error) {
+    console.error('Stravia window state read failed', error)
+    return false
+  }
+}
+
 const webWindowChrome: WindowChrome = {
   material: 'opaque',
   controls: 'none',
@@ -120,6 +153,8 @@ const webWindowChrome: WindowChrome = {
   close: () => {},
   isMaximized: () => Promise.resolve(false),
   observeMaximized: () => Promise.resolve(() => {}),
+  isFullscreen: () => Promise.resolve(false),
+  observeFullscreen: () => Promise.resolve(() => {}),
 }
 
 function createDesktopWindowChrome(platform: ShellPlatform): WindowChrome {
@@ -148,16 +183,17 @@ function createDesktopWindowChrome(platform: ShellPlatform): WindowChrome {
     close() {
       void withCurrentWindow('close', (current) => current.close())
     },
-    async isMaximized() {
-      try {
-        return await getCurrentWindow().isMaximized()
-      } catch (error) {
-        console.error('Stravia window state read failed', error)
-        return false
-      }
+    isMaximized() {
+      return readWindowFlag((current) => current.isMaximized())
     },
     async observeMaximized(listener) {
       return observeWindowMaximized(getCurrentWindow(), listener)
+    },
+    isFullscreen() {
+      return readWindowFlag((current) => current.isFullscreen())
+    },
+    async observeFullscreen(listener) {
+      return observeWindowFullscreen(getCurrentWindow(), listener)
     },
   }
 }

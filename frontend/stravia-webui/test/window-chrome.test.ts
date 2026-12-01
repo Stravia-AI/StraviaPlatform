@@ -1,5 +1,10 @@
 import { afterEach, expect, test } from 'bun:test'
-import { createWindowChrome, observeWindowMaximized, resolveWindowMaterial } from '../src/lib/window-chrome'
+import {
+  createWindowChrome,
+  observeWindowFullscreen,
+  observeWindowMaximized,
+  resolveWindowMaterial,
+} from '../src/lib/window-chrome'
 
 const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
 const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
@@ -102,4 +107,95 @@ test('observeWindowMaximized subscribes only to resize events and coalesces conc
 
   resizeHandler?.()
   expect(pendingReads).toHaveLength(3)
+})
+
+test('createWindowChrome uses native controls and sidebar material on macOS desktop', async () => {
+  setGlobal('navigator', { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' })
+
+  setGlobal('window', { __TAURI_INTERNALS__: {} })
+  const macos = createWindowChrome()
+  expect(macos.material).toBe('sidebar')
+  expect(macos.controls).toBe('native')
+
+  setGlobal('window', {})
+  const web = createWindowChrome()
+  expect(web.material).toBe('opaque')
+  expect(web.controls).toBe('none')
+  expect(await web.isFullscreen()).toBe(false)
+
+  const reported: boolean[] = []
+  const stop = await web.observeFullscreen((fullscreen) => {
+    reported.push(fullscreen)
+  })
+  stop()
+  expect(reported).toEqual([])
+})
+
+test('observeWindowFullscreen subscribes only to resize events, coalesces concurrent reads, and cleans up', async () => {
+  let resizeHandler: (() => void) | undefined
+  let unlistenCount = 0
+  let onMovedCalled = false
+  const pendingReads: Array<PromiseWithResolvers<boolean>> = []
+  const reported: boolean[] = []
+
+  const target = {
+    isFullscreen() {
+      const deferred = Promise.withResolvers<boolean>()
+      pendingReads.push(deferred)
+      return deferred.promise
+    },
+    onResized(handler: () => void) {
+      resizeHandler = handler
+      return Promise.resolve(() => {
+        unlistenCount++
+      })
+    },
+    onMoved() {
+      onMovedCalled = true
+      return Promise.resolve(() => {})
+    },
+  }
+
+  const observerPromise = observeWindowFullscreen(target, (fullscreen) => {
+    reported.push(fullscreen)
+  })
+  await Promise.resolve()
+  expect(onMovedCalled).toBe(false)
+  expect(pendingReads).toHaveLength(1)
+
+  pendingReads[0].resolve(false)
+  const dispose = await observerPromise
+  expect(reported).toEqual([false])
+
+  // 连续触发多次尺寸事件只应单飞发起查询，并在首次完成后补查一次最终状态。
+  resizeHandler?.()
+  resizeHandler?.()
+  resizeHandler?.()
+  expect(pendingReads).toHaveLength(2)
+
+  pendingReads[1].resolve(false)
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(pendingReads).toHaveLength(3)
+  expect(reported).toEqual([false])
+
+  pendingReads[2].resolve(true)
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(reported).toEqual([false, true])
+
+  // 退出原生全屏后应再次上报 false。
+  resizeHandler?.()
+  expect(pendingReads).toHaveLength(4)
+
+  pendingReads[3].resolve(false)
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(reported).toEqual([false, true, false])
+
+  dispose()
+  expect(unlistenCount).toBe(1)
+
+  resizeHandler?.()
+  expect(pendingReads).toHaveLength(4)
 })

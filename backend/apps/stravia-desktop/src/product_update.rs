@@ -9,14 +9,27 @@ use stravia_core::Gateway;
 use stravia_core::admin::updates::UpdateChannel;
 #[cfg(any(test, not(feature = "desktop-e2e")))]
 use stravia_core::config::SystemProxySource;
+#[cfg(any(test, not(feature = "desktop-e2e")))]
 use stravia_core::outbound_proxy::{ResolvedOutboundProxy, update_proxy_mode};
 #[cfg(any(test, not(feature = "desktop-e2e")))]
 use stravia_core::storage::SettingsStore;
+#[cfg(all(
+    not(feature = "desktop-e2e"),
+    any(target_os = "linux", target_os = "macos")
+))]
+use tauri::Manager;
 use tauri::{AppHandle, Emitter, State};
 #[cfg(not(feature = "desktop-e2e"))]
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 const UPDATE_PROGRESS_EVENT: &str = "stravia://product-update-progress";
+const UPDATE_STATE_EVENT: &str = "stravia://product-update-state";
+
+fn emit_update_state(app: &AppHandle, snapshot: &DesktopUpdateSnapshot) {
+    if let Err(error) = app.emit(UPDATE_STATE_EVENT, snapshot) {
+        tracing::debug!(%error, "failed to emit update state snapshot");
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -142,7 +155,44 @@ impl DesktopUpdateState {
         inner.snapshot.clone()
     }
 
-    async fn fail(&self, target_version: Option<&str>, message: String) {
+    async fn begin_install(&self, channel: UpdateChannel) -> Result<DownloadedUpdate, String> {
+        let mut inner = self.inner.lock().await;
+        let Some(target_version) = inner.snapshot.target_version.as_deref() else {
+            return Err("No downloaded Desktop update is available".to_string());
+        };
+        if inner.snapshot.phase != DesktopUpdatePhase::Downloaded {
+            return Err("No downloaded Desktop update is ready to install".to_string());
+        }
+        if !channel.allows_version_str(target_version) {
+            inner.downloaded = None;
+            inner.snapshot = DesktopUpdateSnapshot::default();
+            return Err("Downloaded update does not match the active update channel".to_string());
+        }
+        let Some(downloaded) = inner.downloaded.take() else {
+            return Err("Downloaded update bytes are unavailable".to_string());
+        };
+        inner.snapshot.phase = DesktopUpdatePhase::Installing;
+        inner.snapshot.error = None;
+        Ok(downloaded)
+    }
+
+    async fn restore_failed_install(
+        &self,
+        downloaded: Option<DownloadedUpdate>,
+        message: String,
+    ) -> DesktopUpdateSnapshot {
+        let mut inner = self.inner.lock().await;
+        if let Some(downloaded) = downloaded {
+            inner.downloaded = Some(downloaded);
+            inner.snapshot.phase = DesktopUpdatePhase::Downloaded;
+        } else {
+            inner.snapshot.phase = DesktopUpdatePhase::Error;
+        }
+        inner.snapshot.error = Some(message);
+        inner.snapshot.clone()
+    }
+
+    async fn fail(&self, target_version: Option<&str>, message: String) -> DesktopUpdateSnapshot {
         let mut inner = self.inner.lock().await;
         inner.downloaded = None;
         inner.snapshot = DesktopUpdateSnapshot {
@@ -152,6 +202,7 @@ impl DesktopUpdateState {
             total_bytes: None,
             error: Some(message),
         };
+        inner.snapshot.clone()
     }
 }
 
@@ -227,11 +278,16 @@ pub async fn download_product_update(
         });
 
     match result {
-        Ok((downloaded_bytes, total_bytes, downloaded)) => Ok(state
-            .complete_download(&version, downloaded_bytes, total_bytes, downloaded)
-            .await),
+        Ok((downloaded_bytes, total_bytes, downloaded)) => {
+            let snapshot = state
+                .complete_download(&version, downloaded_bytes, total_bytes, downloaded)
+                .await;
+            emit_update_state(&app, &snapshot);
+            Ok(snapshot)
+        }
         Err(message) => {
-            state.fail(Some(&version), message.clone()).await;
+            let snapshot = state.fail(Some(&version), message.clone()).await;
+            emit_update_state(&app, &snapshot);
             Err(message)
         }
     }
@@ -339,37 +395,37 @@ pub async fn install_product_update(
         .get_update_status()
         .await
         .map_err(|error| error.to_string())?;
-    let mut inner = state.inner.lock().await;
-    let Some(target_version) = inner.snapshot.target_version.as_deref() else {
-        return Err("No downloaded Desktop update is available".to_string());
-    };
-    if inner.snapshot.phase != DesktopUpdatePhase::Downloaded {
-        return Err("No downloaded Desktop update is ready to install".to_string());
-    }
-    if !status.channel.allows_version_str(target_version) {
-        inner.downloaded = None;
-        inner.snapshot = DesktopUpdateSnapshot::default();
-        return Err("Downloaded update does not match the active update channel".to_string());
-    }
-    inner.snapshot.phase = DesktopUpdatePhase::Installing;
-    inner.snapshot.error = None;
-    let result = match inner.downloaded.as_ref() {
+    let downloaded = state.begin_install(status.channel).await?;
+    let (downloaded, result) = match downloaded {
         #[cfg(not(feature = "desktop-e2e"))]
-        Some(DownloadedUpdate::Verified { update, bytes }) => update
-            .clone()
-            .restart_after_install(true)
-            .install(bytes)
-            .map_err(|error| error.to_string()),
+        DownloadedUpdate::Verified { update, bytes } => {
+            let install_update = (*update).clone();
+            match tokio::task::spawn_blocking(move || {
+                let result = install_update
+                    .restart_after_install(true)
+                    .install(&bytes)
+                    .map_err(|error| error.to_string());
+                (bytes, result)
+            })
+            .await
+            {
+                Ok((bytes, result)) => (Some(DownloadedUpdate::Verified { update, bytes }), result),
+                Err(error) => (
+                    None,
+                    Err(format!("Desktop update install task failed: {error}")),
+                ),
+            }
+        }
         #[cfg(any(test, feature = "desktop-e2e"))]
-        Some(DownloadedUpdate::TestBridge) => Ok(()),
-        None => Err("Downloaded update bytes are unavailable".to_string()),
+        DownloadedUpdate::TestBridge => (Some(DownloadedUpdate::TestBridge), Ok::<(), String>(())),
     };
     if let Err(message) = result {
-        inner.snapshot.phase = DesktopUpdatePhase::Downloaded;
-        inner.snapshot.error = Some(message.clone());
+        let snapshot = state
+            .restore_failed_install(downloaded, message.clone())
+            .await;
+        emit_update_state(&app, &snapshot);
         return Err(message);
     }
-    drop(inner);
 
     #[cfg(feature = "desktop-e2e")]
     {
@@ -377,12 +433,25 @@ pub async fn install_product_update(
         Ok(())
     }
 
-    #[cfg(all(not(feature = "desktop-e2e"), target_os = "linux"))]
+    #[cfg(all(
+        not(feature = "desktop-e2e"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
     {
-        app.restart()
+        if let Some(startup) = app.try_state::<Arc<crate::startup::StartupController>>()
+            && startup.begin_shutdown()
+        {
+            crate::shutdown_desktop(&app, startup.inner()).await;
+            startup.finish_shutdown();
+        }
+        app.request_restart();
+        Ok(())
     }
 
-    #[cfg(all(not(feature = "desktop-e2e"), not(target_os = "linux")))]
+    #[cfg(all(
+        not(feature = "desktop-e2e"),
+        not(any(target_os = "linux", target_os = "macos"))
+    ))]
     {
         let _ = app;
         Ok(())
@@ -599,5 +668,29 @@ mod tests {
         let cleared = state.reconcile_channel(UpdateChannel::Release).await;
         assert_eq!(cleared, DesktopUpdateSnapshot::default());
         assert_eq!(state.snapshot().await.phase, DesktopUpdatePhase::Idle);
+    }
+
+    #[tokio::test]
+    async fn failed_install_restores_downloaded_package_for_retry_without_blocking_snapshot() {
+        let state = DesktopUpdateState::default();
+        assert!(state.begin_download("1.2.0").await.unwrap().is_none());
+        state
+            .complete_download("1.2.0", 42, Some(42), DownloadedUpdate::TestBridge)
+            .await;
+
+        let taken = state.begin_install(UpdateChannel::Release).await.unwrap();
+        assert_eq!(state.snapshot().await.phase, DesktopUpdatePhase::Installing);
+
+        state
+            .restore_failed_install(Some(taken), "user cancelled authorization".to_string())
+            .await;
+        let restored = state.snapshot().await;
+        assert_eq!(restored.phase, DesktopUpdatePhase::Downloaded);
+        assert_eq!(
+            restored.error.as_deref(),
+            Some("user cancelled authorization")
+        );
+
+        assert!(state.begin_install(UpdateChannel::Release).await.is_ok());
     }
 }
