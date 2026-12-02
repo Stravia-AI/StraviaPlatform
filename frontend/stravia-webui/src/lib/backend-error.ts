@@ -101,9 +101,28 @@ function resolveErrorPayload(error: unknown): { raw: string; payload: ErrorPaylo
   return { raw, payload: direct ?? parseErrorPayload(raw) }
 }
 
-export function isRouteBindingError(error: unknown): boolean {
+export function extractBackendErrorCode(error: unknown): string | null {
   const code = resolveErrorPayload(error).payload?.code
-  return code === 'ROUTE_IMAGE_GENERATION_BOUND' || code === 'ROUTE_WEB_SEARCH_BOUND'
+  return typeof code === 'string' && code.length > 0 ? code : null
+}
+
+function hasMediaGenerationBlocker(params?: Record<string, unknown>): boolean {
+  const blockers = params?.blockers
+  if (!Array.isArray(blockers)) return false
+  return blockers.some(
+    (blocker) =>
+      blocker && typeof blocker === 'object' && (blocker as Record<string, unknown>).kind === 'media_generation',
+  )
+}
+
+export function isRouteBindingError(error: unknown): boolean {
+  const payload = resolveErrorPayload(error).payload
+  const code = payload?.code
+  return (
+    code === 'ROUTE_IMAGE_GENERATION_BOUND' ||
+    code === 'ROUTE_WEB_SEARCH_BOUND' ||
+    (code === 'resource_in_use' && hasMediaGenerationBlocker(payload?.params))
+  )
 }
 
 export function unrepresentableThinkingTarget(error: unknown): { providerId: string; modelId: string } | null {
@@ -265,6 +284,12 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
     }
     case 'target_purpose_mismatch':
       return m.backend_error_route_purpose_mismatch({}, options)
+    case 'resource_in_use': {
+      if (hasMediaGenerationBlocker(payload.params)) {
+        return m.backend_error_route_image_generation_bound({}, options)
+      }
+      return m.backend_error_unknown({ message: payload.message || raw }, options)
+    }
     case 'ROUTE_IMAGE_GENERATION_BOUND':
     case 'ROUTE_WEB_SEARCH_BOUND': {
       const message =
