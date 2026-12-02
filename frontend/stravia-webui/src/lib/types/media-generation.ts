@@ -1,6 +1,13 @@
-export interface MediaGenerationConfig {
+export type MediaGenerationKind = 'image' | 'speech'
+
+export interface MediaGenerationCapabilityConfig {
   enabled: boolean
-  image: { route_id: string | null }
+  route_id: string | null
+}
+
+export interface MediaGenerationConfig {
+  image: MediaGenerationCapabilityConfig
+  speech: MediaGenerationCapabilityConfig
 }
 
 export interface MediaGenerationValidation {
@@ -9,9 +16,14 @@ export interface MediaGenerationValidation {
   message: string | null
 }
 
+export interface MediaGenerationValidationView {
+  image: MediaGenerationValidation
+  speech: MediaGenerationValidation
+}
+
 export interface MediaGenerationConfigView {
   config: MediaGenerationConfig
-  validation: MediaGenerationValidation
+  validation: MediaGenerationValidationView
 }
 
 export interface EligibleMediaGenerationRoute {

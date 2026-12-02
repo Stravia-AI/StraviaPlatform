@@ -403,6 +403,7 @@ const purposeBlockers = $derived(targets.filter(targetPurposeMismatch))
 const bindingBlocker = $derived.by(() => {
   if (!form.purpose || form.purpose === model?.purpose) return
   if (model?.image_generation_bound && form.purpose !== 'image_generation') return 'image_generation'
+  if (model?.speech_generation_bound) return 'image_generation'
   if (model?.web_search_bound && form.purpose !== 'web_search') return 'web_search'
 })
 

@@ -7,6 +7,7 @@ pub(super) fn action_kind(action: &HookAction) -> &'static str {
         HookAction::PatchResponse(_) => "patch_response",
         HookAction::PatchToolResult(_) => "patch_tool_result",
         HookAction::ExposeTool(_) => "expose_tool",
+        HookAction::ExposeGenerate { .. } => "expose_generate",
         HookAction::ExposeRead { .. } => "expose_read",
         HookAction::Respond(_) => "respond",
         HookAction::Reject(_) => "reject",
@@ -130,6 +131,7 @@ pub(super) fn apply_response_actions(
             HookAction::PatchRequest(_)
             | HookAction::PatchToolResult(_)
             | HookAction::ExposeTool(_)
+            | HookAction::ExposeGenerate { .. }
             | HookAction::ExposeRead { .. }
             | HookAction::Respond(_)
             | HookAction::Reject(_) => {
@@ -404,6 +406,45 @@ fn apply_request_actions_staged(
                 protected_specs.insert(provider_name.clone(), spec.clone());
                 staged_tools.insert(provider_name.clone(), tool_id);
                 staged_tool_specs.insert(provider_name, spec);
+            }
+            HookAction::ExposeGenerate { image, speech } => {
+                let tool_id = ToolId::new(crate::media_generation::platform::TOOL_ID);
+                if staged_tools.values().any(|exposed| exposed == &tool_id) {
+                    continue;
+                }
+                let existing_names: HashSet<String> = staged_request
+                    .tools
+                    .iter()
+                    .flatten()
+                    .map(|tool| tool.name.clone())
+                    .chain(staged_tools.keys().cloned())
+                    .collect();
+                let mut exposed = registry
+                    .expose(&tool_id, &existing_names)
+                    .map_err(|error| {
+                        invalid_action(hook_id, EventKind::Request, error.to_string())
+                    })?;
+                exposed.spec.description = Some(
+                    crate::media_generation::platform::render_description(image, speech),
+                );
+                exposed.spec.parameters =
+                    crate::media_generation::platform::input_schema_for(image, speech);
+                if let Some(stravia_runtime_contract::protocol::ir::ToolChoice::Named { name }) =
+                    staged_request.to_mut().tool_choice.as_mut()
+                    && registry.external_name(&tool_id) == Some(name.as_str())
+                    && protected_specs.contains_key(name)
+                    && !existing_names.contains(name)
+                {
+                    name.clone_from(&exposed.provider_name);
+                }
+                protected_specs.insert(exposed.provider_name.clone(), exposed.spec.clone());
+                staged_request
+                    .to_mut()
+                    .tools
+                    .get_or_insert_with(Vec::new)
+                    .push(exposed.spec.clone());
+                staged_tools.insert(exposed.provider_name.clone(), tool_id);
+                staged_tool_specs.insert(exposed.provider_name, exposed.spec);
             }
             HookAction::ExposeTool(tool_id) => {
                 if staged_tools.values().any(|exposed| exposed == &tool_id) {

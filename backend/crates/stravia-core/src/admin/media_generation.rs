@@ -1,7 +1,7 @@
 use super::AdminService;
 use crate::media_generation::{
     self, EligibleGenerationRoute, GenerationError, MediaGenerationConfig,
-    MediaGenerationConfigView,
+    MediaGenerationConfigView, MediaGenerationKind,
 };
 
 impl AdminService {
@@ -21,7 +21,8 @@ impl AdminService {
 
     pub async fn list_eligible_media_generation_routes(
         &self,
+        kind: MediaGenerationKind,
     ) -> Result<Vec<EligibleGenerationRoute>, GenerationError> {
-        media_generation::config::eligible_routes(&self.gw).await
+        media_generation::config::eligible_routes(&self.gw, kind).await
     }
 }

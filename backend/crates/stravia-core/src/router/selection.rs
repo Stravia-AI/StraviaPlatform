@@ -1152,6 +1152,7 @@ mod tests {
         RouteConfig {
             purpose: Some(crate::db::models::RoutePurpose::Inference),
             image_generation_bound: false,
+            speech_generation_bound: false,
             web_search_bound: false,
             id: "route-id".into(),
             model_id: "route".into(),

@@ -232,10 +232,11 @@ async fn generation_app() -> GenerationApp {
     app.gateway
         .admin()
         .update_media_generation_config(MediaGenerationConfig {
-            enabled: true,
             image: ImageGenerationConfig {
+                enabled: true,
                 route_id: Some(route.model_id.clone().into()),
             },
+            speech: Default::default(),
         })
         .await
         .unwrap();

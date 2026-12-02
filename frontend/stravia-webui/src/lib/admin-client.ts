@@ -102,6 +102,7 @@ import type {
   UpdateMediaUnderstandingConfig,
   MediaGenerationConfig,
   MediaGenerationConfigView,
+  MediaGenerationKind,
   EligibleMediaGenerationRoute,
   ThinkingLevel,
   ProviderAllowanceSnapshot,
@@ -471,7 +472,8 @@ export const admin = {
       update: (input: MediaGenerationConfig) =>
         request<MediaGenerationConfigView>('PUT', '/media-generation/config', input),
     },
-    eligibleRoutes: () => request<EligibleMediaGenerationRoute[]>('GET', '/media-generation/eligible-routes'),
+    eligibleRoutes: (kind: MediaGenerationKind = 'image') =>
+      request<EligibleMediaGenerationRoute[]>('GET', `/media-generation/eligible-routes?kind=${kind}`),
   },
   oauth: {
     init: (

@@ -260,11 +260,8 @@ impl RouteModule<'_> {
         probe_remote_compaction: bool,
     ) -> anyhow::Result<()> {
         let mut projections = BTreeMap::<String, TargetModelProjection>::new();
-        let (image_route_id, search_route_id) = if probe_remote_compaction {
-            let image = crate::media_generation::config::load(self.gw)
-                .await?
-                .image
-                .route_id;
+        let (image_route_id, speech_route_id, search_route_id) = if probe_remote_compaction {
+            let media_gen = crate::media_generation::config::load(self.gw).await?;
             let search = self
                 .gw
                 .admin()
@@ -274,9 +271,9 @@ impl RouteModule<'_> {
                 .and_then(
                     |stravia_web_search::WebSearchBackendDraft::External { route_id }| route_id,
                 );
-            (image, search)
+            (media_gen.image.route_id, media_gen.speech.route_id, search)
         } else {
-            (None, None)
+            (None, None, None)
         };
         let mut search_channels = BTreeMap::<String, bool>::new();
         let context = crate::plugin::VendorCallContext::new(
@@ -293,6 +290,8 @@ impl RouteModule<'_> {
         for route in &mut *routes {
             route.image_generation_bound =
                 image_route_id.as_deref() == Some(route.model_id.as_str());
+            route.speech_generation_bound =
+                speech_route_id.as_deref() == Some(route.model_id.as_str());
             route.web_search_bound = search_route_id.as_deref() == Some(route.model_id.as_str());
             for target in &mut route.targets {
                 target.purpose_mismatch = true;

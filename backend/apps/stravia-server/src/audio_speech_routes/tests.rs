@@ -1429,3 +1429,437 @@ async fn reusable_execute_speech_to_artifact_for_ticket_09() -> anyhow::Result<(
     server.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn media_generation_config_http_roundtrip_and_route_blockers() -> anyhow::Result<()> {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let (gateway, server, _tmp) = start_test_server(false).await?;
+    let addr = server.local_addr();
+    let (worker_id, worker_cred) = create_active_worker(&gateway, "tts-admin-worker").await?;
+
+    let mut ws = connect_mock_worker(
+        addr,
+        &worker_cred,
+        tts_hello(
+            "rt-admin",
+            "audio_cpp",
+            "kokoro-82m",
+            default_streaming_caps(),
+        ),
+    )
+    .await?;
+
+    create_tts_route(
+        &gateway,
+        "tts-admin-route",
+        vec![(worker_id, "audio_cpp".into(), "kokoro-82m".into(), 10)],
+        None,
+    )
+    .await?;
+
+    let app = crate::admin_routes::create_unprotected_router(gateway.clone());
+
+    // 1. Initial GET returns grouped { image, speech } config & validation.
+    let get_resp = app
+        .clone()
+        .oneshot(Request::get("/api/v1/media-generation/config").body(Body::empty())?)
+        .await?;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(get_resp.into_body(), usize::MAX).await?)?;
+    assert_eq!(get_json["data"]["config"]["image"]["enabled"], false);
+    assert_eq!(get_json["data"]["config"]["speech"]["enabled"], false);
+    assert!(get_json["data"]["config"].get("enabled").is_none());
+    assert_eq!(get_json["data"]["validation"]["image"]["valid"], false);
+    assert_eq!(get_json["data"]["validation"]["speech"]["valid"], false);
+
+    // 2. Legacy flat { enabled, image } payload is rejected on PUT.
+    let legacy_resp = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/media-generation/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"enabled": true, "image": {"route_id": null}}).to_string(),
+                ))?,
+        )
+        .await?;
+    assert!(legacy_resp.status().is_client_error());
+
+    // 3. eligible-routes?kind=speech lists tts-admin-route; ?kind=image does not.
+    let speech_routes_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/media-generation/eligible-routes?kind=speech")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(speech_routes_resp.status(), StatusCode::OK);
+    let speech_routes_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(speech_routes_resp.into_body(), usize::MAX).await?)?;
+    assert!(
+        speech_routes_json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "tts-admin-route")
+    );
+
+    let image_routes_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/media-generation/eligible-routes?kind=image")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(image_routes_resp.status(), StatusCode::OK);
+    let image_routes_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(image_routes_resp.into_body(), usize::MAX).await?)?;
+    assert!(
+        image_routes_json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["id"] != "tts-admin-route")
+    );
+
+    // 4. Reject binding tts-admin-route as image route (purpose mismatch).
+    let bad_image_resp = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/media-generation/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "image": {"enabled": true, "route_id": "tts-admin-route"},
+                        "speech": {"enabled": false, "route_id": null}
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(bad_image_resp.status(), StatusCode::BAD_REQUEST);
+    let bad_image_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(bad_image_resp.into_body(), usize::MAX).await?)?;
+    assert_eq!(
+        bad_image_json["code"],
+        "media_generation_route_purpose_mismatch"
+    );
+
+    // 5. PUT valid speech-only config round-trips cleanly.
+    let put_resp = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/media-generation/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "image": {"enabled": false, "route_id": null},
+                        "speech": {"enabled": true, "route_id": "tts-admin-route"}
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let put_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(put_resp.into_body(), usize::MAX).await?)?;
+    assert_eq!(put_json["data"]["config"]["speech"]["enabled"], true);
+    assert_eq!(
+        put_json["data"]["config"]["speech"]["route_id"],
+        "tts-admin-route"
+    );
+    assert_eq!(put_json["data"]["validation"]["speech"]["valid"], true);
+    assert_eq!(put_json["data"]["validation"]["image"]["valid"], false);
+
+    // 6. Changing purpose on bound speech route returns 409 resource_in_use with blockers[].
+    let purpose_resp = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/models/tts-admin-route")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"purpose": "inference"}).to_string()))?,
+        )
+        .await?;
+    assert_eq!(purpose_resp.status(), StatusCode::CONFLICT);
+    let purpose_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(purpose_resp.into_body(), usize::MAX).await?)?;
+    assert_eq!(purpose_json["code"], "resource_in_use");
+    assert_eq!(
+        purpose_json["params"]["blockers"][0]["kind"],
+        "media_generation"
+    );
+    assert_eq!(purpose_json["params"]["blockers"][0]["id"], "speech");
+
+    // 7. Deleting bound speech route returns 409 resource_in_use with blockers[].
+    let delete_resp = app
+        .clone()
+        .oneshot(Request::delete("/api/v1/models/tts-admin-route").body(Body::empty())?)
+        .await?;
+    assert_eq!(delete_resp.status(), StatusCode::CONFLICT);
+    let delete_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(delete_resp.into_body(), usize::MAX).await?)?;
+    assert_eq!(delete_json["code"], "resource_in_use");
+    assert_eq!(
+        delete_json["params"]["blockers"][0]["kind"],
+        "media_generation"
+    );
+    assert_eq!(delete_json["params"]["blockers"][0]["id"], "speech");
+
+    // 8. Unbinding speech route allows deletion.
+    let unbind_resp = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/media-generation/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "image": {"enabled": false, "route_id": null},
+                        "speech": {"enabled": false, "route_id": null}
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(unbind_resp.status(), StatusCode::OK);
+
+    let delete_ok = app
+        .oneshot(Request::delete("/api/v1/models/tts-admin-route").body(Body::empty())?)
+        .await?;
+    assert_eq!(delete_ok.status(), StatusCode::OK);
+
+    let _ = ws.close(None).await;
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stravia_generate_speech_e2e_with_mock_worker_artifact_billing_and_schema()
+-> anyhow::Result<()> {
+    use stravia_core::media_generation::{
+        ImageGenerationConfig, MediaGenerationConfig, SpeechGenerationConfig,
+    };
+
+    let (gateway, server, _tmp) = start_test_server(false).await?;
+    let addr = server.local_addr();
+    let (worker_id, worker_cred) = create_active_worker(&gateway, "tts-tool-worker").await?;
+
+    let mut non_stream_caps = default_streaming_caps();
+    non_stream_caps.supports_streaming = false;
+
+    let mut ws = connect_mock_worker(
+        addr,
+        &worker_cred,
+        tts_hello("rt-tool", "audio_cpp", "kokoro-82m", non_stream_caps),
+    )
+    .await?;
+
+    let billing: BillingConfig = serde_json::from_value(json!({
+        "mode": "per_million_characters",
+        "amount": "15",
+        "currency": "usd"
+    }))?;
+    create_tts_route(
+        &gateway,
+        "tts-tool-route",
+        vec![(worker_id, "audio_cpp".into(), "kokoro-82m".into(), 10)],
+        Some(billing),
+    )
+    .await?;
+
+    // Configure client_base_url so download_url can be issued and fetched.
+    gateway
+        .admin()
+        .set_setting(
+            "artifact_settings",
+            &json!({"client_base_url": format!("http://{addr}")}).to_string(),
+        )
+        .await?;
+
+    let api_key = gateway
+        .admin()
+        .create_api_key(CreateApiKey {
+            key: None,
+            name: "speech-tool-caller".into(),
+            rpm_limit: None,
+            spend_limit: None,
+            expires_at: None,
+            mcp_access_enabled: true,
+            transparent_injection_enabled: true,
+            transparent_injections: stravia_core::db::models::TransparentInjectionSet::from_items(
+                [stravia_core::db::models::TransparentInjection::MediaGeneration],
+            ),
+            allow_all_models: Some(true),
+            model_ids: Vec::new(),
+        })
+        .await?;
+    let principal = Principal::new(api_key.id.clone());
+    let mcp_ctx = stravia_core::mcp::McpContext::new(api_key.id.clone());
+
+    // 1. Neither enabled -> StraviaGenerate is NOT available via MCP.
+    let mcp_tool = gateway
+        .mcp_registry()
+        .internal_tools()
+        .into_iter()
+        .find(|t| t.name() == "StraviaGenerate")
+        .expect("StraviaGenerate registered in MCP registry");
+    assert!(!mcp_tool.available(&mcp_ctx).await?);
+
+    // 2. Enable speech only -> StraviaGenerate is available with speech-only dynamic schema.
+    let saved = gateway
+        .admin()
+        .update_media_generation_config(MediaGenerationConfig {
+            image: ImageGenerationConfig {
+                enabled: false,
+                route_id: None,
+            },
+            speech: SpeechGenerationConfig {
+                enabled: true,
+                route_id: Some("tts-tool-route".into()),
+            },
+        })
+        .await?;
+    assert!(saved.validation.speech.valid);
+    assert!(mcp_tool.available(&mcp_ctx).await?);
+    let schema = mcp_tool.input_schema_for(&mcp_ctx).await;
+    assert_eq!(schema["properties"]["type"]["enum"], json!(["speech"]));
+    assert!(schema["properties"]["input"]["properties"]["text"].is_object());
+    assert!(schema["properties"]["input"]["properties"]["prompt"].is_null());
+
+    // 3. Reject pcm & aac & disabled image subtype before hitting Worker.
+    let pcm_out = mcp_tool
+        .call(
+            json!({"type": "speech", "input": {"text": "hello", "format": "pcm"}}),
+            &mcp_ctx,
+        )
+        .await?;
+    assert!(pcm_out.is_error);
+    assert_eq!(
+        pcm_out.structured_content["error"]["code"],
+        "unsupported_parameter"
+    );
+
+    let aac_out = mcp_tool
+        .call(
+            json!({"type": "speech", "input": {"text": "hello", "format": "aac"}}),
+            &mcp_ctx,
+        )
+        .await?;
+    assert!(aac_out.is_error);
+    assert_eq!(
+        aac_out.structured_content["error"]["code"],
+        "unsupported_parameter"
+    );
+
+    let img_out = mcp_tool
+        .call(
+            json!({"type": "image", "input": {"prompt": "a blue cat"}}),
+            &mcp_ctx,
+        )
+        .await?;
+    assert!(img_out.is_error);
+    assert_eq!(
+        img_out.structured_content["error"]["code"],
+        "media_generation_disabled"
+    );
+
+    // 4. Execute StraviaGenerate(type: "speech") end-to-end with Mock Worker!
+    let mp3 = valid_mp3_bytes();
+    let mp3_len = mp3.len() as u64;
+    let cred_clone = worker_cred.clone();
+    let mp3_for_worker = mp3.clone();
+    let worker_task = tokio::spawn(async move {
+        let http = reqwest::Client::new();
+        while let Some(Ok(WsMessage::Text(text))) = ws.next().await {
+            if let PlatformToWorkerMessage::TaskSubmit(submit) =
+                decode_platform_message(&text).unwrap()
+            {
+                let TaskPayload::Tts(tts) = &submit.payload else {
+                    panic!("expected Tts");
+                };
+                assert_eq!(tts.voice, "af_heart");
+                assert_eq!(tts.text, "你好世界");
+                let grant = submit.transfer_grants.get("output").expect("upload grant");
+                let up = http
+                    .put(format!("http://{addr}{}", grant.url))
+                    .header("authorization", format!("Bearer {cred_clone}"))
+                    .header("content-type", "audio/mpeg")
+                    .body(mp3_for_worker.clone())
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(up.status(), 200);
+                let receipt: TransferUploadResponse = up.json().await.unwrap();
+
+                let finished = encode_worker_message(&WorkerToPlatformMessage::TaskFinished(
+                    Box::new(TaskFinished {
+                        task_id: submit.task_id,
+                        outcome: TaskOutcome::Succeeded {
+                            output: TaskResultOutput::UploadReceipt {
+                                upload_receipt: receipt.upload_receipt,
+                                content_type: Some("audio/mpeg".to_owned()),
+                                size_bytes: Some(mp3_len),
+                            },
+                            usage: TaskUsageMetrics {
+                                audio_duration_ms: Some(1_234),
+                                ..Default::default()
+                            },
+                        },
+                    }),
+                ))
+                .unwrap();
+                ws.send(WsMessage::Text(finished.into())).await.unwrap();
+                break;
+            }
+        }
+    });
+
+    let ok_out = mcp_tool
+        .call(
+            json!({"type": "speech", "input": {"text": "你好世界", "format": "mp3"}}),
+            &mcp_ctx,
+        )
+        .await?;
+    assert!(
+        !ok_out.is_error,
+        "unexpected error: {:?}",
+        ok_out.structured_content
+    );
+    let body = &ok_out.structured_content;
+    let path = body["path"].as_str().expect("artifact path");
+    assert!(path.starts_with("stravia://artifacts/"));
+    assert_eq!(body["mime_type"], "audio/mpeg");
+    assert_eq!(body["size"], mp3_len);
+    assert_eq!(body["media"]["duration_ms"], 1_234);
+    assert_eq!(body["voice_used"], "af_heart");
+    assert!(body.get("expires_at").is_none());
+    let download_url = body["download_url"].as_str().expect("download_url");
+    assert!(download_url.starts_with(&format!("http://{addr}/v1/artifacts/downloads/")));
+
+    // Verify download_url delivers exact MP3 bytes.
+    let downloaded = reqwest::Client::new()
+        .get(download_url)
+        .send()
+        .await?
+        .bytes()
+        .await?;
+    assert_eq!(downloaded.as_ref(), mp3.as_slice());
+
+    // Verify ArtifactStore ownership for Principal.
+    let artifact_id = stravia_runtime_contract::artifact::ArtifactId::from_reference(path)?;
+    let meta = gateway
+        .artifact_store()
+        .expect("artifact store")
+        .inspect_metadata(&principal, &artifact_id)
+        .await?
+        .expect("artifact metadata");
+    assert_eq!(meta.mime_type, "audio/mpeg");
+    assert_eq!(meta.size, mp3_len);
+
+    worker_task.await?;
+    server.shutdown().await?;
+    Ok(())
+}

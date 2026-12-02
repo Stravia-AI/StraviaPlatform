@@ -387,10 +387,11 @@ async fn generation_http_fixture_with_usage(
     gateway
         .admin()
         .update_media_generation_config(MediaGenerationConfig {
-            enabled: generation_enabled,
             image: ImageGenerationConfig {
+                enabled: generation_enabled,
                 route_id: Some(generation_route.model_id.into()),
             },
+            speech: Default::default(),
         })
         .await
         .expect("Media Generation configuration");

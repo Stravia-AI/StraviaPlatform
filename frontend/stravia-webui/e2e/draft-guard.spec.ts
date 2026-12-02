@@ -34,8 +34,11 @@ async function mockApiKeys(page: Page, options: { update?: (route: Route) => Pro
     route.fulfill({
       json: {
         data: {
-          config: { enabled: false, image: { route_id: null } },
-          validation: { valid: false, code: 'media_generation_route_missing', message: null },
+          config: { image: { enabled: false, route_id: null }, speech: { enabled: false, route_id: null } },
+          validation: {
+            image: { valid: false, code: 'media_generation_route_missing', message: null },
+            speech: { valid: false, code: 'media_generation_route_missing', message: null },
+          },
         },
       },
     }),

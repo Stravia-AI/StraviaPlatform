@@ -4,7 +4,8 @@ pub(crate) mod platform;
 
 pub use config::{
     EligibleGenerationRoute, ImageGenerationConfig, MediaGenerationConfig,
-    MediaGenerationConfigView, MediaGenerationValidation,
+    MediaGenerationConfigView, MediaGenerationKind, MediaGenerationValidation,
+    MediaGenerationValidationView, SpeechGenerationConfig,
 };
 
 #[derive(Debug, thiserror::Error)]

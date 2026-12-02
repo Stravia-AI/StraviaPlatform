@@ -28,15 +28,20 @@ const MAX_IMAGE_PIXELS: u64 = 25_000_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct GenerateRequest {
+struct RawGenerateRequest {
     #[serde(rename = "type")]
     media_type: String,
-    input: ImageInput,
+    input: Value,
+}
+
+pub(crate) enum GenerateRequest {
+    Image(ImageInput),
+    Speech(SpeechInput),
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ImageInput {
+pub(crate) struct ImageInput {
     prompt: String,
     #[serde(default, deserialize_with = "optional_non_null")]
     aspect_ratio: Option<MediaImageAspectRatio>,
@@ -44,6 +49,20 @@ struct ImageInput {
     resolution: Option<MediaImageResolution>,
     #[serde(default, deserialize_with = "optional_non_null")]
     reference_images: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SpeechInput {
+    text: String,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    voice: Option<crate::audio_speech::VoiceInput>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    instructions: Option<String>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    speed: Option<f32>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    format: Option<String>,
 }
 
 fn optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -59,49 +78,78 @@ pub(crate) fn validate_input(input: &Value) -> Result<(), GenerationError> {
 }
 
 pub(crate) fn parse_input(input: &Value) -> Result<GenerateRequest, GenerationError> {
-    let input = GenerateRequest::deserialize(input).map_err(|error| {
+    let raw = RawGenerateRequest::deserialize(input).map_err(|error| {
         GenerationError::new(
             "invalid_generation_input",
             format!("Invalid media generation input: {error}"),
         )
     })?;
-    if input.media_type != "image" {
-        return Err(GenerationError::new(
-            "unsupported_generation_type",
-            "Only image generation is supported",
-        ));
-    }
-    if input.input.prompt.trim().is_empty() {
-        return Err(GenerationError::new(
-            "invalid_generation_input",
-            "Image prompt must not be empty",
-        ));
-    }
-    let references = input.input.reference_images.as_deref().unwrap_or_default();
-    if references.len() > MAX_REFERENCE_IMAGES {
-        return Err(GenerationError::new(
-            "reference_image_limit_exceeded",
-            format!("Image generation accepts at most {MAX_REFERENCE_IMAGES} reference images"),
-        ));
-    }
-    if references.iter().any(|reference| {
-        if reference.starts_with("stravia://artifacts/") {
-            ArtifactId::from_reference(reference).is_err()
-        } else if reference.starts_with("stravia://")
-            || reference.starts_with("sa:")
-            || reference.starts_with("https://stravia/artifact/")
-        {
-            true
-        } else {
-            !url::Url::parse(reference).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+    match raw.media_type.as_str() {
+        "image" => {
+            let input = ImageInput::deserialize(raw.input).map_err(|error| {
+                GenerationError::new(
+                    "invalid_generation_input",
+                    format!("Invalid image generation input: {error}"),
+                )
+            })?;
+            if input.prompt.trim().is_empty() {
+                return Err(GenerationError::new(
+                    "invalid_generation_input",
+                    "Image prompt must not be empty",
+                ));
+            }
+            let references = input.reference_images.as_deref().unwrap_or_default();
+            if references.len() > MAX_REFERENCE_IMAGES {
+                return Err(GenerationError::new(
+                    "reference_image_limit_exceeded",
+                    format!(
+                        "Image generation accepts at most {MAX_REFERENCE_IMAGES} reference images"
+                    ),
+                ));
+            }
+            if references.iter().any(|reference| {
+                if reference.starts_with("stravia://artifacts/") {
+                    ArtifactId::from_reference(reference).is_err()
+                } else if reference.starts_with("stravia://")
+                    || reference.starts_with("sa:")
+                    || reference.starts_with("https://stravia/artifact/")
+                {
+                    true
+                } else {
+                    !url::Url::parse(reference)
+                        .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+                }
+            }) {
+                return Err(GenerationError::new(
+                    "invalid_reference_image",
+                    "Reference images must be plain Artifact References without selectors, or public HTTP(S) URLs",
+                ));
+            }
+            Ok(GenerateRequest::Image(input))
         }
-    }) {
-        return Err(GenerationError::new(
-            "invalid_reference_image",
-            "Reference images must be plain Artifact References without selectors, or public HTTP(S) URLs",
-        ));
+        "speech" => {
+            let input = SpeechInput::deserialize(raw.input).map_err(|error| {
+                GenerationError::new(
+                    "invalid_generation_input",
+                    format!("Invalid speech generation input: {error}"),
+                )
+            })?;
+            let probe = crate::audio_speech::SpeechArtifactRequest {
+                text: input.text.clone(),
+                voice: input.voice.clone(),
+                instructions: input.instructions.clone(),
+                speed: input.speed,
+                format: input.format.clone(),
+            };
+            crate::audio_speech::validate_speech_artifact_request("speech", &probe)
+                .map_err(|error| GenerationError::new(error.code, error.message))?;
+            Ok(GenerateRequest::Speech(input))
+        }
+        _ => Err(GenerationError::new(
+            "unsupported_generation_type",
+            "Only image and speech generation are supported",
+        )),
     }
-    Ok(input)
 }
 
 pub(crate) async fn generate_parsed(
@@ -111,8 +159,159 @@ pub(crate) async fn generate_parsed(
     cancellation: CancellationToken,
     deadline: Instant,
 ) -> Result<Value, GenerationError> {
-    let references = input.input.reference_images.unwrap_or_default();
-    let route = config::validated_route(gateway).await?;
+    match input {
+        GenerateRequest::Image(input) => {
+            generate_image_parsed(gateway, input, principal, cancellation, deadline).await
+        }
+        GenerateRequest::Speech(input) => {
+            generate_speech_parsed(gateway, input, principal, cancellation, deadline).await
+        }
+    }
+}
+
+async fn generate_speech_parsed(
+    gateway: &Gateway,
+    input: SpeechInput,
+    principal: Principal,
+    cancellation: CancellationToken,
+    deadline: Instant,
+) -> Result<Value, GenerationError> {
+    let route = config::validated_speech_route(gateway).await?;
+    let download_settings = crate::media::ingest::settings(gateway)
+        .await
+        .map_err(|error| {
+            GenerationError::new("artifact_download_unavailable", error.to_string())
+        })?;
+    download_settings.validate_for_save().map_err(|error| {
+        GenerationError::new("artifact_download_unavailable", error.to_string())
+    })?;
+    check_execution(&cancellation, deadline)?;
+
+    let observation_request = reference_request(
+        route.model_id.clone().into(),
+        input.text.clone(),
+        Vec::new(),
+    );
+    let scope = crate::mcp::bridge::StandaloneMcpObservationScope::enter(gateway, || {
+        crate::mcp::bridge::StandaloneMcpObservation {
+            run_id: stravia_runtime_contract::identifier::new_id(),
+            principal_id: principal.api_key_id().to_owned(),
+            tool_name: super::platform::TOOL_NAME.to_owned(),
+            route_id: route.model_id.to_string(),
+            model_display_name: route.display_name.clone(),
+            client_request: observation_request.clone(),
+        }
+    });
+    let observer = scope.observer();
+    let speech_request = crate::audio_speech::SpeechArtifactRequest {
+        text: input.text,
+        voice: input.voice,
+        instructions: input.instructions,
+        speed: input.speed,
+        format: input.format,
+    };
+
+    scope
+        .run(
+            async {
+                let result = gateway
+                    .audio_speech()
+                    .execute_speech_to_artifact_observed(
+                        &principal,
+                        route.model_id.as_str(),
+                        speech_request,
+                        Some(observer),
+                        None,
+                        cancellation.clone(),
+                        stravia_runtime_contract::Deadline::fixed(deadline),
+                    )
+                    .await
+                    .map_err(|error| speech_route_error(error, &cancellation, deadline))?;
+
+                let mut media = json!({});
+                if let Some(duration_ms) = result.audio_duration_ms {
+                    media["duration_ms"] = json!(duration_ms);
+                }
+                let mut value = json!({
+                    "path": result.artifact_id.reference(),
+                    "mime_type": result.mime_type,
+                    "size": result.size_bytes,
+                    "media": media,
+                    "voice_used": result.voice_used,
+                });
+
+                let retention = crate::media::ingest::retention(gateway)
+                    .await
+                    .map_err(|error| {
+                        let mut failure = GenerationError::new(
+                            "artifact_download_failed",
+                            format!(
+                                "Speech was generated and stored, but its download link could not be issued: {error}. Use the retained Artifact reference to obtain a new download link; do not regenerate the speech."
+                            ),
+                        );
+                        failure.artifact = Some(value.clone());
+                        failure
+                    })?;
+                let store = gateway.artifact_store().ok_or_else(|| {
+                    let mut failure = GenerationError::new(
+                        "artifact_download_failed",
+                        "Speech was generated and stored, but artifact storage is unavailable to issue a download link. Use the retained Artifact reference to obtain a new download link; do not regenerate the speech.",
+                    );
+                    failure.artifact = Some(value.clone());
+                    failure
+                })?;
+                let download = store
+                    .download_relay(&principal, &result.artifact_id, retention, &download_settings)
+                    .await
+                    .map_err(|error| {
+                        let mut failure = GenerationError::new(
+                            "artifact_download_failed",
+                            format!(
+                                "Speech was generated and stored, but its download link could not be issued: {error}. Use the retained Artifact reference to obtain a new download link; do not regenerate the speech."
+                            ),
+                        );
+                        failure.artifact = Some(value.clone());
+                        failure
+                    })?;
+                value["download_url"] = Value::String(download.url);
+                Ok::<Value, GenerationError>(value)
+            },
+            |result| {
+                let status = match result {
+                    Ok(_) => "completed",
+                    Err(error) if error.code == "cancelled" => "cancelled",
+                    Err(_) => "failed",
+                };
+                let reason = result.as_ref().err().map(|error| error.code.to_owned());
+                (status, reason)
+            },
+        )
+        .await
+}
+
+fn speech_route_error(
+    error: crate::audio_speech::AudioSpeechError,
+    cancellation: &CancellationToken,
+    deadline: Instant,
+) -> GenerationError {
+    if error.code == "cancelled" || cancellation.is_cancelled() {
+        return interruption(deadline);
+    }
+    if error.code == "timeout" || Instant::now() >= deadline {
+        return deadline_error();
+    }
+    GenerationError::new(error.code, error.message)
+}
+
+async fn generate_image_parsed(
+    gateway: &Gateway,
+    input: ImageInput,
+    principal: Principal,
+    cancellation: CancellationToken,
+    deadline: Instant,
+) -> Result<Value, GenerationError> {
+    let references = input.reference_images.unwrap_or_default();
+    let route = config::validated_image_route(gateway).await?;
     let download_settings = crate::media::ingest::settings(gateway)
         .await
         .map_err(|error| {
@@ -125,7 +324,7 @@ pub(crate) async fn generate_parsed(
 
     let mut observation_request = reference_request(
         route.model_id.clone().into(),
-        input.input.prompt.clone(),
+        input.prompt.clone(),
         references,
     );
     let scope = crate::mcp::bridge::StandaloneMcpObservationScope::enter(gateway, || {
@@ -159,10 +358,10 @@ pub(crate) async fn generate_parsed(
                 )
                 .await?;
                 let request = MediaImageRequest {
-                    prompt: input.input.prompt,
+                    prompt: input.prompt,
                     references,
-                    aspect_ratio: input.input.aspect_ratio,
-                    resolution: input.input.resolution,
+                    aspect_ratio: input.aspect_ratio,
+                    resolution: input.resolution,
                 };
                 let mut context = VendorCallContext::new(
                     cancellation,

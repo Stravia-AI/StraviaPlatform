@@ -7,6 +7,7 @@ import { createQuery } from '@tanstack/svelte-query'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { capabilityStatus } from '#lib/capability-status.js'
+import { isAnyMediaGenerationEnabled } from '#lib/media-generation.js'
 import ApiKeyEditor from '#lib/components/api-key-editor.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -31,7 +32,7 @@ const webSearchStatus = $derived(capabilityStatus(webSearchQuery, (config) => co
 const mediaUnderstandingStatus = $derived(
   capabilityStatus(mediaUnderstandingQuery, (config) => config.image.enabled || config.audio.enabled),
 )
-const mediaGenerationStatus = $derived(capabilityStatus(mediaGenerationQuery, (config) => config.config.enabled))
+const mediaGenerationStatus = $derived(capabilityStatus(mediaGenerationQuery, isAnyMediaGenerationEnabled))
 
 const apiKey = $derived(apiKeysQuery.data?.find((item) => item.id === apiKeyId))
 
