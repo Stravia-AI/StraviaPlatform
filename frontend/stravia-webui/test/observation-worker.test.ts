@@ -27,16 +27,8 @@ function event(sequence: number, kind: string, payload: unknown, occurredAt = se
 describe('execution backend cell derivation', () => {
   test('renders provider rows with provider name and isWorker=false', () => {
     expect(
-      resolveExecutionBackend({
-        backend_kind: 'provider',
-        provider_id: 'prov-1',
-        provider_name: 'OpenAI',
-      }),
-    ).toEqual({
-      kind: 'provider',
-      label: 'OpenAI',
-      isWorker: false,
-    })
+      resolveExecutionBackend({ backend_kind: 'provider', provider_id: 'prov-1', provider_name: 'OpenAI' }),
+    ).toEqual({ kind: 'provider', label: 'OpenAI', isWorker: false })
   })
 
   test('renders worker rows with worker_name · engine_id and falls back cleanly to worker_id', () => {
@@ -56,19 +48,8 @@ describe('execution backend cell derivation', () => {
     })
 
     expect(
-      resolveExecutionBackend({
-        backend_kind: 'worker',
-        worker_id: 'w-gpu-2',
-        worker_name: null,
-        engine_id: null,
-      }),
-    ).toEqual({
-      kind: 'worker',
-      label: 'w-gpu-2',
-      workerLabel: 'w-gpu-2',
-      engineId: undefined,
-      isWorker: true,
-    })
+      resolveExecutionBackend({ backend_kind: 'worker', worker_id: 'w-gpu-2', worker_name: null, engine_id: null }),
+    ).toEqual({ kind: 'worker', label: 'w-gpu-2', workerLabel: 'w-gpu-2', engineId: undefined, isWorker: true })
   })
 })
 
@@ -198,20 +179,14 @@ describe('observation timeline, activities, and event summary worker integration
         upstream_model: 'af_heart',
       }),
     )
-    expect(startSummary.facts).toContainEqual({
-      label: m.observation_execution_backend(),
-      value: 'Local GPU · kokoro',
-    })
+    expect(startSummary.facts).toContainEqual({ label: m.observation_execution_backend(), value: 'Local GPU · kokoro' })
 
     const finishSummary = observationEventSummary(
       event(2, 'target_attempt_finished', {
         attempt_id: 'a1',
         status: 'completed',
         duration_ms: 1_200,
-        usage: {
-          input_characters: 48_200,
-          audio_duration_ms: 204_000,
-        },
+        usage: { input_characters: 48_200, audio_duration_ms: 204_000 },
       }),
     )
     expect(finishSummary.facts.map((fact) => fact.label)).toContain(m.stats_input_characters())
@@ -254,7 +229,11 @@ describe('observation timeline, activities, and event summary worker integration
           upstream_model: 'af_heart',
         }),
         event(2, 'target_attempt_finished', { attempt_id: 'a1', status: 'completed', duration_ms: 1400 }),
-        event(3, 'platform_tool_started', { tool_id: 'tool-1', name: 'web_fetch', input: { url: 'https://example.com' } }),
+        event(3, 'platform_tool_started', {
+          tool_id: 'tool-1',
+          name: 'web_fetch',
+          input: { url: 'https://example.com' },
+        }),
         event(4, 'platform_tool_finished', {
           tool_id: 'tool-1',
           status: 'completed',
@@ -336,13 +315,7 @@ describe('observation timeline, activities, and event summary worker integration
           snapshot_sequence: 1,
         })
       },
-      changes: () =>
-        Promise.resolve({
-          snapshot_sequence: 1,
-          root_total: 0,
-          reset_required: false,
-          changes: [],
-        }),
+      changes: () => Promise.resolve({ snapshot_sequence: 1, root_total: 0, reset_required: false, changes: [] }),
       clientErrors: () => Promise.resolve({ items: [], total: 0, next_cursor: null, snapshot_sequence: 1 }),
       upstreamErrors: (query) => {
         upstreamQueries.push(query)
@@ -358,12 +331,7 @@ describe('observation timeline, activities, and event summary worker integration
       api,
       subscribe: () => ({ close() {}, setCursor() {} }),
       subscribeLive: () => ({ close() {}, setCursor() {} }),
-      hooks: {
-        focusLatest() {},
-        focusNode() {},
-        fitAfterAllLoaded() {},
-        onError() {},
-      },
+      hooks: { focusLatest() {}, focusNode() {}, fitAfterAllLoaded() {}, onError() {} },
       onSnapshot: (snap) => {
         latestSnapshot = { workerFilter: snap.workerFilter, activeFilterCount: snap.activeFilterCount }
       },

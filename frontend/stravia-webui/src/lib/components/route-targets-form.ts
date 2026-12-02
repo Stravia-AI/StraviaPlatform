@@ -1041,6 +1041,61 @@ function hasSharedGroupPeerWithThinkingMap(
   return Boolean(peer && peer.thinkingLevelMap.length > 0)
 }
 
+type TargetTimingFields = {
+  model: string
+  enabled: boolean
+  priority: number
+  first_token_timeout_ms?: number
+  target_retry_budget: number
+  target_cooldown_ms?: number
+  config_mode?: TargetConfigMode
+  thinking_level_map: ThinkingLevelMapping[]
+}
+
+function buildPolymorphicCreateTarget(
+  backend:
+    | { backend_kind: 'worker'; worker_id: string; engine_id: string; max_queue_wait_ms?: number | null }
+    | { backend_kind: 'provider'; provider_id: string },
+  fields: TargetTimingFields,
+): CreateTarget {
+  if (backend.backend_kind === 'worker') {
+    return {
+      backend_kind: 'worker',
+      worker_id: backend.worker_id,
+      engine_id: backend.engine_id,
+      ...fields,
+      ...(backend.max_queue_wait_ms != null ? { max_queue_wait_ms: backend.max_queue_wait_ms } : {}),
+    }
+  }
+  return { backend_kind: 'provider', provider_id: backend.provider_id, ...fields }
+}
+
+/** 将已保存的路由目标序列化为更新接口所需的 `CreateTarget`（保留 worker / provider 判别字段）。 */
+export function serializeRouteTarget(target: Route['targets'][number]): CreateTarget {
+  const fields: TargetTimingFields = {
+    model: target.model,
+    enabled: target.enabled,
+    priority: target.priority,
+    first_token_timeout_ms: target.first_token_timeout_ms,
+    target_retry_budget: target.target_retry_budget,
+    target_cooldown_ms: target.target_cooldown_ms,
+    config_mode: target.config_mode,
+    thinking_level_map: target.thinking_level_map,
+  }
+  if (target.backend_kind === 'worker') {
+    return buildPolymorphicCreateTarget(
+      {
+        backend_kind: 'worker',
+        worker_id: target.worker_id,
+        engine_id: target.engine_id,
+        max_queue_wait_ms: target.max_queue_wait_ms,
+      },
+      fields,
+    )
+  }
+  return buildPolymorphicCreateTarget({ backend_kind: 'provider', provider_id: target.provider_id }, fields)
+}
+
 export function buildRouteTargets(
   targets: RouteTargetForm[],
   providers?: readonly ProviderTypeDescriptor[],
@@ -1065,10 +1120,28 @@ export function buildRouteTargets(
     .filter(isTargetConfigured)
     .map((target): CreateTarget => {
       if (target.backendKind === 'worker') {
-        return {
-          backend_kind: 'worker',
-          worker_id: target.workerId.trim(),
-          engine_id: target.engineId.trim(),
+        return buildPolymorphicCreateTarget(
+          {
+            backend_kind: 'worker',
+            worker_id: target.workerId.trim(),
+            engine_id: target.engineId.trim(),
+            max_queue_wait_ms: target.maxQueueWaitMs != null ? Number(target.maxQueueWaitMs) : null,
+          },
+          {
+            model: target.model.trim(),
+            enabled: target.enabled,
+            priority: Number(target.priority),
+            first_token_timeout_ms: secondsToMilliseconds(target.firstTokenTimeoutSeconds),
+            target_retry_budget: Number(target.targetRetryBudget),
+            target_cooldown_ms: secondsToMilliseconds(target.targetCooldownSeconds),
+            config_mode: target.configMode,
+            thinking_level_map: [],
+          },
+        )
+      }
+      return buildPolymorphicCreateTarget(
+        { backend_kind: 'provider', provider_id: target.providerId.trim() },
+        {
           model: target.model.trim(),
           enabled: target.enabled,
           priority: Number(target.priority),
@@ -1076,26 +1149,13 @@ export function buildRouteTargets(
           target_retry_budget: Number(target.targetRetryBudget),
           target_cooldown_ms: secondsToMilliseconds(target.targetCooldownSeconds),
           config_mode: target.configMode,
-          ...(target.maxQueueWaitMs != null ? { max_queue_wait_ms: Number(target.maxQueueWaitMs) } : {}),
-          thinking_level_map: [],
-        }
-      }
-      return {
-        backend_kind: 'provider',
-        provider_id: target.providerId.trim(),
-        model: target.model.trim(),
-        enabled: target.enabled,
-        priority: Number(target.priority),
-        first_token_timeout_ms: secondsToMilliseconds(target.firstTokenTimeoutSeconds),
-        target_retry_budget: Number(target.targetRetryBudget),
-        target_cooldown_ms: secondsToMilliseconds(target.targetCooldownSeconds),
-        config_mode: target.configMode,
-        thinking_level_map: !allowThinkingMap
-          ? []
-          : target.persisted || hasSharedGroupPeerWithThinkingMap(targets, target, providerTypeById)
-            ? target.thinkingLevelMap
-            : target.thinkingLevelMap.filter((row) => row.source === 'overridden'),
-      }
+          thinking_level_map: !allowThinkingMap
+            ? []
+            : target.persisted || hasSharedGroupPeerWithThinkingMap(targets, target, providerTypeById)
+              ? target.thinkingLevelMap
+              : target.thinkingLevelMap.filter((row) => row.source === 'overridden'),
+        },
+      )
     })
 
   return cleanTargets.length === targets.length && cleanTargets.length > 0

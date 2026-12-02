@@ -1,0 +1,280 @@
+<script lang="ts">
+import * as m from '#lib/paraglide/messages.js'
+import { useQueryClient } from '@tanstack/svelte-query'
+import FolderSearchIcon from '@lucide/svelte/icons/folder-search'
+import ImportIcon from '@lucide/svelte/icons/import'
+import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
+import { toast } from 'svelte-sonner'
+
+import { admin } from '#lib/admin-client.js'
+import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { formatBytes } from '#lib/format.js'
+import type { LocalModelCandidate, WorkerDetailView } from '#lib/types/worker.js'
+import { Badge } from '#lib/components/ui/badge/index.js'
+import { Button } from '#lib/components/ui/button/index.js'
+import { Checkbox } from '#lib/components/ui/checkbox/index.js'
+import * as Dialog from '#lib/components/ui/dialog/index.js'
+import * as Field from '#lib/components/ui/field/index.js'
+import { Input } from '#lib/components/ui/input/index.js'
+import { Spinner } from '#lib/components/ui/spinner/index.js'
+
+interface Props {
+  open?: boolean
+  worker: WorkerDetailView
+  onImported?: () => void
+}
+
+let { open = $bindable(false), worker, onImported }: Props = $props()
+
+const queryClient = useQueryClient()
+const isOnline = $derived(worker.connection_state === 'online' && worker.admin_state !== 'revoked')
+
+interface CandidateDraft {
+  candidate: LocalModelCandidate
+  selected: boolean
+  modelId: string
+}
+
+let pathInput = $state('')
+let engineIdInput = $state('audio.cpp')
+let copyIntoPool = $state(true)
+let probing = $state(false)
+let importing = $state(false)
+let probeError = $state('')
+let importError = $state('')
+let probedOnce = $state(false)
+let candidateDrafts = $state<CandidateDraft[]>([])
+
+const selectedDrafts = $derived(candidateDrafts.filter((d) => d.selected))
+
+function resetState(): void {
+  pathInput = ''
+  engineIdInput = 'audio.cpp'
+  copyIntoPool = true
+  probeError = ''
+  importError = ''
+  probedOnce = false
+  candidateDrafts = []
+}
+
+function handleOpenChange(nextOpen: boolean): void {
+  if (probing || importing) return
+  open = nextOpen
+  if (!nextOpen) resetState()
+}
+
+async function handleProbe(event: SubmitEvent): Promise<void> {
+  event.preventDefault()
+  const trimmed = pathInput.trim()
+  if (!trimmed || probing || importing) return
+
+  probing = true
+  probeError = ''
+  importError = ''
+  try {
+    const resp = await admin.workers.models.probeLocal(worker.id, {
+      path: trimmed,
+      engine_id: engineIdInput.trim() || undefined,
+    })
+    if (resp.error) {
+      probeError = resp.error.message
+      candidateDrafts = []
+    } else {
+      candidateDrafts = resp.candidates.map((candidate) => ({
+        candidate,
+        selected: true,
+        modelId: candidate.suggested_model_id,
+      }))
+    }
+    probedOnce = true
+  } catch (error) {
+    probeError = localizeBackendErrorMessage(error)
+    candidateDrafts = []
+  } finally {
+    probing = false
+  }
+}
+
+async function handleImport(): Promise<void> {
+  if (importing || probing || selectedDrafts.length === 0) return
+  for (const draft of selectedDrafts) {
+    if (!draft.modelId.trim()) {
+      importError = m.workers_import_model_id_required()
+      return
+    }
+  }
+
+  importing = true
+  importError = ''
+  let importedCount = 0
+  try {
+    for (const draft of selectedDrafts) {
+      const resp = await admin.workers.models.importLocal(worker.id, {
+        engine_id: draft.candidate.engine_id,
+        worker_model_id: draft.modelId.trim(),
+        source_paths: draft.candidate.files,
+        copy_into_pool: copyIntoPool,
+      })
+      if (resp.error) {
+        throw new Error(resp.error.message)
+      }
+      importedCount += 1
+    }
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] }),
+      queryClient.invalidateQueries({ queryKey: ['worker', worker.id] }),
+    ])
+    toast.success(m.workers_import_success({ count: importedCount }))
+    open = false
+    resetState()
+    onImported?.()
+  } catch (error) {
+    importError = localizeBackendErrorMessage(error)
+    if (importedCount > 0) {
+      await queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] })
+    }
+  } finally {
+    importing = false
+  }
+}
+</script>
+
+<Dialog.Root {open} onOpenChange={handleOpenChange}>
+  <Dialog.Content
+    data-slot="worker-import-local-dialog"
+    class="max-w-[calc(100%-2rem)]! sm:max-w-xl! shadow-lg"
+    showCloseButton={!probing && !importing}>
+    <Dialog.Header>
+      <Dialog.Title>{m.workers_import_dialog_title()}</Dialog.Title>
+      <Dialog.Description>{m.workers_import_dialog_desc()}</Dialog.Description>
+    </Dialog.Header>
+
+    {#if !isOnline}
+      <p class="text-xs text-muted-foreground">{m.workers_comp_disabled_offline()}</p>
+    {/if}
+
+    <form class="flex flex-col gap-3" onsubmit={handleProbe}>
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_9rem]">
+        <Field.Field>
+          <Field.Label for="worker-import-path">{m.workers_import_path_label()}</Field.Label>
+          <Input
+            id="worker-import-path"
+            class="font-technical text-xs"
+            disabled={!isOnline || probing || importing}
+            bind:value={pathInput}
+            placeholder="/models/kokoro-v1.0.gguf" />
+        </Field.Field>
+        <Field.Field>
+          <Field.Label for="worker-import-engine">{m.workers_import_engine_label()}</Field.Label>
+          <Input
+            id="worker-import-engine"
+            class="font-technical text-xs"
+            disabled={!isOnline || probing || importing}
+            bind:value={engineIdInput}
+            placeholder="audio.cpp" />
+        </Field.Field>
+      </div>
+
+      <div class="flex items-center justify-end">
+        <Button
+          type="submit"
+          variant="outline"
+          size="sm"
+          disabled={!isOnline || probing || importing || !pathInput.trim()}>
+          {#if probing}
+            <Spinner data-icon="inline-start" />
+          {:else}
+            <FolderSearchIcon data-icon="inline-start" />
+          {/if}
+          {m.workers_import_probe_action()}
+        </Button>
+      </div>
+    </form>
+
+    {#if probeError}
+      <p class="text-sm text-destructive" role="alert">{probeError}</p>
+    {/if}
+
+    {#if probedOnce && !probing && !probeError}
+      {#if candidateDrafts.length === 0}
+        <div class="rounded-lg border border-dashed px-4 py-6 text-center text-xs text-muted-foreground">
+          {m.workers_import_no_candidates()}
+        </div>
+      {:else}
+        <div class="flex flex-col gap-3" data-slot="worker-import-candidates">
+          <div class="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span>{m.workers_import_candidates_found({ count: candidateDrafts.length })}</span>
+          </div>
+
+          <div class="max-h-64 divide-y divide-border overflow-y-auto rounded-lg border border-border">
+            {#each candidateDrafts as draft, idx (`${draft.candidate.engine_id}:${draft.candidate.suggested_model_id}:${idx}`)}
+              <div class="flex flex-col gap-2 p-3">
+                <div class="flex items-start gap-2.5">
+                  <Checkbox
+                    bind:checked={draft.selected}
+                    disabled={importing}
+                    aria-label={draft.candidate.suggested_model_id}
+                    class="mt-1" />
+                  <div class="min-w-0 flex-1 space-y-2">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <Badge variant="outline" class="font-technical text-[11px]">{draft.candidate.engine_id}</Badge>
+                      <span class="font-technical text-xs text-muted-foreground tabular-nums">
+                        {formatBytes(draft.candidate.total_bytes)}
+                      </span>
+                    </div>
+                    <Input
+                      class="font-technical text-xs"
+                      aria-label={m.workers_import_model_id_label()}
+                      disabled={importing || !draft.selected}
+                      bind:value={draft.modelId} />
+                    <ul class="space-y-0.5 font-technical text-[11px] text-muted-foreground">
+                      {#each draft.candidate.files as file (file)}
+                        <li class="truncate">{file}</li>
+                      {/each}
+                    </ul>
+                    {#if draft.candidate.warnings.length > 0}
+                      <div class="flex flex-col gap-1 text-xs text-warning">
+                        {#each draft.candidate.warnings as warning (warning)}
+                          <p class="flex items-center gap-1.5">
+                            <TriangleAlertIcon class="size-3.5 shrink-0" />
+                            <span>{warning}</span>
+                          </p>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+                </div>
+              </div>
+            {/each}
+          </div>
+
+          <label class="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+            <Checkbox bind:checked={copyIntoPool} disabled={importing} />
+            <span>{m.workers_import_copy_into_pool()}</span>
+          </label>
+        </div>
+      {/if}
+    {/if}
+
+    {#if importError}
+      <p class="text-sm text-destructive" role="alert">{importError}</p>
+    {/if}
+
+    <Dialog.Footer class="flex-row! flex-wrap justify-end gap-2">
+      <Button type="button" variant="outline" disabled={probing || importing} onclick={() => handleOpenChange(false)}>
+        {m.common_cancel()}
+      </Button>
+      <Button
+        type="button"
+        disabled={!isOnline || probing || importing || selectedDrafts.length === 0}
+        onclick={() => void handleImport()}>
+        {#if importing}
+          <Spinner data-icon="inline-start" />
+        {:else}
+          <ImportIcon data-icon="inline-start" />
+        {/if}
+        {m.workers_import_submit_action({ count: selectedDrafts.length })}
+      </Button>
+    </Dialog.Footer>
+  </Dialog.Content>
+</Dialog.Root>

@@ -1049,9 +1049,7 @@ test('audio understanding switches to stt_bridge with advanced STT parameters an
     default_prompt: null,
     max_audio_duration_sec: null,
     eligible_models: [],
-    eligible_stt_routes: [
-      { id: 'stt-whisper', model_id: 'whisper-large-v3', display_name: 'Whisper Large v3' },
-    ],
+    eligible_stt_routes: [{ id: 'stt-whisper', model_id: 'whisper-large-v3', display_name: 'Whisper Large v3' }],
     eligible_text_models: [
       {
         id: 'text-analyzer',

@@ -290,11 +290,7 @@ export interface ObservationChange {
 }
 
 export type ToolExecutionLocation =
-  | 'platform_local'
-  | 'local'
-  | 'worker_offloaded'
-  | 'remote_worker'
-  | 'fallback_to_platform'
+  'platform_local' | 'local' | 'worker_offloaded' | 'remote_worker' | 'fallback_to_platform'
 
 export type WebFetchStage = 'stage1_builtin_http' | 'stage2_web_provider' | 'audio_stt_bridge'
 

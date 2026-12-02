@@ -181,13 +181,22 @@ describe('media generation grouped { image, speech } state & mutations', () => {
   })
 
   test('recognizes 409 resource_in_use media_generation blockers as route binding errors', () => {
-    const blockerError = {
+    const speechBlockerError = {
       code: 'resource_in_use',
       message: 'Unbind this Route in Media Generation configuration before changing its purpose',
       params: { blockers: [{ kind: 'media_generation', id: 'speech', name: 'Media Generation (Speech)' }] },
     }
-    expect(isRouteBindingError(blockerError)).toBe(true)
-    expect(localizeBackendErrorMessage(blockerError, 'en-US')).toContain('Media generation still uses')
-    expect(localizeBackendErrorMessage(blockerError, 'zh-CN')).toContain('媒体生成仍绑定此路由')
+    expect(isRouteBindingError(speechBlockerError)).toBe(true)
+    expect(localizeBackendErrorMessage(speechBlockerError, 'en-US')).toContain('Speech synthesis still uses')
+    expect(localizeBackendErrorMessage(speechBlockerError, 'zh-CN')).toContain('语音合成仍绑定此路由')
+
+    const imageBlockerError = {
+      code: 'resource_in_use',
+      message: 'Unbind this Route in Media Generation configuration before changing its purpose',
+      params: { blockers: [{ kind: 'media_generation', id: 'image', name: 'Media Generation (Image)' }] },
+    }
+    expect(isRouteBindingError(imageBlockerError)).toBe(true)
+    expect(localizeBackendErrorMessage(imageBlockerError, 'en-US')).toContain('Image generation still uses')
+    expect(localizeBackendErrorMessage(imageBlockerError, 'zh-CN')).toContain('图片生成仍绑定此路由')
   })
 })

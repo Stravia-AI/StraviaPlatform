@@ -161,11 +161,7 @@ async function saveHubToken(hub: 'huggingface' | 'modelscope'): Promise<void> {
     if (hub === 'huggingface') hfTokenInput = ''
     else msTokenInput = ''
     await queryClient.invalidateQueries({ queryKey: ['worker-hub-credentials'] })
-    toast.success(
-      m.workers_hub_credential_saved({
-        hub: hub === 'huggingface' ? 'Hugging Face' : 'ModelScope',
-      }),
-    )
+    toast.success(m.workers_hub_credential_saved({ hub: hub === 'huggingface' ? 'Hugging Face' : 'ModelScope' }))
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
   } finally {
@@ -181,11 +177,7 @@ async function confirmDeleteHubToken(): Promise<void> {
     await admin.workers.hubCredentials.delete(hub)
     await queryClient.invalidateQueries({ queryKey: ['worker-hub-credentials'] })
     deleteConfirmHub = null
-    toast.success(
-      m.workers_hub_credential_deleted({
-        hub: hub === 'huggingface' ? 'Hugging Face' : 'ModelScope',
-      }),
-    )
+    toast.success(m.workers_hub_credential_deleted({ hub: hub === 'huggingface' ? 'Hugging Face' : 'ModelScope' }))
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
   } finally {
@@ -360,7 +352,9 @@ async function confirmDeleteHubToken(): Promise<void> {
                       class="font-technical"
                       bind:value={hfTokenInput}
                       resetKey={open}
-                      placeholder={hf?.configured ? m.workers_hub_replace_placeholder() : m.workers_hub_enter_placeholder()}
+                      placeholder={hf?.configured
+                        ? m.workers_hub_replace_placeholder()
+                        : m.workers_hub_enter_placeholder()}
                       autocomplete="off" />
                   </div>
                   <Button
@@ -413,7 +407,9 @@ async function confirmDeleteHubToken(): Promise<void> {
                       class="font-technical"
                       bind:value={msTokenInput}
                       resetKey={open}
-                      placeholder={ms?.configured ? m.workers_hub_replace_placeholder() : m.workers_hub_enter_placeholder()}
+                      placeholder={ms?.configured
+                        ? m.workers_hub_replace_placeholder()
+                        : m.workers_hub_enter_placeholder()}
                       autocomplete="off" />
                   </div>
                   <Button
@@ -438,14 +434,12 @@ async function confirmDeleteHubToken(): Promise<void> {
         </Button>
         <Button
           type="submit"
-          disabled={
-            savingSettings ||
+          disabled={savingSettings ||
             downloadSettingsQuery.isPending ||
             downloadSettingsQuery.isError ||
             !baseline.dirty ||
             Boolean(concurrencyIssue) ||
-            Boolean(rateLimitIssue)
-          }>
+            Boolean(rateLimitIssue)}>
           {#if savingSettings}<Spinner data-icon="inline-start" />{/if}
           {m.workers_download_save_action()}
         </Button>

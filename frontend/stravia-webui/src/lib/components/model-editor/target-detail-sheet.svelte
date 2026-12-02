@@ -533,7 +533,9 @@ function handleToggleEnabled(
               </div>
             {:else if workerModel}
               {@const caps = workerModelCapabilityLabels(workerModel.capabilities)}
-              {@const vramBytes = formatBinaryBytes(workerModel.capabilities.estimated_vram_bytes ?? workerModel.disk_bytes)}
+              {@const vramBytes = formatBinaryBytes(
+                workerModel.capabilities.estimated_vram_bytes ?? workerModel.disk_bytes,
+              )}
               <div
                 data-slot="worker-model-summary"
                 class="flex flex-col gap-2 rounded-lg border border-border bg-muted/20 p-3 text-xs">
@@ -595,7 +597,11 @@ function handleToggleEnabled(
                   <LockIcon class="size-3.5" aria-hidden="true" />
                   <span>{m.model_editor_inherited_settings()}</span>
                 </div>
-                <dl class={['grid grid-cols-2 gap-x-4 gap-y-2 text-xs', purpose === 'inference' ? 'sm:grid-cols-4' : 'sm:grid-cols-3']}>
+                <dl
+                  class={[
+                    'grid grid-cols-2 gap-x-4 gap-y-2 text-xs',
+                    purpose === 'inference' ? 'sm:grid-cols-4' : 'sm:grid-cols-3',
+                  ]}>
                   <div>
                     <dt class="text-muted-foreground">{m.model_editor_first_token_timeout()}</dt>
                     <dd class="mt-0.5 font-technical font-medium text-foreground tabular-nums">

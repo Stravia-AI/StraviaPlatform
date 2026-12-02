@@ -35,8 +35,7 @@ export function resolveExecutionBackend(source: ExecutionBackendSource | null | 
   const workerName = nonEmpty(source.worker_name)
   const workerId = nonEmpty(source.worker_id)
   const engineId = nonEmpty(source.engine_id)
-  const isWorker =
-    source.backend_kind === 'worker' || (source.backend_kind == null && Boolean(workerId || workerName))
+  const isWorker = source.backend_kind === 'worker' || (source.backend_kind == null && Boolean(workerId || workerName))
   if (isWorker) {
     const workerLabel = workerName ?? workerId
     const label = workerLabel && engineId ? `${workerLabel} · ${engineId}` : (workerLabel ?? engineId ?? '—')
@@ -159,7 +158,8 @@ export function formatPlatformToolDiagnostics(
   const rawLocation = nonEmpty(diagnostics.execution_location)
   const rawWorkerId = nonEmpty(diagnostics.worker_id)
   const resolvedWorker =
-    nonEmpty(diagnostics.worker_name) ?? (rawWorkerId ? (workerNames?.get(rawWorkerId)?.trim() || rawWorkerId) : undefined)
+    nonEmpty(diagnostics.worker_name) ??
+    (rawWorkerId ? workerNames?.get(rawWorkerId)?.trim() || rawWorkerId : undefined)
   const rawStage = nonEmpty(diagnostics.fetch_stage)
   const rawReason = nonEmpty(diagnostics.fallback_reason)
   const attempts = typeof diagnostics.attempts === 'number' && diagnostics.attempts > 1 ? diagnostics.attempts : null

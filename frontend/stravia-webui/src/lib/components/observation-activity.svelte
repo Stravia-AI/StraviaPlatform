@@ -185,10 +185,7 @@ function formatContent(content: unknown): string {
         </Marker.Root>
       </div>
       {#if activity.kind === 'tool' && activity.diagnostics}
-        <PlatformToolDiagnosticsRow
-          diagnostics={activity.diagnostics}
-          {workerNames}
-          class="activity-diagnostics" />
+        <PlatformToolDiagnosticsRow diagnostics={activity.diagnostics} {workerNames} class="activity-diagnostics" />
       {/if}
       <Collapsible.Content id={contentId} class="min-w-0">
         {#if open}
@@ -235,10 +232,7 @@ function formatContent(content: unknown): string {
       {@render markerContents()}
     </Marker.Root>
     {#if activity.kind === 'tool' && activity.diagnostics}
-      <PlatformToolDiagnosticsRow
-        diagnostics={activity.diagnostics}
-        {workerNames}
-        class="activity-diagnostics" />
+      <PlatformToolDiagnosticsRow diagnostics={activity.diagnostics} {workerNames} class="activity-diagnostics" />
     {/if}
   {/if}
 </div>

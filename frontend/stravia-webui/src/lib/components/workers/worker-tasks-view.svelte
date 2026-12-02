@@ -45,6 +45,7 @@ let fetchGeneration = 0
 
 async function loadFirstPage(showSkeleton: boolean): Promise<void> {
   const gen = ++fetchGeneration
+  loadingMore = false
   if (showSkeleton) loading = true
   error = null
   try {
@@ -63,18 +64,21 @@ async function loadFirstPage(showSkeleton: boolean): Promise<void> {
 
 async function loadMore(): Promise<void> {
   if (loadingMore || !hasMore || !nextCursor) return
+  const gen = fetchGeneration
   loadingMore = true
   try {
     const page = await admin.workers.listTasks(worker.id, { cursor: nextCursor, limit: PAGE_LIMIT })
+    if (gen !== fetchGeneration) return
     const seen = new Set(items.map((item) => `${item.kind}:${item.id}`))
     const appended = page.items.filter((item) => !seen.has(`${item.kind}:${item.id}`))
     items = [...items, ...appended]
     nextCursor = page.next_cursor ?? null
     hasMore = page.has_more
   } catch (cause) {
+    if (gen !== fetchGeneration) return
     error = cause
   } finally {
-    loadingMore = false
+    if (gen === fetchGeneration) loadingMore = false
   }
 }
 
@@ -237,7 +241,8 @@ function formatPhysicalMetrics(item: WorkerTaskItem): string[] {
       </p>
     </div>
   {:else}
-    {@const columns = '@min-[52rem]/worker-tasks:grid-cols-[8rem_7.5rem_minmax(12rem,2fr)_minmax(8rem,1fr)_9.5rem_4.5rem]'}
+    {@const columns =
+      '@min-[52rem]/worker-tasks:grid-cols-[8rem_7.5rem_minmax(12rem,2fr)_minmax(8rem,1fr)_9.5rem_4.5rem]'}
     <div role="table" aria-label={m.workers_tab_tasks()} class="@container/worker-tasks border-y">
       <div
         role="row"
@@ -259,10 +264,7 @@ function formatPhysicalMetrics(item: WorkerTaskItem): string[] {
         {@const metrics = formatPhysicalMetrics(item)}
         <div
           role="row"
-          class={[
-            'grid gap-x-5 gap-y-2 py-3 not-first:border-t @min-[52rem]/worker-tasks:items-center',
-            columns,
-          ]}>
+          class={['grid gap-x-5 gap-y-2 py-3 not-first:border-t @min-[52rem]/worker-tasks:items-center', columns]}>
           <div role="cell">
             <Badge variant="outline" class="text-[11px] font-normal">{kindBadgeLabel(item.kind)}</Badge>
           </div>
@@ -295,7 +297,8 @@ function formatPhysicalMetrics(item: WorkerTaskItem): string[] {
             {/if}
             {#if item.error_code || item.error_message}
               <p class="text-xs text-destructive break-words">
-                {#if item.error_code}<span class="font-technical">{item.error_code}</span>{#if item.error_message}: {/if}{/if}{item.error_message ?? ''}
+                {#if item.error_code}<span class="font-technical">{item.error_code}</span>{#if item.error_message}:
+                  {/if}{/if}{item.error_message ?? ''}
               </p>
             {/if}
           </div>

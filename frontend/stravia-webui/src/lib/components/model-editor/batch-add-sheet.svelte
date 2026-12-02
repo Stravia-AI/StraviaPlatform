@@ -476,7 +476,9 @@ const activeSelectedCount = $derived(source === 'worker' ? selectedWorkerModelKe
                       } />
                     <div class="min-w-0">
                       <span class="block truncate font-medium text-foreground">{entry.provider.name}</span>
-                      <span class="block truncate font-technical text-xs text-muted-foreground">{entry.provider.id}</span>
+                      <span class="block truncate font-technical text-xs text-muted-foreground">
+                        {entry.provider.id}
+                      </span>
                     </div>
                   </div>
                   <div class="flex shrink-0 items-center gap-1.5">

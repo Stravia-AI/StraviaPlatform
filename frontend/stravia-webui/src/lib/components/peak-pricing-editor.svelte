@@ -98,7 +98,7 @@ function weekdayLabel(day: number): string {
         <Field.Label for={`${idPrefix}-peak-multiplier`}>{m.pricing_peak_multiplier()}</Field.Label>
         <Input
           id={`${idPrefix}-peak-multiplier`}
-          class="font-technical"
+          class="font-technical tabular-nums"
           inputmode="decimal"
           bind:value={peak.multiplier}
           oninput={() => onTouch?.()}
@@ -109,13 +109,15 @@ function weekdayLabel(day: number): string {
       <Field.Label>{m.pricing_peak_weekdays()}</Field.Label>
       <div class="flex flex-wrap gap-x-4 gap-y-2" role="group" aria-label={m.pricing_peak_weekdays()}>
         {#each isoWeekdays as day (day)}
-          <label class="flex items-center gap-1.5 text-sm">
+          {@const weekdayCheckboxId = `${idPrefix}-peak-weekday-${day}`}
+          <div class="flex items-center gap-1.5 text-sm">
             <Checkbox
+              id={weekdayCheckboxId}
               checked={peak.weekdays.includes(day)}
               {disabled}
               onCheckedChange={(checked) => toggleWeekday(peak, day, Boolean(checked))} />
-            {weekdayLabel(day)}
-          </label>
+            <label for={weekdayCheckboxId} class="cursor-pointer select-none">{weekdayLabel(day)}</label>
+          </div>
         {/each}
       </div>
     </Field.Field>

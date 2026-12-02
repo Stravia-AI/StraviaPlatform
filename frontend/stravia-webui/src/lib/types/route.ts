@@ -122,19 +122,8 @@ export type BindRouteInput =
     }
 
 export type UnbindRouteInput =
-  | {
-      backend_kind: 'provider'
-      route_id: string
-      provider_id: string
-      model: string
-    }
-  | {
-      backend_kind: 'worker'
-      route_id: string
-      worker_id: string
-      engine_id: string
-      model: string
-    }
+  | { backend_kind: 'provider'; route_id: string; provider_id: string; model: string }
+  | { backend_kind: 'worker'; route_id: string; worker_id: string; engine_id: string; model: string }
 
 export interface UpdateRoute {
   model_id?: string

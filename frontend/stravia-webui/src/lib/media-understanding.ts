@@ -175,14 +175,14 @@ export function validateAudioDraft(saved: NormalizedAudioConfig, draft: AudioUnd
     const thinkingLevelMissing = Boolean(selectedModel && supportsThinking && !draft.nativeThinkingLevel)
     const thinkingLevelUnavailable = Boolean(
       selectedModel &&
-        draft.nativeThinkingLevel &&
-        !selectedModel.supported_thinking_levels.includes(draft.nativeThinkingLevel),
+      draft.nativeThinkingLevel &&
+      !selectedModel.supported_thinking_levels.includes(draft.nativeThinkingLevel),
     )
     const valid = Boolean(
       selectedModel &&
-        supportsThinking &&
-        draft.nativeThinkingLevel &&
-        selectedModel.supported_thinking_levels.includes(draft.nativeThinkingLevel),
+      supportsThinking &&
+      draft.nativeThinkingLevel &&
+      selectedModel.supported_thinking_levels.includes(draft.nativeThinkingLevel),
     )
     return {
       hasChanges,
@@ -210,16 +210,16 @@ export function validateAudioDraft(saved: NormalizedAudioConfig, draft: AudioUnd
   const thinkingLevelMissing = Boolean(selectedModel && supportsThinking && !draft.analysisThinkingLevel)
   const thinkingLevelUnavailable = Boolean(
     selectedModel &&
-      draft.analysisThinkingLevel &&
-      !selectedModel.supported_thinking_levels.includes(draft.analysisThinkingLevel),
+    draft.analysisThinkingLevel &&
+    !selectedModel.supported_thinking_levels.includes(draft.analysisThinkingLevel),
   )
   const valid = Boolean(
     !durationInvalid &&
-      selectedStt &&
-      selectedModel &&
-      supportsThinking &&
-      draft.analysisThinkingLevel &&
-      selectedModel.supported_thinking_levels.includes(draft.analysisThinkingLevel),
+    selectedStt &&
+    selectedModel &&
+    supportsThinking &&
+    draft.analysisThinkingLevel &&
+    selectedModel.supported_thinking_levels.includes(draft.analysisThinkingLevel),
   )
   return {
     hasChanges,

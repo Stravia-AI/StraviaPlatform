@@ -293,10 +293,7 @@ beforeNavigate((navigation) => {
   leaveConfirmOpen = true
 })
 
-const workersQuery = createQuery(() => ({
-  queryKey: ['workers'],
-  queryFn: admin.workers.list,
-}))
+const workersQuery = createQuery(() => ({ queryKey: ['workers'], queryFn: admin.workers.list }))
 const workers = $derived(workersQuery.data ?? [])
 
 const availableProviders = $derived(providersForRoutePurpose(providers, form.purpose))
@@ -314,7 +311,10 @@ const draggedKeys = $derived.by(() => {
 const knownInventories = $derived(
   new Map(
     targets
-      .filter((target) => target.backendKind === 'provider' && target.providerId && !target.loading && target.inventory.length > 0)
+      .filter(
+        (target) =>
+          target.backendKind === 'provider' && target.providerId && !target.loading && target.inventory.length > 0,
+      )
       .toReversed()
       .map((target) => [target.providerId, target.inventory] as const),
   ),
@@ -324,7 +324,10 @@ const knownWorkerInventories = $derived(
   new Map<string, WorkerModelInventoryItem[]>([
     ...workerInventoryCache,
     ...targets
-      .filter((target) => target.backendKind === 'worker' && target.workerId && !target.loading && target.workerInventory.length > 0)
+      .filter(
+        (target) =>
+          target.backendKind === 'worker' && target.workerId && !target.loading && target.workerInventory.length > 0,
+      )
       .map((target) => [target.workerId, target.workerInventory] as const),
   ]),
 )
@@ -450,7 +453,8 @@ function modelCandidates(target: RouteTargetForm): ProviderModelSummary[] {
 
 function selectedWorkerModel(target: RouteTargetForm): WorkerModelInventoryItem | undefined {
   if (target.backendKind !== 'worker') return undefined
-  const inventory = target.workerInventory.length > 0 ? target.workerInventory : (workerInventoryCache.get(target.workerId) ?? [])
+  const inventory =
+    target.workerInventory.length > 0 ? target.workerInventory : (workerInventoryCache.get(target.workerId) ?? [])
   return inventory.find((item) => item.engine_id === target.engineId && item.model_id === target.model)
 }
 
@@ -505,7 +509,7 @@ const purposeBlockers = $derived(targets.filter(targetPurposeMismatch))
 const bindingBlocker = $derived.by(() => {
   if (!form.purpose || form.purpose === model?.purpose) return
   if (model?.image_generation_bound && form.purpose !== 'image_generation') return 'image_generation'
-  if (model?.speech_generation_bound) return 'image_generation'
+  if (model?.speech_generation_bound && form.purpose !== 'audio_speech') return 'speech_generation'
   if (model?.web_search_bound && form.purpose !== 'web_search') return 'web_search'
 })
 
@@ -541,10 +545,24 @@ async function loadInventory(
   }
 }
 
+const workerInventoryGenerations = new WeakMap<RouteTargetForm, number>()
+
+function bumpWorkerInventoryGeneration(target: RouteTargetForm): number {
+  const next = (workerInventoryGenerations.get(target) ?? 0) + 1
+  workerInventoryGenerations.set(target, next)
+  return next
+}
+
 async function loadWorkerInventory(target: RouteTargetForm): Promise<void> {
-  if (!target.workerId) return
-  const cached = workerInventoryCache.get(target.workerId)
+  const generation = bumpWorkerInventoryGeneration(target)
+  const requestedWorkerId = target.workerId
+  if (!requestedWorkerId || target.backendKind !== 'worker') {
+    target.loading = false
+    return
+  }
+  const cached = workerInventoryCache.get(requestedWorkerId)
   if (cached) {
+    target.loading = false
     target.workerInventory = [...cached]
     const matched = selectedWorkerModel(target)
     if (matched?.display_name?.trim()) target.modelName = matched.display_name.trim()
@@ -553,21 +571,39 @@ async function loadWorkerInventory(target: RouteTargetForm): Promise<void> {
   target.loading = true
   target.validationError = ''
   try {
-    const items = await admin.workers.listModels(target.workerId)
-    workerInventoryCache.set(target.workerId, items)
+    const items = await admin.workers.listModels(requestedWorkerId)
+    workerInventoryCache.set(requestedWorkerId, items)
+    if (
+      workerInventoryGenerations.get(target) !== generation ||
+      target.workerId !== requestedWorkerId ||
+      target.backendKind !== 'worker'
+    ) {
+      return
+    }
     target.workerInventory = [...items]
     const matched = selectedWorkerModel(target)
     if (matched?.display_name?.trim()) target.modelName = matched.display_name.trim()
   } catch (error) {
+    if (
+      workerInventoryGenerations.get(target) !== generation ||
+      target.workerId !== requestedWorkerId ||
+      target.backendKind !== 'worker'
+    ) {
+      return
+    }
     target.workerInventory = []
     target.validationError = m.model_editor_worker_models_load_failed({ error: localizeBackendErrorMessage(error) })
   } finally {
-    target.loading = false
+    if (workerInventoryGenerations.get(target) === generation) {
+      target.loading = false
+    }
   }
 }
 
 function changeBackendKind(target: RouteTargetForm, backendKind: TargetBackendKind): void {
   if (target.backendKind === backendKind) return
+  bumpWorkerInventoryGeneration(target)
+  target.loading = false
   target.backendKind = backendKind
   target.providerId = ''
   target.workerId = ''
@@ -865,7 +901,10 @@ function routeProviderIdsForModel(modelId: string): Set<string> {
   if (!normalized) return new Set<string>()
   return new Set(
     targets
-      .filter((candidate) => candidate.backendKind === 'provider' && candidate.providerId && candidate.model.trim() === normalized)
+      .filter(
+        (candidate) =>
+          candidate.backendKind === 'provider' && candidate.providerId && candidate.model.trim() === normalized,
+      )
       .map((candidate) => candidate.providerId),
   )
 }
@@ -1650,7 +1689,8 @@ async function saveModel(): Promise<void> {
   const blocked =
     targetsChanged && form.purpose === 'inference'
       ? targets.find(
-          (target) => target.enabled && target.backendKind === 'provider' && unwritableThinkingLevels(target).length > 0,
+          (target) =>
+            target.enabled && target.backendKind === 'provider' && unwritableThinkingLevels(target).length > 0,
         )
       : undefined
   if (blocked) {
@@ -1779,9 +1819,7 @@ async function deleteCurrentModel(): Promise<void> {
     if (isResourceConflictError(error)) {
       deleteConfirmOpen = false
       conflictAction = 'delete'
-      conflictTitle = m.resource_conflict_delete_route_title({
-        name: effectiveModelDisplayName(initialModel),
-      })
+      conflictTitle = m.resource_conflict_delete_route_title({ name: effectiveModelDisplayName(initialModel) })
       conflictBlockers = error.blockers
       conflictOpen = true
       return
@@ -1861,9 +1899,7 @@ async function retryConflictAction(): Promise<void> {
           : status.state !== 'available'
             ? targetStateLabel(status.state, status.cooldown_remaining_ms)
             : m.model_editor_target_status_worker_ready()}
-      <span
-        data-slot="worker-runtime-status"
-        class="inline-flex flex-wrap items-center gap-1.5">
+      <span data-slot="worker-runtime-status" class="inline-flex flex-wrap items-center gap-1.5">
         <StatusIndicator compact tone={statusTone} label={statusLabel} />
         {#if status.worker_online}
           <span
@@ -2123,6 +2159,11 @@ async function retryConflictAction(): Promise<void> {
             <a class="underline underline-offset-2" href={resolve('media-generation')}>
               {m.route_purpose_open_media()}
             </a>
+          {:else if bindingBlocker === 'speech_generation'}
+            {m.backend_error_route_speech_generation_bound()}
+            <a class="underline underline-offset-2" href={resolve('media-generation')}>
+              {m.route_purpose_open_media()}
+            </a>
           {:else}
             {m.backend_error_route_web_search_bound()}
             <a class="underline underline-offset-2" href={resolve('web-search')}>{m.route_purpose_open_search()}</a>
@@ -2237,11 +2278,7 @@ async function retryConflictAction(): Promise<void> {
         {/if}
       {:else if billing.mode === 'per_token'}
         <div class="mt-4">
-          <PriceEditor
-            bind:value={billing.price}
-            {customCurrency}
-            idPrefix="route-billing-price"
-            disabled={saving} />
+          <PriceEditor bind:value={billing.price} {customCurrency} idPrefix="route-billing-price" disabled={saving} />
           {#if billingErrors.length > 0}
             <ul class="mt-3 list-disc pl-5 text-sm text-destructive" role="alert">
               {#each billingErrors as issue (issue)}<li>{issue}</li>{/each}
@@ -2264,7 +2301,9 @@ async function retryConflictAction(): Promise<void> {
               variant="outline"
               onclick={() =>
                 openWorkerBatchAddForLane(
-                  targetLanes[0] ? { enabled: true, priority: targetLanes[0].priority } : { enabled: true, priority: 0 },
+                  targetLanes[0]
+                    ? { enabled: true, priority: targetLanes[0].priority }
+                    : { enabled: true, priority: 0 },
                 )}>
               <CpuIcon data-icon="inline-start" />{m.model_editor_batch_add_lane_action()}
             </Button>
@@ -2783,8 +2822,7 @@ async function retryConflictAction(): Promise<void> {
                                 {@const issueLabels = targetIssueLabels(target, summary)}
                                 {@const modelIdentity = targetModelIdentity(target, summary)}
                                 {@const isCustom = target.configMode === 'custom'}
-                                {@const hasError =
-                                  mismatch || targetHasRuntimeError(status) || issueLabels.length > 0}
+                                {@const hasError = mismatch || targetHasRuntimeError(status) || issueLabels.length > 0}
                                 {@const timeoutDiffHint =
                                   isCustom &&
                                   target.firstTokenTimeoutSeconds !== group.sharedConfig.firstTokenTimeoutSeconds
@@ -3170,10 +3208,7 @@ async function retryConflictAction(): Promise<void> {
       </AlertDialog.Header>
       <AlertDialog.Footer>
         <AlertDialog.Cancel disabled={deleting}>{m.common_cancel()}</AlertDialog.Cancel>
-        <AlertDialog.Action
-          variant="destructive"
-          disabled={deleting}
-          onclick={() => void deleteCurrentModel()}>
+        <AlertDialog.Action variant="destructive" disabled={deleting} onclick={() => void deleteCurrentModel()}>
           {#if deleting}<Spinner data-icon="inline-start" />{/if}
           {m.models_delete_model_label()}
         </AlertDialog.Action>

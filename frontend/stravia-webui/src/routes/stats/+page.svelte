@@ -1390,7 +1390,8 @@ const selectedPresetLabel = $derived(
                 aria-disabled={!selectable}
                 onclick={() => selectable && applySelectionToggle('apiKeys', apiKey.api_key_id, !selected)}
                 onkeydown={(event) =>
-                  selectable && activateOnKey(event, () => applySelectionToggle('apiKeys', apiKey.api_key_id, !selected))}>
+                  selectable &&
+                  activateOnKey(event, () => applySelectionToggle('apiKeys', apiKey.api_key_id, !selected))}>
                 <div class="min-w-0">
                   <p class="truncate font-medium">{apiKeyLabel(apiKey)}</p>
                   <p class="font-technical mt-1 text-xs text-muted-foreground">

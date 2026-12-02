@@ -4,9 +4,11 @@ import {
   apiBase,
   authenticatedFetch,
   decodeAdmin,
+  isLicenseAcceptanceRequiredError,
   isResourceConflictError,
   isTauri,
   isWorkerQuotaExceededError,
+  LicenseAcceptanceRequiredError,
   ResourceConflictError,
   WorkerQuotaExceededError,
 } from '#lib/auth.js'
@@ -129,29 +131,57 @@ import type {
   MarketplaceInstallInput,
   MarketplaceProgress,
   ResourceBlocker,
+  ComponentInstallApiRequest,
+  ComponentJobAccepted,
+  ComponentPreflightApiRequest,
+  ComponentPreflightResult,
+  ComponentUninstallApiRequest,
   CreateWorkerRequest,
   CreateWorkerResponse,
+  DeleteWorkerModelQuery,
   DrainWorkerRequest,
+  EnqueueModelDownloadRequest,
+  HubResolveApiRequest,
+  HubResolveApiResponse,
+  ImportLocalModelsApiRequest,
   IssueEnrollmentTokenRequest,
   IssuedEnrollmentTokenView,
+  ModelCardApiRequest,
+  ModelCardApiResponse,
+  ModelCheckUpdateResponse,
+  ModelImportLocalResponse,
+  ModelProbeLocalResponse,
+  ProbeLocalModelsApiRequest,
   PutHubCredentialRequest,
+  RecordLicenseAcceptanceRequest,
   RotateWorkerCredentialResponse,
+  StorageGcApiRequest,
+  StorageGcResponse,
+  UpdateWorkerModelRequest,
   UpdateWorkerRequest,
+  WorkerComponentsView,
   WorkerDetailView,
   WorkerDownloadSettings,
   WorkerEnrollmentTokenView,
   WorkerHubCredentialSummary,
   WorkerHubCredentialsSummary,
+  WorkerModelDeleteResult,
+  WorkerModelDiscoverQuery,
+  WorkerModelDiscoverResponse,
+  WorkerModelDownloadJobRecord,
   WorkerModelInventoryItem,
+  WorkerModelLicenseAcceptanceRecord,
   WorkerSummaryView,
   WorkerTasksPage,
   WorkerTasksQuery,
 } from '#lib/types.js'
 
 export {
+  isLicenseAcceptanceRequiredError,
   isResourceConflictError,
   isTauri,
   isWorkerQuotaExceededError,
+  LicenseAcceptanceRequiredError,
   ResourceConflictError,
   WorkerQuotaExceededError,
 }
@@ -612,6 +642,99 @@ export const admin = {
       request<WorkerModelInventoryItem[]>('GET', `/workers/${encodeURIComponent(workerId)}/models`),
     listTasks: (workerId: string, params: WorkerTasksQuery = {}) =>
       request<WorkerTasksPage>('GET', `/workers/${encodeURIComponent(workerId)}/tasks${queryString(params)}`),
+    components: {
+      list: (workerId: string) =>
+        request<WorkerComponentsView>('GET', `/workers/${encodeURIComponent(workerId)}/components`),
+      preflight: (workerId: string, componentId: string, req: ComponentPreflightApiRequest = {}) =>
+        request<ComponentPreflightResult>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/components/${encodeURIComponent(componentId)}/preflight`,
+          req,
+        ),
+      install: (workerId: string, componentId: string, req: ComponentInstallApiRequest = {}) =>
+        request<ComponentJobAccepted>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/components/${encodeURIComponent(componentId)}/install`,
+          req,
+        ),
+      uninstall: (workerId: string, componentId: string, req: ComponentUninstallApiRequest = {}) =>
+        request<ComponentJobAccepted>(
+          'DELETE',
+          `/workers/${encodeURIComponent(workerId)}/components/${encodeURIComponent(componentId)}${queryString({
+            force: req.force ? 'true' : undefined,
+            drain_mode: req.drain_mode ?? undefined,
+          })}`,
+        ),
+    },
+    models: {
+      list: (workerId: string) =>
+        request<WorkerModelInventoryItem[]>('GET', `/workers/${encodeURIComponent(workerId)}/models`),
+      update: (workerId: string, engineId: string, modelId: string, req: UpdateWorkerModelRequest) =>
+        request<WorkerModelInventoryItem>(
+          'PUT',
+          `/workers/${encodeURIComponent(workerId)}/models/${encodeURIComponent(engineId)}/${encodeURIComponent(modelId)}`,
+          req,
+        ),
+      delete: (workerId: string, engineId: string, modelId: string, query: DeleteWorkerModelQuery = {}) =>
+        request<WorkerModelDeleteResult>(
+          'DELETE',
+          `/workers/${encodeURIComponent(workerId)}/models/${encodeURIComponent(engineId)}/${encodeURIComponent(modelId)}${queryString(
+            { run_gc: query.run_gc ? 'true' : undefined },
+          )}`,
+        ),
+      checkUpdate: (workerId: string, engineId: string, modelId: string) =>
+        request<ModelCheckUpdateResponse>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/models/${encodeURIComponent(engineId)}/${encodeURIComponent(modelId)}/check-update`,
+        ),
+      probeLocal: (workerId: string, req: ProbeLocalModelsApiRequest) =>
+        request<ModelProbeLocalResponse>('POST', `/workers/${encodeURIComponent(workerId)}/models/probe-local`, req),
+      importLocal: (workerId: string, req: ImportLocalModelsApiRequest) =>
+        request<ModelImportLocalResponse>('POST', `/workers/${encodeURIComponent(workerId)}/models/import-local`, req),
+      discover: (workerId: string, query: WorkerModelDiscoverQuery = {}) =>
+        request<WorkerModelDiscoverResponse>(
+          'GET',
+          `/workers/${encodeURIComponent(workerId)}/models/discover${queryString(query)}`,
+        ),
+      hubResolve: (workerId: string, req: HubResolveApiRequest) =>
+        request<HubResolveApiResponse>('POST', `/workers/${encodeURIComponent(workerId)}/models/hub-resolve`, req),
+      card: (workerId: string, req: ModelCardApiRequest) =>
+        request<ModelCardApiResponse>('POST', `/workers/${encodeURIComponent(workerId)}/models/card`, req),
+      acceptLicense: (workerId: string, req: RecordLicenseAcceptanceRequest) =>
+        request<WorkerModelLicenseAcceptanceRecord>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/models/license-acceptances`,
+          req,
+        ),
+    },
+    storageGc: (workerId: string, req: StorageGcApiRequest = {}) =>
+      request<StorageGcResponse>('POST', `/workers/${encodeURIComponent(workerId)}/storage/gc`, req),
+    downloads: {
+      list: (workerId: string) =>
+        request<WorkerModelDownloadJobRecord[]>('GET', `/workers/${encodeURIComponent(workerId)}/model-downloads`),
+      enqueue: (workerId: string, req: EnqueueModelDownloadRequest) =>
+        request<WorkerModelDownloadJobRecord>('POST', `/workers/${encodeURIComponent(workerId)}/model-downloads`, req),
+      pause: (workerId: string, jobId: string) =>
+        request<WorkerModelDownloadJobRecord>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/model-downloads/${encodeURIComponent(jobId)}/pause`,
+        ),
+      resume: (workerId: string, jobId: string) =>
+        request<WorkerModelDownloadJobRecord>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/model-downloads/${encodeURIComponent(jobId)}/resume`,
+        ),
+      retry: (workerId: string, jobId: string) =>
+        request<WorkerModelDownloadJobRecord>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/model-downloads/${encodeURIComponent(jobId)}/retry`,
+        ),
+      cancel: (workerId: string, jobId: string) =>
+        request<WorkerModelDownloadJobRecord>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/model-downloads/${encodeURIComponent(jobId)}/cancel`,
+        ),
+    },
   },
   apiKeys: {
     list: () => request<ApiKey[]>('GET', '/api-keys'),

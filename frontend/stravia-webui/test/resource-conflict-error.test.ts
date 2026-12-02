@@ -9,25 +9,13 @@ describe('ResourceConflictError', () => {
         error: 'Unbind this Route from active platform features before deleting it',
         params: {
           blockers: [
-            {
-              kind: 'media_generation',
-              id: 'image',
-              label: 'Media Generation (Image)',
-              detail: 'image',
-            },
-            {
-              kind: 'web_search',
-              id: 'external',
-              label: 'Web Search',
-            },
+            { kind: 'media_generation', id: 'image', label: 'Media Generation (Image)', detail: 'image' },
+            { kind: 'web_search', id: 'external', label: 'Web Search' },
             { invalid: true },
           ],
         },
       }),
-      {
-        status: 409,
-        headers: { 'Content-Type': 'application/json' },
-      },
+      { status: 409, headers: { 'Content-Type': 'application/json' } },
     )
 
     let caught: unknown
@@ -44,32 +32,16 @@ describe('ResourceConflictError', () => {
       expect(caught.code).toBe('resource_in_use')
       expect(caught.message).toBe('Unbind this Route from active platform features before deleting it')
       expect(caught.blockers).toEqual([
-        {
-          kind: 'media_generation',
-          id: 'image',
-          label: 'Media Generation (Image)',
-          detail: 'image',
-        },
-        {
-          kind: 'web_search',
-          id: 'external',
-          label: 'Web Search',
-          detail: null,
-        },
+        { kind: 'media_generation', id: 'image', label: 'Media Generation (Image)', detail: 'image' },
+        { kind: 'web_search', id: 'external', label: 'Web Search', detail: null },
       ])
     }
   })
 
   test('decodeAdmin throws normal Error for non-resource_in_use 409', async () => {
     const response = new Response(
-      JSON.stringify({
-        code: 'WORKER_QUOTA_EXCEEDED',
-        error: 'Only one online worker is supported',
-      }),
-      {
-        status: 409,
-        headers: { 'Content-Type': 'application/json' },
-      },
+      JSON.stringify({ code: 'WORKER_QUOTA_EXCEEDED', error: 'Only one online worker is supported' }),
+      { status: 409, headers: { 'Content-Type': 'application/json' } },
     )
 
     let caught: unknown

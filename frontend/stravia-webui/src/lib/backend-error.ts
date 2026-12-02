@@ -106,13 +106,19 @@ export function extractBackendErrorCode(error: unknown): string | null {
   return typeof code === 'string' && code.length > 0 ? code : null
 }
 
-function hasMediaGenerationBlocker(params?: Record<string, unknown>): boolean {
+function findMediaGenerationBlockerKind(params?: Record<string, unknown>): 'image' | 'speech' | null {
   const blockers = params?.blockers
-  if (!Array.isArray(blockers)) return false
-  return blockers.some(
-    (blocker) =>
-      blocker && typeof blocker === 'object' && (blocker as Record<string, unknown>).kind === 'media_generation',
-  )
+  if (!Array.isArray(blockers)) return null
+  let foundGeneric = false
+  for (const blocker of blockers) {
+    if (!blocker || typeof blocker !== 'object') continue
+    const record = blocker as Record<string, unknown>
+    if (record.kind !== 'media_generation') continue
+    if (record.id === 'speech') return 'speech'
+    if (record.id === 'image') return 'image'
+    foundGeneric = true
+  }
+  return foundGeneric ? 'image' : null
 }
 
 export function isRouteBindingError(error: unknown): boolean {
@@ -121,7 +127,7 @@ export function isRouteBindingError(error: unknown): boolean {
   return (
     code === 'ROUTE_IMAGE_GENERATION_BOUND' ||
     code === 'ROUTE_WEB_SEARCH_BOUND' ||
-    (code === 'resource_in_use' && hasMediaGenerationBlocker(payload?.params))
+    (code === 'resource_in_use' && findMediaGenerationBlockerKind(payload?.params) !== null)
   )
 }
 export function unrepresentableThinkingTarget(error: unknown): { providerId: string; modelId: string } | null {
@@ -294,7 +300,11 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
     case 'target_purpose_mismatch':
       return m.backend_error_route_purpose_mismatch({}, options)
     case 'resource_in_use': {
-      if (hasMediaGenerationBlocker(payload.params)) {
+      const mediaGenerationBlocker = findMediaGenerationBlockerKind(payload.params)
+      if (mediaGenerationBlocker === 'speech') {
+        return m.backend_error_route_speech_generation_bound({}, options)
+      }
+      if (mediaGenerationBlocker === 'image') {
         return m.backend_error_route_image_generation_bound({}, options)
       }
       return m.backend_error_resource_in_use({}, options)
@@ -327,6 +337,25 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       return m.workers_error_quota_exceeded({}, options)
     case 'enrollment_token_not_found':
       return m.workers_error_enrollment_token_not_found({}, options)
+    case 'component_not_found':
+      return m.workers_error_component_not_found({}, options)
+    case 'worker_model_not_found':
+      return m.backend_error_worker_model_not_found_generic({}, options)
+    case 'model_delete_failed':
+      return m.workers_error_model_delete_failed({}, options)
+    case 'license_acceptance_required':
+      return m.workers_error_license_acceptance_required({}, options)
+    case 'upstream_unavailable':
+      return m.workers_error_upstream_unavailable({}, options)
+    case 'hub_repo_not_found':
+    case 'model_card_not_found':
+      return m.workers_error_hub_repo_not_found({}, options)
+    case 'invalid_download_state':
+      return m.workers_error_invalid_download_state({}, options)
+    case 'download_already_active':
+      return m.workers_error_download_already_active({}, options)
+    case 'download_job_not_found':
+      return m.workers_error_download_job_not_found({}, options)
     case 'WORKER_MODEL_NOT_FOUND': {
       const worker_id = extractString(payload.params, 'worker_id')
       const engine_id = extractString(payload.params, 'worker_engine_id') || extractString(payload.params, 'engine_id')
