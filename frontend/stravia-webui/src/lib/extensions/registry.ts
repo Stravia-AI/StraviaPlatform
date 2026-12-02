@@ -1,13 +1,34 @@
 import type { Component } from 'svelte'
 import type { WebAccessSettings } from '#lib/types/web.js'
+import type { WorkerDetailView } from '#lib/types/worker.js'
 
 export const WEB_SEARCH_FETCH_EXTENSIONS_SLOT = 'web-search:fetch-extensions' as const
+export const WORKER_DETAIL_TABS_SLOT = 'worker-detail:tabs' as const
+export const API_KEY_TOOL_POLICIES_SLOT = 'api-key:tool-policies' as const
 
-export type WebUiExtensionSlotName = 'shell:top' | typeof WEB_SEARCH_FETCH_EXTENSIONS_SLOT | (string & {})
+export type WebUiExtensionSlotName =
+  | 'shell:top'
+  | 'api-key:mcp-policy'
+  | typeof WEB_SEARCH_FETCH_EXTENSIONS_SLOT
+  | typeof WORKER_DETAIL_TABS_SLOT
+  | typeof API_KEY_TOOL_POLICIES_SLOT
+  | (string & {})
 
 export interface WebSearchFetchExtensionSlotProps {
   settings?: WebAccessSettings
   saving?: boolean
+}
+
+export interface WorkerDetailTabSlotProps {
+  worker: WorkerDetailView
+  capabilities: readonly string[]
+}
+
+export interface ApiKeyToolPoliciesSlotProps {
+  apiKeyId: string | null
+  mcpAccessEnabled: boolean
+  transparentInjectionEnabled: boolean
+  capabilities: readonly string[]
 }
 
 export type ExtensionNavSection = 'setup' | 'advanced' | 'monitor' | 'system'
@@ -44,11 +65,26 @@ export interface ExtensionSlotContribution {
   component?: () => Promise<{ default: Component<any> }>
 }
 
+export interface WorkerDetailTabContribution {
+  id: string
+  /** URL query value for `?view=<view>` on `/workers/[id]`. */
+  view: string
+  capability: ExtensionCapabilityRequirement
+  /** Optional capability requirement matched against `worker.available_capabilities`. */
+  workerCapability?: ExtensionCapabilityRequirement
+  label: () => string
+  badge?: (worker: WorkerDetailView) => string | number | null | undefined
+  order?: number
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  component: () => Promise<{ default: Component<any> }>
+}
+
 export interface ExtensionRoute {
   id: string
-  /** Path relative to `/ext`, e.g. `/reports` or `/reports/:id`. */
+  /** Route pattern relative to `/ext` for `routes`, or root-relative for `publicRoutes` (e.g. `/shared/:token`). */
   pattern: string
-  capability: ExtensionCapabilityRequirement
+  /** Optional capability gate; when omitted on a public route, matches unconditionally once registered. */
+  capability?: ExtensionCapabilityRequirement
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   load: () => Promise<{ default: Component<any> }>
   breadcrumbLabel?: () => string
@@ -64,7 +100,10 @@ export interface WebUiExtensionModule {
   navItems?: readonly ExtensionNavItem[]
   settingsGroups?: readonly ExtensionSettingsGroup[]
   slots?: readonly ExtensionSlotContribution[]
+  workerDetailTabs?: readonly WorkerDetailTabContribution[]
   routes?: readonly ExtensionRoute[]
+  /** Standalone unauthenticated routes matched before admin auth redirect and AppShell. */
+  publicRoutes?: readonly ExtensionRoute[]
 }
 
 function sortByOrder<T extends { id: string; order?: number }>(items: T[]): T[] {
@@ -117,8 +156,8 @@ function matchPattern(pattern: string, path: string): { params: Record<string, s
 /**
  * Data-driven WebUI extension registry gated by `/api/v1/capabilities`.
  *
- * Community Edition builds register zero modules and never request commercial endpoints.
- * Commercial builds inject extension modules at build time via `#webui-extensions`.
+ * Community Edition builds register zero modules and never request optional extension endpoints.
+ * External builds inject extension modules at build time via `#webui-extensions`.
  */
 export class WebUiExtensionRegistry {
   #modules = new Map<string, WebUiExtensionModule>()
@@ -185,12 +224,53 @@ export class WebUiExtensionRegistry {
     return sortByOrder(contributions)
   }
 
+  activeWorkerDetailTabs(
+    capabilities: readonly string[],
+    workerCapabilities: readonly string[] = [],
+  ): WorkerDetailTabContribution[] {
+    const active = new Set(capabilities)
+    const activeWorkerCaps = new Set(workerCapabilities)
+    const tabs: WorkerDetailTabContribution[] = []
+    for (const mod of this.#modules.values()) {
+      for (const tab of mod.workerDetailTabs ?? []) {
+        if (!matchesCapability(active, tab.capability)) continue
+        if (tab.workerCapability !== undefined && !matchesCapability(activeWorkerCaps, tab.workerCapability)) continue
+        tabs.push(tab)
+      }
+    }
+    return sortByOrder(tabs)
+  }
+
   matchRoute(capabilities: readonly string[], path: string): MatchedExtensionRoute | null {
     const active = new Set(capabilities)
     const candidates: Array<{ route: ExtensionRoute; params: Record<string, string>; staticCount: number }> = []
     for (const mod of this.#modules.values()) {
       for (const route of mod.routes ?? []) {
-        if (!matchesCapability(active, route.capability)) continue
+        if (route.capability !== undefined && !matchesCapability(active, route.capability)) continue
+        const matched = matchPattern(route.pattern, path)
+        if (!matched) continue
+        candidates.push({ route, params: matched.params, staticCount: matched.staticCount })
+      }
+    }
+    if (candidates.length === 0) return null
+    candidates.sort((a, b) => b.staticCount - a.staticCount || a.route.id.localeCompare(b.route.id))
+    const winner = candidates[0]
+    return { route: winner.route, params: winner.params }
+  }
+
+  /**
+   * Matches standalone public routes before admin authentication redirect and AppShell wrapping.
+   * When `activeCapabilities` is provided, routes declaring `capability` are gated against it;
+   * when omitted (e.g. unauthenticated pre-login routing), registered public routes match by path.
+   */
+  matchPublicRoute(path: string, activeCapabilities?: readonly string[]): MatchedExtensionRoute | null {
+    const active = activeCapabilities !== undefined ? new Set(activeCapabilities) : null
+    const candidates: Array<{ route: ExtensionRoute; params: Record<string, string>; staticCount: number }> = []
+    for (const mod of this.#modules.values()) {
+      for (const route of mod.publicRoutes ?? []) {
+        if (active !== null && route.capability !== undefined && !matchesCapability(active, route.capability)) {
+          continue
+        }
         const matched = matchPattern(route.pattern, path)
         if (!matched) continue
         candidates.push({ route, params: matched.params, staticCount: matched.staticCount })

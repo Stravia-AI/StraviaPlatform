@@ -7,6 +7,7 @@ import { createQuery } from '@tanstack/svelte-query'
 import BlocksIcon from '@lucide/svelte/icons/blocks'
 import ChartNoAxesCombinedIcon from '@lucide/svelte/icons/chart-no-axes-combined'
 import CogIcon from '@lucide/svelte/icons/cog'
+import CpuIcon from '@lucide/svelte/icons/cpu'
 import GaugeIcon from '@lucide/svelte/icons/gauge'
 import KeyRoundIcon from '@lucide/svelte/icons/key-round'
 import ImagesIcon from '@lucide/svelte/icons/images'
@@ -133,6 +134,7 @@ const chatNavigationActive = $derived(
   (currentPath === '/' || currentPath === '/conversations') && !activeConversationId && !allConversationsActive,
 )
 const breadcrumbProviderId = $derived(page.route.id === '/providers/[id]' ? (page.params.id ?? '') : '')
+const breadcrumbWorkerId = $derived(page.route.id === '/workers/[id]' ? (page.params.id ?? '') : '')
 
 const navigationTriggerLabel = $derived(
   isDesktopNavigation
@@ -169,6 +171,7 @@ const builtInNavigationGroups: readonly NavigationGroup[] = [
     label: m.app_shell_nav_setup,
     items: [
       { href: '/providers', label: m.app_shell_nav_model_services, icon: PlugZapIcon },
+      { href: '/workers', label: m.app_shell_nav_workers, icon: CpuIcon },
       { href: '/models', label: m.app_shell_nav_models, icon: ListTreeIcon },
 
       { href: '/api-keys', label: m.app_shell_nav_api_keys, icon: KeyRoundIcon },
@@ -232,6 +235,11 @@ const breadcrumbProvidersQuery = createQuery(() => ({
   queryFn: admin.providers.list,
   enabled: Boolean(breadcrumbProviderId),
 }))
+const breadcrumbWorkersQuery = createQuery(() => ({
+  queryKey: ['workers'],
+  queryFn: admin.workers.list,
+  enabled: Boolean(breadcrumbWorkerId),
+}))
 const breadcrumbItems = $derived.by((): BreadcrumbItem[] => {
   if (currentPath === '/') return [{ label: m.console_chat_chat() }]
 
@@ -264,6 +272,11 @@ const breadcrumbItems = $derived.by((): BreadcrumbItem[] => {
       breadcrumbProvidersQuery.data?.find((provider) => provider.id === breadcrumbProviderId)?.name ??
       m.common_model_service_details()
     return [{ ...parent, href: navigationItem.href }, { label: providerName }]
+  }
+  if (breadcrumbWorkerId) {
+    const matchedWorker = breadcrumbWorkersQuery.data?.find((worker) => worker.id === breadcrumbWorkerId)
+    const workerName = matchedWorker?.name.trim() || matchedWorker?.id || m.workers_detail_title()
+    return [{ ...parent, href: navigationItem.href }, { label: workerName }]
   }
   if (page.route.id === '/models/[id]') {
     return [{ ...parent, href: navigationItem.href }, { label: m.common_edit() }]
