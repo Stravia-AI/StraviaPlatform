@@ -808,10 +808,11 @@ impl VendorNetwork {
             .as_ref()
             .is_some_and(|registry| !registry.is_empty());
         let deferred_body_len = encoded || has_inline_media;
+        let unexpanded_body_len = request.body.len();
         let mut headers = fields::plan_http(
             request.headers.into_vec(),
             &url,
-            (!deferred_body_len).then_some(request.body.len()),
+            (!deferred_body_len).then_some(unexpanded_body_len),
             shape,
         )
         .map_err(|error| HostFailure::new(ErrorKind::Invalid, error))?;
@@ -823,6 +824,18 @@ impl VendorNetwork {
                     _ = sending.cancelled() => return Err(cancelled()),
                     body = sending.expand_inline_media_bytes(request.body) => body?,
                 };
+                if has_inline_media && !encoded && raw_body.len() != unexpanded_body_len {
+                    // 兼容直接按模板体长度写入字面量 Content-Length 的插件：仅当原值精确匹配
+                    // 展开前长度时改写为展开后真实长度，保留其原有字段顺序与大小写；错误长度仍拒绝。
+                    let unexpanded = unexpanded_body_len.to_string();
+                    for field in &mut headers {
+                        if field.name.eq_ignore_ascii_case("content-length")
+                            && field.bytes == unexpanded.as_bytes()
+                        {
+                            field.bytes.clear();
+                        }
+                    }
+                }
                 let body = tokio::select! {
                     _ = sending.cancelled() => return Err(cancelled()),
                     body = http::encode(raw_body, &options) => body?,

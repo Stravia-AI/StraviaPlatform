@@ -2604,7 +2604,7 @@ async fn http_start_and_websocket_expand_deferred_inline_media_body_only() {
         .http_start(
             Request {
                 method: "POST".into(),
-                url: http_url,
+                url: http_url.clone(),
                 headers,
                 body: serde_json::to_vec(&body_json).unwrap(),
             },
@@ -2624,6 +2624,49 @@ async fn http_start_and_websocket_expand_deferred_inline_media_body_only() {
     );
     let wire_json: serde_json::Value = serde_json::from_slice(&wire_body).unwrap();
     assert_eq!(wire_json["data"], expected_b64);
+
+    // 1b. Compatibility: a plugin supplying a literal Content-Length equal to the unexpanded
+    // template length gets updated to the exact expanded length; a wrong length still errors.
+    let template_bytes = serde_json::to_vec(&body_json).unwrap();
+    let mut literal_headers = Fields::new();
+    literal_headers.append("Content-Length", template_bytes.len().to_string());
+    literal_headers.append("content-type", "application/json");
+    let literal_resp = http_net
+        .http_start(
+            Request {
+                method: "POST".into(),
+                url: http_url.clone(),
+                headers: literal_headers,
+                body: template_bytes.clone(),
+            },
+            Options::new(),
+        )
+        .expect("start literal Content-Length request");
+    assert_eq!(literal_resp.status().await.unwrap(), 200);
+    let (literal_cl, _, literal_wire_body) = captured
+        .lock()
+        .take()
+        .expect("captured literal Content-Length request");
+    assert_eq!(literal_cl, literal_wire_body.len().to_string());
+
+    let mut wrong_headers = Fields::new();
+    wrong_headers.append("Content-Length", "999");
+    wrong_headers.append("content-type", "application/json");
+    let wrong_resp = http_net
+        .http_start(
+            Request {
+                method: "POST".into(),
+                url: http_url,
+                headers: wrong_headers,
+                body: template_bytes,
+            },
+            Options::new(),
+        )
+        .expect("spawn mismatched Content-Length request");
+    assert!(
+        wrong_resp.status().await.is_err(),
+        "genuinely mismatched literal Content-Length must still fail"
+    );
     http_task.abort();
 
     // 2. Verify WebSocket text send expands deferred handles before transmission.
