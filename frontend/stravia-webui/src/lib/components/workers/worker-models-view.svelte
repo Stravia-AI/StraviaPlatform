@@ -1,127 +1,536 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { createQuery } from '@tanstack/svelte-query'
+import { page } from '$app/state'
+import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import { untrack } from 'svelte'
+import { toast } from 'svelte-sonner'
 
-import { admin } from '#lib/admin-client.js'
+import { admin, isLicenseAcceptanceRequiredError } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatBytes } from '#lib/format.js'
-import type { WorkerDetailView } from '#lib/types/worker.js'
-import RequestFailure from '#lib/components/request-failure.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
-import TechnicalValue from '#lib/components/technical-value.svelte'
+import type {
+  DiscoverModelItem,
+  DiscoverModelPackage,
+  EnqueueModelDownloadRequest,
+  HardwareFitEstimate,
+  HubKind,
+  HubResolvedRepoView,
+  HubResolvedVariant,
+  ModelCardApiResponse,
+  ModelCheckUpdateResponse,
+  WorkerDetailView,
+  WorkerModelInventoryItem,
+  WorkerModelLicenseClass,
+  WorkerSseEvent,
+} from '#lib/types/worker.js'
+import {
+  buildFilesFromDiscoverPackage,
+  buildFilesFromHubSelection,
+  buildFilesFromUpdateCheck,
+  buildHubWorkerModelId,
+  isActiveDownloadStatus,
+  patchDownloadJobsFromSse,
+  type LicenseGateContext,
+  type LiveDownloadJob,
+  type ModelCardTarget,
+} from '#lib/worker-models-workspace.js'
+import WorkerBindRouteDialog from './worker-bind-route-dialog.svelte'
+import WorkerDownloadSettingsSheet from './worker-download-settings-sheet.svelte'
+import WorkerImportLocalDialog from './worker-import-local-dialog.svelte'
+import WorkerLicenseGateDialog from './worker-license-gate-dialog.svelte'
+import WorkerModelCardSheet from './worker-model-card-sheet.svelte'
+import WorkerModelsDiscoverTab from './worker-models-discover-tab.svelte'
+import WorkerModelsDownloadsTab from './worker-models-downloads-tab.svelte'
+import WorkerModelsInstalledTab from './worker-models-installed-tab.svelte'
+import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
-import { Skeleton } from '#lib/components/ui/skeleton/index.js'
+import * as Tabs from '#lib/components/ui/tabs/index.js'
+
+type ModelsTab = 'installed' | 'discover' | 'downloads'
+
+interface PendingDownloadIntent {
+  displayName: string
+  payload: EnqueueModelDownloadRequest
+  hardwareFit?: HardwareFitEstimate | null
+  licenseUrl?: string | null
+  hub?: HubKind | null
+  repoId?: string | null
+  licenseId?: string | null
+  licenseClass?: WorkerModelLicenseClass | null
+  gated?: boolean
+  gatedTokenConfigured?: boolean
+}
 
 interface Props {
   worker: WorkerDetailView
+  /** Monotonic wrapper from the worker detail page's single SSE subscription. */
+  latestEvent?: { seq: number; event: WorkerSseEvent } | null
 }
 
-let { worker }: Props = $props()
+let { worker, latestEvent = null }: Props = $props()
+
+const queryClient = useQueryClient()
+
+function parseInitialTab(): ModelsTab {
+  const raw = page.url.searchParams.get('tab')?.trim()
+  if (raw === 'discover' || raw === 'downloads' || raw === 'installed') return raw
+  return 'installed'
+}
+
+let activeTab = $state<ModelsTab>(parseInitialTab())
+
+// ── Queries ──
 
 const modelsQuery = createQuery(() => ({
   queryKey: ['worker-models', worker.id],
-  queryFn: () => admin.workers.listModels(worker.id),
+  queryFn: () => admin.workers.models.list(worker.id),
 }))
 
-const models = $derived(modelsQuery.data ?? [])
-const readyCount = $derived(models.filter((item) => item.install_state === 'ready').length)
+const downloadsQuery = createQuery(() => ({
+  queryKey: ['worker-downloads', worker.id],
+  queryFn: () => admin.workers.downloads.list(worker.id),
+}))
+
+const installedModels = $derived<WorkerModelInventoryItem[]>(modelsQuery.data ?? [])
+const downloadJobs = $derived<LiveDownloadJob[]>(downloadsQuery.data ?? [])
+const activeDownloadCount = $derived(downloadJobs.filter((job) => isActiveDownloadStatus(job.status)).length)
+
+// ── Live SSE Patching ──
+
+let lastHandledSeq = 0
+
+$effect(() => {
+  const incoming = latestEvent
+  if (!incoming || incoming.seq === lastHandledSeq) return
+  lastHandledSeq = incoming.seq
+  const event = incoming.event
+  if (event.type === 'model_download') {
+    let needsRefetch = false
+    let completedModel: string | null = null
+    queryClient.setQueryData<LiveDownloadJob[]>(['worker-downloads', worker.id], (current) => {
+      const patched = patchDownloadJobsFromSse(current ?? [], event.payload)
+      needsRefetch = patched.needsRefetch
+      completedModel = patched.completedModel
+      return patched.jobs
+    })
+    if (needsRefetch) {
+      void queryClient.invalidateQueries({ queryKey: ['worker-downloads', worker.id] })
+    }
+    if (completedModel) {
+      toast.success(m.workers_downloads_completed_toast({ model: completedModel }))
+      void queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] })
+      void queryClient.invalidateQueries({ queryKey: ['worker', worker.id] })
+    }
+  } else if (event.type === 'worker_models_changed') {
+    void queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] })
+  }
+})
+
+// ── Hoisted Overlays ──
+
+let importOpen = $state(false)
+let downloadSettingsOpen = $state(false)
+
+let bindOpen = $state(false)
+let bindModel = $state<WorkerModelInventoryItem | null>(null)
+
+let cardOpen = $state(false)
+let cardTarget = $state<ModelCardTarget | null>(null)
+
+let memoryConfirmOpen = $state(false)
+let memoryConfirmIntent = $state<PendingDownloadIntent | null>(null)
+
+let licenseGateOpen = $state(false)
+let licenseGateContext = $state<LicenseGateContext | null>(null)
+let licenseGateIntent = $state<PendingDownloadIntent | null>(null)
+let licenseSubmitting = $state(false)
+let licenseError = $state<unknown>(null)
+
+let enqueueing = $state(false)
+
+function openBindForModel(model: WorkerModelInventoryItem): void {
+  bindModel = model
+  bindOpen = true
+}
+
+function openModelCard(target: ModelCardTarget): void {
+  cardTarget = target
+  cardOpen = true
+}
+
+function upsertJobInCache(job: LiveDownloadJob): void {
+  queryClient.setQueryData<LiveDownloadJob[]>(['worker-downloads', worker.id], (current) => {
+    const list = current ?? []
+    const idx = list.findIndex((item) => item.id === job.id)
+    if (idx === -1) return [job, ...list]
+    const next = list.slice()
+    next[idx] = { ...next[idx], ...job }
+    return next
+  })
+}
+
+async function submitDownloadIntent(intent: PendingDownloadIntent, skipMemoryPrompt = false): Promise<void> {
+  if (enqueueing) return
+
+  // Soft confirmation when hardware_fit.tier === 'insufficient_memory'
+  if (!skipMemoryPrompt && intent.hardwareFit?.tier === 'insufficient_memory') {
+    memoryConfirmIntent = intent
+    memoryConfirmOpen = true
+    return
+  }
+
+  enqueueing = true
+  try {
+    const created = await admin.workers.downloads.enqueue(worker.id, intent.payload)
+    upsertJobInCache(created)
+    void queryClient.invalidateQueries({ queryKey: ['worker', worker.id] })
+    cardOpen = false
+    activeTab = 'downloads'
+    toast.success(m.workers_downloads_enqueued_toast({ model: created.worker_model_id }))
+  } catch (err) {
+    if (isLicenseAcceptanceRequiredError(err)) {
+      licenseGateIntent = intent
+      licenseError = null
+      licenseGateContext = {
+        modelDisplayName: intent.displayName,
+        modelSourceKey: err.modelSourceKey,
+        licenseId: err.licenseId || intent.licenseId || 'unknown',
+        licenseClass: err.licenseClass,
+        licenseUrl: err.licenseUrl ?? intent.licenseUrl,
+        hub: intent.hub,
+        repoId: intent.repoId ?? intent.payload.source_metadata?.source_repo ?? null,
+        gated: err.gated,
+        gatedTokenConfigured: err.gatedTokenConfigured,
+      }
+      licenseGateOpen = true
+    } else {
+      toast.error(localizeBackendErrorMessage(err))
+    }
+  } finally {
+    enqueueing = false
+  }
+}
+
+async function handleAcceptLicenseAndDownload(): Promise<void> {
+  const ctx = untrack(() => licenseGateContext)
+  const intent = untrack(() => licenseGateIntent)
+  if (!ctx || !intent || licenseSubmitting) return
+
+  licenseSubmitting = true
+  licenseError = null
+  try {
+    await admin.workers.models.acceptLicense(worker.id, {
+      model_source_key: ctx.modelSourceKey,
+      license_id: ctx.licenseId,
+    })
+    licenseGateOpen = false
+    licenseGateContext = null
+    licenseGateIntent = null
+    // Enqueue immediately now that acceptance is recorded
+    await submitDownloadIntent(intent, true)
+  } catch (err) {
+    licenseError = err
+  } finally {
+    licenseSubmitting = false
+  }
+}
+
+async function confirmInsufficientMemoryDownload(): Promise<void> {
+  const intent = memoryConfirmIntent
+  memoryConfirmOpen = false
+  memoryConfirmIntent = null
+  if (intent) {
+    await submitDownloadIntent(intent, true)
+  }
+}
+
+// ── Entry points from child tabs & Model Card Sheet ──
+
+function handleDownloadDiscoverPackage(item: DiscoverModelItem, pkg: DiscoverModelPackage): void {
+  const files = buildFilesFromDiscoverPackage(item, pkg)
+  const payload: EnqueueModelDownloadRequest = {
+    engine_id: item.engine_id,
+    worker_model_id: pkg.worker_model_id,
+    files,
+    source_metadata: {
+      source_kind: 'engine_spec',
+      source_repo: item.source_repo ?? null,
+      source_revision: 'main',
+      license_id: item.license_id ?? null,
+      license_class: item.license_class,
+      gated: item.gated,
+    },
+    model_source_key: item.model_source_key,
+    license_id: item.license_id ?? undefined,
+    license_class: item.license_class,
+    license_url: item.license_url ?? undefined,
+    gated: item.gated,
+    hub: 'huggingface',
+  }
+  void submitDownloadIntent({
+    displayName: `${item.display_name} (${pkg.label || pkg.package_id})`,
+    payload,
+    hardwareFit: pkg.hardware_fit,
+    licenseUrl: item.license_url,
+    hub: 'huggingface',
+    repoId: item.source_repo ?? null,
+    licenseId: item.license_id,
+    licenseClass: item.license_class,
+    gated: item.gated,
+  })
+}
+
+function handleDownloadCardVariant(card: ModelCardApiResponse, variant: HubResolvedVariant): void {
+  const revision = card.revision?.trim() || 'main'
+  const encodedPath = variant.filename
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/')
+  const candidateUrl =
+    card.hub === 'modelscope'
+      ? `https://modelscope.cn/models/${card.repo_id}/resolve/${encodeURIComponent(revision)}/${encodedPath}`
+      : `https://huggingface.co/${card.repo_id}/resolve/${encodeURIComponent(revision)}/${encodedPath}`
+
+  const files = [
+    {
+      file_key: variant.filename,
+      size_bytes: variant.size_bytes,
+      checksum: variant.checksum ?? { kind: 'sha256' as const, sha256: '0'.repeat(64) },
+      candidate_urls: [candidateUrl],
+      hub_path: variant.filename,
+    },
+  ]
+  const payload: EnqueueModelDownloadRequest = {
+    engine_id: 'audio.cpp',
+    worker_model_id: buildHubWorkerModelId(card.hub, card.repo_id, [variant.filename]),
+    files,
+    source_metadata: {
+      source_kind: card.hub === 'modelscope' ? 'modelscope' : 'hf',
+      source_repo: card.repo_id,
+      source_revision: revision,
+      license_id: card.license_id ?? null,
+      license_class: card.license_class,
+      gated: card.gated,
+    },
+    model_source_key: card.model_source_key,
+    license_id: card.license_id ?? undefined,
+    license_class: card.license_class,
+    license_url: card.license_url ?? undefined,
+    gated: card.gated,
+    hub: card.hub,
+  }
+  void submitDownloadIntent({
+    displayName: `${card.repo_id} · ${variant.filename}`,
+    payload,
+    hardwareFit: variant.hardware_fit,
+    licenseUrl: card.license_url,
+    hub: card.hub,
+    repoId: card.repo_id,
+    licenseId: card.license_id,
+    licenseClass: card.license_class,
+    gated: card.gated,
+    gatedTokenConfigured: card.gated_token_configured,
+  })
+}
+
+function handleDownloadHubSelection(
+  resolved: HubResolvedRepoView,
+  filenames: string[],
+  workerModelId: string,
+  engineId: string,
+): void {
+  const files = buildFilesFromHubSelection(resolved, filenames)
+  if (files.length === 0) return
+  // Check worst-case hardware fit among selected files
+  const selectedVariants = resolved.variants.filter((v) => filenames.includes(v.filename))
+  const worstFit =
+    selectedVariants.find((v) => v.hardware_fit.tier === 'insufficient_memory')?.hardware_fit ??
+    selectedVariants[0]?.hardware_fit ??
+    null
+
+  const payload: EnqueueModelDownloadRequest = {
+    engine_id: engineId,
+    worker_model_id: workerModelId,
+    files,
+    source_metadata: {
+      source_kind: resolved.hub === 'modelscope' ? 'modelscope' : 'hf',
+      source_repo: resolved.repo_id,
+      source_revision: resolved.revision ?? 'main',
+      license_id: resolved.license_id ?? null,
+      license_class: resolved.license_class,
+      gated: resolved.gated,
+    },
+    model_source_key: resolved.model_source_key,
+    license_id: resolved.license_id ?? undefined,
+    license_class: resolved.license_class,
+    gated: resolved.gated,
+    hub: resolved.hub,
+  }
+  void submitDownloadIntent({
+    displayName: resolved.repo_id,
+    payload,
+    hardwareFit: worstFit,
+    hub: resolved.hub,
+    repoId: resolved.repo_id,
+    licenseId: resolved.license_id,
+    licenseClass: resolved.license_class,
+    gated: resolved.gated,
+    gatedTokenConfigured: resolved.gated_token_configured,
+  })
+}
+
+function handleDownloadModelUpdate(model: WorkerModelInventoryItem, update: ModelCheckUpdateResponse): void {
+  const files = buildFilesFromUpdateCheck(model, update)
+  if (files.length === 0) {
+    toast.error(m.workers_models_update_no_files())
+    return
+  }
+  const hub: HubKind = model.source?.source_kind === 'modelscope' ? 'modelscope' : 'huggingface'
+  const payload: EnqueueModelDownloadRequest = {
+    engine_id: model.engine_id,
+    worker_model_id: model.model_id,
+    files,
+    source_metadata: model.source
+      ? {
+          ...model.source,
+          source_revision: update.remote_revision ?? model.source.source_revision ?? 'main',
+        }
+      : undefined,
+    license_id: model.license_badge?.license_id ?? model.source?.license_id ?? undefined,
+    license_class: model.license_badge?.license_class ?? model.source?.license_class ?? undefined,
+    gated: Boolean(model.license_badge?.gated ?? model.source?.gated),
+    hub,
+  }
+  void submitDownloadIntent({
+    displayName: model.display_name || model.model_id,
+    payload,
+    hub,
+    repoId: model.source?.source_repo ?? null,
+    licenseId: model.license_badge?.license_id ?? model.source?.license_id ?? null,
+    licenseClass: model.license_badge?.license_class ?? model.source?.license_class ?? null,
+  })
+}
 </script>
 
-<!--
-  Dedicated `?view=models` workspace mount point for `/workers/[id]`.
-  Ticket 16 replaces/expands this component into the full 3-tab Installed / Discover / Downloads workspace
-  without modifying `/workers/[id]/+page.svelte`.
--->
-<section class="route-section" data-slot="worker-models-view" aria-labelledby="worker-models-heading">
-  <div class="route-section-header">
-    <div class="flex flex-wrap items-center gap-2.5">
-      <h2 id="worker-models-heading" class="route-section-title">{m.workers_tab_models()}</h2>
-      {#if !modelsQuery.isPending && !modelsQuery.isError}
-        <Badge variant="secondary" class="font-technical tabular-nums">
-          {m.workers_models_installed_summary({ ready: readyCount, total: models.length })}
-        </Badge>
-      {/if}
-    </div>
-  </div>
+<section class="route-section flex flex-col gap-5" data-slot="worker-models-workspace" aria-label={m.workers_tab_models()}>
+  <Tabs.Root bind:value={activeTab}>
+    <Tabs.List variant="line" class="w-full justify-start border-b border-border pb-0">
+      <Tabs.Trigger value="installed" data-models-tab="installed">
+        <span>{m.workers_models_tab_installed()}</span>
+        {#if installedModels.length > 0}
+          <Badge variant="secondary" class="font-technical tabular-nums">{installedModels.length}</Badge>
+        {/if}
+      </Tabs.Trigger>
+      <Tabs.Trigger value="discover" data-models-tab="discover">
+        <span>{m.workers_models_tab_discover()}</span>
+      </Tabs.Trigger>
+      <Tabs.Trigger value="downloads" data-models-tab="downloads">
+        <span>{m.workers_models_tab_downloads()}</span>
+        {#if activeDownloadCount > 0}
+          <Badge variant="default" class="font-technical tabular-nums">{activeDownloadCount}</Badge>
+        {:else if downloadJobs.length > 0}
+          <Badge variant="secondary" class="font-technical tabular-nums">{downloadJobs.length}</Badge>
+        {/if}
+      </Tabs.Trigger>
+    </Tabs.List>
 
-  {#if modelsQuery.isPending}
-    <div class="flex flex-col border-y" aria-label={m.model_editor_loading_worker_models()}>
-      {#each Array(3) as _, index (index)}
-        <div class="grid grid-cols-[2fr_1fr_1fr_1fr] gap-4 border-b p-3 last:border-b-0">
-          <Skeleton class="h-5" /><Skeleton class="h-5" /><Skeleton class="h-5" /><Skeleton class="h-5" />
-        </div>
-      {/each}
-    </div>
-  {:else if modelsQuery.isError}
-    <RequestFailure
-      title={m.workers_models_load_failed()}
-      message={localizeBackendErrorMessage(modelsQuery.error)}
-      retry={() => modelsQuery.refetch()}
-      retrying={modelsQuery.isFetching} />
-  {:else if models.length === 0}
-    <div class="flex flex-col items-center gap-2 rounded-xl border border-dashed px-4 py-10 text-center">
-      <p class="text-sm font-medium text-foreground">{m.workers_models_empty_title()}</p>
-      <p class="max-w-md text-xs text-muted-foreground">{m.workers_models_empty_description()}</p>
-    </div>
-  {:else}
-    {@const columns = '@min-[44rem]/worker-models:grid-cols-[minmax(12rem,2fr)_8rem_8rem_7rem_5rem]'}
-    <div role="table" aria-label={m.workers_tab_models()} class="@container/worker-models border-y">
-      <div
-        role="row"
-        class={[
-          'hidden gap-x-6 border-b py-2 text-xs font-medium text-muted-foreground @min-[44rem]/worker-models:grid',
-          columns,
-        ]}>
-        <div role="columnheader">{m.model_editor_worker_model_label()}</div>
-        <div role="columnheader">{m.common_status()}</div>
-        <div role="columnheader">{m.workers_models_col_residency()}</div>
-        <div role="columnheader" class="text-right">{m.workers_models_col_disk()}</div>
-        <div role="columnheader" class="text-right">{m.workers_column_routes()}</div>
-      </div>
-      {#each models as item (`${item.engine_id}:${item.model_id}`)}
-        <div
-          role="row"
-          class={[
-            'grid gap-x-6 gap-y-2 py-3 not-first:border-t @min-[44rem]/worker-models:items-center',
-            columns,
-          ]}>
-          <div role="cell" class="min-w-0">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="font-medium break-words">{item.display_name?.trim() || item.model_id}</span>
-              <Badge variant="outline" class="font-technical text-[11px]">{item.engine_id}</Badge>
-              {#if item.license_badge?.license_id}
-                <Badge variant="secondary" class="font-technical text-[11px]">
-                  {item.license_badge.license_id}
-                </Badge>
-              {/if}
-            </div>
-            {#if item.display_name?.trim() && item.display_name.trim() !== item.model_id}
-              <TechnicalValue value={item.model_id} class="mt-0.5 text-muted-foreground" />
-            {/if}
-          </div>
-          <div role="cell">
-            <StatusIndicator
-              compact
-              tone={item.install_state === 'ready' ? 'healthy' : 'warning'}
-              label={item.install_state === 'ready'
-                ? m.model_editor_worker_model_ready()
-                : m.model_editor_worker_model_unavailable()} />
-          </div>
-          <div role="cell">
-            <Badge variant={item.vram_state === 'loaded' ? 'default' : 'outline'} class="text-[11px]">
-              {item.vram_state === 'loaded'
-                ? m.model_editor_worker_vram_loaded()
-                : m.model_editor_worker_vram_idle()}
-            </Badge>
-          </div>
-          <div role="cell" class="font-technical text-xs text-muted-foreground tabular-nums @min-[44rem]/worker-models:text-right">
-            {formatBytes(item.disk_bytes)}
-          </div>
-          <div role="cell" class="font-technical text-xs tabular-nums @min-[44rem]/worker-models:text-right">
-            {item.route_count}
-          </div>
-        </div>
-      {/each}
-    </div>
-  {/if}
+    <Tabs.Content value="installed" class="pt-4">
+      <WorkerModelsInstalledTab
+        {worker}
+        models={installedModels}
+        isPending={modelsQuery.isPending}
+        isFetching={modelsQuery.isFetching}
+        isError={modelsQuery.isError}
+        error={modelsQuery.error}
+        onRefetch={() => modelsQuery.refetch()}
+        onOpenImportLocal={() => (importOpen = true)}
+        onOpenBindRoute={openBindForModel}
+        onOpenModelCard={openModelCard}
+        onDownloadUpdate={handleDownloadModelUpdate}
+        onGoToDiscover={() => (activeTab = 'discover')} />
+    </Tabs.Content>
+
+    <Tabs.Content value="discover" class="pt-4">
+      <WorkerModelsDiscoverTab
+        {worker}
+        {installedModels}
+        onOpenModelCard={openModelCard}
+        onDownloadPackage={handleDownloadDiscoverPackage}
+        onDownloadHubSelection={handleDownloadHubSelection}
+        onOpenHubCredentials={() => (downloadSettingsOpen = true)} />
+    </Tabs.Content>
+
+    <Tabs.Content value="downloads" class="pt-4">
+      <WorkerModelsDownloadsTab
+        {worker}
+        jobs={downloadJobs}
+        {installedModels}
+        isPending={downloadsQuery.isPending}
+        isFetching={downloadsQuery.isFetching}
+        isError={downloadsQuery.isError}
+        error={downloadsQuery.error}
+        onRefetch={() => downloadsQuery.refetch()}
+        onJobUpdated={upsertJobInCache}
+        onOpenDownloadSettings={() => (downloadSettingsOpen = true)}
+        onOpenBindRoute={openBindForModel}
+        onGoToDiscover={() => (activeTab = 'discover')} />
+    </Tabs.Content>
+  </Tabs.Root>
 </section>
+
+<!-- Hoisted Model Card Drawer (SafeMarkdown, zero {@html}, zero external <img>) -->
+<WorkerModelCardSheet
+  bind:open={cardOpen}
+  {worker}
+  target={cardTarget}
+  onDownloadPackage={handleDownloadDiscoverPackage}
+  onDownloadCardVariant={handleDownloadCardVariant}
+  onOpenHubCredentials={() => (downloadSettingsOpen = true)} />
+
+<!-- Hoisted License Acceptance Gate Dialog (HTTP 412 license_acceptance_required) -->
+<WorkerLicenseGateDialog
+  bind:open={licenseGateOpen}
+  context={licenseGateContext}
+  submitting={licenseSubmitting}
+  error={licenseError}
+  onAccept={handleAcceptLicenseAndDownload}
+  onConfigureHubToken={() => (downloadSettingsOpen = true)} />
+
+<!-- Hoisted Insufficient Memory Soft-Confirmation AlertDialog -->
+<AlertDialog.Root
+  open={memoryConfirmOpen}
+  onOpenChange={(nextOpen: boolean) => {
+    memoryConfirmOpen = nextOpen
+    if (!nextOpen) memoryConfirmIntent = null
+  }}>
+  <AlertDialog.Content>
+    <AlertDialog.Header>
+      <AlertDialog.Title>{m.workers_fit_memory_confirm_title()}</AlertDialog.Title>
+      <AlertDialog.Description>
+        {m.workers_fit_memory_confirm_desc({
+          name: memoryConfirmIntent?.displayName ?? '',
+          estimated: formatBytes(memoryConfirmIntent?.hardwareFit?.estimated_vram_bytes ?? 0),
+          available:
+            memoryConfirmIntent?.hardwareFit?.available_memory_bytes != null
+              ? formatBytes(memoryConfirmIntent.hardwareFit.available_memory_bytes)
+              : '—',
+        })}
+      </AlertDialog.Description>
+    </AlertDialog.Header>
+    <AlertDialog.Footer>
+      <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Action onclick={() => void confirmInsufficientMemoryDownload()}>
+        {m.workers_fit_memory_confirm_action()}
+      </AlertDialog.Action>
+    </AlertDialog.Footer>
+  </AlertDialog.Content>
+</AlertDialog.Root>
+
+<!-- Hoisted Import Local Model Dialog -->
+<WorkerImportLocalDialog bind:open={importOpen} {worker} />
+
+<!-- Hoisted Bind to Route Dialog (locked to chosen installed model) -->
+<WorkerBindRouteDialog bind:open={bindOpen} {worker} preselectedModel={bindModel} lockModel />
+
+<!-- Hoisted Download & Hub Credentials Settings Sheet -->
+<WorkerDownloadSettingsSheet bind:open={downloadSettingsOpen} />

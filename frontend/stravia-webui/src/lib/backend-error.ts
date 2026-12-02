@@ -327,6 +327,25 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       return m.workers_error_quota_exceeded({}, options)
     case 'enrollment_token_not_found':
       return m.workers_error_enrollment_token_not_found({}, options)
+    case 'component_not_found':
+      return m.workers_error_component_not_found({}, options)
+    case 'worker_model_not_found':
+      return m.backend_error_worker_model_not_found_generic({}, options)
+    case 'model_delete_failed':
+      return m.workers_error_model_delete_failed({}, options)
+    case 'license_acceptance_required':
+      return m.workers_error_license_acceptance_required({}, options)
+    case 'upstream_unavailable':
+      return m.workers_error_upstream_unavailable({}, options)
+    case 'hub_repo_not_found':
+    case 'model_card_not_found':
+      return m.workers_error_hub_repo_not_found({}, options)
+    case 'invalid_download_state':
+      return m.workers_error_invalid_download_state({}, options)
+    case 'download_already_active':
+      return m.workers_error_download_already_active({}, options)
+    case 'download_job_not_found':
+      return m.workers_error_download_job_not_found({}, options)
     case 'WORKER_MODEL_NOT_FOUND': {
       const worker_id = extractString(payload.params, 'worker_id')
       const engine_id = extractString(payload.params, 'worker_engine_id') || extractString(payload.params, 'engine_id')

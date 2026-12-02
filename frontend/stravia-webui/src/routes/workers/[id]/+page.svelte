@@ -25,7 +25,11 @@ import {
   type WorkerDetailTabContribution,
 } from '#lib/extensions/index.js'
 import { formatBytes } from '#lib/format.js'
-import type { OnlineWorkerRef, ResourceBlocker, WorkerDetailView } from '#lib/types/worker.js'
+import type { OnlineWorkerRef, ResourceBlocker, WorkerDetailView, WorkerSseEvent } from '#lib/types/worker.js'
+import {
+  patchComponentJobsFromSse,
+  type LiveComponentJobState,
+} from '#lib/worker-models-workspace.js'
 import { subscribeWorkerEvents } from '#lib/workers-sse.js'
 import {
   applyWorkerSseToDetail,
@@ -40,6 +44,7 @@ import RequestFailure from '#lib/components/request-failure.svelte'
 import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
+import WorkerComponentsSection from '#lib/components/workers/worker-components-section.svelte'
 import WorkerModelsView from '#lib/components/workers/worker-models-view.svelte'
 import WorkerOverviewView from '#lib/components/workers/worker-overview-view.svelte'
 import WorkerQuotaSwitchDialog from '#lib/components/workers/worker-quota-switch-dialog.svelte'
@@ -135,12 +140,23 @@ $effect(() => {
 
 // Single SSE subscription scoped to this worker.
 let tasksRefreshSignal = $state(0)
+let liveComponentJobs = $state<Record<string, LiveComponentJobState>>({})
+let latestModelsEvent = $state<{ seq: number; event: WorkerSseEvent } | null>(null)
 let sseEverConnected = $state(false)
 let sseConnected = $state(false)
+
+function dismissLiveComponentJob(componentId: string): void {
+  if (!(componentId in liveComponentJobs)) return
+  const next = { ...liveComponentJobs }
+  delete next[componentId]
+  liveComponentJobs = next
+}
 
 $effect(() => {
   const id = workerId
   if (!id) return
+  liveComponentJobs = {}
+  latestModelsEvent = null
   const subscription = subscribeWorkerEvents({
     workerId: id,
     onEvent: (event) => {
@@ -151,6 +167,17 @@ $effect(() => {
         needsRefetch = merged.needsRefetch
         return merged.detail
       })
+      if (event.type === 'component_job') {
+        const patched = patchComponentJobsFromSse(liveComponentJobs, event.payload)
+        liveComponentJobs = patched.jobs
+        if (patched.finishedOutcome) {
+          void queryClient.invalidateQueries({ queryKey: ['worker-components', id] })
+          void queryClient.invalidateQueries({ queryKey: ['worker', id] })
+        }
+      }
+      if (event.type === 'model_download' || event.type === 'worker_models_changed') {
+        latestModelsEvent = { seq: (latestModelsEvent?.seq ?? 0) + 1, event }
+      }
       if (event.type === 'worker_models_changed') {
         void queryClient.invalidateQueries({ queryKey: ['worker-models', id] })
       }
@@ -513,9 +540,16 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
           {worker}
           {issueTokenSignal}
           {rotateSignal}
-          onUpdated={(saved: WorkerDetailView) => queryClient.setQueryData(['worker', saved.id], saved)} />
+          onUpdated={(saved: WorkerDetailView) => queryClient.setQueryData(['worker', saved.id], saved)}>
+          {#snippet componentsSection(w)}
+            <WorkerComponentsSection
+              worker={w}
+              liveJobs={liveComponentJobs}
+              onDismissLiveJob={dismissLiveComponentJob} />
+          {/snippet}
+        </WorkerOverviewView>
       {:else if activeView === 'models'}
-        <WorkerModelsView {worker} />
+        <WorkerModelsView {worker} latestEvent={latestModelsEvent} />
       {:else if activeView === 'routes'}
         <WorkerRoutesView {worker} />
       {:else if activeView === 'tasks'}

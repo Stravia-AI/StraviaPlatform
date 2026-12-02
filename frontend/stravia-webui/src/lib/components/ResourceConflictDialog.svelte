@@ -10,6 +10,10 @@ export interface ResourceConflictDialogProps {
   onRetry?: () => void | Promise<void>
   retrying?: boolean
   retryLabel?: string
+  /** Optional destructive force override action (e.g., force drain & uninstall component). */
+  onForce?: () => void | Promise<void>
+  forcing?: boolean
+  forceLabel?: string
 }
 </script>
 
@@ -38,7 +42,12 @@ let {
   onRetry,
   retrying = false,
   retryLabel,
+  onForce,
+  forcing = false,
+  forceLabel,
 }: ResourceConflictDialogProps = $props()
+
+const busy = $derived(retrying || forcing)
 
 const resolvedTitle = $derived(title?.trim() || m.resource_conflict_title())
 const resolvedDescription = $derived(description?.trim() || m.resource_conflict_description())
@@ -139,8 +148,16 @@ function handleNavigate(): void {
     {/if}
 
     <AlertDialog.Footer class="flex-row! flex-wrap justify-end gap-2">
+      {#if onForce && forceLabel}
+        <Button type="button" variant="destructive" disabled={busy} onclick={() => void onForce()}>
+          {#if forcing}
+            <Spinner data-icon="inline-start" />
+          {/if}
+          {forceLabel}
+        </Button>
+      {/if}
       {#if onRetry}
-        <Button type="button" variant="outline" disabled={retrying} onclick={() => void onRetry()}>
+        <Button type="button" variant="outline" disabled={busy} onclick={() => void onRetry()}>
           {#if retrying}
             <Spinner data-icon="inline-start" />
           {:else}
@@ -149,7 +166,7 @@ function handleNavigate(): void {
           {resolvedRetryLabel}
         </Button>
       {/if}
-      <AlertDialog.Cancel disabled={retrying}>{m.common_close()}</AlertDialog.Cancel>
+      <AlertDialog.Cancel disabled={busy}>{m.common_close()}</AlertDialog.Cancel>
     </AlertDialog.Footer>
   </AlertDialog.Content>
 </AlertDialog.Root>

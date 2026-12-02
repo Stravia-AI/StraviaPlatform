@@ -560,3 +560,382 @@ export type WorkerSseEvent =
   | { type: 'model_download'; payload: ModelDownloadEventPayload }
   | { type: 'worker_models_changed'; payload: WorkerModelsChangedEventPayload }
   | { type: 'worker_tasks_changed'; payload: WorkerTasksChangedEventPayload }
+
+// ── Online Component Management & Preflight Doctor (Ticket 13 / 16) ──
+
+export type EngineSpecSourceKind = 'github_upstream' | 'stravia_updater' | 'local_import'
+
+export type ComponentDrainMode = 'graceful' | 'force'
+
+export type PreflightSeverity = 'ok' | 'warning' | 'error'
+
+export interface PreflightCheck {
+  code: string
+  severity: PreflightSeverity
+  message: string
+  remediation?: string | null
+}
+
+export interface ComponentPreflightResult {
+  request_id: string
+  component_id: string
+  passed: boolean
+  os: string
+  arch: string
+  available_disk_bytes: number
+  detected_backends: AcceleratorBackend[]
+  recommended_variant?: string | null
+  checks: PreflightCheck[]
+}
+
+export interface WorkerComponentVariantOption {
+  variant: string
+  label: string
+  supported: boolean
+  download_available: boolean
+  size_bytes?: number | null
+  has_companion: boolean
+}
+
+export interface WorkerComponentItem {
+  component_id: string
+  engine_id?: string | null
+  display_name: string
+  installed: boolean
+  running: boolean
+  installed_version?: string | null
+  installed_variant?: string | null
+  abi_version?: string | null
+  disk_bytes?: number | null
+  available_variants: WorkerComponentVariantOption[]
+  latest_version?: string | null
+  latest_published_at?: string | null
+  latest_release_url?: string | null
+  update_available: boolean
+  active_job_id?: string | null
+}
+
+export interface WorkerComponentsView {
+  worker_id: string
+  os?: string | null
+  arch?: string | null
+  source_kind: EngineSpecSourceKind
+  upstream_degraded: boolean
+  upstream_error?: string | null
+  components: WorkerComponentItem[]
+}
+
+export interface ComponentPreflightApiRequest {
+  variant?: string | null
+  version?: string | null
+  required_disk_bytes?: number | null
+}
+
+export interface ComponentInstallApiRequest {
+  variant?: string | null
+  version?: string | null
+  drain_mode?: ComponentDrainMode | null
+  source?: unknown
+}
+
+export interface ComponentUninstallApiRequest {
+  force?: boolean
+  drain_mode?: ComponentDrainMode | null
+}
+
+export interface ComponentJobAccepted {
+  job_id: string
+  worker_id: string
+  component_id: string
+  version?: string | null
+  variant?: string | null
+  drain_mode: ComponentDrainMode
+}
+
+// ── 4-Tier Hardware Fit, Installed Model Ops, Discovery, Hub, Card & Downloads ──
+
+export type HardwareFitTier = 'recommended' | 'compatible' | 'insufficient_memory' | 'engine_unavailable'
+
+export interface HardwareFitEstimate {
+  tier: HardwareFitTier
+  estimated_vram_bytes: number
+  available_memory_bytes?: number | null
+  active_backend?: string | null
+  reason: string
+}
+
+export type FileChecksum =
+  | { kind: 'sha256'; sha256: string }
+  | { kind: 'git_blob_sha1'; oid: string; size: number }
+
+export interface UpdateWorkerModelRequest {
+  selection_policy?: WorkerModelSelectionPolicy
+  display_name?: string | null
+  defaults_json?: Record<string, unknown>
+  cost_config_json?: Record<string, unknown> | null
+}
+
+export interface DeleteWorkerModelQuery {
+  run_gc?: boolean
+}
+
+export interface WorkerModelDeleteResult {
+  deleted: boolean
+  reclaimed_bytes: number
+}
+
+export interface ModelUpdateChangedFile {
+  path: string
+  size_bytes: number
+  checksum?: FileChecksum | null
+}
+
+export interface ModelCheckUpdateResponse {
+  has_update: boolean
+  net_download_bytes: number
+  changed_files: ModelUpdateChangedFile[]
+  current_revision?: string | null
+  remote_revision?: string | null
+}
+
+export interface ProbeLocalModelsApiRequest {
+  path: string
+  engine_id?: string | null
+}
+
+export interface LocalModelCandidate {
+  engine_id: string
+  suggested_model_id: string
+  files: string[]
+  total_bytes: number
+  capabilities?: WorkerModelCapabilityMetadata | null
+  warnings: string[]
+}
+
+export interface ModelProbeLocalResponse {
+  request_id: string
+  candidates: LocalModelCandidate[]
+  error?: WorkerTaskError | null
+}
+
+export interface ImportLocalModelsApiRequest {
+  engine_id: string
+  worker_model_id: string
+  source_paths: string[]
+  copy_into_pool?: boolean
+}
+
+export interface ModelImportLocalResponse {
+  request_id: string
+  model?: WorkerModelSnapshot | null
+  error?: WorkerTaskError | null
+}
+
+export interface StorageGcApiRequest {
+  dry_run?: boolean
+  prune_stale_staging?: boolean
+}
+
+export interface StorageGcResponse {
+  request_id: string
+  reclaimed_bytes: number
+  removed_blob_count: number
+  removed_staging_dirs: number
+  error?: WorkerTaskError | null
+}
+
+export interface WorkerModelDiscoverQuery {
+  task?: string
+  language?: string
+  streaming?: boolean
+  fit?: HardwareFitTier
+  refresh?: boolean
+}
+
+export interface DiscoverModelPackage {
+  package_id: string
+  worker_model_id: string
+  label?: string | null
+  quant?: string | null
+  weight_bytes: number
+  hardware_fit: HardwareFitEstimate
+  files: Array<Record<string, unknown>>
+}
+
+export interface DiscoverModelItem {
+  family: string
+  display_name: string
+  description: string
+  engine_id: string
+  tasks: string[]
+  languages: string[]
+  supports_streaming: boolean
+  builtin_voices: string[]
+  default_voice?: string | null
+  source_repo?: string | null
+  model_source_key: string
+  license_id?: string | null
+  license_class: WorkerModelLicenseClass
+  license_url?: string | null
+  gated: boolean
+  license_accepted: boolean
+  hardware_fit: HardwareFitEstimate
+  packages: DiscoverModelPackage[]
+}
+
+export interface WorkerModelDiscoverResponse {
+  worker_id: string
+  engine_id: string
+  engine_tag?: string | null
+  source_kind: EngineSpecSourceKind
+  source_degraded: boolean
+  degraded_reason?: string | null
+  items: DiscoverModelItem[]
+}
+
+export interface HubFileEntry {
+  path: string
+  size_bytes: number
+  checksum?: FileChecksum | null
+  lfs: boolean
+}
+
+export interface HubResolveApiRequest {
+  hub?: HubKind | null
+  query?: string | null
+  repo_id?: string | null
+  revision?: string | null
+  endpoint_base_url?: string | null
+  include_readme?: boolean
+  delegate_to_worker?: boolean
+  limit?: number
+}
+
+export interface HubResolvedVariant {
+  filename: string
+  size_bytes: number
+  checksum?: FileChecksum | null
+  hardware_fit: HardwareFitEstimate
+}
+
+export interface HubResolvedRepoView {
+  hub: HubKind
+  repo_id: string
+  revision?: string | null
+  model_source_key: string
+  license_id?: string | null
+  license_class: WorkerModelLicenseClass
+  gated: boolean
+  license_accepted: boolean
+  gated_token_configured: boolean
+  tags: string[]
+  downloads?: number | null
+  likes?: number | null
+  files: HubFileEntry[]
+  variants: HubResolvedVariant[]
+  hardware_fit: HardwareFitEstimate
+}
+
+export interface HubResolveApiResponse {
+  hub: HubKind
+  delegated_to_worker: boolean
+  repos: HubResolvedRepoView[]
+}
+
+export interface ModelCardApiRequest {
+  hub?: HubKind | null
+  repo_id: string
+  revision?: string | null
+  engine_family?: string | null
+  endpoint_base_url?: string | null
+  delegate_to_worker?: boolean
+}
+
+export interface ModelCardApiResponse {
+  hub: HubKind
+  repo_id: string
+  revision?: string | null
+  model_source_key: string
+  sanitized_markdown: string
+  blocked_external_images: number
+  stripped_html_tags: number
+  license_id?: string | null
+  license_class: WorkerModelLicenseClass
+  license_url?: string | null
+  gated: boolean
+  license_accepted: boolean
+  gated_token_configured: boolean
+  tasks: string[]
+  languages: string[]
+  supports_streaming: boolean
+  builtin_voices: string[]
+  default_voice?: string | null
+  variants: HubResolvedVariant[]
+  hardware_fit: HardwareFitEstimate
+}
+
+export interface RecordLicenseAcceptanceRequest {
+  model_source_key: string
+  license_id: string
+  accepted_by?: string | null
+}
+
+export interface WorkerModelLicenseAcceptanceRecord {
+  model_source_key: string
+  license_id: string
+  accepted_by: string
+  accepted_at: number
+}
+
+export interface LicenseAcceptanceRequiredDetails {
+  model_source_key: string
+  license_id: string
+  license_class: WorkerModelLicenseClass
+  license_url?: string | null
+  gated: boolean
+  gated_token_configured: boolean
+}
+
+export interface ModelDownloadFile {
+  file_key: string
+  size_bytes: number
+  checksum: FileChecksum
+  candidate_urls: string[]
+  hub_path?: string | null
+}
+
+export interface EnqueueModelDownloadRequest {
+  engine_id: string
+  worker_model_id: string
+  files: ModelDownloadFile[]
+  source_metadata?: WorkerModelSourceMetadata | null
+  model_source_key?: string | null
+  license_id?: string | null
+  license_class?: WorkerModelLicenseClass | null
+  license_url?: string | null
+  gated?: boolean
+  private_repo?: boolean
+  hub?: HubKind | null
+  mirror_preference?: MirrorPreference | null
+  concurrency?: number | null
+  max_download_bytes_per_sec?: number | null
+}
+
+export interface WorkerModelDownloadJobRecord {
+  id: string
+  worker_id: string
+  engine_id: string
+  worker_model_id: string
+  status: WorkerDownloadJobStatus
+  stage?: WorkerDownloadJobStage | null
+  request_spec_json: Record<string, unknown>
+  total_bytes: number
+  downloaded_bytes: number
+  selected_mirror?: string | null
+  retry_count: number
+  error_code?: string | null
+  error_message?: string | null
+  created_at: number
+  updated_at: number
+  finished_at?: number | null
+}

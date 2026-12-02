@@ -28,6 +28,10 @@ export function blockerKindLabel(kind: string, locale: Locale = getLocale()): st
       return m.resource_conflict_kind_api_key({}, options)
     case 'extension_profile':
       return m.resource_conflict_kind_extension({}, options)
+    case 'active_task':
+      return m.resource_conflict_kind_active_task({}, options)
+    case 'model_download_job':
+      return m.resource_conflict_kind_model_download_job({}, options)
     default:
       return kind.trim() || m.resource_conflict_kind_other({}, options)
   }

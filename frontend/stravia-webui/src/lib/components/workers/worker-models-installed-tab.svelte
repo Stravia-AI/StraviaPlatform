@@ -1,0 +1,656 @@
+<script lang="ts">
+import * as m from '#lib/paraglide/messages.js'
+import { resolve } from '$app/paths'
+import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import ArrowUpCircleIcon from '@lucide/svelte/icons/arrow-up-circle'
+import BookOpenIcon from '@lucide/svelte/icons/book-open'
+import FolderInputIcon from '@lucide/svelte/icons/folder-input'
+import HardDriveIcon from '@lucide/svelte/icons/hard-drive'
+import Link2Icon from '@lucide/svelte/icons/link-2'
+import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
+import SearchIcon from '@lucide/svelte/icons/search'
+import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
+import Trash2Icon from '@lucide/svelte/icons/trash-2'
+import { toast } from 'svelte-sonner'
+
+import { admin, isResourceConflictError } from '#lib/admin-client.js'
+import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { formatBytes } from '#lib/format.js'
+import type { Route } from '#lib/types/route.js'
+import type {
+  ModelCheckUpdateResponse,
+  ResourceBlocker,
+  WorkerDetailView,
+  WorkerModelInventoryItem,
+  WorkerModelSourceKind,
+} from '#lib/types/worker.js'
+import { licenseClassPresentation, type ModelCardTarget } from '#lib/worker-models-workspace.js'
+import WorkerModelConfigSheet from './worker-model-config-sheet.svelte'
+import RequestFailure from '#lib/components/request-failure.svelte'
+import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
+import StatusIndicator from '#lib/components/status-indicator.svelte'
+import TechnicalValue from '#lib/components/technical-value.svelte'
+import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
+import { Badge } from '#lib/components/ui/badge/index.js'
+import { Button } from '#lib/components/ui/button/index.js'
+import { Checkbox } from '#lib/components/ui/checkbox/index.js'
+import { Input } from '#lib/components/ui/input/index.js'
+import * as Select from '#lib/components/ui/select/index.js'
+import { Skeleton } from '#lib/components/ui/skeleton/index.js'
+import { Spinner } from '#lib/components/ui/spinner/index.js'
+
+interface Props {
+  worker: WorkerDetailView
+  models: WorkerModelInventoryItem[]
+  isPending: boolean
+  isFetching: boolean
+  isError: boolean
+  error: unknown
+  onRefetch: () => void | Promise<unknown>
+  onOpenImportLocal: () => void
+  onOpenBindRoute: (model: WorkerModelInventoryItem) => void
+  onOpenModelCard: (target: ModelCardTarget) => void
+  onDownloadUpdate: (model: WorkerModelInventoryItem, update: ModelCheckUpdateResponse) => void
+  onGoToDiscover: () => void
+}
+
+let {
+  worker,
+  models,
+  isPending,
+  isFetching,
+  isError,
+  error,
+  onRefetch,
+  onOpenImportLocal,
+  onOpenBindRoute,
+  onOpenModelCard,
+  onDownloadUpdate,
+  onGoToDiscover,
+}: Props = $props()
+
+const queryClient = useQueryClient()
+const isOnline = $derived(worker.connection_state === 'online' && worker.admin_state !== 'revoked')
+
+// Fetch routes so each installed model can show its bound routes & link directly to them
+const routesQuery = createQuery(() => ({
+  queryKey: ['models'],
+  queryFn: admin.models.list,
+}))
+
+const boundRoutesByModelKey = $derived.by(() => {
+  const map: Record<string, Route[]> = {}
+  for (const route of routesQuery.data ?? []) {
+    for (const target of route.targets) {
+      if (target.backend_kind === 'worker' && target.worker_id === worker.id) {
+        const key = `${target.engine_id}::${target.model}`
+        const list = map[key]
+        if (list) {
+          if (!list.some((r) => r.model_id === route.model_id)) list.push(route)
+        } else {
+          map[key] = [route]
+        }
+      }
+    }
+  }
+  return map
+})
+
+let search = $state('')
+let engineFilter = $state('all')
+
+const engineOptions = $derived.by(() => {
+  const seen: Record<string, true> = {}
+  const list: string[] = []
+  for (const item of models) {
+    if (!seen[item.engine_id]) {
+      seen[item.engine_id] = true
+      list.push(item.engine_id)
+    }
+  }
+  return list.sort()
+})
+
+const filteredModels = $derived.by(() => {
+  const q = search.trim().toLowerCase()
+  return models.filter((item) => {
+    if (engineFilter !== 'all' && item.engine_id !== engineFilter) return false
+    if (!q) return true
+    const hay = [
+      item.model_id,
+      item.display_name ?? '',
+      item.engine_id,
+      item.source?.source_repo ?? '',
+      ...(item.capabilities.supported_purposes ?? []),
+      ...(item.capabilities.languages ?? []),
+    ]
+      .join(' ')
+      .toLowerCase()
+    return hay.includes(q)
+  })
+})
+
+const totalDiskBytes = $derived(models.reduce((acc, item) => acc + Math.max(0, item.disk_bytes || 0), 0))
+
+// Config Sheet
+let configModel = $state<WorkerModelInventoryItem | null>(null)
+let configOpen = $state(false)
+
+function openConfig(item: WorkerModelInventoryItem): void {
+  configModel = item
+  configOpen = true
+}
+
+// Check Update per model
+let checkingUpdateKey = $state<string | null>(null)
+let updateResultByKey = $state<Record<string, ModelCheckUpdateResponse>>({})
+
+async function handleCheckUpdate(item: WorkerModelInventoryItem): Promise<void> {
+  const key = `${item.engine_id}::${item.model_id}`
+  if (checkingUpdateKey) return
+  checkingUpdateKey = key
+  try {
+    const res = await admin.workers.models.checkUpdate(worker.id, item.engine_id, item.model_id)
+    updateResultByKey = { ...updateResultByKey, [key]: res }
+    if (res.has_update) {
+      toast.info(m.workers_models_update_found_toast({ name: item.display_name || item.model_id }))
+    } else {
+      toast.success(m.workers_models_up_to_date_toast({ name: item.display_name || item.model_id }))
+    }
+  } catch (err) {
+    toast.error(localizeBackendErrorMessage(err))
+  } finally {
+    checkingUpdateKey = null
+  }
+}
+
+// Uninstall + 409 ResourceConflictDialog
+let deleteTarget = $state<WorkerModelInventoryItem | null>(null)
+let deleteConfirmOpen = $state(false)
+let deleteRunGc = $state(true)
+let deleting = $state(false)
+
+let conflictOpen = $state(false)
+let conflictTarget = $state<WorkerModelInventoryItem | null>(null)
+let conflictBlockers = $state<ResourceBlocker[]>([])
+let conflictRetrying = $state(false)
+
+function askDelete(item: WorkerModelInventoryItem): void {
+  deleteTarget = item
+  deleteRunGc = true
+  deleteConfirmOpen = true
+}
+
+async function executeDelete(item: WorkerModelInventoryItem, fromConflict = false): Promise<void> {
+  if (deleting || conflictRetrying) return
+  if (fromConflict) conflictRetrying = true
+  else deleting = true
+
+  try {
+    await admin.workers.models.delete(worker.id, item.engine_id, item.model_id, {
+      run_gc: deleteRunGc,
+    })
+    toast.success(m.workers_models_delete_success({ name: item.display_name || item.model_id }))
+    deleteConfirmOpen = false
+    conflictOpen = false
+    deleteTarget = null
+    conflictTarget = null
+    conflictBlockers = []
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] }),
+      queryClient.invalidateQueries({ queryKey: ['worker', worker.id] }),
+    ])
+  } catch (err) {
+    if (isResourceConflictError(err)) {
+      deleteConfirmOpen = false
+      conflictTarget = item
+      conflictBlockers = err.blockers
+      conflictOpen = true
+    } else {
+      toast.error(localizeBackendErrorMessage(err))
+    }
+  } finally {
+    deleting = false
+    conflictRetrying = false
+  }
+}
+
+// Storage GC dialog (preview dry-run + execute)
+let gcDialogOpen = $state(false)
+let gcLoading = $state(false)
+let gcRunning = $state(false)
+let gcPreview = $state<{
+  reclaimed_bytes: number
+  removed_blob_count: number
+  removed_staging_dirs: number
+} | null>(null)
+let gcError = $state('')
+
+async function openGcDialog(): Promise<void> {
+  gcDialogOpen = true
+  gcPreview = null
+  gcError = ''
+  gcLoading = true
+  try {
+    const res = await admin.workers.storageGc(worker.id, { dry_run: true, prune_stale_staging: true })
+    if (res.error) {
+      gcError = res.error.message
+    } else {
+      gcPreview = res
+    }
+  } catch (err) {
+    gcError = localizeBackendErrorMessage(err)
+  } finally {
+    gcLoading = false
+  }
+}
+
+async function runStorageGc(): Promise<void> {
+  if (gcRunning) return
+  gcRunning = true
+  gcError = ''
+  try {
+    const res = await admin.workers.storageGc(worker.id, { dry_run: false, prune_stale_staging: true })
+    if (res.error) {
+      gcError = res.error.message
+      return
+    }
+    toast.success(
+      m.workers_models_gc_success({
+        bytes: formatBytes(res.reclaimed_bytes),
+        blobs: res.removed_blob_count + res.removed_staging_dirs,
+      }),
+    )
+    gcDialogOpen = false
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] }),
+      queryClient.invalidateQueries({ queryKey: ['worker', worker.id] }),
+    ])
+  } catch (err) {
+    gcError = localizeBackendErrorMessage(err)
+  } finally {
+    gcRunning = false
+  }
+}
+
+function purposeBadgeLabel(purpose: string): string {
+  switch (purpose) {
+    case 'audio_transcription':
+    case 'audio_translation':
+      return 'STT'
+    case 'audio_speech':
+      return 'TTS'
+    case 'audio_vad':
+      return 'VAD'
+    case 'audio_wake':
+      return 'Wake'
+    default:
+      return purpose
+  }
+}
+
+function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string {
+  switch (sourceKind) {
+    case 'engine_spec':
+      return m.workers_models_source_curated()
+    case 'hf':
+      return 'Hugging Face'
+    case 'modelscope':
+      return 'ModelScope'
+    case 'local':
+      return m.workers_models_source_local()
+    default:
+      return m.workers_models_source_hub()
+  }
+}
+</script>
+
+<div class="flex flex-col gap-4" data-slot="worker-models-installed-tab">
+  <!-- Toolbar -->
+  <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+    <div class="flex flex-1 flex-wrap items-center gap-2">
+      <div class="relative min-w-48 flex-1 sm:max-w-72">
+        <SearchIcon class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+        <Input
+          class="pl-8 text-xs"
+          placeholder={m.workers_models_installed_search_placeholder()}
+          bind:value={search} />
+      </div>
+
+      {#if engineOptions.length > 1}
+        <Select.Root
+          type="single"
+          value={engineFilter}
+          onValueChange={(val: string) => {
+            engineFilter = val
+          }}>
+          <Select.Trigger class="w-40 text-xs" aria-label={m.workers_models_col_engine()}>
+            {engineFilter === 'all' ? m.workers_models_all_engines() : engineFilter}
+          </Select.Trigger>
+          <Select.Content>
+            <Select.Item value="all">{m.workers_models_all_engines()}</Select.Item>
+            {#each engineOptions as eng (eng)}
+              <Select.Item value={eng}>{eng}</Select.Item>
+            {/each}
+          </Select.Content>
+        </Select.Root>
+      {/if}
+    </div>
+
+    <div class="flex flex-wrap items-center gap-2">
+      <Button type="button" variant="outline" size="sm" disabled={!isOnline} onclick={onOpenImportLocal}>
+        <FolderInputIcon data-icon="inline-start" />{m.workers_models_import_local_action()}
+      </Button>
+      <Button type="button" variant="outline" size="sm" disabled={!isOnline} onclick={() => void openGcDialog()}>
+        <HardDriveIcon data-icon="inline-start" />{m.workers_models_gc_action()}
+      </Button>
+      <Button type="button" variant="outline" size="sm" disabled={isFetching} onclick={() => void onRefetch()}>
+        {#if isFetching}
+          <Spinner data-icon="inline-start" />
+        {:else}
+          <RefreshCwIcon data-icon="inline-start" />
+        {/if}
+        {m.common_refresh()}
+      </Button>
+    </div>
+  </div>
+
+  <!-- Summary line -->
+  {#if !isPending && !isError && models.length > 0}
+    <p class="font-technical text-xs text-muted-foreground tabular-nums">
+      {m.workers_models_installed_disk_summary({
+        count: models.length,
+        bytes: formatBytes(totalDiskBytes),
+      })}
+    </p>
+  {/if}
+
+  <!-- Content -->
+  {#if isPending}
+    <div class="flex flex-col gap-3 border-y py-4">
+      <Skeleton class="h-14 w-full" />
+      <Skeleton class="h-14 w-full" />
+    </div>
+  {:else if isError}
+    <RequestFailure
+      title={m.workers_models_load_failed()}
+      message={localizeBackendErrorMessage(error)}
+      retry={onRefetch}
+      retrying={isFetching} />
+  {:else if models.length === 0}
+    <div class="flex flex-col items-start gap-3 border-y py-8">
+      <p class="text-sm font-medium text-foreground">{m.workers_models_empty_title()}</p>
+      <p class="text-xs text-muted-foreground">{m.workers_models_empty_desc()}</p>
+      <div class="flex flex-wrap items-center gap-2">
+        <Button type="button" size="sm" onclick={onGoToDiscover}>{m.workers_models_go_discover_action()}</Button>
+        <Button type="button" variant="outline" size="sm" disabled={!isOnline} onclick={onOpenImportLocal}>
+          <FolderInputIcon data-icon="inline-start" />{m.workers_models_import_local_action()}
+        </Button>
+      </div>
+    </div>
+  {:else if filteredModels.length === 0}
+    <div class="border-y py-8 text-sm text-muted-foreground">
+      {m.workers_models_filter_empty()}
+    </div>
+  {:else}
+    <div class="divide-y divide-border border-y">
+      {#each filteredModels as item (`${item.engine_id}::${item.model_id}`)}
+        {@const key = `${item.engine_id}::${item.model_id}`}
+        {@const boundRoutes = boundRoutesByModelKey[key] ?? []}
+        {@const updateInfo = updateResultByKey[key]}
+        {@const sourceRepo = item.source?.source_repo ?? null}
+        {@const sourceRev = item.source?.source_revision ?? null}
+        {@const licId = item.license_badge?.license_id ?? item.source?.license_id ?? null}
+        {@const licClass = item.license_badge?.license_class ?? item.source?.license_class ?? null}
+        {@const licMeta = licClass ? licenseClassPresentation(licClass) : null}
+        {@const policyDisabled = item.selection_policy === 'force_disabled'}
+
+        <article class="flex flex-col gap-3 py-4" data-installed-model-id={item.model_id}>
+          <div class="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+            <div class="min-w-0 flex-1 space-y-1.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <h3 class="text-sm font-semibold text-foreground">
+                  {item.display_name?.trim() || item.model_id}
+                </h3>
+                <Badge variant="outline" class="font-technical text-[11px]">{item.engine_id}</Badge>
+                {#if item.source?.source_kind}
+                  <Badge variant="secondary" class="text-[11px]">{sourceKindLabel(item.source.source_kind)}</Badge>
+                {/if}
+                <StatusIndicator
+                  compact
+                  tone={policyDisabled ? 'warning' : 'healthy'}
+                  label={policyDisabled
+                    ? m.workers_models_policy_force_disabled()
+                    : m.workers_models_policy_auto()} />
+                {#if licId}
+                  <Badge variant={licMeta?.tone === 'warning' ? 'outline' : 'secondary'} class="font-technical text-[11px]">
+                    {licId}
+                  </Badge>
+                {/if}
+              </div>
+
+              <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                <TechnicalValue value={item.model_id} copyable />
+                <span class="font-technical tabular-nums">{formatBytes(item.disk_bytes)}</span>
+                {#if sourceRepo}
+                  <span class="font-technical truncate">{sourceRepo}{sourceRev ? `@${sourceRev}` : ''}</span>
+                {/if}
+              </div>
+
+              <!-- Capabilities + bound routes row -->
+              <div class="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
+                {#each item.capabilities.supported_purposes as purpose (purpose)}
+                  <Badge variant="outline" class="font-technical text-[11px]">{purposeBadgeLabel(purpose)}</Badge>
+                {/each}
+                {#if item.capabilities.supports_streaming}
+                  <Badge variant="secondary" class="text-[11px]">{m.workers_discover_streaming_badge()}</Badge>
+                {/if}
+                {#if item.capabilities.languages.length > 0}
+                  <span class="font-technical text-muted-foreground">
+                    {item.capabilities.languages.slice(0, 6).join(', ')}{item.capabilities.languages.length > 6
+                      ? ` +${item.capabilities.languages.length - 6}`
+                      : ''}
+                  </span>
+                {/if}
+                {#if item.capabilities.builtin_voices.length > 0}
+                  <span class="font-technical text-muted-foreground">
+                    · {m.workers_models_voices_count({ count: item.capabilities.builtin_voices.length })}
+                  </span>
+                {/if}
+              </div>
+
+              {#if boundRoutes.length > 0}
+                <div class="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
+                  <span class="text-muted-foreground">{m.workers_models_bound_routes_label()}</span>
+                  {#each boundRoutes as route (route.model_id)}
+                    <a
+                      href={resolve('/models/[id]', { id: route.model_id })}
+                      class="inline-flex items-center rounded-sm border border-border px-1.5 py-0.5 font-technical text-[11px] text-primary hover:bg-muted/50">
+                      {route.model_id}
+                    </a>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+
+            <!-- Action cluster -->
+            <div class="flex flex-wrap items-center gap-1.5">
+              <Button type="button" variant="outline" size="xs" onclick={() => openConfig(item)}>
+                <SlidersHorizontalIcon data-icon="inline-start" />{m.workers_models_action_config()}
+              </Button>
+              <Button type="button" variant="outline" size="xs" onclick={() => onOpenBindRoute(item)}>
+                <Link2Icon data-icon="inline-start" />{m.workers_models_action_bind()}
+              </Button>
+              {#if sourceRepo}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onclick={() =>
+                    onOpenModelCard({
+                      hub: item.source?.source_kind === 'modelscope' ? 'modelscope' : 'huggingface',
+                      repo_id: sourceRepo,
+                      revision: sourceRev,
+                      engine_family: item.engine_id,
+                      display_name: item.display_name || item.model_id,
+                    })}>
+                  <BookOpenIcon data-icon="inline-start" />{m.workers_models_action_card()}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={checkingUpdateKey === key}
+                  onclick={() => void handleCheckUpdate(item)}>
+                  {#if checkingUpdateKey === key}
+                    <Spinner data-icon="inline-start" />
+                  {:else}
+                    <ArrowUpCircleIcon data-icon="inline-start" />
+                  {/if}
+                  {m.workers_models_action_check_update()}
+                </Button>
+              {/if}
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                class="text-destructive hover:text-destructive"
+                disabled={!isOnline || deleting}
+                onclick={() => askDelete(item)}>
+                <Trash2Icon data-icon="inline-start" />{m.workers_models_action_uninstall()}
+              </Button>
+            </div>
+          </div>
+
+          <!-- Inline Check-Update result strip -->
+          {#if updateInfo}
+            <div
+              class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs">
+              {#if updateInfo.has_update}
+                <div class="flex flex-wrap items-center gap-2">
+                  <StatusIndicator compact tone="warning" label={m.workers_models_update_available_badge()} />
+                  <span class="font-technical text-muted-foreground tabular-nums">
+                    {updateInfo.current_revision || '—'} → {updateInfo.remote_revision || 'latest'}
+                    {#if updateInfo.net_download_bytes > 0}
+                      · {formatBytes(updateInfo.net_download_bytes)}
+                    {/if}
+                  </span>
+                </div>
+                <Button
+                  type="button"
+                  size="xs"
+                  disabled={!isOnline}
+                  onclick={() => onDownloadUpdate(item, updateInfo)}>
+                  {m.workers_models_download_update_action()}
+                </Button>
+              {:else}
+                <div class="flex flex-wrap items-center gap-2">
+                  <StatusIndicator compact tone="healthy" label={m.workers_models_up_to_date_badge()} />
+                  {#if updateInfo.remote_revision}
+                    <span class="font-technical text-muted-foreground">{updateInfo.remote_revision}</span>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/if}
+        </article>
+      {/each}
+    </div>
+  {/if}
+</div>
+
+<!-- Per-model Configuration Sheet (display_name, auto|force_disabled, TTS defaults_json) -->
+<WorkerModelConfigSheet bind:open={configOpen} {worker} model={configModel} />
+
+<!-- Uninstall Model Confirmation AlertDialog -->
+<AlertDialog.Root
+  open={deleteConfirmOpen}
+  onOpenChange={(nextOpen: boolean) => {
+    if (!deleting) deleteConfirmOpen = nextOpen
+  }}>
+  <AlertDialog.Content>
+    <AlertDialog.Header>
+      <AlertDialog.Title>
+        {m.workers_models_delete_confirm_title({ name: deleteTarget?.display_name || deleteTarget?.model_id || '' })}
+      </AlertDialog.Title>
+      <AlertDialog.Description>
+        {m.workers_models_delete_confirm_desc()}
+      </AlertDialog.Description>
+    </AlertDialog.Header>
+
+    <label class="flex cursor-pointer items-center gap-2 py-1 text-xs text-foreground">
+      <Checkbox bind:checked={deleteRunGc} disabled={deleting} />
+      <span>{m.workers_models_delete_run_gc_option()}</span>
+    </label>
+
+    <AlertDialog.Footer>
+      <AlertDialog.Cancel disabled={deleting}>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Action
+        variant="destructive"
+        disabled={deleting || !deleteTarget}
+        onclick={() => deleteTarget && void executeDelete(deleteTarget)}>
+        {#if deleting}<Spinner data-icon="inline-start" />{/if}
+        {m.workers_models_action_uninstall()}
+      </AlertDialog.Action>
+    </AlertDialog.Footer>
+  </AlertDialog.Content>
+</AlertDialog.Root>
+
+<!-- Shared ResourceConflictDialog on 409 resource_in_use -->
+<ResourceConflictDialog
+  bind:open={conflictOpen}
+  title={m.workers_models_delete_conflict_title({
+    name: conflictTarget?.display_name || conflictTarget?.model_id || '',
+  })}
+  description={m.workers_models_delete_conflict_desc()}
+  blockers={conflictBlockers}
+  retrying={conflictRetrying}
+  onRetry={conflictTarget ? () => executeDelete(conflictTarget!, true) : undefined} />
+
+<!-- Storage GC Preview & Run Dialog -->
+<AlertDialog.Root
+  open={gcDialogOpen}
+  onOpenChange={(nextOpen: boolean) => {
+    if (!gcRunning) gcDialogOpen = nextOpen
+  }}>
+  <AlertDialog.Content>
+    <AlertDialog.Header>
+      <AlertDialog.Title>{m.workers_models_gc_dialog_title()}</AlertDialog.Title>
+      <AlertDialog.Description>{m.workers_models_gc_dialog_desc()}</AlertDialog.Description>
+    </AlertDialog.Header>
+
+    {#if gcLoading}
+      <div class="flex items-center gap-2 py-3 text-xs text-muted-foreground">
+        <Spinner />
+        <span>{m.workers_models_gc_scanning()}</span>
+      </div>
+    {:else if gcError}
+      <p class="py-2 text-sm text-destructive" role="alert">{gcError}</p>
+    {:else if gcPreview}
+      <dl class="grid grid-cols-2 gap-3 rounded-lg border border-border bg-card p-3 text-xs">
+        <div>
+          <dt class="text-muted-foreground">{m.workers_models_gc_reclaimable()}</dt>
+          <dd class="mt-0.5 font-technical text-sm font-semibold text-foreground tabular-nums">
+            {formatBytes(gcPreview.reclaimed_bytes)}
+          </dd>
+        </div>
+        <div>
+          <dt class="text-muted-foreground">{m.workers_models_gc_unreferenced_blobs()}</dt>
+          <dd class="mt-0.5 font-technical text-sm font-semibold text-foreground tabular-nums">
+            {gcPreview.removed_blob_count + gcPreview.removed_staging_dirs}
+          </dd>
+        </div>
+      </dl>
+    {/if}
+
+    <AlertDialog.Footer>
+      <AlertDialog.Cancel disabled={gcRunning}>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Action
+        disabled={gcLoading || gcRunning || Boolean(gcError)}
+        onclick={() => void runStorageGc()}>
+        {#if gcRunning}<Spinner data-icon="inline-start" />{/if}
+        {m.workers_models_gc_confirm_action()}
+      </AlertDialog.Action>
+    </AlertDialog.Footer>
+  </AlertDialog.Content>
+</AlertDialog.Root>

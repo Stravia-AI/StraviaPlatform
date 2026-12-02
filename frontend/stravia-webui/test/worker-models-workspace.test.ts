@@ -1,0 +1,471 @@
+import { describe, expect, test } from 'bun:test'
+import {
+  decodeAdmin,
+  isLicenseAcceptanceRequiredError,
+  LicenseAcceptanceRequiredError,
+} from '../src/lib/auth'
+import type {
+  ComponentJobEventPayload,
+  DiscoverModelItem,
+  DiscoverModelPackage,
+  HubResolvedRepoView,
+  ModelCheckUpdateResponse,
+  ModelDownloadEventPayload,
+  WorkerModelDownloadJobRecord,
+  WorkerModelInventoryItem,
+} from '../src/lib/types/worker'
+import {
+  buildFilesFromDiscoverPackage,
+  buildFilesFromHubSelection,
+  buildFilesFromUpdateCheck,
+  buildHubWorkerModelId,
+  componentProgressPercent,
+  DEFAULT_DISCOVER_FIT_FILTER,
+  downloadProgressPercent,
+  hardwareFitPresentation,
+  isValidSelectionPolicy,
+  matchesDiscoverFitFilter,
+  parseTtsDefaults,
+  patchComponentJobsFromSse,
+  patchDownloadJobsFromSse,
+  requiresLicenseAcceptance,
+  serializeTtsDefaults,
+  VALID_SELECTION_POLICIES,
+  validateVoiceAliasRows,
+  type LiveComponentJobState,
+  type LiveDownloadJob,
+} from '../src/lib/worker-models-workspace'
+
+describe('LicenseAcceptanceRequiredError (HTTP 412)', () => {
+  test('decodeAdmin throws typed LicenseAcceptanceRequiredError with full params', async () => {
+    const response = new Response(
+      JSON.stringify({
+        code: 'license_acceptance_required',
+        error: 'License acceptance required before downloading this model',
+        params: {
+          model_source_key: 'huggingface:org/restricted-tts@main',
+          license_id: 'cc-by-nc-4.0',
+          license_class: 'non_commercial',
+          license_url: 'https://huggingface.co/org/restricted-tts',
+          gated: true,
+          gated_token_configured: false,
+        },
+      }),
+      { status: 412, headers: { 'Content-Type': 'application/json' } },
+    )
+
+    let caught: unknown
+    try {
+      await decodeAdmin(response)
+    } catch (error) {
+      caught = error
+    }
+
+    expect(caught).toBeInstanceOf(LicenseAcceptanceRequiredError)
+    expect(isLicenseAcceptanceRequiredError(caught)).toBe(true)
+    if (isLicenseAcceptanceRequiredError(caught)) {
+      expect(caught.status).toBe(412)
+      expect(caught.code).toBe('license_acceptance_required')
+      expect(caught.modelSourceKey).toBe('huggingface:org/restricted-tts@main')
+      expect(caught.licenseId).toBe('cc-by-nc-4.0')
+      expect(caught.licenseClass).toBe('non_commercial')
+      expect(caught.licenseUrl).toBe('https://huggingface.co/org/restricted-tts')
+      expect(caught.gated).toBe(true)
+      expect(caught.gatedTokenConfigured).toBe(false)
+    }
+  })
+
+  test('requiresLicenseAcceptance enforces commercial-allowed non-gated bypass and gates all others', () => {
+    expect(requiresLicenseAcceptance({ license_class: 'commercial_allowed', gated: false })).toBe(false)
+    expect(requiresLicenseAcceptance({ license_class: 'commercial_allowed', gated: true })).toBe(true)
+    expect(requiresLicenseAcceptance({ license_class: 'conditional', gated: false })).toBe(true)
+    expect(requiresLicenseAcceptance({ license_class: 'non_commercial', gated: false })).toBe(true)
+    expect(requiresLicenseAcceptance({ license_class: 'unclear', gated: false })).toBe(true)
+    expect(requiresLicenseAcceptance({ license_class: 'unknown', gated: false })).toBe(true)
+    expect(requiresLicenseAcceptance({ license_class: null, gated: false })).toBe(true)
+    expect(
+      requiresLicenseAcceptance({
+        license_class: 'non_commercial',
+        gated: true,
+        license_accepted: true,
+      }),
+    ).toBe(false)
+  })
+})
+
+describe('selection_policy contract (strictly auto | force_disabled)', () => {
+  test('allows only auto and force_disabled and rejects force_enabled', () => {
+    expect(VALID_SELECTION_POLICIES).toEqual(['auto', 'force_disabled'])
+    expect(isValidSelectionPolicy('auto')).toBe(true)
+    expect(isValidSelectionPolicy('force_disabled')).toBe(true)
+    expect(isValidSelectionPolicy('force_enabled')).toBe(false)
+    expect(isValidSelectionPolicy('')).toBe(false)
+  })
+})
+
+describe('hardware fit tiers & discover filtering', () => {
+  test('defaults to suitable filter and filters 4 tiers accurately', () => {
+    expect(DEFAULT_DISCOVER_FIT_FILTER).toBe('suitable')
+
+    expect(matchesDiscoverFitFilter('recommended', 'suitable')).toBe(true)
+    expect(matchesDiscoverFitFilter('compatible', 'suitable')).toBe(true)
+    expect(matchesDiscoverFitFilter('insufficient_memory', 'suitable')).toBe(false)
+    expect(matchesDiscoverFitFilter('engine_unavailable', 'suitable')).toBe(false)
+
+    expect(matchesDiscoverFitFilter('recommended', 'recommended')).toBe(true)
+    expect(matchesDiscoverFitFilter('compatible', 'recommended')).toBe(false)
+
+    expect(matchesDiscoverFitFilter('engine_unavailable', 'all')).toBe(true)
+    expect(matchesDiscoverFitFilter('insufficient_memory', 'all')).toBe(true)
+  })
+
+  test('flags insufficient_memory for soft confirm and engine_unavailable for engine install', () => {
+    expect(hardwareFitPresentation('recommended', 'en-US')).toMatchObject({
+      tier: 'recommended',
+      tone: 'healthy',
+      requiresSoftConfirm: false,
+      requiresEngineInstall: false,
+    })
+    expect(hardwareFitPresentation('compatible', 'en-US')).toMatchObject({
+      tier: 'compatible',
+      requiresSoftConfirm: false,
+      requiresEngineInstall: false,
+    })
+    expect(hardwareFitPresentation('insufficient_memory', 'en-US')).toMatchObject({
+      tier: 'insufficient_memory',
+      tone: 'warning',
+      requiresSoftConfirm: true,
+      requiresEngineInstall: false,
+    })
+    expect(hardwareFitPresentation('engine_unavailable', 'en-US')).toMatchObject({
+      tier: 'engine_unavailable',
+      tone: 'neutral',
+      requiresSoftConfirm: false,
+      requiresEngineInstall: true,
+    })
+  })
+})
+
+describe('TTS defaults_json editor serialization', () => {
+  test('round-trips default_voice, voice_aliases, and fallback while preserving unrelated keys', () => {
+    const initial = {
+      default_voice: 'af_heart',
+      voice_aliases: { alloy: 'af_heart', nova: 'bf_emma' },
+      fallback_unknown_voice_to_default: true,
+      sample_rate_hz: 24000,
+    }
+
+    const parsed = parseTtsDefaults(initial)
+    expect(parsed.defaultVoice).toBe('af_heart')
+    expect(parsed.voiceAliases).toEqual([
+      { alias: 'alloy', target: 'af_heart' },
+      { alias: 'nova', target: 'bf_emma' },
+    ])
+    expect(parsed.fallbackUnknownVoiceToDefault).toBe(true)
+
+    const serialized = serializeTtsDefaults(
+      {
+        defaultVoice: 'bf_emma',
+        voiceAliases: [{ alias: 'shimmer', target: 'bf_emma' }],
+        fallbackUnknownVoiceToDefault: false,
+      },
+      initial,
+    )
+
+    expect(serialized).toEqual({
+      default_voice: 'bf_emma',
+      voice_aliases: { shimmer: 'bf_emma' },
+      fallback_unknown_voice_to_default: false,
+      sample_rate_hz: 24000,
+    })
+  })
+
+  test('detects duplicate and incomplete voice alias rows', () => {
+    const res = validateVoiceAliasRows([
+      { alias: 'alloy', target: 'af_heart' },
+      { alias: 'alloy', target: 'bf_emma' },
+      { alias: 'echo', target: '' },
+      { alias: '', target: '' },
+    ])
+    expect(res.valid).toBe(false)
+    expect(res.duplicateAliases).toEqual(['alloy'])
+    expect(res.incompleteCount).toBe(1)
+  })
+})
+
+describe('SSE download & component job patching', () => {
+  const baseJob: WorkerModelDownloadJobRecord = {
+    id: 'dl_01',
+    worker_id: 'wrk_01',
+    engine_id: 'audio.cpp',
+    worker_model_id: 'kokoro-82m',
+    status: 'queued',
+    stage: null,
+    request_spec_json: {},
+    downloaded_bytes: 0,
+    total_bytes: 1_000_000,
+    selected_mirror: null,
+    retry_count: 0,
+    error_code: null,
+    error_message: null,
+    created_at: 1733011000000,
+    updated_at: 1733011000000,
+    finished_at: null,
+  }
+
+  test('patches live download progress and detects completion', () => {
+    const progressEvent: ModelDownloadEventPayload = {
+      worker_id: 'wrk_01',
+      job_id: 'dl_01',
+      progress: {
+        job_id: 'dl_01',
+        stage: 'downloading',
+        downloaded_bytes: 450_000,
+        total_bytes: 1_000_000,
+        bytes_per_sec: 125_000,
+        current_file: 'kokoro-v1.0.gguf',
+        completed_files: 0,
+        total_files: 1,
+      },
+      timestamp_ms: 1733011200000,
+    }
+
+    const step1 = patchDownloadJobsFromSse([baseJob] as LiveDownloadJob[], progressEvent)
+    expect(step1.needsRefetch).toBe(false)
+    expect(step1.completedModel).toBeNull()
+    expect(step1.jobs[0]).toMatchObject({
+      status: 'running',
+      stage: 'downloading',
+      downloaded_bytes: 450_000,
+      bytes_per_sec: 125_000,
+      current_file: 'kokoro-v1.0.gguf',
+    })
+    expect(downloadProgressPercent(450_000, 1_000_000)).toBe(45)
+
+    const completedEvent: ModelDownloadEventPayload = {
+      worker_id: 'wrk_01',
+      job_id: 'dl_01',
+      finished: {
+        job_id: 'dl_01',
+        outcome: {
+          status: 'completed',
+          model: {
+            engine_id: 'audio.cpp',
+            model_id: 'kokoro-82m',
+            install_state: 'ready',
+            capabilities: {
+              supported_purposes: ['audio_speech'],
+              supports_streaming: true,
+              supports_timestamps: false,
+              supports_word_timestamps: false,
+              supports_diarization: false,
+              supports_instructions: false,
+              supports_speed: true,
+              supports_logprobs: false,
+              languages: ['en'],
+              builtin_voices: ['af_heart'],
+            },
+            disk_bytes: 1_000_000,
+          },
+        },
+      },
+      timestamp_ms: 1733011260000,
+    }
+
+    const step2 = patchDownloadJobsFromSse(step1.jobs, completedEvent)
+    expect(step2.completedModel).toBe('kokoro-82m')
+    expect(step2.needsRefetch).toBe(true)
+    expect(step2.jobs[0]).toMatchObject({
+      status: 'completed',
+      downloaded_bytes: 1_000_000,
+      bytes_per_sec: null,
+    })
+  })
+
+  test('flags refetch when download SSE event refers to an unknown job_id', () => {
+    const unknownEvent: ModelDownloadEventPayload = {
+      worker_id: 'wrk_01',
+      job_id: 'dl_unknown',
+      progress: {
+        job_id: 'dl_unknown',
+        stage: 'downloading',
+        downloaded_bytes: 100,
+        total_bytes: 1000,
+      },
+      timestamp_ms: 1733011200000,
+    }
+    const res = patchDownloadJobsFromSse([baseJob], unknownEvent)
+    expect(res.needsRefetch).toBe(true)
+  })
+
+  test('patches component_job SSE progress and reports terminal finishedOutcome', () => {
+    const progressEvt: ComponentJobEventPayload = {
+      worker_id: 'wrk_01',
+      job_id: 'cj_01',
+      component_id: 'engine-audio',
+      progress: {
+        job_id: 'cj_01',
+        component_id: 'engine-audio',
+        stage: 'downloading',
+        downloaded_bytes: 50_000_000,
+        total_bytes: 100_000_000,
+        message: 'Fetching engine-audio CUDA package',
+      },
+      timestamp_ms: 1733011200000,
+    }
+
+    const emptyComponentMap: Record<string, LiveComponentJobState> = {}
+    const s1 = patchComponentJobsFromSse(emptyComponentMap, progressEvt)
+    expect(s1.finishedOutcome).toBeUndefined()
+    expect(s1.jobs['engine-audio']).toMatchObject({
+      status: 'running',
+      stage: 'downloading',
+      downloaded_bytes: 50_000_000,
+      total_bytes: 100_000_000,
+    })
+    expect(componentProgressPercent(50_000_000, 100_000_000)).toBe(50)
+
+    const doneEvt: ComponentJobEventPayload = {
+      worker_id: 'wrk_01',
+      job_id: 'cj_01',
+      component_id: 'engine-audio',
+      finished: {
+        job_id: 'cj_01',
+        component_id: 'engine-audio',
+        outcome: {
+          status: 'installed',
+          component: {
+            component_id: 'engine-audio',
+            version: '0.4.2',
+            variant: 'cuda',
+            active: true,
+          },
+        },
+      },
+      timestamp_ms: 1733011260000,
+    }
+
+    const s2 = patchComponentJobsFromSse(s1.jobs, doneEvt)
+    expect(s2.finishedOutcome).toEqual({
+      status: 'installed',
+      component: {
+        component_id: 'engine-audio',
+        version: '0.4.2',
+        variant: 'cuda',
+        active: true,
+      },
+    })
+    expect(s2.jobs['engine-audio']?.status).toBe('installed')
+  })
+})
+
+describe('download file payload builders', () => {
+  test('builds verified file entries for discover package, hub selection, and update check', () => {
+    expect(buildHubWorkerModelId('huggingface', 'hexgrad/Kokoro-82M', ['kokoro-q8.gguf'])).toBe(
+      'hf/hexgrad/Kokoro-82M@kokoro-q8',
+    )
+    expect(buildHubWorkerModelId('modelscope', 'org/repo', ['a.gguf', 'b.json'])).toBe(
+      'ms/org/repo@a-2f',
+    )
+
+    const fit = {
+      tier: 'recommended' as const,
+      estimated_vram_bytes: 200_000_000,
+      available_memory_bytes: 8_000_000_000,
+      active_backend: 'cuda',
+      reason: 'Fits in VRAM',
+    }
+
+    const discoverItem = {
+      family: 'kokoro',
+      display_name: 'Kokoro 82M',
+      description: 'Fast neural TTS',
+      engine_id: 'audio.cpp',
+      tasks: ['tts'],
+      languages: ['en'],
+      supports_streaming: true,
+      builtin_voices: ['af_heart'],
+      source_repo: 'hexgrad/Kokoro-82M',
+      model_source_key: 'huggingface:hexgrad/Kokoro-82M@main',
+      license_id: 'apache-2.0',
+      license_class: 'commercial_allowed',
+      gated: false,
+      license_accepted: true,
+      hardware_fit: fit,
+      packages: [],
+    } as DiscoverModelItem
+
+    const pkg: DiscoverModelPackage = {
+      package_id: 'q8',
+      worker_model_id: 'kokoro-82m-q8',
+      label: 'Q8_0',
+      quant: 'Q8_0',
+      weight_bytes: 120_000_000,
+      hardware_fit: fit,
+      files: [
+        {
+          file_key: 'kokoro-q8.gguf',
+          size_bytes: 120_000_000,
+          checksum: { kind: 'sha256', sha256: 'abcd' },
+        },
+      ],
+    }
+
+    const pkgFiles = buildFilesFromDiscoverPackage(discoverItem, pkg)
+    expect(pkgFiles).toEqual([
+      {
+        file_key: 'kokoro-q8.gguf',
+        size_bytes: 120_000_000,
+        checksum: { kind: 'sha256', sha256: 'abcd' },
+        candidate_urls: ['https://huggingface.co/hexgrad/Kokoro-82M/resolve/main/kokoro-q8.gguf'],
+        hub_path: 'kokoro-q8.gguf',
+      },
+    ])
+
+    const resolved: HubResolvedRepoView = {
+      hub: 'huggingface',
+      repo_id: 'hexgrad/Kokoro-82M',
+      revision: 'abc123',
+      model_source_key: 'huggingface:hexgrad/Kokoro-82M@abc123',
+      gated: false,
+      license_accepted: true,
+      gated_token_configured: false,
+      license_id: 'apache-2.0',
+      license_class: 'commercial_allowed',
+      tags: ['tts'],
+      files: [
+        { path: 'kokoro-q8.gguf', size_bytes: 120_000_000, checksum: null, lfs: true },
+        { path: 'kokoro-f16.gguf', size_bytes: 240_000_000, checksum: null, lfs: true },
+      ],
+      variants: [
+        { filename: 'kokoro-q8.gguf', size_bytes: 120_000_000, checksum: null, hardware_fit: fit },
+        { filename: 'kokoro-f16.gguf', size_bytes: 240_000_000, checksum: null, hardware_fit: fit },
+      ],
+      hardware_fit: fit,
+    }
+
+    const hubFiles = buildFilesFromHubSelection(resolved, ['kokoro-f16.gguf'])
+    expect(hubFiles).toHaveLength(1)
+    expect(hubFiles[0]?.file_key).toBe('kokoro-f16.gguf')
+
+    const installed = {
+      engine_id: 'audio.cpp',
+      model_id: 'kokoro-82m',
+      source: {
+        source_kind: 'hf',
+        source_repo: 'hexgrad/Kokoro-82M',
+        source_revision: 'old',
+        gated: false,
+      },
+    } as WorkerModelInventoryItem
+
+    const updateResp: ModelCheckUpdateResponse = {
+      has_update: true,
+      net_download_bytes: 120_000_000,
+      current_revision: 'old',
+      remote_revision: 'new',
+      changed_files: [{ path: 'kokoro-q8.gguf', size_bytes: 120_000_000, checksum: null }],
+    }
+    expect(buildFilesFromUpdateCheck(installed, updateResp)[0]?.file_key).toBe('kokoro-q8.gguf')
+  })
+})
