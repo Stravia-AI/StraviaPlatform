@@ -1792,7 +1792,7 @@ impl AdminService {
             .await?;
         if let Some(dup) = active_jobs
             .iter()
-            .find(|j| j.worker_model_id == worker_model_id)
+            .find(|j| j.engine_id == engine_id && j.worker_model_id == worker_model_id)
         {
             return Err(ResourceInUseError::new(
                 format!(
@@ -1868,11 +1868,19 @@ impl AdminService {
 
         // 5. Trigger single-worker serial scheduler (starts immediately if worker is online & idle;
         //    otherwise stays `queued` until the currently running job completes/pauses/cancels).
-        let _ = self
+        if let Err(err) = self
             .gw
             .worker_download_scheduler()
             .schedule_next_for_worker(worker_id)
-            .await;
+            .await
+        {
+            tracing::warn!(
+                worker_id = %worker_id,
+                job_id = %created.id,
+                error = ?err,
+                "failed to trigger model download scheduler after enqueue"
+            );
+        }
 
         let latest = workers_store
             .get_download_job(&created.id)
@@ -1946,11 +1954,19 @@ impl AdminService {
             })?;
 
         // Freeing the single running slot allows the next queued job to auto-start!
-        let _ = self
+        if let Err(err) = self
             .gw
             .worker_download_scheduler()
             .schedule_next_for_worker(worker_id)
-            .await;
+            .await
+        {
+            tracing::warn!(
+                worker_id = %worker_id,
+                job_id = %updated.id,
+                error = ?err,
+                "failed to trigger model download scheduler after pause"
+            );
+        }
 
         Ok(updated)
     }
@@ -1961,6 +1977,10 @@ impl AdminService {
         worker_id: &str,
         job_id: &str,
     ) -> anyhow::Result<WorkerModelDownloadJobRecord> {
+        let scheduler = self.gw.worker_download_scheduler();
+        let lock = scheduler.worker_lock(worker_id);
+        let guard = lock.lock().await;
+
         let job = self.require_worker_download_job(worker_id, job_id).await?;
         if job.status != WorkerDownloadJobStatus::Paused {
             return Err(WorkerAdminError::Conflict {
@@ -1974,10 +1994,54 @@ impl AdminService {
         }
 
         let workers_store = self.gw.storage.workers();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        // If the job was paused while `queued` (or before any download progress left preflight),
+        // re-enqueue it and invoke the scheduler so it dispatches `ModelDownloadStart` instead of
+        // `ModelDownloadResume` on a job the Worker may never have seen.
+        let never_dispatched = job.downloaded_bytes == 0
+            && matches!(job.stage, None | Some(WorkerDownloadJobStage::Preflight));
+        if never_dispatched {
+            let queued = workers_store
+                .transition_download_job(
+                    &job.id,
+                    TransitionDownloadJob {
+                        expected_statuses: vec![WorkerDownloadJobStatus::Paused],
+                        next_status: WorkerDownloadJobStatus::Queued,
+                        stage: None,
+                        downloaded_bytes: None,
+                        total_bytes: None,
+                        selected_mirror: None,
+                        increment_retry_count: false,
+                        error_code: None,
+                        error_message: None,
+                    },
+                    now_ms,
+                )
+                .await?
+                .ok_or_else(|| WorkerAdminError::Conflict {
+                    code: "invalid_download_state",
+                    message: "download job state changed concurrently".to_owned(),
+                })?;
+            drop(guard);
+            if let Err(err) = scheduler.schedule_next_for_worker(worker_id).await {
+                tracing::warn!(
+                    worker_id = %worker_id,
+                    job_id = %queued.id,
+                    error = ?err,
+                    "failed to trigger model download scheduler after resuming queued job"
+                );
+            }
+            let latest = workers_store
+                .get_download_job(&queued.id)
+                .await?
+                .unwrap_or(queued);
+            return Ok(latest);
+        }
+
         let running_jobs = workers_store
             .list_download_jobs(Some(worker_id), Some(&[WorkerDownloadJobStatus::Running]))
             .await?;
-        let now_ms = chrono::Utc::now().timestamp_millis();
 
         if !running_jobs.is_empty() {
             // Another job is currently running on this worker; re-enqueue to preserve serial limit.
@@ -2084,11 +2148,19 @@ impl AdminService {
                 message: "download job state changed concurrently".to_owned(),
             })?;
 
-        let _ = self
+        if let Err(err) = self
             .gw
             .worker_download_scheduler()
             .schedule_next_for_worker(worker_id)
-            .await;
+            .await
+        {
+            tracing::warn!(
+                worker_id = %worker_id,
+                job_id = %requeued.id,
+                error = ?err,
+                "failed to trigger model download scheduler after retry"
+            );
+        }
 
         let latest = workers_store
             .get_download_job(&requeued.id)
@@ -2163,11 +2235,19 @@ impl AdminService {
             })?;
 
         // Freeing the running slot allows the next queued job to auto-start!
-        let _ = self
+        if let Err(err) = self
             .gw
             .worker_download_scheduler()
             .schedule_next_for_worker(worker_id)
-            .await;
+            .await
+        {
+            tracing::warn!(
+                worker_id = %worker_id,
+                job_id = %cancelled.id,
+                error = ?err,
+                "failed to trigger model download scheduler after cancel"
+            );
+        }
 
         Ok(cancelled)
     }
@@ -2489,5 +2569,99 @@ mod tests {
             Some(&rt_cpu),
         );
         assert_eq!(est_cpu.tier, HardwareFitTier::Compatible);
+    }
+
+    #[tokio::test]
+    async fn pause_queued_then_resume_and_engine_id_dedup() -> anyhow::Result<()> {
+        use crate::config::GatewayConfig;
+        use std::sync::Arc;
+        use stravia_worker_contract::{DeploymentMode, NodePolicy, WorkerAdminState};
+
+        let dir = tempfile::tempdir()?;
+        let storage = Arc::new(crate::storage::memory::MemoryStorage::new(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ));
+        let gw = crate::Gateway::builder(GatewayConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .storage(storage)
+        .build()
+        .await?;
+
+        let worker = gw
+            .storage
+            .workers()
+            .create_worker(crate::worker::CreateWorker {
+                name: "w-admin-dl".to_owned(),
+                deployment_mode: DeploymentMode::Remote,
+                notes: String::new(),
+                tags: Vec::new(),
+                admin_state: WorkerAdminState::Active,
+                node_policy: NodePolicy::default(),
+                cost_config_json: None,
+            })
+            .await?;
+
+        let admin = crate::admin::AdminService::new(gw.clone());
+        let mk_req = |engine_id: &str, model_id: &str| EnqueueModelDownloadRequest {
+            engine_id: engine_id.to_owned(),
+            worker_model_id: model_id.to_owned(),
+            files: vec![ModelDownloadFile {
+                file_key: "model.gguf".to_owned(),
+                candidate_urls: vec!["https://example.com/model.gguf".to_owned()],
+                hub_path: None,
+                size_bytes: 1024,
+                checksum: stravia_worker_contract::FileChecksum::Sha256 {
+                    sha256: "0".repeat(64),
+                },
+            }],
+            mirror_preference: None,
+            concurrency: None,
+            max_download_bytes_per_sec: None,
+            source_metadata: None,
+            hub: Some(HubKind::HuggingFace),
+            gated: Some(false),
+            private_repo: Some(false),
+            model_source_key: None,
+            license_id: Some("mit".to_owned()),
+            license_class: Some(ModelLicenseClass::CommercialAllowed),
+            license_url: None,
+        };
+
+        // 1. Enqueue while worker is offline -> stays `Queued` with zero downloaded bytes.
+        let job1 = admin
+            .enqueue_worker_model_download(&worker.id, mk_req("audio.cpp", "shared-model"))
+            .await?;
+        assert_eq!(job1.status, WorkerDownloadJobStatus::Queued);
+        assert_eq!(job1.downloaded_bytes, 0);
+
+        // 2. Same (worker_id, engine_id, worker_model_id) must be deduplicated (409).
+        let dup_err = admin
+            .enqueue_worker_model_download(&worker.id, mk_req("audio.cpp", "shared-model"))
+            .await
+            .expect_err("same engine_id + model_id must be rejected");
+        assert!(dup_err.downcast_ref::<ResourceInUseError>().is_some());
+
+        // 3. Different engine_id with same worker_model_id MUST be allowed!
+        let job2 = admin
+            .enqueue_worker_model_download(&worker.id, mk_req("other.engine", "shared-model"))
+            .await?;
+        assert_eq!(job2.status, WorkerDownloadJobStatus::Queued);
+
+        // 4. Pause a never-dispatched `Queued` job, then resume -> returns to `Queued`
+        //    (not `Running` via `ModelDownloadResume` on a job the worker has never seen!).
+        let paused = admin
+            .pause_worker_model_download(&worker.id, &job1.id)
+            .await?;
+        assert_eq!(paused.status, WorkerDownloadJobStatus::Paused);
+        let resumed = admin
+            .resume_worker_model_download(&worker.id, &job1.id)
+            .await?;
+        assert_eq!(resumed.status, WorkerDownloadJobStatus::Queued);
+
+        Ok(())
     }
 }

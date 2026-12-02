@@ -390,8 +390,14 @@ async fn parse_multipart_streaming(
 
     macro_rules! fail_and_cleanup {
         ($err:expr) => {{
-            if let Some((_, key, _)) = &committed_file {
-                let _ = gateway.ephemeral_transfer_store().delete_key(key).await;
+            if let Some((_, key, _)) = &committed_file
+                && let Err(cleanup_err) = gateway.ephemeral_transfer_store().delete_key(key).await
+            {
+                tracing::warn!(
+                    ephemeral_key = %key,
+                    error = ?cleanup_err,
+                    "failed to clean ephemeral audio payload after multipart parse error"
+                );
             }
             return Err($err);
         }};

@@ -57,6 +57,7 @@ pub const MAX_SPEECH_SPEED: f32 = 4.0;
 const DEFAULT_STREAM_OPEN_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_TASK_TIMEOUT_MS: u64 = 120_000;
+const MAX_TASK_TIMEOUT_MS: u64 = 3_600_000;
 const STREAM_FINISHED_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_CHANNEL_CAPACITY: usize = 32;
 const OUTPUT_TRANSFER_GRANT_KEY: &str = "output";
@@ -485,11 +486,7 @@ pub fn validate_speech_request(
                     ),
                 ));
             }
-            if s.trim().is_empty() {
-                None
-            } else {
-                Some(s.clone())
-            }
+            Some(s.clone())
         }
         None => None,
     };
@@ -571,11 +568,7 @@ pub fn validate_speech_artifact_request(
                     ),
                 ));
             }
-            if s.trim().is_empty() {
-                None
-            } else {
-                Some(s.clone())
-            }
+            Some(s.clone())
         }
         None => None,
     };
@@ -917,7 +910,7 @@ impl AudioSpeechService {
         ingress_observer.set_model(&validated.model);
 
         // 1. Authenticate Principal via Security.
-        let credential = ClientCredential::from_raw(raw_api_key.map(str::to_owned));
+        let credential = ClientCredential::from_secret(raw_api_key.map(str::to_owned));
         let security = Security::new(self.gateway.storage.auth());
         let authenticated = match security.authenticated_principal(&credential).await {
             Ok(auth) => auth,
@@ -1177,9 +1170,10 @@ impl AudioSpeechService {
         let mut turn_obs = SpeechTurnObservation::new(observer.clone(), &route);
         let selector = self.build_selector();
         let mut excluded = HashSet::new();
+        let mut saw_non_worker_target = false;
 
         'targets: loop {
-            let mut policy = selector
+            let mut policy = match selector
                 .select_independent_with_worker_queue(
                     &self.gateway.model_cache,
                     &self.gateway.rpm_admission,
@@ -1194,15 +1188,36 @@ impl AudioSpeechService {
                     &deadline,
                 )
                 .await
-                .map_err(AudioSpeechError::from_model_turn_error)?;
+            {
+                Ok(policy) => policy,
+                Err(_) if saw_non_worker_target => {
+                    return Err(AudioSpeechError::unsupported_parameter(
+                        "model",
+                        "Non-worker audio_speech targets are not yet supported by this gateway endpoint",
+                    ));
+                }
+                Err(err) => return Err(AudioSpeechError::from_model_turn_error(err)),
+            };
 
             let Some(selected) = policy.next_healthy() else {
+                if saw_non_worker_target {
+                    return Err(AudioSpeechError::unsupported_parameter(
+                        "model",
+                        "Non-worker audio_speech targets are not yet supported by this gateway endpoint",
+                    ));
+                }
                 return Err(AudioSpeechError::service_unavailable(
                     "no_eligible_target",
                     "No eligible target available for audio_speech route",
                 ));
             };
             let target_key = selected_target_key(&selected);
+            if selected.destination.as_worker().is_none() {
+                saw_non_worker_target = true;
+                policy.skip_current();
+                excluded.insert(target_key);
+                continue 'targets;
+            }
 
             let target_ctx = self.load_worker_target_context(&selected).await?;
             let resolved_voice = validate_worker_target_capabilities(
@@ -1250,9 +1265,29 @@ impl AudioSpeechService {
                         size_bytes,
                         usage,
                     }) => {
+                        let audio_duration_ms = match usage.audio_duration_ms {
+                            Some(ms) => Some(ms),
+                            None => match self.read_artifact_bytes(principal, &artifact_id).await {
+                                Ok(bytes) => {
+                                    crate::audio_transcription::container::sniff_audio_duration_ms(
+                                        &bytes, size_bytes,
+                                    )
+                                    .and_then(|ms| u64::try_from(ms).ok())
+                                }
+                                Err(err) => {
+                                    tracing::debug!(
+                                        artifact_id = %artifact_id.as_str(),
+                                        error = %err.message,
+                                        "failed to read speech artifact bytes for duration sniffing"
+                                    );
+                                    None
+                                }
+                            },
+                        };
                         let confirmed = ConfirmedUsage {
                             input_characters: Some(validated.input_characters),
-                            audio_duration_ms: usage.audio_duration_ms.map(|v| v as i64),
+                            audio_duration_ms: audio_duration_ms
+                                .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
                             ..Default::default()
                         };
                         attempt.confirm_confirmed_usage(confirmed);
@@ -1263,7 +1298,7 @@ impl AudioSpeechService {
                             artifact_id,
                             mime_type,
                             size_bytes,
-                            audio_duration_ms: usage.audio_duration_ms,
+                            audio_duration_ms,
                             input_characters: validated.input_characters,
                             voice_used: resolved_voice,
                         });
@@ -1341,9 +1376,10 @@ impl AudioSpeechService {
         let mut turn_obs = SpeechTurnObservation::new(observer.clone(), route);
         let selector = self.build_selector();
         let mut excluded = HashSet::new();
+        let mut saw_non_worker_target = false;
 
         'targets: loop {
-            let mut policy = selector
+            let mut policy = match selector
                 .select_independent_with_worker_queue(
                     &self.gateway.model_cache,
                     &self.gateway.rpm_admission,
@@ -1358,15 +1394,36 @@ impl AudioSpeechService {
                     &deadline,
                 )
                 .await
-                .map_err(AudioSpeechError::from_model_turn_error)?;
+            {
+                Ok(policy) => policy,
+                Err(_) if saw_non_worker_target => {
+                    return Err(AudioSpeechError::unsupported_parameter(
+                        "model",
+                        "Non-worker audio_speech targets are not yet supported by this gateway endpoint",
+                    ));
+                }
+                Err(err) => return Err(AudioSpeechError::from_model_turn_error(err)),
+            };
 
             let Some(selected) = policy.next_healthy() else {
+                if saw_non_worker_target {
+                    return Err(AudioSpeechError::unsupported_parameter(
+                        "model",
+                        "Non-worker audio_speech targets are not yet supported by this gateway endpoint",
+                    ));
+                }
                 return Err(AudioSpeechError::service_unavailable(
                     "no_eligible_target",
                     "No eligible target available for audio_speech route",
                 ));
             };
             let target_key = selected_target_key(&selected);
+            if selected.destination.as_worker().is_none() {
+                saw_non_worker_target = true;
+                policy.skip_current();
+                excluded.insert(target_key);
+                continue 'targets;
+            }
 
             let target_ctx = self.load_worker_target_context(&selected).await?;
             let resolved_voice = validate_worker_target_capabilities(
@@ -1542,7 +1599,9 @@ impl AudioSpeechService {
                             }
                             let confirmed = ConfirmedUsage {
                                 input_characters: Some(validated.input_characters),
-                                audio_duration_ms: usage.audio_duration_ms.map(|v| v as i64),
+                                audio_duration_ms: usage
+                                    .audio_duration_ms
+                                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
                                 ..Default::default()
                             };
                             attempt.confirm_confirmed_usage(confirmed);
@@ -2360,7 +2419,7 @@ async fn drive_committed_tts_stream(
 
     let confirmed = ConfirmedUsage {
         input_characters: Some(input_characters),
-        audio_duration_ms: final_audio_duration_ms.map(|v| v as i64),
+        audio_duration_ms: final_audio_duration_ms.map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
         ..Default::default()
     };
     attempt.confirm_confirmed_usage(confirmed);
@@ -2459,7 +2518,7 @@ fn remaining_timeout_ms(deadline: &Deadline) -> u64 {
     deadline
         .remaining()
         .as_millis()
-        .clamp(1, DEFAULT_TASK_TIMEOUT_MS as u128) as u64
+        .clamp(1, MAX_TASK_TIMEOUT_MS as u128) as u64
 }
 
 fn stream_open_error_to_task_error(err: WorkerStreamOpenError) -> TaskError {
@@ -2763,5 +2822,34 @@ mod tests {
             }
             other => panic!("expected Charged, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn remaining_timeout_ms_preserves_900s_explicit_deadline() {
+        let deadline = Deadline::from_now(Duration::from_secs(900));
+        let ms = remaining_timeout_ms(&deadline);
+        assert!(
+            ms > 890_000 && ms <= 900_000,
+            "expected ~900_000ms without clamping to 120s, got {ms}"
+        );
+    }
+
+    #[test]
+    fn whitespace_instructions_rejected_when_model_does_not_support_instructions() {
+        let req = SpeechRequest {
+            model: "tts-1".to_owned(),
+            input: "hello".to_owned(),
+            voice: Some(VoiceInput::String("alloy".to_owned())),
+            response_format: None,
+            speed: None,
+            instructions: Some("   ".to_owned()),
+            stream_format: None,
+        };
+        let validated = validate_speech_request(&req).expect("request parses");
+        let caps = sample_caps(false, false, true, &["alloy"], Some("alloy"));
+        let err = validate_worker_target_capabilities(&validated, &caps, &Default::default())
+            .expect_err("whitespace-only instructions must still be rejected on unsupported model");
+        assert_eq!(err.code, "unsupported_parameter");
+        assert_eq!(err.param.as_deref(), Some("instructions"));
     }
 }

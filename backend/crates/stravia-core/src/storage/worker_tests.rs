@@ -49,7 +49,6 @@ async fn memory_worker_storage_contract_and_route_blockers() -> anyhow::Result<(
         .await
         .route_bindings
         .push(MemoryWorkerRouteBinding {
-            backend_id: "backend-1".to_owned(),
             route_model_id: "route-gpt-local".to_owned(),
             worker_id: worker.id.clone(),
             worker_engine_id: "llama.cpp".to_owned(),
@@ -73,7 +72,7 @@ async fn memory_worker_storage_contract_and_route_blockers() -> anyhow::Result<(
         .downcast_ref::<ResourceInUseError>()
         .expect("ResourceInUseError");
     assert_eq!(in_use.blockers.len(), 1);
-    assert_eq!(in_use.blockers[0].id, "backend-1");
+    assert_eq!(in_use.blockers[0].id, "route-gpt-local");
 
     storage.worker_state.write().await.route_bindings.clear();
     assert!(
@@ -152,7 +151,7 @@ async fn sqlite_worker_storage_contract_and_on_delete_restrict() -> anyhow::Resu
         .expect("ResourceInUseError");
     assert_eq!(in_use.blockers.len(), 1);
     assert_eq!(in_use.blockers[0].kind, "route");
-    assert_eq!(in_use.blockers[0].id, "mb-1");
+    assert_eq!(in_use.blockers[0].id, "local/stt");
 
     {
         let mut tx = pool.begin_write().await?;
@@ -243,7 +242,7 @@ async fn postgres_worker_storage_contract_and_on_delete_restrict() -> anyhow::Re
             .expect("ResourceInUseError");
         assert_eq!(in_use.blockers.len(), 1);
         assert_eq!(in_use.blockers[0].kind, "route");
-        assert_eq!(in_use.blockers[0].id, "mb-1");
+        assert_eq!(in_use.blockers[0].id, "pg/stt");
 
         sqlx::query("DELETE FROM models WHERE id = 'route-row-1'")
             .execute(&pool)
@@ -401,17 +400,19 @@ async fn verify_polymorphic_route_roundtrip(storage: &dyn Storage) -> anyhow::Re
     let listed = storage.routes().list().await?;
     assert_eq!(listed.len(), 5);
 
-    // Worker delete blockers must detect bound worker targets (both enabled and disabled).
+    // Worker delete blockers must detect bound worker targets (both enabled and disabled),
+    // deduplicated by route `model_id`.
     let blockers = storage
         .workers()
         .find_worker_delete_blockers(&worker.id)
         .await?;
-    assert_eq!(blockers.len(), 6);
+    assert_eq!(blockers.len(), 3);
     let model_blockers = storage
         .workers()
         .find_worker_model_delete_blockers(&worker.id, "audiocpp", "kokoro-82m-disabled")
         .await?;
     assert_eq!(model_blockers.len(), 1);
+    assert_eq!(model_blockers[0].id, "rt-tts");
     assert_eq!(model_blockers[0].label, "rt-tts");
     assert!(
         storage

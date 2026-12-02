@@ -357,7 +357,6 @@ impl BillingConfig {
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum WorkerCostConfig {
     #[default]
-    #[serde(alias = "none")]
     Untracked,
     PerCall {
         #[serde(with = "decimal_string")]

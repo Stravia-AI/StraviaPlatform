@@ -136,13 +136,27 @@ impl Drop for TranscriptionCleanupGuard {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 for (worker_id, task_id) in tasks {
-                    let _ = gateway
+                    if let Err(err) = gateway
                         .worker_transfer_service()
                         .revoke_task_grants(&worker_id, &task_id)
-                        .await;
+                        .await
+                    {
+                        tracing::warn!(
+                            worker_id = %worker_id,
+                            task_id = %task_id,
+                            error = ?err,
+                            "failed to revoke transcription task transfer grants on cleanup"
+                        );
+                    }
                 }
-                if let Some(key) = ephemeral_key {
-                    let _ = gateway.ephemeral_transfer_store().delete_key(&key).await;
+                if let Some(key) = ephemeral_key
+                    && let Err(err) = gateway.ephemeral_transfer_store().delete_key(&key).await
+                {
+                    tracing::warn!(
+                        ephemeral_key = %key,
+                        error = ?err,
+                        "failed to delete ephemeral transcription payload on cleanup"
+                    );
                 }
             });
         }
@@ -914,6 +928,35 @@ async fn execute_transcription_on_route(
     };
     let currency = gateway.custom_currency_snapshot();
     let model_turn_id = new_uuid_v7();
+    struct TranscriptionTurnGuard {
+        observer: Option<RunObserver>,
+        model_turn_id: String,
+        finished: bool,
+    }
+    impl TranscriptionTurnGuard {
+        fn finish(&mut self, status: &str) {
+            if self.finished {
+                return;
+            }
+            self.finished = true;
+            if let Some(obs) = &self.observer {
+                obs.record(RunEvent::ModelTurnFinished {
+                    retention_detached: false,
+                    model_turn_id: self.model_turn_id.clone(),
+                    status: status.to_owned(),
+                });
+            }
+        }
+        fn disarm(&mut self) {
+            self.finished = true;
+        }
+    }
+    impl Drop for TranscriptionTurnGuard {
+        fn drop(&mut self) {
+            self.finish("failed");
+        }
+    }
+
     if let Some(obs) = &observer {
         obs.record(RunEvent::ModelTurnStarted {
             retention_detached: false,
@@ -924,11 +967,17 @@ async fn execute_transcription_on_route(
             estimated_input_tokens: None,
         });
     }
+    let mut turn_guard = TranscriptionTurnGuard {
+        observer: observer.clone(),
+        model_turn_id: model_turn_id.clone(),
+        finished: false,
+    };
     let mut excluded: HashSet<String> = HashSet::new();
     let mut last_error: Option<AudioTranscriptionError> = None;
 
     'targets: loop {
         if cancellation.is_cancelled() {
+            turn_guard.finish("cancelled");
             return Err((
                 AudioTranscriptionError::ServiceUnavailable {
                     code: "cancelled",
@@ -1331,13 +1380,7 @@ async fn execute_transcription_on_route(
                             attempt.record_unreported_usage();
                         }
                         attempt.finish("completed", Some(200), None, None, None);
-                        if let Some(obs) = &observer {
-                            obs.record(RunEvent::ModelTurnFinished {
-                                retention_detached: false,
-                                model_turn_id: model_turn_id.clone(),
-                                status: "completed".to_owned(),
-                            });
-                        }
+                        turn_guard.finish("completed");
                         policy.state().record_success(
                             policy.context(),
                             &target_key,
@@ -1377,7 +1420,20 @@ async fn execute_transcription_on_route(
                         last_error = Some(map_task_error(&error));
                         match disp {
                             AttemptFailureDisposition::RetrySame { delay } => {
-                                tokio::time::sleep(delay).await;
+                                if let Err(err) =
+                                    wait_retry_backoff(delay, &cancellation, &deadline).await
+                                {
+                                    if matches!(
+                                        err,
+                                        AudioTranscriptionError::ServiceUnavailable {
+                                            code: "cancelled",
+                                            ..
+                                        }
+                                    ) {
+                                        turn_guard.finish("cancelled");
+                                    }
+                                    return Err((err, cleanup));
+                                }
                                 continue;
                             }
                             AttemptFailureDisposition::TryNextTarget => {
@@ -1407,6 +1463,7 @@ async fn execute_transcription_on_route(
                                 .cancel_task(&worker_id, &task_id, TaskCancelReason::CallerDisconnected)
                                 .await;
                             attempt.finish("cancelled", None, Some("caller_disconnected".to_owned()), None, None);
+                            turn_guard.finish("cancelled");
                             return Err((
                                 AudioTranscriptionError::ServiceUnavailable {
                                     code: "cancelled",
@@ -1509,6 +1566,8 @@ async fn execute_transcription_on_route(
                 };
 
                 let model_turn_id_for_stream = model_turn_id.clone();
+                // Ownership of `ModelTurnFinished` transfers to the spawned stream pump & `ActiveStreamCancelGuard`.
+                turn_guard.disarm();
 
                 // Spawn background pump; stream drop drops `sse_rx`, which causes `sse_tx.send().await`
                 // (or `sse_tx.closed()`) to wake immediately and trigger `ActiveStreamCancelGuard`!
@@ -1526,18 +1585,7 @@ async fn execute_transcription_on_route(
                     let mut accumulated = String::new();
 
                     if let Some(ev) = first_event {
-                        match &ev {
-                            TranscriptionSseEvent::Delta { delta, .. } => {
-                                accumulated.push_str(delta);
-                            }
-                            TranscriptionSseEvent::Segment { text, .. } => {
-                                if !accumulated.is_empty() {
-                                    accumulated.push(' ');
-                                }
-                                accumulated.push_str(text);
-                            }
-                            TranscriptionSseEvent::Done { .. } => {}
-                        }
+                        accumulate_transcript_event(&mut accumulated, &ev);
                         if sse_tx.send(Ok(ev)).await.is_err() {
                             return; // Guard drops -> sends TaskCancel(CallerDisconnected) & cleans up!
                         }
@@ -1549,9 +1597,7 @@ async fn execute_transcription_on_route(
                         while let Ok(prog) = progress_rx.try_recv() {
                             if let Some(ev) = prog.transcript_event {
                                 let sse = convert_transcript_stream_event(ev);
-                                if let TranscriptionSseEvent::Delta { delta, .. } = &sse {
-                                    accumulated.push_str(delta);
-                                }
+                                accumulate_transcript_event(&mut accumulated, &sse);
                                 if sse_tx.send(Ok(sse)).await.is_err() {
                                     return;
                                 }
@@ -1571,18 +1617,7 @@ async fn execute_transcription_on_route(
                                         Some(prog) => {
                                             if let Some(ev) = prog.transcript_event {
                                                 let sse = convert_transcript_stream_event(ev);
-                                                match &sse {
-                                                    TranscriptionSseEvent::Delta { delta, .. } => {
-                                                        accumulated.push_str(delta);
-                                                    }
-                                                    TranscriptionSseEvent::Segment { text, .. } => {
-                                                        if !accumulated.is_empty() {
-                                                            accumulated.push(' ');
-                                                        }
-                                                        accumulated.push_str(text);
-                                                    }
-                                                    TranscriptionSseEvent::Done { .. } => {}
-                                                }
+                                                accumulate_transcript_event(&mut accumulated, &sse);
                                                 if sse_tx.send(Ok(sse)).await.is_err() {
                                                     return;
                                                 }
@@ -1607,9 +1642,7 @@ async fn execute_transcription_on_route(
                                     while let Ok(prog) = progress_rx.try_recv() {
                                         if let Some(ev) = prog.transcript_event {
                                             let sse = convert_transcript_stream_event(ev);
-                                            if let TranscriptionSseEvent::Delta { delta, .. } = &sse {
-                                                accumulated.push_str(delta);
-                                            }
+                                            accumulate_transcript_event(&mut accumulated, &sse);
                                             if sse_tx.send(Ok(sse)).await.is_err() {
                                                 return;
                                             }
@@ -1755,9 +1788,103 @@ async fn execute_transcription_on_route(
     ))
 }
 
+async fn wait_retry_backoff(
+    delay: Duration,
+    cancellation: &CancellationToken,
+    deadline: &Deadline,
+) -> Result<(), AudioTranscriptionError> {
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(AudioTranscriptionError::ServiceUnavailable {
+            code: "cancelled",
+            message: "Request cancelled".to_owned(),
+        }),
+        _ = tokio::time::sleep(deadline.remaining()) => Err(AudioTranscriptionError::GatewayTimeout {
+            code: "deadline_exceeded",
+            message: "Transcription deadline exceeded".to_owned(),
+        }),
+        _ = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
+fn accumulate_transcript_event(accumulated: &mut String, ev: &TranscriptionSseEvent) {
+    match ev {
+        TranscriptionSseEvent::Delta { delta, .. } => {
+            accumulated.push_str(delta);
+        }
+        TranscriptionSseEvent::Segment { text, .. } => {
+            if !accumulated.is_empty() {
+                accumulated.push(' ');
+            }
+            accumulated.push_str(text);
+        }
+        TranscriptionSseEvent::Done { .. } => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn wait_retry_backoff_exits_immediately_on_cancellation_and_deadline() {
+        let cancel = CancellationToken::new();
+        let deadline = Deadline::from_now(Duration::from_secs(60));
+        cancel.cancel();
+        let started = std::time::Instant::now();
+        let err = wait_retry_backoff(Duration::from_secs(30), &cancel, &deadline)
+            .await
+            .expect_err("cancelled backoff must abort immediately");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(
+            err,
+            AudioTranscriptionError::ServiceUnavailable {
+                code: "cancelled",
+                ..
+            }
+        ));
+
+        let cancel2 = CancellationToken::new();
+        let short_deadline = Deadline::from_now(Duration::from_millis(10));
+        let started2 = std::time::Instant::now();
+        let err2 = wait_retry_backoff(Duration::from_secs(30), &cancel2, &short_deadline)
+            .await
+            .expect_err("deadline-exceeded backoff must abort promptly");
+        assert!(started2.elapsed() < Duration::from_secs(1));
+        assert!(matches!(
+            err2,
+            AudioTranscriptionError::GatewayTimeout {
+                code: "deadline_exceeded",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn accumulate_transcript_event_preserves_segment_only_transcripts() {
+        let mut acc = String::new();
+        accumulate_transcript_event(
+            &mut acc,
+            &TranscriptionSseEvent::Segment {
+                id: Some("seg-1".to_owned()),
+                start: 0.0,
+                end: 1.5,
+                text: "Hello world".to_owned(),
+                speaker: None,
+            },
+        );
+        accumulate_transcript_event(
+            &mut acc,
+            &TranscriptionSseEvent::Segment {
+                id: Some("seg-2".to_owned()),
+                start: 1.5,
+                end: 3.0,
+                text: "from segment drain".to_owned(),
+                speaker: None,
+            },
+        );
+        assert_eq!(acc, "Hello world from segment drain");
+    }
 
     #[test]
     fn wire_metadata_redaction_never_contains_raw_audio_bytes() {

@@ -1068,6 +1068,20 @@ fn redact_text_token_without_markers<'a>(
             report.merge(url_report);
             return Cow::Owned(output);
         }
+    } else if let Some(path_start) = trimmed
+        .find("/worker/v1/streams/")
+        .or_else(|| trimmed.find("/worker/v1/transfers/"))
+    {
+        let candidate = &trimmed[path_start..];
+        let (redacted, url_report) = redact_url(candidate);
+        if !url_report.kinds.is_empty() {
+            let mut output = String::with_capacity(token.len());
+            output.push_str(&token[..leading + path_start]);
+            output.push_str(&redacted);
+            output.push_str(&token[leading + trimmed.len()..]);
+            report.merge(url_report);
+            return Cow::Owned(output);
+        }
     }
 
     let mut output = String::new();
@@ -1684,5 +1698,14 @@ mod tests {
 
         let (transfer_rel, _) = redact_url("/worker/v1/transfers/swt_rel_secret");
         assert_eq!(transfer_rel, "/worker/v1/transfers/***");
+
+        let text_stream = redact_text("GET /worker/v1/streams/sws_text_secret HTTP/1.1");
+        assert_eq!(text_stream, "GET /worker/v1/streams/*** HTTP/1.1");
+
+        let text_transfer = redact_text("uploading to /worker/v1/transfers/swt_text_secret failed");
+        assert_eq!(
+            text_transfer,
+            "uploading to /worker/v1/transfers/*** failed"
+        );
     }
 }

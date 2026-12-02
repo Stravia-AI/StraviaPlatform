@@ -391,7 +391,9 @@ impl AudioSttBridgeHost for GatewayAudioSttBridgeHost {
                 return Ok(SttTranscriptResult {
                     text,
                     derivative_artifact_id: derivative_id,
-                    audio_duration_ms: cached.audio_duration_ms.map(|v| v as i64),
+                    audio_duration_ms: cached
+                        .audio_duration_ms
+                        .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
                     cache_hit: true,
                     worker_id: None,
                     stt_model_id: None,
@@ -459,7 +461,7 @@ impl AudioSttBridgeHost for GatewayAudioSttBridgeHost {
             })?;
 
         // 4. Write-once insert into `audio_transcript_derivatives`.
-        let _ = self
+        if let Err(err) = self
             .0
             .storage
             .audio_transcript_derivatives()
@@ -472,7 +474,15 @@ impl AudioSttBridgeHost for GatewayAudioSttBridgeHost {
                 audio_duration_ms: audio_duration_ms.and_then(|v| u64::try_from(v).ok()),
                 created_at: now_unix_ms(),
             })
-            .await;
+            .await
+        {
+            tracing::warn!(
+                source_artifact_id = %source.id.as_str(),
+                stt_route_id = %route.id.as_str(),
+                error = ?err,
+                "failed to persist audio transcript derivative cache entry"
+            );
+        }
 
         crate::tool_execution::record_platform_tool_diagnostics(PlatformToolDiagnostics {
             execution_location: Some("remote_worker".into()),

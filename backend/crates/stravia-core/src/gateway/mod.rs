@@ -351,10 +351,17 @@ impl Gateway {
             Ok(swept) => {
                 let cleaner = self.orphan_ephemeral_cleaner();
                 for ephemeral_key in swept.ephemeral_keys {
-                    let _ = self
+                    if let Err(error) = self
                         .ephemeral_transfer_store
                         .delete_key(&ephemeral_key)
-                        .await;
+                        .await
+                    {
+                        tracing::warn!(
+                            ephemeral_key = %ephemeral_key,
+                            error = ?error,
+                            "failed to delete expired ephemeral transfer store key"
+                        );
+                    }
                     if let Err(error) = cleaner.delete_ephemeral_file(&ephemeral_key).await {
                         tracing::warn!(
                             ephemeral_key = %ephemeral_key,

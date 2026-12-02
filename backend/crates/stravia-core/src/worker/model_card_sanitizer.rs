@@ -35,17 +35,43 @@ pub fn sanitize_model_card_markdown(raw: &str) -> SanitizedModelCard {
     // 2. Strip HTML comments `<!-- ... -->`.
     let without_comments = strip_html_comments(&without_blocks, &mut stripped_html_tags);
 
-    // 3. Process line-by-line while respecting fenced code blocks so code examples remain readable
-    //    (dangerous blocks were already stripped above).
+    // 3. Partition into fenced code blocks vs non-fenced text segments so multi-line raw HTML
+    //    tags outside fences are stripped while fenced code examples remain readable.
     let mut out_lines = Vec::new();
+    let mut non_fenced_lines: Vec<&str> = Vec::new();
     let mut in_fence = false;
     let mut fence_char = '`';
     let mut fence_len = 0usize;
+
+    let flush_non_fenced = |lines: &mut Vec<&str>,
+                            out: &mut Vec<String>,
+                            stripped_html_tags: &mut usize,
+                            blocked_external_images: &mut usize| {
+        if lines.is_empty() {
+            return;
+        }
+        let segment = lines.join("\n");
+        lines.clear();
+        let segment_no_html = strip_raw_html_tags(&segment, stripped_html_tags);
+        for line in segment_no_html.split('\n') {
+            if let Some(sanitized_ref) = sanitize_reference_definition(line) {
+                out.push(sanitized_ref);
+                continue;
+            }
+            out.push(sanitize_markdown_inline(line, blocked_external_images));
+        }
+    };
 
     for line in without_comments.split('\n') {
         let trimmed = line.trim_start();
         if let Some((ch, len)) = detect_fence(trimmed) {
             if !in_fence {
+                flush_non_fenced(
+                    &mut non_fenced_lines,
+                    &mut out_lines,
+                    &mut stripped_html_tags,
+                    &mut blocked_external_images,
+                );
                 in_fence = true;
                 fence_char = ch;
                 fence_len = len;
@@ -64,19 +90,15 @@ pub fn sanitize_model_card_markdown(raw: &str) -> SanitizedModelCard {
             continue;
         }
 
-        // Strip any remaining raw HTML tags on this line.
-        let line_no_html = strip_raw_html_tags(line, &mut stripped_html_tags);
-
-        // Sanitize reference-style link definitions `[id]: url`.
-        if let Some(sanitized_ref) = sanitize_reference_definition(&line_no_html) {
-            out_lines.push(sanitized_ref);
-            continue;
-        }
-
-        // Sanitize inline Markdown images and links.
-        let sanitized_line = sanitize_markdown_inline(&line_no_html, &mut blocked_external_images);
-        out_lines.push(sanitized_line);
+        non_fenced_lines.push(line);
     }
+
+    flush_non_fenced(
+        &mut non_fenced_lines,
+        &mut out_lines,
+        &mut stripped_html_tags,
+        &mut blocked_external_images,
+    );
 
     SanitizedModelCard {
         markdown: out_lines.join("\n").trim().to_owned(),
@@ -172,33 +194,70 @@ fn strip_html_comments(input: &str, stripped_count: &mut usize) -> String {
     out
 }
 
-fn strip_raw_html_tags(line: &str, stripped_count: &mut usize) -> String {
-    let mut out = String::with_capacity(line.len());
-    let bytes = line.as_bytes();
+/// Find the end byte index (exclusive) of a matching inline code span starting at `start`
+/// on the same line (does not cross `\n`). Returns `None` if the backtick run is unmatched.
+fn find_inline_code_span_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'`') {
+        return None;
+    }
+    let mut tick_count = 0usize;
+    while bytes.get(start + tick_count) == Some(&b'`') {
+        tick_count += 1;
+    }
+    let mut i = start + tick_count;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            return None;
+        }
+        if bytes[i] == b'`' {
+            let run_start = i;
+            while bytes.get(i) == Some(&b'`') {
+                i += 1;
+            }
+            if i - run_start == tick_count {
+                return Some(i);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_raw_html_tags(input: &str, stripped_count: &mut usize) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
     let mut i = 0usize;
-    let mut in_inline_code = false;
 
     while i < bytes.len() {
         if bytes[i] == b'`' {
-            in_inline_code = !in_inline_code;
-            out.push('`');
-            i += 1;
+            if let Some(span_end) = find_inline_code_span_end(input, i) {
+                out.push_str(&input[i..span_end]);
+                i = span_end;
+                continue;
+            }
+            // Unmatched backtick run: copy verbatim without entering inline-code mode.
+            while bytes.get(i) == Some(&b'`') {
+                out.push('`');
+                i += 1;
+            }
             continue;
         }
-        if !in_inline_code && bytes[i] == b'<' {
+        if bytes[i] == b'<' {
             // Check if this looks like an HTML tag: `</tag`, `<tag`, or `<!...`
             let next = bytes.get(i + 1).copied();
             let looks_like_tag =
                 matches!(next, Some(b'a'..=b'z' | b'A'..=b'Z' | b'/' | b'!' | b'?'));
             if looks_like_tag {
-                if let Some(end_rel) = find_tag_close(&line[i + 1..]) {
+                if let Some(end_rel) = find_tag_close(&input[i + 1..]) {
                     *stripped_count += 1;
                     i = i + 1 + end_rel + 1;
                     continue;
                 }
             }
         }
-        let ch = line[i..].chars().next().unwrap();
+        let ch = input[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -246,49 +305,53 @@ fn sanitize_markdown_inline(line: &str, blocked_external_images: &mut usize) -> 
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
     let mut i = 0usize;
-    let mut in_inline_code = false;
 
     while i < bytes.len() {
         if bytes[i] == b'`' {
-            in_inline_code = !in_inline_code;
-            out.push('`');
-            i += 1;
+            if let Some(span_end) = find_inline_code_span_end(line, i) {
+                out.push_str(&line[i..span_end]);
+                i = span_end;
+                continue;
+            }
+            // Unmatched backtick run: copy verbatim without suppressing sanitization.
+            while bytes.get(i) == Some(&b'`') {
+                out.push('`');
+                i += 1;
+            }
             continue;
         }
 
-        if !in_inline_code {
-            // Markdown image: `![alt](url ...)`
-            if bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
-                if let Some((alt, _url, end_idx)) = parse_md_bracket_paren(line, i + 1) {
-                    *blocked_external_images += 1;
-                    let clean_alt = alt.trim();
-                    if clean_alt.is_empty() {
-                        out.push_str("[External image blocked]");
-                    } else {
-                        out.push_str(&format!("[External image blocked: {clean_alt}]"));
-                    }
-                    i = end_idx;
-                    continue;
+        // Markdown image: `![alt](url ...)`
+        if bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
+            if let Some((alt, _url, end_idx)) = parse_md_bracket_paren(line, i + 1) {
+                *blocked_external_images += 1;
+                let clean_alt = alt.trim();
+                if clean_alt.is_empty() {
+                    out.push_str("[External image blocked]");
+                } else {
+                    out.push_str(&format!("[External image blocked: {clean_alt}]"));
                 }
+                i = end_idx;
+                continue;
             }
+        }
 
-            // Markdown link: `[text](url ...)`
-            if bytes[i] == b'[' {
-                if let Some((text, url, end_idx)) = parse_md_bracket_paren(line, i) {
-                    // Recursively sanitize inner text (e.g. linked badge image `[![alt](img)](href)`).
-                    let inner = sanitize_markdown_inline(text, blocked_external_images);
-                    if is_safe_markdown_link_url(url) {
-                        out.push('[');
-                        out.push_str(&inner);
-                        out.push_str("](");
-                        out.push_str(url.trim());
-                        out.push(')');
-                    } else {
-                        out.push_str(&inner);
-                    }
-                    i = end_idx;
-                    continue;
+        // Markdown link: `[text](url ...)`
+        if bytes[i] == b'[' {
+            if let Some((text, url, end_idx)) = parse_md_bracket_paren(line, i) {
+                // Recursively sanitize inner text (e.g. linked badge image `[![alt](img)](href)`).
+                let inner = sanitize_markdown_inline(text, blocked_external_images);
+                if is_safe_markdown_link_url(url) {
+                    out.push('[');
+                    out.push_str(&inner);
+                    out.push_str("](");
+                    out.push_str(url.trim());
+                    out.push(')');
+                } else {
+                    out.push_str(&inner);
                 }
+                i = end_idx;
+                continue;
             }
         }
 
@@ -364,10 +427,75 @@ fn parse_md_bracket_paren(s: &str, open_bracket_idx: usize) -> Option<(&str, &st
     Some((text, url, close_paren + 1))
 }
 
+/// Decode numeric (`&#58;`, `&#x3a;`) and common named HTML entities for URL scheme checking.
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let rest = &input[i + 1..];
+            if let Some(hex_rest) = rest.strip_prefix("#x").or_else(|| rest.strip_prefix("#X")) {
+                let digits_len = hex_rest
+                    .bytes()
+                    .take_while(|b| b.is_ascii_hexdigit())
+                    .count();
+                if digits_len > 0 {
+                    if let Ok(code) = u32::from_str_radix(&hex_rest[..digits_len], 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        out.push(ch);
+                        i += 1 + 2 + digits_len;
+                        if bytes.get(i) == Some(&b';') {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+            } else if let Some(dec_rest) = rest.strip_prefix('#') {
+                let digits_len = dec_rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if digits_len > 0 {
+                    if let Ok(code) = dec_rest[..digits_len].parse::<u32>()
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        out.push(ch);
+                        i += 1 + 1 + digits_len;
+                        if bytes.get(i) == Some(&b';') {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+            } else if let Some(semi) = rest.find(';') {
+                let name = &rest[..semi];
+                let decoded = match name.to_ascii_lowercase().as_str() {
+                    "colon" => Some(':'),
+                    "tab" => Some('\t'),
+                    "newline" => Some('\n'),
+                    "sol" => Some('/'),
+                    "amp" => Some('&'),
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i += 1 + semi + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Whitelist check for Markdown link URLs: only `https://`, `http://`, or fragment/relative paths.
 pub fn is_safe_markdown_link_url(raw_url: &str) -> bool {
-    // Strip ASCII control characters and whitespace to defeat obfuscated schemes like `java\tscript:`.
-    let cleaned: String = raw_url
+    // Decode HTML character references first so `javascript&#58;` / `javascript&colon;` / `&#x3a;`
+    // are exposed before scheme inspection, then strip ASCII control chars & whitespace.
+    let decoded = decode_html_entities(raw_url);
+    let cleaned: String = decoded
         .chars()
         .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
         .collect();
@@ -375,20 +503,28 @@ pub fn is_safe_markdown_link_url(raw_url: &str) -> bool {
         return false;
     }
     let lower = cleaned.to_ascii_lowercase();
-    // Block HTML entity obfuscation of scheme characters.
-    if lower.contains("&#") && lower.contains(':') {
-        return false;
-    }
+    let raw_cleaned: String = raw_url
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
+        .collect();
+    let raw_lower = raw_cleaned.to_ascii_lowercase();
+
     if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with('#') {
-        return true;
+        // Ensure the raw URL itself was not entity-obfuscating the scheme prefix.
+        return raw_lower.starts_with("https://")
+            || raw_lower.starts_with("http://")
+            || raw_lower.starts_with('#');
     }
     // Reject protocol-relative `//evil.example` and any explicit unknown/dangerous scheme `foo:`.
     if lower.starts_with("//") {
         return false;
     }
-    // Allow relative paths that do not contain a scheme colon before the first `/`.
+    // Allow relative paths that do not contain a scheme colon or HTML entity before the first `/`.
     let first_slash = lower.find('/').unwrap_or(lower.len());
+    let raw_first_slash = raw_lower.find('/').unwrap_or(raw_lower.len());
     !lower[..first_slash].contains(':')
+        && !raw_lower[..raw_first_slash].contains(':')
+        && !raw_lower[..raw_first_slash].contains('&')
 }
 
 #[cfg(test)]
@@ -476,6 +612,57 @@ Safe paragraph with **bold** and [docs](https://huggingface.co/audio-cpp/audio.c
             sanitized
                 .markdown
                 .contains("[ref-ok]: https://example.com/license")
+        );
+    }
+
+    #[test]
+    fn blocks_unmatched_backtick_multiline_html_and_entity_encoded_schemes() {
+        // 1. Unmatched backtick must not disable HTML stripping or link sanitization for rest of line.
+        let unmatched =
+            "Here is a lone ` backtick <img src=x onerror=alert(1)> and [xss](javascript:alert(2))";
+        let res1 = sanitize_model_card_markdown(unmatched);
+        assert!(!res1.markdown.contains("<img"), "got: {}", res1.markdown);
+        assert!(!res1.markdown.contains("onerror"), "got: {}", res1.markdown);
+        assert!(
+            !res1.markdown.contains("javascript:"),
+            "got: {}",
+            res1.markdown
+        );
+        // Paired inline code spans remain intact.
+        let paired = "Use `<img src=x>` safely and `code` here.";
+        let res_paired = sanitize_model_card_markdown(paired);
+        assert!(res_paired.markdown.contains("`<img src=x>`"));
+
+        // 2. Multi-line raw HTML tags outside fenced code blocks must be stripped.
+        let multiline = "Hello\n<img\nsrc=x\nonerror=alert(1)>\nWorld";
+        let res2 = sanitize_model_card_markdown(multiline);
+        assert!(!res2.markdown.contains("<img"), "got: {}", res2.markdown);
+        assert!(!res2.markdown.contains("onerror"), "got: {}", res2.markdown);
+        assert!(res2.markdown.contains("Hello"));
+        assert!(res2.markdown.contains("World"));
+
+        // 3. Entity-encoded schemes in Markdown links must be rejected.
+        let entity_links = r#"
+[dec](javascript&#58;alert(1))
+[hex](javascript&#x3a;alert(2))
+[named](javascript&colon;alert(3))
+[vbs](vbscript&#58;msgbox(1))
+[data](data&colon;text/html,hi)
+[lead](&#106;avascript:alert(4))
+[ok](docs/readme.md?a=1&b=2)
+"#;
+        let res3 = sanitize_model_card_markdown(entity_links);
+        assert!(!res3.markdown.contains("alert("), "got: {}", res3.markdown);
+        assert!(!res3.markdown.contains("msgbox("), "got: {}", res3.markdown);
+        assert!(
+            !res3.markdown.contains("text/html"),
+            "got: {}",
+            res3.markdown
+        );
+        assert!(
+            res3.markdown.contains("[ok](docs/readme.md?a=1&b=2)"),
+            "got: {}",
+            res3.markdown
         );
     }
 }

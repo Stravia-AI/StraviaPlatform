@@ -466,6 +466,12 @@ impl AttemptObservation {
         if self.usage_confirmed.swap(true, Ordering::AcqRel) {
             return;
         }
+        if usage.input_tokens.is_none()
+            && usage.output_tokens.is_none()
+            && let Some(ledger) = &self.usage_ledger
+        {
+            ledger.confirm(&Default::default());
+        }
         *self.confirmed_usage.lock() = Some(usage.clone());
         if let Some(observer) = &self.observer {
             observer.record(RunEvent::UsageConfirmed {

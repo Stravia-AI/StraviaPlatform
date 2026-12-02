@@ -436,11 +436,31 @@ impl LocalArtifactStore {
                 let upload_id = self.upload_id.clone();
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn(async move {
-                        let _ = tokio::fs::remove_dir_all(store.staging_dir(&upload_id)).await;
-                        if let Ok(Some(row)) = store.load_upload(&upload_id).await {
-                            let _ = store
+                        let staging_dir = store.staging_dir(&upload_id);
+                        if let Err(err) = tokio::fs::remove_dir_all(&staging_dir).await {
+                            if err.kind() == std::io::ErrorKind::NotFound {
+                                tracing::debug!(
+                                    upload_id = %upload_id,
+                                    "artifact staging dir already removed during cleanup"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    upload_id = %upload_id,
+                                    error = ?err,
+                                    "failed to remove artifact staging dir during cleanup"
+                                );
+                            }
+                        }
+                        if let Ok(Some(row)) = store.load_upload(&upload_id).await
+                            && let Err(err) = store
                                 .delete_ready(&principal, &ArtifactId::new(row.artifact_id))
-                                .await;
+                                .await
+                        {
+                            tracing::warn!(
+                                upload_id = %upload_id,
+                                error = ?err,
+                                "failed to delete staged artifact during cleanup"
+                            );
                         }
                     });
                 }

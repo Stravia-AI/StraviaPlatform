@@ -561,6 +561,107 @@ async fn two_phase_admission_and_last_connect_wins_and_inventory_sync() -> anyho
 }
 
 #[tokio::test]
+async fn ce_quota_rejects_second_worker_during_reconnecting_grace_and_allows_original_reconnect()
+-> anyhow::Result<()> {
+    let storage = test_storage();
+    let bootstrap = SidecarBootstrapManager::new();
+    let auth = WorkerAuthService::new(Arc::clone(&storage), Arc::from("inst-test-01"), bootstrap);
+    let registry = make_registry(
+        Arc::clone(&storage),
+        WorkerControlPlaneConfig {
+            reconnect_grace: Duration::from_secs(5),
+            ..Default::default()
+        },
+        Vec::new(),
+    )?;
+
+    let w1 = storage
+        .workers()
+        .create_worker(new_remote_worker("w1-grace"))
+        .await?;
+    let t1 = storage
+        .workers()
+        .issue_enrollment_token(&w1.id, 60_000, 1_000)
+        .await?;
+    let e1 = auth
+        .enroll_worker_at(t1.token.expose_secret(), None, 1_001)
+        .await?;
+    let auth1 = auth
+        .authenticate_worker_bearer(e1.worker_credential.expose_secret())
+        .await?;
+
+    let w2 = storage
+        .workers()
+        .create_worker(new_remote_worker("w2-grace"))
+        .await?;
+    let t2 = storage
+        .workers()
+        .issue_enrollment_token(&w2.id, 60_000, 1_000)
+        .await?;
+    let e2 = auth
+        .enroll_worker_at(t2.token.expose_secret(), None, 1_001)
+        .await?;
+    let auth2 = auth
+        .authenticate_worker_bearer(e2.worker_credential.expose_secret())
+        .await?;
+
+    // Worker A connects -> Online.
+    let (server_w1, mut client_w1) = WorkerControlStream::duplex(16);
+    let reg_c = Arc::clone(&registry);
+    let auth_c = auth1.clone();
+    let task_w1 = tokio::spawn(async move { reg_c.serve_connection(auth_c, server_w1).await });
+    send_worker_msg(&mut client_w1, &hello_msg("rt-a1", 1, Vec::new())).await?;
+    let ack = recv_platform_msg(&mut client_w1).await?;
+    assert!(
+        matches!(ack, PlatformToWorkerMessage::HelloAck(b) if matches!(*b, HelloAck::Accepted { .. }))
+    );
+
+    // Worker A disconnects -> enters ReconnectingGrace.
+    drop(client_w1);
+    task_w1.await??;
+    let snap_a = registry.worker_runtime_state(&w1.id).await.unwrap();
+    assert_eq!(
+        snap_a.connection_state,
+        WorkerRuntimeConnectionState::ReconnectingGrace
+    );
+
+    // Worker B attempts to connect during Worker A's ReconnectingGrace -> MUST be rejected!
+    let (server_w2, mut client_w2) = WorkerControlStream::duplex(16);
+    let reg_c = Arc::clone(&registry);
+    let task_w2 = tokio::spawn(async move { reg_c.serve_connection(auth2, server_w2).await });
+    send_worker_msg(&mut client_w2, &hello_msg("rt-b1", 1, Vec::new())).await?;
+    match recv_platform_msg(&mut client_w2).await? {
+        PlatformToWorkerMessage::HelloAck(ack) => match *ack {
+            HelloAck::Rejected { code, .. } => {
+                assert_eq!(code, HelloRejectCode::WorkerQuotaExceeded);
+            }
+            other => panic!("expected WorkerQuotaExceeded, got {other:?}"),
+        },
+        other => panic!("expected HelloAck, got {other:?}"),
+    }
+    task_w2.await??;
+
+    // Worker A reconnects cleanly within grace -> Accepted!
+    let (server_w1b, mut client_w1b) = WorkerControlStream::duplex(16);
+    let reg_c = Arc::clone(&registry);
+    let task_w1b = tokio::spawn(async move { reg_c.serve_connection(auth1, server_w1b).await });
+    send_worker_msg(&mut client_w1b, &hello_msg("rt-a1", 1, Vec::new())).await?;
+    let ack_reconn = recv_platform_msg(&mut client_w1b).await?;
+    assert!(
+        matches!(ack_reconn, PlatformToWorkerMessage::HelloAck(b) if matches!(*b, HelloAck::Accepted { .. }))
+    );
+    let snap_a2 = registry.worker_runtime_state(&w1.id).await.unwrap();
+    assert_eq!(
+        snap_a2.connection_state,
+        WorkerRuntimeConnectionState::Online
+    );
+
+    drop(client_w1b);
+    task_w1b.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn dual_key_credential_rotation_honors_grace_window_and_confirm() -> anyhow::Result<()> {
     let storage = test_storage();
     let auth = WorkerAuthService::new(

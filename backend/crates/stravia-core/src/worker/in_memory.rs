@@ -93,6 +93,7 @@ struct WorkerSlotState {
     recently_finished_tasks: VecDeque<TaskId>,
     recently_finished_set: HashSet<TaskId>,
     active_component_jobs: HashMap<JobId, ActiveComponentJobEntry>,
+    active_download_jobs: HashSet<JobId>,
     pending_stream_opens: HashMap<StreamId, oneshot::Sender<Result<(), TaskError>>>,
     pending_component_preflights: HashMap<RequestId, oneshot::Sender<ComponentPreflightResult>>,
     pending_hub_resolves: HashMap<RequestId, oneshot::Sender<HubResolveResponse>>,
@@ -134,6 +135,7 @@ impl WorkerSlotState {
             recently_finished_tasks: VecDeque::with_capacity(64),
             recently_finished_set: HashSet::with_capacity(64),
             active_component_jobs: HashMap::new(),
+            active_download_jobs: HashSet::new(),
             pending_stream_opens: HashMap::new(),
             pending_component_preflights: HashMap::new(),
             pending_hub_resolves: HashMap::new(),
@@ -164,6 +166,9 @@ impl WorkerSlotState {
         let mut active_component_job_ids: Vec<JobId> =
             self.active_component_jobs.keys().cloned().collect();
         active_component_job_ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        let mut active_download_job_ids: Vec<JobId> =
+            self.active_download_jobs.iter().cloned().collect();
+        active_download_job_ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         WorkerRuntimeSnapshot {
             worker_id: self.worker_id.clone(),
             connection_state: self.connection_state,
@@ -180,6 +185,7 @@ impl WorkerSlotState {
             telemetry: self.telemetry.clone(),
             active_task_ids,
             active_component_job_ids,
+            active_download_job_ids,
             connected_at_ms: self.connected_at_ms,
             disconnected_at_ms: self.disconnected_at_ms,
             grace_expires_at_ms: self.grace_expires_at_ms,
@@ -868,6 +874,9 @@ impl InMemoryWorkerConnectionRegistry {
             }
             WorkerToPlatformMessage::ModelDownloadFinished(finished) => {
                 let finished = *finished;
+                if let Some(slot) = self.state.write().workers.get_mut(worker_id) {
+                    slot.active_download_jobs.remove(&finished.job_id);
+                }
                 self.persist_download_finished(worker_id, &finished, now_ms)
                     .await;
                 self.emit_event(WorkerEvent::ModelDownload {
@@ -1367,6 +1376,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             if hello.runtime_id.as_str().trim().is_empty()
                 || hello.worker_software_version.trim().is_empty()
             {
+                drop(_adm_guard);
                 let _ = self
                     .send_hello_rejection(
                         &mut *sink,
@@ -1380,6 +1390,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             }
 
             if has_duplicate_models(&hello.snapshot.models) {
+                drop(_adm_guard);
                 let _ = self
                     .send_hello_rejection(
                         &mut *sink,
@@ -1399,6 +1410,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             ) {
                 Ok(n) => n,
                 Err(err) => {
+                    drop(_adm_guard);
                     let _ = self
                         .send_hello_rejection(
                             &mut *sink,
@@ -1412,6 +1424,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             };
 
             let Some(fresh_worker) = self.storage.workers().get_worker(&worker_id).await? else {
+                drop(_adm_guard);
                 let _ = self
                     .send_hello_rejection(
                         &mut *sink,
@@ -1428,7 +1441,9 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 guard
                     .workers
                     .values()
-                    .filter(|slot| slot.worker_id != worker_id && slot.connection_state.is_online())
+                    .filter(|slot| {
+                        slot.worker_id != worker_id && slot.connection_state.occupies_quota_slot()
+                    })
                     .count()
             };
 
@@ -1441,6 +1456,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 runtime_id: hello.runtime_id.clone(),
             };
             if let Err(rej) = admission_policy.evaluate_connect(&adm_req).await {
+                drop(_adm_guard);
                 let _ = self
                     .send_hello_rejection(&mut *sink, rej.code, rej.message, rej.retryable)
                     .await;
@@ -1467,6 +1483,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             {
                 Ok(bundle) => bundle,
                 Err(err) => {
+                    drop(_adm_guard);
                     let _ = self
                         .send_hello_rejection(
                             &mut *sink,
@@ -1576,6 +1593,12 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                     &mut reconcile,
                     &mut post_hello_messages,
                 );
+                slot.active_download_jobs = reconcile
+                    .resume_download_job_ids
+                    .iter()
+                    .chain(reconcile.resend_completed_download_job_ids.iter())
+                    .cloned()
+                    .collect();
 
                 if fresh_worker.admin_state == WorkerAdminState::Draining {
                     post_hello_messages.push(PlatformToWorkerMessage::DrainNotice(DrainNotice {
@@ -1719,24 +1742,10 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 reconcile: Box::new(reconcile),
             }));
             let ack_text = encode_platform_message(&ack)?;
-            if let Err(error) = sink.send(ControlFrame::Text(ack_text)).await {
-                tracing::debug!(worker_id = %worker_id, error = ?error, "failed to write hello_ack");
-                drop(_adm_guard);
-                self.handle_connection_exit(&worker_id, conn_id).await;
-                return Ok(());
-            }
-
-            for post_msg in post_hello_messages {
-                if let Ok(text) = encode_platform_message(&post_msg)
-                    && sink.send(ControlFrame::Text(text)).await.is_err()
-                {
-                    drop(_adm_guard);
-                    self.handle_connection_exit(&worker_id, conn_id).await;
-                    return Ok(());
-                }
-            }
 
             (
+                ack_text,
+                post_hello_messages,
                 fresh_worker.admin_state,
                 hello.runtime_id.clone(),
                 hello.snapshot.models,
@@ -1748,6 +1757,8 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         };
 
         let (
+            ack_text,
+            post_hello_messages,
             admin_state,
             runtime_id,
             models,
@@ -1756,6 +1767,22 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             active_task_ids_snapshot,
             now_ms,
         ) = admitted;
+
+        // Release `admission_lock` before performing WebSocket network I/O.
+        if let Err(error) = sink.send(ControlFrame::Text(ack_text)).await {
+            tracing::debug!(worker_id = %worker_id, error = ?error, "failed to write hello_ack");
+            self.handle_connection_exit(&worker_id, conn_id).await;
+            return Ok(());
+        }
+
+        for post_msg in post_hello_messages {
+            if let Ok(text) = encode_platform_message(&post_msg)
+                && sink.send(ControlFrame::Text(text)).await.is_err()
+            {
+                self.handle_connection_exit(&worker_id, conn_id).await;
+                return Ok(());
+            }
+        }
 
         self.emit_event(WorkerEvent::WorkerState {
             worker_id: worker_id.clone(),
@@ -2450,10 +2477,15 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         worker_id: &str,
         start: ModelDownloadStart,
     ) -> Result<(), WorkerDispatchError> {
+        let job_id = start.job_id.clone();
         self.send_to_online_worker(
             worker_id,
             &PlatformToWorkerMessage::ModelDownloadStart(Box::new(start)),
-        )
+        )?;
+        if let Some(slot) = self.state.write().workers.get_mut(worker_id) {
+            slot.active_download_jobs.insert(job_id);
+        }
+        Ok(())
     }
 
     async fn pause_model_download(

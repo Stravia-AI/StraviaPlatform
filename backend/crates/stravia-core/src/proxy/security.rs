@@ -22,10 +22,6 @@ pub(crate) struct ClientCredential {
 
 impl ClientCredential {
     pub(crate) fn from_secret(secret: Option<String>) -> Self {
-        Self { secret }
-    }
-
-    pub(crate) fn from_raw(secret: Option<String>) -> Self {
         Self {
             secret: secret.and_then(|s| {
                 let trimmed = s.trim();

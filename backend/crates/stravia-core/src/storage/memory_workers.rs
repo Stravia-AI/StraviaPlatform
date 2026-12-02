@@ -32,7 +32,6 @@ use crate::worker::{
 
 #[derive(Debug, Clone)]
 pub(crate) struct MemoryWorkerRouteBinding {
-    pub(crate) backend_id: String,
     pub(crate) route_model_id: String,
     pub(crate) worker_id: String,
     pub(crate) worker_engine_id: String,
@@ -60,12 +59,14 @@ fn now_ms() -> i64 {
 
 impl MemoryWorkerState {
     fn worker_blockers(&self, worker_id: &str) -> Vec<ResourceBlocker> {
+        let mut seen = std::collections::HashSet::new();
         self.route_bindings
             .iter()
             .filter(|binding| binding.worker_id == worker_id)
+            .filter(|binding| seen.insert(binding.route_model_id.clone()))
             .map(|binding| ResourceBlocker {
                 kind: "route".to_owned(),
-                id: binding.backend_id.clone(),
+                id: binding.route_model_id.clone(),
                 label: binding.route_model_id.clone(),
                 detail: Some(format!(
                     "worker_engine={}, model={}",
@@ -81,6 +82,7 @@ impl MemoryWorkerState {
         engine_id: &str,
         model_id: &str,
     ) -> Vec<ResourceBlocker> {
+        let mut seen = std::collections::HashSet::new();
         self.route_bindings
             .iter()
             .filter(|binding| {
@@ -88,9 +90,10 @@ impl MemoryWorkerState {
                     && binding.worker_engine_id == engine_id
                     && binding.worker_model_id == model_id
             })
+            .filter(|binding| seen.insert(binding.route_model_id.clone()))
             .map(|binding| ResourceBlocker {
                 kind: "route".to_owned(),
-                id: binding.backend_id.clone(),
+                id: binding.route_model_id.clone(),
                 label: binding.route_model_id.clone(),
                 detail: Some(format!("worker={worker_id}, engine={engine_id}")),
             })
@@ -263,17 +266,22 @@ impl WorkerStore for MemoryStorage {
         let state = self.worker_state.read().await;
         let models = self.models.read().await;
         let mut blockers = state.worker_blockers(worker_id);
+        let mut seen: std::collections::HashSet<String> =
+            blockers.iter().map(|b| b.id.clone()).collect();
         for route in models.iter() {
             for target in &route.targets {
                 if let Some((wid, eid, mid)) = target.destination.as_worker()
                     && wid.as_str() == worker_id
                 {
-                    blockers.push(ResourceBlocker {
-                        kind: "route".to_owned(),
-                        id: target.id.to_string(),
-                        label: route.model_id.to_string(),
-                        detail: Some(format!("worker_engine={eid}, model={mid}")),
-                    });
+                    let route_id = route.model_id.to_string();
+                    if seen.insert(route_id.clone()) {
+                        blockers.push(ResourceBlocker {
+                            kind: "route".to_owned(),
+                            id: route_id.clone(),
+                            label: route_id,
+                            detail: Some(format!("worker_engine={eid}, model={mid}")),
+                        });
+                    }
                 }
             }
         }
@@ -292,17 +300,22 @@ impl WorkerStore for MemoryStorage {
             return Ok(false);
         }
         let mut blockers = state.worker_blockers(worker_id);
+        let mut seen: std::collections::HashSet<String> =
+            blockers.iter().map(|b| b.id.clone()).collect();
         for route in models.iter() {
             for target in &route.targets {
                 if let Some((wid, eid, mid)) = target.destination.as_worker()
                     && wid.as_str() == worker_id
                 {
-                    blockers.push(ResourceBlocker {
-                        kind: "route".to_owned(),
-                        id: target.id.to_string(),
-                        label: route.model_id.to_string(),
-                        detail: Some(format!("worker_engine={eid}, model={mid}")),
-                    });
+                    let route_id = route.model_id.to_string();
+                    if seen.insert(route_id.clone()) {
+                        blockers.push(ResourceBlocker {
+                            kind: "route".to_owned(),
+                            id: route_id.clone(),
+                            label: route_id,
+                            detail: Some(format!("worker_engine={eid}, model={mid}")),
+                        });
+                    }
                 }
             }
         }
@@ -777,6 +790,8 @@ impl WorkerStore for MemoryStorage {
         let state = self.worker_state.read().await;
         let models = self.models.read().await;
         let mut blockers = state.model_blockers(worker_id, engine_id, model_id);
+        let mut seen: std::collections::HashSet<String> =
+            blockers.iter().map(|b| b.id.clone()).collect();
         for route in models.iter() {
             for target in &route.targets {
                 if let Some((wid, eid, mid)) = target.destination.as_worker()
@@ -784,12 +799,15 @@ impl WorkerStore for MemoryStorage {
                     && eid.as_str() == engine_id
                     && mid.as_str() == model_id
                 {
-                    blockers.push(ResourceBlocker {
-                        kind: "route".to_owned(),
-                        id: target.id.to_string(),
-                        label: route.model_id.to_string(),
-                        detail: Some(format!("worker={worker_id}, engine={engine_id}")),
-                    });
+                    let route_id = route.model_id.to_string();
+                    if seen.insert(route_id.clone()) {
+                        blockers.push(ResourceBlocker {
+                            kind: "route".to_owned(),
+                            id: route_id.clone(),
+                            label: route_id,
+                            detail: Some(format!("worker={worker_id}, engine={engine_id}")),
+                        });
+                    }
                 }
             }
         }
@@ -1109,7 +1127,7 @@ impl WorkerStore for MemoryStorage {
             return Err(ResourceInUseError::new(
                 "download job already active for model",
                 vec![ResourceBlocker {
-                    kind: "download_job".to_owned(),
+                    kind: "model_download_job".to_owned(),
                     id: existing.id.clone(),
                     label: existing.worker_model_id.clone(),
                     detail: Some(existing.status.as_str().to_owned()),

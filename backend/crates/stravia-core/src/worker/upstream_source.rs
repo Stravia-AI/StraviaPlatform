@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use stravia_worker_contract::constants::{COMPONENT_ID_ENGINE_AUDIO, ENGINE_ID_AUDIO_CPP};
 use stravia_worker_contract::{
     FileChecksum, HubFileEntry, HubKind, HubRepoSummary, HubResolveQuery,
@@ -21,6 +22,7 @@ use stravia_worker_contract::{
 use crate::worker::EngineSpecSourceKind;
 
 pub const DEFAULT_UPSTREAM_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_UPSTREAM_CACHE_ENTRIES: usize = 256;
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 const DEFAULT_GITHUB_RAW_BASE: &str = "https://raw.githubusercontent.com";
 const AUDIO_CPP_GITHUB_REPO: &str = "0xShug0/audio.cpp";
@@ -117,6 +119,50 @@ pub trait WorkerEngineUpstreamSource: Send + Sync {
 struct TimedCacheEntry<T> {
     value: T,
     expires_at: Instant,
+}
+
+fn insert_bounded_cache<T>(
+    cache: &mut HashMap<String, TimedCacheEntry<T>>,
+    key: String,
+    value: T,
+    ttl: Duration,
+) {
+    let now = Instant::now();
+    if cache.len() >= MAX_UPSTREAM_CACHE_ENTRIES && !cache.contains_key(&key) {
+        cache.retain(|_, entry| entry.expires_at > now);
+        while cache.len() >= MAX_UPSTREAM_CACHE_ENTRIES {
+            let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            cache.remove(&oldest_key);
+        }
+    }
+    cache.insert(
+        key,
+        TimedCacheEntry {
+            value,
+            expires_at: now + ttl,
+        },
+    );
+}
+
+fn hub_token_fingerprint(gated_token: Option<&str>) -> String {
+    match gated_token {
+        None => "anon".to_owned(),
+        Some(token) => {
+            let digest = Sha256::digest(token.as_bytes());
+            let mut hex = String::with_capacity(digest.len() * 2);
+            for byte in digest {
+                use std::fmt::Write;
+                let _ = write!(&mut hex, "{byte:02x}");
+            }
+            hex
+        }
+    }
 }
 
 /// Community Edition default upstream source connecting directly to GitHub (`0xShug0/audio.cpp`)
@@ -487,12 +533,11 @@ impl WorkerEngineUpstreamSource for GitHubAudioCppSource {
             source_kind: EngineSpecSourceKind::GithubUpstream,
             assets,
         };
-        self.release_cache.lock().insert(
+        insert_bounded_cache(
+            &mut self.release_cache.lock(),
             cache_key,
-            TimedCacheEntry {
-                value: release.clone(),
-                expires_at: Instant::now() + self.cache_ttl,
-            },
+            release.clone(),
+            self.cache_ttl,
         );
         Ok(release)
     }
@@ -631,7 +676,7 @@ impl WorkerEngineUpstreamSource for GitHubAudioCppSource {
             hub.as_str(),
             base_url,
             serde_json::to_string(query).unwrap_or_default(),
-            gated_token.is_some()
+            hub_token_fingerprint(gated_token)
         );
         if let Some(cached) = self.hub_cache.lock().get(&cache_key)
             && cached.expires_at > Instant::now()
@@ -650,12 +695,11 @@ impl WorkerEngineUpstreamSource for GitHubAudioCppSource {
             }
         };
 
-        self.hub_cache.lock().insert(
+        insert_bounded_cache(
+            &mut self.hub_cache.lock(),
             cache_key,
-            TimedCacheEntry {
-                value: repos.clone(),
-                expires_at: Instant::now() + self.cache_ttl,
-            },
+            repos.clone(),
+            self.cache_ttl,
         );
         Ok(repos)
     }

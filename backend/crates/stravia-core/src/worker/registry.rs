@@ -289,6 +289,7 @@ pub struct WorkerRuntimeSnapshot {
     pub telemetry: Option<TelemetrySnapshot>,
     pub active_task_ids: Vec<TaskId>,
     pub active_component_job_ids: Vec<JobId>,
+    pub active_download_job_ids: Vec<JobId>,
     pub connected_at_ms: Option<i64>,
     pub disconnected_at_ms: Option<i64>,
     pub grace_expires_at_ms: Option<i64>,

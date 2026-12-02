@@ -232,9 +232,9 @@ impl ReadTool {
                     },
                 );
                 let (result, diagnostics) =
-                    crate::tool_execution::capture_platform_tool_diagnostics(
+                    crate::tool_execution::capture_platform_tool_diagnostics(Box::pin(
                         self.read(arguments, context),
-                    )
+                    ))
                     .await;
                 let (status, content) = match &result {
                     Ok(output) => {
@@ -264,7 +264,7 @@ impl ReadTool {
                 );
                 result
             } else {
-                self.read(arguments, context).await
+                Box::pin(self.read(arguments, context)).await
             }
         };
         scope
@@ -632,7 +632,7 @@ impl ReadTool {
             }
         })?;
         // 始终进入公网 URL 读取管线，绝不把 Search Turn 记录的 URL 路由到 Artifact 或其他内部命名空间。
-        self.read_public_url(url, source.options, context).await
+        Box::pin(self.read_public_url(url, source.options, context)).await
     }
 
     async fn read_public_url(
@@ -709,17 +709,16 @@ impl ReadTool {
                     && service
                         .has_fetch_providers_in_run(active_run_id, context.principal.api_key_id())
                 {
-                    return self
-                        .deliver_stage2_webpage(
-                            active_run_id,
-                            url,
-                            reason.as_fallback_reason(),
-                            1,
-                            0,
-                            &options,
-                            &context,
-                        )
-                        .await;
+                    return Box::pin(self.deliver_stage2_webpage(
+                        active_run_id,
+                        url,
+                        reason.as_fallback_reason(),
+                        1,
+                        0,
+                        &options,
+                        &context,
+                    ))
+                    .await;
                 }
                 crate::tool_execution::record_platform_tool_diagnostics(
                     crate::interaction_observation::PlatformToolDiagnostics {
@@ -786,16 +785,15 @@ impl ReadTool {
                     transferred_bytes: Some(stage1.transferred_bytes),
                 },
             );
-            return self
-                .read_bytes(
-                    stage1.content_type,
-                    Bytes::from(stage1.body),
-                    Some(stage1.final_url),
-                    None,
-                    options,
-                    context,
-                )
-                .await;
+            return Box::pin(self.read_bytes(
+                stage1.content_type,
+                Bytes::from(stage1.body),
+                Some(stage1.final_url),
+                None,
+                options,
+                context,
+            ))
+            .await;
         }
 
         if !(200..300).contains(&stage1.status) {
@@ -809,17 +807,16 @@ impl ReadTool {
                 && enabled.networking()
                 && service.has_fetch_providers_in_run(active_run_id, context.principal.api_key_id())
             {
-                return self
-                    .deliver_stage2_webpage(
-                        active_run_id,
-                        stage1.final_url,
-                        reason.as_fallback_reason(),
-                        stage1.attempts,
-                        stage1.transferred_bytes,
-                        &options,
-                        &context,
-                    )
-                    .await;
+                return Box::pin(self.deliver_stage2_webpage(
+                    active_run_id,
+                    stage1.final_url,
+                    reason.as_fallback_reason(),
+                    stage1.attempts,
+                    stage1.transferred_bytes,
+                    &options,
+                    &context,
+                ))
+                .await;
             }
             crate::tool_execution::record_platform_tool_diagnostics(
                 crate::interaction_observation::PlatformToolDiagnostics {
@@ -921,8 +918,8 @@ impl ReadTool {
             && enabled.networking()
             && service.has_fetch_providers_in_run(active_run_id, context.principal.api_key_id())
         {
-            return self
-                .deliver_stage2_webpage(
+            return Box::pin(
+                self.deliver_stage2_webpage(
                     active_run_id,
                     stage1.final_url,
                     stravia_web_access::fetch::Stage1EscalationReason::WafChallenge
@@ -931,8 +928,9 @@ impl ReadTool {
                     stage1.transferred_bytes,
                     &options,
                     &context,
-                )
-                .await;
+                ),
+            )
+            .await;
         }
 
         let image = image_mime(&stage1.content_type);
@@ -957,14 +955,14 @@ impl ReadTool {
                 transferred_bytes: Some(stage1.transferred_bytes),
             },
         );
-        self.read_bytes(
+        Box::pin(self.read_bytes(
             stage1.content_type,
             Bytes::from(stage1.body),
             Some(stage1.final_url),
             None,
             options,
             context,
-        )
+        ))
         .await
     }
 
@@ -1705,9 +1703,9 @@ impl PlatformTool for ReadTool {
         context: ToolExecutionContext,
     ) -> Result<PlatformToolOutput, PlatformToolError> {
         if self.internal {
-            self.read(arguments, context).await
+            Box::pin(self.read(arguments, context)).await
         } else {
-            self.read_standalone(arguments, context).await
+            Box::pin(self.read_standalone(arguments, context)).await
         }
     }
 }

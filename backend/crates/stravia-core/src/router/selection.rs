@@ -3167,6 +3167,7 @@ mod tests {
             telemetry: None,
             active_task_ids: Vec::new(),
             active_component_job_ids: Vec::new(),
+            active_download_job_ids: Vec::new(),
             connected_at_ms: Some(1_000),
             disconnected_at_ms: None,
             grace_expires_at_ms: None,

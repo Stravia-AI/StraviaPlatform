@@ -375,8 +375,8 @@ async fn collect_sqlite_worker_blockers(
     conn: &mut sqlx::SqliteConnection<'_>,
     worker_id: &str,
 ) -> anyhow::Result<Vec<ResourceBlocker>> {
-    let rows: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT b.id, m.model_id, b.worker_engine_id, b.model \
+    let rows: Vec<(String, Option<String>, String)> = sqlx::query_as(
+        "SELECT m.model_id, b.worker_engine_id, b.model \
          FROM model_backends b \
          JOIN models m ON m.id = b.model_id \
          WHERE b.backend_kind = 'worker' AND b.worker_id = ? \
@@ -385,19 +385,19 @@ async fn collect_sqlite_worker_blockers(
     .bind(worker_id)
     .fetch_all(conn)
     .await?;
+    let mut seen = std::collections::HashSet::new();
     Ok(rows
         .into_iter()
-        .map(
-            |(backend_id, route_model_id, engine_id, model)| ResourceBlocker {
-                kind: "route".to_owned(),
-                id: backend_id,
-                label: route_model_id,
-                detail: Some(format!(
-                    "worker_engine={}, model={model}",
-                    engine_id.as_deref().unwrap_or("")
-                )),
-            },
-        )
+        .filter(|(route_model_id, _, _)| seen.insert(route_model_id.clone()))
+        .map(|(route_model_id, engine_id, model)| ResourceBlocker {
+            kind: "route".to_owned(),
+            id: route_model_id.clone(),
+            label: route_model_id,
+            detail: Some(format!(
+                "worker_engine={}, model={model}",
+                engine_id.as_deref().unwrap_or("")
+            )),
+        })
         .collect())
 }
 
@@ -1270,15 +1270,15 @@ impl WorkerStore for SqliteStorage {
         engine_id: &str,
         model_id: &str,
     ) -> anyhow::Result<Vec<ResourceBlocker>> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT b.id, m.model_id \
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT DISTINCT m.model_id \
              FROM model_backends b \
              JOIN models m ON m.id = b.model_id \
              WHERE b.backend_kind = 'worker' \
                AND b.worker_id = ? \
                AND b.worker_engine_id = ? \
                AND b.model = ? \
-             ORDER BY m.model_id ASC, b.id ASC",
+             ORDER BY m.model_id ASC",
         )
         .bind(worker_id)
         .bind(engine_id)
@@ -1287,9 +1287,9 @@ impl WorkerStore for SqliteStorage {
         .await?;
         Ok(rows
             .into_iter()
-            .map(|(backend_id, route_model_id)| ResourceBlocker {
+            .map(|(route_model_id,)| ResourceBlocker {
                 kind: "route".to_owned(),
-                id: backend_id,
+                id: route_model_id.clone(),
                 label: route_model_id,
                 detail: Some(format!("worker={worker_id}, engine={engine_id}")),
             })
@@ -1774,7 +1774,7 @@ impl WorkerStore for SqliteStorage {
             return Err(ResourceInUseError::new(
                 "download job already active for model",
                 vec![ResourceBlocker {
-                    kind: "download_job".to_owned(),
+                    kind: "model_download_job".to_owned(),
                     id: existing_id,
                     label: worker_model_id,
                     detail: Some(existing_status),
