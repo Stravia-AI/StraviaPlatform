@@ -18,6 +18,8 @@ pub(crate) struct SignedTurnDigest {
     pub thinking_hash: Option<[u8; 32]>,
     pub visible_hash: Option<[u8; 32]>,
     pub calls_hash: Option<[u8; 32]>,
+    #[serde(default)]
+    pub origin_claude: Option<bool>,
 }
 
 pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -47,7 +49,10 @@ pub(crate) fn hash_canonical_calls(calls: &[(String, Value)]) -> Option<[u8; 32]
     Some(hasher.finalize().into())
 }
 
-fn response_signed_turn_digests(response: &AiResponse) -> Vec<SignedTurnDigest> {
+fn response_signed_turn_digests(
+    response: &AiResponse,
+    origin_claude: Option<bool>,
+) -> Vec<SignedTurnDigest> {
     let mut signatures = Vec::new();
     let mut thinking_text = String::new();
     let mut visible_text = String::new();
@@ -128,6 +133,7 @@ fn response_signed_turn_digests(response: &AiResponse) -> Vec<SignedTurnDigest> 
                     thinking_hash,
                     visible_hash,
                     calls_hash,
+                    origin_claude,
                 })
         })
         .collect()
@@ -157,13 +163,23 @@ struct Generation {
     #[serde(deserialize_with = "deserialize_u64_or_default")]
     input_step: u64,
     finished: bool,
+    #[serde(default)]
+    claude: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct State {
     version: u8,
     trajectory_id: uuid::Uuid,
+    /// Client-side conversation ID used only to verify atomic cell integrity.
     cascade_id: String,
+    /// Account-isolated upstream cascade UUID generated once per `(provider_id, conversation)`
+    /// atomic cell. Stable across model switches and rewind branches on the same account,
+    /// and strictly isolated across cross-account failover so two accounts never emit the
+    /// same `cascade_id`, `requestId` prefix, or `sessionId`.
+    /// `None` only when deserializing legacy v1 state written before this field existed.
+    #[serde(default)]
+    upstream_cascade_id: Option<uuid::Uuid>,
     window_id: String,
     logical_turn_id: String,
     last_execution_id: Option<String>,
@@ -323,6 +339,8 @@ impl Input {
             api_known: api.is_some_and(|v| v.as_i64().is_some() || v.as_str().is_some()),
             claude: api.is_some_and(|v| {
                 v.as_i64() == Some(26) || v.as_str() == Some("API_PROVIDER_ANTHROPIC_VERTEX")
+            }) || model.is_some_and(|v| {
+                v.as_i64() == Some(3) || v.as_str() == Some("MODEL_PROVIDER_ANTHROPIC")
             }),
             google: model.is_some_and(|v| {
                 v.as_i64() == Some(4) || v.as_str() == Some("MODEL_PROVIDER_GOOGLE")
@@ -332,11 +350,12 @@ impl Input {
 }
 
 impl State {
-    fn new(input: &Input, trajectory_id: uuid::Uuid) -> Self {
+    fn new(input: &Input, trajectory_id: uuid::Uuid, upstream_cascade_id: uuid::Uuid) -> Self {
         Self {
             version: 1,
             trajectory_id,
             cascade_id: input.cascade.clone(),
+            upstream_cascade_id: Some(upstream_cascade_id),
             window_id: input.window.clone(),
             logical_turn_id: input.logical.clone(),
             last_execution_id: None,
@@ -354,6 +373,11 @@ impl State {
             rotated_admission_id: input.branched.then(|| input.admission_id.clone()).flatten(),
             signed_turns: Vec::new(),
         }
+    }
+    fn effective_upstream_cascade_id(&self) -> String {
+        self.upstream_cascade_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| self.cascade_id.clone())
     }
     fn begin_with_rotator(
         &mut self,
@@ -419,16 +443,22 @@ impl State {
                 self.step = self.step.max(previous.input_step.saturating_add(1));
                 self.pending_tools.clear();
             }
-            if self.window_id != input.window {
+            let window_changed = self.window_id != input.window;
+            if window_changed {
                 self.window_id = input.window.clone();
-                self.pending_tools.clear();
             }
             if self.logical_turn_id != input.logical {
                 let previous = std::mem::replace(&mut self.logical_turn_id, input.logical.clone());
                 self.last_execution_id = if gap { None } else { Some(previous) };
                 self.step = self.step.saturating_add(1);
+                if window_changed {
+                    self.pending_tools.clear();
+                }
             }
             // Each outstanding emitted call can consume at most one new matching result.
+            // Even when `window_id` changed due to per-turn request control updates (e.g.
+            // `tool_choice` changing between tool-call and tool-result), consume any newly
+            // delivered results for the active logical turn before discarding stale entries.
             let tool_history_dropped = self.pending_tools.iter().any(|pending| {
                 input.result_counts.get(&pending.id).copied().unwrap_or(0) < pending.history_results
             });
@@ -443,6 +473,9 @@ impl State {
                     }
                 }
                 self.pending_tools.retain(|p| p.prior_results != usize::MAX);
+                if window_changed {
+                    self.pending_tools.clear();
+                }
             }
             let ordinal = self.generations;
             self.generations = self.generations.saturating_add(1);
@@ -452,10 +485,13 @@ impl State {
                 ordinal,
                 input_step: self.step,
                 finished: false,
+                claude: Some(input.claude),
             });
         }
         if retry {
-            self.current.as_mut().expect("generation exists").finished = false;
+            let current = self.current.as_mut().expect("generation exists");
+            current.finished = false;
+            current.claude = Some(input.claude);
         }
         self.used_claude |= input.claude;
         self.used_claude_conservative |= input.claude || !input.api_known || input.mixed_providers;
@@ -463,7 +499,7 @@ impl State {
         let generation = self.current.as_ref().expect("generation exists");
         Ok(Labels {
             request_id: format!("{}-{}", self.trajectory_id, generation.ordinal),
-            cascade_id: self.cascade_id.clone(),
+            cascade_id: self.effective_upstream_cascade_id(),
             trajectory_id: self.trajectory_id,
             last_step_index: generation.input_step,
             last_execution_id: self.last_execution_id.clone(),
@@ -488,6 +524,7 @@ impl State {
             })?;
         self.step = generation.input_step.saturating_add(1);
         generation.finished = true;
+        let origin_claude = generation.claude;
         self.pending_tools.retain(|p| p.generation != turn);
         if let Some(response) = response {
             // Keep occurrence offsets only for emitted IDs, not the full input history.
@@ -529,7 +566,7 @@ impl State {
                     }
                 }
             }
-            for digest in response_signed_turn_digests(response) {
+            for digest in response_signed_turn_digests(response, origin_claude) {
                 self.signed_turns
                     .retain(|existing| existing.signature_hash != digest.signature_hash);
                 self.signed_turns.push(digest);
@@ -575,10 +612,20 @@ impl Reservation {
     pub fn begin(input: Input) -> Result<(Self, Labels), PluginError> {
         let cell = state::open(Scope::Conversation, KEY).map_err(PluginError::from)?;
         let mut trajectory = None;
+        let mut upstream_cascade = None;
         let mut rotated_trajectory = None;
         let labels = update(&cell, |state| {
             let mut state = state.unwrap_or_else(|| {
-                State::new(&input, *trajectory.get_or_insert_with(uuid::Uuid::new_v4))
+                let trajectory_id = *trajectory.get_or_insert_with(uuid::Uuid::new_v4);
+                let upstream_cascade_id = *upstream_cascade.get_or_insert_with(|| {
+                    loop {
+                        let candidate = uuid::Uuid::new_v4();
+                        if candidate != trajectory_id {
+                            break candidate;
+                        }
+                    }
+                });
+                State::new(&input, trajectory_id, upstream_cascade_id)
             });
             let mut next_trajectory = || *rotated_trajectory.get_or_insert_with(uuid::Uuid::new_v4);
             let labels = state.begin_with_rotator(&input, &mut next_trajectory)?;
@@ -654,7 +701,7 @@ mod tests {
             .unwrap();
     }
     fn new_state(input: &Input) -> State {
-        State::new(input, uuid::Uuid::nil())
+        State::new(input, uuid::Uuid::nil(), uuid::Uuid::from_u128(1))
     }
 
     #[test]
@@ -1043,7 +1090,11 @@ mod tests {
             if next == 1 { rotated_1 } else { rotated_2 }
         };
         let branch_labels = state.begin_with_rotator(&rewind, &mut rotator).unwrap();
-        assert_eq!(branch_labels.cascade_id, "cascade");
+        assert_eq!(branch_labels.cascade_id, first.cascade_id);
+        assert_eq!(
+            branch_labels.cascade_id,
+            uuid::Uuid::from_u128(1).to_string()
+        );
         assert_eq!(branch_labels.trajectory_id, rotated_1);
         assert_eq!(branch_labels.request_id, format!("{rotated_1}-1"));
         assert_eq!(branch_labels.last_step_index, 2);
@@ -1138,5 +1189,150 @@ mod tests {
         assert_eq!(multi_labels.last_step_index, 2);
         assert!(multi_labels.used_claude_conservative);
         assert!(multi_labels.used_non_gemini_model);
+    }
+
+    #[test]
+    fn model_provider_anthropic_marks_claude_and_cells_isolate_upstream_cascade_id() {
+        use stravia_protocol_contract::protocol::ir::{AiItem, MessageContent, Role};
+        let provider = ProviderSnapshot {
+            provider_id: "antigravity".into(),
+            channel: "oauth".into(),
+            base_url: "https://daily-cloudcode-pa.googleapis.com".into(),
+            protocol: "google-gemini".into(),
+            model: Some("claude-opus-5-5-high".into()),
+            model_metadata: None,
+            credentials: Default::default(),
+            options: Default::default(),
+            client_headers: Vec::new(),
+            operation_metadata: std::collections::BTreeMap::from([
+                (
+                    "client_conversation_id".into(),
+                    serde_json::json!("shared-client-conv"),
+                ),
+                ("context_window_id".into(), serde_json::json!("w1")),
+                ("logical_turn_id".into(), serde_json::json!("l1")),
+                ("model_turn_id".into(), serde_json::json!("m1")),
+                ("model_turn_index".into(), serde_json::json!(0)),
+                (
+                    "model_turn_mixed_providers".into(),
+                    serde_json::json!(false),
+                ),
+            ]),
+        };
+        let req = AiRequest::new(
+            "claude-opus-5-5-high",
+            vec![AiItem {
+                role: Role::User,
+                content: MessageContent::Text(std::sync::Arc::new("hi".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            }],
+        );
+        // `modelProvider` alone (e.g. AICode discovery without `apiProvider`) still detects Claude.
+        for model_provider in [
+            serde_json::json!(3),
+            serde_json::json!("MODEL_PROVIDER_ANTHROPIC"),
+        ] {
+            let input = Input::new(&provider, &req, None, Some(&model_provider)).unwrap();
+            assert!(input.claude);
+            let mut state = State::new(
+                &input,
+                uuid::Uuid::from_u128(0x10),
+                uuid::Uuid::from_u128(0x20),
+            );
+            let labels = state.begin(&input).unwrap();
+            assert!(labels.used_claude);
+            assert!(labels.used_claude_conservative);
+            assert!(labels.used_non_gemini_model);
+            assert_eq!(labels.cascade_id, uuid::Uuid::from_u128(0x20).to_string());
+        }
+        // Two independent cells for the same client_conversation_id (cross-account failover)
+        // emit distinct upstream cascade IDs.
+        let inp = Input::new(
+            &provider,
+            &req,
+            Some(&serde_json::json!(24)),
+            Some(&serde_json::json!(4)),
+        )
+        .unwrap();
+        let mut acct_a = State::new(&inp, uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(0xA));
+        let mut acct_b = State::new(&inp, uuid::Uuid::from_u128(2), uuid::Uuid::from_u128(0xB));
+        let labels_a = acct_a.begin(&inp).unwrap();
+        let labels_b = acct_b.begin(&inp).unwrap();
+        assert_ne!(labels_a.cascade_id, labels_b.cascade_id);
+        assert_ne!(labels_a.cascade_id, "shared-client-conv");
+        assert_ne!(labels_b.cascade_id, "shared-client-conv");
+    }
+
+    #[test]
+    fn tool_continuation_across_control_window_change_counts_tool_step_and_records_origin_claude() {
+        let a = input("a", "first");
+        let mut state = new_state(&a);
+        assert_eq!(state.begin(&a).unwrap().last_step_index, 0);
+        done(&mut state, &a, &[]);
+
+        // Turn 2 emits a tool call (e.g. with tool_choice="required" -> window "w-req").
+        let mut b = input("b", "second");
+        b.window = "w-req".into();
+        let b_labels = state.begin(&b).unwrap();
+        assert_eq!(b_labels.last_step_index, 2);
+        let mut fc_resp = response(&["call_1"]);
+        fc_resp
+            .items
+            .push(stravia_protocol_contract::protocol::ir::AiItem {
+                role: Role::Assistant,
+                content: MessageContent::Blocks(vec![ContentBlock::Thinking {
+                    thinking: "plan".into(),
+                    signature: Some("gemini-sig".into()),
+                }]),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            });
+        state
+            .finish(&b.turn, &b.result_counts, Some(&fc_resp))
+            .unwrap();
+        assert_eq!(state.signed_turns.len(), 1);
+        assert_eq!(state.signed_turns[0].origin_claude, Some(false));
+
+        // Tool-result continuation changes controls (e.g. drops tool_choice -> window "w-auto")
+        // within the same logical turn: matching call_1 MUST still count +1 (step 4 -> reqId /5),
+        // matching official agy 1.5.21 [A-4]/[B-4], while stale pending tools are still cleared.
+        let mut c = input("c", "second");
+        c.window = "w-auto".into();
+        c.result_counts.insert("call_1".into(), 1);
+        let c_labels = state.begin(&c).unwrap();
+        assert_eq!(c_labels.last_step_index, 4);
+        assert!(state.pending_tools.is_empty());
+
+        // Claude turn tags origin_claude = Some(true).
+        let mut d = input("d", "third");
+        d.window = "w-auto".into();
+        d.claude = true;
+        d.google = false;
+        state.begin(&d).unwrap();
+        let mut claude_resp = AiResponse::new("r", "claude-opus-5-5-high");
+        claude_resp
+            .items
+            .push(stravia_protocol_contract::protocol::ir::AiItem {
+                role: Role::Assistant,
+                content: MessageContent::Blocks(vec![ContentBlock::Thinking {
+                    thinking: "claude-thought".into(),
+                    signature: Some("claude-sig".into()),
+                }]),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            });
+        state
+            .finish(&d.turn, &d.result_counts, Some(&claude_resp))
+            .unwrap();
+        let claude_digest = state
+            .signed_turns
+            .iter()
+            .find(|t| t.signature_hash == sha256_bytes(b"claude-sig"))
+            .unwrap();
+        assert_eq!(claude_digest.origin_claude, Some(true));
     }
 }

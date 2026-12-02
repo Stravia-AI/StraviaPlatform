@@ -1,8 +1,11 @@
+use std::collections::{BTreeMap, VecDeque};
+
 use serde_json::{Value, json};
 use stravia_protocol_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
 use stravia_protocol_contract::protocol::ir::{
     AiErrorKind, AiRequest, AiResponse, ContentBlock, MessageContent, ToolChoice,
 };
+use stravia_protocol_contract::thinking::ThinkingLevel;
 use stravia_vendor_common::{ResponseAccumulator, StreamDecoder, common, gemini};
 use stravia_vendor_sdk::{ErrorKind, GuestHost, PluginError, ProviderSnapshot, read_http_body};
 
@@ -10,6 +13,16 @@ use crate::client;
 
 const MAX_BODY: usize = 32 * 1024 * 1024;
 const MAX_EVENT: usize = 16 * 1024 * 1024;
+const MIN_THINKING_BUDGET: i32 = 1024;
+const ANTHROPIC_OUTPUT_BUFFER: i32 = 4000;
+const SKIP_THOUGHT_SIGNATURE_SENTINEL_RAW: &str = "skip_thought_signature_validator";
+// 官方 CLI 1.5.21 ccpa.BuildRequest 将 32 字节哨兵写入 protobuf `bytes` 字段
+// `Part.thought_signature`，protojson 序列化为 Standard Base64。
+const SKIP_THOUGHT_SIGNATURE_SENTINEL_B64: &str = "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=";
+
+fn is_skip_thought_signature_sentinel(sig: &str) -> bool {
+    sig == SKIP_THOUGHT_SIGNATURE_SENTINEL_RAW || sig == SKIP_THOUGHT_SIGNATURE_SENTINEL_B64
+}
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,45 +119,59 @@ pub(crate) fn infer(
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| invalid("Antigravity requires an upstream model"))?;
     // Model families are canonical here; native selectors may be opaque aliases.
-    let imported_tool_history = client::root(&provider) == crate::BASE_URL
-        && gemini::supports_imported_tool_history(&request.model);
+    let canonical_model = request.model.clone();
     let has_explicit_thinking_control =
         request.reasoning.target_control.is_none() && request.reasoning.level.is_some();
-    let (selector_thinking, selector_max_output_tokens, model_enum, api_provider, model_provider) =
-        if let Some(table) = provider
+    let explicit_level = request.reasoning.level;
+    let (
+        selector_thinking,
+        selector_max_output_tokens,
+        selector_supports_thinking,
+        selector_min_thinking_budget,
+        selector_prefers_thinking_level,
+        selector_prefers_thinking_budget,
+        model_enum,
+        api_provider,
+        model_provider,
+    ) = if let Some(table) = provider
+        .model_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.extensions.get(crate::selector::EXTENSION_KEY))
+    {
+        let selection = crate::selector::resolve(table, request.reasoning.target_control.as_ref())?;
+        request.model = selection.id.into();
+        let effort = matches!(
+            request.reasoning.target_control,
+            Some(stravia_protocol_contract::thinking::TargetThinkingControl::Effort { .. })
+        );
+        if effort {
+            // 真实 ID 与强度都来自所选档位；不能让通用 codec 再按 Effort 生成另一种控制。
+            request.reasoning.target_control = None;
+            request.reasoning.level = None;
+        }
+        (
+            selection.thinking,
+            selection.max_output_tokens,
+            selection.supports_thinking,
+            selection.min_thinking_budget,
+            selection.prefers_thinking_level,
+            selection.prefers_thinking_budget,
+            selection.model_enum,
+            selection.api_provider,
+            selection.model_provider,
+        )
+    } else {
+        if let Some(selector) = provider
             .model_metadata
             .as_ref()
-            .and_then(|metadata| metadata.extensions.get(crate::selector::EXTENSION_KEY))
+            .and_then(|metadata| metadata.selector.as_deref())
         {
-            let selection =
-                crate::selector::resolve(table, request.reasoning.target_control.as_ref())?;
-            request.model = selection.id.into();
-            let effort = matches!(
-                request.reasoning.target_control,
-                Some(stravia_protocol_contract::thinking::TargetThinkingControl::Effort { .. })
-            );
-            if effort {
-                // 真实 ID 与强度都来自所选档位；不能让通用 codec 再按 Effort 生成另一种控制。
-                request.reasoning.target_control = None;
-                request.reasoning.level = None;
-            }
-            (
-                selection.thinking,
-                selection.max_output_tokens,
-                selection.model_enum,
-                selection.api_provider,
-                selection.model_provider,
-            )
-        } else {
-            if let Some(selector) = provider
-                .model_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.selector.as_deref())
-            {
-                request.model = selector.into();
-            }
-            (None, None, None, None, None)
-        };
+            request.model = selector.into();
+        }
+        (None, None, None, None, false, false, None, None, None)
+    };
+    let is_claude = is_claude_target(api_provider, model_provider, &request.model);
+    let wrapped_tool_results = collect_wrapped_tool_results(&request);
     // 在跨协议校验前删除 CLI 没有承诺的控制；最后的递归投影仍是唯一出口。
     request.generation.seed = None;
     request.generation.presence_penalty = None;
@@ -155,17 +182,15 @@ pub(crate) fn infer(
     // distinguishes them. Keep its budget/mode precedence and selector behavior.
     let explicit_extended_level = match request.reasoning.target_control.as_ref() {
         Some(stravia_protocol_contract::thinking::TargetThinkingControl::Effort { value }) => {
-            match stravia_protocol_contract::thinking::ThinkingLevel::from_wire(value).ok() {
-                Some(stravia_protocol_contract::thinking::ThinkingLevel::Xhigh) => {
-                    Some("EXTRA_HIGH")
-                }
-                Some(stravia_protocol_contract::thinking::ThinkingLevel::Max) => Some("MAX"),
+            match ThinkingLevel::from_wire(value).ok() {
+                Some(ThinkingLevel::Xhigh) => Some("EXTRA_HIGH"),
+                Some(ThinkingLevel::Max) => Some("MAX"),
                 _ => None,
             }
         }
         None => match request.reasoning.level {
-            Some(stravia_protocol_contract::thinking::ThinkingLevel::Xhigh) => Some("EXTRA_HIGH"),
-            Some(stravia_protocol_contract::thinking::ThinkingLevel::Max) => Some("MAX"),
+            Some(ThinkingLevel::Xhigh) => Some("EXTRA_HIGH"),
+            Some(ThinkingLevel::Max) => Some("MAX"),
             _ => None,
         },
         Some(stravia_protocol_contract::thinking::TargetThinkingControl::Hidden) => None,
@@ -193,13 +218,22 @@ pub(crate) fn infer(
     let object = body
         .as_object_mut()
         .ok_or_else(|| invalid("Gemini request must be an object"))?;
-    object
-        .entry("generationConfig")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(|| invalid("generationConfig must be an object"))?
-        .entry("maxOutputTokens")
-        .or_insert_with(|| json!(selector_max_output_tokens.unwrap_or(65536)));
+    let effective_max_output_tokens = {
+        let gen_config = object
+            .entry("generationConfig")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| invalid("generationConfig must be an object"))?;
+        gen_config
+            .entry("maxOutputTokens")
+            .or_insert_with(|| json!(selector_max_output_tokens.unwrap_or(65536)));
+        gen_config
+            .get("maxOutputTokens")
+            .and_then(Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok())
+            .filter(|&value| value > 0)
+            .unwrap_or(selector_max_output_tokens.unwrap_or(65536))
+    };
     if let Some(level) = explicit_extended_level
         && let Some(thinking) = object
             .get_mut("generationConfig")
@@ -209,27 +243,20 @@ pub(crate) fn infer(
     {
         thinking.insert("thinkingLevel".into(), json!(level));
     }
-    if let Some(control) = selector_thinking.filter(|_| !has_explicit_thinking_control) {
-        let thinking = object
-            .entry("generationConfig")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .ok_or_else(|| invalid("generationConfig must be an object"))?
-            .entry("thinkingConfig")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .ok_or_else(|| invalid("thinkingConfig must be an object"))?;
-        let (field, other, value) = match control {
-            crate::selector::ThinkingControl::Level(level) => {
-                ("thinkingLevel", "thinkingBudget", level)
-            }
-            crate::selector::ThinkingControl::Budget(budget) => {
-                ("thinkingBudget", "thinkingLevel", budget)
-            }
-        };
-        thinking.remove(other);
-        thinking.insert(field.into(), json!(value));
-    }
+    align_thinking_config(
+        object,
+        ThinkingAlignment {
+            selector_thinking,
+            supports_thinking: selector_supports_thinking,
+            min_thinking_budget: selector_min_thinking_budget,
+            prefers_thinking_level: selector_prefers_thinking_level,
+            prefers_thinking_budget: selector_prefers_thinking_budget,
+            has_explicit_thinking_control,
+            explicit_level,
+            is_claude,
+            max_output_tokens: effective_max_output_tokens,
+        },
+    )?;
     // 同协议优先保留 raw 声明的 response schema 和原生工具；不重复添加 canonical 声明。
     // CLI 1.5.19 ccpa.buildFunctionDeclarations 将全部 functionDeclarations 合并入单个工具对象。
     if let Some(groups) = object.get_mut("tools").and_then(Value::as_array_mut)
@@ -262,31 +289,7 @@ pub(crate) fn infer(
             Value::Array(declarations),
         )])));
     }
-    if !object.contains_key("toolConfig") {
-        let config = match tool_choice {
-            Some(ToolChoice::Auto) => Some(("AUTO", None)),
-            Some(ToolChoice::None) => Some(("NONE", None)),
-            Some(ToolChoice::Required) => Some(("ANY", None)),
-            Some(ToolChoice::Named { name }) => Some(("ANY", Some(vec![name]))),
-            Some(ToolChoice::Allowed { names, required }) => {
-                Some((if required { "ANY" } else { "AUTO" }, Some(names)))
-            }
-            Some(ToolChoice::Native(_)) | None => None,
-        };
-        if let Some((mode, name)) = config {
-            let mut calling = serde_json::Map::new();
-            calling.insert("mode".into(), Value::String(mode.into()));
-            if let Some(names) = name {
-                calling.insert(
-                    "allowedFunctionNames".into(),
-                    Value::Array(names.into_iter().map(Value::String).collect()),
-                );
-            }
-            let mut config = serde_json::Map::new();
-            config.insert("functionCallingConfig".into(), Value::Object(calling));
-            object.insert("toolConfig".into(), Value::Object(config));
-        }
-    }
+    align_tool_config(object, tool_choice, is_claude);
     if stop.is_some() || response_format.is_some() {
         let config = object
             .entry("generationConfig")
@@ -321,47 +324,96 @@ pub(crate) fn infer(
     sanitize_request(&mut body)?;
     validate_contents_ending(&body)?;
     strip_malformed_thought_signatures(&mut body);
-    let project = client::project(host, &provider)?;
-    // CLI 1.5.19 ccpahttp.(*Transport).Stream 与 Unary 共用带 Content-Length 的 HTTP/1.1 缓冲请求。
+    let resolved_backend = crate::aicode::resolve_inference_backend(&provider)?;
+    // CLI 1.5.20 ccpahttp.(*Transport).Stream 与 Unary 共用带 Content-Length 的 HTTP/1.1 缓冲请求。
     let headers = client::headers(&provider)?;
+    // 提前校验凭据与 CCPA project（仅当必定走 CCPA 时提前要求 project_id）。
+    let preloaded_project = if matches!(resolved_backend, crate::aicode::ResolvedBackend::Ccpa) {
+        Some(client::project(host, &provider)?)
+    } else {
+        None
+    };
     host.emit_started()?;
     let (reservation, lifecycle_labels) = crate::lifecycle::Reservation::begin(lifecycle_input)?;
     strip_tampered_thought_signatures(&mut body, &lifecycle_labels.signed_turns);
+    strip_cross_model_thought_signatures(&mut body, &lifecycle_labels.signed_turns, is_claude);
     align_model_thought_signatures(&mut body);
-    if imported_tool_history {
-        gemini::prepare_imported_tool_history(&mut body);
+    strip_unsigned_thoughts(&mut body);
+    let include_thoughts = body
+        .pointer("/generationConfig/thinkingConfig/includeThoughts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if client::is_google_managed_root(&provider)
+        && !is_claude
+        && include_thoughts
+        && (gemini::supports_imported_tool_history(&canonical_model)
+            || gemini::supports_imported_tool_history(&model)
+            || selector_supports_thinking == Some(true)
+            || selector_prefers_thinking_level
+            || selector_prefers_thinking_budget)
+    {
+        inject_skip_thought_signature_validators(&mut body);
     }
+    align_function_response_keys(&mut body, wrapped_tool_results);
+    align_function_response_roles(&mut body, is_claude);
     if let Some(parts) = instruction_parts {
         apply_system_prompt_prefix(&mut body, parts);
     }
-    // 会话、项目和请求身份由宿主/本连接生成，不能由下游额外字段指定。
-    if let Some(session) = common::session_affinity(&provider) {
-        body.as_object_mut()
-            .expect("request was validated")
-            .insert("sessionId".into(), json!(native_session_id(session)));
-    }
+    // 对齐 CLI 1.5.21：sessionId 始终由按账号隔离的 cascade_id 经 FNV-1a64 派生，
+    // 同账号切模型与分支保持恒定，跨账号 failover 因独立 lifecycle cell 而天然隔离。
+    body.as_object_mut().expect("request was validated").insert(
+        "sessionId".into(),
+        json!(native_session_id(&lifecycle_labels.cascade_id)),
+    );
     let steps = lifecycle_labels.last_step_index.saturating_add(1);
-    let request = InferenceBody {
-        body: &body,
-        labels: RequestLabels::new(lifecycle_labels, model_enum),
-    };
-    // agy 1.5.11 StreamGenerateContent samples the wall clock on each dispatch,
-    // not at the start of the logical user turn.
-    let request_id = AgentRequestId {
-        cascade_id: &request.labels.cascade_id,
-        timestamp_ms: chrono::Utc::now().timestamp_millis(),
-        trajectory_id: request.labels.trajectory_id,
-        steps,
-    };
-    let envelope = InferenceEnvelope {
-        project: &project,
-        model: &model,
-        request: &request,
-        user_agent: "antigravity",
-        request_type: "agent",
-        request_id,
-    };
+    let labels = RequestLabels::new(lifecycle_labels, model_enum);
+    let label_request_id = labels.request_id.clone();
     let result = (|| {
+        match resolved_backend {
+            crate::aicode::ResolvedBackend::Aicode { forced, mut state } => {
+                let labels_json = serde_json::to_value(&labels)
+                    .map_err(|_| invalid("Antigravity request labels could not be encoded"))?;
+                match crate::aicode::infer(
+                    host,
+                    &provider,
+                    &model,
+                    &body,
+                    &labels_json,
+                    forced,
+                    &mut state,
+                )? {
+                    crate::aicode::InferOutcome::Completed(response, terminal_deltas) => {
+                        return Ok((*response, terminal_deltas));
+                    }
+                    crate::aicode::InferOutcome::FallbackCcpa => {}
+                }
+            }
+            crate::aicode::ResolvedBackend::Ccpa => {}
+        }
+        let project = match preloaded_project {
+            Some(project) => project,
+            None => client::project(host, &provider)?,
+        };
+        let request = InferenceBody {
+            body: &body,
+            labels,
+        };
+        // agy 1.5.11 StreamGenerateContent samples the wall clock on each dispatch,
+        // not at the start of the logical user turn.
+        let request_id = AgentRequestId {
+            cascade_id: &request.labels.cascade_id,
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            trajectory_id: request.labels.trajectory_id,
+            steps,
+        };
+        let envelope = InferenceEnvelope {
+            project: &project,
+            model: &model,
+            request: &request,
+            user_agent: "antigravity",
+            request_type: "agent",
+            request_id,
+        };
         let bytes = serde_json::to_vec(&envelope)
             .map_err(|_| invalid("Antigravity request could not be encoded"))?;
         let response = client::http_start(
@@ -370,7 +422,7 @@ pub(crate) fn infer(
                 method: "POST".into(),
                 url: format!(
                     "{}?alt=sse",
-                    client::endpoint(&provider, "streamGenerateContent")
+                    client::endpoint(host, &provider, "streamGenerateContent")
                 ),
                 headers,
                 body: bytes,
@@ -392,7 +444,7 @@ pub(crate) fn infer(
             write!(
                 error.message,
                 " (Antigravity request_id: {}, attempt_id: {attempt_id})",
-                envelope.request.labels.request_id
+                label_request_id
             )
             .expect("writing to a String cannot fail");
         }
@@ -405,7 +457,7 @@ pub(crate) fn infer(
     Ok(response)
 }
 
-fn read_inference_response(
+pub(crate) fn read_inference_response(
     host: &GuestHost,
     response: stravia_vendor_sdk::HttpResponse,
 ) -> Result<
@@ -767,8 +819,8 @@ fn apply_system_prompt_prefix(request: &mut Value, mut parts: Vec<Value>) {
     }
 }
 
-// 官方 Antigravity CLI 所有推理请求都以 user 角色（用户输入或 functionResponse）结尾，
-// 绝不发出末条为 model 的 prefill/续写请求；在分配生命周期状态前即以 400 拦截。
+// 官方 Antigravity CLI 绝不发出末条为 model 文本/工具调用的 prefill/续写请求；
+// 在编码后、align_function_response_roles 将非 Claude 的 functionResponse 改写为 model 之前以 400 拦截。
 fn validate_contents_ending(body: &Value) -> Result<(), PluginError> {
     let contents = body
         .get("contents")
@@ -870,7 +922,7 @@ fn strip_tampered_thought_signatures(
             if let Some(sig) = part
                 .get("thoughtSignature")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty() && *s != "skip_thought_signature_validator")
+                .filter(|s| !s.is_empty() && !is_skip_thought_signature_sentinel(s))
             {
                 signatures.push(sig.to_owned());
             }
@@ -906,6 +958,125 @@ fn strip_tampered_thought_signatures(
             })
         });
         if tampered {
+            for part in parts.iter_mut() {
+                if let Some(fields) = part.as_object_mut() {
+                    fields.remove("thoughtSignature");
+                }
+            }
+            parts.retain(|part| {
+                !part.as_object().is_some_and(|fields| {
+                    fields.len() == 2
+                        && fields.get("thought") == Some(&Value::Bool(true))
+                        && fields.get("text").and_then(Value::as_str) == Some("")
+                })
+            });
+        }
+    }
+}
+
+fn decode_base64_signature(sig: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    if sig.len() < 64 {
+        return None;
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(sig)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(sig))
+        .ok()
+}
+
+// CCPA Anthropic Vertex 将 Anthropic ASCII Base64 思考签名写入 protobuf `bytes`
+// 字段 `Part.thought_signature`，protojson 会再编码一层 Base64（例如 `Q0FRU3...` ->
+// `CAQSpQQ...` -> 二进制签名）；Gemini 签名则是单层 Base64 包裹的原始二进制 protobuf。
+fn looks_like_ccpa_claude_signature(sig: &str) -> bool {
+    use base64::Engine as _;
+    let Some(decoded) = decode_base64_signature(sig) else {
+        return false;
+    };
+    if decoded.len() < 32 {
+        return false;
+    }
+    let Ok(inner) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    let trimmed = inner.trim_end_matches('=');
+    !trimmed.is_empty()
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'-' || b == b'_')
+        && (base64::engine::general_purpose::STANDARD
+            .decode(inner)
+            .is_ok()
+            || base64::engine::general_purpose::STANDARD_NO_PAD
+                .decode(trimmed)
+                .is_ok())
+}
+
+fn looks_like_gemini_binary_signature(sig: &str) -> bool {
+    let Some(decoded) = decode_base64_signature(sig) else {
+        return false;
+    };
+    decoded.len() >= 32
+        && (std::str::from_utf8(&decoded).is_err()
+            || decoded.iter().any(|&b| !(0x20..0x7f).contains(&b)))
+}
+
+// 对齐官方 CLI 1.5.21 TrajectoryChatConverter.shouldStripThinking (0x9056080)：
+// 跨模型家族切换（Gemini <-> Claude）时，剥离不属于当前目标家族的 thoughtSignature
+// （随后的 strip_unsigned_thoughts 会同步剥离对应的 thought: true 部件，而 Gemini 目标的
+// 无签名 functionCall 会由 inject_skip_thought_signature_validators 补齐 Base64 哨兵）。
+// 优先以会话内 `signed_turns` 记录的 `origin_claude` 精确判定；冷启动/跨账号未命中时，
+// 再按 CCPA Claude 双层 Base64 与 Gemini 原始二进制签名形态兜底隔离。
+fn strip_cross_model_thought_signatures(
+    body: &mut Value,
+    signed_turns: &[crate::lifecycle::SignedTurnDigest],
+    target_is_claude: bool,
+) {
+    let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for content in contents {
+        if content.get("role").and_then(Value::as_str) != Some("model") {
+            continue;
+        }
+        let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        if target_is_claude {
+            for part in parts.iter_mut() {
+                if part
+                    .get("thoughtSignature")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_skip_thought_signature_sentinel)
+                    && let Some(fields) = part.as_object_mut()
+                {
+                    fields.remove("thoughtSignature");
+                }
+            }
+        }
+        let incompatible = parts.iter().any(|part| {
+            let Some(sig) = part
+                .get("thoughtSignature")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && !is_skip_thought_signature_sentinel(s))
+            else {
+                return false;
+            };
+            let sig_hash = crate::lifecycle::sha256_bytes(sig.as_bytes());
+            if let Some(origin) = signed_turns
+                .iter()
+                .find(|recorded| recorded.signature_hash == sig_hash)
+                .and_then(|recorded| recorded.origin_claude)
+            {
+                return origin != target_is_claude;
+            }
+            if target_is_claude {
+                looks_like_gemini_binary_signature(sig)
+            } else {
+                looks_like_ccpa_claude_signature(sig)
+            }
+        });
+        if incompatible {
             for part in parts.iter_mut() {
                 if let Some(fields) = part.as_object_mut() {
                     fields.remove("thoughtSignature");
@@ -988,6 +1159,430 @@ fn align_model_thought_signatures(body: &mut Value) {
                 && fields.get("text").and_then(Value::as_str) == Some("")
         }) {
             parts.remove(source);
+        }
+    }
+}
+
+fn is_claude_target(
+    api_provider: Option<&Value>,
+    model_provider: Option<&Value>,
+    model: &str,
+) -> bool {
+    if let Some(api) = api_provider {
+        if api.as_i64() == Some(26) || api.as_str() == Some("API_PROVIDER_ANTHROPIC_VERTEX") {
+            return true;
+        }
+        if api.as_i64().is_some() || api.as_str().is_some() {
+            if let Some(mp) = model_provider {
+                return mp.as_i64() == Some(3) || mp.as_str() == Some("MODEL_PROVIDER_ANTHROPIC");
+            }
+            return false;
+        }
+    }
+    if let Some(mp) = model_provider {
+        if mp.as_i64() == Some(3) || mp.as_str() == Some("MODEL_PROVIDER_ANTHROPIC") {
+            return true;
+        }
+        if mp.as_i64().is_some() || mp.as_str().is_some() {
+            return false;
+        }
+    }
+    model.to_ascii_lowercase().contains("claude")
+}
+
+struct ThinkingAlignment {
+    selector_thinking: Option<crate::selector::ThinkingControl>,
+    supports_thinking: Option<bool>,
+    min_thinking_budget: Option<i32>,
+    prefers_thinking_level: bool,
+    prefers_thinking_budget: bool,
+    has_explicit_thinking_control: bool,
+    explicit_level: Option<ThinkingLevel>,
+    is_claude: bool,
+    max_output_tokens: i32,
+}
+
+fn static_budget_for_level(level: ThinkingLevel) -> Option<i32> {
+    match level {
+        ThinkingLevel::Off => None,
+        ThinkingLevel::Minimal => Some(1024),
+        ThinkingLevel::Low => Some(2048),
+        ThinkingLevel::Medium => Some(8192),
+        ThinkingLevel::High => Some(16384),
+        ThinkingLevel::Xhigh => Some(24576),
+        ThinkingLevel::Max => Some(32768),
+    }
+}
+
+// 数据驱动对齐 CLI 1.5.21 ccpa.BuildRequest 的 thinkingConfig 逻辑：
+// - 不支持思考的模型强制 {"includeThoughts": false, "thinkingBudget": 0}；
+// - 声明了 thinkingLevel 的模型（Gemini 3+/4 及 Claude Opus/Sonnet 5.5 变体）保持 thinkingLevel；
+// - 声明了 thinkingBudget 或未声明 thinkingLevel 的传统 Claude 思考模型在显式 reasoning.level 下
+//   换算为 thinkingBudget，避免 GoogleEncoder 误发 thinkingLevel；
+// - 否则应用目录档位声明的互斥 thinkingLevel / thinkingBudget。
+fn align_thinking_config(
+    object: &mut serde_json::Map<String, Value>,
+    alignment: ThinkingAlignment,
+) -> Result<(), PluginError> {
+    if alignment.supports_thinking == Some(false) {
+        let thinking = object
+            .entry("generationConfig")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| invalid("generationConfig must be an object"))?
+            .entry("thinkingConfig")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| invalid("thinkingConfig must be an object"))?;
+        thinking.remove("thinkingLevel");
+        thinking.insert("includeThoughts".into(), json!(false));
+        thinking.insert("thinkingBudget".into(), json!(0));
+        return Ok(());
+    }
+    if alignment.has_explicit_thinking_control
+        && let Some(level) = alignment.explicit_level
+    {
+        let uses_budget_mode = alignment.prefers_thinking_budget
+            || (!alignment.prefers_thinking_level && alignment.is_claude);
+        if uses_budget_mode {
+            let thinking = object
+                .entry("generationConfig")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| invalid("generationConfig must be an object"))?
+                .entry("thinkingConfig")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| invalid("thinkingConfig must be an object"))?;
+            thinking.remove("thinkingLevel");
+            if level == ThinkingLevel::Off {
+                thinking.insert("includeThoughts".into(), json!(false));
+                thinking.insert("thinkingBudget".into(), json!(0));
+            } else {
+                let min_budget = alignment
+                    .min_thinking_budget
+                    .filter(|&budget| budget > 0)
+                    .unwrap_or(MIN_THINKING_BUDGET);
+                let raw_budget = static_budget_for_level(level).unwrap_or(min_budget);
+                let limit = alignment.max_output_tokens;
+                let budget = if limit <= min_budget {
+                    limit.saturating_sub(1).max(0)
+                } else {
+                    raw_budget
+                        .min(limit.saturating_sub(ANTHROPIC_OUTPUT_BUFFER))
+                        .max(min_budget)
+                        .min(limit - 1)
+                };
+                thinking.insert("thinkingBudget".into(), json!(budget));
+            }
+        }
+        return Ok(());
+    }
+    if let Some(control) = alignment.selector_thinking {
+        let thinking = object
+            .entry("generationConfig")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| invalid("generationConfig must be an object"))?
+            .entry("thinkingConfig")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| invalid("thinkingConfig must be an object"))?;
+        let (field, other, value) = match control {
+            crate::selector::ThinkingControl::Level(level) => {
+                ("thinkingLevel", "thinkingBudget", level)
+            }
+            crate::selector::ThinkingControl::Budget(budget) => {
+                ("thinkingBudget", "thinkingLevel", budget)
+            }
+        };
+        thinking.remove(other);
+        thinking.insert(field.into(), json!(value));
+    }
+    Ok(())
+}
+
+// 预编码扫描每个工具结果：非 JSON 对象载体（GoogleEncoder 会包装为 {"result": ...}）记录
+// Some(is_error)，原生 JSON 对象载体记录 None 以保持与 functionResponse 队列严格对齐且不误改键名。
+fn collect_wrapped_tool_results(request: &AiRequest) -> BTreeMap<String, VecDeque<Option<bool>>> {
+    let mut wrapped: BTreeMap<String, VecDeque<Option<bool>>> = BTreeMap::new();
+    for item in &request.items {
+        match &item.content {
+            MessageContent::Text(_) => {
+                if let Some(call_id) = item.tool_call_id.as_deref() {
+                    wrapped
+                        .entry(call_id.to_owned())
+                        .or_default()
+                        .push_back(Some(false));
+                }
+            }
+            MessageContent::Blocks(blocks) => {
+                let has_tool_result = blocks
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolResult { .. }));
+                if has_tool_result {
+                    for block in blocks {
+                        if let ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            is_error,
+                            ..
+                        } = block
+                        {
+                            let entry = if content.is_object() {
+                                None
+                            } else {
+                                Some(is_error.unwrap_or(false))
+                            };
+                            wrapped
+                                .entry(tool_use_id.as_str().to_owned())
+                                .or_default()
+                                .push_back(entry);
+                        }
+                    }
+                } else if let Some(call_id) = item.tool_call_id.as_deref() {
+                    wrapped
+                        .entry(call_id.to_owned())
+                        .or_default()
+                        .push_back(Some(false));
+                }
+            }
+        }
+    }
+    wrapped
+}
+
+fn thinking_config_enables_thinking(object: &serde_json::Map<String, Value>) -> bool {
+    object
+        .get("generationConfig")
+        .and_then(|config| config.get("thinkingConfig"))
+        .and_then(Value::as_object)
+        .is_some_and(|thinking| {
+            thinking.get("includeThoughts").and_then(Value::as_bool) == Some(true)
+                || thinking
+                    .get("thinkingLevel")
+                    .is_some_and(|level| match level {
+                        Value::String(s) => !s.is_empty() && s != "THINKING_LEVEL_UNSPECIFIED",
+                        Value::Number(n) => n.as_i64().is_some_and(|v| v != 0),
+                        _ => false,
+                    })
+                || thinking
+                    .get("thinkingBudget")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|budget| budget > 0)
+        })
+}
+
+// 对齐官方 CLI 1.5.21 与 CCPA anthropicconverter.applyToolConfig (0x93ed0e0)：
+// 1. 官方 CLI 正常对话（含默认 auto）始终省略 `toolConfig`，避免向远端发出多余字段。
+// 2. CCPA `anthropicconverter.applyToolConfig` 将 `mode == ANY` 直接译为 Anthropic
+//    `tool_choice: {"type": "any"}`（且忽略 `allowedFunctionNames`），而 Anthropic Vertex
+//    在启用 thinking（含 Claude 4.6/5.5 adaptive thinking）时无条件拒绝强制 tool_choice
+//    返回 400 `invalid_request_error`；因此在 Claude 启用 thinking 时省略强制 `toolConfig`，
+//    同时保留合法的 `NONE`（禁止调用工具）。
+fn align_tool_config(
+    object: &mut serde_json::Map<String, Value>,
+    tool_choice: Option<ToolChoice>,
+    is_claude: bool,
+) {
+    if !object.contains_key("toolConfig") {
+        let config = match tool_choice {
+            Some(ToolChoice::None) => Some(("NONE", None)),
+            Some(ToolChoice::Required) => Some(("ANY", None)),
+            Some(ToolChoice::Named { name }) => Some(("ANY", Some(vec![name]))),
+            Some(ToolChoice::Allowed { names, required }) => {
+                Some((if required { "ANY" } else { "AUTO" }, Some(names)))
+            }
+            Some(ToolChoice::Auto) | Some(ToolChoice::Native(_)) | None => None,
+        };
+        if let Some((mode, names)) = config {
+            let mut calling = serde_json::Map::new();
+            calling.insert("mode".into(), Value::String(mode.into()));
+            if let Some(names) = names.filter(|names| !names.is_empty()) {
+                calling.insert(
+                    "allowedFunctionNames".into(),
+                    Value::Array(names.into_iter().map(Value::String).collect()),
+                );
+            }
+            let mut tool_config = serde_json::Map::new();
+            tool_config.insert("functionCallingConfig".into(), Value::Object(calling));
+            object.insert("toolConfig".into(), Value::Object(tool_config));
+        }
+    }
+
+    let should_omit = object
+        .get("toolConfig")
+        .and_then(|config| config.get("functionCallingConfig"))
+        .and_then(Value::as_object)
+        .is_some_and(|calling| {
+            let mode = calling.get("mode");
+            let is_auto = match mode {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) => {
+                    s.eq_ignore_ascii_case("AUTO")
+                        || s.eq_ignore_ascii_case("MODE_UNSPECIFIED")
+                        || s.is_empty()
+                }
+                Some(Value::Number(n)) => matches!(n.as_i64(), Some(0 | 1)),
+                _ => false,
+            };
+            let is_any = match mode {
+                Some(Value::String(s)) => s.eq_ignore_ascii_case("ANY"),
+                Some(Value::Number(n)) => n.as_i64() == Some(2),
+                _ => false,
+            };
+            let has_allowed = calling
+                .get("allowedFunctionNames")
+                .and_then(Value::as_array)
+                .is_some_and(|names| !names.is_empty());
+
+            // 正常 auto 对话省略 toolConfig；Claude 侧 CCPA 本身忽略 allowedFunctionNames。
+            if is_auto && (!has_allowed || is_claude) {
+                return true;
+            }
+            // Claude 启用 thinking 时省略强制 ANY，避免 Anthropic Vertex 400 invalid_request_error。
+            is_claude && is_any && thinking_config_enables_thinking(object)
+        });
+    if should_omit {
+        object.remove("toolConfig");
+    }
+}
+
+// 对齐官方 CLI 1.5.21：将 GoogleEncoder 合成的 {"result": ...} 映射为 {"output": ...} 或 {"error": ...}；
+// 原生 JSON 对象响应原样保留。
+fn align_function_response_keys(
+    body: &mut Value,
+    mut wrapped: BTreeMap<String, VecDeque<Option<bool>>>,
+) {
+    if wrapped.is_empty() {
+        return;
+    }
+    let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for content in contents {
+        let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts {
+            let Some(fr) = part
+                .get_mut("functionResponse")
+                .and_then(Value::as_object_mut)
+            else {
+                continue;
+            };
+            let Some(id) = fr.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(Some(is_error)) = wrapped.get_mut(id).and_then(VecDeque::pop_front) else {
+                continue;
+            };
+            if let Some(response) = fr.get_mut("response").and_then(Value::as_object_mut)
+                && response.len() == 1
+                && let Some(value) = response.remove("result")
+            {
+                let key = if is_error { "error" } else { "output" };
+                response.insert(key.into(), value);
+            }
+        }
+    }
+}
+
+// 对齐官方 CLI 1.5.21 ccpa.BuildRequest (0x935980f..0x9359836)：
+// apiProvider == 26 (Claude) 的 functionResponse 保持 role="user"；
+// 其余目标（Gemini 等）纯 functionResponse content 改写为 role="model"。
+// 混合文本与 functionResponse 的 user content 维持 role="user"。
+fn align_function_response_roles(body: &mut Value, is_claude: bool) {
+    if is_claude {
+        return;
+    }
+    let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for content in contents {
+        let Some(object) = content.as_object_mut() else {
+            continue;
+        };
+        if object.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let all_function_responses =
+            object
+                .get("parts")
+                .and_then(Value::as_array)
+                .is_some_and(|parts| {
+                    !parts.is_empty()
+                        && parts
+                            .iter()
+                            .all(|part| part.get("functionResponse").is_some())
+                });
+        if all_function_responses {
+            object.insert("role".into(), Value::String("model".into()));
+        }
+    }
+}
+
+// 跨模型续接或篡改剥离后，若某条 model content 没有任何真实 thoughtSignature（不含哨兵），
+// 则剥离该条 content 中所有 thought: true 部件；若该条 model content 随之为空则整体移除。
+fn strip_unsigned_thoughts(body: &mut Value) {
+    let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for content in contents.iter_mut() {
+        if content.get("role").and_then(Value::as_str) != Some("model") {
+            continue;
+        }
+        let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let has_real_signature = parts.iter().any(|part| {
+            part.get("thoughtSignature")
+                .and_then(Value::as_str)
+                .is_some_and(|sig| !sig.is_empty() && !is_skip_thought_signature_sentinel(sig))
+        });
+        if !has_real_signature {
+            parts.retain(|part| part.get("thought") != Some(&Value::Bool(true)));
+        }
+    }
+    contents.retain(|content| {
+        content.get("role").and_then(Value::as_str) != Some("model")
+            || content
+                .get("parts")
+                .and_then(Value::as_array)
+                .is_some_and(|parts| !parts.is_empty())
+    });
+}
+
+// 对齐官方 CLI 1.5.21 ccpa.BuildRequest (0x935a7db..0x935a86c)：
+// 扫描全历史所有 model content（不仅限于末轮），凡首条 functionCall 缺少 thoughtSignature，
+// 均补入 Base64 编码的 skip_thought_signature_validator 哨兵；并行调用仅签首条。
+fn inject_skip_thought_signature_validators(body: &mut Value) {
+    let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for content in contents {
+        if content.get("role").and_then(Value::as_str) != Some("model") {
+            continue;
+        }
+        let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let Some(first_call) = parts
+            .iter_mut()
+            .find(|part| part.get("functionCall").is_some())
+        else {
+            continue;
+        };
+        let missing = match first_call.get("thoughtSignature") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(sig)) => sig.is_empty(),
+            _ => false,
+        };
+        if missing && let Some(fields) = first_call.as_object_mut() {
+            fields.insert(
+                "thoughtSignature".into(),
+                Value::String(SKIP_THOUGHT_SIGNATURE_SENTINEL_B64.into()),
+            );
         }
     }
 }
@@ -1150,6 +1745,8 @@ fn generation(value: &mut Value) -> Result<(), PluginError> {
                         Some(2) => Some("MEDIUM"),
                         Some(3) => Some("HIGH"),
                         Some(4) => Some("MINIMAL"),
+                        // aiplatform.master.GenerationConfig.ThinkingConfig.ThinkingLevel (@ 0x701f9a5)
+                        // 与 anthropicconverter.applyGenerationConfig (@ 0x93eceb9): 5=EXTRA_HIGH, 6=MAX, 7=XHIGH。
                         Some(5) => Some("EXTRA_HIGH"),
                         Some(6) => Some("MAX"),
                         Some(7) => Some("XHIGH"),
@@ -1295,7 +1892,8 @@ fn tool(value: &mut Value) -> Result<(), PluginError> {
     }
     Ok(())
 }
-// Tool parameters use the CLI's narrower Schema subset, independently of response schemas.
+// Tool parameters align with CLI 1.5.20 ccpa.convertMapToSchema (21 fields),
+// independently of response schemas.
 fn tool_schema_projection(value: &mut Value) -> Result<(), PluginError> {
     if value.is_boolean() {
         *value = json!({});
@@ -1305,11 +1903,16 @@ fn tool_schema_projection(value: &mut Value) -> Result<(), PluginError> {
         &[
             "type",
             "format",
+            "title",
             "description",
+            "nullable",
             "default",
             "enum",
             "properties",
+            "propertyOrdering",
             "required",
+            "minProperties",
+            "maxProperties",
             "items",
             "minimum",
             "maximum",
@@ -1318,6 +1921,7 @@ fn tool_schema_projection(value: &mut Value) -> Result<(), PluginError> {
             "minLength",
             "maxLength",
             "pattern",
+            "example",
         ],
     )?;
     let object = value.as_object_mut().expect("validated schema");
@@ -1331,8 +1935,15 @@ fn tool_schema_projection(value: &mut Value) -> Result<(), PluginError> {
     // 沿用 CLI 对不可表达联合类型的宽化投影，不补 OBJECT/ARRAY 收紧可空语义。
     // typed Schema 的结构字段依赖具体类型；保留孤立字段会被上游以 400 拒绝。
     if object.get("type").and_then(Value::as_str) != Some("OBJECT") {
-        object.remove("properties");
-        object.remove("required");
+        for key in [
+            "properties",
+            "required",
+            "propertyOrdering",
+            "minProperties",
+            "maxProperties",
+        ] {
+            object.remove(key);
+        }
     }
     if object.get("type").and_then(Value::as_str) != Some("ARRAY") {
         for key in ["items", "minItems", "maxItems"] {
@@ -1351,7 +1962,14 @@ fn tool_schema_projection(value: &mut Value) -> Result<(), PluginError> {
     }) {
         object.remove("enum");
     }
-    for key in ["minItems", "maxItems", "minLength", "maxLength"] {
+    for key in [
+        "minItems",
+        "maxItems",
+        "minLength",
+        "maxLength",
+        "minProperties",
+        "maxProperties",
+    ] {
         if let Some(value @ Value::Number(_)) = object.get_mut(key) {
             *value = Value::String(value.to_string());
         }
@@ -1989,6 +2607,7 @@ mod tests {
             thinking_hash: crate::lifecycle::hash_nonempty_text("original thought"),
             visible_hash: crate::lifecycle::hash_nonempty_text("original answer"),
             calls_hash: None,
+            origin_claude: Some(false),
         }];
         // Intact replay preserves signature.
         let mut intact = json!({
@@ -2027,6 +2646,422 @@ mod tests {
         assert_eq!(
             tampered["contents"][1]["parts"][1]["text"],
             json!("EDITED answer")
+        );
+    }
+
+    #[test]
+    fn tool_schema_projection_preserves_cli_1_5_20_fields() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/tool-schema-cli-1.5.20.json")).unwrap();
+        let mut schema = fixture["source"].clone();
+        tool_schema_projection(&mut schema).unwrap();
+        assert_eq!(schema, fixture["expected_projection"]);
+    }
+
+    #[test]
+    fn align_thinking_config_distinguishes_opus_5_5_level_legacy_claude_budget_and_non_thinking() {
+        // 1. Legacy Claude (budget/no thinkingLevel): explicit level converts to thinkingBudget & caps below maxOutputTokens - 4000.
+        let mut legacy = json!({
+            "generationConfig": {
+                "maxOutputTokens": 12000,
+                "thinkingConfig": {"includeThoughts": true, "thinkingLevel": "HIGH"}
+            }
+        });
+        align_thinking_config(
+            legacy.as_object_mut().unwrap(),
+            ThinkingAlignment {
+                selector_thinking: None,
+                supports_thinking: Some(true),
+                min_thinking_budget: Some(1024),
+                prefers_thinking_level: false,
+                prefers_thinking_budget: false,
+                has_explicit_thinking_control: true,
+                explicit_level: Some(ThinkingLevel::High),
+                is_claude: true,
+                max_output_tokens: 12000,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            legacy["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts": true, "thinkingBudget": 8000})
+        );
+
+        // 2. Legacy Claude explicit Off -> includeThoughts:false, thinkingBudget:0.
+        let mut legacy_off = json!({
+            "generationConfig": {
+                "maxOutputTokens": 64000,
+                "thinkingConfig": {"includeThoughts": false, "thinkingLevel": "LOW"}
+            }
+        });
+        align_thinking_config(
+            legacy_off.as_object_mut().unwrap(),
+            ThinkingAlignment {
+                selector_thinking: None,
+                supports_thinking: Some(true),
+                min_thinking_budget: Some(1024),
+                prefers_thinking_level: false,
+                prefers_thinking_budget: true,
+                has_explicit_thinking_control: true,
+                explicit_level: Some(ThinkingLevel::Off),
+                is_claude: true,
+                max_output_tokens: 64000,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_off["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts": false, "thinkingBudget": 0})
+        );
+
+        // 3. Claude Opus 5.5 / Sonnet 5.5 (catalog declares thinkingLevel): keeps thinkingLevel intact!
+        let mut opus_5_5 = json!({
+            "generationConfig": {
+                "maxOutputTokens": 64000,
+                "thinkingConfig": {"includeThoughts": true, "thinkingLevel": "MAX"}
+            }
+        });
+        align_thinking_config(
+            opus_5_5.as_object_mut().unwrap(),
+            ThinkingAlignment {
+                selector_thinking: Some(crate::selector::ThinkingControl::Level(200)),
+                supports_thinking: Some(true),
+                min_thinking_budget: None,
+                prefers_thinking_level: true,
+                prefers_thinking_budget: false,
+                has_explicit_thinking_control: true,
+                explicit_level: Some(ThinkingLevel::Max),
+                is_claude: true,
+                max_output_tokens: 64000,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            opus_5_5["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts": true, "thinkingLevel": "MAX"})
+        );
+
+        // 4. Non-thinking model (supportsThinking == false): forces includeThoughts:false + thinkingBudget:0.
+        let mut non_thinking = json!({
+            "generationConfig": {
+                "maxOutputTokens": 64000,
+                "thinkingConfig": {"includeThoughts": true, "thinkingLevel": "HIGH"}
+            }
+        });
+        align_thinking_config(
+            non_thinking.as_object_mut().unwrap(),
+            ThinkingAlignment {
+                selector_thinking: None,
+                supports_thinking: Some(false),
+                min_thinking_budget: None,
+                prefers_thinking_level: false,
+                prefers_thinking_budget: false,
+                has_explicit_thinking_control: true,
+                explicit_level: Some(ThinkingLevel::High),
+                is_claude: false,
+                max_output_tokens: 64000,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            non_thinking["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts": false, "thinkingBudget": 0})
+        );
+    }
+
+    #[test]
+    fn cross_model_thought_stripping_full_history_sentinel_and_function_response_alignment() {
+        let mut body = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "Turn 1"}]},
+                {"role": "model", "parts": [
+                    {"text": "old claude thought", "thought": true},
+                    {"functionCall": {"id": "c1", "name": "read", "args": {}}},
+                    {"functionCall": {"id": "c2", "name": "read", "args": {}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "c1", "name": "read", "response": {"result": "ok"}}},
+                    {"functionResponse": {"id": "c2", "name": "read", "response": {"result": "boom"}}}
+                ]},
+                {"role": "model", "parts": [
+                    {"text": "orphan unsigned thought", "thought": true}
+                ]},
+                {"role": "user", "parts": [{"text": "Turn 2"}]},
+                {"role": "model", "parts": [
+                    {"text": "signed gemini thought", "thought": true},
+                    {"text": "answer", "thoughtSignature": "REAL_GEMINI_SIG"}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "c3", "name": "read", "response": {"result": "native"}}},
+                    {"text": "mixed user follow-up"}
+                ]}
+            ]
+        });
+
+        strip_unsigned_thoughts(&mut body);
+        inject_skip_thought_signature_validators(&mut body);
+        let wrapped = BTreeMap::from([
+            ("c1".into(), VecDeque::from([Some(false)])),
+            ("c2".into(), VecDeque::from([Some(true)])),
+            ("c3".into(), VecDeque::from([None])),
+        ]);
+        align_function_response_keys(&mut body, wrapped);
+
+        let mut claude_body = body.clone();
+        align_function_response_roles(&mut claude_body, true);
+        assert_eq!(claude_body["contents"][2]["role"], "user");
+
+        align_function_response_roles(&mut body, false);
+        assert_eq!(
+            body["contents"],
+            json!([
+                {"role": "user", "parts": [{"text": "Turn 1"}]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "c1", "name": "read", "args": {}}, "thoughtSignature": SKIP_THOUGHT_SIGNATURE_SENTINEL_B64},
+                    {"functionCall": {"id": "c2", "name": "read", "args": {}}}
+                ]},
+                {"role": "model", "parts": [
+                    {"functionResponse": {"id": "c1", "name": "read", "response": {"output": "ok"}}},
+                    {"functionResponse": {"id": "c2", "name": "read", "response": {"error": "boom"}}}
+                ]},
+                {"role": "user", "parts": [{"text": "Turn 2"}]},
+                {"role": "model", "parts": [
+                    {"text": "signed gemini thought", "thought": true},
+                    {"text": "answer", "thoughtSignature": "REAL_GEMINI_SIG"}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "c3", "name": "read", "response": {"result": "native"}}},
+                    {"text": "mixed user follow-up"}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn cross_model_thought_signature_isolation_handles_tracked_and_cold_start_turns() {
+        use base64::Engine as _;
+        // Realistic wire-shaped signatures matching live agy 1.5.21 captures:
+        // - Gemini: single-layer Base64 of raw binary protobuf bytes (`\x12...`)
+        // - CCPA Claude: double-layer Base64 of Anthropic ASCII Base64 thinking signature
+        let gemini_wire_sig = base64::engine::general_purpose::STANDARD
+            .encode([0x12u8, 0x90, 0x02, 0x0a, 0x8d, 0x02, 0x01, 0xff, 0xfe, 0x80].repeat(6));
+        let anthropic_inner = base64::engine::general_purpose::STANDARD
+            .encode([0x08u8, 0x04, 0x12, 0xa5, 0x04, 0x0a, 0x12, 0x08].repeat(6));
+        let claude_wire_sig = base64::engine::general_purpose::STANDARD.encode(&anthropic_inner);
+        assert!(looks_like_gemini_binary_signature(&gemini_wire_sig));
+        assert!(!looks_like_ccpa_claude_signature(&gemini_wire_sig));
+        assert!(looks_like_ccpa_claude_signature(&claude_wire_sig));
+        assert!(!looks_like_gemini_binary_signature(&claude_wire_sig));
+
+        let signed_turns = vec![
+            crate::lifecycle::SignedTurnDigest {
+                signature_hash: crate::lifecycle::sha256_bytes(b"SHORT_GEM_SIG"),
+                thinking_hash: None,
+                visible_hash: None,
+                calls_hash: None,
+                origin_claude: Some(false),
+            },
+            crate::lifecycle::SignedTurnDigest {
+                signature_hash: crate::lifecycle::sha256_bytes(b"SHORT_CLAUDE_SIG"),
+                thinking_hash: None,
+                visible_hash: None,
+                calls_hash: None,
+                origin_claude: Some(true),
+            },
+        ];
+
+        // 1. Target Gemini: strips tracked Claude sig + cold-start Claude wire sig + their thoughts,
+        //    preserves Gemini sigs, and injects Base64 sentinel on Claude's unsigned functionCall.
+        let mut to_gemini = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "T1"}]},
+                {"role": "model", "parts": [
+                    {"text": "gem thought", "thought": true},
+                    {"text": "G1", "thoughtSignature": "SHORT_GEM_SIG"}
+                ]},
+                {"role": "user", "parts": [{"text": "T2"}]},
+                {"role": "model", "parts": [
+                    {"text": "claude thought tracked", "thought": true},
+                    {"functionCall": {"id": "c1", "name": "read", "args": {}}, "thoughtSignature": "SHORT_CLAUDE_SIG"}
+                ]},
+                {"role": "user", "parts": [{"functionResponse": {"id": "c1", "name": "read", "response": {"output": "42"}}}]},
+                {"role": "model", "parts": [
+                    {"text": "claude thought cold-start", "thought": true},
+                    {"text": "C2", "thoughtSignature": claude_wire_sig}
+                ]},
+                {"role": "user", "parts": [{"text": "T3"}]}
+            ]
+        });
+        strip_cross_model_thought_signatures(&mut to_gemini, &signed_turns, false);
+        strip_unsigned_thoughts(&mut to_gemini);
+        inject_skip_thought_signature_validators(&mut to_gemini);
+        assert_eq!(
+            to_gemini["contents"][1]["parts"],
+            json!([
+                {"text": "gem thought", "thought": true},
+                {"text": "G1", "thoughtSignature": "SHORT_GEM_SIG"}
+            ])
+        );
+        assert_eq!(
+            to_gemini["contents"][3]["parts"],
+            json!([
+                {"functionCall": {"id": "c1", "name": "read", "args": {}}, "thoughtSignature": SKIP_THOUGHT_SIGNATURE_SENTINEL_B64}
+            ])
+        );
+        assert_eq!(to_gemini["contents"][5]["parts"], json!([{"text": "C2"}]));
+
+        // 2. Target Claude: strips tracked Gemini sig + cold-start Gemini binary sig + Gemini sentinel
+        //    + their thoughts, while preserving Claude's own thinking & signature.
+        let mut to_claude = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "T1"}]},
+                {"role": "model", "parts": [
+                    {"text": "gem thought tracked", "thought": true},
+                    {"text": "G1", "thoughtSignature": "SHORT_GEM_SIG"}
+                ]},
+                {"role": "user", "parts": [{"text": "T2"}]},
+                {"role": "model", "parts": [
+                    {"text": "gem thought cold", "thought": true},
+                    {"text": "G2", "thoughtSignature": gemini_wire_sig}
+                ]},
+                {"role": "user", "parts": [{"text": "T3"}]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"id": "c2", "name": "read", "args": {}}, "thoughtSignature": SKIP_THOUGHT_SIGNATURE_SENTINEL_B64}
+                ]},
+                {"role": "user", "parts": [{"functionResponse": {"id": "c2", "name": "read", "response": {"output": "ok"}}}]},
+                {"role": "model", "parts": [
+                    {"text": "claude own thought", "thought": true},
+                    {"text": "C3", "thoughtSignature": claude_wire_sig}
+                ]},
+                {"role": "user", "parts": [{"text": "T4"}]}
+            ]
+        });
+        strip_cross_model_thought_signatures(&mut to_claude, &signed_turns, true);
+        strip_unsigned_thoughts(&mut to_claude);
+        assert_eq!(to_claude["contents"][1]["parts"], json!([{"text": "G1"}]));
+        assert_eq!(to_claude["contents"][3]["parts"], json!([{"text": "G2"}]));
+        assert_eq!(
+            to_claude["contents"][5]["parts"],
+            json!([{"functionCall": {"id": "c2", "name": "read", "args": {}}}])
+        );
+        assert_eq!(
+            to_claude["contents"][7]["parts"],
+            json!([
+                {"text": "claude own thought", "thought": true},
+                {"text": "C3", "thoughtSignature": claude_wire_sig}
+            ])
+        );
+    }
+
+    #[test]
+    fn align_tool_config_omits_default_auto_and_claude_forced_tool_choice_when_thinking() {
+        // 1. Normal ToolChoice::Auto omits toolConfig on both Gemini and Claude.
+        for is_claude in [false, true] {
+            let mut body = json!({
+                "generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingLevel": "LOW"}}
+            });
+            align_tool_config(
+                body.as_object_mut().unwrap(),
+                Some(ToolChoice::Auto),
+                is_claude,
+            );
+            assert!(body.get("toolConfig").is_none());
+
+            // Raw Gemini-protocol toolConfig with default AUTO is also omitted.
+            let mut raw_auto = json!({
+                "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+                "generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingLevel": "LOW"}}
+            });
+            align_tool_config(raw_auto.as_object_mut().unwrap(), None, is_claude);
+            assert!(raw_auto.get("toolConfig").is_none());
+        }
+
+        // 2. Claude with thinking enabled omits forced tool_choice (Required / Named / Allowed required / raw ANY)
+        //    to avoid Anthropic Vertex 400 invalid_request_error, while preserving ToolChoice::None.
+        for choice in [
+            Some(ToolChoice::Required),
+            Some(ToolChoice::Named {
+                name: "read".into(),
+            }),
+            Some(ToolChoice::Allowed {
+                names: vec!["read".into()],
+                required: true,
+            }),
+            Some(ToolChoice::Allowed {
+                names: vec!["read".into()],
+                required: false,
+            }),
+        ] {
+            let mut body = json!({
+                "generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingLevel": "HIGH"}}
+            });
+            align_tool_config(body.as_object_mut().unwrap(), choice, true);
+            assert!(body.get("toolConfig").is_none());
+        }
+        let mut claude_raw_any = json!({
+            "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["read"]}},
+            "generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingBudget": 4096}}
+        });
+        align_tool_config(claude_raw_any.as_object_mut().unwrap(), None, true);
+        assert!(claude_raw_any.get("toolConfig").is_none());
+
+        let mut claude_none = json!({
+            "generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingLevel": "LOW"}}
+        });
+        align_tool_config(
+            claude_none.as_object_mut().unwrap(),
+            Some(ToolChoice::None),
+            true,
+        );
+        assert_eq!(
+            claude_none["toolConfig"],
+            json!({"functionCallingConfig": {"mode": "NONE"}})
+        );
+
+        // 3. Claude with thinking disabled (supportsThinking=false -> includeThoughts:false, thinkingBudget:0)
+        //    retains forced toolConfig.
+        let mut claude_no_thinking = json!({
+            "generationConfig": {"thinkingConfig": {"includeThoughts": false, "thinkingBudget": 0}}
+        });
+        align_tool_config(
+            claude_no_thinking.as_object_mut().unwrap(),
+            Some(ToolChoice::Required),
+            true,
+        );
+        assert_eq!(
+            claude_no_thinking["toolConfig"],
+            json!({"functionCallingConfig": {"mode": "ANY"}})
+        );
+
+        // 4. Gemini retains Required, Named, and Allowed with explicit names.
+        let mut gemini_named = json!({
+            "generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingLevel": "MEDIUM"}}
+        });
+        align_tool_config(
+            gemini_named.as_object_mut().unwrap(),
+            Some(ToolChoice::Named {
+                name: "lookup".into(),
+            }),
+            false,
+        );
+        assert_eq!(
+            gemini_named["toolConfig"],
+            json!({"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["lookup"]}})
+        );
+        let mut gemini_allowed_auto = json!({
+            "generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingLevel": "MEDIUM"}}
+        });
+        align_tool_config(
+            gemini_allowed_auto.as_object_mut().unwrap(),
+            Some(ToolChoice::Allowed {
+                names: vec!["lookup".into()],
+                required: false,
+            }),
+            false,
+        );
+        assert_eq!(
+            gemini_allowed_auto["toolConfig"],
+            json!({"functionCallingConfig": {"mode": "AUTO", "allowedFunctionNames": ["lookup"]}})
         );
     }
 }
