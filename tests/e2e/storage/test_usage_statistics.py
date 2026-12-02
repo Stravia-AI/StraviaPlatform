@@ -374,7 +374,11 @@ def route_with_targets(env, model, targets):
         "POST", f"{env['admin']}/api/v1/models",
         payload={
             "model_id": model, "purpose": "inference",
-            "display_name": f"{model} display", "targets": targets,
+            "display_name": f"{model} display",
+            "targets": [
+                {"backend_kind": "provider", **t} if "backend_kind" not in t else t
+                for t in targets
+            ],
         },
         headers=env["auth"],
     )
@@ -1190,6 +1194,7 @@ def test_capability_upstream_failure_counts_as_upstream_error(usage_env):
             payload={
                 "model_id": vision_model, "purpose": "inference",
                 "targets": [{
+                    "backend_kind": "provider",
                     "provider_id": vision_provider, "model": "gpt-4o-mini",
                     "first_token_timeout_ms": 120_000, "target_retry_budget": 0,
                     "target_cooldown_ms": 0,

@@ -79,8 +79,17 @@ for (const enabled of [false, true]) {
             status: 409,
             json: {
               code: 'resource_in_use',
-              error: 'Unbind this Route in Media Generation configuration before changing its purpose',
-              params: { blockers: [{ kind: 'media_generation', id: 'image', name: 'Media Generation (Image)' }] },
+              error: 'Route is still referenced by media generation',
+              params: {
+                blockers: [
+                  {
+                    kind: 'media_generation',
+                    id: 'image',
+                    label: 'Media Generation',
+                    detail: 'Image route',
+                  },
+                ],
+              },
             },
           })
           return

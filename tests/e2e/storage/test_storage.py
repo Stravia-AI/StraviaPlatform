@@ -336,7 +336,7 @@ def test_postgres_installs_schema_and_reconnects_without_replacing_owner(
                         "model_id": "postgres-server-e2e-model",
                         "purpose": "inference",
                         "display_name": "PostgreSQL server E2E model",
-                        "targets": [{"provider_id": provider_id, "model": "gpt-4o-mini"}],
+                        "targets": [{"backend_kind": "provider", "provider_id": provider_id, "model": "gpt-4o-mini"}],
                     },
                     headers=headers,
                 )

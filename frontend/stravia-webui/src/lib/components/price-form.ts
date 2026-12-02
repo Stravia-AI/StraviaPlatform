@@ -126,7 +126,7 @@ function amountsFromPrices(prices: ProviderModelPrices | null | undefined): Pric
   return result
 }
 
-function peakFromCost(peak: PeakPricing): PeakForm {
+export function peakFromCost(peak: PeakPricing): PeakForm {
   return {
     timezone: peak.timezone,
     weekdays: [...new Set(peak.weekdays)].filter((day) => Number.isInteger(day) && day >= 1 && day <= 7).sort(),
@@ -213,6 +213,12 @@ export function tiersChangeValue(form: PriceForm): Record<string, unknown> | nul
 function priceChangeValue(value: PriceFieldValue): Record<string, unknown> | null {
   const amount = value.amount.trim()
   return amount === '' ? null : { amount, currency: value.currency }
+}
+
+export function validatePeakForm(peak: PeakForm): string[] {
+  const errors: string[] = []
+  validatePeak(peak, errors)
+  return errors
 }
 
 function validatePeak(peak: PeakForm, errors: string[]): void {

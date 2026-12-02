@@ -252,7 +252,9 @@ function handleProviderTableRowClick({ event, original }: DataTableRowPointerEve
 
 function providerReferences(provider: Provider): Array<{ route: Route; target: Route['targets'][number] }> {
   return models.flatMap((route) =>
-    route.targets.filter((target) => target.provider_id === provider.id).map((target) => ({ route, target })),
+    route.targets
+      .filter((target) => target.backend_kind === 'provider' && target.provider_id === provider.id)
+      .map((target) => ({ route, target })),
   )
 }
 
@@ -289,17 +291,35 @@ async function deleteModelTarget(route: Route, targetId: string): Promise<void> 
     const updated = await admin.models.update(latest.model_id, {
       targets: latest.targets
         .filter((target) => target.id !== targetId)
-        .map((target) => ({
-          provider_id: target.provider_id,
-          model: target.model,
-          enabled: target.enabled,
-          priority: target.priority,
-          first_token_timeout_ms: target.first_token_timeout_ms,
-          target_retry_budget: target.target_retry_budget,
-          target_cooldown_ms: target.target_cooldown_ms,
-          config_mode: target.config_mode,
-          thinking_level_map: target.thinking_level_map,
-        })),
+        .map((target) =>
+          target.backend_kind === 'worker'
+            ? {
+                backend_kind: 'worker' as const,
+                worker_id: target.worker_id,
+                engine_id: target.engine_id,
+                model: target.model,
+                enabled: target.enabled,
+                priority: target.priority,
+                first_token_timeout_ms: target.first_token_timeout_ms,
+                target_retry_budget: target.target_retry_budget,
+                target_cooldown_ms: target.target_cooldown_ms,
+                config_mode: target.config_mode,
+                ...(target.max_queue_wait_ms != null ? { max_queue_wait_ms: target.max_queue_wait_ms } : {}),
+                thinking_level_map: target.thinking_level_map,
+              }
+            : {
+                backend_kind: 'provider' as const,
+                provider_id: target.provider_id,
+                model: target.model,
+                enabled: target.enabled,
+                priority: target.priority,
+                first_token_timeout_ms: target.first_token_timeout_ms,
+                target_retry_budget: target.target_retry_budget,
+                target_cooldown_ms: target.target_cooldown_ms,
+                config_mode: target.config_mode,
+                thinking_level_map: target.thinking_level_map,
+              },
+        ),
     })
     queryClient.setQueryData<Route[]>(['models'], (current) =>
       current?.map((model) => (model.id === updated.id ? updated : model)),

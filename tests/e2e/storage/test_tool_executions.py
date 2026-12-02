@@ -218,7 +218,7 @@ def test_public_tool_execution_cleanup_and_restart(
         for modality in ["image", "text"]:
             routes[modality] = admin(session, "POST", "/api/v1/models", {
                 "model_id": "fixture-" + modality, "purpose": {"image": "image_generation", "text": "inference"}[modality],
-                "targets": [{"provider_id": provider["id"], "model": "fixture-model",
+                "targets": [{"backend_kind": "provider", "provider_id": provider["id"], "model": "fixture-model",
                              "first_token_timeout_ms": 200_000}],
             })
         admin(session, "PUT", "/api/v1/media-generation/config", {

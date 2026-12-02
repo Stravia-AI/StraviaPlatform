@@ -124,7 +124,6 @@ export function isRouteBindingError(error: unknown): boolean {
     (code === 'resource_in_use' && hasMediaGenerationBlocker(payload?.params))
   )
 }
-
 export function unrepresentableThinkingTarget(error: unknown): { providerId: string; modelId: string } | null {
   const payload = resolveErrorPayload(error).payload
   if (payload?.code !== 'THINKING_CONTROL_UNREPRESENTABLE') return null
@@ -267,17 +266,27 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
     }
     case 'ROUTE_PURPOSE_UNREGISTERED': {
       const provider_id = extractString(payload.params, 'provider_id')
+      const worker_id = extractString(payload.params, 'worker_id')
+      const engine_id = extractString(payload.params, 'worker_engine_id') || extractString(payload.params, 'engine_id')
       const model_id = extractString(payload.params, 'model_id')
+      if (worker_id && engine_id && model_id) {
+        return m.backend_error_route_purpose_unregistered_worker({ worker_id, engine_id, model_id }, options)
+      }
       return provider_id && model_id
         ? m.backend_error_route_purpose_unregistered_target({ provider_id, model_id }, options)
         : m.backend_error_route_purpose_unregistered({}, options)
     }
     case 'ROUTE_PURPOSE_MISMATCH': {
       const provider_id = extractString(payload.params, 'provider_id')
+      const worker_id = extractString(payload.params, 'worker_id')
+      const engine_id = extractString(payload.params, 'worker_engine_id') || extractString(payload.params, 'engine_id')
       const model_id = extractString(payload.params, 'model_id')
       const requested = extractString(payload.params, 'purpose')
       const known = routePurposes.find((value) => value === requested)
       const purpose = known ? routePurposeLabels[known]({}, options) : requested
+      if (worker_id && engine_id && model_id && purpose) {
+        return m.backend_error_route_purpose_mismatch_worker({ worker_id, engine_id, model_id, purpose }, options)
+      }
       return provider_id && model_id && purpose
         ? m.backend_error_route_purpose_mismatch_target({ provider_id, model_id, purpose }, options)
         : m.backend_error_route_purpose_mismatch({}, options)
@@ -288,7 +297,7 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       if (hasMediaGenerationBlocker(payload.params)) {
         return m.backend_error_route_image_generation_bound({}, options)
       }
-      return m.backend_error_unknown({ message: payload.message || raw }, options)
+      return m.backend_error_resource_in_use({}, options)
     }
     case 'ROUTE_IMAGE_GENERATION_BOUND':
     case 'ROUTE_WEB_SEARCH_BOUND': {
@@ -299,6 +308,30 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       const route_id = extractRouteId(payload.params)
       return route_id ? m.backend_error_route_context({ route_id, message }, options) : message
     }
+    case 'WORKER_NOT_FOUND': {
+      const worker_id = extractString(payload.params, 'worker_id')
+      return worker_id
+        ? m.backend_error_worker_not_found({ worker_id }, options)
+        : m.backend_error_worker_not_found_generic({}, options)
+    }
+    case 'WORKER_MODEL_NOT_FOUND': {
+      const worker_id = extractString(payload.params, 'worker_id')
+      const engine_id = extractString(payload.params, 'worker_engine_id') || extractString(payload.params, 'engine_id')
+      const model_id = extractString(payload.params, 'model_id')
+      return worker_id && engine_id && model_id
+        ? m.backend_error_worker_model_not_found({ worker_id, engine_id, model_id }, options)
+        : m.backend_error_worker_model_not_found_generic({}, options)
+    }
+    case 'WORKER_MODEL_UNAVAILABLE': {
+      const worker_id = extractString(payload.params, 'worker_id')
+      const engine_id = extractString(payload.params, 'worker_engine_id') || extractString(payload.params, 'engine_id')
+      const model_id = extractString(payload.params, 'model_id')
+      return worker_id && engine_id && model_id
+        ? m.backend_error_worker_model_unavailable({ worker_id, engine_id, model_id }, options)
+        : m.backend_error_worker_model_unavailable_generic({}, options)
+    }
+    case 'THINKING_MAP_NOT_SUPPORTED':
+      return m.backend_error_thinking_map_not_supported({}, options)
     case 'WEB_SEARCH_ROUTE_UNAVAILABLE':
       return m.web_search_external_route_unavailable({}, options)
     case 'route_purpose_mismatch':

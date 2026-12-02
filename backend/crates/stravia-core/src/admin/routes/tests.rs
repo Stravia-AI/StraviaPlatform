@@ -100,7 +100,8 @@ async fn remote_compaction_requires_a_native_protocol() -> anyhow::Result<()> {
 async fn remote_compaction_requires_every_configured_target() -> anyhow::Result<()> {
     let (_dir, gateway, provider) = route_fixture_with_protocol("open-responses").await?;
     let admin = gateway.admin();
-    let mut targets = vec![json!({"provider_id":provider.id,"model":"upstream-model"})];
+    let mut targets =
+        vec![json!({"backend_kind":"provider","provider_id":provider.id,"model":"upstream-model"})];
     for (protocol, native) in [("open-responses", true), ("anthropic-messages", false)] {
         let other = admin
             .create_provider(CreateProvider {
@@ -122,7 +123,7 @@ async fn remote_compaction_requires_every_configured_target() -> anyhow::Result<
             "limit":{"context":if native {128000} else {64000}},
             "modalities":{"input":if native {vec!["text","image"]} else {vec!["text"]},"output":["text"]}
         })).await?;
-        targets.push(json!({"provider_id":other.id,"model":"upstream-model","enabled":native}));
+        targets.push(json!({"backend_kind":"provider","provider_id":other.id,"model":"upstream-model","enabled":native}));
     }
     let eligible = admin
         .create_model(serde_json::from_value(json!({
@@ -202,7 +203,7 @@ fn modality_route_input(
         "model_id": route_id,
         "purpose": modality,
         "targets": models.iter().map(|(model, enabled)| json!({
-            "provider_id": provider_id, "model": model, "enabled": enabled
+            "backend_kind": "provider", "provider_id": provider_id, "model": model, "enabled": enabled
         })).collect::<Vec<_>>()
     }))
     .expect("valid Route test input")
@@ -575,10 +576,10 @@ async fn one_click_modality_selection_and_duplicate_binding_revalidate_outputs()
     let (_dir, gateway, provider) = route_fixture().await?;
     let admin = gateway.admin();
     let missing_route = admin
-        .bind_route(BindRouteInput {
+        .bind_route(BindRouteInput::Provider {
             route_id: Some("not-created".into()),
             provider_id: provider.id.clone(),
-            provider_model_id: "upstream-model".into(),
+            model: "upstream-model".into(),
             priority: None,
             first_token_timeout_ms: None,
             target_retry_budget: None,
@@ -601,10 +602,10 @@ async fn one_click_modality_selection_and_duplicate_binding_revalidate_outputs()
         )
         .await?;
         let result = admin
-            .bind_route(BindRouteInput {
+            .bind_route(BindRouteInput::Provider {
                 route_id: None,
                 provider_id: provider.id.clone(),
-                provider_model_id: id.into(),
+                model: id.into(),
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
@@ -637,10 +638,10 @@ async fn one_click_modality_selection_and_duplicate_binding_revalidate_outputs()
         )
         .await?;
     let error = admin
-        .bind_route(BindRouteInput {
+        .bind_route(BindRouteInput::Provider {
             route_id: None,
             provider_id: provider.id.clone(),
-            provider_model_id: "text".into(),
+            model: "text".into(),
             priority: None,
             first_token_timeout_ms: None,
             target_retry_budget: None,
@@ -651,10 +652,10 @@ async fn one_click_modality_selection_and_duplicate_binding_revalidate_outputs()
     assert!(error.to_string().contains("ROUTE_PURPOSE_MISMATCH"));
     assert_eq!(admin.get_model("text").await?.purpose, Some(Inference));
     let connected = admin
-        .bind_route(BindRouteInput {
+        .bind_route(BindRouteInput::Provider {
             route_id: Some("image".into()),
             provider_id: provider.id.clone(),
-            provider_model_id: "dual".into(),
+            model: "dual".into(),
             priority: None,
             first_token_timeout_ms: None,
             target_retry_budget: None,
@@ -663,10 +664,10 @@ async fn one_click_modality_selection_and_duplicate_binding_revalidate_outputs()
         .await?;
     assert_eq!(connected.purpose, Some(ImageGeneration));
     let error = admin
-        .bind_route(BindRouteInput {
+        .bind_route(BindRouteInput::Provider {
             route_id: Some("image".into()),
             provider_id: provider.id.clone(),
-            provider_model_id: "upstream-model".into(),
+            model: "upstream-model".into(),
             priority: None,
             first_token_timeout_ms: None,
             target_retry_budget: None,
@@ -804,10 +805,10 @@ async fn historical_route_requires_explicit_modality_and_disabled_image_referenc
         );
     }
     let error = admin
-        .bind_route(BindRouteInput {
+        .bind_route(BindRouteInput::Provider {
             route_id: Some("historical".into()),
             provider_id: provider.id.clone(),
-            provider_model_id: "dual".into(),
+            model: "dual".into(),
             priority: None,
             first_token_timeout_ms: None,
             target_retry_budget: None,
@@ -990,7 +991,7 @@ fn route_wire_inputs_require_targets_and_reject_legacy_fields() {
         "model_id": "client-model",
         "purpose": "inference",
         "display_name": "Friendly model",
-        "targets": [{"provider_id": "provider", "model": "upstream-model"}]
+        "targets": [{"backend_kind": "provider", "provider_id": "provider", "model": "upstream-model"}]
     }));
     assert!(current.is_ok());
 
@@ -1024,8 +1025,17 @@ fn route_wire_inputs_require_targets_and_reject_legacy_fields() {
 }
 
 #[test]
-fn route_target_wire_input_rejects_removed_weight() {
+fn route_target_wire_input_rejects_removed_weight_and_missing_backend_kind() {
+    let implicit_provider = serde_json::from_value::<CreateTarget>(json!({
+        "provider_id": "provider",
+        "model": "upstream-model"
+    }));
+    assert!(
+        implicit_provider.is_err(),
+        "implicit provider target without backend_kind must be rejected"
+    );
     let target = serde_json::from_value::<CreateTarget>(json!({
+        "backend_kind": "provider",
         "provider_id": "provider",
         "model": "upstream-model",
         "weight": 100
@@ -1036,20 +1046,43 @@ fn route_target_wire_input_rejects_removed_weight() {
     );
     assert!(
         serde_json::from_value::<CreateTarget>(json!({
+            "backend_kind": "provider",
             "id": "caller-id", "provider_id": "provider", "model": "upstream-model"
         }))
         .is_err()
     );
+    assert!(
+        serde_json::from_value::<CreateTarget>(json!({
+            "backend_kind": "provider",
+            "provider_id": "provider",
+            "model": "upstream-model",
+            "max_queue_wait_ms": 5000
+        }))
+        .is_err()
+    );
+    let worker = serde_json::from_value::<CreateTarget>(json!({
+        "backend_kind": "worker",
+        "worker_id": "worker-1",
+        "engine_id": "audiocpp",
+        "model": "kokoro",
+        "max_queue_wait_ms": 5000
+    }))
+    .expect("valid discriminated worker target");
+    assert_eq!(worker.worker_id.as_deref(), Some("worker-1"));
+    assert_eq!(worker.worker_engine_id.as_deref(), Some("audiocpp"));
+    assert_eq!(worker.max_queue_wait_ms, Some(5000));
 }
 
 #[test]
 fn route_target_wire_input_defaults_enabled_and_accepts_disabled() {
     let enabled = serde_json::from_value::<CreateTarget>(json!({
+        "backend_kind": "provider",
         "provider_id": "provider",
         "model": "upstream-model"
     }))
     .expect("Target without enabled");
     let disabled = serde_json::from_value::<CreateTarget>(json!({
+        "backend_kind": "provider",
         "provider_id": "provider",
         "model": "standby-model",
         "enabled": false
@@ -1057,10 +1090,12 @@ fn route_target_wire_input_defaults_enabled_and_accepts_disabled() {
     .expect("disabled Target");
 
     let missing_model = serde_json::from_value::<CreateTarget>(json!({
+        "backend_kind": "provider",
         "provider_id": "research-provider",
         "model": null
     }));
     let blank = serde_json::from_value::<CreateTarget>(json!({
+        "backend_kind": "provider",
         "provider_id": "provider",
         "model": "   "
     }))
@@ -1442,8 +1477,10 @@ async fn one_click_bind_is_idempotent_and_uses_upstream_id_as_route_id() -> anyh
     let admin = gateway.admin();
     let routes = RouteModule::new(&admin.gw);
     let input = RouteBind::OneClick {
-        provider_id: provider.id.clone(),
-        provider_model_id: "upstream-model".into(),
+        target: RouteBindTarget::Provider {
+            provider_id: provider.id.clone(),
+            model: "upstream-model".into(),
+        },
     };
 
     let first = routes.bind(input.clone()).await?;
@@ -1498,8 +1535,10 @@ async fn route_ids_are_compared_exactly_when_binding() -> anyhow::Result<()> {
         routes
             .bind(RouteBind::At {
                 route_id: route_id.into(),
-                provider_id: provider.id.clone(),
-                provider_model_id: "upstream-model".into(),
+                target: RouteBindTarget::Provider {
+                    provider_id: provider.id.clone(),
+                    model: "upstream-model".into(),
+                },
                 priority: 1,
                 first_token_timeout_ms: DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
                 target_retry_budget: DEFAULT_TARGET_RETRY_BUDGET,
@@ -1706,8 +1745,10 @@ async fn bind_treats_case_variants_of_one_inventory_model_as_a_single_target() -
         routes
             .bind(RouteBind::At {
                 route_id: "cased-route".into(),
-                provider_id: provider.id.clone(),
-                provider_model_id: provider_model_id.into(),
+                target: RouteBindTarget::Provider {
+                    provider_id: provider.id.clone(),
+                    model: provider_model_id.into(),
+                },
                 priority: 1,
                 first_token_timeout_ms: DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
                 target_retry_budget: DEFAULT_TARGET_RETRY_BUDGET,
@@ -1763,7 +1804,7 @@ async fn target_statuses_use_exact_route_id_and_never_storage_id() -> anyhow::Re
     assert_eq!(
         statuses
             .iter()
-            .map(|status| status.target_id.as_str())
+            .map(RouteTargetStatus::target_id)
             .collect::<Vec<_>>(),
         route
             .targets
@@ -1877,8 +1918,10 @@ async fn unavailable_provider_model_cannot_be_bound_as_a_new_target() -> anyhow:
 
     let error = RouteModule::new(&admin.gw)
         .bind(RouteBind::OneClick {
-            provider_id: provider.id.clone(),
-            provider_model_id: "upstream-model".into(),
+            target: RouteBindTarget::Provider {
+                provider_id: provider.id.clone(),
+                model: "upstream-model".into(),
+            },
         })
         .await
         .expect_err("unavailable Provider Model must be rejected");
@@ -1958,16 +2001,20 @@ async fn unbinding_the_last_target_deletes_the_route() -> anyhow::Result<()> {
     let routes = RouteModule::new(&admin.gw);
     routes
         .bind(RouteBind::OneClick {
-            provider_id: provider.id.clone(),
-            provider_model_id: "upstream-model".into(),
+            target: RouteBindTarget::Provider {
+                provider_id: provider.id.clone(),
+                model: "upstream-model".into(),
+            },
         })
         .await?;
 
     let remaining = routes
         .unbind(RouteUnbind {
             route_id: "upstream-model".into(),
-            provider_id: provider.id,
-            provider_model_id: "upstream-model".into(),
+            target: RouteUnbindTarget::Provider {
+                provider_id: provider.id,
+                model: "upstream-model".into(),
+            },
         })
         .await?;
 
@@ -3351,6 +3398,409 @@ async fn worker_engine_routes_enforce_capabilities_and_skip_non_inference_thinki
     assert_eq!(switched.purpose, Some(RoutePurpose::AudioSpeech));
     assert!(switched.supported_thinking_levels.is_empty());
     assert!(switched.targets[0].thinking_level_map.is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn polymorphic_audio_routes_bind_unbind_billing_and_blockers_roundtrip() -> anyhow::Result<()>
+{
+    use crate::pricing::{BillingConfig, CurrencyKind, PeakPricing, PeakWindow};
+    use rust_decimal::Decimal;
+    use stravia_worker_contract::{
+        DeploymentMode, ModelCapabilityMetadata, ModelInstallState, ModelPurposeKind,
+        WorkerAdminState,
+    };
+
+    let (_dir, gateway, provider) = route_fixture_with_protocol("openai-compatible").await?;
+    let admin = gateway.admin();
+
+    // Register cloud TTS, STT, Image, and WebSearch provider models
+    register_output_model(
+        &admin,
+        &provider.id,
+        "cloud-tts",
+        json!({
+            "name": "Cloud TTS",
+            "modalities": {"input": ["text"], "output": ["audio"]},
+            "capabilities": ["audio_speech"]
+        }),
+    )
+    .await?;
+    register_output_model(
+        &admin,
+        &provider.id,
+        "cloud-stt",
+        json!({
+            "name": "Cloud STT",
+            "modalities": {"input": ["audio"], "output": ["text"]},
+            "capabilities": ["audio_transcription"]
+        }),
+    )
+    .await?;
+    register_output_model(
+        &admin,
+        &provider.id,
+        "cloud-img",
+        json!({
+            "name": "Cloud Image",
+            "modalities": {"input": ["text"], "output": ["image"]}
+        }),
+    )
+    .await?;
+
+    // Create a worker + TTS & STT models
+    let worker = gateway
+        .storage
+        .workers()
+        .create_worker(crate::worker::CreateWorker {
+            deployment_mode: DeploymentMode::Remote,
+            name: "audio-worker-1".into(),
+            notes: String::new(),
+            tags: Vec::new(),
+            admin_state: WorkerAdminState::Active,
+            node_policy: Default::default(),
+            cost_config_json: None,
+        })
+        .await?;
+    gateway
+        .storage
+        .workers()
+        .sync_worker_models(
+            &worker.id,
+            &[
+                crate::worker::ReportedWorkerModel {
+                    engine_id: "audiocpp".into(),
+                    model_id: "kokoro-tts".into(),
+                    install_state: ModelInstallState::Ready,
+                    disk_bytes: 256_000_000,
+                    capabilities: ModelCapabilityMetadata {
+                        supported_purposes: vec![ModelPurposeKind::AudioSpeech],
+                        supports_streaming: true,
+                        ..Default::default()
+                    },
+                    source: None,
+                    last_reported_at: 1_700_000_000_000,
+                },
+                crate::worker::ReportedWorkerModel {
+                    engine_id: "audiocpp".into(),
+                    model_id: "whisper-stt".into(),
+                    install_state: ModelInstallState::Ready,
+                    disk_bytes: 512_000_000,
+                    capabilities: ModelCapabilityMetadata {
+                        supported_purposes: vec![ModelPurposeKind::AudioTranscription],
+                        supports_timestamps: true,
+                        ..Default::default()
+                    },
+                    source: None,
+                    last_reported_at: 1_700_000_000_000,
+                },
+            ],
+            1_700_000_000_000,
+        )
+        .await?;
+
+    // 1. Mixed audio_speech route with provider + worker in the same priority lane + max_queue_wait_ms + PerMillionCharacters billing
+    let peak = PeakPricing {
+        timezone: "UTC".into(),
+        weekdays: vec![1, 2, 3, 4, 5],
+        ranges: vec![PeakWindow {
+            start: "09:00".into(),
+            end: "18:00".into(),
+        }],
+        multiplier: Decimal::new(15, 1),
+    };
+    let mut worker_target = CreateTarget::worker(&worker.id, "audiocpp", "kokoro-tts");
+    worker_target.priority = Some(10);
+    worker_target.max_queue_wait_ms = Some(4_500);
+    let mut provider_target = CreateTarget::provider(&provider.id, "cloud-tts");
+    provider_target.priority = Some(10);
+
+    let tts_route = admin
+        .create_model(CreateRoute {
+            purpose: RoutePurpose::AudioSpeech,
+            model_id: "tts-hybrid".into(),
+            display_name: Some("Hybrid TTS".into()),
+            balance: Some("traffic_equalization".into()),
+            targets: vec![provider_target.clone(), worker_target.clone()],
+            default_thinking_level: None,
+            billing: Some(BillingConfig::PerMillionCharacters {
+                amount: Decimal::new(1500, 2),
+                currency: CurrencyKind::Usd,
+                peak: Some(peak.clone()),
+            }),
+        })
+        .await?;
+    assert_eq!(tts_route.purpose, Some(RoutePurpose::AudioSpeech));
+    assert_eq!(tts_route.targets.len(), 2);
+    assert_eq!(
+        tts_route.billing,
+        Some(BillingConfig::PerMillionCharacters {
+            amount: Decimal::new(1500, 2),
+            currency: CurrencyKind::Usd,
+            peak: Some(peak.clone()),
+        })
+    );
+
+    // Verify clean discriminated JSON serialization of TargetView
+    let serialized = serde_json::to_value(&tts_route)?;
+    let targets_json = serialized["targets"].as_array().expect("targets array");
+    let prov_json = targets_json
+        .iter()
+        .find(|t| t["backend_kind"] == "provider")
+        .expect("provider target");
+    assert_eq!(prov_json["provider_id"], provider.id);
+    assert_eq!(prov_json["model"], "cloud-tts");
+    assert!(prov_json.get("worker_id").is_none());
+    assert!(prov_json.get("engine_id").is_none());
+
+    let work_json = targets_json
+        .iter()
+        .find(|t| t["backend_kind"] == "worker")
+        .expect("worker target");
+    assert_eq!(work_json["worker_id"], worker.id);
+    assert_eq!(work_json["engine_id"], "audiocpp");
+    assert_eq!(work_json["model"], "kokoro-tts");
+    assert_eq!(work_json["max_queue_wait_ms"], 4_500);
+    assert!(work_json.get("provider_id").is_none());
+
+    // 2. Reject non-inference thinking_level_map on create & update
+    let mut bad_thinking_target = CreateTarget::provider(&provider.id, "cloud-tts");
+    bad_thinking_target.thinking_level_map = vec![crate::thinking::ThinkingLevelMapping {
+        level: ThinkingLevel::High,
+        control: stravia_runtime_contract::thinking::TargetThinkingControl::Hidden,
+        source: crate::thinking::ThinkingMappingSource::Overridden,
+    }];
+    let thinking_err = admin
+        .create_model(CreateRoute {
+            purpose: RoutePurpose::AudioSpeech,
+            model_id: "tts-bad-thinking".into(),
+            display_name: None,
+            balance: None,
+            targets: vec![bad_thinking_target],
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await
+        .expect_err("non-inference route must reject non-empty thinking_level_map");
+    assert!(
+        thinking_err
+            .to_string()
+            .contains("THINKING_MAP_NOT_SUPPORTED")
+    );
+
+    // 3. PerAudioMinute and PerImage billing round-trips
+    let stt_route = admin
+        .create_model(CreateRoute {
+            purpose: RoutePurpose::AudioTranscription,
+            model_id: "stt-hybrid".into(),
+            display_name: None,
+            balance: None,
+            targets: vec![
+                CreateTarget::provider(&provider.id, "cloud-stt"),
+                CreateTarget::worker(&worker.id, "audiocpp", "whisper-stt"),
+            ],
+            default_thinking_level: None,
+            billing: Some(BillingConfig::PerAudioMinute {
+                amount: Decimal::new(6, 3),
+                currency: CurrencyKind::Usd,
+                peak: Some(peak.clone()),
+            }),
+        })
+        .await?;
+    assert_eq!(
+        stt_route.billing,
+        Some(BillingConfig::PerAudioMinute {
+            amount: Decimal::new(6, 3),
+            currency: CurrencyKind::Usd,
+            peak: Some(peak),
+        })
+    );
+
+    let img_route = admin
+        .create_model(CreateRoute {
+            purpose: RoutePurpose::ImageGeneration,
+            model_id: "img-billed".into(),
+            display_name: None,
+            balance: None,
+            targets: vec![CreateTarget::provider(&provider.id, "cloud-img")],
+            default_thinking_level: None,
+            billing: Some(BillingConfig::PerImage {
+                amount: Decimal::new(4, 2),
+                currency: CurrencyKind::Usd,
+                peak: None,
+            }),
+        })
+        .await?;
+    assert_eq!(
+        img_route.billing,
+        Some(BillingConfig::PerImage {
+            amount: Decimal::new(4, 2),
+            currency: CurrencyKind::Usd,
+            peak: None,
+        })
+    );
+
+    // 4. Worker one-click bind & unbind
+    let bound_worker_route = admin
+        .bind_route(BindRouteInput::Worker {
+            route_id: None,
+            worker_id: worker.id.clone(),
+            engine_id: "audiocpp".into(),
+            model: "kokoro-tts".into(),
+            priority: None,
+            first_token_timeout_ms: None,
+            target_retry_budget: None,
+            target_cooldown_ms: None,
+            max_queue_wait_ms: Some(3_000),
+        })
+        .await?;
+    assert_eq!(bound_worker_route.model_id, "kokoro-tts");
+    assert_eq!(bound_worker_route.purpose, Some(RoutePurpose::AudioSpeech));
+    assert_eq!(bound_worker_route.targets.len(), 1);
+    assert_eq!(bound_worker_route.targets[0].max_queue_wait_ms, Some(3_000));
+
+    // Also bind cloud provider into the same route
+    let combined = admin
+        .bind_route(BindRouteInput::Provider {
+            route_id: Some("kokoro-tts".into()),
+            provider_id: provider.id.clone(),
+            model: "cloud-tts".into(),
+            priority: Some(5),
+            first_token_timeout_ms: None,
+            target_retry_budget: None,
+            target_cooldown_ms: None,
+        })
+        .await?;
+    assert_eq!(combined.targets.len(), 2);
+
+    // Unbind worker target leaves provider target
+    let after_unbind_worker = admin
+        .unbind_route(UnbindRouteInput::Worker {
+            route_id: "kokoro-tts".into(),
+            worker_id: worker.id.clone(),
+            engine_id: "audiocpp".into(),
+            model: "kokoro-tts".into(),
+        })
+        .await?
+        .expect("route remains with provider target");
+    assert_eq!(after_unbind_worker.targets.len(), 1);
+    assert!(after_unbind_worker.targets[0].provider_id().is_some());
+
+    // Unbind last provider target deletes route
+    let after_unbind_last = admin
+        .unbind_route(UnbindRouteInput::Provider {
+            route_id: "kokoro-tts".into(),
+            provider_id: provider.id.clone(),
+            model: "cloud-tts".into(),
+        })
+        .await?;
+    assert!(after_unbind_last.is_none());
+
+    // 5. Target statuses for mixed route
+    let statuses = admin.get_model_target_statuses("tts-hybrid").await?;
+    assert_eq!(statuses.len(), 2);
+    assert!(statuses.iter().any(|s| matches!(
+        s,
+        RouteTargetStatus::Provider { provider_id, model, .. }
+            if provider_id == &provider.id && model == "cloud-tts"
+    )));
+    assert!(statuses.iter().any(|s| matches!(
+        s,
+        RouteTargetStatus::Worker {
+            worker_id,
+            engine_id,
+            model,
+            worker_online: false,
+            model_ready: true,
+            active_queue_depth: 0,
+            ..
+        } if worker_id == &worker.id && engine_id == "audiocpp" && model == "kokoro-tts"
+    )));
+
+    // 6. Unified 409 resource_in_use blockers on delete & purpose change (media_generation + media_understanding + web_search)
+    gateway
+        .storage
+        .settings()
+        .set(
+            crate::media_generation::config::SETTINGS_KEY,
+            &json!({"enabled": false, "image": {"route_id": "img-billed"}}).to_string(),
+        )
+        .await?;
+    let del_err = admin
+        .delete_model("img-billed")
+        .await
+        .expect_err("deleting route bound to media_generation must fail with ResourceInUseError");
+    let in_use = del_err
+        .downcast_ref::<crate::ResourceInUseError>()
+        .expect("ResourceInUseError");
+    assert_eq!(in_use.blockers.len(), 1);
+    assert_eq!(in_use.blockers[0].kind, "media_generation");
+    assert_eq!(in_use.blockers[0].id, "image");
+
+    // Bind an inference route to media_understanding (image) and verify delete + purpose change return ResourceInUseError
+    register_output_model(
+        &admin,
+        &provider.id,
+        "vision-inf",
+        json!({
+            "name": "Vision Inf",
+            "modalities": {"input": ["text", "image"], "output": ["text", "image"]},
+            "reasoning_efforts": ["medium"]
+        }),
+    )
+    .await?;
+    let vision_route = admin
+        .create_model(CreateRoute {
+            purpose: RoutePurpose::Inference,
+            model_id: "vision-bound".into(),
+            display_name: None,
+            balance: None,
+            targets: vec![CreateTarget::provider(&provider.id, "vision-inf")],
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await?;
+    let img_def_id = stravia_runtime_contract::agent::AgentDefinitionId::new(
+        stravia_media::MediaKind::Image.definition_id(),
+    );
+    let mut img_def = gateway
+        .agent_definitions
+        .get_current(&img_def_id)
+        .await?
+        .config;
+    img_def.model_id = Some(vision_route.model_id.to_string());
+    gateway
+        .agent_definitions
+        .patch_config(&img_def_id, img_def)
+        .await?;
+
+    let mu_purpose_err = admin
+        .update_model(
+            "vision-bound",
+            UpdateRoute {
+                purpose: Some(RoutePurpose::ImageGeneration),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("changing purpose of media_understanding bound route must fail");
+    let mu_in_use = mu_purpose_err
+        .downcast_ref::<crate::ResourceInUseError>()
+        .expect("ResourceInUseError");
+    assert_eq!(mu_in_use.blockers.len(), 1);
+    assert_eq!(mu_in_use.blockers[0].kind, "media_understanding");
+    assert_eq!(mu_in_use.blockers[0].id, "image");
+
+    let mu_del_err = admin
+        .delete_model("vision-bound")
+        .await
+        .expect_err("deleting media_understanding bound route must fail");
+    let mu_del_in_use = mu_del_err
+        .downcast_ref::<crate::ResourceInUseError>()
+        .expect("ResourceInUseError");
+    assert_eq!(mu_del_in_use.blockers.len(), 1);
+    assert_eq!(mu_del_in_use.blockers[0].kind, "media_understanding");
 
     Ok(())
 }

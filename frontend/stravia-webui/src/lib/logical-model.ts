@@ -5,6 +5,8 @@ import type { Route, RoutePurpose } from '#lib/types.js'
 export const routePurposeLabels = {
   inference: m.route_purpose_inference,
   image_generation: m.route_purpose_image_generation,
+  audio_speech: m.route_purpose_audio_speech,
+  audio_transcription: m.route_purpose_audio_transcription,
   web_search: m.route_purpose_web_search,
 } satisfies Record<RoutePurpose, () => string>
 

@@ -6,32 +6,50 @@ import type { Path } from '$app/types'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import ArrowDownIcon from '@lucide/svelte/icons/arrow-down'
 import ArrowUpIcon from '@lucide/svelte/icons/arrow-up'
+import AudioLinesIcon from '@lucide/svelte/icons/audio-lines'
 import CheckIcon from '@lucide/svelte/icons/check'
 import CirclePlusIcon from '@lucide/svelte/icons/circle-plus'
+import CpuIcon from '@lucide/svelte/icons/cpu'
 import EllipsisIcon from '@lucide/svelte/icons/ellipsis'
 import GripVerticalIcon from '@lucide/svelte/icons/grip-vertical'
 import ImageIcon from '@lucide/svelte/icons/image'
 import MergeIcon from '@lucide/svelte/icons/merge'
 import MessageSquareIcon from '@lucide/svelte/icons/message-square'
+import MicIcon from '@lucide/svelte/icons/mic'
 import PlusIcon from '@lucide/svelte/icons/plus'
 import SearchIcon from '@lucide/svelte/icons/search'
 import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import { tick, untrack } from 'svelte'
+import { SvelteMap } from 'svelte/reactivity'
 import { toast } from 'svelte-sonner'
 import { admin, currencyQueryOptions, invalidateRouteCatalogs } from '#lib/admin-client.js'
+import { isResourceConflictError } from '#lib/auth.js'
 import { modelIdFromCatalogId } from '#lib/catalog-model-id.js'
-import { isRouteBindingError, localizeBackendErrorMessage, unrepresentableThinkingTarget } from '#lib/backend-error.js'
+import { localizeBackendErrorMessage, unrepresentableThinkingTarget } from '#lib/backend-error.js'
 import { startDragAutoscroll } from '#lib/drag-autoscroll.js'
 import { beginPointerDrag } from '#lib/pointer-drag.js'
 import { idNameOption, type SearchComboboxOption } from '#lib/search-combobox-option.js'
 import { formatList } from '#lib/format.js'
 import { currencyForKind } from '#lib/money.js'
-import { routePurposeLabels } from '#lib/logical-model.js'
+import { effectiveModelDisplayName, routePurposeLabels } from '#lib/logical-model.js'
 import { protocolDisplayName, resolveProtocol } from '#lib/protocol.js'
+import {
+  billingModeLabel,
+  billingUnitHelp,
+  billingUnitSuffix,
+  buildRouteBilling,
+  isUnitBillingMode,
+  orderedBillingModesForPurpose,
+  routeBillingDraftFromModel,
+  supportsUnitPeakPricing,
+  validateUnitBillingAmount,
+  type RouteBillingMode,
+} from '#lib/route-billing-form.js'
 import { routePurposes, type RoutePurpose } from '#lib/types.js'
+import PeakPricingEditor from '#lib/components/peak-pricing-editor.svelte'
 import PriceEditor from '#lib/components/price-editor.svelte'
-import { buildModelCostJson, emptyPriceForm, priceFormFromCost, type PriceForm } from '#lib/components/price-form.js'
+import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
 
 import {
   thinkingControlContext,
@@ -42,12 +60,14 @@ import type {
   CurrencyKind,
   Provider,
   ProviderModelSummary,
+  ResourceBlocker,
   Route,
-  RouteBilling,
   RouteSelectionStrategy,
+  TargetBackendKind,
   TargetRuntimeStatus,
   ThinkingLevel,
   ThinkingLevelMapping,
+  WorkerModelInventoryItem,
 } from '#lib/types.js'
 import {
   addRouteTarget,
@@ -59,6 +79,8 @@ import {
   groupLaneTargetsByModel,
   hasOtherSameTypeProvidersForModel,
   inheritGroupConfigForNewTarget,
+  isTargetConfigured,
+  isWorkerModelSelectable,
   mergeLaneIntoUpper,
   moveModelGroupToDock,
   moveModelGroupToInsertion,
@@ -78,6 +100,8 @@ import {
   targetProviderType,
   THINKING_LEVELS,
   updateModelGroupConfig,
+  workerModelCompositeKey,
+  workerModelSupportsPurpose,
   type RouteTargetForm,
   type RouteTargetGroupScope,
   type RouteTargetInsertion,
@@ -114,8 +138,6 @@ interface Props {
   onSaved?: () => void
 }
 
-type BillingMode = 'none' | 'per_call' | 'per_token'
-
 type ActiveDrag = { kind: 'target'; key: string } | { kind: 'group'; key: string; keys: string[]; model: string } | null
 
 interface GroupSheetState {
@@ -129,13 +151,20 @@ interface GroupSheetState {
 interface BatchAddSheetState {
   open: boolean
   sessionId: number
+  initialSource: TargetBackendKind
   scope: RouteTargetGroupScope
   model: string
   providerType: string
 }
 
 const UNSPECIFIED_THINKING_LEVEL = 'unspecified'
-const purposeIcons = { inference: MessageSquareIcon, image_generation: ImageIcon, web_search: SearchIcon }
+const purposeIcons = {
+  inference: MessageSquareIcon,
+  image_generation: ImageIcon,
+  web_search: SearchIcon,
+  audio_speech: AudioLinesIcon,
+  audio_transcription: MicIcon,
+} satisfies Record<RoutePurpose, typeof MessageSquareIcon>
 
 const DROP_ZONE_SELECTOR = [
   '[data-slot="target-priority-connector"]',
@@ -157,30 +186,29 @@ let form = $state({
   defaultThinkingLevel: initialModel?.default_thinking_level ?? UNSPECIFIED_THINKING_LEVEL,
 })
 
-const initialBilling = untrack(() => initialModel?.billing ?? null)
-let billingMode = $state<BillingMode>(initialBilling?.mode ?? 'none')
-let billingAmount = $state(initialBilling?.mode === 'per_call' ? initialBilling.amount : '')
-let billingCurrency = $state<CurrencyKind>(initialBilling?.mode === 'per_call' ? initialBilling.currency : 'usd')
-let billingPrice = $state<PriceForm>(
-  initialBilling?.mode === 'per_token' ? priceFormFromCost(initialBilling.price) : emptyPriceForm(),
-)
+let billing = $state(untrack(() => routeBillingDraftFromModel(initialModel?.billing)))
+let billingTouched = $state(false)
 let billingErrors = $state<string[]>([])
 const billingCurrencyQuery = createQuery(() => currencyQueryOptions())
 const customCurrency = $derived(billingCurrencyQuery.data ?? null)
-const billingAmountIssue = $derived.by(() => {
-  if (billingMode !== 'per_call') return ''
-  const value = billingAmount.trim()
-  return /^(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(value) && Number(value) >= 0
-    ? ''
-    : m.billing_amount_invalid()
-})
+const billingModes = $derived(orderedBillingModesForPurpose(form.purpose))
+const billingAmountIssue = $derived(isUnitBillingMode(billing.mode) ? validateUnitBillingAmount(billing.amount) : '')
 
 let targets = $state<RouteTargetForm[]>(
   untrack(() => createRouteTargetForms(initialModel, initialProviderId, initialModelId)),
 )
+const workerInventoryCache = new SvelteMap<string, WorkerModelInventoryItem[]>()
 let saving = $state(false)
 let saveError = $state('')
 let initialized = $state(false)
+
+let deleteConfirmOpen = $state(false)
+let deleting = $state(false)
+let conflictOpen = $state(false)
+let conflictAction = $state<'save' | 'delete'>('save')
+let conflictTitle = $state('')
+let conflictBlockers = $state<ResourceBlocker[]>([])
+let conflictRetrying = $state(false)
 
 let targetEditorOpen = $state(false)
 let targetEditorTarget = $state<RouteTargetForm>()
@@ -199,6 +227,7 @@ let groupSheet = $state<GroupSheetState>({
 let batchAddSheet = $state<BatchAddSheetState>({
   open: false,
   sessionId: 0,
+  initialSource: 'provider',
   scope: { enabled: false },
   model: '',
   providerType: '',
@@ -212,7 +241,10 @@ function draftTarget(target: RouteTargetForm) {
   return {
     key: target.key,
     id: target.id,
+    backendKind: target.backendKind,
     providerId: target.providerId,
+    workerId: target.workerId,
+    engineId: target.engineId,
     model: target.model,
     enabled: target.enabled,
     priority: target.priority,
@@ -220,6 +252,7 @@ function draftTarget(target: RouteTargetForm) {
     firstTokenTimeoutSeconds: target.firstTokenTimeoutSeconds,
     targetRetryBudget: target.targetRetryBudget,
     targetCooldownSeconds: target.targetCooldownSeconds,
+    maxQueueWaitMs: target.maxQueueWaitMs,
     thinkingLevelMap: target.thinkingLevelMap.map((row) => ({ ...row, control: { ...row.control } })),
   }
 }
@@ -229,10 +262,11 @@ function draftSnapshot() {
   return {
     form: { ...form },
     billing: {
-      mode: billingMode,
-      amount: billingAmount,
-      currency: billingCurrency,
-      price: $state.snapshot(billingPrice),
+      mode: billing.mode,
+      amount: billing.amount,
+      currency: billing.currency,
+      peak: $state.snapshot(billing.peak),
+      price: $state.snapshot(billing.price),
     },
     targets: targets
       .map((target) => draftTarget(editedTarget?.key === target.key ? editedTarget : target))
@@ -259,6 +293,12 @@ beforeNavigate((navigation) => {
   leaveConfirmOpen = true
 })
 
+const workersQuery = createQuery(() => ({
+  queryKey: ['workers'],
+  queryFn: admin.workers.list,
+}))
+const workers = $derived(workersQuery.data ?? [])
+
 const availableProviders = $derived(providersForRoutePurpose(providers, form.purpose))
 const targetLanes = $derived(priorityLanes(targets))
 const enabledTargetCount = $derived(targets.filter((target) => target.enabled).length)
@@ -274,9 +314,26 @@ const draggedKeys = $derived.by(() => {
 const knownInventories = $derived(
   new Map(
     targets
-      .filter((target) => target.providerId && !target.loading && target.inventory.length > 0)
+      .filter((target) => target.backendKind === 'provider' && target.providerId && !target.loading && target.inventory.length > 0)
       .toReversed()
       .map((target) => [target.providerId, target.inventory] as const),
+  ),
+)
+
+const knownWorkerInventories = $derived(
+  new Map<string, WorkerModelInventoryItem[]>([
+    ...workerInventoryCache,
+    ...targets
+      .filter((target) => target.backendKind === 'worker' && target.workerId && !target.loading && target.workerInventory.length > 0)
+      .map((target) => [target.workerId, target.workerInventory] as const),
+  ]),
+)
+
+const existingWorkerDestinations = $derived(
+  new Set(
+    targets
+      .filter((target) => target.backendKind === 'worker' && target.workerId && target.engineId && target.model.trim())
+      .map((target) => `${target.workerId}\u0000${workerModelCompositeKey(target.engineId, target.model.trim())}`),
   ),
 )
 
@@ -330,7 +387,13 @@ function targetRuntimeStatus(target: RouteTargetForm): TargetRuntimeStatus | und
   if (!target.persisted || !target.id) return undefined
   const status = targetStatusMap[target.id]
   const modelId = target.model.trim()
-  if (!status || status.provider_id !== target.providerId || status.model !== modelId) return undefined
+  if (!status || status.model !== modelId) return undefined
+  if (target.backendKind === 'worker') {
+    if (status.backend_kind !== 'worker') return undefined
+    if (status.worker_id !== target.workerId || status.engine_id !== target.engineId) return undefined
+    return status
+  }
+  if (status.backend_kind !== 'provider' || status.provider_id !== target.providerId) return undefined
   return status
 }
 
@@ -347,15 +410,15 @@ function targetStateLabel(state: TargetRuntimeStatus['state'], cooldownMs: numbe
     : label
 }
 
+function targetHasRuntimeError(status: TargetRuntimeStatus | undefined): boolean {
+  if (!status) return false
+  if (status.backend_kind === 'worker') return !status.worker_online
+  return Boolean(status.credential_invalid)
+}
+
 const balanceOptions = $derived<readonly SegmentedControlOption<RouteSelectionStrategy>[]>([
   { value: 'traffic_equalization', label: m.model_editor_traffic_equalization() },
   { value: 'latency_preference', label: m.model_editor_latency_preference() },
-])
-
-const billingModeOptions = $derived<readonly SegmentedControlOption<BillingMode>[]>([
-  { value: 'none', label: m.billing_mode_none() },
-  { value: 'per_call', label: m.billing_mode_per_call() },
-  { value: 'per_token', label: m.billing_mode_per_token() },
 ])
 
 function strategyHelp(strategy: RouteSelectionStrategy): string {
@@ -368,10 +431,14 @@ function strategyHelp(strategy: RouteSelectionStrategy): string {
 }
 
 $effect(() => {
-  if (!initialized && providers.length > 0) {
+  if (!initialized) {
     initialized = true
     for (const target of targets) {
-      if (target.providerId) void loadInventory(target, true)
+      if (target.backendKind === 'worker') {
+        if (target.workerId) void loadWorkerInventory(target)
+      } else if (target.providerId) {
+        void loadInventory(target, true)
+      }
     }
   }
 })
@@ -381,11 +448,46 @@ function modelCandidates(target: RouteTargetForm): ProviderModelSummary[] {
   return purpose ? target.inventory.filter((item) => item.route_purposes?.includes(purpose)) : []
 }
 
+function selectedWorkerModel(target: RouteTargetForm): WorkerModelInventoryItem | undefined {
+  if (target.backendKind !== 'worker') return undefined
+  const inventory = target.workerInventory.length > 0 ? target.workerInventory : (workerInventoryCache.get(target.workerId) ?? [])
+  return inventory.find((item) => item.engine_id === target.engineId && item.model_id === target.model)
+}
+
+function workerModelCandidates(target: RouteTargetForm): WorkerModelInventoryItem[] {
+  const purpose = form.purpose
+  if (!purpose) return []
+  return target.workerInventory.filter(
+    (item) =>
+      isWorkerModelSelectable(item, purpose) ||
+      (target.persisted && item.engine_id === target.engineId && item.model_id === target.model),
+  )
+}
+
 function targetPurposeMismatch(target: RouteTargetForm): boolean {
   if (!form.purpose || !target.model) return false
+  if (target.backendKind === 'worker') {
+    const savedTarget = initialModel?.targets.find(
+      (item) =>
+        target.persisted &&
+        item.backend_kind === 'worker' &&
+        item.id === target.id &&
+        item.worker_id === target.workerId &&
+        item.engine_id === target.engineId &&
+        item.model === target.model,
+    )
+    if (savedTarget) {
+      return !savedTarget.route_purposes.includes(form.purpose)
+    }
+    if (target.loading) return false
+    const workerModel = selectedWorkerModel(target)
+    if (workerModel) return !workerModelSupportsPurpose(workerModel, form.purpose)
+    return false
+  }
   const savedTarget = initialModel?.targets.find(
     (item) =>
       target.persisted &&
+      item.backend_kind === 'provider' &&
       item.id === target.id &&
       item.provider_id === target.providerId &&
       item.model === target.model,
@@ -439,6 +541,71 @@ async function loadInventory(
   }
 }
 
+async function loadWorkerInventory(target: RouteTargetForm): Promise<void> {
+  if (!target.workerId) return
+  const cached = workerInventoryCache.get(target.workerId)
+  if (cached) {
+    target.workerInventory = [...cached]
+    const matched = selectedWorkerModel(target)
+    if (matched?.display_name?.trim()) target.modelName = matched.display_name.trim()
+    return
+  }
+  target.loading = true
+  target.validationError = ''
+  try {
+    const items = await admin.workers.listModels(target.workerId)
+    workerInventoryCache.set(target.workerId, items)
+    target.workerInventory = [...items]
+    const matched = selectedWorkerModel(target)
+    if (matched?.display_name?.trim()) target.modelName = matched.display_name.trim()
+  } catch (error) {
+    target.workerInventory = []
+    target.validationError = m.model_editor_worker_models_load_failed({ error: localizeBackendErrorMessage(error) })
+  } finally {
+    target.loading = false
+  }
+}
+
+function changeBackendKind(target: RouteTargetForm, backendKind: TargetBackendKind): void {
+  if (target.backendKind === backendKind) return
+  target.backendKind = backendKind
+  target.providerId = ''
+  target.workerId = ''
+  target.engineId = ''
+  target.model = ''
+  target.modelName = null
+  target.inventory = []
+  target.workerInventory = []
+  target.custom = false
+  target.persisted = false
+  target.validationError = ''
+  target.thinkingLevelMap = []
+  target.maxQueueWaitMs = null
+  if (backendKind === 'worker' && workers.length === 1) {
+    void changeWorker(target, workers[0].id)
+  }
+}
+
+async function changeWorker(target: RouteTargetForm, workerId: string): Promise<void> {
+  if (target.workerId === workerId) return
+  target.workerId = workerId
+  target.engineId = ''
+  target.model = ''
+  target.modelName = null
+  target.workerInventory = []
+  target.persisted = false
+  target.validationError = ''
+  await loadWorkerInventory(target)
+}
+
+function selectWorkerModel(target: RouteTargetForm, engineId: string, modelId: string): void {
+  target.engineId = engineId
+  target.model = modelId
+  target.validationError = ''
+  const matched = selectedWorkerModel(target)
+  target.modelName = matched?.display_name?.trim() || null
+}
+
 async function changeProvider(target: RouteTargetForm, providerId: string): Promise<void> {
   if (target.providerId === providerId) return
   target.providerId = providerId
@@ -464,13 +631,13 @@ async function selectModel(target: RouteTargetForm, modelId: string): Promise<vo
     : { enabled: false }
   const peers = targets.filter((candidate) => candidate.key !== target.key)
   const inherited = target.configMode === 'shared' && inheritGroupConfigForNewTarget(peers, target, scope, providers)
-  if (!inherited || target.thinkingLevelMap.length === 0) {
+  if (form.purpose === 'inference' && (!inherited || target.thinkingLevelMap.length === 0)) {
     await loadThinkingMap(target)
   }
 }
 
 async function loadThinkingMap(target: RouteTargetForm): Promise<void> {
-  if (!target.providerId || !target.model) return
+  if (target.backendKind !== 'provider' || form.purpose !== 'inference' || !target.providerId || !target.model) return
   target.loading = true
   try {
     const detail = await admin.providers.model(target.providerId, target.model)
@@ -489,8 +656,13 @@ function useInventory(target: RouteTargetForm): void {
   target.validationError = ''
 }
 
-function addTarget(): void {
+function addTarget(initialKind?: TargetBackendKind): void {
+  const kind: TargetBackendKind = initialKind ?? (providers.length === 0 && workers.length > 0 ? 'worker' : 'provider')
   const target = addRouteTarget(targets)
+  if (kind === 'worker') {
+    target.backendKind = 'worker'
+    if (workers.length === 1) target.workerId = workers[0].id
+  }
   editTarget(target, true)
 }
 
@@ -498,6 +670,7 @@ function cloneTarget(target: RouteTargetForm): RouteTargetForm {
   return {
     ...target,
     inventory: [...target.inventory],
+    workerInventory: [...target.workerInventory],
     thinkingLevelMap: target.thinkingLevelMap.map((row) => ({ ...row, control: { ...row.control } })),
   }
 }
@@ -510,14 +683,18 @@ function editTarget(target: RouteTargetForm, isNew = false): void {
   targetEditorIsNew = isNew
   targetEditorInitiallyEnabled = target.enabled
   targetEditorOpen = true
-  if (targetEditorTarget.providerId && (target.loading || targetEditorTarget.inventory.length === 0)) {
+  if (targetEditorTarget.backendKind === 'worker') {
+    if (targetEditorTarget.workerId && (target.loading || targetEditorTarget.workerInventory.length === 0)) {
+      void loadWorkerInventory(targetEditorTarget)
+    }
+  } else if (targetEditorTarget.providerId && (target.loading || targetEditorTarget.inventory.length === 0)) {
     void loadInventory(targetEditorTarget)
   }
 }
 
 function closeTargetEditor(save: boolean): void {
   const target = targetEditorTarget
-  if (save && target?.enabled) {
+  if (save && target?.enabled && target.backendKind === 'provider' && form.purpose === 'inference') {
     const levels = unwritableThinkingLevels(target)
     if (levels.length > 0) {
       target.validationError = m.model_editor_thinking_enable_blocked({ levels: formatList(levels) })
@@ -604,6 +781,11 @@ function targetIndex(target: RouteTargetForm): number {
 }
 
 function targetProviderLabel(target: RouteTargetForm): string {
+  if (target.backendKind === 'worker') {
+    const workerName = workers.find((worker) => worker.id === target.workerId)?.name?.trim() || target.workerId
+    if (!workerName) return m.model_editor_unconfigured_target()
+    return target.engineId ? `${workerName} · ${target.engineId}` : workerName
+  }
   return (
     providers.find((provider) => provider.id === target.providerId)?.name ||
     target.providerId ||
@@ -642,6 +824,13 @@ function shortProtocolLabel(raw: string): string {
 function providerTypeLabel(providerType: string): string {
   const normalized = providerType.trim()
   if (!normalized) return ''
+  if (normalized.startsWith('worker:')) {
+    const parts = normalized.split(':')
+    const workerId = parts[1] ?? ''
+    const engineId = parts.slice(2).join(':')
+    const workerName = workers.find((worker) => worker.id === workerId)?.name?.trim() || workerId
+    return engineId ? `${workerName} · ${engineId}` : workerName
+  }
   if (normalized === 'custom') return m.provider_options_custom()
   if (normalized.startsWith('custom:')) {
     const protocol = normalized.slice('custom:'.length).trim()
@@ -676,7 +865,7 @@ function routeProviderIdsForModel(modelId: string): Set<string> {
   if (!normalized) return new Set<string>()
   return new Set(
     targets
-      .filter((candidate) => candidate.providerId && candidate.model.trim() === normalized)
+      .filter((candidate) => candidate.backendKind === 'provider' && candidate.providerId && candidate.model.trim() === normalized)
       .map((candidate) => candidate.providerId),
   )
 }
@@ -686,6 +875,14 @@ function targetModelIdentity(
   summary: ProviderModelSummary | undefined,
 ): { label: string; technical: boolean } {
   const modelId = target.model.trim()
+  if (target.backendKind === 'worker') {
+    const workerModel = selectedWorkerModel(target)
+    const name = workerModel?.display_name?.trim() || target.modelName?.trim()
+    if (name) return { label: name, technical: name === modelId }
+    return modelId
+      ? { label: modelId, technical: true }
+      : { label: m.model_editor_choose_worker_model(), technical: false }
+  }
   const name = summary?.name.trim() || target.modelName?.trim()
   if (name) return { label: name, technical: name === modelId }
   return modelId ? { label: modelId, technical: true } : { label: m.model_editor_choose_model(), technical: false }
@@ -693,6 +890,7 @@ function targetModelIdentity(
 
 function groupModelSummary(group: RouteTargetModelGroup): ProviderModelSummary | undefined {
   for (const member of group.targets) {
+    if (member.backendKind !== 'provider') continue
     const summary = selectedSummary(member)
     if (summary) return summary
   }
@@ -702,6 +900,12 @@ function groupModelSummary(group: RouteTargetModelGroup): ProviderModelSummary |
 function groupDisplayName(group: RouteTargetModelGroup, summary: ProviderModelSummary | undefined): string {
   const fromSummary = summary?.name.trim()
   if (fromSummary) return fromSummary
+  for (const member of group.targets) {
+    if (member.backendKind === 'worker') {
+      const workerName = selectedWorkerModel(member)?.display_name?.trim()
+      if (workerName) return workerName
+    }
+  }
   const fromTarget = group.targets.find((member) => member.modelName?.trim())?.modelName?.trim()
   if (fromTarget) return fromTarget
   return group.model.trim() || m.model_editor_choose_model()
@@ -713,15 +917,24 @@ function formatThinkingRange(levels: readonly ThinkingLevel[]): string {
   return `${levels[0]}–${levels[levels.length - 1]}`
 }
 
-function formatGroupConfigSummary(config: TargetGroupConfig): string {
+function formatGroupConfigSummary(
+  config: TargetGroupConfig,
+  options?: { isWorker?: boolean; maxQueueWaitMs?: number | null },
+): string {
   const summary = summarizeTargetGroupConfig(config)
   const parts = [
     `${summary.timeoutSeconds}${m.model_editor_unit_seconds()}`,
     m.model_editor_summary_retries({ count: summary.retryBudget }),
     `${summary.cooldownSeconds}${m.model_editor_unit_seconds()}`,
   ]
-  const range = formatThinkingRange(summary.enabledThinkingLevels)
-  if (range) parts.push(m.model_editor_thinking_summary_prefix({ range }))
+  if (options?.isWorker) {
+    if (options.maxQueueWaitMs != null) {
+      parts.push(m.model_editor_summary_queue_wait({ ms: options.maxQueueWaitMs }))
+    }
+  } else if (form.purpose === 'inference') {
+    const range = formatThinkingRange(summary.enabledThinkingLevels)
+    if (range) parts.push(m.model_editor_thinking_summary_prefix({ range }))
+  }
   return parts.join(' · ')
 }
 
@@ -734,15 +947,22 @@ function layerStatsLabel(groupCount: number, accountCount: number): string {
 
 function targetIssueLabels(target: RouteTargetForm, summary: ProviderModelSummary | undefined): string[] {
   const labels: string[] = []
+  if (target.backendKind === 'worker') {
+    const workerModel = selectedWorkerModel(target)
+    if (target.persisted && workerModel && workerModel.install_state !== 'ready') {
+      labels.push(m.model_editor_worker_model_unavailable())
+    }
+    return labels
+  }
   if (target.persisted && summary && !summary.available) labels.push(m.model_editor_model_no_longer_available())
-  if (!target.loading && unwritableThinkingLevels(target, summary).length > 0) {
+  if (form.purpose === 'inference' && !target.loading && unwritableThinkingLevels(target, summary).length > 0) {
     labels.push(m.model_editor_thinking_map_unwritable())
   }
   return labels
 }
 
 function targetConfigured(target: RouteTargetForm): boolean {
-  return Boolean(target.providerId && target.model.trim())
+  return isTargetConfigured(target)
 }
 
 function matchesScope(target: RouteTargetForm, scope: RouteTargetGroupScope): boolean {
@@ -858,12 +1078,28 @@ function openGroupConfig(scope: RouteTargetGroupScope, modelId: string, provider
   groupSheet = { open: true, sessionId: groupSheet.sessionId + 1, scope, model: modelId, providerType }
 }
 
-function openBatchAdd(scope: RouteTargetGroupScope, modelId: string, providerType: string): void {
-  if (!modelId.trim() || !providerType.trim()) return
+function openBatchAdd(
+  scope: RouteTargetGroupScope,
+  modelId: string,
+  providerType: string,
+  initialSource: TargetBackendKind = 'provider',
+): void {
+  if (initialSource === 'provider' && (!modelId.trim() || !providerType.trim())) return
   targetEditorOpen = false
   targetEditorTarget = undefined
   groupSheet.open = false
-  batchAddSheet = { open: true, sessionId: batchAddSheet.sessionId + 1, scope, model: modelId, providerType }
+  batchAddSheet = {
+    open: true,
+    sessionId: batchAddSheet.sessionId + 1,
+    initialSource,
+    scope,
+    model: modelId,
+    providerType,
+  }
+}
+
+function openWorkerBatchAddForLane(scope: RouteTargetGroupScope): void {
+  openBatchAdd(scope, '', '', 'worker')
 }
 
 function handleApplyGroupConfig(nextConfig: TargetGroupConfig, overwriteCustom: boolean): void {
@@ -1002,6 +1238,34 @@ function handleBatchAddSubmit(
   )
 
   toast.success(m.model_editor_batch_add_added_toast({ count: created.length }))
+}
+
+function handleBatchAddWorkers(
+  workerId: string,
+  items: WorkerModelInventoryItem[],
+  loadedInventory: WorkerModelInventoryItem[],
+): void {
+  const scope = batchAddSheet.scope
+  batchAddSheet.open = false
+  if (!workerId || items.length === 0) return
+  if (loadedInventory.length > 0) {
+    workerInventoryCache.set(workerId, loadedInventory)
+  }
+  for (const item of items) {
+    const draft = createRouteTarget(targets, {
+      backendKind: 'worker',
+      workerId,
+      engineId: item.engine_id,
+      model: item.model_id,
+      modelName: item.display_name?.trim() || null,
+      enabled: scope.enabled,
+      priority: scope.enabled ? scope.priority : 0,
+      configMode: 'shared',
+      workerInventory: [...loadedInventory],
+    })
+    targets.push(draft)
+  }
+  toast.success(m.model_editor_batch_add_added_toast({ count: items.length }))
 }
 
 // ==================== Unified Pointer Drag Engine ====================
@@ -1279,9 +1543,9 @@ function defaultThinkingLevelLabel(): string {
 
 function targetLabel(target: RouteTargetForm, index: number): string {
   const destination = m.model_editor_destination_value({ index: index + 1 })
-  const provider = providers.find((candidate) => candidate.id === target.providerId)
+  const backendLabel = targetProviderLabel(target)
   const modelId = target.model.trim()
-  return [destination, provider?.name ?? target.providerId, modelId].filter(Boolean).join(' · ')
+  return [destination, backendLabel, modelId].filter(Boolean).join(' · ')
 }
 
 function thinkingLevelBlockers(level: ThinkingLevel): string[] {
@@ -1301,10 +1565,12 @@ function targetThinkingContext(
 }
 
 function unwritableThinkingLevels(target: RouteTargetForm, summary = selectedSummary(target)): ThinkingLevel[] {
+  if (target.backendKind !== 'provider' || form.purpose !== 'inference') return []
   return unrepresentableThinkingLevels(target.thinkingLevelMap, targetThinkingContext(target, summary))
 }
 
 async function blockEnableForUnwritableThinking(target: RouteTargetForm): Promise<boolean> {
+  if (target.backendKind !== 'provider' || form.purpose !== 'inference') return false
   if (target.thinkingLevelMap.length === 0 && target.providerId && target.model.trim()) {
     await loadThinkingMap(target)
   }
@@ -1345,36 +1611,20 @@ async function regenerateThinkingMap(target: RouteTargetForm): Promise<void> {
   }
 }
 
-// ==================== Save Model ====================
+// ==================== Save & Delete Model ====================
 
 async function saveModel(): Promise<void> {
   saveError = ''
   billingErrors = []
-  let billing: RouteBilling | null = null
-  if (billingMode === 'per_call') {
-    if (billingAmountIssue) {
-      saveError = billingAmountIssue
-      return
-    }
-    billing = { mode: 'per_call', amount: billingAmount.trim(), currency: billingCurrency }
-  } else if (billingMode === 'per_token') {
-    const result = buildModelCostJson($state.snapshot(billingPrice))
-    if (!result.value) {
-      billingErrors = result.errors
-      saveError = result.errors[0] ?? m.billing_price_invalid()
-      return
-    }
-    billing = { mode: 'per_token', price: result.value }
+  billingTouched = true
+  const builtBilling = buildRouteBilling(billing)
+  if (builtBilling.errors.length > 0) {
+    billingErrors = builtBilling.errors
+    saveError = builtBilling.errors[0] ?? m.billing_price_invalid()
+    return
   }
   if (!form.purpose) {
     saveError = m.route_purpose_reconfigure()
-    return
-  }
-  if (bindingBlocker) {
-    saveError =
-      bindingBlocker === 'image_generation'
-        ? m.backend_error_route_image_generation_bound()
-        : m.backend_error_route_web_search_bound()
     return
   }
   const purposeChanged = initialModel?.purpose !== form.purpose
@@ -1386,7 +1636,7 @@ async function saveModel(): Promise<void> {
     return
   }
   const targetsChanged = !initialModel || JSON.stringify(draftSnapshot().targets) !== JSON.stringify(savedDraft.targets)
-  const result = targetsChanged ? buildRouteTargets(targets, providers) : undefined
+  const result = targetsChanged ? buildRouteTargets(targets, providers, { purpose: form.purpose }) : undefined
   if (result?.error && result.error !== 'incomplete-target' && result.error !== 'no-enabled-target') {
     toast.error(m.model_editor_invalid_target_controls())
     return
@@ -1397,9 +1647,12 @@ async function saveModel(): Promise<void> {
     return
   }
 
-  const blocked = targetsChanged
-    ? targets.find((target) => target.enabled && unwritableThinkingLevels(target).length > 0)
-    : undefined
+  const blocked =
+    targetsChanged && form.purpose === 'inference'
+      ? targets.find(
+          (target) => target.enabled && target.backendKind === 'provider' && unwritableThinkingLevels(target).length > 0,
+        )
+      : undefined
   if (blocked) {
     toast.error(m.model_editor_thinking_enable_blocked({ levels: formatList(unwritableThinkingLevels(blocked)) }))
     editTarget(blocked)
@@ -1410,6 +1663,7 @@ async function saveModel(): Promise<void> {
   try {
     if (targetsChanged) {
       for (const target of targets) {
+        if (target.backendKind !== 'provider') continue
         const modelId = target.model.trim()
         const needsSnapshot =
           target.custom && !target.persisted && !target.inventory.some((providerModel) => providerModel.id === modelId)
@@ -1429,8 +1683,10 @@ async function saveModel(): Promise<void> {
       display_name: form.displayName.trim() || null,
       balance: form.balance,
       default_thinking_level:
-        form.defaultThinkingLevel === UNSPECIFIED_THINKING_LEVEL ? null : (form.defaultThinkingLevel as ThinkingLevel),
-      billing,
+        form.purpose === 'inference' && form.defaultThinkingLevel !== UNSPECIFIED_THINKING_LEVEL
+          ? (form.defaultThinkingLevel as ThinkingLevel)
+          : null,
+      billing: builtBilling.billing,
     }
 
     if (initialModel) {
@@ -1455,6 +1711,8 @@ async function saveModel(): Promise<void> {
         }
       }
     }
+    conflictOpen = false
+    conflictBlockers = []
     await Promise.all([
       invalidateRouteCatalogs(queryClient),
       queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
@@ -1466,14 +1724,28 @@ async function saveModel(): Promise<void> {
     onSaved?.()
     if (!onSaved) await goto(resolve('models'))
   } catch (error) {
+    if (isResourceConflictError(error)) {
+      conflictAction = 'save'
+      conflictTitle = m.resource_conflict_update_route_title({
+        name: initialModel ? effectiveModelDisplayName(initialModel) : form.modelId.trim() || m.common_model(),
+      })
+      conflictBlockers = error.blockers
+      conflictOpen = true
+      if (initialModel) {
+        void queryClient.invalidateQueries({ queryKey: ['models', initialModel.model_id] })
+      }
+      return
+    }
     saveError = localizeBackendErrorMessage(error)
     toast.error(saveError)
-    if (initialModel && isRouteBindingError(error)) {
-      void queryClient.invalidateQueries({ queryKey: ['models', initialModel.model_id] })
-    }
     const failed = unrepresentableThinkingTarget(error)
     const target = failed
-      ? targets.find((candidate) => candidate.providerId === failed.providerId && candidate.model === failed.modelId)
+      ? targets.find(
+          (candidate) =>
+            candidate.backendKind === 'provider' &&
+            candidate.providerId === failed.providerId &&
+            candidate.model === failed.modelId,
+        )
       : undefined
     if (target) {
       target.validationError = localizeBackendErrorMessage(error)
@@ -1481,6 +1753,55 @@ async function saveModel(): Promise<void> {
     }
   } finally {
     saving = false
+  }
+}
+
+async function deleteCurrentModel(): Promise<void> {
+  if (!initialModel) return
+  deleting = true
+  try {
+    await admin.models.delete(initialModel.model_id)
+    deleteConfirmOpen = false
+    conflictOpen = false
+    conflictBlockers = []
+    await Promise.all([
+      invalidateRouteCatalogs(queryClient),
+      queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
+      queryClient.invalidateQueries({ queryKey: ['web-search-config'] }),
+      queryClient.invalidateQueries({ queryKey: ['media-understanding-config'] }),
+      queryClient.invalidateQueries({ queryKey: ['media-generation-config'] }),
+    ])
+    savedDraft = draftSnapshot()
+    await tick()
+    toast.success(m.models_model_deleted())
+    await goto(resolve('models'))
+  } catch (error) {
+    if (isResourceConflictError(error)) {
+      deleteConfirmOpen = false
+      conflictAction = 'delete'
+      conflictTitle = m.resource_conflict_delete_route_title({
+        name: effectiveModelDisplayName(initialModel),
+      })
+      conflictBlockers = error.blockers
+      conflictOpen = true
+      return
+    }
+    toast.error(localizeBackendErrorMessage(error))
+  } finally {
+    deleting = false
+  }
+}
+
+async function retryConflictAction(): Promise<void> {
+  conflictRetrying = true
+  try {
+    if (conflictAction === 'delete') {
+      await deleteCurrentModel()
+    } else {
+      await saveModel()
+    }
+  } finally {
+    conflictRetrying = false
   }
 }
 </script>
@@ -1527,31 +1848,64 @@ async function saveModel(): Promise<void> {
   {#if mismatch}
     <StatusIndicator compact tone="error" label={m.route_purpose_mismatch()} />
   {:else if status}
-    {@const statusLabel = status.credential_invalid
-      ? m.model_editor_target_status_credential_invalid()
-      : status.allowance_suspended
-        ? m.allowances_suspended()
-        : targetStateLabel(status.state, status.cooldown_remaining_ms)}
-    {@const statusTone = status.credential_invalid
-      ? 'error'
-      : status.allowance_suspended
-        ? 'warning'
-        : status.state === 'available'
-          ? 'healthy'
-          : 'warning'}
-    {#if statusTone === 'healthy'}
-      <span class="route-status route-status--compact" data-tone="healthy" role="status" title={statusLabel}>
-        <span class="route-status__mark" aria-hidden="true"></span>
-        <span class="sr-only">{statusLabel}</span>
+    {#if status.backend_kind === 'worker'}
+      {@const statusTone = !status.worker_online
+        ? 'error'
+        : !status.model_ready || status.state !== 'available'
+          ? 'warning'
+          : 'healthy'}
+      {@const statusLabel = !status.worker_online
+        ? m.model_editor_target_status_worker_offline()
+        : !status.model_ready
+          ? m.model_editor_target_status_worker_model_unavailable()
+          : status.state !== 'available'
+            ? targetStateLabel(status.state, status.cooldown_remaining_ms)
+            : m.model_editor_target_status_worker_ready()}
+      <span
+        data-slot="worker-runtime-status"
+        class="inline-flex flex-wrap items-center gap-1.5">
+        <StatusIndicator compact tone={statusTone} label={statusLabel} />
+        {#if status.worker_online}
+          <span
+            data-slot="worker-queue-depth-chip"
+            class={[
+              'inline-flex items-center rounded border px-1.5 py-0.5 font-technical text-[11px] leading-tight tabular-nums',
+              status.active_queue_depth > 0
+                ? 'border-warning/40 bg-warning/10 text-warning'
+                : 'border-border/75 bg-muted/35 text-muted-foreground',
+            ]}>
+            {m.model_editor_target_status_worker_queue({ count: status.active_queue_depth })}
+          </span>
+        {/if}
       </span>
     {:else}
-      <StatusIndicator compact tone={statusTone} label={statusLabel} />
+      {@const statusLabel = status.credential_invalid
+        ? m.model_editor_target_status_credential_invalid()
+        : status.allowance_suspended
+          ? m.allowances_suspended()
+          : targetStateLabel(status.state, status.cooldown_remaining_ms)}
+      {@const statusTone = status.credential_invalid
+        ? 'error'
+        : status.allowance_suspended
+          ? 'warning'
+          : status.state === 'available'
+            ? 'healthy'
+            : 'warning'}
+      {#if statusTone === 'healthy'}
+        <span class="route-status route-status--compact" data-tone="healthy" role="status" title={statusLabel}>
+          <span class="route-status__mark" aria-hidden="true"></span>
+          <span class="sr-only">{statusLabel}</span>
+        </span>
+      {:else}
+        <StatusIndicator compact tone={statusTone} label={statusLabel} />
+      {/if}
     {/if}
   {/if}
 {/snippet}
 
 {#snippet disabledTargetCard(target: RouteTargetForm, disambiguatingTypeLabel = '')}
-  {@const summary = selectedSummary(target)}
+  {@const isWorker = target.backendKind === 'worker'}
+  {@const summary = isWorker ? undefined : selectedSummary(target)}
   {@const issueLabels = targetIssueLabels(target, summary)}
   {@const modelIdentity = targetModelIdentity(target, summary)}
   {@const mismatch = targetPurposeMismatch(target)}
@@ -1564,6 +1918,7 @@ async function saveModel(): Promise<void> {
       aria-label={m.model_editor_edit_destination_value({ index: targetIndex(target) + 1 })}
       data-slot="target-card"
       data-enabled="false"
+      data-backend-kind={target.backendKind}
       data-key={target.key}
       data-config-mode={target.configMode}
       class={[
@@ -1586,6 +1941,14 @@ async function saveModel(): Promise<void> {
           onpointerdown={(event) => startTargetPointerDrag(event, target, true)}>
           <GripVerticalIcon class="size-3.5" aria-hidden="true" />
         </span>
+        {#if isWorker}
+          <span
+            data-slot="target-worker-badge"
+            class="inline-flex shrink-0 items-center gap-1 rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-foreground">
+            <CpuIcon class="size-3" aria-hidden="true" />
+            {m.model_editor_worker_badge()}
+          </span>
+        {/if}
         <span class={['min-w-0 font-medium wrap-anywhere', modelIdentity.technical && 'font-technical text-sm']}>
           {modelIdentity.label}
         </span>
@@ -1638,6 +2001,18 @@ async function saveModel(): Promise<void> {
           compact
           label={initialModel.is_enabled ? m.common_enabled_status() : m.common_disabled_status()}
           tone={initialModel.is_enabled ? 'healthy' : 'neutral'} />
+      {/if}
+    {/snippet}
+    {#snippet actions()}
+      {#if initialModel}
+        <Button
+          type="button"
+          variant="outline"
+          class="text-destructive hover:text-destructive"
+          disabled={deleting || saving}
+          onclick={() => (deleteConfirmOpen = true)}>
+          <Trash2Icon data-icon="inline-start" />{m.models_delete_model()}
+        </Button>
       {/if}
     {/snippet}
   </PageHeader>
@@ -1765,41 +2140,64 @@ async function saveModel(): Promise<void> {
         </div>
       </div>
       <Field.Group>
-        <Field.Field>
-          <Field.FieldLabel id="route-billing-mode-label">{m.billing_mode()}</Field.FieldLabel>
-          <SegmentedControl
-            id="route-billing-mode"
-            options={billingModeOptions}
-            value={billingMode}
-            onValueChange={(value: BillingMode) => {
-              billingMode = value
-            }}
-            ariaLabelledby="route-billing-mode-label"
-            ariaDescribedby="route-billing-mode-help"
-            disabled={saving} />
+        <Field.Field size="setting">
+          <Field.FieldLabel for="route-billing-mode">{m.billing_mode()}</Field.FieldLabel>
+          <Select.Root
+            type="single"
+            value={billing.mode}
+            disabled={saving}
+            onValueChange={(value: string) => {
+              if (!value) return
+              const nextMode = value as RouteBillingMode
+              billing.mode = nextMode
+              if (!supportsUnitPeakPricing(nextMode)) {
+                billing.peak = null
+              }
+              billingErrors = []
+            }}>
+            <Select.Trigger id="route-billing-mode" class="w-full" aria-label={m.billing_mode()}>
+              {billingModeLabel(billing.mode)}
+            </Select.Trigger>
+            <Select.Content>
+              <Select.Group>
+                {#each billingModes as mode (mode)}
+                  <Select.Item value={mode}>{billingModeLabel(mode)}</Select.Item>
+                {/each}
+              </Select.Group>
+            </Select.Content>
+          </Select.Root>
         </Field.Field>
       </Field.Group>
       <p id="route-billing-mode-help" class="mt-3 text-sm text-muted-foreground">{m.billing_charged_to_key_help()}</p>
-      {#if billingMode === 'per_call'}
+      {#if isUnitBillingMode(billing.mode)}
+        {@const unitSuffix = billingUnitSuffix(billing.mode)}
+        {@const unitHelp = billingUnitHelp(billing.mode)}
         <div class="mt-4 grid gap-4 @2xl/model-contract:grid-cols-2 @2xl/model-contract:gap-x-6">
-          <Field.Field data-invalid={billingAmountIssue ? true : undefined}>
+          <Field.Field
+            size="setting"
+            data-invalid={billingAmountIssue && (billingTouched || billing.amount.length > 0) ? true : undefined}>
             <Field.FieldLabel for="route-billing-amount">{m.billing_amount()}</Field.FieldLabel>
             <InputGroup.Root>
               <InputGroup.Addon align="inline-start">
                 <InputGroup.Text class="font-technical">
-                  {currencyForKind(billingCurrency, customCurrency).symbol}
+                  {currencyForKind(billing.currency, customCurrency).symbol}
                 </InputGroup.Text>
               </InputGroup.Addon>
               <InputGroup.Input
                 id="route-billing-amount"
-                bind:value={billingAmount}
+                bind:value={billing.amount}
+                oninput={() => (billingTouched = true)}
                 inputmode="decimal"
-                class="font-technical"
+                class="font-technical tabular-nums"
                 placeholder="0.00"
-                autocomplete="off" />
+                autocomplete="off"
+                disabled={saving} />
+              <InputGroup.Addon align="inline-end">
+                <InputGroup.Text class="font-technical text-xs">{unitSuffix}</InputGroup.Text>
+              </InputGroup.Addon>
             </InputGroup.Root>
-            <Field.FieldDescription>{m.billing_per_call_help()}</Field.FieldDescription>
-            {#if billingAmountIssue && billingAmount.length > 0}
+            <Field.FieldDescription>{unitHelp}</Field.FieldDescription>
+            {#if billingAmountIssue && (billingTouched || billing.amount.length > 0)}
               <Field.FieldError>{billingAmountIssue}</Field.FieldError>
             {/if}
           </Field.Field>
@@ -1808,10 +2206,11 @@ async function saveModel(): Promise<void> {
               <Field.FieldLabel for="route-billing-currency">{m.billing_currency()}</Field.FieldLabel>
               <Select.Root
                 type="single"
-                value={billingCurrency}
-                onValueChange={(value: string) => value && (billingCurrency = value as CurrencyKind)}>
+                value={billing.currency}
+                disabled={saving}
+                onValueChange={(value: string) => value && (billing.currency = value as CurrencyKind)}>
                 <Select.Trigger id="route-billing-currency" class="w-full" aria-label={m.billing_currency()}>
-                  {billingCurrency === 'custom' ? customCurrency.symbol : m.pricing_currency_usd()}
+                  {billing.currency === 'custom' ? customCurrency.symbol : m.pricing_currency_usd()}
                 </Select.Trigger>
                 <Select.Content>
                   <Select.Group>
@@ -1823,9 +2222,26 @@ async function saveModel(): Promise<void> {
             </Field.Field>
           {/if}
         </div>
-      {:else if billingMode === 'per_token'}
+        {#if supportsUnitPeakPricing(billing.mode)}
+          <PeakPricingEditor
+            bind:value={billing.peak}
+            disabled={saving}
+            idPrefix="route-billing-unit"
+            onTouch={() => (billingTouched = true)}
+            class="mt-4 border-t border-dashed pt-4" />
+        {/if}
+        {#if billingErrors.length > 0}
+          <ul class="mt-3 list-disc pl-5 text-sm text-destructive" role="alert">
+            {#each billingErrors as issue (issue)}<li>{issue}</li>{/each}
+          </ul>
+        {/if}
+      {:else if billing.mode === 'per_token'}
         <div class="mt-4">
-          <PriceEditor bind:value={billingPrice} {customCurrency} idPrefix="route-billing-price" disabled={saving} />
+          <PriceEditor
+            bind:value={billing.price}
+            {customCurrency}
+            idPrefix="route-billing-price"
+            disabled={saving} />
           {#if billingErrors.length > 0}
             <ul class="mt-3 list-disc pl-5 text-sm text-destructive" role="alert">
               {#each billingErrors as issue (issue)}<li>{issue}</li>{/each}
@@ -1841,9 +2257,22 @@ async function saveModel(): Promise<void> {
           <h2 id="route-targets-title" class="route-section-title">{m.model_editor_request_destinations()}</h2>
           {#if savedRouteId}<Field.Help hint={m.model_editor_target_status_refresh_note()} />{/if}
         </div>
-        <Button type="button" variant="outline" onclick={addTarget}>
-          <CirclePlusIcon data-icon="inline-start" />{m.model_editor_add_destination()}
-        </Button>
+        <div class="flex flex-wrap items-center gap-2">
+          {#if workers.length > 0}
+            <Button
+              type="button"
+              variant="outline"
+              onclick={() =>
+                openWorkerBatchAddForLane(
+                  targetLanes[0] ? { enabled: true, priority: targetLanes[0].priority } : { enabled: true, priority: 0 },
+                )}>
+              <CpuIcon data-icon="inline-start" />{m.model_editor_batch_add_lane_action()}
+            </Button>
+          {/if}
+          <Button type="button" variant="outline" onclick={() => addTarget()}>
+            <CirclePlusIcon data-icon="inline-start" />{m.model_editor_add_destination()}
+          </Button>
+        </div>
       </div>
 
       {#if savedRouteId && targetStatusesFailed}
@@ -1924,6 +2353,16 @@ async function saveModel(): Promise<void> {
                         </span>
                       </div>
                       <div class="flex shrink-0 items-center gap-1">
+                        {#if workers.length > 0}
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            onclick={() => openWorkerBatchAddForLane(laneScope)}>
+                            <CpuIcon data-icon="inline-start" />
+                            {m.model_editor_batch_add_lane_action()}
+                          </Button>
+                        {/if}
                         {#if laneIndex > 0}
                           <Button
                             type="button"
@@ -1960,30 +2399,33 @@ async function saveModel(): Promise<void> {
 
                     <div class="divide-y divide-border">
                       {#each groups as group (group.key)}
+                        {@const isWorkerGroup = group.targets[0]?.backendKind === 'worker'}
                         {@const groupSummary = groupModelSummary(group)}
                         {@const groupName = groupDisplayName(group, groupSummary)}
                         {@const showTechnicalId = Boolean(group.model.trim() && groupName !== group.model.trim())}
                         {@const groupTypeLabel = providerTypeLabel(group.providerType)}
                         {@const showDisambiguatingType = Boolean(
-                          groupTypeLabel && laneDuplicatedModels.has(group.model.trim()),
+                          !isWorkerGroup && groupTypeLabel && laneDuplicatedModels.has(group.model.trim()),
                         )}
                         {@const canBatchAdd =
+                          !isWorkerGroup &&
                           Boolean(group.model.trim()) &&
                           hasOtherSameTypeProvidersForModel(
                             availableProviders,
                             group.providerType,
                             routeProviderIdsForModel(group.model),
                           )}
-                        {@const isPooled = group.targets.length >= 2}
+                        {@const isPooled = !isWorkerGroup && group.targets.length >= 2}
                         {#if !isPooled}
                           {@const target = group.targets[0]}
-                          {@const summary = selectedSummary(target)}
+                          {@const isWorker = target.backendKind === 'worker'}
+                          {@const summary = isWorker ? undefined : selectedSummary(target)}
                           {@const status = targetRuntimeStatus(target)}
                           {@const mismatch = targetPurposeMismatch(target)}
                           {@const issueLabels = targetIssueLabels(target, summary)}
                           {@const modelIdentity = targetModelIdentity(target, summary)}
                           {@const isCustom = target.configMode === 'custom'}
-                          {@const hasError = mismatch || Boolean(status?.credential_invalid) || issueLabels.length > 0}
+                          {@const hasError = mismatch || targetHasRuntimeError(status) || issueLabels.length > 0}
                           {@const isSoloTopTarget = laneIndex === 0 && lane.targets.length === 1}
                           {@const isSoloBottomTarget =
                             laneIndex === targetLanes.length - 1 && lane.targets.length === 1}
@@ -1992,6 +2434,7 @@ async function saveModel(): Promise<void> {
                             data-slot="target-model-group"
                             data-model={group.model}
                             data-provider-type={group.providerType}
+                            data-backend-kind={target.backendKind}
                             data-pooled="false"
                             class="flex min-w-0 flex-wrap items-start justify-between gap-x-2 gap-y-1 px-2 py-1.5">
                             <div
@@ -2000,6 +2443,7 @@ async function saveModel(): Promise<void> {
                               aria-label={m.model_editor_edit_destination_value({ index: targetIndex(target) + 1 })}
                               data-slot="target-card"
                               data-enabled="true"
+                              data-backend-kind={target.backendKind}
                               data-key={target.key}
                               data-config-mode={target.configMode}
                               class={[
@@ -2025,6 +2469,14 @@ async function saveModel(): Promise<void> {
                               <div class="flex min-w-0 flex-1 flex-col gap-0.5">
                                 <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
                                   {@render targetStatus(target)}
+                                  {#if isWorker}
+                                    <span
+                                      data-slot="target-worker-badge"
+                                      class="inline-flex shrink-0 items-center gap-1 rounded border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] font-medium leading-tight text-foreground">
+                                      <CpuIcon class="size-3" aria-hidden="true" />
+                                      {m.model_editor_worker_badge()}
+                                    </span>
+                                  {/if}
                                   <span
                                     title={modelIdentity.label}
                                     class={[
@@ -2039,7 +2491,7 @@ async function saveModel(): Promise<void> {
                                     </span>
                                   {/if}
                                   <span
-                                    class="inline-flex max-w-[14rem] items-center truncate rounded border border-border/75 bg-muted/35 px-1.5 py-0.5 text-xs font-medium leading-tight text-foreground/90">
+                                    class="inline-flex max-w-[16rem] items-center truncate rounded border border-border/75 bg-muted/35 px-1.5 py-0.5 text-xs font-medium leading-tight text-foreground/90">
                                     {targetProviderLabel(target)}
                                   </span>
                                   {#if showDisambiguatingType && groupTypeLabel}
@@ -2063,7 +2515,10 @@ async function saveModel(): Promise<void> {
                                     <ModelSpecification specification={summary.specification ?? {}} density="target" />
                                   {/if}
                                   <span class="font-technical text-xs text-muted-foreground tabular-nums">
-                                    {formatGroupConfigSummary(group.sharedConfig)}
+                                    {formatGroupConfigSummary(group.sharedConfig, {
+                                      isWorker,
+                                      maxQueueWaitMs: target.maxQueueWaitMs,
+                                    })}
                                   </span>
                                   {#each issueLabels as label (label)}
                                     <Badge variant="destructive">{label}</Badge>
@@ -2329,7 +2784,7 @@ async function saveModel(): Promise<void> {
                                 {@const modelIdentity = targetModelIdentity(target, summary)}
                                 {@const isCustom = target.configMode === 'custom'}
                                 {@const hasError =
-                                  mismatch || Boolean(status?.credential_invalid) || issueLabels.length > 0}
+                                  mismatch || targetHasRuntimeError(status) || issueLabels.length > 0}
                                 {@const timeoutDiffHint =
                                   isCustom &&
                                   target.firstTokenTimeoutSeconds !== group.sharedConfig.firstTokenTimeoutSeconds
@@ -2427,11 +2882,12 @@ async function saveModel(): Promise<void> {
             {#if disabledTargets.length > 0}
               <div class="flex flex-col gap-2">
                 {#each disabledGroups as group (group.key)}
+                  {@const isWorkerGroup = group.targets[0]?.backendKind === 'worker'}
                   {@const groupTypeLabel = providerTypeLabel(group.providerType)}
                   {@const showDisambiguatingType = Boolean(
-                    groupTypeLabel && disabledDuplicatedModels.has(group.model.trim()),
+                    !isWorkerGroup && groupTypeLabel && disabledDuplicatedModels.has(group.model.trim()),
                   )}
-                  {#if group.targets.length >= 2}
+                  {#if !isWorkerGroup && group.targets.length >= 2}
                     {@const groupSummary = groupModelSummary(group)}
                     {@const groupName = groupDisplayName(group, groupSummary)}
                     {@const groupBeingDragged = activeDrag?.kind === 'group' && activeDrag.key === group.key}
@@ -2510,6 +2966,9 @@ async function saveModel(): Promise<void> {
         purpose={form.purpose}
         providers={availableProviders}
         allProviders={providers}
+        {workers}
+        workersLoading={workersQuery.isPending}
+        workersError={workersQuery.isError ? localizeBackendErrorMessage(workersQuery.error) : ''}
         otherEnabledTargetCount={targets.filter(
           (candidate) => candidate.enabled && candidate.key !== targetEditorTarget?.key,
         ).length}
@@ -2518,9 +2977,12 @@ async function saveModel(): Promise<void> {
         providerTypeLabel={targetEditorProviderTypeLabel}
         providerLabel={targetProviderLabel}
         modelDisplayName={(candidate: RouteTargetForm) =>
-          targetModelIdentity(candidate, selectedSummary(candidate)).label}
+          targetModelIdentity(candidate, candidate.backendKind === 'provider' ? selectedSummary(candidate) : undefined)
+            .label}
         {selectedSummary}
         {modelCandidates}
+        {selectedWorkerModel}
+        {workerModelCandidates}
         thinkingContextFor={targetThinkingContext}
         onOpenChange={(open: boolean) => {
           if (open) {
@@ -2531,8 +2993,12 @@ async function saveModel(): Promise<void> {
         }}
         onClose={closeTargetEditor}
         onDelete={deleteEditedTarget}
+        onRetryWorkers={() => void workersQuery.refetch()}
+        onChangeBackendKind={changeBackendKind}
         onChangeProvider={changeProvider}
         onSelectModel={selectModel}
+        onChangeWorker={changeWorker}
+        onSelectWorkerModel={selectWorkerModel}
         onUseInventory={useInventory}
         onResetThinkingRow={resetThinkingRow}
         onRegenerateThinkingMap={regenerateThinkingMap}
@@ -2556,6 +3022,7 @@ async function saveModel(): Promise<void> {
         providerTypeLabel={activeGroupProviderTypeLabel}
         scope={groupSheet.scope}
         layerNumber={activeGroupLayerNumber}
+        purpose={form.purpose}
         members={activeGroupMembers}
         initialConfig={activeGroupData?.sharedConfig ?? {
           firstTokenTimeoutSeconds: 120,
@@ -2577,6 +3044,7 @@ async function saveModel(): Promise<void> {
       <BatchAddSheet
         open={batchAddSheet.open}
         sessionId={batchAddSheet.sessionId}
+        initialSource={batchAddSheet.initialSource}
         model={batchAddSheet.model}
         modelDisplayName={batchAddModelName}
         providerType={batchAddSheet.providerType}
@@ -2585,90 +3053,96 @@ async function saveModel(): Promise<void> {
         layerNumber={batchAddLayerNumber}
         purpose={form.purpose}
         providers={batchAddProviders}
+        {workers}
         existingProviderIds={batchAddExistingProviders}
         existingInRouteIds={batchAddRouteProviders}
+        {existingWorkerDestinations}
         {knownInventories}
+        {knownWorkerInventories}
         onClose={() => (batchAddSheet.open = false)}
-        onSubmit={handleBatchAddSubmit} />
+        onSubmit={handleBatchAddSubmit}
+        onSubmitWorkers={handleBatchAddWorkers} />
     </section>
 
-    <section class="route-section" aria-labelledby="route-thinking-title">
-      <div class="route-section-header">
-        <h2 id="route-thinking-title" class="route-section-title">{m.model_editor_thinking_section()}</h2>
-      </div>
-      <Field.Group>
-        <Field.Field>
-          <div class="flex w-fit min-w-0 items-center gap-2">
-            <Field.Title>{m.model_editor_thinking_levels()}</Field.Title>
-            <Field.Help hint={m.model_editor_thinking_levels_help()} />
-          </div>
-          <div role="group" aria-label={m.model_editor_thinking_levels()} class="flex flex-wrap gap-1.5">
-            {#each THINKING_LEVELS as level (level)}
-              {@const blockers = thinkingLevelBlockers(level)}
-              {#if !supportedThinkingLevels.includes(level)}
-                <Tooltip.Root>
-                  <Tooltip.Trigger
-                    type="button"
+    {#if form.purpose === 'inference'}
+      <section class="route-section" aria-labelledby="route-thinking-title">
+        <div class="route-section-header">
+          <h2 id="route-thinking-title" class="route-section-title">{m.model_editor_thinking_section()}</h2>
+        </div>
+        <Field.Group>
+          <Field.Field>
+            <div class="flex w-fit min-w-0 items-center gap-2">
+              <Field.Title>{m.model_editor_thinking_levels()}</Field.Title>
+              <Field.Help hint={m.model_editor_thinking_levels_help()} />
+            </div>
+            <div role="group" aria-label={m.model_editor_thinking_levels()} class="flex flex-wrap gap-1.5">
+              {#each THINKING_LEVELS as level (level)}
+                {@const blockers = thinkingLevelBlockers(level)}
+                {#if !supportedThinkingLevels.includes(level)}
+                  <Tooltip.Root>
+                    <Tooltip.Trigger
+                      type="button"
+                      data-slot="route-thinking-level"
+                      data-level={level}
+                      data-supported="false"
+                      class="inline-flex cursor-help items-center rounded-md border border-dashed px-2 py-0.5 font-technical text-xs text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50">
+                      {level}
+                    </Tooltip.Trigger>
+                    <Tooltip.Content side="top" sideOffset={8} class="max-w-96 flex-col items-start gap-1.5">
+                      <p class="font-medium">{m.model_editor_thinking_blocked_by()}</p>
+                      <ul class="flex w-full list-disc flex-col gap-0.5 pl-4 text-left">
+                        {#each blockers as blocker (blocker)}
+                          <li>{blocker}</li>
+                        {/each}
+                      </ul>
+                    </Tooltip.Content>
+                  </Tooltip.Root>
+                {:else}
+                  <span
                     data-slot="route-thinking-level"
                     data-level={level}
-                    data-supported="false"
-                    class="inline-flex cursor-help items-center rounded-md border border-dashed px-2 py-0.5 font-technical text-xs text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50">
-                    {level}
-                  </Tooltip.Trigger>
-                  <Tooltip.Content side="top" sideOffset={8} class="max-w-96 flex-col items-start gap-1.5">
-                    <p class="font-medium">{m.model_editor_thinking_blocked_by()}</p>
-                    <ul class="flex w-full list-disc flex-col gap-0.5 pl-4 text-left">
-                      {#each blockers as blocker (blocker)}
-                        <li>{blocker}</li>
-                      {/each}
-                    </ul>
-                  </Tooltip.Content>
-                </Tooltip.Root>
-              {:else}
-                <span
-                  data-slot="route-thinking-level"
-                  data-level={level}
-                  data-supported="true"
-                  class="inline-flex items-center gap-1 rounded-md border border-border bg-muted/50 px-2 py-0.5 font-technical text-xs text-foreground">
-                  <CheckIcon class="size-3 text-success" aria-hidden="true" />{level}
-                </span>
-              {/if}
-            {/each}
-          </div>
-        </Field.Field>
-        <Field.Field size="setting">
-          <Field.Label for="route-default-thinking-level" hint={m.model_editor_default_thinking_level_help()}>
-            {m.model_editor_default_thinking_level()}
-          </Field.Label>
-          <Select.Root type="single" bind:value={form.defaultThinkingLevel}>
-            <Select.Trigger
-              id="route-default-thinking-level"
-              class="w-full"
-              aria-label={m.model_editor_default_thinking_level()}>
-              {defaultThinkingLevelLabel()}
-            </Select.Trigger>
-            <Select.Content>
-              <Select.Group>
-                <Select.Item value={UNSPECIFIED_THINKING_LEVEL}>
-                  {m.model_editor_thinking_level_provider_default()}
-                </Select.Item>
-                {#each supportedThinkingLevels as level (level)}
-                  <Select.Item value={level}>{level}</Select.Item>
-                {/each}
-                {#if defaultThinkingLevelUnsupported}
-                  <Select.Item value={form.defaultThinkingLevel}>{form.defaultThinkingLevel}</Select.Item>
+                    data-supported="true"
+                    class="inline-flex items-center gap-1 rounded-md border border-border bg-muted/50 px-2 py-0.5 font-technical text-xs text-foreground">
+                    <CheckIcon class="size-3 text-success" aria-hidden="true" />{level}
+                  </span>
                 {/if}
-              </Select.Group>
-            </Select.Content>
-          </Select.Root>
-        </Field.Field>
-      </Field.Group>
-      {#if defaultThinkingLevelUnsupported}
-        <p data-slot="default-thinking-level-warning" class="mt-2 text-sm text-destructive">
-          {m.model_editor_default_thinking_level_unavailable({ level: form.defaultThinkingLevel })}
-        </p>
-      {/if}
-    </section>
+              {/each}
+            </div>
+          </Field.Field>
+          <Field.Field size="setting">
+            <Field.Label for="route-default-thinking-level" hint={m.model_editor_default_thinking_level_help()}>
+              {m.model_editor_default_thinking_level()}
+            </Field.Label>
+            <Select.Root type="single" bind:value={form.defaultThinkingLevel}>
+              <Select.Trigger
+                id="route-default-thinking-level"
+                class="w-full"
+                aria-label={m.model_editor_default_thinking_level()}>
+                {defaultThinkingLevelLabel()}
+              </Select.Trigger>
+              <Select.Content>
+                <Select.Group>
+                  <Select.Item value={UNSPECIFIED_THINKING_LEVEL}>
+                    {m.model_editor_thinking_level_provider_default()}
+                  </Select.Item>
+                  {#each supportedThinkingLevels as level (level)}
+                    <Select.Item value={level}>{level}</Select.Item>
+                  {/each}
+                  {#if defaultThinkingLevelUnsupported}
+                    <Select.Item value={form.defaultThinkingLevel}>{form.defaultThinkingLevel}</Select.Item>
+                  {/if}
+                </Select.Group>
+              </Select.Content>
+            </Select.Root>
+          </Field.Field>
+        </Field.Group>
+        {#if defaultThinkingLevelUnsupported}
+          <p data-slot="default-thinking-level-warning" class="mt-2 text-sm text-destructive">
+            {m.model_editor_default_thinking_level_unavailable({ level: form.defaultThinkingLevel })}
+          </p>
+        {/if}
+      </section>
+    {/if}
 
     <div
       data-slot="model-editor-footer"
@@ -2682,6 +3156,38 @@ async function saveModel(): Promise<void> {
     </div>
   </form>
 </div>
+
+{#if initialModel}
+  <AlertDialog.Root bind:open={deleteConfirmOpen}>
+    <AlertDialog.Content>
+      <AlertDialog.Header>
+        <AlertDialog.Title>
+          {m.models_delete_named_model({ name: effectiveModelDisplayName(initialModel) })}
+        </AlertDialog.Title>
+        <AlertDialog.Description>
+          {m.models_removed_service_destinations({ count: initialModel.targets.length })}
+        </AlertDialog.Description>
+      </AlertDialog.Header>
+      <AlertDialog.Footer>
+        <AlertDialog.Cancel disabled={deleting}>{m.common_cancel()}</AlertDialog.Cancel>
+        <AlertDialog.Action
+          variant="destructive"
+          disabled={deleting}
+          onclick={() => void deleteCurrentModel()}>
+          {#if deleting}<Spinner data-icon="inline-start" />{/if}
+          {m.models_delete_model_label()}
+        </AlertDialog.Action>
+      </AlertDialog.Footer>
+    </AlertDialog.Content>
+  </AlertDialog.Root>
+{/if}
+
+<ResourceConflictDialog
+  bind:open={conflictOpen}
+  title={conflictTitle}
+  blockers={conflictBlockers}
+  retrying={conflictRetrying}
+  onRetry={retryConflictAction} />
 
 <AlertDialog.Root bind:open={leaveConfirmOpen}>
   <AlertDialog.Content>

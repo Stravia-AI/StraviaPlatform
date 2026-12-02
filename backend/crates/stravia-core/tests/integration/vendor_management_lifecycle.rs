@@ -1314,13 +1314,16 @@ async fn suspended_allowance_returns_native_quota_errors_without_dispatch_or_ret
         )
         .await?;
     assert!(saved.targets[0].enabled);
-    assert!(
+    assert!(matches!(
         gateway
             .admin()
             .get_model_target_statuses(&route.model_id)
-            .await?[0]
-            .allowance_suspended
-    );
+            .await?[0],
+        stravia_core::admin::RouteTargetStatus::Provider {
+            allowance_suspended: true,
+            ..
+        }
+    ));
     gateway.admin().observation_flush().await?;
     let failed = gateway.admin().client_errors(Default::default()).await?;
     assert!(
@@ -1835,8 +1838,14 @@ async fn allowance_guards_preserve_enabled_intent_models_and_credential_invalid_
         .admin()
         .get_model_target_statuses(&route.model_id)
         .await?;
-    assert!(statuses[0].credential_invalid);
-    assert!(statuses[0].allowance_suspended);
+    assert!(matches!(
+        statuses[0],
+        stravia_core::admin::RouteTargetStatus::Provider {
+            credential_invalid: true,
+            allowance_suspended: true,
+            ..
+        }
+    ));
     let mixed = tokio::spawn(invoke(
         router.clone(),
         token.clone(),
@@ -1852,13 +1861,16 @@ async fn allowance_guards_preserve_enabled_intent_models_and_credential_invalid_
         .await?
         .unwrap();
     assert!(cleared.target.suspension.is_none());
-    assert!(
+    assert!(matches!(
         gateway
             .admin()
             .get_model_target_statuses(&route.model_id)
-            .await?[0]
-            .credential_invalid
-    );
+            .await?[0],
+        stravia_core::admin::RouteTargetStatus::Provider {
+            credential_invalid: true,
+            ..
+        }
+    ));
     assert!(gateway.admin().get_model(&route.model_id).await?.targets[0].enabled);
     upstream.assert_no_request();
     Ok(())

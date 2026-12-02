@@ -218,6 +218,7 @@ def _create_media_route(env: dict[str, Any], name: str) -> tuple[str, str]:
             "display_name": f"{name} display",
             "targets": [
                 {
+                    "backend_kind": "provider",
                     "provider_id": provider_id,
                     "model": "gpt-4o-mini",
                     "enabled": True,

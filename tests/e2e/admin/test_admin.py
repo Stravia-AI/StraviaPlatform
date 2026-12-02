@@ -518,7 +518,7 @@ def _create_model(
     payload: dict[str, Any] = {
         "model_id": model_id,
         "purpose": "inference",
-        "targets": [{"provider_id": provider_id, "model": target_model}],
+        "targets": [{"backend_kind": "provider", "provider_id": provider_id, "model": target_model}],
     }
     if display_name is not None:
         payload["display_name"] = display_name
@@ -1060,7 +1060,7 @@ def test_model_crud(admin_env: dict[str, str]) -> None:
         payload={
             "name": "legacy-model",
             "purpose": "inference",
-            "targets": [{"provider_id": provider_id, "model": "gpt-4o-mini"}],
+            "targets": [{"backend_kind": "provider", "provider_id": provider_id, "model": "gpt-4o-mini"}],
         },
         headers=admin_env["auth"],
     )

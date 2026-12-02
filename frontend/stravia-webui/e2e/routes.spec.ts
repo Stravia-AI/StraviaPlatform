@@ -234,11 +234,13 @@ test('historical model alias can repair its purpose without replacing its destin
   expect(body).not.toHaveProperty('targets')
 })
 
-for (const [purpose, next, settings, linkLabel, reason] of [
-  ['image_generation', 'Inference', 'media-generation', 'Open media generation', 'Media generation still uses'],
-  ['web_search', 'Image Generation', 'web-search', 'Open web search settings', 'Web search still uses'],
+for (const [purpose, next, settings, linkLabel, blockerKind] of [
+  ['image_generation', 'Inference', 'media-generation', 'Open media generation', 'media_generation'],
+  ['web_search', 'Image Generation', 'web-search', 'Open web search settings', 'web_search'],
 ] as const) {
-  test(`${purpose}-bound route switching exposes a rebind link without losing its draft`, async ({ page }) => {
+  test(`${purpose}-bound route switching exposes a rebind link and conflict dialog without losing its draft`, async ({
+    page,
+  }) => {
     const saved = {
       id: 'bound-route',
       model_id: 'bound-route',
@@ -250,7 +252,28 @@ for (const [purpose, next, settings, linkLabel, reason] of [
       supported_thinking_levels: [],
       targets: [],
     }
-    await page.route('**/api/v1/models/bound-route', (route) => route.fulfill({ json: { data: saved } }))
+    await page.route('**/api/v1/models/bound-route', async (route) => {
+      if (route.request().method() === 'PUT') {
+        await route.fulfill({
+          status: 409,
+          json: {
+            code: 'resource_in_use',
+            error: 'Route is still in use',
+            params: {
+              blockers: [
+                {
+                  kind: blockerKind,
+                  id: purpose,
+                  label: purpose === 'image_generation' ? 'Media Generation' : 'Web Search',
+                },
+              ],
+            },
+          },
+        })
+        return
+      }
+      await route.fulfill({ json: { data: saved } })
+    })
     await page.route('**/api/v1/models/bound-route/target-statuses', (route) => route.fulfill({ json: { data: [] } }))
     await page.goto('/models/bound-route')
     const selector = page.getByRole('combobox', { name: 'Purpose', exact: true })
@@ -261,7 +284,10 @@ for (const [purpose, next, settings, linkLabel, reason] of [
     await expect(recovery).toHaveAttribute('href', `/${settings}`)
     await expect(recovery).toBeVisible()
     await page.getByRole('button', { name: 'Save model', exact: true }).click()
-    await expect(page.getByRole('alert')).toContainText(reason)
+    const conflictDialog = page.locator('[data-slot="resource-conflict-dialog"]')
+    await expect(conflictDialog).toBeVisible()
+    await expect(conflictDialog.getByRole('link', { name: 'Open', exact: true })).toHaveAttribute('href', `/${settings}`)
+    await conflictDialog.getByRole('button', { name: 'Close', exact: true }).click()
     await expect(page.locator('#route-display-name')).toHaveValue('Unsaved switch')
     await expect(selector).toHaveText(next)
   })

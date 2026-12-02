@@ -558,59 +558,94 @@ impl TargetConfig {
     }
 }
 
-fn is_provider_backend_kind(kind: &&str) -> bool {
-    *kind == "provider"
-}
-
 #[derive(Serialize)]
-pub struct TargetView<'a> {
-    pub id: &'a str,
-    pub model_id: &'a str,
-    #[serde(skip_serializing_if = "is_provider_backend_kind")]
-    pub backend_kind: &'a str,
-    pub provider_id: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub worker_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub worker_engine_id: Option<&'a str>,
-    pub model: &'a str,
-    pub model_name: Option<&'a str>,
-    pub purpose_mismatch: bool,
-    pub route_purposes: &'a [RoutePurpose],
-    pub enabled: bool,
-    pub priority: i32,
-    pub first_token_timeout_ms: i64,
-    pub target_retry_budget: i32,
-    pub target_cooldown_ms: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_queue_wait_ms: Option<u64>,
-    pub config_mode: TargetConfigMode,
-    pub created_at: &'a str,
-    pub thinking_level_map: &'a [ThinkingLevelMapping],
+#[serde(tag = "backend_kind", rename_all = "snake_case")]
+pub enum TargetView<'a> {
+    Provider {
+        id: &'a str,
+        model_id: &'a str,
+        provider_id: &'a str,
+        model: &'a str,
+        model_name: Option<&'a str>,
+        purpose_mismatch: bool,
+        route_purposes: &'a [RoutePurpose],
+        enabled: bool,
+        priority: i32,
+        first_token_timeout_ms: i64,
+        target_retry_budget: i32,
+        target_cooldown_ms: i64,
+        config_mode: TargetConfigMode,
+        created_at: &'a str,
+        thinking_level_map: &'a [ThinkingLevelMapping],
+    },
+    Worker {
+        id: &'a str,
+        model_id: &'a str,
+        worker_id: &'a str,
+        engine_id: &'a str,
+        model: &'a str,
+        model_name: Option<&'a str>,
+        purpose_mismatch: bool,
+        route_purposes: &'a [RoutePurpose],
+        enabled: bool,
+        priority: i32,
+        first_token_timeout_ms: i64,
+        target_retry_budget: i32,
+        target_cooldown_ms: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_queue_wait_ms: Option<u64>,
+        config_mode: TargetConfigMode,
+        created_at: &'a str,
+        thinking_level_map: &'a [ThinkingLevelMapping],
+    },
 }
 
 impl<'a> From<&'a TargetConfig> for TargetView<'a> {
     fn from(target: &'a TargetConfig) -> Self {
-        Self {
-            id: &target.id,
-            model_id: &target.model_id,
-            backend_kind: target.destination.backend_kind_str(),
-            provider_id: target.provider_id().map_or("", |id| id.as_str()),
-            worker_id: target.worker_id().map(|id| id.as_str()),
-            worker_engine_id: target.worker_engine_id().map(|id| id.as_str()),
-            model: target.model_str(),
-            model_name: target.model_name.as_deref(),
-            purpose_mismatch: target.purpose_mismatch,
-            route_purposes: &target.route_purposes,
-            enabled: target.enabled,
-            priority: target.priority,
-            first_token_timeout_ms: target.first_token_timeout_ms,
-            target_retry_budget: target.target_retry_budget,
-            target_cooldown_ms: target.target_cooldown_ms,
-            max_queue_wait_ms: target.max_queue_wait_ms,
-            config_mode: target.config_mode,
-            created_at: &target.created_at,
-            thinking_level_map: &target.thinking_level_map,
+        match &target.destination {
+            super::identity::TargetDestination::Model {
+                provider_id,
+                model_id,
+            } => Self::Provider {
+                id: &target.id,
+                model_id: &target.model_id,
+                provider_id: provider_id.as_str(),
+                model: model_id.as_str(),
+                model_name: target.model_name.as_deref(),
+                purpose_mismatch: target.purpose_mismatch,
+                route_purposes: &target.route_purposes,
+                enabled: target.enabled,
+                priority: target.priority,
+                first_token_timeout_ms: target.first_token_timeout_ms,
+                target_retry_budget: target.target_retry_budget,
+                target_cooldown_ms: target.target_cooldown_ms,
+                config_mode: target.config_mode,
+                created_at: &target.created_at,
+                thinking_level_map: &target.thinking_level_map,
+            },
+            super::identity::TargetDestination::WorkerEngine {
+                worker_id,
+                engine_id,
+                model_id,
+            } => Self::Worker {
+                id: &target.id,
+                model_id: &target.model_id,
+                worker_id: worker_id.as_str(),
+                engine_id: engine_id.as_str(),
+                model: model_id.as_str(),
+                model_name: target.model_name.as_deref(),
+                purpose_mismatch: target.purpose_mismatch,
+                route_purposes: &target.route_purposes,
+                enabled: target.enabled,
+                priority: target.priority,
+                first_token_timeout_ms: target.first_token_timeout_ms,
+                target_retry_budget: target.target_retry_budget,
+                target_cooldown_ms: target.target_cooldown_ms,
+                max_queue_wait_ms: target.max_queue_wait_ms,
+                config_mode: target.config_mode,
+                created_at: &target.created_at,
+                thinking_level_map: &target.thinking_level_map,
+            },
         }
     }
 }
@@ -887,31 +922,197 @@ pub struct CreateRoute {
     pub billing: Option<crate::pricing::BillingConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct CreateTarget {
-    #[serde(default)]
     pub provider_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_engine_id: Option<String>,
     pub model: String,
-    #[serde(default = "default_target_enabled")]
     pub enabled: bool,
     pub priority: Option<i32>,
     pub first_token_timeout_ms: Option<i64>,
     pub target_retry_budget: Option<i32>,
     pub target_cooldown_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_queue_wait_ms: Option<u64>,
-    #[serde(default)]
     pub config_mode: Option<TargetConfigMode>,
-    #[serde(default)]
     pub thinking_level_map: Vec<ThinkingLevelMapping>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "backend_kind", rename_all = "snake_case", deny_unknown_fields)]
+enum CreateTargetWire {
+    Provider {
+        provider_id: String,
+        model: String,
+        #[serde(default = "default_target_enabled")]
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_token_timeout_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_retry_budget: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_cooldown_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config_mode: Option<TargetConfigMode>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        thinking_level_map: Vec<ThinkingLevelMapping>,
+    },
+    Worker {
+        worker_id: String,
+        engine_id: String,
+        model: String,
+        #[serde(default = "default_target_enabled")]
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_token_timeout_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_retry_budget: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_cooldown_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_queue_wait_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config_mode: Option<TargetConfigMode>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        thinking_level_map: Vec<ThinkingLevelMapping>,
+    },
+}
+
+impl Serialize for CreateTarget {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let has_worker_fields = self.worker_id.is_some() || self.worker_engine_id.is_some();
+        let wire = if has_worker_fields {
+            CreateTargetWire::Worker {
+                worker_id: self.worker_id.clone().unwrap_or_default(),
+                engine_id: self.worker_engine_id.clone().unwrap_or_default(),
+                model: self.model.clone(),
+                enabled: self.enabled,
+                priority: self.priority,
+                first_token_timeout_ms: self.first_token_timeout_ms,
+                target_retry_budget: self.target_retry_budget,
+                target_cooldown_ms: self.target_cooldown_ms,
+                max_queue_wait_ms: self.max_queue_wait_ms,
+                config_mode: self.config_mode,
+                thinking_level_map: self.thinking_level_map.clone(),
+            }
+        } else {
+            CreateTargetWire::Provider {
+                provider_id: self.provider_id.clone(),
+                model: self.model.clone(),
+                enabled: self.enabled,
+                priority: self.priority,
+                first_token_timeout_ms: self.first_token_timeout_ms,
+                target_retry_budget: self.target_retry_budget,
+                target_cooldown_ms: self.target_cooldown_ms,
+                config_mode: self.config_mode,
+                thinking_level_map: self.thinking_level_map.clone(),
+            }
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CreateTarget {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = CreateTargetWire::deserialize(deserializer)?;
+        Ok(match wire {
+            CreateTargetWire::Provider {
+                provider_id,
+                model,
+                enabled,
+                priority,
+                first_token_timeout_ms,
+                target_retry_budget,
+                target_cooldown_ms,
+                config_mode,
+                thinking_level_map,
+            } => Self {
+                provider_id,
+                worker_id: None,
+                worker_engine_id: None,
+                model,
+                enabled,
+                priority,
+                first_token_timeout_ms,
+                target_retry_budget,
+                target_cooldown_ms,
+                max_queue_wait_ms: None,
+                config_mode,
+                thinking_level_map,
+            },
+            CreateTargetWire::Worker {
+                worker_id,
+                engine_id,
+                model,
+                enabled,
+                priority,
+                first_token_timeout_ms,
+                target_retry_budget,
+                target_cooldown_ms,
+                max_queue_wait_ms,
+                config_mode,
+                thinking_level_map,
+            } => Self {
+                provider_id: String::new(),
+                worker_id: Some(worker_id),
+                worker_engine_id: Some(engine_id),
+                model,
+                enabled,
+                priority,
+                first_token_timeout_ms,
+                target_retry_budget,
+                target_cooldown_ms,
+                max_queue_wait_ms,
+                config_mode,
+                thinking_level_map,
+            },
+        })
+    }
+}
+
 impl CreateTarget {
+    pub fn provider(provider_id: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            provider_id: provider_id.into(),
+            worker_id: None,
+            worker_engine_id: None,
+            model: model.into(),
+            enabled: true,
+            priority: None,
+            first_token_timeout_ms: None,
+            target_retry_budget: None,
+            target_cooldown_ms: None,
+            max_queue_wait_ms: None,
+            config_mode: None,
+            thinking_level_map: Vec::new(),
+        }
+    }
+
+    pub fn worker(
+        worker_id: impl Into<String>,
+        engine_id: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider_id: String::new(),
+            worker_id: Some(worker_id.into()),
+            worker_engine_id: Some(engine_id.into()),
+            model: model.into(),
+            enabled: true,
+            priority: None,
+            first_token_timeout_ms: None,
+            target_retry_budget: None,
+            target_cooldown_ms: None,
+            max_queue_wait_ms: None,
+            config_mode: None,
+            thinking_level_map: Vec::new(),
+        }
+    }
+
     pub fn resolve_destination(&self) -> anyhow::Result<super::identity::TargetDestination> {
         let model = self.model.trim();
         if model.is_empty() {
