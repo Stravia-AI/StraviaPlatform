@@ -256,7 +256,7 @@ impl PreparedGateway {
         extension_factory: Option<Arc<dyn GatewayExtensionFactory>>,
     ) -> anyhow::Result<Gateway> {
         let (kind, storage, sqlite_pool, postgres_pool) = self.runtime;
-        Gateway::from_storage_with_kind(
+        Box::pin(Gateway::from_storage_with_kind(
             self.config,
             storage,
             kind,
@@ -264,7 +264,7 @@ impl PreparedGateway {
             postgres_pool,
             None,
             extension_factory,
-        )
+        ))
         .await
     }
 }
@@ -284,7 +284,7 @@ impl Gateway {
     /// 返回值保留配置与连接池，可通过 `PreparedGateway::start` 继续启动。
     pub async fn prepare(mut config: GatewayConfig) -> anyhow::Result<PreparedGateway> {
         config.data_dir = crate::data_paths::resolve_data_dir(&config.data_dir)?;
-        let runtime = open_storage_runtime(&config).await?;
+        let runtime = Box::pin(open_storage_runtime(&config)).await?;
         Ok(PreparedGateway { config, runtime })
     }
 
@@ -321,7 +321,7 @@ impl Gateway {
 
     pub async fn from_storage(config: GatewayConfig, storage: DynStorage) -> anyhow::Result<Self> {
         crate::content_store::install_native_sha256();
-        Self::from_storage_with_kind(
+        Box::pin(Self::from_storage_with_kind(
             config,
             storage,
             RuntimeStorageKind::Memory,
@@ -329,7 +329,7 @@ impl Gateway {
             None,
             None,
             None,
-        )
+        ))
         .await
     }
 
@@ -339,7 +339,7 @@ impl Gateway {
         storage: DynStorage,
         network: VendorNetworkConfig,
     ) -> anyhow::Result<Self> {
-        Self::from_storage_with_kind(
+        Box::pin(Self::from_storage_with_kind(
             config,
             storage,
             RuntimeStorageKind::Memory,
@@ -347,7 +347,7 @@ impl Gateway {
             None,
             Some(network),
             None,
-        )
+        ))
         .await
     }
 
