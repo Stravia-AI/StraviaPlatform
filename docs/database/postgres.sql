@@ -1732,7 +1732,8 @@ CREATE TABLE public.media_derivatives (
     principal text NOT NULL,
     source_artifact_id text NOT NULL,
     derivative_artifact_id text NOT NULL,
-    created_at bigint NOT NULL
+    created_at bigint NOT NULL,
+    profile_key text DEFAULT 'media-understanding:v1'::text NOT NULL
 );
 
 
@@ -4090,7 +4091,7 @@ ALTER TABLE ONLY public.interaction_observations
 --
 
 ALTER TABLE ONLY public.media_derivatives
-    ADD CONSTRAINT media_derivatives_pkey PRIMARY KEY (source_artifact_id);
+    ADD CONSTRAINT media_derivatives_pkey PRIMARY KEY (principal, source_artifact_id, profile_key);
 
 
 --

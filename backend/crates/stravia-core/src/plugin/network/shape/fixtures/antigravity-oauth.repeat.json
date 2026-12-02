@@ -1,0 +1,470 @@
+{
+  "provenance": {
+    "client": "official Antigravity CLI",
+    "version": "1.5.20",
+    "os": "linux",
+    "arch": "amd64",
+    "mode": "print",
+    "run": "run2",
+    "captured_at": "2026-12-01T16:21:07.863073+00:00",
+    "invocation": "agy --model gemini-4-hydrogen-medium --disable-slash-commands --print \"Reply OK\"",
+    "capture": "独立 HOME/XDG 与空工作区；仅当前进程经 HTTPS_PROXY 信任 loopback TLS MITM 代理的临时 CA；采集官方 CLI 1.5.20 内置 Go 标准库 HTTP/2 传输栈（authclient/oauth2 与 userinfo 共用 Go net/http DefaultTransport）对真实 Google TLS 端点的独立连接。",
+    "operation": "go-default-h2",
+    "normalization": "ClientHello 随机数、会话、keyshare 材料经独立 decoder 去除；:authority、authorization 脱敏；保留精确 H2 SETTINGS、连接级 WINDOW_UPDATE 与伪头顺序。",
+    "limitations": "官方 CLI 1.5.20 在 OAuth 授权码交换与 userinfo 上使用 Go 标准库 HTTP/2（本样本），在 CCPA refresh token 路径上通过 withCloudCodeOAuthHTTPClient 回落 HTTP/1.1；Stravia 统一以本 Go HTTP/2 形状（ALPN h2/http/1.1）发起 OAuth token 请求。"
+  },
+  "clienthello": {
+    "alpn": [
+      "h2",
+      "http/1.1"
+    ],
+    "cipher_suites": [
+      49195,
+      49199,
+      49196,
+      49200,
+      52393,
+      52392,
+      49161,
+      49171,
+      49162,
+      49172,
+      4865,
+      4866,
+      4867
+    ],
+    "ec_point_formats": [
+      0
+    ],
+    "extension_details": [
+      {
+        "type": 0,
+        "length": 23,
+        "decoded": {
+          "server_name_present": true
+        },
+        "body": null,
+        "payload_omitted": "extension payload may contain sensitive or unrecognized data"
+      },
+      {
+        "type": 11,
+        "length": 2,
+        "decoded": {
+          "point_formats": [
+            0
+          ]
+        },
+        "body": [
+          1,
+          0
+        ],
+        "payload_omitted": null
+      },
+      {
+        "type": 65281,
+        "length": 1,
+        "decoded": {
+          "renegotiation_info": true
+        },
+        "body": [
+          0
+        ],
+        "payload_omitted": null
+      },
+      {
+        "type": 23,
+        "length": 0,
+        "decoded": {
+          "extended_master_secret": true
+        },
+        "body": [],
+        "payload_omitted": null
+      },
+      {
+        "type": 18,
+        "length": 0,
+        "decoded": {
+          "signed_certificate_timestamp": true
+        },
+        "body": [],
+        "payload_omitted": null
+      },
+      {
+        "type": 5,
+        "length": 5,
+        "decoded": {
+          "status_request": true
+        },
+        "body": [
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "payload_omitted": null
+      },
+      {
+        "type": 10,
+        "length": 16,
+        "decoded": {
+          "groups": [
+            4588,
+            4587,
+            4589,
+            29,
+            23,
+            24,
+            25
+          ]
+        },
+        "body": [
+          0,
+          14,
+          17,
+          236,
+          17,
+          235,
+          17,
+          237,
+          0,
+          29,
+          0,
+          23,
+          0,
+          24,
+          0,
+          25
+        ],
+        "payload_omitted": null
+      },
+      {
+        "type": 13,
+        "length": 28,
+        "decoded": {
+          "algorithms": [
+            2308,
+            2309,
+            2310,
+            2052,
+            1027,
+            2055,
+            2053,
+            2054,
+            1025,
+            1281,
+            1537,
+            1283,
+            1539
+          ]
+        },
+        "body": [
+          0,
+          26,
+          9,
+          4,
+          9,
+          5,
+          9,
+          6,
+          8,
+          4,
+          4,
+          3,
+          8,
+          7,
+          8,
+          5,
+          8,
+          6,
+          4,
+          1,
+          5,
+          1,
+          6,
+          1,
+          5,
+          3,
+          6,
+          3
+        ],
+        "payload_omitted": null
+      },
+      {
+        "type": 50,
+        "length": 32,
+        "decoded": {
+          "algorithms": [
+            2308,
+            2309,
+            2310,
+            2052,
+            1027,
+            2055,
+            2053,
+            2054,
+            1025,
+            1281,
+            1537,
+            1283,
+            1539,
+            513,
+            515
+          ]
+        },
+        "body": [
+          0,
+          30,
+          9,
+          4,
+          9,
+          5,
+          9,
+          6,
+          8,
+          4,
+          4,
+          3,
+          8,
+          7,
+          8,
+          5,
+          8,
+          6,
+          4,
+          1,
+          5,
+          1,
+          6,
+          1,
+          5,
+          3,
+          6,
+          3,
+          2,
+          1,
+          2,
+          3
+        ],
+        "payload_omitted": null
+      },
+      {
+        "type": 16,
+        "length": 14,
+        "decoded": null,
+        "body": [
+          0,
+          12,
+          2,
+          104,
+          50,
+          8,
+          104,
+          116,
+          116,
+          112,
+          47,
+          49,
+          46,
+          49
+        ],
+        "payload_omitted": null
+      },
+      {
+        "type": 43,
+        "length": 5,
+        "decoded": {
+          "versions": [
+            772,
+            771
+          ]
+        },
+        "body": [
+          4,
+          3,
+          4,
+          3,
+          3
+        ],
+        "payload_omitted": null
+      },
+      {
+        "type": 51,
+        "length": 1258,
+        "decoded": {
+          "groups": [
+            4588,
+            29
+          ],
+          "shares": [
+            {
+              "group": 4588,
+              "length": 1216
+            },
+            {
+              "group": 29,
+              "length": 32
+            }
+          ]
+        },
+        "body": null,
+        "payload_omitted": "extension payload may contain sensitive or unrecognized data"
+      }
+    ],
+    "extensions": [
+      0,
+      11,
+      65281,
+      23,
+      18,
+      5,
+      10,
+      13,
+      50,
+      16,
+      43,
+      51
+    ],
+    "ja3": "771,49195-49199-49196-49200-52393-52392-49161-49171-49162-49172-4865-4866-4867,0-11-65281-23-18-5-10-13-50-16-43-51,4588-4587-4589-29-23-24-25,0",
+    "ja3_hash": "03117a8ed39ef02427ebbc39f121275c",
+    "ja4": "t13d1312h2_f57a46bbacb6_f50d94e863eb",
+    "key_share_groups": [
+      4588,
+      29
+    ],
+    "legacy_version": 771,
+    "signature_algorithms": [
+      2308,
+      2309,
+      2310,
+      2052,
+      1027,
+      2055,
+      2053,
+      2054,
+      1025,
+      1281,
+      1537,
+      1283,
+      1539
+    ],
+    "sni_present": true,
+    "supported_groups": [
+      4588,
+      4587,
+      4589,
+      29,
+      23,
+      24,
+      25
+    ],
+    "supported_versions": [
+      772,
+      771
+    ]
+  },
+  "h2": {
+    "alpn_selected": "h2",
+    "pseudo_order": [
+      ":authority",
+      ":method",
+      ":path",
+      ":scheme"
+    ],
+    "frames": [
+      {
+        "type": "settings",
+        "settings": [
+          {
+            "id": 2,
+            "value": 0
+          },
+          {
+            "id": 4,
+            "value": 4194304
+          },
+          {
+            "id": 5,
+            "value": 1048576
+          },
+          {
+            "id": 6,
+            "value": 10485760
+          }
+        ]
+      },
+      {
+        "type": "window_update",
+        "stream_id": 0,
+        "increment": 1073741824
+      },
+      {
+        "type": "headers",
+        "stream_id": 1,
+        "end_stream": true,
+        "end_headers": true,
+        "priority": null,
+        "headers": [
+          {
+            "name": ":authority",
+            "value": "<redacted>"
+          },
+          {
+            "name": ":method",
+            "value": "GET"
+          },
+          {
+            "name": ":path",
+            "value": "/oauth2/v2/userinfo"
+          },
+          {
+            "name": ":scheme",
+            "value": "https"
+          },
+          {
+            "name": "authorization",
+            "value": "<redacted>"
+          },
+          {
+            "name": "accept-encoding",
+            "value": "gzip"
+          },
+          {
+            "name": "user-agent",
+            "value": "Go-http-client/2.0"
+          }
+        ]
+      }
+    ],
+    "headers": [
+      {
+        "name": ":authority",
+        "value": "<redacted>"
+      },
+      {
+        "name": ":method",
+        "value": "GET"
+      },
+      {
+        "name": ":path",
+        "value": "/oauth2/v2/userinfo"
+      },
+      {
+        "name": ":scheme",
+        "value": "https"
+      },
+      {
+        "name": "authorization",
+        "value": "<redacted>"
+      },
+      {
+        "name": "accept-encoding",
+        "value": "gzip"
+      },
+      {
+        "name": "user-agent",
+        "value": "Go-http-client/2.0"
+      }
+    ]
+  }
+}

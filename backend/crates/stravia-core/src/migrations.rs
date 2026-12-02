@@ -125,12 +125,12 @@ async fn ensure_sqlite_foreign_keys(
 
 /// 已审查外键策略的 SQLite 迁移版本上界；新增迁移必须审查后推进该常量，
 /// 若涉及重建被外键引用的父表，须同时登记到 `SQLITE_FK_REBUILD_VERSIONS`。
-const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 66;
+const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 67;
 /// 需要关闭外键约束并在迁移前后做全库 `PRAGMA foreign_key_check` 审计的重构/重建迁移。
 const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40];
 
 fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> bool {
-    // 52/54/58 虽重建表，但目标表均无入站外键；65 仅升级 PostgreSQL 释放触发器（SQLite 为空操作）；
+    // 52/54/58/67 虽重建表，但目标表均无入站外键；65 仅升级 PostgreSQL 释放触发器（SQLite 为空操作）；
     // 66 仅给 api_keys 新增非外键列 allow_all_models、回填存量值并刷新布尔触发器；
     // 其余已审查的非重建迁移不删除或重建父表，始终保持外键约束开启。
     // 新迁移须审查后推进 SQLITE_FK_POLICY_AUDITED_THROUGH；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
@@ -4249,6 +4249,166 @@ mod tests {
                 std::panic::resume_unwind(error.into_panic());
             }
             panic!("0064 Postgres migration test panicked: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_0067_media_derivative_profiles_preserves_rows_and_keeps_fk_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = sqlite_file_pool_through(directory.path(), 66).await;
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let src_id = "a".repeat(64);
+        let deriv_a = "b".repeat(64);
+        let deriv_b = "c".repeat(64);
+        for id in [&src_id, &deriv_a, &deriv_b] {
+            sqlx::query(
+                "INSERT INTO artifacts (id, principal, mime_type, size, backend_key, state, expires_at, created_at) VALUES (?, 'api_key:p1', 'image/jpeg', 128, ?, 'ready', ?, ?)",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(now + 60_000)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO media_derivatives (principal, source_artifact_id, derivative_artifact_id, created_at) VALUES ('api_key:p1', ?, ?, ?)",
+        )
+        .bind(&src_id)
+        .bind(&deriv_a)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrate_sqlite(&pool, None).await.unwrap();
+
+        let fk_violations: Vec<(String, i64, String, i64)> =
+            sqlx::query_as("PRAGMA foreign_key_check")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(fk_violations.is_empty(), "FK violations: {fk_violations:?}");
+
+        let existing: (String, String) = sqlx::query_as(
+            "SELECT profile_key, derivative_artifact_id FROM media_derivatives WHERE principal = 'api_key:p1' AND source_artifact_id = ?",
+        )
+        .bind(&src_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(existing.0, "media-understanding:v1");
+        assert_eq!(existing.1, deriv_a);
+
+        // Multiple profile_keys for the same (principal, source_artifact_id) now coexist.
+        sqlx::query(
+            "INSERT INTO media_derivatives (principal, source_artifact_id, profile_key, derivative_artifact_id, created_at) VALUES ('api_key:p1', ?, 'proxy-img:v1:jpeg:e1568:q80', ?, ?)",
+        )
+        .bind(&src_id)
+        .bind(&deriv_b)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_derivatives WHERE principal = 'api_key:p1' AND source_artifact_id = ?",
+        )
+        .bind(&src_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 2);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn postgres_0067_media_derivative_profiles_when_configured() {
+        let Some(url) = std::env::var("DB_URL")
+            .ok()
+            .or_else(|| std::env::var("STRAVIA_TEST_POSTGRES_URL").ok())
+            .filter(|value| !value.trim().is_empty())
+        else {
+            return;
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "media_derivative_profiles",
+            66,
+            2,
+        )
+        .await
+        .unwrap();
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move {
+                let now = chrono::Utc::now().timestamp_millis();
+                let src_id = "a".repeat(64);
+                let deriv_a = "b".repeat(64);
+                let deriv_b = "c".repeat(64);
+                for id in [&src_id, &deriv_a, &deriv_b] {
+                    sqlx::query(
+                        "INSERT INTO artifacts (id, principal, mime_type, size, backend_key, state, expires_at, created_at) VALUES ($1, 'api_key:p1', 'image/jpeg', 128, $2, 'ready', $3, $4)",
+                    )
+                    .bind(id)
+                    .bind(id)
+                    .bind(now + 60_000)
+                    .bind(now)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                }
+                sqlx::query(
+                    "INSERT INTO media_derivatives (principal, source_artifact_id, derivative_artifact_id, created_at) VALUES ('api_key:p1', $1, $2, $3)",
+                )
+                .bind(&src_id)
+                .bind(&deriv_a)
+                .bind(now)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                migrate_postgres(&pool, None).await.unwrap();
+
+                let existing: (String, String) = sqlx::query_as(
+                    "SELECT profile_key, derivative_artifact_id FROM media_derivatives WHERE principal = 'api_key:p1' AND source_artifact_id = $1",
+                )
+                .bind(&src_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(existing.0, "media-understanding:v1");
+                assert_eq!(existing.1, deriv_a);
+
+                sqlx::query(
+                    "INSERT INTO media_derivatives (principal, source_artifact_id, profile_key, derivative_artifact_id, created_at) VALUES ('api_key:p1', $1, 'proxy-img:v1:jpeg:e1568:q80', $2, $3)",
+                )
+                .bind(&src_id)
+                .bind(&deriv_b)
+                .bind(now)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM media_derivatives WHERE principal = 'api_key:p1' AND source_artifact_id = $1",
+                )
+                .bind(&src_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(count, 2);
+            }
+        })
+        .await;
+        isolated.close().await.unwrap();
+        if let Err(error) = result {
+            if error.is_panic() {
+                std::panic::resume_unwind(error.into_panic());
+            }
+            panic!("0067 Postgres migration test panicked: {error}");
         }
     }
 

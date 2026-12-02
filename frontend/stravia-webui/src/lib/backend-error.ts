@@ -158,10 +158,32 @@ export function localizeMarketplaceError(error: unknown, locale: Locale = getLoc
   }
 }
 
+function localizeArtifactValidationError(raw: string, options: { locale: Locale }): string | null {
+  const normalized = raw.trim().replace(/^invalid Artifact:\s*/i, '')
+  switch (normalized) {
+    case 'image compression max edge must be between 512 and 4096':
+      return m.artifact_image_compression_error_max_edge({}, options)
+    case 'image compression JPEG quality must be between 50 and 95':
+      return m.artifact_image_compression_error_jpeg_quality({}, options)
+    case 'image compression minimum source size exceeds 100 MiB':
+      return m.artifact_image_compression_error_min_source({}, options)
+    case 'image compression trigger budget must be between 1 MiB and 128 MiB':
+      return m.artifact_image_compression_error_trigger_budget({}, options)
+    case 'image compression target budget must be at least 1 MiB and at most the trigger budget':
+      return m.artifact_image_compression_error_target_budget({}, options)
+    case 'image compression recent turns must be at most 10':
+      return m.artifact_image_compression_error_keep_recent_turns({}, options)
+    default:
+      return null
+  }
+}
+
 export function localizeBackendErrorMessage(error: unknown, locale: Locale = getLocale()): string {
   const { raw, payload } = resolveErrorPayload(error)
   const options = { locale }
-  if (!payload?.code) return m.backend_error_unknown({ message: raw }, options)
+  if (!payload?.code) {
+    return localizeArtifactValidationError(raw, options) ?? m.backend_error_unknown({ message: raw }, options)
+  }
 
   const name = extractName(payload.params) || m.backend_error_unnamed({}, options)
   switch (payload.code) {

@@ -165,6 +165,8 @@ impl crate::plugin::network::transport::Resolver for LoopbackOnlyResolver {
                     | DEVIN_HOST
                     | "oauth2.googleapis.com"
                     | "daily-cloudcode-pa.googleapis.com"
+                    | "cloudcode-pa.googleapis.com"
+                    | "aicode.googleapis.com"
                     | "auth.openai.com"
                     | "chatgpt.com"
                     | "api.anthropic.com"
@@ -205,6 +207,8 @@ async fn local_tls_server(
             DEVIN_HOST,
             "oauth2.googleapis.com",
             "daily-cloudcode-pa.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "aicode.googleapis.com",
             "auth.openai.com",
             "chatgpt.com",
             "api.anthropic.com",

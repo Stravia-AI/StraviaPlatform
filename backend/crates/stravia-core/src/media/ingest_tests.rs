@@ -1284,3 +1284,510 @@ async fn public_gemini_generated_media_is_reusable_without_inline_history() {
     gateway.shutdown().await;
     task.abort();
 }
+
+fn synthetic_large_png(width: u32, height: u32, seed: u8) -> Vec<u8> {
+    let mut rgb = image::RgbImage::new(width, height);
+    for (x, y, pixel) in rgb.enumerate_pixels_mut() {
+        let r = ((x.wrapping_mul(37) ^ y.wrapping_mul(17)).wrapping_add(u32::from(seed))) as u8;
+        let g = ((x.wrapping_mul(13) ^ y.wrapping_mul(53)).wrapping_add(u32::from(seed) * 3)) as u8;
+        let b = ((x.wrapping_mul(29) ^ y.wrapping_mul(41)).wrapping_add(u32::from(seed) * 7)) as u8;
+        *pixel = image::Rgb([r, g, b]);
+    }
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgb8(rgb)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("encode synthetic png");
+    out
+}
+
+fn item_with_blocks(
+    role: stravia_runtime_contract::protocol::ir::Role,
+    blocks: Vec<stravia_runtime_contract::protocol::ir::ContentBlock>,
+) -> stravia_runtime_contract::protocol::ir::AiItem {
+    let mut item = stravia_runtime_contract::protocol::ir::AiItem::output_text("");
+    item.role = role;
+    item.content = stravia_runtime_contract::protocol::ir::MessageContent::Blocks(blocks);
+    item
+}
+
+#[tokio::test]
+async fn deferred_inline_media_emits_handles_and_expands_while_bedrock_stays_eager() {
+    use stravia_runtime_contract::CancellationToken;
+    use stravia_runtime_contract::protocol::ids::{
+        BEDROCK_CONVERSE_V1, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+    };
+    use stravia_runtime_contract::protocol::ir::{
+        AiRequest, ContentBlock, MediaSource, MessageContent, Role,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let gateway = crate::Gateway::new(crate::config::GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    // Disable compression to verify exact lossless deferred round-trip.
+    gateway
+        .storage
+        .settings()
+        .set(
+            "artifact_settings",
+            r#"{"client_base_url":"https://client.example","image_compression":{"enabled":false}}"#,
+        )
+        .await
+        .unwrap();
+
+    let key = gateway
+        .admin()
+        .create_api_key(
+            serde_json::from_value(serde_json::json!({
+                "name": "deferred-inline-owner"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let owner = Principal::new(key.id);
+    let png = include_bytes!("../../tests/fixtures/media/transparent.png");
+    let encoded_png = base64::engine::general_purpose::STANDARD.encode(png);
+
+    let mut base_req = Arc::new(AiRequest::new(
+        "gemini-2.5-pro",
+        vec![item_with_blocks(
+            Role::User,
+            vec![ContentBlock::Image {
+                source: MediaSource::Base64 {
+                    media_type: "image/png".into(),
+                    data: encoded_png.clone(),
+                },
+                detail: None,
+                cache_control: None,
+            }],
+        )],
+    ));
+    ingest::normalize_shared_request(&gateway, &owner, &mut base_req, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    // Standard Gemini/Antigravity path receives an opaque handle, not raw base64.
+    let mut deferred_req = Arc::clone(&base_req);
+    let registry = ingest::materialize_request_for_vendor(
+        &gateway,
+        &owner,
+        &mut deferred_req,
+        Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA),
+        "google-gemini/generate-content/v1beta",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
+    .expect("deferred inline media registry must be populated");
+    let MessageContent::Blocks(blocks) = &deferred_req.items[0].content else {
+        panic!("expected blocks");
+    };
+    let ContentBlock::Image {
+        source: MediaSource::Base64 { media_type, data },
+        ..
+    } = &blocks[0]
+    else {
+        panic!("expected base64 handle");
+    };
+    assert_eq!(media_type, "image/png");
+    assert!(data.starts_with("stravia_b64_"));
+    assert_ne!(data, &encoded_png);
+
+    // Expanding a Gemini-encoded wire body restores the exact original base64 bytes.
+    let wire_json = serde_json::json!({ "inlineData": { "mimeType": media_type, "data": data } });
+    let expanded = registry
+        .expand_bytes(serde_json::to_vec(&wire_json).unwrap())
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&expanded).unwrap();
+    assert_eq!(parsed["inlineData"]["data"], encoded_png);
+
+    // AWS Bedrock must opt out and receive eager base64 bytes for guest SigV4 signing.
+    let mut bedrock_req = Arc::clone(&base_req);
+    let bedrock_registry = ingest::materialize_request_for_vendor(
+        &gateway,
+        &owner,
+        &mut bedrock_req,
+        Some(BEDROCK_CONVERSE_V1),
+        "aws-bedrock/converse/v1",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(bedrock_registry.is_none());
+    let MessageContent::Blocks(bedrock_blocks) = &bedrock_req.items[0].content else {
+        panic!("expected blocks");
+    };
+    let ContentBlock::Image {
+        source: MediaSource::Base64 {
+            data: bedrock_data, ..
+        },
+        ..
+    } = &bedrock_blocks[0]
+    else {
+        panic!("expected eager base64");
+    };
+    assert_eq!(bedrock_data, &encoded_png);
+
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn image_compression_tool_results_static_and_budget_watermark_hysteresis() {
+    use stravia_runtime_contract::CancellationToken;
+    use stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+    use stravia_runtime_contract::protocol::ir::{
+        AiItem, AiRequest, ContentBlock, MediaSource, MessageContent, Role, ToolResultContentKind,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let gateway = crate::Gateway::new(crate::config::GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    // Large synthetic PNG (~1.8 MiB) so downsampling to 512px JPEG Q75 shrinks drastically.
+    let tool_png = synthetic_large_png(900, 900, 1);
+    let old_user_png = synthetic_large_png(900, 900, 2);
+    let recent_user_png = synthetic_large_png(900, 900, 3);
+    assert!(tool_png.len() > 300 * 1024);
+
+    // Configure: enabled=true, tool_results_static=true, budget_watermark=true,
+    // high watermark 2 MiB, low watermark 1 MiB, keep_recent_turns=1.
+    gateway
+        .storage
+        .settings()
+        .set(
+            "artifact_settings",
+            &serde_json::json!({
+                "client_base_url": "https://client.example",
+                "image_compression": {
+                    "enabled": true,
+                    "tool_results_static": true,
+                    "budget_watermark": true,
+                    "min_source_bytes": 64 * 1024,
+                    "max_edge": 512,
+                    "jpeg_quality": 75,
+                    "trigger_total_bytes": 2 * 1024 * 1024,
+                    "target_total_bytes": 1024 * 1024,
+                    "keep_recent_turns": 1
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+    let key = gateway
+        .admin()
+        .create_api_key(
+            serde_json::from_value(serde_json::json!({
+                "name": "image-compress-owner",
+                "transparent_injection_enabled": true
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let owner = Principal::new(key.id);
+
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let tool_blocks = serde_json::to_value(vec![ContentBlock::Image {
+        source: MediaSource::Base64 {
+            media_type: "image/png".into(),
+            data: b64(&tool_png),
+        },
+        detail: None,
+        cache_control: None,
+    }])
+    .unwrap();
+
+    // Case 1: Only tool_result + recent user image (total after Pass 1 < 2 MiB trigger).
+    // tool_result must be compressed to JPEG while user image stays lossless PNG,
+    // and transparent attachment annotation keeps referencing original source ArtifactId.
+    let mut req1 = Arc::new(AiRequest::new(
+        "gemini-2.5-pro",
+        vec![
+            item_with_blocks(
+                Role::Tool,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "call_1".into(),
+                    content: tool_blocks.clone(),
+                    content_kind: Some(ToolResultContentKind::ContentBlocks),
+                    is_error: Some(false),
+                    cache_control: None,
+                }],
+            ),
+            item_with_blocks(
+                Role::User,
+                vec![ContentBlock::Image {
+                    source: MediaSource::Base64 {
+                        media_type: "image/png".into(),
+                        data: b64(&recent_user_png),
+                    },
+                    detail: None,
+                    cache_control: None,
+                }],
+            ),
+        ],
+    ));
+    ingest::normalize_shared_request(&gateway, &owner, &mut req1, &CancellationToken::new())
+        .await
+        .unwrap();
+    let original_tool_ref = {
+        let MessageContent::Blocks(blocks) = &req1.items[0].content else {
+            panic!("expected tool blocks");
+        };
+        let ContentBlock::ToolResult { content, .. } = &blocks[0] else {
+            panic!("expected tool result");
+        };
+        let nested: Vec<ContentBlock> = serde_json::from_value(content.clone()).unwrap();
+        let ContentBlock::Image {
+            source: MediaSource::Url(reference),
+            ..
+        } = &nested[0]
+        else {
+            panic!("expected artifact ref");
+        };
+        reference.clone()
+    };
+
+    let mut mat1 = Arc::clone(&req1);
+    ingest::materialize_request(
+        &gateway,
+        &owner,
+        &mut mat1,
+        Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA),
+    )
+    .await
+    .unwrap();
+
+    let (tool_mime_1, tool_b64_1, tool_annotation) = {
+        let MessageContent::Blocks(blocks) = &mat1.items[0].content else {
+            panic!("expected tool blocks");
+        };
+        let ContentBlock::ToolResult { content, .. } = &blocks[0] else {
+            panic!("expected tool result");
+        };
+        let nested: Vec<ContentBlock> = serde_json::from_value(content.clone()).unwrap();
+        let ContentBlock::Image {
+            source: MediaSource::Base64 { media_type, data },
+            ..
+        } = &nested[0]
+        else {
+            panic!("expected base64");
+        };
+        let annotation = nested
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::Text { text, .. } => Some(text.to_string()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        (media_type.clone(), data.clone(), annotation)
+    };
+    assert_eq!(tool_mime_1, "image/jpeg");
+    let decoded_tool_1 = base64::engine::general_purpose::STANDARD
+        .decode(&tool_b64_1)
+        .unwrap();
+    assert!(decoded_tool_1.len() < tool_png.len());
+    assert!(
+        tool_annotation.contains(&original_tool_ref),
+        "annotation must still reference original lossless ArtifactId"
+    );
+
+    // Recent user image stayed lossless PNG.
+    let MessageContent::Blocks(user_blocks) = &mat1.items[1].content else {
+        panic!("expected user blocks");
+    };
+    let ContentBlock::Image {
+        source:
+            MediaSource::Base64 {
+                media_type: user_mime_1,
+                data: user_b64_1,
+            },
+        ..
+    } = &user_blocks[0]
+    else {
+        panic!("expected user base64");
+    };
+    assert_eq!(user_mime_1, "image/png");
+    assert_eq!(user_b64_1, &b64(&recent_user_png));
+
+    // Second materialization of the same tool image hits cache and yields identical bytes.
+    let mut mat1_repeat = Arc::clone(&req1);
+    ingest::materialize_request(
+        &gateway,
+        &owner,
+        &mut mat1_repeat,
+        Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA),
+    )
+    .await
+    .unwrap();
+    let MessageContent::Blocks(repeat_blocks) = &mat1_repeat.items[0].content else {
+        panic!("expected blocks");
+    };
+    let ContentBlock::ToolResult { content, .. } = &repeat_blocks[0] else {
+        panic!("expected tool result");
+    };
+    let nested_repeat: Vec<ContentBlock> = serde_json::from_value(content.clone()).unwrap();
+    let ContentBlock::Image {
+        source: MediaSource::Base64 {
+            data: tool_b64_repeat,
+            ..
+        },
+        ..
+    } = &nested_repeat[0]
+    else {
+        panic!("expected base64");
+    };
+    assert_eq!(
+        tool_b64_repeat, &tool_b64_1,
+        "cached derivative must be byte-identical across turns"
+    );
+
+    // Case 2: Add an old user image pushing total > 2 MiB high watermark.
+    // budget_watermark must compress old_user_png while keeping recent_user_png lossless.
+    let mut req2 = Arc::new(AiRequest::new(
+        "gemini-2.5-pro",
+        vec![
+            item_with_blocks(
+                Role::User,
+                vec![ContentBlock::Image {
+                    source: MediaSource::Base64 {
+                        media_type: "image/png".into(),
+                        data: b64(&old_user_png),
+                    },
+                    detail: None,
+                    cache_control: None,
+                }],
+            ),
+            AiItem::output_text("noted"),
+            item_with_blocks(
+                Role::User,
+                vec![ContentBlock::Image {
+                    source: MediaSource::Base64 {
+                        media_type: "image/png".into(),
+                        data: b64(&recent_user_png),
+                    },
+                    detail: None,
+                    cache_control: None,
+                }],
+            ),
+        ],
+    ));
+    ingest::normalize_shared_request(&gateway, &owner, &mut req2, &CancellationToken::new())
+        .await
+        .unwrap();
+    let mut mat2 = Arc::clone(&req2);
+    ingest::materialize_request(
+        &gateway,
+        &owner,
+        &mut mat2,
+        Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA),
+    )
+    .await
+    .unwrap();
+    let MessageContent::Blocks(old_blocks) = &mat2.items[0].content else {
+        panic!("expected old user blocks");
+    };
+    let ContentBlock::Image {
+        source:
+            MediaSource::Base64 {
+                media_type: old_mime,
+                data: old_b64,
+            },
+        ..
+    } = &old_blocks[0]
+    else {
+        panic!("expected base64");
+    };
+    assert_eq!(
+        old_mime, "image/jpeg",
+        "historical user image must be compressed when total exceeds trigger watermark"
+    );
+    assert!(
+        base64::engine::general_purpose::STANDARD
+            .decode(old_b64)
+            .unwrap()
+            .len()
+            < old_user_png.len()
+    );
+    let MessageContent::Blocks(recent_blocks) = &mat2.items[2].content else {
+        panic!("expected recent user blocks");
+    };
+    let ContentBlock::Image {
+        source:
+            MediaSource::Base64 {
+                media_type: recent_mime,
+                data: recent_b64,
+            },
+        ..
+    } = &recent_blocks[0]
+    else {
+        panic!("expected base64");
+    };
+    assert_eq!(
+        recent_mime, "image/png",
+        "recent turn within keep_recent_turns must remain lossless"
+    );
+    assert_eq!(recent_b64, &b64(&recent_user_png));
+
+    // Hysteresis check: even if trigger is now raised above raw total, the cached
+    // historical derivative for old_user_png is reused for prefix stability.
+    gateway
+        .storage
+        .settings()
+        .set(
+            "artifact_settings",
+            &serde_json::json!({
+                "client_base_url": "https://client.example",
+                "image_compression": {
+                    "enabled": true,
+                    "tool_results_static": true,
+                    "budget_watermark": true,
+                    "min_source_bytes": 64 * 1024,
+                    "max_edge": 512,
+                    "jpeg_quality": 75,
+                    "trigger_total_bytes": 64 * 1024 * 1024,
+                    "target_total_bytes": 32 * 1024 * 1024,
+                    "keep_recent_turns": 1
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let mut mat2_hysteresis = Arc::clone(&req2);
+    ingest::materialize_request(
+        &gateway,
+        &owner,
+        &mut mat2_hysteresis,
+        Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA),
+    )
+    .await
+    .unwrap();
+    let MessageContent::Blocks(old_hyst_blocks) = &mat2_hysteresis.items[0].content else {
+        panic!("expected blocks");
+    };
+    let ContentBlock::Image {
+        source:
+            MediaSource::Base64 {
+                media_type: old_hyst_mime,
+                data: old_hyst_b64,
+            },
+        ..
+    } = &old_hyst_blocks[0]
+    else {
+        panic!("expected base64");
+    };
+    assert_eq!(old_hyst_mime, "image/jpeg");
+    assert_eq!(old_hyst_b64, old_b64);
+
+    gateway.shutdown().await;
+}

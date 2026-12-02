@@ -515,6 +515,34 @@ To commit your changes, use the eval `commit` namespace (`d = await commit.draft
   - 在 `prepare_imported_tool_history` 之前新增 `align_model_thought_signatures`，按 `ccpa.attachMasterMessageThoughtSignature` 优先级将单条 `thought` part 上的主 `thoughtSignature` 迁移到首条可见非调用 part 或首条无签名 `functionCall`，避免把已有的真实签名留在 `thought` part 而触发 `skip_thought_signature_validator` 或偏离原生形态。
   - 删除 2 段 `agent/<uuid>` `AgentRequestId::Fallback` 回退路径；`lifecycle::State` 始终维护非空、单调递增的 `generations` 与 `step`（兼容反序列化旧版 `null` CAS 状态），导入历史或前置改写导致的新 trajectory 在纯 Gemini 上保持 `used_claude_conservative="false"`、`used_non_gemini_model="false"`，仅在跨 Provider 或游标缺口时清除未决工具基线并标记保守模型使用标志。
 
+## 16. CLI 1.5.20 `user_facing_slug`、`-effort` 剥离与 AICode `availableExperiences`（2026-12-01）
 
+反汇编官方 `agy 1.5.20` 的 `cli/backend/backend.map.init.0` 与 `parseModelSlug`，核对并补齐 Stravia 的模型选择器与 AICode 目录发现：
 
+- **`selector::user_facing_slug` 补齐 5 条官方显示别名**（仅用于家族归组，不替换真实上游请求 ID）：
+  - `gemini-3.5-flash-extra-low` → `gemini-3.5-flash-low`
+  - `gemini-3.5-flash-low` → `gemini-3.5-flash-medium`
+  - `gemini-3-flash-agent` → `gemini-3.5-flash-high`
+  - `gemini-3.1-pro-low` → `gemini-3.1-pro-low`
+  - `gemini-pro-agent` → `gemini-3.1-pro-high`
+- **`selector::family_and_effort`**：对齐 `parseModelSlug`，在匹配 `EFFORTS` 之前先剥离可选的尾部 `-effort` 后缀。
+- **AICode 目录发现（`aicode::discover_from_config`）**：在 `api_backend = "aicode"` 模式下，消费 `GET https://aicode.googleapis.com/v1alpha:fetchConfig` 返回的 `availableExperiences` 与 `agySurfaceConfig`（`agentExperiences` / `imageGenerationExperiences` / `webSearchExperiences`）构造 `DiscoverResponse` 与 `SelectorTable`，并同步缓存 `experience_map` 与 `enable-inference-traffic-migration` 开关。
 
+## 17. CLI 1.5.21 跨模型多轮实测与 Opus 5.5 / Failover 对齐（2026-12-02）
+
+针对官方 `agy 1.5.21`（`cl=1033148117`）执行隔离离线 8-INF Claude→Gemini 跨模型切换抓包（`--dangerously-skip-permissions`，会话 `3c799f28-276e-4577-a295-a2edc7df2b31`）与 Go pclntab 静态反汇编对照（`ccpa.BuildRequest`、`defaultmodels`、`.rela.dyn` 模型表、`anthropicconverter.applyGenerationConfig`、`cli/acp/server`），核实并对齐以下行为（全部限定在 `stravia-vendor-antigravity` 插件内，不改变共享 `GoogleEncoder` 与标准 Gemini 语义）：
+
+- **UA 升级**：`CLI_USER_AGENT` 升级为 `antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=amd64; cl=1033148117; auth_method=consumer)`，同步更新网络形状基线与回归 fixture。
+- **`functionResponse` 角色与键名**：
+  - `ccpa.BuildRequest`（`0x935980f..0x9359836`）仅对 `apiProvider == 26`（Claude）保持 `functionResponse` 的 `role = "user"`，其余模型（Gemini 等）均发出 `role = "model"`；
+  - 字符串工具结果使用 `{"output": ...}` / `{"error": ...}`（对应 `is_error`），原生 JSON 对象响应原样保留。插件在 `validate_contents_ending` 之后执行 `align_function_response_keys` 与 `align_function_response_roles`（混合文本与工具结果的 `user` content 保持 `role = "user"`）。
+- **跨模型思维剥离与全历史 Base64 哨兵**：
+  - `agy 1.5.21` 中 `skip_thought_signature_validator` 是写死的 32 字节常量（`0x6a34d8d`，被 `ccpa.BuildRequest` 与 `genaisdk.buildGenerateContentRequest` 直接写入 protobuf `bytes` 字段 `Part.thought_signature`），经 `protojson` 序列化在 JSON wire 上恒定为 Standard Base64 `c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=`。
+  - 插件新增 `strip_unsigned_thoughts`（剥离无真实签名的 `model` content 中的 `thought: true` 部件并移除空 `model` 条目）与 `inject_skip_thought_signature_validators`（替代仅扫描末轮的 `prepare_imported_tool_history`，扫描全历史所有未签名 `functionCall` 并为每条 `model` content 首个并行调用补 Base64 哨兵；`strip_tampered_thought_signatures` 同时识别明文与 Base64 哨兵）。
+- **数据驱动 `thinkingConfig`（兼容 Opus 5.5 与传统 Claude）**：
+  - 1.5.21 `defaultmodels` 表中，传统 Claude 4/4.5/4.6 与 `claude-opus-5-5@default` 走 `thinkingBudget`，而新增变体 `claude-opus-5-5-{low,medium,high,max}` 与 `claude-sonnet-5-5-{low,medium,high,max}`（`apiProvider=26`, `modelProvider=3`）直接配置 `thinkingLevel`（`1/2/3/200`）；`ccpa.BuildRequest` 按 `thinkingLevel != 0` 优先数据驱动二选一。
+  - `selector::Selection` 透传 `supports_thinking`、`min_thinking_budget`、`prefers_thinking_level`、`prefers_thinking_budget`；`wire::align_thinking_config` 对声明 `thinkingLevel` 的模型（Gemini 3+/4 及 Opus/Sonnet 5.5 变体）保持 `thinkingLevel`，对预算型/未声明 `thinkingLevel` 的传统 Claude 在显式 `reasoning.level` 下换算为 `thinkingBudget`（受 `maxOutputTokens - 4000` 与 `minThinkingBudget` 约束），对 `supportsThinking == false` 强制 `{"includeThoughts": false, "thinkingBudget": 0}`。
+- **跨账号 Failover 隔离与同账号恒定 `sessionId`**：
+  - `lifecycle::State` 存在按 `(vendor_id, provider_id, data_epoch, conversation)` 隔离的 atomic cell 内，新增仅首次建 cell 时生成的 `upstream_cascade_id: Option<Uuid>`（分支回滚仅轮换 `trajectory_id` 不轮换它，兼容旧 v1 状态反序列化）；
+  - 上游 `labels.cascade_id`、`labels.root_cascade_id`、`requestId` 前缀统一取 `upstream_cascade_id`，`sessionId` 恒定由 `FNV-1a64(upstream_cascade_id)` 派生：同账号切模型与分支保持恒定，跨账号 failover 因 `provider_id` 不同自然生成独立 UUID，不向两个账号发送相同 `sessionId` 或 `cascade_id`。
+- **AICode `experience_metadata` 透传**：透传 `apiProvider`、`modelProvider`、`supportsThinking`、`minThinkingBudget`，`lifecycle::Input` 同步支持以 `modelProvider == 3 / "MODEL_PROVIDER_ANTHROPIC"` 识别 Claude。

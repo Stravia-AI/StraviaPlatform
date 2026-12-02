@@ -12,6 +12,30 @@ pub(crate) fn execute(
     host: &GuestHost,
     provider: &ProviderSnapshot,
 ) -> Result<DiscoverResponse, PluginError> {
+    let backend = crate::aicode::ApiBackend::from_provider(provider)?;
+    if backend == crate::aicode::ApiBackend::Aicode {
+        let payload = crate::aicode::fetch_config(host, provider).map_err(|failure| {
+            if failure
+                .status
+                .is_some_and(|status| crate::aicode::is_insufficient_scope(status, &failure.body))
+            {
+                crate::aicode::record_scope_cooldown(chrono::Utc::now().timestamp_millis());
+                return plugin_error(
+                    ErrorKind::Auth,
+                    "Antigravity AICode requires the auth/aicode OAuth scope; re-authorize the account",
+                );
+            }
+            failure.error
+        })?;
+        // 同步预热 userTier，失败不阻断目录发现。
+        let _ = crate::aicode::fetch_licenses(host, provider);
+        return crate::aicode::discover_from_config(&payload).ok_or_else(|| {
+            plugin_error(
+                ErrorKind::upstream_unknown(),
+                "Upstream AICode catalog has an unsupported shape",
+            )
+        });
+    }
     let project = crate::client::project(host, provider)?;
     let payload = crate::client::post_json(
         host,
@@ -19,12 +43,16 @@ pub(crate) fn execute(
         "fetchAvailableModels",
         &json!({"project": project}),
     )?;
-    parse(&payload).ok_or_else(|| {
+    let response = parse(&payload).ok_or_else(|| {
         plugin_error(
             ErrorKind::upstream_unknown(),
             "Upstream model catalog has an unsupported shape",
         )
-    })
+    })?;
+    if backend == crate::aicode::ApiBackend::Auto {
+        crate::aicode::refresh_config_best_effort(host, provider);
+    }
+    Ok(response)
 }
 
 fn parse(payload: &Value) -> Option<DiscoverResponse> {

@@ -193,6 +193,7 @@ pub(crate) struct VendorCallContext {
     pub(crate) metadata: BTreeMap<String, Value>,
     pub(crate) send_admission: Option<crate::rpm::SendAdmission>,
     pub(crate) root_request: crate::rpm::RootRequest,
+    pub(crate) inline_media: Option<Arc<crate::media::inline_registry::InlineMediaRegistry>>,
 }
 
 impl VendorCallContext {
@@ -213,6 +214,7 @@ impl VendorCallContext {
             metadata: BTreeMap::new(),
             send_admission: None,
             root_request: crate::rpm::current_root_request(),
+            inline_media: None,
         }
     }
 }
@@ -1167,6 +1169,7 @@ impl Gateway {
         .with_observer(context.observer.clone())
         .with_observation_scope(context.model_turn_id.clone(), context.attempt_id.clone())
         .with_send_admission(context.send_admission.clone())
+        .with_inline_media(context.inline_media.clone())
         .with_response_continuation_available(context.response_continuation_available.clone())
         .with_websocket_pool(
             self.vendor_websocket_pool.clone(),

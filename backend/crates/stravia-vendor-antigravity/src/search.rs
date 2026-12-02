@@ -47,7 +47,7 @@ pub(crate) fn execute(
 ) -> Result<SearchResponse, PluginError> {
     let limit = source_limit(request.max_sources)?;
     let (model, enterprise) = search_model(provider)?;
-    let body = build_request(request, enterprise, limit)?;
+    let body = build_request(request, enterprise)?;
     let project = client::project(host, provider)?;
     let envelope = build_envelope(&project, model, &body);
     let body = serde_json::to_vec(&envelope)
@@ -58,7 +58,7 @@ pub(crate) fn execute(
         host,
         stravia_vendor_sdk::net::Request {
             method: "POST".into(),
-            url: client::endpoint(provider, "generateContent"),
+            url: client::endpoint(host, provider, "generateContent"),
             headers,
             body,
         },
@@ -109,11 +109,7 @@ fn search_model(provider: &ProviderSnapshot) -> Result<(&str, bool), PluginError
     Ok((id, enterprise))
 }
 
-fn build_request(
-    request: SearchRequest,
-    enterprise: bool,
-    limit: usize,
-) -> Result<Value, PluginError> {
+fn build_request(request: SearchRequest, enterprise: bool) -> Result<Value, PluginError> {
     if request.query.trim().is_empty() {
         return Err(invalid("Antigravity search query must not be empty"));
     }
@@ -138,18 +134,17 @@ fn build_request(
             query.push(')');
         }
     }
-    let mut instruction = String::from(SEARCH_INSTRUCTION);
-    write!(instruction, " Cite at most {limit} distinct web sources.")
-        .expect("writing to a String cannot fail");
+    // 对齐 CLI 1.5.20：systemInstruction 保持官方逐字 SEARCH_INSTRUCTION，
+    // 不追加 Cite at most 或语言指令；可选 language 仅附在用户 query 中。
     if let Some(language) = request
         .language
         .as_deref()
         .map(str::trim)
         .filter(|language| !language.is_empty())
     {
-        instruction.push_str(" Write the summary in this language: ");
-        instruction.push_str(language);
-        instruction.push('.');
+        query.push_str("\nWrite the summary in this language: ");
+        query.push_str(language);
+        query.push('.');
     }
     let tool = if enterprise {
         json!({"enterpriseWebSearch": {}})
@@ -159,7 +154,7 @@ fn build_request(
     };
     Ok(json!({
         "contents": [{"role": "user", "parts": [{"text": query}]}],
-        "systemInstruction": {"role": "user", "parts": [{"text": instruction}]},
+        "systemInstruction": {"role": "user", "parts": [{"text": SEARCH_INSTRUCTION}]},
         "tools": [tool],
         "generationConfig": {"candidateCount": 1},
     }))
@@ -514,19 +509,26 @@ mod tests {
     }
 
     #[test]
-    fn search_envelope_matches_cli_1_5_19_shape_and_key_order() {
+    fn search_envelope_matches_cli_1_5_20_shape_and_verbatim_instruction() {
         let body = build_request(
             SearchRequest {
                 query: "rust".into(),
                 allowed_domains: vec!["rust-lang.org".into()],
                 max_sources: Some(5),
-                language: None,
+                language: Some("zh-CN".into()),
                 continuation: None,
             },
             false,
-            5,
         )
         .unwrap();
+        assert_eq!(
+            body["systemInstruction"]["parts"][0]["text"],
+            SEARCH_INSTRUCTION
+        );
+        assert_eq!(
+            body["contents"][0]["parts"][0]["text"],
+            "rust site:rust-lang.org\nWrite the summary in this language: zh-CN."
+        );
         let raw = serde_json::to_string(&build_envelope(
             "synth-project",
             "gemini-3.5-flash-lite",
