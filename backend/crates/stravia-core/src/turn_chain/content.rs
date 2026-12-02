@@ -430,8 +430,11 @@ struct RestorePlan {
 /// 槽位过滤函数：返回 false 时仍核验槽位与引用完整性，但不拉取或恢复该槽正文。
 pub(crate) type SlotFilter = fn(&Value, &Slot) -> bool;
 
+/// 按 `(node_index, slot)` 判定是否拉取并恢复槽位正文的过滤闭包。
+pub(crate) type ChainSlotFilter = Box<dyn Fn(usize, &Slot) -> bool>;
+
 /// 整链槽位过滤规划函数：先解码整条祖先链骨架 `descriptors`，再返回按 `(node_index, slot)` 判定的过滤闭包。
-pub(crate) type ChainSlotPlan = fn(&[&Value]) -> Box<dyn Fn(usize, &Slot) -> bool>;
+pub(crate) type ChainSlotPlan = fn(&[&Value]) -> ChainSlotFilter;
 
 #[derive(Clone, Copy)]
 pub(crate) enum RestoreFilter {

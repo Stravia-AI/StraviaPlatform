@@ -540,7 +540,7 @@ struct ReplayNodeSlotMask {
 ///   `client_delta/tools|instructions|system`。
 pub(super) fn generation_replay_slot_plan(
     descriptors: &[&serde_json::Value],
-) -> Box<dyn Fn(usize, &crate::content_store::Slot) -> bool> {
+) -> crate::turn_chain::content::ChainSlotFilter {
     let (eff_keep_from, client_keep_from) = replay_prune_boundaries(descriptors);
     let last_idx = descriptors.len().saturating_sub(1);
     let masks: Vec<ReplayNodeSlotMask> = descriptors
@@ -642,6 +642,14 @@ pub(super) fn materialize_replay_nodes(
     let (eff_keep_from, client_keep_from) = replay_prune_boundaries(&payload_refs);
     let last_idx = nodes.len() - 1;
 
+    struct ReplayedHeadMetadata {
+        client_history: Option<ClientHistoryState>,
+        effective_request: Option<EffectiveRequestConfig>,
+        effective_system: Option<String>,
+        upstream_response_id: Option<String>,
+        effective_state: GenerationChainState,
+    }
+
     let mut root_id: Option<String> = None;
     let mut compaction_record_ids = Vec::new();
     let mut effective_items = Vec::new();
@@ -649,13 +657,7 @@ pub(super) fn materialize_replay_nodes(
     let mut client_items = Vec::new();
     let mut media_turn_messages = Vec::new();
     let mut node_client_lens: Vec<(String, usize)> = Vec::new();
-    let mut last_head: Option<(
-        Option<ClientHistoryState>,
-        Option<EffectiveRequestConfig>,
-        Option<String>,
-        Option<String>,
-        GenerationChainState,
-    )> = None;
+    let mut last_head: Option<ReplayedHeadMetadata> = None;
 
     for (index, node) in nodes.into_iter().enumerate() {
         if node.payload_version != RESPONSE_PAYLOAD_VERSION {
@@ -848,24 +850,24 @@ pub(super) fn materialize_replay_nodes(
                 ),
                 None => None,
             };
-            last_head = Some((
+            last_head = Some(ReplayedHeadMetadata {
                 client_history,
                 effective_request,
                 effective_system,
                 upstream_response_id,
-                effective_state.expect("head effective state"),
-            ));
+                effective_state: effective_state.expect("head effective state"),
+            });
         }
     }
 
     let root_id = root_id.ok_or_else(|| "generation chain was empty".to_string())?;
-    let (
+    let ReplayedHeadMetadata {
         mut client_history,
         effective_request,
         effective_system,
         upstream_response_id,
         effective_state,
-    ) = last_head.expect("a nonempty chain has a final node");
+    } = last_head.expect("a nonempty chain has a final node");
     let head_client_len = client_items.len();
     let ancestor_count = node_client_lens.len().saturating_sub(1);
     let shorter_ancestor_ids = node_client_lens

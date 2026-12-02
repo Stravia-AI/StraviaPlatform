@@ -168,8 +168,7 @@ impl DiscoveryWorkspace {
     fn decode_shared_client_node(
         node: stravia_runtime_contract::turn_chain::TurnNode,
     ) -> Result<Arc<dyn std::any::Any + Send + Sync>, String> {
-        decode_client_node(node)
-            .map(|node| Arc::new(node) as Arc<dyn std::any::Any + Send + Sync>)
+        decode_client_node(node).map(|node| Arc::new(node) as Arc<dyn std::any::Any + Send + Sync>)
     }
 
     fn decode_node(
@@ -247,9 +246,9 @@ impl DiscoveryWorkspace {
                 Arc::new(
                     decode_client_node(Arc::try_unwrap(raw).unwrap_or_else(|raw| (*raw).clone()))
                         .map_err(|error| {
-                            context.begin_read();
-                            TurnUnavailable::Decode(error)
-                        })?,
+                        context.begin_read();
+                        TurnUnavailable::Decode(error)
+                    })?,
                 )
             };
             nodes.push(decoded);
@@ -1343,8 +1342,9 @@ impl GenerationChainStore {
                 workspace.chain(principal, &node_id, std::time::Instant::now())
             {
                 evaluate_discovery_chain(&nodes, &mut evaluated, &mut source)?;
-            } else if let Some(materialized) =
-                self.materialization_cache_get(&principal_key, &node_id).await
+            } else if let Some(materialized) = self
+                .materialization_cache_get(&principal_key, &node_id)
+                .await
             {
                 evaluated.insert(id.clone());
                 let count = materialized.client_items.len();
@@ -1745,12 +1745,8 @@ impl GenerationChainStore {
         if let Some(sql) = self.sql_turn_chain.as_deref() {
             crate::performance::record_generation_cache_access(false);
             let materialized = self.load_pruned_generation(sql, principal, id).await?;
-            self.materialization_cache_insert(
-                principal_key,
-                id.clone(),
-                Arc::clone(&materialized),
-            )
-            .await;
+            self.materialization_cache_insert(principal_key, id.clone(), Arc::clone(&materialized))
+                .await;
             return Ok(materialized);
         }
         crate::performance::record_generation_cache_access(false);

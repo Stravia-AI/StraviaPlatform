@@ -5851,7 +5851,10 @@ async fn compaction_source_after_begin_reuses_hash_cache_and_detects_branch_conf
     let mut branch_ids = Vec::new();
     for b in 0..2 {
         let mut bw = chain
-            .begin(owner.clone(), responses_request(vec![user_message("fork-q")]))
+            .begin(
+                owner.clone(),
+                responses_request(vec![user_message("fork-q")]),
+            )
             .await
             .expect("fork begin");
         let bid = bw.id().to_owned();
