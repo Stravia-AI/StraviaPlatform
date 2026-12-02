@@ -125,13 +125,14 @@ async fn ensure_sqlite_foreign_keys(
 
 /// 已审查外键策略的 SQLite 迁移版本上界；新增迁移必须审查后推进该常量，
 /// 若涉及重建被外键引用的父表，须同时登记到 `SQLITE_FK_REBUILD_VERSIONS`。
-const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 66;
+const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 67;
 /// 需要关闭外键约束并在迁移前后做全库 `PRAGMA foreign_key_check` 审计的重构/重建迁移。
 const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40];
 
 fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> bool {
     // 52/54/58 虽重建表，但目标表均无入站外键；65 仅升级 PostgreSQL 释放触发器（SQLite 为空操作）；
     // 66 仅给 api_keys 新增非外键列 allow_all_models、回填存量值并刷新布尔触发器；
+    // 67 仅刷新统计源视图、回填 api_key 统计检查点并新增独立模型分布窄桶表与触发器；
     // 其余已审查的非重建迁移不删除或重建父表，始终保持外键约束开启。
     // 新迁移须审查后推进 SQLITE_FK_POLICY_AUDITED_THROUGH；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if migration.version < 1
@@ -4291,5 +4292,228 @@ mod tests {
             !super::sqlite_migration_keeps_foreign_keys(&tampered),
             "modified SQL checksum must fall back to full audit"
         );
+    }
+
+    #[tokio::test]
+    async fn sqlite_v66_to_v67_backfills_api_key_availability_and_model_breakdown() {
+        let pool = sqlite_pool_through(66).await;
+        let now = 1_770_000_000_000_i64;
+        let bucket = (now / 900_000) * 900_000;
+
+        sqlx::query(
+            "INSERT INTO interaction_observations
+             (id,principal,api_key_id,api_key_name,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+             VALUES ('ix-1','owner','key-1','Primary Key','ix-1','run-1','route-1','completed',?,?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO inference_run_observations
+             (id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,finished_at,last_event_sequence)
+             VALUES ('run-1','ix-1','responses','route-1','completed',0,?,?,?,0)",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(now + 100)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO model_turn_observations
+             (id,run_id,interaction_id,route_id,model_display_name,api_key_id,api_key_name,status,started_at,finished_at,last_event_sequence)
+             VALUES ('turn-1','run-1','ix-1','route-1','Route One','key-1','Primary Key','completed',?,?,0)",
+        )
+        .bind(now)
+        .bind(now + 100)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO target_attempt_observations
+             (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,error_source,started_at,finished_at,duration_ms,last_event_sequence)
+             VALUES ('att-fail','turn-1','run-1','ix-1','t1','prov-1','Prov 1','gpt-4o','openai_chat','failed','upstream',?,?,30,0),
+                    ('att-ok','turn-1','run-1','ix-1','t2','prov-2','Prov 2','openai/gpt-4o','openai_chat','completed',NULL,?,?,70,1)",
+        )
+        .bind(now)
+        .bind(now + 30)
+        .bind(now + 30)
+        .bind(now + 100)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // v66 时 api_key 桶无终态/恢复/上游尝试计数
+        let before: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT terminal_request_count, recovered_request_count, upstream_request_count, upstream_error_count
+             FROM stats_usage_buckets WHERE scope='api_key' AND identity='key-1' AND bucket_start=?",
+        )
+        .bind(bucket)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(before, (0, 0, 0, 0));
+
+        super::migrate_sqlite(&pool, None)
+            .await
+            .expect("upgrade v66 -> latest");
+
+        let after: (i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT request_count, terminal_request_count, recovered_request_count, upstream_request_count, upstream_error_count
+             FROM stats_usage_buckets WHERE scope='api_key' AND identity='key-1' AND bucket_start=?",
+        )
+        .bind(bucket)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(after, (1, 1, 1, 2, 1));
+
+        let upstream_count: i64 = sqlx::query_scalar(
+            "SELECT SUM(request_count) FROM stats_model_breakdown_buckets
+             WHERE filter_scope='provider' AND model_kind='upstream' AND bucket_start=?",
+        )
+        .bind(bucket)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(upstream_count, 2);
+
+        let api_key_routes: i64 = sqlx::query_scalar(
+            "SELECT SUM(request_count) FROM stats_model_breakdown_buckets
+             WHERE filter_scope='api_key' AND filter_id='key-1' AND model_kind='route' AND bucket_start=?",
+        )
+        .bind(bucket)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(api_key_routes, 1);
+
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn postgres_v66_to_v67_backfills_api_key_availability_and_model_breakdown_when_configured()
+    {
+        let Some(url) = std::env::var("DB_URL")
+            .ok()
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return;
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "stats_0067",
+            66,
+            2,
+        )
+        .await
+        .unwrap();
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move {
+                let now = 1_770_000_000_000_i64;
+                let bucket = (now / 900_000) * 900_000;
+                sqlx::query(
+                    "INSERT INTO interaction_observations
+                     (id,principal,api_key_id,api_key_name,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+                     VALUES ('ix-1','owner','key-1','Primary Key','ix-1','run-1','route-1','completed',$1,$2)",
+                )
+                .bind(now)
+                .bind(now)
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO inference_run_observations
+                     (id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,finished_at,last_event_sequence)
+                     VALUES ('run-1','ix-1','responses','route-1','completed',FALSE,$1,$2,$3,0)",
+                )
+                .bind(now)
+                .bind(now)
+                .bind(now + 100)
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO model_turn_observations
+                     (id,run_id,interaction_id,route_id,model_display_name,api_key_id,api_key_name,status,started_at,finished_at,last_event_sequence)
+                     VALUES ('turn-1','run-1','ix-1','route-1','Route One','key-1','Primary Key','completed',$1,$2,0)",
+                )
+                .bind(now)
+                .bind(now + 100)
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO target_attempt_observations
+                     (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,error_source,started_at,finished_at,duration_ms,last_event_sequence)
+                     VALUES ('att-fail','turn-1','run-1','ix-1','t1','prov-1','Prov 1','gpt-4o','openai_chat','failed','upstream',$1,$2,30,0),
+                            ('att-ok','turn-1','run-1','ix-1','t2','prov-2','Prov 2','openai/gpt-4o','openai_chat','completed',NULL,$3,$4,70,1)",
+                )
+                .bind(now)
+                .bind(now + 30)
+                .bind(now + 30)
+                .bind(now + 100)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                let before: (i64, i64, i64, i64) = sqlx::query_as(
+                    "SELECT COALESCE(SUM(terminal_request_count),0)::BIGINT,
+                            COALESCE(SUM(recovered_request_count),0)::BIGINT,
+                            COALESCE(SUM(upstream_request_count),0)::BIGINT,
+                            COALESCE(SUM(upstream_error_count),0)::BIGINT
+                     FROM stats_usage_buckets WHERE scope='api_key' AND identity='key-1'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(before, (0, 0, 0, 0));
+
+                migrate_postgres(&pool, None).await.unwrap();
+
+                let after: (i64, i64, i64, i64, i64) = sqlx::query_as(
+                    "SELECT COALESCE(SUM(terminal_request_count),0)::BIGINT,
+                            COALESCE(SUM(recovered_request_count),0)::BIGINT,
+                            COALESCE(SUM(recovery_known_request_count),0)::BIGINT,
+                            COALESCE(SUM(upstream_request_count),0)::BIGINT,
+                            COALESCE(SUM(upstream_error_count),0)::BIGINT
+                     FROM stats_usage_buckets WHERE scope='api_key' AND identity='key-1'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(after, (1, 1, 1, 2, 1));
+
+                let upstream_count: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(SUM(request_count), 0)::BIGINT
+                     FROM stats_model_breakdown_buckets
+                     WHERE filter_scope = 'provider' AND model_kind = 'upstream' AND bucket_start = $1",
+                )
+                .bind(bucket)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(upstream_count, 2);
+
+                let api_key_routes: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(SUM(request_count), 0)::BIGINT
+                     FROM stats_model_breakdown_buckets
+                     WHERE filter_scope = 'api_key' AND filter_id = 'key-1' AND model_kind = 'route' AND bucket_start = $1",
+                )
+                .bind(bucket)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(api_key_routes, 1);
+            }
+        })
+        .await;
+        isolated.close().await.unwrap();
+        if let Err(error) = result {
+            std::panic::resume_unwind(error.into_panic());
+        }
     }
 }

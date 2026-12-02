@@ -132,7 +132,8 @@ Attempt 自身没有聚合 coverage；Run 与 Interaction 的覆盖同时报告�
 - 用量分析的请求级分类来自请求／拒绝事实；通常展示的 Token、首字与 TPS 从已成功尝试汇总。加权 TPS 是 `Σ output / Σ 完整耗时`；缺输出或耗时、分母无效为未知，已知零保留。
 - 同一来源及修订在事务内以 checkpoint 差额更新桶；删除明细只回收工作 checkpoint，不扣长期累计。历史身份按内部 ID，配置删改不抹掉已累计事实，同名重建不合并。
 - 汇总写入失败回滚来源事务；若进程不能证明携带统计的事实可靠入账，拒绝手动或自动破坏性清理，不能先删来源再丢贡献。纯正文、工具或 Debug 缺口不触发此闸；未保存事实不可从旧 Debug 或上游重建。
-- 查询窗口为绝对时间整刻钟 `[start_at, end_at)`；长窗口合并充分聚合量再算均值与比率。Provider／API Key 边际过滤互斥，不提供不可推导的请求级恢复／成功率或模型占比。
+- 查询窗口为绝对时间整刻钟 `[start_at, end_at)`；长窗口合并充分聚合量再算均值与比率。Provider／API Key 边际过滤互斥：API Key 筛选保留请求级终态成功率、自动恢复率与上游尝试计数；Provider 筛选以 `1 - upstream_error / upstream_request` 表达上游尝试成功率，不推算跨供应商请求级恢复率。
+- 「模型占比」支持按配置路由（`group_by=route`，默认）或底层上游模型（`group_by=upstream`）分组，均支持全量、Provider 与 API Key 筛选。全量路由直接复用 `stats_usage_buckets(scope='model')`；筛选路由与底层调用分布由窄表 `stats_model_breakdown_buckets` / `stats_model_breakdown_checkpoints` 按 15 分钟桶持久累计（不写 `canonical_id`、不随明细清理回滚），查询时经 `ProviderCatalog` 内存索引做跨供应商规范模型归并并保留各供应商变体明细。
 - 清历史、Debug 或本地聊天都不重置 Stats。选路使用自身短窗口原始事实，不读长期桶冒充实时调度。金额规则见[成本与计费](cost-and-billing.md)。
 
 独立持久汇总不设自动过期或长周期降采样，空间随时间和统计维度增长；只剩汇总时，不能追溯已删除正文或恢复秒级历史。

@@ -28,7 +28,7 @@ mod tests;
 pub(crate) use parse::source_reasoning_efforts;
 use parse::*;
 use persist::*;
-pub(crate) use pricing::{OfficialPriceIdentity, has_model_prices};
+pub(crate) use pricing::{CanonicalModelIndex, OfficialPriceIdentity, has_model_prices};
 pub(crate) use source::icon_content_type;
 pub use source::{CatalogSource, HttpCatalogSource};
 
@@ -77,6 +77,7 @@ struct CatalogSnapshot {
     providers_raw: Value,
     canonical_models: BTreeMap<String, Value>,
     canonical_summaries: Vec<CanonicalModelSummary>,
+    canonical_index: Arc<CanonicalModelIndex>,
 }
 
 #[derive(Clone)]
@@ -394,6 +395,7 @@ impl ProviderCatalog {
         let mut snapshot = self.snapshot.write().await;
         persist_canonical_generation(&self.data_dir, &canonical_models, &version)?;
         snapshot.canonical_summaries = canonical_summaries(&canonical_models);
+        snapshot.canonical_index = Arc::new(CanonicalModelIndex::build(&canonical_models));
         snapshot.canonical_models = canonical_models;
         snapshot.version = version;
         Ok(self.summary_locked(&snapshot, true))

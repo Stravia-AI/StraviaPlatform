@@ -4,16 +4,25 @@ import { Axis, Chart, Circle, Path, Svg, Tooltip, type ChartState } from 'layerc
 import { chartMotion } from '#lib/chart-motion.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
 import { formatCompactCount, formatNumber, formatPercent, formatTime } from '#lib/format.js'
-import type { AvailabilityChartPoint } from '#lib/stats-chart.js'
+import {
+  monotoneCubicBandPath,
+  monotoneCubicPath,
+  type AvailabilityChartPoint,
+  type AvailabilityMode,
+  type ChartBandPoint,
+  type ChartXYPoint,
+} from '#lib/stats-chart.js'
 
 type AvailabilityChartContext = ChartState<AvailabilityChartPoint>
+type AvailabilitySeries = 'final' | 'firstPass' | 'upstreamAttemptSuccess'
 
 let {
   points,
+  mode = 'request',
   formatBucket = formatTime,
-}: { points: AvailabilityChartPoint[]; formatBucket?: (value: Date) => string } = $props()
+}: { points: AvailabilityChartPoint[]; mode?: AvailabilityMode; formatBucket?: (value: Date) => string } = $props()
 
-// 窗口、筛选或悬停区间切换时折线、差值带与圆点一起缓动；layerchart 只在创建时读取该配置。
+// 窗口、筛选或悬停区间切换时圆点缓动；曲线路径关闭补间避免三次贝塞尔变形扭曲。
 const motion = chartMotion()
 
 let context = $state<AvailabilityChartContext>()
@@ -30,59 +39,43 @@ const selectedIndex = $derived(
 )
 const selectedPoint = $derived(points[selectedIndex])
 const descriptionId = $props.id()
+const finalSingle = $derived(points.filter((point) => point.final != null).length === 1)
+const firstPassSingle = $derived(points.filter((point) => point.firstPass != null).length === 1)
+const upstreamSingle = $derived(points.filter((point) => point.upstreamAttemptSuccess != null).length === 1)
 
-// 两条线共用固定的 0–100% 轴，跨窗口与时间桶保持同一刻度，不随数据起伏缩放。
+// 共用固定的 0–100% 轴，跨窗口与时间桶保持同一刻度，不随数据起伏缩放。
 const yDomain: [number, number] = [0, 1]
 
-// Path 直接使用真实 scale；恢复未知或分母为零的桶是 null，必须重新起笔，不能跨空桶连接。
-function linePath(chart: AvailabilityChartContext, series: 'final' | 'firstPass'): string {
+// 仅收集有实测值的点并用单调三次曲线连续绘制，空桶不断线；单点返回空串由圆点呈现。
+function linePath(chart: AvailabilityChartContext, series: AvailabilitySeries): string {
   const scale = chart.yScale
   if (!scale) return ''
-  let path = ''
-  let connected = false
+  const coords: ChartXYPoint[] = []
   for (const point of points) {
     const value = point[series]
-    if (value == null) {
-      connected = false
-      continue
-    }
-    path += `${connected ? 'L' : 'M'}${chart.xScale(point.bucket)},${scale(value)}`
-    connected = true
+    if (value == null) continue
+    const x = Number(chart.xScale(point.bucket))
+    const y = Number(scale(value))
+    if (Number.isFinite(x) && Number.isFinite(y)) coords.push({ x, y })
   }
-  return path
+  return monotoneCubicPath(coords)
 }
 
-/**
- * 两线之间的自动恢复差值带。缺桶、恢复未知或分母为零时结束当前子路径，
- * 下一个有效桶重新起笔，绝不跨缺口闭合填充。
- */
+/** 两线之间的自动恢复差值带，仅取最终成功率与一次通过率均已知的实测桶生成连续平滑填充。 */
 function bandPath(chart: AvailabilityChartContext): string {
   const scale = chart.yScale
   if (!scale) return ''
-  let path = ''
-  let run: Array<{ bucket: Date; final: number; firstPass: number }> = []
-  const flush = () => {
-    if (run.length === 0) return
-    const first = run[0]
-    const last = run[run.length - 1]
-    let segment = `M${chart.xScale(first.bucket)},${scale(first.final)}`
-    for (const point of run.slice(1)) segment += `L${chart.xScale(point.bucket)},${scale(point.final)}`
-    segment += `L${chart.xScale(last.bucket)},${scale(last.firstPass)}`
-    for (let index = run.length - 2; index >= 0; index -= 1) {
-      const point = run[index]
-      segment += `L${chart.xScale(point.bucket)},${scale(point.firstPass)}`
-    }
-    path += `${segment}Z`
-    run = []
-  }
+  const bandPoints: ChartBandPoint[] = []
   for (const point of points) {
-    const final = point.final
-    const firstPass = point.firstPass
-    if (final == null || firstPass == null) flush()
-    else run.push({ bucket: point.bucket, final, firstPass })
+    if (point.final == null || point.firstPass == null) continue
+    const x = Number(chart.xScale(point.bucket))
+    const yUpper = Number(scale(point.final))
+    const yLower = Number(scale(point.firstPass))
+    if (Number.isFinite(x) && Number.isFinite(yUpper) && Number.isFinite(yLower)) {
+      bandPoints.push({ x, yUpper, yLower })
+    }
   }
-  flush()
-  return path
+  return monotoneCubicBandPath(bandPoints)
 }
 
 function rateText(value: number | null): string {
@@ -96,6 +89,9 @@ function gainText(value: number | null): string {
 }
 
 function readout(point: AvailabilityChartPoint): string {
+  if (mode === 'upstream') {
+    return `${formatBucket(point.bucket)} · ${m.stats_upstream_success_rate()}: ${rateText(point.upstreamAttemptSuccess)} · ${m.stats_upstream_attempts()}: ${formatCompactCount(point.upstreamRequests)} · ${m.stats_upstream_errors()}: ${formatCompactCount(point.upstreamErrors)}`
+  }
   const final = `${m.stats_final_success_rate()}: ${rateText(point.final)} (${m.stats_availability_final_reading({ failed: formatCompactCount(point.failedRequests), total: formatCompactCount(point.terminalRequests) })})`
   const firstPass =
     point.firstPass == null
@@ -156,7 +152,7 @@ function onkeydown(event: KeyboardEvent) {
   class="h-full min-w-0"
   role="slider"
   tabindex="0"
-  aria-label={m.stats_availability_chart()}
+  aria-label={mode === 'upstream' ? m.stats_upstream_availability_chart() : m.stats_availability_chart()}
   aria-describedby={descriptionId}
   aria-valuemin={0}
   aria-valuemax={Math.max(0, points.length - 1)}
@@ -178,7 +174,7 @@ function onkeydown(event: KeyboardEvent) {
   <Chart
     data={points}
     x="bucket"
-    y="final"
+    y={mode === 'upstream' ? 'upstreamAttemptSuccess' : 'final'}
     {yDomain}
     padding={{ top: 20, right: 16, bottom: 28, left: 44 }}
     tooltipContext={{ mode: 'bisect-x' }}
@@ -199,49 +195,71 @@ function onkeydown(event: KeyboardEvent) {
           format={formatBucket}
           tickOcclusion={{ priority: 'start-end', padding: 8 }}
           tickLabelProps={{ fontSize: 11 }} />
-        <!-- 差值带先铺底，恢复未知或缺失的桶断开子路径；随后一次通过虚线、最终成功实线。 -->
-        <Path
-          pathData={bandPath(chart)}
-          data-slot="recovery-band"
-          aria-hidden="true"
-          fill="var(--chart-2)"
-          fillOpacity={0.14}
-          stroke="none"
-          {motion} />
-        <Path
-          pathData={linePath(chart, 'firstPass')}
-          aria-label={m.stats_first_pass_success_rate()}
-          fill="none"
-          stroke="var(--chart-2)"
-          strokeWidth={2}
-          stroke-dasharray="6 4"
-          {motion} />
-        <Path
-          pathData={linePath(chart, 'final')}
-          aria-label={m.stats_final_success_rate()}
-          fill="none"
-          stroke="var(--chart-1)"
-          strokeWidth={2}
-          {motion} />
-        <!-- 圆点按序号对位，才能随折线一起移动；按时间作 key 会在切换区间时整批消失再出现。 -->
+        {#if mode === 'upstream'}
+          <Path
+            pathData={linePath(chart, 'upstreamAttemptSuccess')}
+            aria-label={m.stats_upstream_success_rate()}
+            fill="none"
+            stroke="var(--chart-1)"
+            strokeWidth={2}
+            motion="none" />
+        {:else}
+          <!-- 差值带先铺底，随后一次通过虚线、最终成功实线；重叠时实线在上方。 -->
+          <Path
+            pathData={bandPath(chart)}
+            data-slot="recovery-band"
+            aria-hidden="true"
+            fill="var(--chart-2)"
+            fillOpacity={0.14}
+            stroke="none"
+            motion="none" />
+          <Path
+            pathData={linePath(chart, 'firstPass')}
+            aria-label={m.stats_first_pass_success_rate()}
+            fill="none"
+            stroke="var(--chart-2)"
+            strokeWidth={2}
+            stroke-dasharray="6 4"
+            motion="none" />
+          <Path
+            pathData={linePath(chart, 'final')}
+            aria-label={m.stats_final_success_rate()}
+            fill="none"
+            stroke="var(--chart-1)"
+            strokeWidth={2}
+            motion="none" />
+        {/if}
+        <!-- 圆点仅落在有实测数据的桶上，按序号对位以便平滑跟随数据切换。 -->
         {#each points as point, index (index)}
-          {#if point.firstPass != null && chart.yScale}
-            <Circle
-              cx={Number(chart.xScale(point.bucket))}
-              cy={Number(chart.yScale(point.firstPass))}
-              r={2}
-              fill="var(--chart-2)"
-              aria-hidden="true"
-              {motion} />
-          {/if}
-          {#if point.final != null && chart.yScale}
-            <Circle
-              cx={Number(chart.xScale(point.bucket))}
-              cy={Number(chart.yScale(point.final))}
-              r={2}
-              fill="var(--chart-1)"
-              aria-hidden="true"
-              {motion} />
+          {#if mode === 'upstream'}
+            {#if point.upstreamAttemptSuccess != null && chart.yScale}
+              <Circle
+                cx={Number(chart.xScale(point.bucket))}
+                cy={Number(chart.yScale(point.upstreamAttemptSuccess))}
+                r={upstreamSingle ? 3 : 2}
+                fill="var(--chart-1)"
+                aria-hidden="true"
+                {motion} />
+            {/if}
+          {:else}
+            {#if point.firstPass != null && chart.yScale}
+              <Circle
+                cx={Number(chart.xScale(point.bucket))}
+                cy={Number(chart.yScale(point.firstPass))}
+                r={firstPassSingle ? 3 : 2}
+                fill="var(--chart-2)"
+                aria-hidden="true"
+                {motion} />
+            {/if}
+            {#if point.final != null && chart.yScale}
+              <Circle
+                cx={Number(chart.xScale(point.bucket))}
+                cy={Number(chart.yScale(point.final))}
+                r={finalSingle ? 3 : 2}
+                fill="var(--chart-1)"
+                aria-hidden="true"
+                {motion} />
+            {/if}
           {/if}
         {/each}
       </Svg>
@@ -249,58 +267,69 @@ function onkeydown(event: KeyboardEvent) {
         {#snippet children({ data: point }: { data: AvailabilityChartPoint })}
           <div class="max-w-[calc(100vw-2rem)] font-technical text-xs whitespace-normal tabular-nums">
             <p class="mb-1">{formatBucket(point.bucket)}</p>
-            <dl class="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-x-3 gap-y-1">
-              <dt>{m.stats_final_success_rate()}</dt>
-              <dd class="text-right">
-                <span class="block">{rateText(point.final)}</span>
-                <span class="block text-muted-foreground">
-                  {m.stats_availability_final_reading({
-                    failed: formatCompactCount(point.failedRequests),
-                    total: formatCompactCount(point.terminalRequests),
-                  })}
-                </span>
-              </dd>
-              <dt>{m.stats_first_pass_success_rate()}</dt>
-              <dd class="text-right">
-                <span class="block">{rateText(point.firstPass)}</span>
-                {#if point.firstPass != null}
+            {#if mode === 'upstream'}
+              <dl class="grid grid-cols-[auto_auto] gap-x-3 gap-y-1">
+                <dt>{m.stats_upstream_success_rate()}</dt>
+                <dd class="text-right">{rateText(point.upstreamAttemptSuccess)}</dd>
+                <dt>{m.stats_upstream_attempts()}</dt>
+                <dd class="text-right">{formatCompactCount(point.upstreamRequests)}</dd>
+                <dt>{m.stats_upstream_errors()}</dt>
+                <dd class="text-right">{formatCompactCount(point.upstreamErrors)}</dd>
+              </dl>
+            {:else}
+              <dl class="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-x-3 gap-y-1">
+                <dt>{m.stats_final_success_rate()}</dt>
+                <dd class="text-right">
+                  <span class="block">{rateText(point.final)}</span>
                   <span class="block text-muted-foreground">
-                    {m.stats_availability_first_pass_reading({
-                      passed: formatCompactCount(
-                        point.terminalRequests - point.failedRequests - point.recoveredRequests,
-                      ),
+                    {m.stats_availability_final_reading({
+                      failed: formatCompactCount(point.failedRequests),
                       total: formatCompactCount(point.terminalRequests),
                     })}
                   </span>
-                {/if}
-              </dd>
-              <dt>{m.stats_recovered_request_count()}</dt>
-              <dd class="text-right">
-                {#if point.firstPass == null}
-                  <span class="block">—</span>
-                {:else}
-                  <span class="block">
-                    {m.stats_recovery_gain({
-                      count: formatCompactCount(point.recoveredRequests),
-                      points: gainText(point.recoveryGainPoints),
+                </dd>
+                <dt>{m.stats_first_pass_success_rate()}</dt>
+                <dd class="text-right">
+                  <span class="block">{rateText(point.firstPass)}</span>
+                  {#if point.firstPass != null}
+                    <span class="block text-muted-foreground">
+                      {m.stats_availability_first_pass_reading({
+                        passed: formatCompactCount(
+                          point.terminalRequests - point.failedRequests - point.recoveredRequests,
+                        ),
+                        total: formatCompactCount(point.terminalRequests),
+                      })}
+                    </span>
+                  {/if}
+                </dd>
+                <dt>{m.stats_recovered_request_count()}</dt>
+                <dd class="text-right">
+                  {#if point.firstPass == null}
+                    <span class="block">—</span>
+                  {:else}
+                    <span class="block">
+                      {m.stats_recovery_gain({
+                        count: formatCompactCount(point.recoveredRequests),
+                        points: gainText(point.recoveryGainPoints),
+                      })}
+                    </span>
+                  {/if}
+                </dd>
+                <dt>{m.stats_upstream_attempts()}</dt>
+                <dd class="text-right">
+                  <span class="block">{formatCompactCount(point.upstreamRequests)}</span>
+                  <span class="block text-muted-foreground">
+                    {m.stats_upstream_attempt_success_rate()}: {rateText(point.upstreamAttemptSuccess)} ·
+                    {m.stats_availability_upstream_reading({
+                      errors: formatCompactCount(point.upstreamErrors),
+                      total: formatCompactCount(point.upstreamRequests),
                     })}
                   </span>
-                {/if}
-              </dd>
-              <dt>{m.stats_upstream_attempts()}</dt>
-              <dd class="text-right">
-                <span class="block">{formatCompactCount(point.upstreamRequests)}</span>
-                <span class="block text-muted-foreground">
-                  {m.stats_upstream_attempt_success_rate()}: {rateText(point.upstreamAttemptSuccess)} ·
-                  {m.stats_availability_upstream_reading({
-                    errors: formatCompactCount(point.upstreamErrors),
-                    total: formatCompactCount(point.upstreamRequests),
-                  })}
-                </span>
-              </dd>
-            </dl>
-            {#if point.firstPass == null && point.final != null}
-              <p class="mt-1 max-w-64 text-pretty text-muted-foreground">{m.stats_recovery_unknown_reading()}</p>
+                </dd>
+              </dl>
+              {#if point.firstPass == null && point.final != null}
+                <p class="mt-1 max-w-64 text-pretty text-muted-foreground">{m.stats_recovery_unknown_reading()}</p>
+              {/if}
             {/if}
           </div>
         {/snippet}

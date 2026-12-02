@@ -80,11 +80,15 @@ export interface AvailabilityChartPoint extends AvailabilityCounts, Availability
   upstreamAttemptSuccess: number | null
 }
 
+export type AvailabilityMode = 'request' | 'upstream'
+
 export interface AvailabilitySummary {
   /** 0–1 的窗口最终成功率；分母为零表示未知。 */
   final: number | null
   /** 0–1 的窗口一次通过率；恢复统计不完整或分母为零时为 null。 */
   firstPass: number | null
+  /** 0–1 的窗口上游尝试成功率；分母为零表示未知。 */
+  upstreamAttemptSuccess: number | null
 }
 
 type AvailabilityTotals = Pick<
@@ -126,7 +130,156 @@ export function buildAvailabilitySummary(totals: AvailabilityTotals): Availabili
     upstreamErrors: totals.upstream_error_count,
   }
   const { final, firstPass } = availabilityRates(counts)
-  return { final, firstPass }
+  const upstreamAttemptSuccess =
+    counts.upstreamRequests > 0 ? (counts.upstreamRequests - counts.upstreamErrors) / counts.upstreamRequests : null
+  return { final, firstPass, upstreamAttemptSuccess }
+}
+
+export interface ChartXYPoint {
+  x: number
+  y: number
+}
+
+export interface ChartBandPoint {
+  x: number
+  yUpper: number
+  yLower: number
+}
+
+interface CubicSegment {
+  cx1: number
+  cy1: number
+  cx2: number
+  cy2: number
+  x1: number
+  y1: number
+  x0: number
+  y0: number
+}
+
+/**
+ * 计算 Fritsch–Carlson / d3.curveMonotoneX 单调三次 Hermite 样条切线斜率。
+ * 严格保持分段单调，在极值与平坦段斜率归零，不会过冲超出 [min, max] 边界。
+ */
+function monotoneTangents(points: readonly ChartXYPoint[]): number[] {
+  const n = points.length
+  const slopes = new Array<number>(n).fill(0)
+  if (n < 2) return slopes
+
+  const h = new Array<number>(n - 1)
+  const d = new Array<number>(n - 1)
+  for (let i = 0; i < n - 1; i += 1) {
+    const dx = points[i + 1].x - points[i].x
+    h[i] = dx
+    d[i] = dx !== 0 ? (points[i + 1].y - points[i].y) / dx : 0
+  }
+
+  if (n === 2) {
+    slopes[0] = d[0]
+    slopes[1] = d[0]
+    return slopes
+  }
+
+  for (let i = 1; i < n - 1; i += 1) {
+    const prev = d[i - 1]
+    const next = d[i]
+    if (prev === 0 || next === 0 || Math.sign(prev) !== Math.sign(next)) {
+      slopes[i] = 0
+    } else {
+      const w1 = 2 * h[i] + h[i - 1]
+      const w2 = h[i] + 2 * h[i - 1]
+      slopes[i] = (w1 + w2) / (w1 / prev + w2 / next)
+    }
+  }
+
+  const endSlope = (h0: number, h1: number, d0: number, d1: number): number => {
+    if (h0 + h1 === 0) return d0
+    let m = ((2 * h0 + h1) * d0 - h0 * d1) / (h0 + h1)
+    if (Math.sign(m) !== Math.sign(d0)) return 0
+    if (Math.sign(d0) !== Math.sign(d1) && Math.abs(m) > 3 * Math.abs(d0)) {
+      m = 3 * d0
+    }
+    return m
+  }
+
+  slopes[0] = endSlope(h[0], h[1], d[0], d[1])
+  slopes[n - 1] = endSlope(h[n - 2], h[n - 3], d[n - 2], d[n - 3])
+  return slopes
+}
+
+function monotoneCubicSegments(points: readonly ChartXYPoint[]): CubicSegment[] {
+  if (points.length < 2) return []
+  const slopes = monotoneTangents(points)
+  const segments: CubicSegment[] = []
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const p0 = points[i]
+    const p1 = points[i + 1]
+    const dx = (p1.x - p0.x) / 3
+    const lo = Math.min(p0.y, p1.y)
+    const hi = Math.max(p0.y, p1.y)
+    segments.push({
+      x0: p0.x,
+      y0: p0.y,
+      cx1: p0.x + dx,
+      cy1: Math.max(lo, Math.min(hi, p0.y + slopes[i] * dx)),
+      cx2: p1.x - dx,
+      cy2: Math.max(lo, Math.min(hi, p1.y - slopes[i + 1] * dx)),
+      x1: p1.x,
+      y1: p1.y,
+    })
+  }
+  return segments
+}
+
+function fmtCoord(value: number): string {
+  return Number.isFinite(value) ? Number(value.toFixed(2)).toString() : '0'
+}
+
+/**
+ * 将有效实测点序列渲染为连续平滑的 SVG 三次贝塞尔路径（单调保形，不过冲、不断线）。
+ * 少于 2 个有效点返回空串，由调用方用散点呈现单点。
+ */
+export function monotoneCubicPath(points: readonly ChartXYPoint[]): string {
+  if (points.length < 2) return ''
+  if (points.length === 2) {
+    return `M${fmtCoord(points[0].x)},${fmtCoord(points[0].y)}L${fmtCoord(points[1].x)},${fmtCoord(points[1].y)}`
+  }
+  const segments = monotoneCubicSegments(points)
+  let path = `M${fmtCoord(points[0].x)},${fmtCoord(points[0].y)}`
+  for (const s of segments) {
+    path += `C${fmtCoord(s.cx1)},${fmtCoord(s.cy1)},${fmtCoord(s.cx2)},${fmtCoord(s.cy2)},${fmtCoord(s.x1)},${fmtCoord(s.y1)}`
+  }
+  return path
+}
+
+/**
+ * 生成两条单调平滑曲线之间的闭合填充带路径，上下边界与各自折线共用同一组控制点。
+ */
+export function monotoneCubicBandPath(points: readonly ChartBandPoint[]): string {
+  if (points.length < 2) return ''
+  const upperPoints = points.map((p) => ({ x: p.x, y: p.yUpper }))
+  const lowerPoints = points.map((p) => ({ x: p.x, y: p.yLower }))
+  const upperSegments = monotoneCubicSegments(upperPoints)
+  const lowerSegments = monotoneCubicSegments(lowerPoints)
+
+  let path = `M${fmtCoord(upperPoints[0].x)},${fmtCoord(upperPoints[0].y)}`
+  if (points.length === 2) {
+    path += `L${fmtCoord(upperPoints[1].x)},${fmtCoord(upperPoints[1].y)}`
+    path += `L${fmtCoord(lowerPoints[1].x)},${fmtCoord(lowerPoints[1].y)}`
+    path += `L${fmtCoord(lowerPoints[0].x)},${fmtCoord(lowerPoints[0].y)}Z`
+    return path
+  }
+
+  for (const s of upperSegments) {
+    path += `C${fmtCoord(s.cx1)},${fmtCoord(s.cy1)},${fmtCoord(s.cx2)},${fmtCoord(s.cy2)},${fmtCoord(s.x1)},${fmtCoord(s.y1)}`
+  }
+  const lastLower = lowerPoints[lowerPoints.length - 1]
+  path += `L${fmtCoord(lastLower.x)},${fmtCoord(lastLower.y)}`
+  for (let i = lowerSegments.length - 1; i >= 0; i -= 1) {
+    const s = lowerSegments[i]
+    path += `C${fmtCoord(s.cx2)},${fmtCoord(s.cy2)},${fmtCoord(s.cx1)},${fmtCoord(s.cy1)},${fmtCoord(s.x0)},${fmtCoord(s.y0)}`
+  }
+  return `${path}Z`
 }
 
 /** 缺桶点：没有已终结请求，两条线都从此断开，也不绘制差值带。 */

@@ -986,8 +986,20 @@ impl UsageStatsStore for MemoryStorage {
     async fn stats_by_model(
         &self,
         window: crate::db::models::StatsWindow,
+        filter: crate::db::models::StatsFilter,
     ) -> anyhow::Result<Vec<ModelStats>> {
         window.validate()?;
+        filter.validate()?;
+        Ok(vec![])
+    }
+
+    async fn stats_upstream_models(
+        &self,
+        window: crate::db::models::StatsWindow,
+        filter: crate::db::models::StatsFilter,
+    ) -> anyhow::Result<Vec<crate::db::models::UpstreamModelBreakdownRow>> {
+        window.validate()?;
+        filter.validate()?;
         Ok(vec![])
     }
 
