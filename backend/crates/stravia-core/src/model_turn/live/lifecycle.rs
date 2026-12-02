@@ -352,11 +352,13 @@ impl Operation<'_, '_> {
                 .model
                 .clone_from(&prepared.dispatch_model);
         }
-        crate::media::ingest::materialize_request(
+        context.inline_media = crate::media::ingest::materialize_request_for_vendor(
             gateway,
             principal,
             &mut request,
             prepared.route.egress,
+            execution_handle.protocol(),
+            &operation_cancellation,
         )
         .await
         .map_err(|error| {

@@ -194,7 +194,7 @@ pub struct MediaPreprocessTaskPayload {
 }
 
 /// Engine-extensible task payload tagged by `kind`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TaskPayload {
     Tts(TtsTaskPayload),
@@ -205,6 +205,57 @@ pub enum TaskPayload {
         #[serde(default)]
         params: serde_json::Value,
     },
+}
+
+impl<'de> Deserialize<'de> for TaskPayload {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Decode through `serde_json::Map` instead of serde's internally-tagged
+        // `Content` buffer: when any workspace crate enables
+        // `serde_json/arbitrary_precision`, `Content` stores JSON floats as
+        // `{"$serde_json::private::Number": "..."}` maps, breaking `Option<f32>`
+        // fields (`speed`, `temperature`) during wire deserialization.
+        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let kind = match map.remove("kind") {
+            Some(serde_json::Value::String(kind)) => kind,
+            Some(_) => {
+                return Err(serde::de::Error::invalid_type(
+                    serde::de::Unexpected::Other("non-string"),
+                    &"a string tag for field `kind`",
+                ));
+            }
+            None => return Err(serde::de::Error::missing_field("kind")),
+        };
+        let rest = serde_json::Value::Object(map);
+        match kind.as_str() {
+            "tts" => serde_json::from_value(rest)
+                .map(Self::Tts)
+                .map_err(serde::de::Error::custom),
+            "stt" => serde_json::from_value(rest)
+                .map(Self::Stt)
+                .map_err(serde::de::Error::custom),
+            "media_preprocess" => serde_json::from_value(rest)
+                .map(Self::MediaPreprocess)
+                .map_err(serde::de::Error::custom),
+            "custom" => {
+                #[derive(Deserialize)]
+                struct CustomPayload {
+                    operation: String,
+                    #[serde(default)]
+                    params: serde_json::Value,
+                }
+                let CustomPayload { operation, params } =
+                    serde_json::from_value(rest).map_err(serde::de::Error::custom)?;
+                Ok(Self::Custom { operation, params })
+            }
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["tts", "stt", "media_preprocess", "custom"],
+            )),
+        }
+    }
 }
 
 /// Platform-to-Worker task dispatch message.
@@ -552,6 +603,11 @@ mod tests {
             serde_json::from_value::<TaskSubmit>(tts_val).unwrap(),
             tts_submit
         );
+        let tts_wire = serde_json::to_string(&tts_submit).unwrap();
+        assert_eq!(
+            serde_json::from_str::<TaskSubmit>(&tts_wire).unwrap(),
+            tts_submit
+        );
 
         let mut stt_grants = BTreeMap::new();
         stt_grants.insert("input".to_owned(), sample_presigned_grant());
@@ -589,6 +645,11 @@ mod tests {
         assert_eq!(stt_val["payload"]["response_format"], json!("verbose_json"));
         assert_eq!(
             serde_json::from_value::<TaskSubmit>(stt_val).unwrap(),
+            stt_submit
+        );
+        let stt_wire = serde_json::to_string(&stt_submit).unwrap();
+        assert_eq!(
+            serde_json::from_str::<TaskSubmit>(&stt_wire).unwrap(),
             stt_submit
         );
 

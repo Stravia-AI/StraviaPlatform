@@ -76,7 +76,7 @@ pub(crate) fn generate(
         host,
         stravia_vendor_sdk::net::Request {
             method: "POST".into(),
-            url: client::endpoint(provider, "generateContent"),
+            url: client::endpoint(host, provider, "generateContent"),
             headers,
             body,
         },
@@ -110,11 +110,9 @@ fn build_request(request: &MediaImageRequest) -> Result<Value, PluginError> {
         }
         parts.push(json!({"inlineData":{"mimeType":reference.media_type, "data":STANDARD.encode(&reference.bytes)}}));
     }
-    let mut image =
+    // 官方 CLI 1.5.20 BuildImageGenerationRequest 仅发送 aspectRatio，不发送 imageSize。
+    let image =
         json!({"aspectRatio":request.aspect_ratio.unwrap_or(MediaImageAspectRatio::Square)});
-    if let Some(size) = request.resolution {
-        image["imageSize"] = json!(size);
-    }
     Ok(json!({
         "contents":[{"role":"user", "parts":parts}],
         "generationConfig":{"candidateCount":1, "imageConfig":image}
@@ -400,17 +398,21 @@ mod tests {
     }
 
     #[test]
-    fn image_envelope_matches_cli_1_5_19_shape_and_key_order() {
+    fn image_envelope_matches_cli_1_5_20_shape_and_omits_image_size() {
         let body = build_request(&MediaImageRequest {
             prompt: "a red cube".into(),
             references: vec![MediaReference {
                 media_type: "image/png".into(),
                 bytes: png(),
             }],
-            aspect_ratio: Some(MediaImageAspectRatio::Landscape),
-            resolution: None,
+            aspect_ratio: Some(MediaImageAspectRatio::Wide),
+            resolution: Some(stravia_vendor_sdk::MediaImageResolution::TwoK),
         })
         .unwrap();
+        assert_eq!(
+            body["generationConfig"]["imageConfig"],
+            json!({"aspectRatio": "16:9"})
+        );
         let raw = serde_json::to_string(&build_envelope(
             "synth-project",
             "imagen-4",

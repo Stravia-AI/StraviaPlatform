@@ -263,11 +263,13 @@ CREATE TABLE interaction_observations (
     last_event_sequence INTEGER NOT NULL DEFAULT 0,
     input_sequence BIGINT);
 
-CREATE TABLE media_derivatives (
+CREATE TABLE "media_derivatives" (
     principal              TEXT NOT NULL,
-    source_artifact_id     TEXT PRIMARY KEY REFERENCES artifacts(id) ON DELETE CASCADE,
+    source_artifact_id     TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+    profile_key            TEXT NOT NULL DEFAULT 'media-understanding:v1',
     derivative_artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
-    created_at             INTEGER NOT NULL
+    created_at             INTEGER NOT NULL,
+    PRIMARY KEY (principal, source_artifact_id, profile_key)
 );
 
 CREATE TABLE "model_backends" (

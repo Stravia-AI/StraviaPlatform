@@ -75,6 +75,104 @@ impl ArtifactRef {
     }
 }
 
+pub const DEFAULT_IMAGE_COMPRESSION_MIN_SOURCE_BYTES: u64 = 256 * 1024;
+pub const DEFAULT_IMAGE_COMPRESSION_MAX_EDGE: u32 = 1568;
+pub const DEFAULT_IMAGE_COMPRESSION_JPEG_QUALITY: u8 = 80;
+pub const DEFAULT_IMAGE_COMPRESSION_TRIGGER_TOTAL_BYTES: u64 = 24 * 1024 * 1024;
+pub const DEFAULT_IMAGE_COMPRESSION_TARGET_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_IMAGE_COMPRESSION_KEEP_RECENT_TURNS: u32 = 2;
+
+pub const MIN_IMAGE_COMPRESSION_EDGE: u32 = 512;
+pub const MAX_IMAGE_COMPRESSION_EDGE: u32 = 4096;
+pub const MIN_IMAGE_COMPRESSION_JPEG_QUALITY: u8 = 50;
+pub const MAX_IMAGE_COMPRESSION_JPEG_QUALITY: u8 = 95;
+pub const MIN_IMAGE_COMPRESSION_BUDGET_BYTES: u64 = 1024 * 1024;
+pub const MAX_IMAGE_COMPRESSION_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_IMAGE_COMPRESSION_KEEP_RECENT_TURNS: u32 = 10;
+
+/// 代理推理出站内联图片的确定性降采样策略。
+/// 默认开启：对 `tool_result` 中的超阈值图片做静态确定性降采样（零 Prompt Cache 失效），
+/// 并在整次请求内联图片超过高水位时保留最近轮次原图、批量压历史至低水位以下。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImageCompressionSettings {
+    pub enabled: bool,
+    pub tool_results_static: bool,
+    pub budget_watermark: bool,
+    pub min_source_bytes: u64,
+    pub max_edge: u32,
+    pub jpeg_quality: u8,
+    pub trigger_total_bytes: u64,
+    pub target_total_bytes: u64,
+    pub keep_recent_turns: u32,
+}
+
+impl Default for ImageCompressionSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tool_results_static: true,
+            budget_watermark: true,
+            min_source_bytes: DEFAULT_IMAGE_COMPRESSION_MIN_SOURCE_BYTES,
+            max_edge: DEFAULT_IMAGE_COMPRESSION_MAX_EDGE,
+            jpeg_quality: DEFAULT_IMAGE_COMPRESSION_JPEG_QUALITY,
+            trigger_total_bytes: DEFAULT_IMAGE_COMPRESSION_TRIGGER_TOTAL_BYTES,
+            target_total_bytes: DEFAULT_IMAGE_COMPRESSION_TARGET_TOTAL_BYTES,
+            keep_recent_turns: DEFAULT_IMAGE_COMPRESSION_KEEP_RECENT_TURNS,
+        }
+    }
+}
+
+impl ImageCompressionSettings {
+    /// 稳定的衍生物缓存策略指纹；相同源图在同一指纹下跨轮产生逐字节一致的结果。
+    pub fn profile_key(&self) -> String {
+        format!(
+            "proxy-img:v1:jpeg:e{}:q{}",
+            self.max_edge, self.jpeg_quality
+        )
+    }
+
+    pub fn validate(&self) -> Result<(), ArtifactError> {
+        if !(MIN_IMAGE_COMPRESSION_EDGE..=MAX_IMAGE_COMPRESSION_EDGE).contains(&self.max_edge) {
+            return Err(ArtifactError::Invalid(format!(
+                "image compression max edge must be between {MIN_IMAGE_COMPRESSION_EDGE} and {MAX_IMAGE_COMPRESSION_EDGE}"
+            )));
+        }
+        if !(MIN_IMAGE_COMPRESSION_JPEG_QUALITY..=MAX_IMAGE_COMPRESSION_JPEG_QUALITY)
+            .contains(&self.jpeg_quality)
+        {
+            return Err(ArtifactError::Invalid(format!(
+                "image compression JPEG quality must be between {MIN_IMAGE_COMPRESSION_JPEG_QUALITY} and {MAX_IMAGE_COMPRESSION_JPEG_QUALITY}"
+            )));
+        }
+        if self.min_source_bytes > MAX_ARTIFACT_BYTES {
+            return Err(ArtifactError::Invalid(
+                "image compression minimum source size exceeds 100 MiB".into(),
+            ));
+        }
+        if !(MIN_IMAGE_COMPRESSION_BUDGET_BYTES..=MAX_IMAGE_COMPRESSION_BUDGET_BYTES)
+            .contains(&self.trigger_total_bytes)
+        {
+            return Err(ArtifactError::Invalid(
+                "image compression trigger budget must be between 1 MiB and 128 MiB".into(),
+            ));
+        }
+        if self.target_total_bytes < MIN_IMAGE_COMPRESSION_BUDGET_BYTES
+            || self.target_total_bytes > self.trigger_total_bytes
+        {
+            return Err(ArtifactError::Invalid(
+                "image compression target budget must be at least 1 MiB and at most the trigger budget".into(),
+            ));
+        }
+        if self.keep_recent_turns > MAX_IMAGE_COMPRESSION_KEEP_RECENT_TURNS {
+            return Err(ArtifactError::Invalid(format!(
+                "image compression recent turns must be at most {MAX_IMAGE_COMPRESSION_KEEP_RECENT_TURNS}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ArtifactSettings {
@@ -83,6 +181,7 @@ pub struct ArtifactSettings {
     pub file_public_base_url: Option<String>,
     pub upload_prompt_injection: bool,
     pub s3: Option<ArtifactS3Settings>,
+    pub image_compression: ImageCompressionSettings,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -169,6 +268,7 @@ impl ArtifactSettings {
                 ));
             }
         }
+        self.image_compression.validate()?;
         Ok(())
     }
 }
@@ -293,5 +393,48 @@ mod tests {
                 "accepted {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn image_compression_defaults_enabled_and_backfills_legacy_json() {
+        let defaults = ArtifactSettings::default();
+        assert!(defaults.image_compression.enabled);
+        assert!(defaults.image_compression.tool_results_static);
+        assert!(defaults.image_compression.budget_watermark);
+        assert_eq!(defaults.image_compression.max_edge, 1568);
+        assert_eq!(defaults.image_compression.jpeg_quality, 80);
+        assert_eq!(
+            defaults.image_compression.profile_key(),
+            "proxy-img:v1:jpeg:e1568:q80"
+        );
+        assert!(defaults.validate().is_ok());
+
+        let legacy: ArtifactSettings = serde_json::from_str(
+            r#"{"client_base_url":"https://client.example","external_signed_downloads":false}"#,
+        )
+        .unwrap();
+        assert!(legacy.image_compression.enabled);
+        assert!(legacy.image_compression.tool_results_static);
+        assert!(legacy.image_compression.budget_watermark);
+    }
+
+    #[test]
+    fn image_compression_validation_rejects_out_of_range_values() {
+        let mut settings = ArtifactSettings::default();
+        settings.image_compression.max_edge = 128;
+        assert!(settings.validate().is_err());
+
+        settings = ArtifactSettings::default();
+        settings.image_compression.jpeg_quality = 99;
+        assert!(settings.validate().is_err());
+
+        settings = ArtifactSettings::default();
+        settings.image_compression.target_total_bytes =
+            settings.image_compression.trigger_total_bytes + 1;
+        assert!(settings.validate().is_err());
+
+        settings = ArtifactSettings::default();
+        settings.image_compression.keep_recent_turns = 11;
+        assert!(settings.validate().is_err());
     }
 }

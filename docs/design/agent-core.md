@@ -269,6 +269,8 @@ Provider 发送或重试时签名地址必须还至少有五分钟有效期，�
 Artifact URL 与 FileId 来源使用同一归属与保留检查；供应商自己的 file ID 保留原义。
 
 发送前以目标协议允许的签名 URL 或 inline bytes 交付；[codec attachment 模块](../../backend/crates/stravia-protocol-codec/src/attachment.rs)是表示能力的事实源。
+对不需要在 guest 内对请求正文做密码学签名的协议（如 AWS Bedrock SigV4 之外的常规路径），宿主先向本次操作签发随机一次性占位句柄穿过 WASM，出站前由 `VendorNetwork` 仅在 HTTP/WebSocket 正文内展开真实 base64，消除大媒体跨 WASM 多次拷贝。
+内联图片交付可在 `artifact_settings.image_compression` 中配置（默认开启）：按 `(principal, source_artifact_id, profile_key)` 复用 `media_derivatives` 确定性哈希缓存，支持 `tool_results_static`（工具返回超阈值图静态降采样）与 `budget_watermark`（双水位滞回批量压旧轮次，保留最近轮次原图），仅作用于单次出站视图、不改写原 Artifact 或引用标注。
 不能表达的模态明确拒绝，不在 codec 抽帧、转录或 OCR；历史只留稳定引用，不存展开的媒体。
 媒体预处理见[多模态理解](media-understanding.md)。
 

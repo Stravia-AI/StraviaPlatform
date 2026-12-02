@@ -167,12 +167,37 @@ export interface ProxyIpProbeRequest {
 export const PROXY_MODE_NONE = 'none'
 export const PROXY_MODE_SYSTEM = 'system'
 
+export interface ImageCompressionSettings {
+  enabled: boolean
+  tool_results_static: boolean
+  budget_watermark: boolean
+  min_source_bytes: number
+  max_edge: number
+  jpeg_quality: number
+  trigger_total_bytes: number
+  target_total_bytes: number
+  keep_recent_turns: number
+}
+
+export const DEFAULT_IMAGE_COMPRESSION_SETTINGS: ImageCompressionSettings = {
+  enabled: true,
+  tool_results_static: true,
+  budget_watermark: true,
+  min_source_bytes: 256 * 1024,
+  max_edge: 1568,
+  jpeg_quality: 80,
+  trigger_total_bytes: 24 * 1024 * 1024,
+  target_total_bytes: 16 * 1024 * 1024,
+  keep_recent_turns: 2,
+}
+
 export interface ArtifactSettings {
   client_base_url: string
   external_signed_downloads: boolean
   file_public_base_url: string | null
   upload_prompt_injection: boolean
   s3: ArtifactS3Settings | null
+  image_compression: ImageCompressionSettings
 }
 
 export type HttpMethod = 'DELETE' | 'GET' | 'PATCH' | 'POST' | 'PUT'
@@ -659,15 +684,25 @@ export const admin = {
       request<ProxyIpProbeResult>('POST', '/settings/outbound-proxy/probe', input),
     artifacts: async (): Promise<ArtifactSettings> => {
       const value = await request<string | null>('GET', '/settings/artifact_settings')
-      return value === null
-        ? {
-            client_base_url: '',
-            external_signed_downloads: false,
-            file_public_base_url: null,
-            upload_prompt_injection: false,
-            s3: null,
-          }
-        : (JSON.parse(value) as ArtifactSettings)
+      if (value === null) {
+        return {
+          client_base_url: '',
+          external_signed_downloads: false,
+          file_public_base_url: null,
+          upload_prompt_injection: false,
+          s3: null,
+          image_compression: { ...DEFAULT_IMAGE_COMPRESSION_SETTINGS },
+        }
+      }
+      const parsed = JSON.parse(value) as Partial<ArtifactSettings>
+      return {
+        client_base_url: parsed.client_base_url ?? '',
+        external_signed_downloads: parsed.external_signed_downloads ?? false,
+        file_public_base_url: parsed.file_public_base_url ?? null,
+        upload_prompt_injection: parsed.upload_prompt_injection ?? false,
+        s3: parsed.s3 ?? null,
+        image_compression: { ...DEFAULT_IMAGE_COMPRESSION_SETTINGS, ...parsed.image_compression },
+      }
     },
     saveArtifacts: (settings: ArtifactSettings) =>
       request<void>('PUT', '/settings/artifact_settings', { value: JSON.stringify(settings) }),

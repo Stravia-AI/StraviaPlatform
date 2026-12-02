@@ -478,14 +478,52 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ImageNormalizeOptions {
+    pub max_source_bytes: usize,
+    pub max_derivative_bytes: usize,
+    pub max_edge: u32,
+    pub jpeg_quality: u8,
+}
+
+impl Default for ImageNormalizeOptions {
+    fn default() -> Self {
+        Self {
+            max_source_bytes: MAX_SOURCE_BYTES,
+            max_derivative_bytes: MAX_DERIVATIVE_BYTES,
+            max_edge: MAX_DERIVATIVE_EDGE,
+            jpeg_quality: JPEG_QUALITY,
+        }
+    }
+}
+
 pub(crate) fn normalize_image_until(
     source: &[u8],
     declared_mime: &str,
     cancellation: &stravia_runtime_contract::CancellationToken,
     deadline: Instant,
 ) -> Result<NormalizedImage, MediaPreprocessError> {
+    normalize_image_with_options_until(
+        source,
+        declared_mime,
+        ImageNormalizeOptions::default(),
+        cancellation,
+        deadline,
+    )
+}
+
+/// Deterministic image normalization with caller-selected edge, quality and size
+/// budgets. Applies EXIF orientation, composites alpha onto white, downscales
+/// once with Lanczos3 when exceeding `options.max_edge`, and encodes JPEG.
+pub fn normalize_image_with_options_until(
+    source: &[u8],
+    declared_mime: &str,
+    options: ImageNormalizeOptions,
+    cancellation: &stravia_runtime_contract::CancellationToken,
+    deadline: Instant,
+) -> Result<NormalizedImage, MediaPreprocessError> {
     check_normalization_budget(cancellation, deadline)?;
-    if source.is_empty() || source.len() > MAX_SOURCE_BYTES {
+    if source.is_empty() || source.len() > options.max_source_bytes {
         return Err(MediaPreprocessError::SourceTooLarge);
     }
     let format = image::guess_format(source).map_err(|_| MediaPreprocessError::UnsupportedType)?;
@@ -550,11 +588,11 @@ pub(crate) fn normalize_image_until(
     check_normalization_budget(cancellation, deadline)?;
     let (width, height) = rgb.dimensions();
     let longest_edge = width.max(height);
-    if longest_edge > MAX_DERIVATIVE_EDGE {
-        let resized_width = ((u64::from(width) * u64::from(MAX_DERIVATIVE_EDGE))
+    if longest_edge > options.max_edge {
+        let resized_width = ((u64::from(width) * u64::from(options.max_edge))
             / u64::from(longest_edge))
         .max(1) as u32;
-        let resized_height = ((u64::from(height) * u64::from(MAX_DERIVATIVE_EDGE))
+        let resized_height = ((u64::from(height) * u64::from(options.max_edge))
             / u64::from(longest_edge))
         .max(1) as u32;
         rgb = image::imageops::resize(&rgb, resized_width, resized_height, FilterType::Lanczos3);
@@ -562,11 +600,11 @@ pub(crate) fn normalize_image_until(
     check_normalization_budget(cancellation, deadline)?;
     let (width, height) = rgb.dimensions();
     let mut encoded = Vec::new();
-    JpegEncoder::new_with_quality(&mut encoded, JPEG_QUALITY)
+    JpegEncoder::new_with_quality(&mut encoded, options.jpeg_quality)
         .write_image(rgb.as_raw(), width, height, ExtendedColorType::Rgb8)
         .map_err(|_| MediaPreprocessError::Decode)?;
     check_normalization_budget(cancellation, deadline)?;
-    if encoded.len() > MAX_DERIVATIVE_BYTES {
+    if encoded.len() > options.max_derivative_bytes {
         return Err(MediaPreprocessError::DerivativeTooLarge);
     }
     Ok(NormalizedImage {

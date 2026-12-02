@@ -1,7 +1,7 @@
 //! Claude 订阅（Claude Code OAuth）专用供应商插件。
 //!
 //! 使用 Claude Pro/Max 账号的 OAuth 令牌调用 Anthropic Messages API。请求以
-//! 官方 2.1.319 与 2.1.323 的第一方交互流量为基准，并保留自定义工具的 `_` 名称隔离
+//! 官方 2.1.334 的第一方交互流量为基准，并保留自定义工具的 `_` 名称隔离
 //! （见 [`request`]）；客户端仍使用原始工具名。
 
 mod allowance;
@@ -274,6 +274,16 @@ pub fn descriptor() -> VendorDescriptor {
                 extra_origins: vec![
                     OriginDeclaration {
                         scheme: "https".into(),
+                        host: "claude.com".into(),
+                        port: None,
+                    },
+                    OriginDeclaration {
+                        scheme: "https".into(),
+                        host: "platform.claude.com".into(),
+                        port: None,
+                    },
+                    OriginDeclaration {
+                        scheme: "https".into(),
                         host: "claude.ai".into(),
                         port: None,
                     },
@@ -438,6 +448,9 @@ fn infer(
     .map_err(invalid)?;
     let session_id = fallback_session_id(provider);
     let scope = diagnostics_scope(provider, &session_id);
+    let fork_parent_scope = fork_parent_session_id(provider)
+        .filter(|parent_sid| *parent_sid != session_id)
+        .map(|parent_sid| (diagnostics_scope(provider, &parent_sid), parent_sid));
     let cell = stravia_vendor_sdk::state::open(
         stravia_vendor_sdk::state::Scope::Conversation,
         "claude-session-v1",
@@ -471,7 +484,16 @@ fn infer(
             .is_ok_and(|profile| profile.supports_message_threads)
         });
     let mut plan = store
-        .plan(&scope, session_id, &body, now_ms()?, allow_threads)
+        .plan(
+            &scope,
+            session_id,
+            fork_parent_scope
+                .as_ref()
+                .map(|(p_scope, p_sid)| (p_scope.as_str(), p_sid.as_str())),
+            &body,
+            now_ms()?,
+            allow_threads,
+        )
         .map_err(invalid)?;
     if continuation_replay {
         plan.context.previous_message_id = None;
@@ -753,6 +775,19 @@ fn parent_session_id(provider: &ProviderSnapshot) -> Option<String> {
         .map(native_session_id)
 }
 
+/// Fork source session ID for diagnostic/request-chain inheritance when a
+/// conversation branches from a parent checkpoint. Prefers the explicit fork
+/// affinity and falls back to parent transport affinity.
+fn fork_parent_session_id(provider: &ProviderSnapshot) -> Option<String> {
+    provider
+        .operation_metadata
+        .get("forked_from_thread_transport_affinity")
+        .or_else(|| provider.operation_metadata.get("parent_transport_affinity"))
+        .and_then(Value::as_str)
+        .filter(|affinity| !affinity.is_empty())
+        .map(native_session_id)
+}
+
 fn native_session_id(affinity: &str) -> String {
     // Preserve the published namespace and bytes; changing it would rename
     // existing sessions. In particular, whitespace belongs to the identity.
@@ -984,7 +1019,14 @@ mod tests {
         ).unwrap();
         let plan = SessionStore::from_bytes(None)
             .unwrap()
-            .plan("test", fallback_session_id(&provider), &body, 0, false)
+            .plan(
+                "test",
+                fallback_session_id(&provider),
+                None,
+                &body,
+                0,
+                false,
+            )
             .unwrap();
         let shaped = request::encode(
             &body,

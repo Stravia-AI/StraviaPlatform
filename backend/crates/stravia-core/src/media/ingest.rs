@@ -573,25 +573,101 @@ async fn normalize_source(
 }
 
 /// Called anew for each selected Target, never as a response to upstream URL failure.
+#[cfg(test)]
 pub(crate) async fn materialize_request(
     gateway: &crate::Gateway,
     principal: &Principal,
     request: &mut Arc<AiRequest>,
     protocol: Option<ProtocolId>,
 ) -> Result<Vec<(String, ArtifactId)>, ArtifactError> {
+    let (transfers, _) = materialize_request_inner(
+        gateway,
+        principal,
+        request,
+        protocol,
+        false,
+        &CancellationToken::new(),
+    )
+    .await?;
+    Ok(transfers)
+}
+
+/// Materializes media attachments for a vendor execution attempt, applying
+/// configured deterministic image compression and per-operation deferred inline
+/// media handles when supported by the target protocol.
+pub(crate) async fn materialize_request_for_vendor(
+    gateway: &crate::Gateway,
+    principal: &Principal,
+    request: &mut Arc<AiRequest>,
+    protocol: Option<ProtocolId>,
+    vendor_protocol: &str,
+    cancellation: &CancellationToken,
+) -> Result<Option<Arc<super::inline_registry::InlineMediaRegistry>>, ArtifactError> {
+    let defer_inline =
+        super::inline_registry::supports_deferred_inline_media(protocol, vendor_protocol);
+    let (_, inline_media) = materialize_request_inner(
+        gateway,
+        principal,
+        request,
+        protocol,
+        defer_inline,
+        cancellation,
+    )
+    .await?;
+    Ok(inline_media)
+}
+
+async fn materialize_request_inner(
+    gateway: &crate::Gateway,
+    principal: &Principal,
+    request: &mut Arc<AiRequest>,
+    protocol: Option<ProtocolId>,
+    defer_inline: bool,
+    cancellation: &CancellationToken,
+) -> Result<
+    (
+        Vec<(String, ArtifactId)>,
+        Option<Arc<super::inline_registry::InlineMediaRegistry>>,
+    ),
+    ArtifactError,
+> {
     if !request
         .items
         .iter()
         .any(|item| matches!(&item.content, MessageContent::Blocks(blocks) if has_media(blocks)))
     {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let settings = settings(gateway).await?;
+    let retention = retention(gateway).await?;
+    let target = protocol.map(|protocol| protocol.protocol);
+    let delivers_images_via_external_url = settings.external_signed_downloads
+        && target.is_some_and(|target| attachment_delivery(target, AttachmentKind::Image).url);
+    let image_overrides = if !delivers_images_via_external_url {
+        super::image_compression::plan_image_compression(
+            gateway,
+            principal,
+            &request.items,
+            &settings.image_compression,
+            retention,
+            cancellation,
+        )
+        .await
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    let store_arc: Arc<dyn ArtifactStore> = gateway
+        .artifact_store
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| ArtifactError::Storage("Artifact storage is unavailable".into()))?;
     let access = ArtifactAccess {
-        store: store(gateway)?,
+        store: store_arc.as_ref(),
+        store_arc: Arc::clone(&store_arc),
         principal,
         settings: &settings,
-        retention: retention(gateway).await?,
+        retention,
         annotate_references: crate::proxy::security::Security::new(gateway.storage.auth())
             .authorize_transparent_injections(principal)
             .await
@@ -601,22 +677,36 @@ pub(crate) async fn materialize_request(
                 ))
             })?
             .enabled,
+        image_overrides: &image_overrides,
     };
     let mut transfers = Vec::new();
+    let mut registry = defer_inline.then(super::inline_registry::InlineMediaRegistry::new);
+    let mut image_slot_cursor = 0usize;
     for item in &mut Arc::make_mut(request).items {
         if let MessageContent::Blocks(blocks) = &mut item.content {
-            materialize_blocks(&access, blocks, protocol, &mut transfers).await?;
+            materialize_blocks(
+                &access,
+                blocks,
+                protocol,
+                &mut transfers,
+                registry.as_mut(),
+                &mut image_slot_cursor,
+            )
+            .await?;
         }
     }
-    Ok(transfers)
+    let inline_media = registry.filter(|reg| !reg.is_empty()).map(Arc::new);
+    Ok((transfers, inline_media))
 }
 
 struct ArtifactAccess<'a> {
     store: &'a dyn ArtifactStore,
+    store_arc: Arc<dyn ArtifactStore>,
     principal: &'a Principal,
     settings: &'a ArtifactSettings,
     retention: Duration,
     annotate_references: bool,
+    image_overrides: &'a std::collections::HashMap<usize, ArtifactId>,
 }
 
 fn materialize_blocks<'a>(
@@ -624,6 +714,8 @@ fn materialize_blocks<'a>(
     blocks: &'a mut Vec<ContentBlock>,
     protocol: Option<ProtocolId>,
     transfers: &'a mut Vec<(String, ArtifactId)>,
+    mut inline_registry: Option<&'a mut super::inline_registry::InlineMediaRegistry>,
+    image_slot_cursor: &'a mut usize,
 ) -> futures::future::BoxFuture<'a, Result<(), ArtifactError>> {
     Box::pin(async move {
         let mut references = String::new();
@@ -651,8 +743,18 @@ fn materialize_blocks<'a>(
                 | ContentBlock::File { source, .. }
                 | ContentBlock::Video { source, .. } => {
                     let Some(kind) = kind else { continue };
+                    let override_id = if matches!(kind, AttachmentKind::Image)
+                        && artifact_reference(source).is_some()
+                    {
+                        let slot_index = *image_slot_cursor;
+                        *image_slot_cursor += 1;
+                        access.image_overrides.get(&slot_index)
+                    } else {
+                        None
+                    };
                     attachment_index += 1;
                     // FileId 与 Url 一样会被改写为临时地址或 base64，同样补稳定引用。
+                    // 压缩场景下仍标注原始源 Artifact 引用，保证模型引用原图而非衍生物。
                     if access.annotate_references
                         && let Some(reference) = artifact_reference(source)
                     {
@@ -662,7 +764,16 @@ fn materialize_blocks<'a>(
                             kind = kind.as_str()
                         );
                     }
-                    materialize_source(access, source, protocol, kind, transfers).await?;
+                    materialize_source(
+                        access,
+                        source,
+                        protocol,
+                        kind,
+                        transfers,
+                        inline_registry.as_deref_mut(),
+                        override_id,
+                    )
+                    .await?;
                 }
                 ContentBlock::Document { source, .. } => match source {
                     DocumentSource::Url(url) => {
@@ -680,6 +791,8 @@ fn materialize_blocks<'a>(
                             protocol,
                             AttachmentKind::Document,
                             transfers,
+                            inline_registry.as_deref_mut(),
+                            None,
                         )
                         .await?;
                         *source = match media {
@@ -697,12 +810,28 @@ fn materialize_blocks<'a>(
                         };
                     }
                     DocumentSource::Blocks { content } => {
-                        materialize_blocks(access, content, protocol, transfers).await?
+                        materialize_blocks(
+                            access,
+                            content,
+                            protocol,
+                            transfers,
+                            inline_registry.as_deref_mut(),
+                            image_slot_cursor,
+                        )
+                        .await?
                     }
                     _ => {}
                 },
                 ContentBlock::SearchResult { content, .. } => {
-                    materialize_blocks(access, content, protocol, transfers).await?
+                    materialize_blocks(
+                        access,
+                        content,
+                        protocol,
+                        transfers,
+                        inline_registry.as_deref_mut(),
+                        image_slot_cursor,
+                    )
+                    .await?
                 }
                 ContentBlock::ToolResult {
                     content,
@@ -716,7 +845,15 @@ fn materialize_blocks<'a>(
                 } => {
                     let mut nested = Vec::<ContentBlock>::deserialize(&*content)
                         .map_err(|e| ArtifactError::Invalid(e.to_string()))?;
-                    materialize_blocks(access, &mut nested, protocol, transfers).await?;
+                    materialize_blocks(
+                        access,
+                        &mut nested,
+                        protocol,
+                        transfers,
+                        inline_registry.as_deref_mut(),
+                        image_slot_cursor,
+                    )
+                    .await?;
                     *content = serde_json::to_value(nested)
                         .map_err(|e| ArtifactError::Invalid(e.to_string()))?;
                 }
@@ -740,12 +877,18 @@ async fn materialize_source(
     protocol: Option<ProtocolId>,
     kind: AttachmentKind,
     transfers: &mut Vec<(String, ArtifactId)>,
+    inline_registry: Option<&mut super::inline_registry::InlineMediaRegistry>,
+    override_artifact_id: Option<&ArtifactId>,
 ) -> Result<(), ArtifactError> {
     // Url 与 Artifact 形式的 FileId 走同一条交付路径；供应商自己的 file id 原样透传。
     let Some(reference) = artifact_reference(source) else {
         return Ok(());
     };
-    let id = ArtifactId::from_reference(reference)?;
+    let source_id = ArtifactId::from_reference(reference)?;
+    let id = override_artifact_id
+        .cloned()
+        .unwrap_or_else(|| source_id.clone());
+    let keep_source_alive = id != source_id;
     let target = protocol.map(|protocol| protocol.protocol);
     // 能力表在 protocol-codec；无共享标准 endpoint 时，向 guest 提供 canonical bytes，
     // 不能假定其支持 URL。
@@ -786,10 +929,50 @@ async fn materialize_source(
             kind.as_str()
         )));
     }
+    if let Some(registry) = inline_registry {
+        let reader = access.store.open(access.principal, &id).await?;
+        if let Some(target) = target
+            && !inline_media_type_supported(target, kind, &reader.artifact.mime_type)
+        {
+            return Err(ArtifactError::Invalid(format!(
+                "Target protocol does not accept {} as inline {} input",
+                reader.artifact.mime_type,
+                kind.as_str()
+            )));
+        }
+        access
+            .store
+            .extend_retention(access.principal, &id, access.retention)
+            .await?;
+        if keep_source_alive {
+            access
+                .store
+                .extend_retention(access.principal, &source_id, access.retention)
+                .await?;
+        }
+        let token = registry.register(
+            id,
+            reader.artifact.size,
+            Arc::clone(&access.store_arc),
+            access.principal.clone(),
+            access.retention,
+        );
+        *source = MediaSource::Base64 {
+            media_type: reader.artifact.mime_type,
+            data: token,
+        };
+        return Ok(());
+    }
     let (artifact, bytes) = access
         .store
         .read_bytes(access.principal, &id, access.retention)
         .await?;
+    if keep_source_alive {
+        access
+            .store
+            .extend_retention(access.principal, &source_id, access.retention)
+            .await?;
+    }
     if let Some(target) = target
         && !inline_media_type_supported(target, kind, &artifact.mime_type)
     {

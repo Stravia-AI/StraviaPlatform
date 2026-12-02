@@ -33,7 +33,10 @@ use crate::request_compat::{serialize_delta_for_guest, serialize_response_for_gu
 use crate::runtime::StoreState;
 
 const MAX_CODEC_RESOURCES: usize = 16;
-const MAX_CODEC_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+// 请求侧对齐 HTTP 入口（140 MiB）并留出 AiRequest 包装余量，避免 Bedrock 等
+// 必须在 guest 内签名 body 的 eager 路径撞上更低的宿主 Codec 门禁。
+const MAX_CODEC_REQUEST_PAYLOAD_BYTES: usize = 144 * 1024 * 1024;
+const MAX_CODEC_RESPONSE_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PLATFORM_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 
 fn codec_err(code: &str, message: impl Into<String>) -> wit_codec::CodecError {
@@ -97,11 +100,29 @@ fn to_wit_decoded_deltas(
         .collect()
 }
 
-fn check_codec_size(bytes: &[u8], label: &str) -> Result<(), wit_codec::CodecError> {
-    if bytes.len() > MAX_CODEC_PAYLOAD_BYTES {
+fn check_codec_request_size(bytes: &[u8], label: &str) -> Result<(), wit_codec::CodecError> {
+    if bytes.len() > MAX_CODEC_REQUEST_PAYLOAD_BYTES {
         return Err(codec_err(
             "resource-exhausted",
-            format!("{label} exceeds host codec size limit"),
+            format!(
+                "{label} exceeds host codec request size limit ({} > {} bytes)",
+                bytes.len(),
+                MAX_CODEC_REQUEST_PAYLOAD_BYTES
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn check_codec_response_size(bytes: &[u8], label: &str) -> Result<(), wit_codec::CodecError> {
+    if bytes.len() > MAX_CODEC_RESPONSE_PAYLOAD_BYTES {
+        return Err(codec_err(
+            "resource-exhausted",
+            format!(
+                "{label} exceeds host codec response size limit ({} > {} bytes)",
+                bytes.len(),
+                MAX_CODEC_RESPONSE_PAYLOAD_BYTES
+            ),
         ));
     }
     Ok(())
@@ -196,7 +217,7 @@ impl wit_codec::HostStreamDecoder for StoreState {
         self_: Resource<StreamDecoderResource>,
         chunk: Vec<u8>,
     ) -> wasmtime::Result<Result<Vec<wit_codec::DecodedDelta>, wit_codec::CodecError>> {
-        if let Err(err) = check_codec_size(&chunk, "stream chunk") {
+        if let Err(err) = check_codec_response_size(&chunk, "stream chunk") {
             return Ok(Err(err));
         }
         let format_version = self.canonical_format_version;
@@ -240,10 +261,12 @@ impl wit_codec::HostResponseAccumulator for StoreState {
         deltas: Vec<Vec<u8>>,
     ) -> wasmtime::Result<Result<(), wit_codec::CodecError>> {
         let total: usize = deltas.iter().map(Vec::len).sum();
-        if total > MAX_CODEC_PAYLOAD_BYTES {
+        if total > MAX_CODEC_RESPONSE_PAYLOAD_BYTES {
             return Ok(Err(codec_err(
                 "resource-exhausted",
-                "deltas payload exceeds host codec size limit",
+                format!(
+                    "deltas payload exceeds host codec response size limit ({total} > {MAX_CODEC_RESPONSE_PAYLOAD_BYTES} bytes)"
+                ),
             )));
         }
         let Ok(acc) = self.table.get_mut(&self_) else {
@@ -294,7 +317,7 @@ impl wit_codec::Host for StoreState {
         egress_protocol: String,
         request_json: Vec<u8>,
     ) -> wasmtime::Result<bool> {
-        if request_json.len() > MAX_CODEC_PAYLOAD_BYTES {
+        if request_json.len() > MAX_CODEC_REQUEST_PAYLOAD_BYTES {
             return Ok(false);
         }
         let Ok(request) = serde_json::from_slice::<AiRequest>(&request_json) else {
@@ -309,7 +332,7 @@ impl wit_codec::Host for StoreState {
         request_json: Vec<u8>,
         options_json: Option<Vec<u8>>,
     ) -> wasmtime::Result<Result<wit_codec::EncodedRequest, wit_codec::CodecError>> {
-        if let Err(err) = check_codec_size(&request_json, "request JSON") {
+        if let Err(err) = check_codec_request_size(&request_json, "request JSON") {
             return Ok(Err(err));
         }
         let request: AiRequest = match serde_json::from_slice(&request_json) {
@@ -323,7 +346,7 @@ impl wit_codec::Host for StoreState {
         };
         let options: Option<Value> = match options_json {
             Some(bytes) => {
-                if let Err(err) = check_codec_size(&bytes, "encoder options JSON") {
+                if let Err(err) = check_codec_response_size(&bytes, "encoder options JSON") {
                     return Ok(Err(err));
                 }
                 match serde_json::from_slice(&bytes) {
@@ -350,7 +373,7 @@ impl wit_codec::Host for StoreState {
         body: Vec<u8>,
         options_json: Option<Vec<u8>>,
     ) -> wasmtime::Result<Result<Vec<u8>, wit_codec::CodecError>> {
-        if let Err(err) = check_codec_size(&body, "response body") {
+        if let Err(err) = check_codec_response_size(&body, "response body") {
             return Ok(Err(err));
         }
         let options: Option<Value> = match options_json {
@@ -441,7 +464,7 @@ impl wit_codec::Host for StoreState {
         &mut self,
         request_json: Vec<u8>,
     ) -> wasmtime::Result<Result<Vec<u8>, wit_codec::CodecError>> {
-        if let Err(err) = check_codec_size(&request_json, "request JSON") {
+        if let Err(err) = check_codec_request_size(&request_json, "request JSON") {
             return Ok(Err(err));
         }
         let mut request: AiRequest = match serde_json::from_slice(&request_json) {
@@ -469,7 +492,7 @@ impl wit_codec::Host for StoreState {
         capabilities_json: Vec<u8>,
         request_json: Vec<u8>,
     ) -> wasmtime::Result<Result<Vec<u8>, wit_codec::CodecError>> {
-        if let Err(err) = check_codec_size(&request_json, "request JSON") {
+        if let Err(err) = check_codec_request_size(&request_json, "request JSON") {
             return Ok(Err(err));
         }
         let spec: EndpointCapabilitiesSpec = match serde_json::from_slice(&capabilities_json) {
@@ -507,7 +530,7 @@ impl wit_codec::Host for StoreState {
         &mut self,
         response_json: Vec<u8>,
     ) -> wasmtime::Result<Result<Vec<u8>, wit_codec::CodecError>> {
-        if let Err(err) = check_codec_size(&response_json, "response JSON") {
+        if let Err(err) = check_codec_response_size(&response_json, "response JSON") {
             return Ok(Err(err));
         }
         let mut response: AiResponse = match serde_json::from_slice(&response_json) {
@@ -534,7 +557,7 @@ impl wit_open_responses::Host for StoreState {
         &mut self,
         body: Vec<u8>,
     ) -> wasmtime::Result<Result<Vec<u8>, wit_codec::CodecError>> {
-        if let Err(err) = check_codec_size(&body, "compaction stream body") {
+        if let Err(err) = check_codec_response_size(&body, "compaction stream body") {
             return Ok(Err(err));
         }
         let response = match codec::parse_responses_compaction_stream(&body) {
@@ -554,7 +577,7 @@ impl wit_open_responses::Host for StoreState {
         &mut self,
         request_json: Vec<u8>,
     ) -> wasmtime::Result<Result<Vec<u8>, wit_codec::CodecError>> {
-        if let Err(err) = check_codec_size(&request_json, "request JSON") {
+        if let Err(err) = check_codec_request_size(&request_json, "request JSON") {
             return Ok(Err(err));
         }
         let mut request: AiRequest = match serde_json::from_slice(&request_json) {
@@ -577,7 +600,7 @@ impl wit_open_responses::Host for StoreState {
     }
 
     async fn compaction_requested(&mut self, request_json: Vec<u8>) -> wasmtime::Result<bool> {
-        if request_json.len() > MAX_CODEC_PAYLOAD_BYTES {
+        if request_json.len() > MAX_CODEC_REQUEST_PAYLOAD_BYTES {
             return Ok(false);
         }
         let Ok(request) = serde_json::from_slice::<AiRequest>(&request_json) else {
@@ -701,10 +724,14 @@ impl wit_vendor_compat::Host for StoreState {
         if let Err(err) = check_platform_size(&provider_json, "provider JSON") {
             return Ok(Err(err));
         }
-        if request_json.len() > MAX_CODEC_PAYLOAD_BYTES {
+        if request_json.len() > MAX_CODEC_REQUEST_PAYLOAD_BYTES {
             return Ok(Err(platform_err(
                 "resource-exhausted",
-                "request JSON exceeds host limit",
+                format!(
+                    "request JSON exceeds host request size limit ({} > {} bytes)",
+                    request_json.len(),
+                    MAX_CODEC_REQUEST_PAYLOAD_BYTES
+                ),
             )));
         }
         let provider: ProviderSnapshot = match serde_json::from_slice(&provider_json) {
@@ -768,10 +795,14 @@ impl wit_vendor_compat::Host for StoreState {
         &mut self,
         input_json: Vec<u8>,
     ) -> wasmtime::Result<Result<Vec<u8>, wit_platform::PlatformError>> {
-        if input_json.len() > MAX_CODEC_PAYLOAD_BYTES {
+        if input_json.len() > MAX_CODEC_REQUEST_PAYLOAD_BYTES {
             return Ok(Err(platform_err(
                 "resource-exhausted",
-                "Anthropic thinking normalize input exceeds host limit",
+                format!(
+                    "Anthropic thinking normalize input exceeds host request size limit ({} > {} bytes)",
+                    input_json.len(),
+                    MAX_CODEC_REQUEST_PAYLOAD_BYTES
+                ),
             )));
         }
         let input: NormalizeAnthropicThinkingInput = match serde_json::from_slice(&input_json) {
@@ -835,10 +866,14 @@ impl wit_vendor_compat::Host for StoreState {
         if let Err(err) = check_platform_size(&provider_json, "provider JSON") {
             return Ok(Err(err));
         }
-        if request_json.len() > MAX_CODEC_PAYLOAD_BYTES {
+        if request_json.len() > MAX_CODEC_REQUEST_PAYLOAD_BYTES {
             return Ok(Err(platform_err(
                 "resource-exhausted",
-                "request JSON exceeds host limit",
+                format!(
+                    "request JSON exceeds host request size limit ({} > {} bytes)",
+                    request_json.len(),
+                    MAX_CODEC_REQUEST_PAYLOAD_BYTES
+                ),
             )));
         }
         let provider: ProviderSnapshot = match serde_json::from_slice(&provider_json) {
@@ -916,10 +951,14 @@ impl wit_vendor_compat::Host for StoreState {
         &mut self,
         body_json: Vec<u8>,
     ) -> wasmtime::Result<Result<Vec<u8>, wit_platform::PlatformError>> {
-        if body_json.len() > MAX_CODEC_PAYLOAD_BYTES {
+        if body_json.len() > MAX_CODEC_REQUEST_PAYLOAD_BYTES {
             return Ok(Err(platform_err(
                 "resource-exhausted",
-                "Gemini body exceeds host limit",
+                format!(
+                    "Gemini body exceeds host request size limit ({} > {} bytes)",
+                    body_json.len(),
+                    MAX_CODEC_REQUEST_PAYLOAD_BYTES
+                ),
             )));
         }
         let mut body: Value = match serde_json::from_slice(&body_json) {
@@ -946,5 +985,29 @@ impl wit_vendor_compat::Host for StoreState {
         npm_package: String,
     ) -> wasmtime::Result<Option<String>> {
         Ok(catalog::adapter_id_for_package(&npm_package).map(str::to_owned))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_and_response_codec_limits_are_split() {
+        let over_response = vec![0u8; MAX_CODEC_RESPONSE_PAYLOAD_BYTES + 1];
+        assert!(check_codec_request_size(&over_response, "request JSON").is_ok());
+        let resp_err = check_codec_response_size(&over_response, "response body")
+            .expect_err("response >32 MiB must fail");
+        assert_eq!(resp_err.code, "resource-exhausted");
+        assert!(resp_err.message.contains("response body"));
+
+        let at_request_limit = vec![0u8; MAX_CODEC_REQUEST_PAYLOAD_BYTES];
+        assert!(check_codec_request_size(&at_request_limit, "request JSON").is_ok());
+
+        let over_request = vec![0u8; MAX_CODEC_REQUEST_PAYLOAD_BYTES + 1];
+        let req_err = check_codec_request_size(&over_request, "request JSON")
+            .expect_err("request >144 MiB must fail");
+        assert_eq!(req_err.code, "resource-exhausted");
+        assert!(req_err.message.contains("request JSON"));
     }
 }

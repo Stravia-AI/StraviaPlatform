@@ -1,0 +1,131 @@
+{
+  "provenance": {
+    "client": "official Antigravity CLI",
+    "version": "1.5.20",
+    "binary_sha256": "f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48",
+    "method": "Disassembly of model_api/codecs/ccpa.convertMapToSchema (0x99f3300..0x99f45c0) + live/stub tool declaration capture",
+    "supported_fields": [
+      "type",
+      "format",
+      "title",
+      "description",
+      "nullable",
+      "default",
+      "enum",
+      "properties",
+      "propertyOrdering",
+      "required",
+      "minProperties",
+      "maxProperties",
+      "items",
+      "minimum",
+      "maximum",
+      "minItems",
+      "maxItems",
+      "minLength",
+      "maxLength",
+      "pattern",
+      "example"
+    ]
+  },
+  "source": {
+    "type": "object",
+    "title": "SearchOptions",
+    "description": "Structured query options",
+    "nullable": false,
+    "minProperties": 1,
+    "maxProperties": 4,
+    "propertyOrdering": [
+      "query",
+      "tags",
+      "note"
+    ],
+    "example": {
+      "query": "rust"
+    },
+    "properties": {
+      "query": {
+        "type": "string",
+        "title": "Query",
+        "minLength": 1,
+        "maxLength": 120,
+        "pattern": "^[a-z0-9 ]+$",
+        "example": "rust"
+      },
+      "tags": {
+        "type": "array",
+        "nullable": true,
+        "minItems": 1,
+        "maxItems": 5,
+        "items": {
+          "type": "string",
+          "enum": [
+            "docs",
+            "code"
+          ]
+        }
+      },
+      "note": {
+        "type": "string",
+        "nullable": true,
+        "minProperties": 2,
+        "propertyOrdering": [
+          "ignored"
+        ],
+        "default": "none"
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false,
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
+  },
+  "expected_projection": {
+    "type": "OBJECT",
+    "title": "SearchOptions",
+    "description": "Structured query options",
+    "nullable": false,
+    "minProperties": "1",
+    "maxProperties": "4",
+    "propertyOrdering": [
+      "query",
+      "tags",
+      "note"
+    ],
+    "example": {
+      "query": "rust"
+    },
+    "properties": {
+      "query": {
+        "type": "STRING",
+        "title": "Query",
+        "minLength": "1",
+        "maxLength": "120",
+        "pattern": "^[a-z0-9 ]+$",
+        "example": "rust"
+      },
+      "tags": {
+        "type": "ARRAY",
+        "nullable": true,
+        "minItems": "1",
+        "maxItems": "5",
+        "items": {
+          "type": "STRING",
+          "enum": [
+            "docs",
+            "code"
+          ]
+        }
+      },
+      "note": {
+        "type": "STRING",
+        "nullable": true,
+        "default": "none"
+      }
+    },
+    "required": [
+      "query"
+    ]
+  }
+}

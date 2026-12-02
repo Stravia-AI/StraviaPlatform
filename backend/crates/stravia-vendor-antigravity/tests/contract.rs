@@ -322,6 +322,8 @@ impl HostServices for Services {
             url.host_str(),
             Some(
                 "daily-cloudcode-pa.googleapis.com"
+                    | "cloudcode-pa.googleapis.com"
+                    | "aicode.googleapis.com"
                     | "oauth2.googleapis.com"
                     | "unverified.example"
             )
@@ -840,7 +842,7 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
         assert_eq!(headers["authorization"], "Bearer test-token");
         assert_eq!(
             headers["user-agent"],
-            "antigravity/cli/1.5.19 (aidev_client; os_type=linux; arch=amd64; cl=1031513713; auth_method=consumer)"
+            "antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=amd64; cl=1033148117; auth_method=consumer)"
         );
         assert_eq!(headers["accept-encoding"], "gzip");
         assert!(!headers.contains_key("transfer-encoding"));
@@ -854,9 +856,14 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
         assert_eq!(envelope["request"]["contents"][0]["role"], "user");
         assert_eq!(
             envelope["request"]["contents"][0]["parts"][0]["text"],
-            "中文查询 (site:example.com OR site:example.org)"
+            "中文查询 (site:example.com OR site:example.org)\nWrite the summary in this language: zh-CN."
         );
         assert_eq!(envelope["request"]["systemInstruction"]["role"], "user");
+        let sys_text = envelope["request"]["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(!sys_text.contains("Cite at most"));
+        assert!(!sys_text.contains("zh-CN"));
         assert_eq!(
             envelope["request"]["generationConfig"],
             json!({"candidateCount":1})
@@ -1053,7 +1060,7 @@ async fn native_images_preserve_selected_model_and_references_at_real_http_bound
         assert_eq!(headers["authorization"], "Bearer test-token");
         assert_eq!(
             headers["user-agent"],
-            "antigravity/cli/1.5.19 (aidev_client; os_type=linux; arch=amd64; cl=1031513713; auth_method=consumer)"
+            "antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=amd64; cl=1033148117; auth_method=consumer)"
         );
         assert_eq!(headers["accept-encoding"], "gzip");
         assert!(!headers.contains_key("transfer-encoding"));
@@ -1074,7 +1081,7 @@ async fn native_images_preserve_selected_model_and_references_at_real_http_bound
             envelope["request"]["generationConfig"],
             json!({
                 "candidateCount":1,
-                "imageConfig":{"aspectRatio":"16:9","imageSize":"2K"}
+                "imageConfig":{"aspectRatio":"16:9"}
             })
         );
         let parts = envelope["request"]["contents"][0]["parts"]
@@ -1275,8 +1282,10 @@ async fn imported_tool_history_continues_without_replacing_native_signatures() {
         let mut expected = body["contents"].clone();
         if !unverified {
             expected[1]["parts"][0]["thoughtSignature"] =
-                json!(signature.unwrap_or("skip_thought_signature_validator"));
+                json!(signature.unwrap_or("c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="));
         }
+        // 非 Claude（Gemini）目标纯 functionResponse content 的角色对齐 CLI 1.5.21 为 "model"。
+        expected[2]["role"] = json!("model");
         let request = ProtocolTransform::global()
             .bind(
                 GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
@@ -1361,7 +1370,12 @@ async fn imported_tool_history_continues_without_replacing_native_signatures() {
         let envelope: Value = serde_json::from_slice(&received.last().unwrap().2).unwrap();
         assert_eq!(
             envelope["request"]["contents"][1]["parts"][0]["thoughtSignature"],
-            "skip_thought_signature_validator"
+            "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="
+        );
+        assert_eq!(envelope["request"]["contents"][2]["role"], "model");
+        assert_eq!(
+            envelope["request"]["contents"][2]["parts"][0]["functionResponse"]["response"],
+            json!({"output": "result A\n\n[user follow-up folded into tool result]"})
         );
     }
     fixture
@@ -1441,6 +1455,14 @@ async fn tool_schemas_match_official_projection_at_real_http_boundary() {
     expected["properties"]["mixedEnum"] = json!({"type":"STRING"});
     expected["properties"]["emptyEnumMember"] = json!({"type":"STRING"});
     expected["default"] = schema["default"].clone();
+    // CLI 1.5.20 convertMapToSchema 新增保留 title/example/nullable/minProperties/maxProperties/propertyOrdering，
+    // 同步对齐 1.5.11 基准语料对应字段（完整 21 字段矩阵另见 tool-schema-cli-1.5.20.json）。
+    expected["properties"]["simple"]["title"] = json!("Simple");
+    expected["properties"]["simple"]["example"] = json!("b");
+    expected["properties"]["meta"]["minProperties"] = json!("1");
+    expected["properties"]["meta"]["maxProperties"] = json!("3");
+    expected["properties"]["meta"]["propertyOrdering"] = json!(["type"]);
+    expected["properties"]["nullable"]["nullable"] = json!(true);
     // 补充真实 400 的结构组合；不把新边界伪装成既有官方抓包样本。
     for (name, input, projected) in [
         (
@@ -2161,7 +2183,7 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
         assert_eq!(headers["accept-encoding"], "gzip");
         assert_eq!(
             headers["user-agent"],
-            "antigravity/cli/1.5.19 (aidev_client; os_type=linux; arch=amd64; cl=1031513713; auth_method=consumer)"
+            "antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=amd64; cl=1033148117; auth_method=consumer)"
         );
         let body: Value = serde_json::from_slice(body).unwrap();
         assert_eq!(body["project"], "test-project");
@@ -2170,11 +2192,19 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
             body["request"]["generationConfig"]["maxOutputTokens"],
             65536
         );
-        assert_eq!(body["request"]["sessionId"], "-2713670015314466186");
         let request_id = body["requestId"].as_str().unwrap();
         let labels = &body["request"]["labels"];
         let cascade = labels["cascade_id"].as_str().unwrap();
         uuid::Uuid::parse_str(cascade).unwrap();
+        // 对齐 CLI 1.5.21：sessionId 由账号隔离后的 labels.cascade_id 经 FNV-1a64 派生。
+        let expected_session_id = (cascade
+            .as_bytes()
+            .iter()
+            .fold(0xcbf29ce484222325u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+            }) as i64)
+            .to_string();
+        assert_eq!(body["request"]["sessionId"], expected_session_id);
         let trajectory = labels["trajectory_id"].as_str().unwrap();
         uuid::Uuid::parse_str(trajectory).unwrap();
         assert_ne!(trajectory, cascade);
@@ -3051,9 +3081,9 @@ async fn multiturn_assistant_contents_and_thought_signatures_match_official_cli(
                 {"functionCall": {"id": "call_1", "name": "lookup", "args": {"key": "A"}}, "thoughtSignature": "SIG_DIRECT_FC"},
                 {"functionCall": {"id": "call_2", "name": "lookup", "args": {"key": "B"}}}
             ]},
-            {"role": "user", "parts": [
-                {"functionResponse": {"id": "call_1", "name": "lookup", "response": {"result": "res A"}}},
-                {"functionResponse": {"id": "call_2", "name": "lookup", "response": {"result": "res B"}}}
+            {"role": "model", "parts": [
+                {"functionResponse": {"id": "call_1", "name": "lookup", "response": {"output": "res A"}}},
+                {"functionResponse": {"id": "call_2", "name": "lookup", "response": {"output": "res B"}}}
             ]}
         ])
     );
@@ -3072,5 +3102,931 @@ async fn multiturn_assistant_contents_and_thought_signatures_match_official_cli(
     assert!(dispatch[2].parse::<i64>().unwrap() > 0);
     assert_eq!(dispatch[3], trajectory);
     assert_eq!(dispatch[4], "9");
+    server.abort();
+}
+
+struct DualStackServices {
+    root: String,
+    client: reqwest::Client,
+    state: Mutex<Option<Vec<u8>>>,
+    conversation: Arc<FixtureCell>,
+    provider_state: Mutex<BTreeMap<String, Arc<FixtureCell>>>,
+    deltas: Mutex<Vec<AiStreamDelta>>,
+    hosts_seen: Mutex<Vec<(String, String, String)>>,
+}
+
+#[async_trait]
+impl HostServices for DualStackServices {
+    fn validate_net_option(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> Result<(), stravia_vendor_sdk::net::OptionError> {
+        stravia_vendor_sdk::net::validate_host_option(key, value)
+    }
+    fn http_start(
+        &self,
+        request: stravia_vendor_sdk::net::Request,
+        _options: stravia_vendor_sdk::net::Options,
+    ) -> Result<Arc<dyn HostHttpResponse>, HostFailure> {
+        let url = url::Url::parse(&request.url).unwrap();
+        let host = url.host_str().unwrap_or_default().to_owned();
+        assert!(matches!(
+            host.as_str(),
+            "daily-cloudcode-pa.googleapis.com"
+                | "cloudcode-pa.googleapis.com"
+                | "aicode.googleapis.com"
+                | "oauth2.googleapis.com"
+        ));
+        self.hosts_seen
+            .lock()
+            .push((request.method.clone(), host.clone(), url.path().to_owned()));
+        let mut local = format!("{}{}", self.root, url.path());
+        if let Some(query) = url.query() {
+            local.push('?');
+            local.push_str(query);
+        }
+        let mut builder = self
+            .client
+            .request(
+                reqwest::Method::from_bytes(request.method.as_bytes()).unwrap(),
+                local,
+            )
+            .header("x-captured-host", &host)
+            .body(request.body);
+        for field in request.headers.into_vec() {
+            if field.bytes.is_empty()
+                && (field.name.eq_ignore_ascii_case("host")
+                    || field.name.eq_ignore_ascii_case("content-length"))
+            {
+                continue;
+            }
+            builder = builder.header(
+                field.name,
+                reqwest::header::HeaderValue::from_bytes(&field.bytes).unwrap(),
+            );
+        }
+        Ok(Arc::new(HttpResponse {
+            client: self.client.clone(),
+            request: Mutex::new(Some(builder.build().map_err(failure)?)),
+            response: tokio::sync::OnceCell::new(),
+        }))
+    }
+    async fn ws_connect(
+        &self,
+        _: stravia_vendor_sdk::net::ConnectRequest,
+        _: stravia_vendor_sdk::net::Options,
+    ) -> Result<Arc<dyn HostWebSocket>, HostFailure> {
+        Err(HostFailure::new(
+            ErrorKind::Unsupported,
+            "HTTP-only fixture",
+        ))
+    }
+    async fn read_private_state(&self) -> Result<Option<Vec<u8>>, HostFailure> {
+        Ok(self.state.lock().clone())
+    }
+    async fn write_private_state(&self, bytes: Vec<u8>) -> Result<(), HostFailure> {
+        *self.state.lock() = Some(bytes);
+        Ok(())
+    }
+    async fn open_state(
+        &self,
+        scope: StateScope,
+        key: String,
+    ) -> Result<Arc<dyn HostStateCell>, StateError> {
+        match scope {
+            StateScope::Conversation => Ok(self.conversation.clone()),
+            StateScope::Provider => {
+                let mut map = self.provider_state.lock();
+                let cell = map
+                    .entry(key)
+                    .or_insert_with(|| {
+                        Arc::new(FixtureCell(Mutex::new(StateSnapshot {
+                            revision: 0,
+                            payload: None,
+                        })))
+                    })
+                    .clone();
+                Ok(cell)
+            }
+        }
+    }
+    async fn emit_event(&self, event: RuntimeEvent) -> Result<(), HostFailure> {
+        if let RuntimeEvent::Delta(delta) = event {
+            self.deltas.lock().push(delta);
+        }
+        Ok(())
+    }
+    fn log(&self, _: LogLevel, _: &str) {}
+    fn generation_is_current(&self, _: u64) -> bool {
+        true
+    }
+}
+
+async fn run_dual(
+    runtime: &VendorRuntime,
+    plugin: &LoadedPlugin,
+    services: &Arc<DualStackServices>,
+    mut input: OperationInput,
+) -> Result<OperationOutput, stravia_vendor_runtime::RuntimeError> {
+    if let OperationInput::Infer { provider, .. } = &mut input
+        && !provider.operation_metadata.contains_key("model_turn_id")
+    {
+        for key in [
+            "model_turn_id",
+            "logical_turn_id",
+            "client_conversation_id",
+            "context_window_id",
+        ] {
+            provider
+                .operation_metadata
+                .entry(key.into())
+                .or_insert_with(|| json!(uuid::Uuid::new_v4().to_string()));
+        }
+        provider
+            .operation_metadata
+            .entry("context_window_index".into())
+            .or_insert_with(|| json!(0));
+        provider
+            .operation_metadata
+            .entry("user_prompt_index".into())
+            .or_insert_with(|| json!(1));
+        provider
+            .operation_metadata
+            .entry("model_turn_index".into())
+            .or_insert_with(|| json!(0));
+        provider
+            .operation_metadata
+            .entry("model_turn_mixed_providers".into())
+            .or_insert_with(|| json!(false));
+    }
+    let (operation, encoded) = input
+        .encode_for_host()
+        .map_err(|_| stravia_vendor_runtime::RuntimeError::InvalidOutput)?;
+    drop(input);
+    runtime
+        .execute(
+            plugin,
+            "oauth",
+            operation,
+            encoded,
+            OperationScope::new(
+                Arc::clone(services) as Arc<dyn HostServices>,
+                CancellationToken::new(),
+                Deadline::from_now(Duration::from_secs(60)),
+                0,
+            ),
+        )
+        .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
+async fn load_code_assist_gcp_tos_switches_ccpa_endpoint_to_prod_and_connection_check_is_read_only()
+{
+    let requests = Arc::new(Mutex::new(Vec::<(String, String, Vec<u8>)>::new()));
+    let captured = Arc::clone(&requests);
+    let app = Router::new().fallback(move |OriginalUri(uri): OriginalUri, headers: HeaderMap, body: Bytes| {
+        let captured = Arc::clone(&captured);
+        async move {
+            let host = headers
+                .get("x-captured-host")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            captured
+                .lock()
+                .push((host, uri.path().to_owned(), body.to_vec()));
+            match uri.path() {
+                "/v1internal:retrieveUserQuotaSummary" => axum::Json(json!({
+                    "buckets": [{"bucketId": "b1", "window": "5h", "remainingFraction": 0.75}]
+                }))
+                .into_response(),
+                "/v1internal:loadCodeAssist" => axum::Json(json!({
+                    "cloudaicompanionProject": "test-project",
+                    "paidTier": {"id": "g1-ultra-tier", "name": "Google AI Ultra", "usesGcpTos": true}
+                }))
+                .into_response(),
+                "/v1internal:fetchAvailableModels" => axum::Json(json!({
+                    "agentModelSorts": [{"groups": [{"modelIds": ["gemini-3.8-flash-medium"]}]}],
+                    "models": {"gemini-3.8-flash-medium": {"displayName": "Gemini 3.8 Flash (Medium)"}}
+                }))
+                .into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let services = Arc::new(DualStackServices {
+        root: format!("http://{}", listener.local_addr().unwrap()),
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        state: Mutex::new(None),
+        conversation: Arc::new(FixtureCell(Mutex::new(StateSnapshot {
+            revision: 0,
+            payload: None,
+        }))),
+        provider_state: Mutex::new(BTreeMap::new()),
+        deltas: Mutex::new(Vec::new()),
+        hosts_seen: Mutex::new(Vec::new()),
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (runtime, plugin) = load_plugin().await;
+    let desc = &plugin.descriptor().providers[0];
+    let extra_hosts: Vec<&str> = desc
+        .network
+        .extra_origins
+        .iter()
+        .filter_map(|o| match &o.host {
+            stravia_vendor_sdk::OriginHost::Exact(h) => Some(h.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(extra_hosts.contains(&"oauth2.googleapis.com"));
+    assert!(extra_hosts.contains(&"cloudcode-pa.googleapis.com"));
+    assert!(extra_hosts.contains(&"aicode.googleapis.com"));
+    assert!(
+        !desc
+            .config_fields
+            .iter()
+            .any(|field| field.key == "api_backend"),
+        "api_backend should stay hidden from descriptor config_fields"
+    );
+
+    let mut provider = provider();
+    provider.credentials = BTreeMap::from([
+        ("access_token".into(), json!("test-token")),
+        ("project_id".into(), json!("test-project")),
+    ]);
+    // 1. Initial allowance hits daily, receives usesGcpTos=true from loadCodeAssist.
+    let _ = run_dual(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Allowance {
+            provider: provider.clone(),
+            request: AllowanceRequest {
+                model: None,
+                reset: None,
+            },
+        },
+    )
+    .await
+    .unwrap();
+
+    // 2. Subsequent ConnectionCheck MUST hit cloudcode-pa.googleapis.com and remain read-only.
+    let _ = run_dual(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::ConnectionCheck {
+            provider: provider.clone(),
+            request: stravia_vendor_sdk::ConnectionCheckRequest {},
+        },
+    )
+    .await
+    .unwrap();
+
+    let log = requests.lock();
+    assert_eq!(log[0].0, "daily-cloudcode-pa.googleapis.com");
+    assert_eq!(log[0].1, "/v1internal:retrieveUserQuotaSummary");
+    assert_eq!(log[1].0, "daily-cloudcode-pa.googleapis.com");
+    assert_eq!(log[1].1, "/v1internal:loadCodeAssist");
+    assert_eq!(log[2].0, "cloudcode-pa.googleapis.com");
+    assert_eq!(log[2].1, "/v1internal:fetchAvailableModels");
+    assert_eq!(log.len(), 3, "ConnectionCheck must not call loadCodeAssist");
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
+async fn aicode_phase_b_dual_stack_inference_control_plane_tier_retry_and_scope_fallback() {
+    #[derive(Default)]
+    struct AicodeMock {
+        calls: Mutex<Vec<(String, String, String, Value)>>,
+        tier_reject_once: AtomicBool,
+        scope_reject_aicode: AtomicBool,
+    }
+    let state = Arc::new(AicodeMock::default());
+    state.tier_reject_once.store(true, Ordering::Relaxed);
+    let mock = Arc::clone(&state);
+    let app = Router::new().fallback(
+        move |OriginalUri(uri): OriginalUri,
+              method: axum::http::Method,
+              headers: HeaderMap,
+              body: Bytes| {
+            let mock = Arc::clone(&mock);
+            async move {
+                let host = headers
+                    .get("x-captured-host")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                let body_json = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+                mock.calls.lock().push((
+                    method.to_string(),
+                    host.clone(),
+                    uri.path().to_owned(),
+                    body_json.clone(),
+                ));
+                match (host.as_str(), uri.path()) {
+                    ("aicode.googleapis.com", "/v1alpha:fetchConfig") => {
+                        assert_eq!(method, axum::http::Method::GET);
+                        assert!(!headers.contains_key("content-type"));
+                        axum::Json(json!({
+                            "experimentConfig": {
+                                "experimentFlags": [
+                                    {"name": "enable-inference-traffic-migration", "boolValue": true}
+                                ]
+                            },
+                            "availableExperiences": [
+                                {
+                                    "name": "gemini-3.8-flash-medium",
+                                    "model": {
+                                        "modelId": "gemini-3.8-flash",
+                                        "displayName": "Gemini 3.8 Flash (Medium)",
+                                        "inputTokenLimit": 1048576,
+                                        "outputTokenLimit": 65536,
+                                        "generationConfig": {"thinkingConfig": {"thinkingLevel": "MEDIUM"}}
+                                    }
+                                }
+                            ],
+                            "agySurfaceConfig": {
+                                "agentExperiences": {
+                                    "experienceNames": ["gemini-3.8-flash-medium"],
+                                    "defaultExperienceName": "gemini-3.8-flash-medium"
+                                }
+                            }
+                        }))
+                        .into_response()
+                    }
+                    ("aicode.googleapis.com", "/v1alpha:fetchLicenses") => axum::Json(json!({
+                        "licenses": [{"userTier": "g1-pro-tier", "tierDisplayName": "Google AI Pro"}]
+                    }))
+                    .into_response(),
+                    ("aicode.googleapis.com", "/v1alpha:fetchQuotaStatus") => axum::Json(json!({
+                        "quotaSummary": {
+                            "buckets": [{"bucketId": "ai-b1", "refreshWindowLabel": "5h", "remainingFraction": 0.6}]
+                        }
+                    }))
+                    .into_response(),
+                    ("aicode.googleapis.com", "/v1alpha:streamGenerateContent") => {
+                        if mock.scope_reject_aicode.load(Ordering::Relaxed) {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                axum::Json(json!({
+                                    "error": {
+                                        "code": 403,
+                                        "message": "Request had insufficient authentication scopes.",
+                                        "details": [{
+                                            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                            "reason": "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
+                                        }]
+                                    }
+                                })),
+                            )
+                                .into_response();
+                        }
+                        if mock.tier_reject_once.swap(false, Ordering::Relaxed) {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                axum::Json(json!({
+                                    "error": {
+                                        "code": 403,
+                                        "message": "User tier not entitled",
+                                        "details": [{
+                                            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                            "reason": "USER_TIER_NOT_ENTITLED",
+                                            "metadata": {"resolved_tier": "g1-ultra-tier"}
+                                        }]
+                                    }
+                                })),
+                            )
+                                .into_response();
+                        }
+                        assert_eq!(body_json["aicode"]["experience"], "gemini-3.8-flash-medium");
+                        assert_eq!(body_json["entitlement"]["userTier"], "g1-ultra-tier");
+                        assert!(body_json.get("project").is_none());
+                        assert!(body_json.get("request").is_none());
+                        let sse = "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"aicode ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":2,\"totalTokenCount\":6}}\n\n";
+                        ([("content-type", "text/event-stream")], sse).into_response()
+                    }
+                    ("daily-cloudcode-pa.googleapis.com", "/v1internal:streamGenerateContent") => {
+                        let sse = "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ccpa fallback ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":3,\"totalTokenCount\":7}}}\n\n";
+                        ([("content-type", "text/event-stream")], sse).into_response()
+                    }
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let services = Arc::new(DualStackServices {
+        root: format!("http://{}", listener.local_addr().unwrap()),
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        state: Mutex::new(None),
+        conversation: Arc::new(FixtureCell(Mutex::new(StateSnapshot {
+            revision: 0,
+            payload: None,
+        }))),
+        provider_state: Mutex::new(BTreeMap::new()),
+        deltas: Mutex::new(Vec::new()),
+        hosts_seen: Mutex::new(Vec::new()),
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (runtime, plugin) = load_plugin().await;
+
+    // 1. Explicit api_backend = "aicode": Discover + Allowance + Infer (with USER_TIER_NOT_ENTITLED auto-retry).
+    let mut aicode_provider = provider();
+    aicode_provider
+        .options
+        .insert("api_backend".into(), json!("aicode"));
+    aicode_provider.credentials = BTreeMap::from([("access_token".into(), json!("test-token"))]);
+    aicode_provider.model = Some("gemini-3.8-flash-medium".into());
+
+    let OperationOutput::Discover(catalog) = run_dual(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Discover {
+            provider: aicode_provider.clone(),
+            request: DiscoverRequest { cursor: None },
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("discover")
+    };
+    assert_eq!(catalog.models.len(), 1);
+    assert_eq!(catalog.models[0].id, "gemini-3.8-flash");
+
+    let OperationOutput::Allowance(allowance) = run_dual(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Allowance {
+            provider: aicode_provider.clone(),
+            request: AllowanceRequest {
+                model: None,
+                reset: None,
+            },
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("allowance")
+    };
+    assert_eq!(allowance.plan_label.as_deref(), Some("Google AI Pro"));
+    assert_eq!(allowance.allowances.len(), 1);
+    assert_eq!(allowance.allowances[0].window_seconds, Some(5 * 3600));
+
+    let endpoint = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+    let req = ProtocolTransform::global()
+        .bind(endpoint, endpoint)
+        .unwrap()
+        .decode_request(json!({"contents":[{"role":"user","parts":[{"text":"ping"}]}]}))
+        .unwrap();
+    let OperationOutput::Infer(output) = run_dual(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Infer {
+            provider: aicode_provider.clone(),
+            request: req.clone(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("infer")
+    };
+    assert_eq!(output.output_text(), "aicode ok");
+
+    // 2. api_backend = "auto" (with cached migration_enabled=true): 403 INSUFFICIENT_SCOPE falls back to CCPA.
+    state.scope_reject_aicode.store(true, Ordering::Relaxed);
+    let mut auto_provider = provider();
+    auto_provider
+        .options
+        .insert("api_backend".into(), json!("auto"));
+    auto_provider.credentials = BTreeMap::from([
+        ("access_token".into(), json!("test-token")),
+        ("project_id".into(), json!("test-project")),
+    ]);
+    auto_provider.model = Some("gemini-3.8-flash-medium".into());
+    *services.conversation.0.lock() = StateSnapshot {
+        revision: 0,
+        payload: None,
+    };
+    let OperationOutput::Infer(fallback_output) = run_dual(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Infer {
+            provider: auto_provider,
+            request: req,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("fallback infer")
+    };
+    assert_eq!(fallback_output.output_text(), "ccpa fallback ok");
+
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
+async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account_session_isolation()
+{
+    use stravia_runtime_contract::protocol::ir::request::{
+        AiItem, AiRequest, ContentBlock, MessageContent, Role, ToolCall,
+    };
+    use stravia_runtime_contract::thinking::ThinkingLevel;
+
+    let fixture = Arc::new(Fixture::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .fallback(upstream)
+        .with_state(Arc::clone(&fixture));
+    let services = Arc::new(Services {
+        root: root.clone(),
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        state: Mutex::new(None),
+        conversation: Arc::new(FixtureCell(Mutex::new(StateSnapshot {
+            revision: 0,
+            payload: None,
+        }))),
+        fail_conversation: AtomicBool::new(false),
+        deltas: Mutex::new(Vec::new()),
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (runtime, plugin) = load_plugin().await;
+
+    let shared_conv = uuid::Uuid::new_v4().to_string();
+    let shared_window = uuid::Uuid::new_v4().to_string();
+    let make_provider = |model: &str, turn_idx: u64, antigravity_ext: Option<Value>| {
+        let mut p = provider();
+        p.model = Some(model.into());
+        p.credentials = BTreeMap::from([
+            ("access_token".into(), json!("test-token")),
+            ("project_id".into(), json!("test-project")),
+        ]);
+        p.options
+            .insert("system_prompt_prefix".into(), json!(false));
+        p.operation_metadata
+            .insert("client_conversation_id".into(), json!(shared_conv));
+        p.operation_metadata
+            .insert("context_window_id".into(), json!(shared_window));
+        p.operation_metadata.insert(
+            "logical_turn_id".into(),
+            json!(format!("logical-turn-{turn_idx}")),
+        );
+        p.operation_metadata
+            .insert("model_turn_id".into(), json!(format!("turn-{turn_idx}")));
+        p.operation_metadata
+            .insert("model_turn_index".into(), json!(turn_idx));
+        p.operation_metadata
+            .insert("model_turn_mixed_providers".into(), json!(false));
+        if let Some(ext) = antigravity_ext {
+            p.model_metadata = Some(stravia_vendor_sdk::ModelMetadata {
+                extensions: BTreeMap::from([("antigravity".into(), ext)]),
+                ..Default::default()
+            });
+        }
+        p
+    };
+
+    let tool_history_items = || {
+        vec![
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text("Inspect files".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            AiItem {
+                role: Role::Assistant,
+                content: MessageContent::Blocks(vec![
+                    ContentBlock::Thinking {
+                        thinking: "unsigned claude reasoning".into(),
+                        signature: None,
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call_ok".into(),
+                        name: "lookup".into(),
+                        input: json!({"path": "a.rs"}),
+                        cache_control: None,
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call_err".into(),
+                        name: "lookup".into(),
+                        input: json!({"path": "missing.rs"}),
+                        cache_control: None,
+                    },
+                ]),
+                tool_calls: Some(vec![
+                    ToolCall {
+                        id: "call_ok".into(),
+                        name: "lookup".into(),
+                        arguments: r#"{"path":"a.rs"}"#.into(),
+                    },
+                    ToolCall {
+                        id: "call_err".into(),
+                        name: "lookup".into(),
+                        arguments: r#"{"path":"missing.rs"}"#.into(),
+                    },
+                ]),
+                tool_call_id: None,
+                meta: None,
+            },
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Blocks(vec![
+                    ContentBlock::ToolResult {
+                        tool_use_id: "call_ok".into(),
+                        content: json!("file contents"),
+                        content_kind: None,
+                        is_error: Some(false),
+                        cache_control: None,
+                    },
+                    ContentBlock::ToolResult {
+                        tool_use_id: "call_err".into(),
+                        content: json!("not found"),
+                        content_kind: None,
+                        is_error: Some(true),
+                        cache_control: None,
+                    },
+                ]),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            AiItem {
+                role: Role::Assistant,
+                content: MessageContent::Text("Summarized.".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text("Continue with another model.".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+        ]
+    };
+
+    // 1. Legacy Claude (explicit High level): converts to thinkingBudget, keeps functionResponse role="user",
+    //    rewrites output/error keys, strips unsigned thought, and NEVER injects Gemini sentinel.
+    let legacy_claude_provider = make_provider(
+        "claude-opus-4-6-thinking",
+        0,
+        Some(json!({
+            "default": "claude-opus-4-6-thinking",
+            "variants": [{
+                "id": "claude-opus-4-6-thinking",
+                "metadata": {
+                    "apiProvider": 26,
+                    "modelProvider": 3,
+                    "supportsThinking": true,
+                    "thinkingBudget": 10240,
+                    "minThinkingBudget": 1024,
+                    "maxOutputTokens": 64000
+                }
+            }]
+        })),
+    );
+    let mut claude_req = AiRequest::new("claude-opus-4-6-thinking", tool_history_items());
+    claude_req.reasoning.level = Some(ThinkingLevel::High);
+    let OperationOutput::Infer(_) = run(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Infer {
+            provider: legacy_claude_provider,
+            request: claude_req,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("claude infer")
+    };
+    let claude_envelope: Value = {
+        let received = fixture.received.lock();
+        serde_json::from_slice(&received.last().unwrap().2).unwrap()
+    };
+    assert_eq!(
+        claude_envelope["request"]["generationConfig"]["thinkingConfig"],
+        json!({"includeThoughts": true, "thinkingBudget": 16384})
+    );
+    // Unsigned thought stripped; NO sentinel on Claude functionCall; role stays "user"; output/error keys aligned.
+    assert_eq!(
+        claude_envelope["request"]["contents"][1]["parts"],
+        json!([
+            {"functionCall": {"id": "call_ok", "name": "lookup", "args": {"path": "a.rs"}}},
+            {"functionCall": {"id": "call_err", "name": "lookup", "args": {"path": "missing.rs"}}}
+        ])
+    );
+    assert_eq!(claude_envelope["request"]["contents"][2]["role"], "user");
+    assert_eq!(
+        claude_envelope["request"]["contents"][2]["parts"],
+        json!([
+            {"functionResponse": {"id": "call_ok", "name": "lookup", "response": {"output": "file contents"}}},
+            {"functionResponse": {"id": "call_err", "name": "lookup", "response": {"error": "not found"}}}
+        ])
+    );
+    let claude_session_id = claude_envelope["request"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let claude_cascade_id = claude_envelope["request"]["labels"]["cascade_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Switch same account & conversation to Gemini 3.1 Pro:
+    //    - same sessionId & cascade_id
+    //    - sticky used_claude=true
+    //    - earlier-turn unsigned Claude FC receives base64 sentinel (only first parallel FC)
+    //    - functionResponse role rewritten to "model"
+    let gemini_provider = make_provider(
+        "gemini-3.1-pro",
+        1,
+        Some(json!({
+            "default": "gemini-3.1-pro-high",
+            "variants": [{
+                "id": "gemini-3.1-pro-high",
+                "effort": "high",
+                "metadata": {
+                    "apiProvider": 24,
+                    "modelProvider": 4,
+                    "supportsThinking": true,
+                    "thinkingLevel": 3,
+                    "maxOutputTokens": 65536
+                }
+            }]
+        })),
+    );
+    let gemini_req = AiRequest::new("gemini-3.1-pro", tool_history_items());
+    let OperationOutput::Infer(_) = run(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Infer {
+            provider: gemini_provider,
+            request: gemini_req,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("gemini infer")
+    };
+    let gemini_envelope: Value = {
+        let received = fixture.received.lock();
+        serde_json::from_slice(&received.last().unwrap().2).unwrap()
+    };
+    assert_eq!(gemini_envelope["request"]["sessionId"], claude_session_id);
+    assert_eq!(
+        gemini_envelope["request"]["labels"]["cascade_id"],
+        claude_cascade_id
+    );
+    assert_eq!(gemini_envelope["request"]["labels"]["used_claude"], "true");
+    assert_eq!(
+        gemini_envelope["request"]["contents"][1]["parts"],
+        json!([
+            {
+                "functionCall": {"id": "call_ok", "name": "lookup", "args": {"path": "a.rs"}},
+                "thoughtSignature": "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="
+            },
+            {"functionCall": {"id": "call_err", "name": "lookup", "args": {"path": "missing.rs"}}}
+        ])
+    );
+    assert_eq!(gemini_envelope["request"]["contents"][2]["role"], "model");
+
+    // 3. Claude Opus 5.5 variant (catalog declares thinkingLevel): explicit Max keeps thinkingLevel="MAX"
+    //    (does NOT downgrade to thinkingBudget!), keeps functionResponse role="user", keeps same sessionId.
+    let opus55_provider = make_provider(
+        "claude-opus-5-5",
+        2,
+        Some(json!({
+            "default": "claude-opus-5-5-high",
+            "variants": [{
+                "id": "claude-opus-5-5-high",
+                "effort": "high",
+                "metadata": {
+                    "apiProvider": 26,
+                    "modelProvider": 3,
+                    "supportsThinking": true,
+                    "thinkingLevel": 3,
+                    "maxOutputTokens": 64000
+                }
+            }]
+        })),
+    );
+    let mut opus55_req = AiRequest::new("claude-opus-5-5", tool_history_items());
+    opus55_req.reasoning.level = Some(ThinkingLevel::Max);
+    opus55_req.tool_choice = Some(stravia_protocol_contract::protocol::ir::ToolChoice::Required);
+    let OperationOutput::Infer(_) = run(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Infer {
+            provider: opus55_provider,
+            request: opus55_req,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("opus 5.5 infer")
+    };
+    let opus55_envelope: Value = {
+        let received = fixture.received.lock();
+        serde_json::from_slice(&received.last().unwrap().2).unwrap()
+    };
+    assert_eq!(
+        opus55_envelope["request"]["generationConfig"]["thinkingConfig"],
+        json!({"includeThoughts": true, "thinkingLevel": "MAX"})
+    );
+    assert!(opus55_envelope["request"].get("toolConfig").is_none());
+    assert_eq!(opus55_envelope["request"]["contents"][2]["role"], "user");
+    assert_eq!(opus55_envelope["request"]["sessionId"], claude_session_id);
+
+    // 4. Cross-account failover (fresh conversation cell for second provider/account, same client_conversation_id):
+    //    must generate a distinct cascade_id and sessionId from account A.
+    let failover_services = Arc::new(Services {
+        root,
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        state: Mutex::new(None),
+        conversation: Arc::new(FixtureCell(Mutex::new(StateSnapshot {
+            revision: 0,
+            payload: None,
+        }))),
+        fail_conversation: AtomicBool::new(false),
+        deltas: Mutex::new(Vec::new()),
+    });
+    let failover_provider = make_provider(
+        "gemini-3.1-pro",
+        0,
+        Some(json!({
+            "default": "gemini-3.1-pro-high",
+            "variants": [{
+                "id": "gemini-3.1-pro-high",
+                "metadata": {
+                    "apiProvider": 24,
+                    "modelProvider": 4,
+                    "supportsThinking": false
+                }
+            }]
+        })),
+    );
+    let mut failover_req = AiRequest::new(
+        "gemini-3.1-pro",
+        vec![AiItem {
+            role: Role::User,
+            content: MessageContent::Text("hello".to_owned().into()),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }],
+    );
+    failover_req.tool_choice = Some(stravia_protocol_contract::protocol::ir::ToolChoice::Auto);
+    let OperationOutput::Infer(_) = run(
+        runtime,
+        plugin,
+        &failover_services,
+        OperationInput::Infer {
+            provider: failover_provider,
+            request: failover_req,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("failover infer")
+    };
+    let failover_envelope: Value = {
+        let received = fixture.received.lock();
+        serde_json::from_slice(&received.last().unwrap().2).unwrap()
+    };
+    assert!(failover_envelope["request"].get("toolConfig").is_none());
+    assert_ne!(failover_envelope["request"]["sessionId"], claude_session_id);
+    assert_ne!(
+        failover_envelope["request"]["labels"]["cascade_id"],
+        claude_cascade_id
+    );
+    // Non-thinking model defaults to {"includeThoughts": false, "thinkingBudget": 0}.
+    assert_eq!(
+        failover_envelope["request"]["generationConfig"]["thinkingConfig"],
+        json!({"includeThoughts": false, "thinkingBudget": 0})
+    );
+
     server.abort();
 }

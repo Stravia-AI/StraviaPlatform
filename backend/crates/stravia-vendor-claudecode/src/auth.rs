@@ -18,12 +18,12 @@ use stravia_vendor_sdk::{
 use crate::request::{DEFAULT_CLIENT_VERSION, OAUTH_BETA, SDK_VERSION};
 use crate::{auth_error, invalid, unsupported};
 
-const AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
-const TOKEN_URL: &str = "https://api.anthropic.com/v1/oauth/token";
+const AUTHORIZE_URL: &str = "https://claude.com/cai/oauth/authorize";
+const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const BOOTSTRAP_URL: &str =
-    "https://api.anthropic.com/api/claude_cli/bootstrap?entrypoint=cli&model=claude-opus-4-8";
+    "https://api.anthropic.com/api/claude_cli/bootstrap?entrypoint=cli&model=claude-opus-5-5";
 const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-const SCOPE: &str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
+const SCOPE: &str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins user:privacy_consents:write";
 const MAX_TOKEN_BODY: usize = 512 * 1024;
 
 pub(crate) const ACCOUNT_UUID: &str = "account_uuid";
@@ -512,9 +512,9 @@ mod tests {
         let url = authorize_url("http://localhost:54545/callback", "challenge", "state-1");
         assert_eq!(
             url,
-            "https://claude.ai/oauth/authorize?client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e\
+            "https://claude.com/cai/oauth/authorize?client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e\
              &response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback\
-             &scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude_code+user%3Amcp_servers+user%3Afile_upload\
+             &scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude_code+user%3Amcp_servers+user%3Afile_upload+user%3Aplugins+user%3Aprivacy_consents%3Awrite\
              &code_challenge=challenge&code_challenge_method=S256&state=state-1&code=true"
         );
     }

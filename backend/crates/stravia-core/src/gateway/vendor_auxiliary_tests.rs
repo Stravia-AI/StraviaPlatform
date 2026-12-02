@@ -165,10 +165,14 @@ impl crate::plugin::network::transport::Resolver for LoopbackOnlyResolver {
                     | DEVIN_HOST
                     | "oauth2.googleapis.com"
                     | "daily-cloudcode-pa.googleapis.com"
+                    | "cloudcode-pa.googleapis.com"
+                    | "aicode.googleapis.com"
                     | "auth.openai.com"
                     | "chatgpt.com"
                     | "api.anthropic.com"
                     | "claude.ai"
+                    | "claude.com"
+                    | "platform.claude.com"
                     | "opencode.ai"
                     | "api.commandcode.ai"
                     | "auth.x.ai"
@@ -205,10 +209,14 @@ async fn local_tls_server(
             DEVIN_HOST,
             "oauth2.googleapis.com",
             "daily-cloudcode-pa.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "aicode.googleapis.com",
             "auth.openai.com",
             "chatgpt.com",
             "api.anthropic.com",
             "claude.ai",
+            "claude.com",
+            "platform.claude.com",
             "auth.x.ai",
             "localhost",
         ]
@@ -3240,7 +3248,7 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
             .map(String::as_str)
             .unwrap_or("");
         match (host, request.path.as_str()) {
-            ("api.anthropic.com", "/v1/oauth/token") => {
+            ("platform.claude.com", "/v1/oauth/token") => {
                 let body: Value = serde_json::from_slice(&request.body).expect("claude token JSON");
                 assert_eq!(body["grant_type"], "refresh_token");
                 assert_eq!(body["refresh_token"], "rt-claude");

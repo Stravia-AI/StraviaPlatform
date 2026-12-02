@@ -18,7 +18,7 @@ use crate::thinking::{self, ModelProfile};
 use crate::xxhash::Xxh64;
 
 /// 未配置覆盖值时上报的 Claude Code CLI 正式发行版本。
-pub(crate) const DEFAULT_CLIENT_VERSION: &str = "2.1.323";
+pub(crate) const DEFAULT_CLIENT_VERSION: &str = "2.1.334";
 /// 与该 Claude Code 发布包内的 `@anthropic-ai/sdk` 身份保持一致。
 pub(crate) const SDK_VERSION: &str = "0.128.0";
 const RUNTIME_VERSION: &str = "v26.12.1";
@@ -70,6 +70,7 @@ const KEY_ORDER: &[&str] = &[
     "max_tokens",
     "thinking",
     "context_management",
+    "safeguards",
     "output_config",
     "thread",
     "diagnostics",
@@ -297,7 +298,7 @@ pub(crate) fn encode(
         ThreadMode::Off => context.previous_message_id.as_deref(),
         ThreadMode::Create => {
             entries.push(("thread", Slot::Owned(json!({ "type": "create" }))));
-            None
+            context.previous_message_id.as_deref()
         }
         ThreadMode::Continue {
             previous_message_id,
@@ -1308,7 +1309,7 @@ mod tests {
         assert_eq!(off["diagnostics"]["previous_message_id"], "msg_previous");
         assert!(!betas_of(&off_shaped).contains(&THREADS_BETA));
         assert_eq!(create["thread"], json!({"type": "create"}));
-        assert!(create["diagnostics"]["previous_message_id"].is_null());
+        assert_eq!(create["diagnostics"]["previous_message_id"], "msg_previous");
         assert_eq!(create["messages"], off["messages"]);
         assert_eq!(create["tools"], off["tools"]);
         assert_eq!(
