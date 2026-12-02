@@ -6,7 +6,9 @@ import {
   decodeAdmin,
   isResourceConflictError,
   isTauri,
+  isWorkerQuotaExceededError,
   ResourceConflictError,
+  WorkerQuotaExceededError,
 } from '#lib/auth.js'
 import type { ConnectClientApplyPlan } from '#lib/connect-client-apply.js'
 import type { ConnectClientApplyRequest } from '#lib/connect.js'
@@ -127,11 +129,32 @@ import type {
   MarketplaceInstallInput,
   MarketplaceProgress,
   ResourceBlocker,
-  WorkerSummaryView,
+  CreateWorkerRequest,
+  CreateWorkerResponse,
+  DrainWorkerRequest,
+  IssueEnrollmentTokenRequest,
+  IssuedEnrollmentTokenView,
+  PutHubCredentialRequest,
+  RotateWorkerCredentialResponse,
+  UpdateWorkerRequest,
+  WorkerDetailView,
+  WorkerDownloadSettings,
+  WorkerEnrollmentTokenView,
+  WorkerHubCredentialSummary,
+  WorkerHubCredentialsSummary,
   WorkerModelInventoryItem,
+  WorkerSummaryView,
+  WorkerTasksPage,
+  WorkerTasksQuery,
 } from '#lib/types.js'
 
-export { isResourceConflictError, isTauri, ResourceConflictError }
+export {
+  isResourceConflictError,
+  isTauri,
+  isWorkerQuotaExceededError,
+  ResourceConflictError,
+  WorkerQuotaExceededError,
+}
 export type { ResourceBlocker }
 
 export interface ArtifactS3Settings {
@@ -553,8 +576,42 @@ export const admin = {
   },
   workers: {
     list: () => request<WorkerSummaryView[]>('GET', '/workers'),
+    create: (input: CreateWorkerRequest) => request<CreateWorkerResponse>('POST', '/workers', input),
+    get: (id: string) => request<WorkerDetailView>('GET', `/workers/${encodeURIComponent(id)}`),
+    update: (id: string, input: UpdateWorkerRequest) =>
+      request<WorkerDetailView>('PUT', `/workers/${encodeURIComponent(id)}`, input),
+    delete: (id: string) => request<void>('DELETE', `/workers/${encodeURIComponent(id)}`),
+    drain: (id: string, input?: DrainWorkerRequest) =>
+      request<WorkerDetailView>('POST', `/workers/${encodeURIComponent(id)}/drain`, input),
+    activate: (id: string) => request<WorkerDetailView>('POST', `/workers/${encodeURIComponent(id)}/activate`),
+    disable: (id: string) => request<WorkerDetailView>('POST', `/workers/${encodeURIComponent(id)}/disable`),
+    revoke: (id: string) => request<WorkerDetailView>('POST', `/workers/${encodeURIComponent(id)}/revoke`),
+    enrollmentTokens: {
+      list: (id: string) =>
+        request<WorkerEnrollmentTokenView[]>('GET', `/workers/${encodeURIComponent(id)}/enrollment-tokens`),
+      create: (id: string, input?: IssueEnrollmentTokenRequest) =>
+        request<IssuedEnrollmentTokenView>('POST', `/workers/${encodeURIComponent(id)}/enrollment-tokens`, input),
+      revoke: (id: string, tokenId: string) =>
+        request<void>('DELETE', `/workers/${encodeURIComponent(id)}/enrollment-tokens/${encodeURIComponent(tokenId)}`),
+    },
+    rotateCredentials: (id: string) =>
+      request<RotateWorkerCredentialResponse>('POST', `/workers/${encodeURIComponent(id)}/credentials/rotate`),
+    downloadSettings: {
+      get: () => request<WorkerDownloadSettings>('GET', '/workers/download-settings'),
+      update: (settings: WorkerDownloadSettings) =>
+        request<WorkerDownloadSettings>('PUT', '/workers/download-settings', settings),
+    },
+    hubCredentials: {
+      get: () => request<WorkerHubCredentialsSummary>('GET', '/workers/hub-credentials'),
+      put: (input: PutHubCredentialRequest) =>
+        request<WorkerHubCredentialSummary>('PUT', '/workers/hub-credentials', input),
+      delete: (hub: 'huggingface' | 'modelscope') =>
+        request<void>('DELETE', `/workers/hub-credentials/${encodeURIComponent(hub)}`),
+    },
     listModels: (workerId: string) =>
       request<WorkerModelInventoryItem[]>('GET', `/workers/${encodeURIComponent(workerId)}/models`),
+    listTasks: (workerId: string, params: WorkerTasksQuery = {}) =>
+      request<WorkerTasksPage>('GET', `/workers/${encodeURIComponent(workerId)}/tasks${queryString(params)}`),
   },
   apiKeys: {
     list: () => request<ApiKey[]>('GET', '/api-keys'),

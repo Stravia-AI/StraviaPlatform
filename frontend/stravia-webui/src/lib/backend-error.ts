@@ -308,12 +308,25 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       const route_id = extractRouteId(payload.params)
       return route_id ? m.backend_error_route_context({ route_id, message }, options) : message
     }
-    case 'WORKER_NOT_FOUND': {
+    case 'WORKER_NOT_FOUND':
+    case 'worker_not_found': {
       const worker_id = extractString(payload.params, 'worker_id')
       return worker_id
         ? m.backend_error_worker_not_found({ worker_id }, options)
         : m.backend_error_worker_not_found_generic({}, options)
     }
+    case 'worker_offline':
+      return m.workers_error_offline({}, options)
+    case 'worker_in_reconnect_grace':
+      return m.workers_error_reconnecting({}, options)
+    case 'worker_not_active':
+      return m.workers_error_not_active({}, options)
+    case 'worker_revoked':
+      return m.workers_error_revoked({}, options)
+    case 'worker_quota_exceeded':
+      return m.workers_error_quota_exceeded({}, options)
+    case 'enrollment_token_not_found':
+      return m.workers_error_enrollment_token_not_found({}, options)
     case 'WORKER_MODEL_NOT_FOUND': {
       const worker_id = extractString(payload.params, 'worker_id')
       const engine_id = extractString(payload.params, 'worker_engine_id') || extractString(payload.params, 'engine_id')

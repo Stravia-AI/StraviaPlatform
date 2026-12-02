@@ -5,10 +5,11 @@ import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import { QueryClient, QueryClientProvider } from '@tanstack/svelte-query'
 import { ModeWatcher } from 'mode-watcher'
-import { onMount } from 'svelte'
-import type { Snippet } from 'svelte'
+import { onMount, untrack } from 'svelte'
+import type { Component, Snippet } from 'svelte'
 import '../app.css'
 import AppShell from '#lib/components/app-shell.svelte'
+import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
 import DesktopStartup from '#lib/components/desktop-startup.svelte'
 import ServerStartup from '#lib/components/server-startup.svelte'
 import { connectServerStartup, initialServerStartupState } from '#lib/server-startup.js'
@@ -71,9 +72,46 @@ afterNavigate(({ from, shallow, type }) => {
 })
 
 let authReady = $state(false)
+const extensions = ensureBuildExtensionsRegistered()
+const matchedPublicRoute = $derived(extensions.matchPublicRoute(page.url.pathname))
+const isPublicExtensionRoute = $derived(matchedPublicRoute !== null)
 const isPublicAuthRoute = $derived(page.url.pathname === '/login' || page.url.pathname === '/setup')
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let loadedPublicRoute = $state<{ id: string; component: Component<any> } | null>(null)
+let publicRouteError = $state<unknown>(null)
+
 $effect(() => {
-  if (authReady && !isPublicAuthRoute) void chat.start()
+  const current = matchedPublicRoute
+  if (!current) {
+    loadedPublicRoute = null
+    publicRouteError = null
+    return
+  }
+  const route = current.route
+  if (untrack(() => loadedPublicRoute?.id === route.id)) {
+    publicRouteError = null
+    return
+  }
+  let cancelled = false
+  loadedPublicRoute = null
+  publicRouteError = null
+  void route
+    .load()
+    .then((mod) => {
+      if (cancelled) return
+      loadedPublicRoute = { id: route.id, component: mod.default }
+    })
+    .catch((error: unknown) => {
+      if (cancelled) return
+      publicRouteError = error
+    })
+  return () => {
+    cancelled = true
+  }
+})
+
+$effect(() => {
+  if (authReady && !isPublicAuthRoute && !isPublicExtensionRoute) void chat.start()
 })
 $effect(() => {
   if (!browser || !authReady) return
@@ -90,7 +128,9 @@ let desktopStartup = $state.raw<DesktopStartupState>(initialDesktopStartupState)
 let serverStartup = $state.raw<ServerStartupState>(initialServerStartupState)
 let serverConnectionError = $state(false)
 let serverAuthenticationError = $state<'unavailable' | 'forbidden'>()
-const updatesReady = $derived(authReady && !isPublicAuthRoute && (!isTauri || desktopStartup.status === 'ready'))
+const updatesReady = $derived(
+  authReady && !isPublicAuthRoute && !isPublicExtensionRoute && (!isTauri || desktopStartup.status === 'ready'),
+)
 const serverSurfaceState = $derived<ServerStartupState>(
   serverStartup.status === 'ready' && !authReady
     ? {
@@ -167,6 +207,9 @@ onMount(() => {
   }
 
   const initializeAuth = async (desktop: boolean) => {
+    if (extensions.matchPublicRoute(window.location.pathname)) {
+      return false
+    }
     try {
       const state = await restoreAuthentication(await getAuthState())
       const path = window.location.pathname
@@ -245,6 +288,12 @@ onMount(() => {
     }
   }
 
+  if (extensions.matchPublicRoute(window.location.pathname)) {
+    return () => {
+      disposed = true
+    }
+  }
+
   if (isTauri) void initializeDesktop()
   else {
     disconnectServerStartup = connectServerStartup(
@@ -271,7 +320,27 @@ onMount(() => {
 
 <ModeWatcher defaultMode="system" modeStorageKey="stravia-theme" />
 
-{#if isTauri && (!authReady || desktopStartup.status !== 'ready')}
+{#if matchedPublicRoute}
+  <QueryClientProvider client={queryClient}>
+    <Tooltip.Provider>
+      <Toaster
+        toastOptions={{
+          class: 'pointer-events-none',
+          classes: { actionButton: 'pointer-events-auto', cancelButton: 'pointer-events-auto' },
+        }} />
+      {#if publicRouteError}
+        <div class="grid min-h-[100svh] place-items-center p-6">
+          <p class="text-sm text-destructive">
+            {publicRouteError instanceof Error ? publicRouteError.message : m.workers_detail_load_failed()}
+          </p>
+        </div>
+      {:else if loadedPublicRoute && loadedPublicRoute.id === matchedPublicRoute.route.id}
+        {@const PublicRouteComponent = loadedPublicRoute.component}
+        <PublicRouteComponent params={matchedPublicRoute.params} />
+      {/if}
+    </Tooltip.Provider>
+  </QueryClientProvider>
+{:else if isTauri && (!authReady || desktopStartup.status !== 'ready')}
   <DesktopStartup state={desktopSurfaceState} />
 {:else if !isTauri && (!authReady || serverStartup.status !== 'ready' || serverConnectionError)}
   <ServerStartup

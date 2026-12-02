@@ -1,5 +1,5 @@
 import * as m from '#lib/paraglide/messages.js'
-import type { ResourceBlocker } from '#lib/types/worker.js'
+import type { OnlineWorkerRef, ResourceBlocker } from '#lib/types/worker.js'
 
 export class ResourceConflictError extends Error {
   readonly status = 409 as const
@@ -17,6 +17,48 @@ export class ResourceConflictError extends Error {
 
 export function isResourceConflictError(error: unknown): error is ResourceConflictError {
   return error instanceof ResourceConflictError
+}
+
+export class WorkerQuotaExceededError extends Error {
+  readonly status = 409 as const
+  readonly code = 'worker_quota_exceeded' as const
+  readonly currentOnlineWorker: OnlineWorkerRef
+  readonly maxOnlineWorkers: number
+  readonly params?: Record<string, unknown>
+
+  constructor(
+    message: string,
+    currentOnlineWorker: OnlineWorkerRef,
+    maxOnlineWorkers: number,
+    params?: Record<string, unknown>,
+  ) {
+    super(message)
+    this.name = 'WorkerQuotaExceededError'
+    this.currentOnlineWorker = currentOnlineWorker
+    this.maxOnlineWorkers = maxOnlineWorkers
+    this.params = params
+  }
+}
+
+export function isWorkerQuotaExceededError(error: unknown): error is WorkerQuotaExceededError {
+  return error instanceof WorkerQuotaExceededError
+}
+
+export function parseWorkerQuotaParams(
+  params?: Record<string, unknown>,
+): { currentOnlineWorker: OnlineWorkerRef; maxOnlineWorkers: number } | null {
+  if (!params || typeof params !== 'object') return null
+  const rawWorker = params.current_online_worker
+  if (!rawWorker || typeof rawWorker !== 'object') return null
+  const workerObj = rawWorker as Record<string, unknown>
+  if (typeof workerObj.id !== 'string' || !workerObj.id.trim()) return null
+  const name = typeof workerObj.name === 'string' && workerObj.name.trim() ? workerObj.name : workerObj.id
+  const rawMax = params.max_online_workers
+  const maxOnlineWorkers = typeof rawMax === 'number' && Number.isFinite(rawMax) && rawMax > 0 ? Math.floor(rawMax) : 1
+  return {
+    currentOnlineWorker: { id: workerObj.id, name },
+    maxOnlineWorkers,
+  }
 }
 
 export function parseResourceBlockers(params?: Record<string, unknown>): ResourceBlocker[] {
@@ -125,6 +167,17 @@ export async function decodeAdmin<T>(response: Response): Promise<T> {
     const code = structured?.code ?? object?.code
     if (response.status === 409 && code === 'resource_in_use') {
       throw new ResourceConflictError(message, parseResourceBlockers(object?.params), object?.params)
+    }
+    if (response.status === 409 && code === 'worker_quota_exceeded') {
+      const parsedQuota = parseWorkerQuotaParams(object?.params)
+      if (parsedQuota) {
+        throw new WorkerQuotaExceededError(
+          message,
+          parsedQuota.currentOnlineWorker,
+          parsedQuota.maxOnlineWorkers,
+          object?.params,
+        )
+      }
     }
     const error = new Error(message) as Error & {
       code?: string
