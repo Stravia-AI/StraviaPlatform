@@ -312,9 +312,10 @@ ORDER BY request_count DESC, b.model_key"
         filter.validate()?;
         if let Some(scope) = filtered_scope(&filter) {
             let identities = filter_identities(&filter);
-            return Ok(sqlx::query_as::<_, crate::db::models::UpstreamModelBreakdownRow>(
-                sqlx::AssertSqlSafe(format!(
-                    "SELECT provider_id,
+            return Ok(
+                sqlx::query_as::<_, crate::db::models::UpstreamModelBreakdownRow>(
+                    sqlx::AssertSqlSafe(format!(
+                        "SELECT provider_id,
        model_key AS upstream_model,
        (COALESCE(SUM(request_count), 0))::BIGINT AS request_count
 FROM stats_model_breakdown_buckets
@@ -325,16 +326,18 @@ WHERE filter_scope = '{scope}'
   AND bucket_start < COALESCE($2::BIGINT, 9223372036854775807)
 GROUP BY provider_id, model_key
 ORDER BY request_count DESC, provider_id, model_key"
-                )),
-            )
-            .bind(window.start_at)
-            .bind(window.end_at)
-            .bind(identities)
-            .fetch_all(&self.pool)
-            .await?);
+                    )),
+                )
+                .bind(window.start_at)
+                .bind(window.end_at)
+                .bind(identities)
+                .fetch_all(&self.pool)
+                .await?,
+            );
         }
-        Ok(sqlx::query_as::<_, crate::db::models::UpstreamModelBreakdownRow>(
-            "SELECT provider_id,
+        Ok(
+            sqlx::query_as::<_, crate::db::models::UpstreamModelBreakdownRow>(
+                "SELECT provider_id,
        model_key AS upstream_model,
        (COALESCE(SUM(request_count), 0))::BIGINT AS request_count
 FROM stats_model_breakdown_buckets
@@ -344,11 +347,12 @@ WHERE filter_scope = 'provider'
   AND bucket_start < COALESCE($2::BIGINT, 9223372036854775807)
 GROUP BY provider_id, model_key
 ORDER BY request_count DESC, provider_id, model_key",
+            )
+            .bind(window.start_at)
+            .bind(window.end_at)
+            .fetch_all(&self.pool)
+            .await?,
         )
-        .bind(window.start_at)
-        .bind(window.end_at)
-        .fetch_all(&self.pool)
-        .await?)
     }
 
     async fn stats_by_provider(&self, window: StatsWindow) -> anyhow::Result<Vec<ProviderStats>> {
@@ -1776,7 +1780,13 @@ mod tests {
         assert_eq!(retained.total_input_tokens, Some(14));
         assert_eq!(retained.total_output_tokens, Some(50));
         assert_eq!(retained.avg_output_tps, Some(5.0));
-        assert_eq!(store.stats_by_model(selected, StatsFilter::All).await?.len(), 2);
+        assert_eq!(
+            store
+                .stats_by_model(selected, StatsFilter::All)
+                .await?
+                .len(),
+            2
+        );
         assert_eq!(store.stats_by_api_key(selected).await?.len(), 2);
         // Legacy/internal turns can legitimately have no API key attribution.
         insert_turn(

@@ -358,7 +358,7 @@ impl Operation<'_, '_> {
             &mut request,
             prepared.route.egress,
             execution_handle.protocol(),
-            &operation_cancellation,
+            operation_cancellation,
         )
         .await
         .map_err(|error| {

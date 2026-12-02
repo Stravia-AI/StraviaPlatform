@@ -4555,21 +4555,17 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_v67_to_v68_backfills_api_key_availability_and_model_breakdown_when_configured()
-    {
+     {
         let Some(url) = std::env::var("DB_URL")
             .ok()
             .or_else(|| std::env::var("DATABASE_URL").ok())
         else {
             return;
         };
-        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
-            &url,
-            "stats_0068",
-            67,
-            2,
-        )
-        .await
-        .unwrap();
+        let isolated =
+            crate::test_support::IsolatedPostgresSchema::connect_through(&url, "stats_0068", 67, 2)
+                .await
+                .unwrap();
         let result = tokio::spawn({
             let pool = isolated.pool.clone();
             async move {

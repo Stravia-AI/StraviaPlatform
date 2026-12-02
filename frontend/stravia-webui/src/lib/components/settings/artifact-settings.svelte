@@ -226,10 +226,7 @@ function compressionSpecSummary(settings: ImageCompressionSettings): string {
       targetMiB: bytesToMiB(settings.target_total_bytes),
     })
   }
-  return m.artifact_image_compression_summary_static({
-    maxEdge: settings.max_edge,
-    quality: settings.jpeg_quality,
-  })
+  return m.artifact_image_compression_summary_static({ maxEdge: settings.max_edge, quality: settings.jpeg_quality })
 }
 
 let compressionOpen = $state(false)
@@ -263,7 +260,10 @@ const compressionValidation = $derived.by(() => {
       : ''
   const targetError =
     compressionDraft.budget_watermark &&
-    (targetMiB === null || targetMiB < 1 || targetMiB > 128 || (validTriggerMiB !== null && targetMiB > validTriggerMiB))
+    (targetMiB === null ||
+      targetMiB < 1 ||
+      targetMiB > 128 ||
+      (validTriggerMiB !== null && targetMiB > validTriggerMiB))
       ? m.artifact_image_compression_error_target_budget()
       : ''
   const keepRecentTurnsError =
@@ -426,18 +426,14 @@ async function saveImageCompression(): Promise<void> {
       layout="inline"
       title={m.artifact_image_compression()}
       labelFor="artifact-image-compression"
-      description={needsAddress
-        ? m.artifact_save_address_first_compression()
-        : m.artifact_image_compression_help()}>
+      description={needsAddress ? m.artifact_save_address_first_compression() : m.artifact_image_compression_help()}>
       {#if busyKey === 'image_compression'}<Spinner aria-label={m.settings_saving()} />{/if}
       <Switch
         id="artifact-image-compression"
         bind:checked={
           () => artifact.image_compression.enabled,
           (enabled: boolean) =>
-            void saveImmediately('image_compression', {
-              image_compression: { ...artifact.image_compression, enabled },
-            })
+            void saveImmediately('image_compression', { image_compression: { ...artifact.image_compression, enabled } })
         }
         disabled={busyKey === 'image_compression' || needsAddress} />
     </SettingRow>

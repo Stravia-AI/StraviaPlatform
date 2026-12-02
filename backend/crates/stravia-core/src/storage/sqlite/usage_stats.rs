@@ -317,9 +317,10 @@ ORDER BY request_count DESC, b.model_key"
         filter.validate()?;
         if let Some(scope) = filtered_scope(&filter) {
             let identities = filter_identities_json(&filter)?.expect("filtered scope has ids");
-            return Ok(sqlx::query_as::<_, crate::db::models::UpstreamModelBreakdownRow>(
-                sqlx::AssertSqlSafe(format!(
-                    "SELECT provider_id,
+            return Ok(
+                sqlx::query_as::<_, crate::db::models::UpstreamModelBreakdownRow>(
+                    sqlx::AssertSqlSafe(format!(
+                        "SELECT provider_id,
        model_key AS upstream_model,
        COALESCE(SUM(request_count), 0) AS request_count
 FROM stats_model_breakdown_buckets
@@ -330,16 +331,18 @@ WHERE filter_scope = '{scope}'
   AND bucket_start < COALESCE(?2, 9223372036854775807)
 GROUP BY provider_id, model_key
 ORDER BY request_count DESC, provider_id, model_key"
-                )),
-            )
-            .bind(window.start_at)
-            .bind(window.end_at)
-            .bind(identities)
-            .fetch_all(&self.pool)
-            .await?);
+                    )),
+                )
+                .bind(window.start_at)
+                .bind(window.end_at)
+                .bind(identities)
+                .fetch_all(&self.pool)
+                .await?,
+            );
         }
-        Ok(sqlx::query_as::<_, crate::db::models::UpstreamModelBreakdownRow>(
-            "SELECT provider_id,
+        Ok(
+            sqlx::query_as::<_, crate::db::models::UpstreamModelBreakdownRow>(
+                "SELECT provider_id,
        model_key AS upstream_model,
        COALESCE(SUM(request_count), 0) AS request_count
 FROM stats_model_breakdown_buckets
@@ -349,11 +352,12 @@ WHERE filter_scope = 'provider'
   AND bucket_start < COALESCE(?2, 9223372036854775807)
 GROUP BY provider_id, model_key
 ORDER BY request_count DESC, provider_id, model_key",
+            )
+            .bind(window.start_at)
+            .bind(window.end_at)
+            .fetch_all(&self.pool)
+            .await?,
         )
-        .bind(window.start_at)
-        .bind(window.end_at)
-        .fetch_all(&self.pool)
-        .await?)
     }
 
     async fn stats_by_provider(&self, window: StatsWindow) -> anyhow::Result<Vec<ProviderStats>> {
@@ -2148,7 +2152,13 @@ mod tests {
         assert_eq!(retained.total_input_tokens, Some(14));
         assert_eq!(retained.total_output_tokens, Some(50));
         assert_eq!(retained.avg_output_tps, Some(5.0));
-        assert_eq!(store.stats_by_model(selected, StatsFilter::All).await?.len(), 2);
+        assert_eq!(
+            store
+                .stats_by_model(selected, StatsFilter::All)
+                .await?
+                .len(),
+            2
+        );
         assert_eq!(store.stats_by_api_key(selected).await?.len(), 2);
         // Legacy/internal turns can legitimately have no API key attribution.
         insert_turn(
@@ -2462,8 +2472,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn model_breakdown_and_api_key_availability_survive_detail_cleanup()
-    -> anyhow::Result<()> {
+    async fn model_breakdown_and_api_key_availability_survive_detail_cleanup() -> anyhow::Result<()>
+    {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let now = chrono::Utc::now().timestamp_millis() - 10_000;
         let bucket = (now / 900_000) * 900_000;
@@ -2574,10 +2584,7 @@ mod tests {
         let all_upstream = store
             .stats_upstream_models(selected, StatsFilter::All)
             .await?;
-        assert_eq!(
-            all_upstream.iter().map(|r| r.request_count).sum::<i64>(),
-            4
-        );
+        assert_eq!(all_upstream.iter().map(|r| r.request_count).sum::<i64>(), 4);
         let prov2_upstream = store
             .stats_upstream_models(selected, StatsFilter::Providers(vec!["prov-2".to_owned()]))
             .await?;
@@ -2614,7 +2621,10 @@ mod tests {
             .stats_upstream_models(selected, StatsFilter::All)
             .await?;
         assert_eq!(
-            retained_upstream.iter().map(|r| r.request_count).sum::<i64>(),
+            retained_upstream
+                .iter()
+                .map(|r| r.request_count)
+                .sum::<i64>(),
             4
         );
         let retained_key_a = store

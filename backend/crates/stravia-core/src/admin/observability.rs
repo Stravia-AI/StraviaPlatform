@@ -504,10 +504,8 @@ impl AdminService {
         }
 
         let canonical_index = self.gw.provider_catalog.canonical_index().await;
-        let provider_ids: BTreeSet<String> = rows
-            .iter()
-            .map(|row| row.provider_id.clone())
-            .collect();
+        let provider_ids: BTreeSet<String> =
+            rows.iter().map(|row| row.provider_id.clone()).collect();
         let provider_names: HashMap<String, String> = self
             .gw
             .storage
@@ -1526,7 +1524,10 @@ mod tests {
                 StatsModelGroupBy::Upstream,
             )
             .await?;
-        assert_eq!(filtered.iter().map(|item| item.request_count).sum::<i64>(), 7);
+        assert_eq!(
+            filtered.iter().map(|item| item.request_count).sum::<i64>(),
+            7
+        );
 
         gateway.shutdown().await;
         pool.close().await;

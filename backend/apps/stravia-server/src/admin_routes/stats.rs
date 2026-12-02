@@ -94,7 +94,11 @@ pub(super) async fn stats_by_model(
         Ok(group_by) => group_by,
         Err(error) => return stats_error(error.into()),
     };
-    match gw.admin().get_stats_by_model(window, filter, group_by).await {
+    match gw
+        .admin()
+        .get_stats_by_model(window, filter, group_by)
+        .await
+    {
         Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
         Err(e) => stats_error(e),
     }

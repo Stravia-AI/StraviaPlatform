@@ -8,8 +8,8 @@ use crate::db::models::{
     ApiKeyStats, ApiKeyWithBindings, CreateApiKey, CreateProviderRecord, CreateWebProvider,
     ModelStats, OAuthCredential, Provider, ProviderCredentialVersion, ProviderStats, PutRoute,
     RouteConfig, StatsFilter, StatsOverview, StatsSeries, StatsWindow, TransparentInjectionSet,
-    UpdateApiKey, UpdateProvider, UpdateWebProvider, UpstreamModelBreakdownRow,
-    UpsertOAuthCredential, WebAccessSettings, WebProvider,
+    UpdateApiKey, UpdateProvider, UpdateWebProvider, UpsertOAuthCredential,
+    UpstreamModelBreakdownRow, WebAccessSettings, WebProvider,
 };
 
 use crate::pricing::{Amount, CostBasis, CurrencyKind, CustomCurrency, SubscriptionPeriod};
