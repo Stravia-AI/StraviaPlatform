@@ -21,6 +21,10 @@ pub(crate) struct ClientCredential {
 }
 
 impl ClientCredential {
+    pub(crate) fn from_secret(secret: Option<String>) -> Self {
+        Self { secret }
+    }
+
     pub(crate) fn from_inference_headers(headers: &HeaderMap) -> Self {
         Self {
             secret: extract_api_key(headers),

@@ -154,6 +154,34 @@ impl EphemeralTransferStore {
         Ok((EphemeralStagingGuard::new(tmp_path), file))
     }
 
+    pub async fn commit_staging_file(
+        &self,
+        guard: &mut EphemeralStagingGuard,
+        size_bytes: u64,
+        sha256: String,
+    ) -> Result<StoredEphemeralFile, EphemeralStoreError> {
+        tokio::fs::create_dir_all(&*self.root).await?;
+        let ephemeral_key = format!("eph_{}.bin", new_uuid_v7());
+        let final_path = self.resolve_key_path(&ephemeral_key)?;
+        if let Err(err) = tokio::fs::rename(guard.path(), &final_path).await {
+            guard.cleanup().await;
+            return Err(EphemeralStoreError::Io(err));
+        }
+        guard.disarm();
+        self.meta_cache.write().insert(
+            ephemeral_key.clone(),
+            CachedMeta {
+                size_bytes,
+                sha256: sha256.clone(),
+            },
+        );
+        Ok(StoredEphemeralFile {
+            ephemeral_key,
+            size_bytes,
+            sha256,
+        })
+    }
+
     pub async fn put_stream<S, E>(
         &self,
         stream: S,

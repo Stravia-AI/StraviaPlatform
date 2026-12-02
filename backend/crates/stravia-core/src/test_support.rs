@@ -1257,6 +1257,11 @@ impl stravia_web_access::WebProviderFactory for StubWebProviderFactory {
     }
 }
 
+/// Decompresses a zstd-compressed observation trace file in integration tests.
+pub fn decode_zstd_bytes(raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    zstd::decode_all(raw)
+}
+
 #[cfg(test)]
 mod pg_template_chunk_tests {
     use super::split_pg_template_chunks;
