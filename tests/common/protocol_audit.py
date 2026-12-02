@@ -206,7 +206,10 @@ def _credential_wire(expected: dict, events: list[dict], bodies: dict) -> dict:
     return {
         "client_authorization_masked": authorization("client_to_platform"),
         "upstream_authorization_masked": authorization("platform_to_upstream"),
-        "native_credentials_preserved": all(value == "benchmark-only" for value in native_headers + native_query),
+        "native_credentials_preserved": (
+            all(value == "***" for value in native_headers)
+            and all(value == "benchmark-only" for value in native_query)
+        ),
         "native_header_count": len(native_headers),
         "native_query_count": len(native_query),
         "client_body_contains_credentials": bool(secrets) and all(

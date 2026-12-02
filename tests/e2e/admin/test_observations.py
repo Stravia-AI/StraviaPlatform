@@ -1773,7 +1773,11 @@ def test_debug_snapshot_preserves_content_masks_authorization_and_clears_history
         api_key,
         "observation-debug",
         [{"role": "user", "content": "debug payload"}],
-        extra_headers={"x-api-key": sentinel, "cookie": f"session={sentinel}"},
+        extra_headers={
+            "x-api-key": sentinel,
+            "x-goog-api-key": sentinel,
+            "cookie": f"session={sentinel}",
+        },
         query=f"?access_token={sentinel}",
         body_extra={"metadata": {"nested": {"password": sentinel, "Authorization": sentinel}}},
     )
@@ -1801,7 +1805,8 @@ def test_debug_snapshot_preserves_content_masks_authorization_and_clears_history
         if record["direction"] == "client_to_platform" and record["headers"]
     )
     assert client_head["headers"]["authorization"] == "***"
-    assert client_head["headers"]["x-api-key"] == sentinel
+    assert client_head["headers"]["x-api-key"] == "***"
+    assert client_head["headers"]["x-goog-api-key"] == "***"
     assert client_head["headers"]["cookie"] == f"session={sentinel}"
     assert "debug payload" in json.dumps(
         [event["payload"] for event in records if event.get("layer") == "wire"]

@@ -222,7 +222,7 @@ async fn wire_chunks_are_exported_immediately_without_protocol_reassembly() {
 }
 
 #[tokio::test]
-async fn debug_redacts_only_authorization_header_values() {
+async fn debug_redacts_credential_header_values() {
     let directory = tempfile::tempdir().expect("trace directory");
     let manager = TraceManager::new(directory.path().to_owned()).expect("trace manager");
     let handle = manager.create();
@@ -232,7 +232,8 @@ async fn debug_redacts_only_authorization_header_values() {
     record.url = Some(format!("https://example.test/v1?token={sentinel}"));
     record.headers = serde_json::json!({
         "aUtHoRiZaTiOn": [sentinel, sentinel],
-        "x-api-key": sentinel,
+        "X-Api-Key": sentinel,
+        "x-goog-api-key": [sentinel],
         "Cookie": sentinel
     });
 
@@ -244,7 +245,8 @@ async fn debug_redacts_only_authorization_header_values() {
         record.headers["aUtHoRiZaTiOn"],
         serde_json::json!(["***", "***"])
     );
-    assert_eq!(record.headers["x-api-key"], sentinel);
+    assert_eq!(record.headers["X-Api-Key"], "***");
+    assert_eq!(record.headers["x-goog-api-key"], serde_json::json!(["***"]));
     assert_eq!(record.headers["Cookie"], sentinel);
     assert_eq!(
         record.url.as_deref(),
@@ -256,7 +258,7 @@ async fn debug_redacts_only_authorization_header_values() {
 }
 
 #[tokio::test]
-async fn ordered_wire_headers_preserve_bytes_and_redact_every_authorization() {
+async fn ordered_wire_headers_preserve_bytes_and_redact_every_credential_header() {
     let directory = tempfile::tempdir().expect("trace directory");
     let manager = TraceManager::new(directory.path().to_owned()).expect("trace manager");
     let handle = manager.create();
@@ -264,6 +266,8 @@ async fn ordered_wire_headers_preserve_bytes_and_redact_every_authorization() {
     record.headers = serde_json::json!([
         {"name": "X-Test", "bytes": [255, 0, 65]},
         {"name": "Authorization", "bytes": [115, 101, 99, 114, 101, 116]},
+        {"name": "X-API-Key", "bytes": [107, 101, 121]},
+        {"name": "x-goog-api-key", "bytes": [103, 107, 101, 121]},
         {"name": "Cookie", "bytes": [1, 2]},
         {"name": "aUtHoRiZaTiOn", "bytes": []},
         {"name": "X-Test", "bytes": [66]}
@@ -278,6 +282,8 @@ async fn ordered_wire_headers_preserve_bytes_and_redact_every_authorization() {
         serde_json::json!([
             {"name": "X-Test", "bytes": [255, 0, 65]},
             {"name": "Authorization", "bytes": [42, 42, 42]},
+            {"name": "X-API-Key", "bytes": [42, 42, 42]},
+            {"name": "x-goog-api-key", "bytes": [42, 42, 42]},
             {"name": "Cookie", "bytes": [1, 2]},
             {"name": "aUtHoRiZaTiOn", "bytes": [42, 42, 42]},
             {"name": "X-Test", "bytes": [66]}
