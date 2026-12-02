@@ -834,6 +834,7 @@ impl RouteStore for MemoryStorage {
             route.display_name = input.display_name;
             route.purpose = input.purpose;
             route.image_generation_bound = false;
+            route.speech_generation_bound = false;
             route.balance = input.selection_strategy;
             route.is_enabled = input.is_enabled;
             route.default_thinking_level = input
@@ -914,6 +915,7 @@ impl RouteStore for MemoryStorage {
             display_name: input.display_name,
             purpose: input.purpose,
             image_generation_bound: false,
+            speech_generation_bound: false,
             web_search_bound: false,
             balance: input.selection_strategy,
             is_enabled: input.is_enabled,

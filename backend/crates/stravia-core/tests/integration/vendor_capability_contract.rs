@@ -632,13 +632,14 @@ async fn configure_image_generation(gateway: &Gateway, route_id: &str) -> anyhow
     let view = gateway
         .admin()
         .update_media_generation_config(MediaGenerationConfig {
-            enabled: true,
             image: ImageGenerationConfig {
+                enabled: true,
                 route_id: Some(route_id.into()),
             },
+            speech: Default::default(),
         })
         .await?;
-    anyhow::ensure!(view.validation.valid, "image Route must be valid");
+    anyhow::ensure!(view.validation.image.valid, "image Route must be valid");
     Ok(())
 }
 
@@ -2772,10 +2773,11 @@ async fn pure_image_vendor_stores_real_owned_png_and_cannot_chat() -> anyhow::Re
             .gateway
             .admin()
             .update_media_generation_config(MediaGenerationConfig {
-                enabled: true,
                 image: ImageGenerationConfig {
+                    enabled: true,
                     route_id: Some(mixed_route.model_id.into()),
                 },
+                speech: Default::default(),
             })
             .await
             .is_err(),
@@ -4319,9 +4321,9 @@ async fn newer_builtin_removes_bound_search_and_media_without_confirmation_or_re
         media_config.config.image.route_id.as_deref(),
         Some(image_route.model_id.as_str())
     );
-    assert!(!media_config.validation.valid);
+    assert!(!media_config.validation.image.valid);
     assert_eq!(
-        media_config.validation.code,
+        media_config.validation.image.code,
         Some("media_generation_target_incompatible")
     );
 

@@ -184,12 +184,35 @@ impl<'a> RouteModule<'a> {
     ) -> anyhow::Result<RouteConfig> {
         let current = self.get(route_id).await?;
         if let Some(purpose) = input.purpose {
+            let mut blockers = Vec::new();
             if purpose != RoutePurpose::ImageGeneration && current.image_generation_bound {
-                return Err(coded_error(
-                    "ROUTE_IMAGE_GENERATION_BOUND",
-                    "Unbind this Route in image generation configuration before changing its purpose",
-                    serde_json::json!({"route_id": route_id, "action": "unbind_image_generation"}),
+                blockers.push(crate::ResourceBlocker::new(
+                    "media_generation",
+                    "image",
+                    "Media Generation (Image)",
+                    Some(format!(
+                        "Route '{}' is bound as media_generation.image.route_id",
+                        current.model_id
+                    )),
                 ));
+            }
+            if purpose != RoutePurpose::AudioSpeech && current.speech_generation_bound {
+                blockers.push(crate::ResourceBlocker::new(
+                    "media_generation",
+                    "speech",
+                    "Media Generation (Speech)",
+                    Some(format!(
+                        "Route '{}' is bound as media_generation.speech.route_id",
+                        current.model_id
+                    )),
+                ));
+            }
+            if !blockers.is_empty() {
+                return Err(crate::ResourceInUseError::new(
+                    "Unbind this Route in Media Generation configuration before changing its purpose",
+                    blockers,
+                )
+                .into());
             }
             if purpose != RoutePurpose::WebSearch && current.web_search_bound {
                 return Err(coded_error(
@@ -608,6 +631,38 @@ impl<'a> RouteModule<'a> {
 
     pub(crate) async fn delete(&self, route_id: &str) -> anyhow::Result<()> {
         let _guard = self.gw.route_media_mutation.lock().await;
+        if let Ok(current) = self.get(route_id).await {
+            let mut blockers = Vec::new();
+            if current.image_generation_bound {
+                blockers.push(crate::ResourceBlocker::new(
+                    "media_generation",
+                    "image",
+                    "Media Generation (Image)",
+                    Some(format!(
+                        "Route '{}' is bound as media_generation.image.route_id",
+                        current.model_id
+                    )),
+                ));
+            }
+            if current.speech_generation_bound {
+                blockers.push(crate::ResourceBlocker::new(
+                    "media_generation",
+                    "speech",
+                    "Media Generation (Speech)",
+                    Some(format!(
+                        "Route '{}' is bound as media_generation.speech.route_id",
+                        current.model_id
+                    )),
+                ));
+            }
+            if !blockers.is_empty() {
+                return Err(crate::ResourceInUseError::new(
+                    "Unbind this Route in Media Generation configuration before deleting it",
+                    blockers,
+                )
+                .into());
+            }
+        }
         self.delete_record(route_id).await
     }
 

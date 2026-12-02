@@ -24,6 +24,7 @@ impl RouteRow {
             display_name: self.display_name,
             purpose: self.purpose,
             image_generation_bound: false,
+            speech_generation_bound: false,
             web_search_bound: false,
             default_thinking_level: self.default_thinking_level,
             billing: self.billing_json.map(|billing| billing.0),

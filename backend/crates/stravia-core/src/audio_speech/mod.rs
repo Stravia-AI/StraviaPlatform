@@ -590,10 +590,16 @@ pub fn validate_speech_artifact_request(
         Some(raw) => parse_audio_format(raw)?,
         None => AudioFormat::Mp3,
     };
-    if response_format == AudioFormat::Pcm {
+    if !matches!(
+        response_format,
+        AudioFormat::Mp3 | AudioFormat::Wav | AudioFormat::Opus | AudioFormat::Flac
+    ) {
         return Err(AudioSpeechError::unsupported_parameter(
             "format",
-            "Headless 'pcm' format is not permitted for persisted speech artifacts; use mp3, wav, opus, or flac",
+            format!(
+                "Format '{}' is not permitted for persisted speech artifacts; use mp3, wav, opus, or flac",
+                response_format.as_str()
+            ),
         ));
     }
 

@@ -195,6 +195,10 @@ pub enum HookAction {
     PatchResponse(ResponsePatch),
     PatchToolResult(ToolResultPatch),
     ExposeTool(ToolId),
+    ExposeGenerate {
+        image: bool,
+        speech: bool,
+    },
     ExposeRead {
         scope: super::tool::ReadExposureScope,
         /// 仅用于工具描述展示的能力范围；为 `None` 时与 `scope` 相同。

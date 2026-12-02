@@ -835,7 +835,12 @@ async fn historical_route_requires_explicit_modality_and_disabled_image_referenc
         )
         .await
         .expect_err("disabled image generation still retains its reference");
-    assert!(error.to_string().contains("ROUTE_IMAGE_GENERATION_BOUND"));
+    let in_use = error
+        .downcast_ref::<crate::ResourceInUseError>()
+        .expect("bound route purpose change returns ResourceInUseError");
+    assert_eq!(in_use.blockers.len(), 1);
+    assert_eq!(in_use.blockers[0].kind, "media_generation");
+    assert_eq!(in_use.blockers[0].id, "image");
     let recovered = admin
         .update_model(
             "historical",
@@ -851,8 +856,11 @@ async fn historical_route_requires_explicit_modality_and_disabled_image_referenc
     assert_eq!(recovered.targets[0].id, route.targets[0].id);
     admin
         .update_media_generation_config(crate::media_generation::MediaGenerationConfig {
-            enabled: false,
-            image: crate::media_generation::ImageGenerationConfig { route_id: None },
+            image: crate::media_generation::ImageGenerationConfig {
+                enabled: false,
+                route_id: None,
+            },
+            speech: Default::default(),
         })
         .await?;
     let switched = admin
