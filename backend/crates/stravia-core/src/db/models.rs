@@ -321,6 +321,17 @@ impl RoutePurpose {
         }
     }
 
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "inference" => Some(Self::Inference),
+            "image_generation" => Some(Self::ImageGeneration),
+            "web_search" => Some(Self::WebSearch),
+            "audio_speech" => Some(Self::AudioSpeech),
+            "audio_transcription" => Some(Self::AudioTranscription),
+            _ => None,
+        }
+    }
+
     pub const fn is_audio(self) -> bool {
         matches!(self, Self::AudioSpeech | Self::AudioTranscription)
     }
@@ -1328,30 +1339,38 @@ impl StatsWindow {
 }
 
 /// 用量统计的服务端筛选范围：`All` 读取全局桶；过滤值只读取对应的边际桶
-/// （`provider` / `api_key` scope），因此请求级分类列在该口径下不可用。
+/// （`provider` / `api_key` / `worker` scope），因此请求级分类列在该口径下不可用。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum StatsFilter {
     #[default]
     All,
     Providers(Vec<String>),
     ApiKeys(Vec<String>),
+    Workers(Vec<String>),
 }
 
 impl StatsFilter {
     pub const MAX_IDS: usize = 100;
 
-    /// 解析互斥的 `provider_ids` / `api_key_ids` 查询参数（逗号分隔）。
+    /// 解析互斥的 `provider_ids` / `api_key_ids` / `worker_ids` 查询参数（逗号分隔）。
     pub fn from_query_params(
         provider_ids: Option<&str>,
         api_key_ids: Option<&str>,
+        worker_ids: Option<&str>,
     ) -> Result<Self, StatsQueryError> {
-        match (provider_ids, api_key_ids) {
-            (Some(_), Some(_)) => Err(StatsQueryError(
+        match (provider_ids, api_key_ids, worker_ids) {
+            (Some(_), Some(_), None) => Err(StatsQueryError(
                 "provider_ids and api_key_ids cannot be combined",
             )),
-            (Some(raw), None) => Ok(Self::Providers(Self::parse_ids(raw)?)),
-            (None, Some(raw)) => Ok(Self::ApiKeys(Self::parse_ids(raw)?)),
-            (None, None) => Ok(Self::All),
+            (Some(_), Some(_), Some(_)) | (Some(_), None, Some(_)) | (None, Some(_), Some(_)) => {
+                Err(StatsQueryError(
+                    "provider_ids, api_key_ids, and worker_ids cannot be combined",
+                ))
+            }
+            (Some(raw), None, None) => Ok(Self::Providers(Self::parse_ids(raw)?)),
+            (None, Some(raw), None) => Ok(Self::ApiKeys(Self::parse_ids(raw)?)),
+            (None, None, Some(raw)) => Ok(Self::Workers(Self::parse_ids(raw)?)),
+            (None, None, None) => Ok(Self::All),
         }
     }
 
@@ -1359,7 +1378,9 @@ impl StatsFilter {
     pub fn validate(&self) -> Result<(), StatsQueryError> {
         match self {
             Self::All => Ok(()),
-            Self::Providers(ids) | Self::ApiKeys(ids) => Self::validate_ids(ids),
+            Self::Providers(ids) | Self::ApiKeys(ids) | Self::Workers(ids) => {
+                Self::validate_ids(ids)
+            }
         }
     }
 
@@ -1444,6 +1465,14 @@ pub struct StatsOverview {
     pub upstream_request_count: i64,
     /// 上游错误：失败且错误来源为上游的 Target 尝试。
     pub upstream_error_count: i64,
+    #[serde(default)]
+    pub image_count: i64,
+    #[serde(default)]
+    pub input_characters: i64,
+    #[serde(default)]
+    pub audio_duration_ms: i64,
+    #[serde(default)]
+    pub audio_duration_known_count: i64,
     #[sqlx(flatten)]
     #[serde(skip)]
     pub money: UsageMoneyTotals,
@@ -1487,6 +1516,14 @@ pub struct StatsSeries {
     pub avg_first_token_ms: Option<f64>,
     /// 本桶成功 attempt 的加权输出速率（tok/s）；完整性规则与 overview 相同。
     pub avg_output_tps: Option<f64>,
+    #[serde(default)]
+    pub image_count: i64,
+    #[serde(default)]
+    pub input_characters: i64,
+    #[serde(default)]
+    pub audio_duration_ms: i64,
+    #[serde(default)]
+    pub audio_duration_known_count: i64,
     #[sqlx(flatten)]
     #[serde(skip)]
     pub money: UsageMoneyTotals,
@@ -1508,6 +1545,14 @@ pub struct ModelStats {
     pub total_output_tokens: Option<i64>,
     pub total_reasoning_tokens: Option<i64>,
     pub avg_duration_ms: Option<f64>,
+    #[serde(default)]
+    pub image_count: i64,
+    #[serde(default)]
+    pub input_characters: i64,
+    #[serde(default)]
+    pub audio_duration_ms: i64,
+    #[serde(default)]
+    pub audio_duration_known_count: i64,
     #[sqlx(flatten)]
     #[serde(skip)]
     pub money: UsageMoneyTotals,
@@ -1545,6 +1590,42 @@ pub struct ProviderStats {
     pub subscription: Option<SubscriptionValue>,
     /// 窗口内分摊到该 Provider 的成本：按量尝试的实际成本加订阅在窗口内的摊销，
     /// 与全局实际成本同一口径。不计算成本且窗口内没有订阅段重叠时为 null。
+    #[sqlx(skip)]
+    pub allocated_cost: Option<DisplayMoney>,
+    #[sqlx(skip)]
+    pub currency: DisplayCurrency,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct WorkerStats {
+    pub worker_id: Option<String>,
+    pub deleted: bool,
+    pub worker_name: String,
+    /// 该 Worker 的上游请求数：已完成尝试 + 上游错误；重试会重复计入。
+    pub upstream_request_count: i64,
+    /// 该 Worker 的上游错误数：失败且来源为上游的尝试。
+    pub upstream_error_count: i64,
+    pub avg_duration_ms: Option<f64>,
+    /// 已完成 inference attempt 的输出 Token 总速（tok/s）；非推理尝试不污染分母。
+    pub avg_output_tps: Option<f64>,
+    #[serde(default)]
+    pub image_count: i64,
+    #[serde(default)]
+    pub input_characters: i64,
+    #[serde(default)]
+    pub audio_duration_ms: i64,
+    #[serde(default)]
+    pub audio_duration_known_count: i64,
+    #[sqlx(flatten)]
+    #[serde(skip)]
+    pub money: UsageMoneyTotals,
+    /// 窗口内该 Worker 全部受追踪尝试的成本。既无受追踪尝试也无订阅段重叠时为 null。
+    #[sqlx(skip)]
+    pub cost: Option<DisplayMoney>,
+    /// 该 Worker 的订阅价值对比；窗口内没有订阅段重叠时为 null。
+    #[sqlx(skip)]
+    pub subscription: Option<SubscriptionValue>,
+    /// 窗口内分摊到该 Worker 的成本。
     #[sqlx(skip)]
     pub allocated_cost: Option<DisplayMoney>,
     #[sqlx(skip)]

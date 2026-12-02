@@ -369,6 +369,7 @@ fn create_router_inner(
         .route("/stats/series", get(stats_series))
         .route("/stats/models", get(stats_by_model))
         .route("/stats/providers", get(stats_by_provider))
+        .route("/stats/workers", get(stats_by_worker))
         .route("/stats/api-keys", get(stats_by_api_key))
         .route("/performance/snapshot", get(performance::metrics))
         .route("/performance/timeline", get(performance::timeline))

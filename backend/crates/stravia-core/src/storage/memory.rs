@@ -9,7 +9,7 @@ use crate::db::models::{
     ApiKeyStats, CreateProviderRecord, DEFAULT_FIRST_TOKEN_TIMEOUT_MS, DEFAULT_TARGET_COOLDOWN_MS,
     DEFAULT_TARGET_PRIORITY, DEFAULT_TARGET_RETRY_BUDGET, ModelStats, OAuthCredential, Provider,
     ProviderCredentialVersion, ProviderStats, PutRoute, RouteConfig, StatsOverview, StatsSeries,
-    TargetConfig, UpdateProvider, UpsertOAuthCredential,
+    TargetConfig, UpdateProvider, UpsertOAuthCredential, WorkerStats,
 };
 use crate::plugin::PluginStore;
 use crate::pricing::{CostBasis, CustomCurrency};
@@ -1021,6 +1021,14 @@ impl UsageStatsStore for MemoryStorage {
         &self,
         window: crate::db::models::StatsWindow,
     ) -> anyhow::Result<Vec<ProviderStats>> {
+        window.validate()?;
+        Ok(vec![])
+    }
+
+    async fn stats_by_worker(
+        &self,
+        window: crate::db::models::StatsWindow,
+    ) -> anyhow::Result<Vec<WorkerStats>> {
         window.validate()?;
         Ok(vec![])
     }

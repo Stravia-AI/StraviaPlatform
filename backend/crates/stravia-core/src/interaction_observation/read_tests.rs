@@ -109,17 +109,23 @@ fn record_turn(run: &RunObserver, turn: &str, attempt: &str, answer: &str) {
         model_turn_id: turn.into(),
         route_id: "route".into(),
         model_display_name: None,
+        route_purpose: None,
         estimated_input_tokens: None,
     });
     run.record(RunEvent::TargetAttemptStarted {
         model_turn_id: turn.into(),
         attempt_id: attempt.into(),
         target_id: "target".into(),
-        provider_id: "provider".into(),
-        provider_name: "Provider".into(),
+        backend_kind: crate::db::identity::BackendKind::Provider,
+        provider_id: Some("provider".into()),
+        provider_name: Some("Provider".into()),
+        worker_id: None,
+        worker_name: None,
+        engine_id: None,
         upstream_model: "model".into(),
         protocol: "responses".into(),
         upstream_url: "http://127.0.0.1".into(),
+        route_purpose: None,
         cost_basis: None,
     });
     run.record(visible(&format!("{attempt}-block"), answer));
@@ -554,17 +560,23 @@ fn started_turn(run: &RunObserver, turn: &str, attempt: &str) {
         model_turn_id: turn.into(),
         route_id: "route".into(),
         model_display_name: None,
+        route_purpose: None,
         estimated_input_tokens: None,
     });
     run.record(RunEvent::TargetAttemptStarted {
         model_turn_id: turn.into(),
         attempt_id: attempt.into(),
         target_id: "target".into(),
-        provider_id: "provider".into(),
-        provider_name: "Provider".into(),
+        backend_kind: crate::db::identity::BackendKind::Provider,
+        provider_id: Some("provider".into()),
+        provider_name: Some("Provider".into()),
+        worker_id: None,
+        worker_name: None,
+        engine_id: None,
         upstream_model: "model".into(),
         protocol: "responses".into(),
         upstream_url: "http://127.0.0.1".into(),
+        route_purpose: None,
         cost_basis: None,
     });
 }
@@ -686,11 +698,16 @@ async fn merged_turn_finish_usage_uses_management_net_input(
         model_turn_id: "failover-turn".into(),
         attempt_id: "failover-second".into(),
         target_id: "target".into(),
-        provider_id: "provider".into(),
-        provider_name: "Provider".into(),
+        backend_kind: crate::db::identity::BackendKind::Provider,
+        provider_id: Some("provider".into()),
+        provider_name: Some("Provider".into()),
+        worker_id: None,
+        worker_name: None,
+        engine_id: None,
         upstream_model: "model".into(),
         protocol: "responses".into(),
         upstream_url: "http://127.0.0.1".into(),
+        route_purpose: None,
         cost_basis: None,
     });
     failover.record(finished_attempt(
@@ -1038,6 +1055,149 @@ async fn postgres_branch_child_detail_carries_its_own_input_text() -> anyhow::Re
 async fn postgres_output_summary_includes_all_visible_blocks_in_order() -> anyhow::Result<()> {
     let fixture = Fixture::postgres().await?;
     let result = output_summary_includes_all_visible_blocks_in_order(&fixture.observation).await;
+    fixture.close().await?;
+    result
+}
+
+async fn worker_observation_filter_and_physical_metrics_roundtrip(
+    observation: &InteractionObservation,
+) -> anyhow::Result<()> {
+    let run_worker = admit_with(
+        observation,
+        "worker-tts-run",
+        "key-1",
+        "tts-route",
+        Vec::new(),
+        None,
+        true,
+    );
+    run_worker.record(RunEvent::ModelTurnStarted {
+        retention_detached: false,
+        model_turn_id: "turn-w1".into(),
+        route_id: "tts-route".into(),
+        model_display_name: Some("Kokoro TTS".into()),
+        route_purpose: Some(crate::db::models::RoutePurpose::AudioSpeech),
+        estimated_input_tokens: None,
+    });
+    run_worker.record(RunEvent::TargetAttemptStarted {
+        model_turn_id: "turn-w1".into(),
+        attempt_id: "att-w1".into(),
+        target_id: "w1:kokoro:af".into(),
+        backend_kind: crate::db::identity::BackendKind::Worker,
+        provider_id: None,
+        provider_name: None,
+        worker_id: Some("worker-gpu-1".into()),
+        worker_name: Some("Local GPU".into()),
+        engine_id: Some("kokoro".into()),
+        upstream_model: "af_heart".into(),
+        protocol: "worker_audio".into(),
+        upstream_url: "worker://worker-gpu-1/kokoro".into(),
+        route_purpose: Some(crate::db::models::RoutePurpose::AudioSpeech),
+        cost_basis: Some(crate::pricing::CostBasis::Usage),
+    });
+    run_worker.record(RunEvent::TargetAttemptFinished {
+        model_turn_id: "turn-w1".into(),
+        attempt_id: "att-w1".into(),
+        status: "failed".into(),
+        status_code: Some(503),
+        error_code: Some("worker_overloaded".into()),
+        error: Some(FailureDiagnostic {
+            source: Some("upstream".into()),
+            code: Some("worker_overloaded".into()),
+            message: Some("worker busy".into()),
+            status_code: Some(503),
+            upstream_code: None,
+        }),
+        duration_ms: 420,
+        first_token_ms: None,
+        usage: Some(ConfirmedUsage {
+            input_characters: Some(320),
+            audio_duration_ms: Some(2500),
+            ..Default::default()
+        }),
+        amounts: None,
+    });
+    run_worker.record(RunEvent::ModelTurnFinished {
+        retention_detached: false,
+        model_turn_id: "turn-w1".into(),
+        status: "failed".into(),
+    });
+    finish(&run_worker, "failed", None);
+
+    // Also record a normal provider run so ?worker= filter must exclude it
+    let run_provider = admit_with(
+        observation,
+        "prov-run",
+        "key-1",
+        "chat-route",
+        Vec::new(),
+        None,
+        true,
+    );
+    record_turn(&run_provider, "turn-p1", "att-p1", "hello");
+    finish(&run_provider, "completed", None);
+
+    observation.flush().await?;
+
+    // 1) ForestQuery with ?worker=worker-gpu-1 returns only the worker interaction
+    let forest = observation
+        .query_forest(ForestQuery {
+            worker: Some("worker-gpu-1".into()),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(forest.roots.len(), 1);
+    assert_eq!(forest.roots[0].interactions.len(), 1);
+    assert_eq!(forest.roots[0].interactions[0].first_route_id, "tts-route");
+
+    // 2) UpstreamErrorQuery with ?worker=worker-gpu-1 returns the worker attempt with new fields
+    let errors = observation
+        .upstream_errors(UpstreamErrorQuery {
+            worker: Some("worker-gpu-1".into()),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(errors.items.len(), 1);
+    let err = &errors.items[0];
+    assert_eq!(err.backend_kind, crate::db::identity::BackendKind::Worker);
+    assert_eq!(err.worker_id.as_deref(), Some("worker-gpu-1"));
+    assert_eq!(err.worker_name.as_deref(), Some("Local GPU"));
+    assert_eq!(err.engine_id.as_deref(), Some("kokoro"));
+    assert_eq!(err.provider_id, None);
+    assert_eq!(err.input_characters, Some(320));
+    assert_eq!(err.audio_duration_ms, Some(2500));
+
+    // 3) Upstream error detail exposes attempt timing with worker fields & physical metrics
+    let detail = observation.upstream_error_detail(&err.id).await?.unwrap();
+    let attempt = &detail.attempts[0];
+    assert_eq!(
+        attempt.backend_kind,
+        crate::db::identity::BackendKind::Worker
+    );
+    assert_eq!(attempt.worker_id.as_deref(), Some("worker-gpu-1"));
+    assert_eq!(attempt.worker_name.as_deref(), Some("Local GPU"));
+    assert_eq!(attempt.engine_id.as_deref(), Some("kokoro"));
+    assert_eq!(attempt.input_characters, Some(320));
+    assert_eq!(attempt.audio_duration_ms, Some(2500));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_worker_observation_filter_and_physical_metrics_roundtrip() -> anyhow::Result<()> {
+    let fixture = Fixture::sqlite().await?;
+    let result =
+        worker_observation_filter_and_physical_metrics_roundtrip(&fixture.observation).await;
+    fixture.close().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
+async fn postgres_worker_observation_filter_and_physical_metrics_roundtrip() -> anyhow::Result<()> {
+    let fixture = Fixture::postgres().await?;
+    let result =
+        worker_observation_filter_and_physical_metrics_roundtrip(&fixture.observation).await;
     fixture.close().await?;
     result
 }

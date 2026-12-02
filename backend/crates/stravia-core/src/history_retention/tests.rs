@@ -706,6 +706,7 @@ impl Fixture {
             model_turn_id: "observed-turn".into(),
             route_id: "route".into(),
             model_display_name: None,
+            route_purpose: None,
             estimated_input_tokens: None,
         });
         source.capture_user_input(std::slice::from_ref(&question));
@@ -714,11 +715,16 @@ impl Fixture {
             model_turn_id: "observed-turn".into(),
             attempt_id: "observed-attempt".into(),
             target_id: "target".into(),
-            provider_id: "provider".into(),
-            provider_name: "Provider".into(),
+            backend_kind: crate::db::identity::BackendKind::Provider,
+            provider_id: Some("provider".into()),
+            provider_name: Some("Provider".into()),
+            worker_id: None,
+            worker_name: None,
+            engine_id: None,
             upstream_model: "model".into(),
             protocol: "responses".into(),
             upstream_url: "http://127.0.0.1".into(),
+            route_purpose: None,
             cost_basis: None,
         });
         let block_id = crate::interaction_observation::canonical_item_block_id(

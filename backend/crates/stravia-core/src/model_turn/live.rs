@@ -127,7 +127,7 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
             });
         }
         if let Some(observer) = &observer {
-            let (route_id, model_display_name) = self
+            let (route_id, model_display_name, route_purpose) = self
                 .gateway
                 .model_cache
                 .read()
@@ -137,14 +137,16 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
                     (
                         route.id.to_string(),
                         Some(route.effective_display_name().to_owned()),
+                        route.purpose,
                     )
                 })
-                .unwrap_or_else(|| (input.request.model.clone(), None));
+                .unwrap_or_else(|| (input.request.model.clone(), None, None));
             observer.record(RunEvent::ModelTurnStarted {
                 retention_detached: false,
                 model_turn_id: model_turn_id.clone(),
                 route_id,
                 model_display_name,
+                route_purpose,
                 estimated_input_tokens: i64::try_from(estimated_input_tokens).ok(),
             });
         }
@@ -1096,6 +1098,7 @@ struct PreparedAttempt {
     pricing: Option<Arc<crate::provider_models::ModelCost>>,
     cost_basis: crate::pricing::CostBasis,
     billing: Option<crate::pricing::BillingConfig>,
+    route_purpose: Option<crate::db::models::RoutePurpose>,
     api_key_id: String,
     compact: bool,
     preserve_upstream_error: bool,
@@ -1672,6 +1675,7 @@ async fn prepare_attempt(
         pricing: target.pricing.clone(),
         cost_basis: provider.cost_basis,
         billing: route.billing.clone(),
+        route_purpose: route.purpose,
         api_key_id: input.principal.api_key_id().to_owned(),
         compact,
         preserve_upstream_error: compact || native_compaction_requested,
@@ -2166,10 +2170,12 @@ async fn drive_vendor_attempt(
                 prepared.first_token_timed_out.clone(),
                 AttemptCostContext {
                     pricing: prepared.pricing.clone(),
+                    worker_cost: None,
                     cost_basis: prepared.cost_basis,
                     billing: prepared.billing.clone(),
                     api_key_id: Some(prepared.api_key_id.clone()),
                     currency: gateway.custom_currency_snapshot(),
+                    route_purpose: prepared.route_purpose,
                 },
             )
             .with_upstream_state(prepared.upstream_state.clone())

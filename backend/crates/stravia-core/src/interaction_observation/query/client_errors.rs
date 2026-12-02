@@ -127,6 +127,10 @@ macro_rules! client_error_rows {
                     sql.push(" AND EXISTS(SELECT 1 FROM target_attempt_observations a WHERE a.run_id=f.run_id AND a.provider_id=")
                         .push_bind(provider).push(")");
                 }
+                if let Some(worker) = &q.worker {
+                    sql.push(" AND EXISTS(SELECT 1 FROM target_attempt_observations a WHERE a.run_id=f.run_id AND a.backend_kind='worker' AND a.worker_id=")
+                        .push_bind(worker).push(")");
+                }
                 if let Some(request_type) = &q.request_type {
                     sql.push(" AND f.error_type=").push_bind(request_type);
                 }

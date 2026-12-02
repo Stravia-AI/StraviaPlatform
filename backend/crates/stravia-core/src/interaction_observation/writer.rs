@@ -451,23 +451,31 @@ fn event_bytes(event: &RunEvent) -> usize {
             target_id,
             provider_id,
             provider_name,
+            worker_id,
+            worker_name,
+            engine_id,
             upstream_model,
             protocol,
             upstream_url,
             ..
-        } => [
-            model_turn_id,
-            attempt_id,
-            target_id,
-            provider_id,
-            provider_name,
-            upstream_model,
-            protocol,
-            upstream_url,
-        ]
-        .into_iter()
-        .map(String::len)
-        .sum(),
+        } => {
+            [
+                model_turn_id,
+                attempt_id,
+                target_id,
+                upstream_model,
+                protocol,
+                upstream_url,
+            ]
+            .into_iter()
+            .map(String::len)
+            .sum::<usize>()
+                + optional_len(provider_id)
+                + optional_len(provider_name)
+                + optional_len(worker_id)
+                + optional_len(worker_name)
+                + optional_len(engine_id)
+        }
         TargetAttemptFinished {
             model_turn_id,
             attempt_id,

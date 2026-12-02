@@ -52,6 +52,7 @@ impl CapabilityObservation {
                 model_turn_id: id.clone(),
                 route_id: route.id.clone().into(),
                 model_display_name: route.display_name.clone(),
+                route_purpose: route.purpose,
                 estimated_input_tokens: i64::try_from(estimated_input_tokens).ok(),
             });
         }
@@ -326,10 +327,12 @@ impl Gateway {
                         None,
                         AttemptCostContext {
                             pricing: target.pricing.clone(),
+                            worker_cost: None,
                             cost_basis: provider.cost_basis,
                             billing: route.billing.clone(),
                             api_key_id: Some(principal.api_key_id().to_owned()),
                             currency: self.custom_currency_snapshot(),
+                            route_purpose: route.purpose,
                         },
                     )
                     .with_usage_ledger(context.root_request.confirmed_usage.clone())
@@ -493,8 +496,16 @@ impl Gateway {
                             );
                             anyhow::bail!("Vendor returned an output for the wrong operation");
                         }
+                        let image_count = operation_image_count(&execution.output);
                         if let Some(usage) = operation_usage(&execution.output) {
-                            attempt.confirm_usage(usage);
+                            attempt.confirm_usage_with_physical(usage, image_count, None, None);
+                        } else if image_count.is_some() {
+                            attempt.confirm_confirmed_usage(
+                                crate::interaction_observation::ConfirmedUsage {
+                                    image_count,
+                                    ..Default::default()
+                                },
+                            );
                         } else {
                             attempt.record_unreported_usage();
                         }
@@ -886,6 +897,15 @@ fn operation_usage(
     match output {
         OperationOutput::Search(response) => response.usage.as_ref(),
         OperationOutput::MediaImage(response) => response.usage.as_ref(),
+        _ => None,
+    }
+}
+
+fn operation_image_count(output: &OperationOutput) -> Option<i64> {
+    match output {
+        OperationOutput::MediaImage(response) => i64::try_from(response.artifacts.len())
+            .ok()
+            .filter(|n| *n > 0),
         _ => None,
     }
 }

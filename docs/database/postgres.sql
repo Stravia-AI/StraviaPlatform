@@ -195,241 +195,25 @@ BEGIN
             SELECT s.scope, s.identity, s.bucket_start FROM stats_usage_attempt_source AS s WHERE s.source_id = NEW.id
           );
     END IF;
-INSERT INTO stats_usage_checkpoints (
-    source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
-    terminal_request_count, failed_request_count, recovered_request_count,
-    recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum,
-    input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
-    cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum,
-    reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum,
-    first_token_ms_count, successful_attempt_count, successful_output_known_count,
-    successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at,
-    cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count,
-    payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count,
-    payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos,
-    billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum,
-    audio_duration_ms_sum, audio_duration_known_count
-)
-SELECT
-    source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
-    terminal_request_count, failed_request_count, recovered_request_count,
-    recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum,
-    input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
-    cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum,
-    reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum,
-    first_token_ms_count, successful_attempt_count, successful_output_known_count,
-    successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at,
-    cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count,
-    payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count,
-    payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos,
-    billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum,
-    audio_duration_ms_sum, audio_duration_known_count
+INSERT INTO stats_usage_checkpoints (source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count)
+SELECT source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count
 FROM stats_usage_attempt_source
 WHERE source_id = NEW.id
 ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
-    (
-        entity_id, label, request_count, terminal_request_count, failed_request_count,
-        recovered_request_count, recovery_known_request_count, upstream_request_count,
-        upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum,
-        output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum,
-        cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum,
-        duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count,
-        successful_output_known_count, successful_duration_known_count, successful_output_sum,
-        successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos,
-        cost_known_count, cost_unknown_count, payg_cost_custom_nanos,
-        payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count,
-        billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count,
-        billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum,
-        audio_duration_known_count
-    ) = (
-        EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count,
-        EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count,
-        EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count,
-        EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known,
-        EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum,
-        EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum,
-        EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum,
-        EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count,
-        EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count,
-        EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count,
-        EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum,
-        EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos,
-        EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count,
-        EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos,
-        EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count,
-        EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos,
-        EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum,
-        EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum,
-        EXCLUDED.audio_duration_known_count
-    )
-WHERE (
-    stats_usage_checkpoints.entity_id, stats_usage_checkpoints.label,
-    stats_usage_checkpoints.request_count, stats_usage_checkpoints.terminal_request_count,
-    stats_usage_checkpoints.failed_request_count, stats_usage_checkpoints.recovered_request_count,
-    stats_usage_checkpoints.recovery_known_request_count,
-    stats_usage_checkpoints.upstream_request_count, stats_usage_checkpoints.upstream_error_count,
-    stats_usage_checkpoints.input_tokens_sum, stats_usage_checkpoints.input_tokens_known,
-    stats_usage_checkpoints.output_tokens_sum, stats_usage_checkpoints.output_tokens_known,
-    stats_usage_checkpoints.cache_read_tokens_sum, stats_usage_checkpoints.cache_read_tokens_known,
-    stats_usage_checkpoints.cache_write_tokens_sum,
-    stats_usage_checkpoints.cache_write_tokens_known, stats_usage_checkpoints.reasoning_tokens_sum,
-    stats_usage_checkpoints.reasoning_tokens_known, stats_usage_checkpoints.duration_ms_sum,
-    stats_usage_checkpoints.duration_ms_count, stats_usage_checkpoints.first_token_ms_sum,
-    stats_usage_checkpoints.first_token_ms_count, stats_usage_checkpoints.successful_attempt_count,
-    stats_usage_checkpoints.successful_output_known_count,
-    stats_usage_checkpoints.successful_duration_known_count,
-    stats_usage_checkpoints.successful_output_sum, stats_usage_checkpoints.successful_duration_sum,
-    stats_usage_checkpoints.last_used_at, stats_usage_checkpoints.cost_custom_nanos,
-    stats_usage_checkpoints.cost_usd_unconverted_nanos, stats_usage_checkpoints.cost_known_count,
-    stats_usage_checkpoints.cost_unknown_count, stats_usage_checkpoints.payg_cost_custom_nanos,
-    stats_usage_checkpoints.payg_cost_usd_unconverted_nanos,
-    stats_usage_checkpoints.payg_cost_known_count, stats_usage_checkpoints.payg_cost_unknown_count,
-    stats_usage_checkpoints.billing_custom_nanos,
-    stats_usage_checkpoints.billing_usd_unconverted_nanos,
-    stats_usage_checkpoints.billing_charged_count, stats_usage_checkpoints.billing_unknown_count,
-    stats_usage_checkpoints.image_count_sum, stats_usage_checkpoints.input_characters_sum,
-    stats_usage_checkpoints.audio_duration_ms_sum, stats_usage_checkpoints.audio_duration_known_count
-) IS DISTINCT FROM (
-    EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count,
-    EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count,
-    EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count,
-    EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known,
-    EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum,
-    EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum,
-    EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum,
-    EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count,
-    EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count,
-    EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count,
-    EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum,
-    EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos,
-    EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count,
-    EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos,
-    EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count,
-    EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos,
-    EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum,
-    EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum,
-    EXCLUDED.audio_duration_known_count
-);
+    (entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count) = (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count)
+WHERE (stats_usage_checkpoints.entity_id, stats_usage_checkpoints.label, stats_usage_checkpoints.request_count, stats_usage_checkpoints.terminal_request_count, stats_usage_checkpoints.failed_request_count, stats_usage_checkpoints.recovered_request_count, stats_usage_checkpoints.recovery_known_request_count, stats_usage_checkpoints.upstream_request_count, stats_usage_checkpoints.upstream_error_count, stats_usage_checkpoints.input_tokens_sum, stats_usage_checkpoints.input_tokens_known, stats_usage_checkpoints.output_tokens_sum, stats_usage_checkpoints.output_tokens_known, stats_usage_checkpoints.cache_read_tokens_sum, stats_usage_checkpoints.cache_read_tokens_known, stats_usage_checkpoints.cache_write_tokens_sum, stats_usage_checkpoints.cache_write_tokens_known, stats_usage_checkpoints.reasoning_tokens_sum, stats_usage_checkpoints.reasoning_tokens_known, stats_usage_checkpoints.duration_ms_sum, stats_usage_checkpoints.duration_ms_count, stats_usage_checkpoints.first_token_ms_sum, stats_usage_checkpoints.first_token_ms_count, stats_usage_checkpoints.successful_attempt_count, stats_usage_checkpoints.successful_output_known_count, stats_usage_checkpoints.successful_duration_known_count, stats_usage_checkpoints.successful_output_sum, stats_usage_checkpoints.successful_duration_sum, stats_usage_checkpoints.last_used_at, stats_usage_checkpoints.cost_custom_nanos, stats_usage_checkpoints.cost_usd_unconverted_nanos, stats_usage_checkpoints.cost_known_count, stats_usage_checkpoints.cost_unknown_count, stats_usage_checkpoints.payg_cost_custom_nanos, stats_usage_checkpoints.payg_cost_usd_unconverted_nanos, stats_usage_checkpoints.payg_cost_known_count, stats_usage_checkpoints.payg_cost_unknown_count, stats_usage_checkpoints.billing_custom_nanos, stats_usage_checkpoints.billing_usd_unconverted_nanos, stats_usage_checkpoints.billing_charged_count, stats_usage_checkpoints.billing_unknown_count, stats_usage_checkpoints.image_count_sum, stats_usage_checkpoints.input_characters_sum, stats_usage_checkpoints.audio_duration_ms_sum, stats_usage_checkpoints.audio_duration_known_count, stats_usage_checkpoints.tps_excluded_attempt_count) IS DISTINCT FROM (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count);
 DELETE FROM stats_usage_checkpoints
 WHERE source_kind = 'run' AND source_id = NEW.run_id
   AND (scope, identity, bucket_start) NOT IN (
     SELECT s.scope, s.identity, s.bucket_start FROM stats_usage_run_source AS s WHERE s.source_id = NEW.run_id
   );
-INSERT INTO stats_usage_checkpoints (
-    source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
-    terminal_request_count, failed_request_count, recovered_request_count,
-    recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum,
-    input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
-    cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum,
-    reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum,
-    first_token_ms_count, successful_attempt_count, successful_output_known_count,
-    successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at,
-    cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count,
-    payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count,
-    payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos,
-    billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum,
-    audio_duration_ms_sum, audio_duration_known_count
-)
-SELECT
-    source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
-    terminal_request_count, failed_request_count, recovered_request_count,
-    recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum,
-    input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
-    cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum,
-    reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum,
-    first_token_ms_count, successful_attempt_count, successful_output_known_count,
-    successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at,
-    cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count,
-    payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count,
-    payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos,
-    billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum,
-    audio_duration_ms_sum, audio_duration_known_count
+INSERT INTO stats_usage_checkpoints (source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count)
+SELECT source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count
 FROM stats_usage_run_source
 WHERE source_id = NEW.run_id
 ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
-    (
-        entity_id, label, request_count, terminal_request_count, failed_request_count,
-        recovered_request_count, recovery_known_request_count, upstream_request_count,
-        upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum,
-        output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum,
-        cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum,
-        duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count,
-        successful_output_known_count, successful_duration_known_count, successful_output_sum,
-        successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos,
-        cost_known_count, cost_unknown_count, payg_cost_custom_nanos,
-        payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count,
-        billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count,
-        billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum,
-        audio_duration_known_count
-    ) = (
-        EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count,
-        EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count,
-        EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count,
-        EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known,
-        EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum,
-        EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum,
-        EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum,
-        EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count,
-        EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count,
-        EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count,
-        EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum,
-        EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos,
-        EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count,
-        EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos,
-        EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count,
-        EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos,
-        EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum,
-        EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum,
-        EXCLUDED.audio_duration_known_count
-    )
-WHERE (
-    stats_usage_checkpoints.entity_id, stats_usage_checkpoints.label,
-    stats_usage_checkpoints.request_count, stats_usage_checkpoints.terminal_request_count,
-    stats_usage_checkpoints.failed_request_count, stats_usage_checkpoints.recovered_request_count,
-    stats_usage_checkpoints.recovery_known_request_count,
-    stats_usage_checkpoints.upstream_request_count, stats_usage_checkpoints.upstream_error_count,
-    stats_usage_checkpoints.input_tokens_sum, stats_usage_checkpoints.input_tokens_known,
-    stats_usage_checkpoints.output_tokens_sum, stats_usage_checkpoints.output_tokens_known,
-    stats_usage_checkpoints.cache_read_tokens_sum, stats_usage_checkpoints.cache_read_tokens_known,
-    stats_usage_checkpoints.cache_write_tokens_sum,
-    stats_usage_checkpoints.cache_write_tokens_known, stats_usage_checkpoints.reasoning_tokens_sum,
-    stats_usage_checkpoints.reasoning_tokens_known, stats_usage_checkpoints.duration_ms_sum,
-    stats_usage_checkpoints.duration_ms_count, stats_usage_checkpoints.first_token_ms_sum,
-    stats_usage_checkpoints.first_token_ms_count, stats_usage_checkpoints.successful_attempt_count,
-    stats_usage_checkpoints.successful_output_known_count,
-    stats_usage_checkpoints.successful_duration_known_count,
-    stats_usage_checkpoints.successful_output_sum, stats_usage_checkpoints.successful_duration_sum,
-    stats_usage_checkpoints.last_used_at, stats_usage_checkpoints.cost_custom_nanos,
-    stats_usage_checkpoints.cost_usd_unconverted_nanos, stats_usage_checkpoints.cost_known_count,
-    stats_usage_checkpoints.cost_unknown_count, stats_usage_checkpoints.payg_cost_custom_nanos,
-    stats_usage_checkpoints.payg_cost_usd_unconverted_nanos,
-    stats_usage_checkpoints.payg_cost_known_count, stats_usage_checkpoints.payg_cost_unknown_count,
-    stats_usage_checkpoints.billing_custom_nanos,
-    stats_usage_checkpoints.billing_usd_unconverted_nanos,
-    stats_usage_checkpoints.billing_charged_count, stats_usage_checkpoints.billing_unknown_count,
-    stats_usage_checkpoints.image_count_sum, stats_usage_checkpoints.input_characters_sum,
-    stats_usage_checkpoints.audio_duration_ms_sum, stats_usage_checkpoints.audio_duration_known_count
-) IS DISTINCT FROM (
-    EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count,
-    EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count,
-    EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count,
-    EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known,
-    EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum,
-    EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum,
-    EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum,
-    EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count,
-    EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count,
-    EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count,
-    EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum,
-    EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos,
-    EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count,
-    EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos,
-    EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count,
-    EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos,
-    EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum,
-    EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum,
-    EXCLUDED.audio_duration_known_count
-);
+    (entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count) = (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count)
+WHERE (stats_usage_checkpoints.entity_id, stats_usage_checkpoints.label, stats_usage_checkpoints.request_count, stats_usage_checkpoints.terminal_request_count, stats_usage_checkpoints.failed_request_count, stats_usage_checkpoints.recovered_request_count, stats_usage_checkpoints.recovery_known_request_count, stats_usage_checkpoints.upstream_request_count, stats_usage_checkpoints.upstream_error_count, stats_usage_checkpoints.input_tokens_sum, stats_usage_checkpoints.input_tokens_known, stats_usage_checkpoints.output_tokens_sum, stats_usage_checkpoints.output_tokens_known, stats_usage_checkpoints.cache_read_tokens_sum, stats_usage_checkpoints.cache_read_tokens_known, stats_usage_checkpoints.cache_write_tokens_sum, stats_usage_checkpoints.cache_write_tokens_known, stats_usage_checkpoints.reasoning_tokens_sum, stats_usage_checkpoints.reasoning_tokens_known, stats_usage_checkpoints.duration_ms_sum, stats_usage_checkpoints.duration_ms_count, stats_usage_checkpoints.first_token_ms_sum, stats_usage_checkpoints.first_token_ms_count, stats_usage_checkpoints.successful_attempt_count, stats_usage_checkpoints.successful_output_known_count, stats_usage_checkpoints.successful_duration_known_count, stats_usage_checkpoints.successful_output_sum, stats_usage_checkpoints.successful_duration_sum, stats_usage_checkpoints.last_used_at, stats_usage_checkpoints.cost_custom_nanos, stats_usage_checkpoints.cost_usd_unconverted_nanos, stats_usage_checkpoints.cost_known_count, stats_usage_checkpoints.cost_unknown_count, stats_usage_checkpoints.payg_cost_custom_nanos, stats_usage_checkpoints.payg_cost_usd_unconverted_nanos, stats_usage_checkpoints.payg_cost_known_count, stats_usage_checkpoints.payg_cost_unknown_count, stats_usage_checkpoints.billing_custom_nanos, stats_usage_checkpoints.billing_usd_unconverted_nanos, stats_usage_checkpoints.billing_charged_count, stats_usage_checkpoints.billing_unknown_count, stats_usage_checkpoints.image_count_sum, stats_usage_checkpoints.input_characters_sum, stats_usage_checkpoints.audio_duration_ms_sum, stats_usage_checkpoints.audio_duration_known_count, stats_usage_checkpoints.tps_excluded_attempt_count) IS DISTINCT FROM (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count);
     RETURN NEW;
 END $$;
 
@@ -442,105 +226,9 @@ CREATE FUNCTION public.stats_usage_credit() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-INSERT INTO stats_usage_buckets (
-    scope,
-    identity,
-    bucket_start,
-    entity_id,
-    label,
-    request_count,
-    terminal_request_count,
-    failed_request_count,
-    recovered_request_count,
-    recovery_known_request_count,
-    upstream_request_count,
-    upstream_error_count,
-    input_tokens_sum,
-    input_tokens_known,
-    output_tokens_sum,
-    output_tokens_known,
-    cache_read_tokens_sum,
-    cache_read_tokens_known,
-    cache_write_tokens_sum,
-    cache_write_tokens_known,
-    reasoning_tokens_sum,
-    reasoning_tokens_known,
-    duration_ms_sum,
-    duration_ms_count,
-    first_token_ms_sum,
-    first_token_ms_count,
-    successful_attempt_count,
-    successful_output_known_count,
-    successful_duration_known_count,
-    successful_output_sum,
-    successful_duration_sum,
-    last_used_at,
-    cost_custom_nanos,
-    cost_usd_unconverted_nanos,
-    cost_known_count,
-    cost_unknown_count,
-    payg_cost_custom_nanos,
-    payg_cost_usd_unconverted_nanos,
-    payg_cost_known_count,
-    payg_cost_unknown_count,
-    billing_custom_nanos,
-    billing_usd_unconverted_nanos,
-    billing_charged_count,
-    billing_unknown_count,
-    image_count_sum,
-    input_characters_sum,
-    audio_duration_ms_sum,
-    audio_duration_known_count
-) VALUES (
-    NEW.scope,
-    NEW.identity,
-    NEW.bucket_start,
-    NEW.entity_id,
-    NEW.label,
-    NEW.request_count,
-    NEW.terminal_request_count,
-    NEW.failed_request_count,
-    NEW.recovered_request_count,
-    NEW.recovery_known_request_count,
-    NEW.upstream_request_count,
-    NEW.upstream_error_count,
-    NEW.input_tokens_sum,
-    NEW.input_tokens_known,
-    NEW.output_tokens_sum,
-    NEW.output_tokens_known,
-    NEW.cache_read_tokens_sum,
-    NEW.cache_read_tokens_known,
-    NEW.cache_write_tokens_sum,
-    NEW.cache_write_tokens_known,
-    NEW.reasoning_tokens_sum,
-    NEW.reasoning_tokens_known,
-    NEW.duration_ms_sum,
-    NEW.duration_ms_count,
-    NEW.first_token_ms_sum,
-    NEW.first_token_ms_count,
-    NEW.successful_attempt_count,
-    NEW.successful_output_known_count,
-    NEW.successful_duration_known_count,
-    NEW.successful_output_sum,
-    NEW.successful_duration_sum,
-    NEW.last_used_at,
-    NEW.cost_custom_nanos,
-    NEW.cost_usd_unconverted_nanos,
-    NEW.cost_known_count,
-    NEW.cost_unknown_count,
-    NEW.payg_cost_custom_nanos,
-    NEW.payg_cost_usd_unconverted_nanos,
-    NEW.payg_cost_known_count,
-    NEW.payg_cost_unknown_count,
-    NEW.billing_custom_nanos,
-    NEW.billing_usd_unconverted_nanos,
-    NEW.billing_charged_count,
-    NEW.billing_unknown_count,
-    NEW.image_count_sum,
-    NEW.input_characters_sum,
-    NEW.audio_duration_ms_sum,
-    NEW.audio_duration_known_count
-) ON CONFLICT (scope, identity, bucket_start) DO UPDATE SET
+INSERT INTO stats_usage_buckets (scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count)
+VALUES (NEW.scope, NEW.identity, NEW.bucket_start, NEW.entity_id, NEW.label, NEW.request_count, NEW.terminal_request_count, NEW.failed_request_count, NEW.recovered_request_count, NEW.recovery_known_request_count, NEW.upstream_request_count, NEW.upstream_error_count, NEW.input_tokens_sum, NEW.input_tokens_known, NEW.output_tokens_sum, NEW.output_tokens_known, NEW.cache_read_tokens_sum, NEW.cache_read_tokens_known, NEW.cache_write_tokens_sum, NEW.cache_write_tokens_known, NEW.reasoning_tokens_sum, NEW.reasoning_tokens_known, NEW.duration_ms_sum, NEW.duration_ms_count, NEW.first_token_ms_sum, NEW.first_token_ms_count, NEW.successful_attempt_count, NEW.successful_output_known_count, NEW.successful_duration_known_count, NEW.successful_output_sum, NEW.successful_duration_sum, NEW.last_used_at, NEW.cost_custom_nanos, NEW.cost_usd_unconverted_nanos, NEW.cost_known_count, NEW.cost_unknown_count, NEW.payg_cost_custom_nanos, NEW.payg_cost_usd_unconverted_nanos, NEW.payg_cost_known_count, NEW.payg_cost_unknown_count, NEW.billing_custom_nanos, NEW.billing_usd_unconverted_nanos, NEW.billing_charged_count, NEW.billing_unknown_count, NEW.image_count_sum, NEW.input_characters_sum, NEW.audio_duration_ms_sum, NEW.audio_duration_known_count, NEW.tps_excluded_attempt_count)
+ON CONFLICT (scope, identity, bucket_start) DO UPDATE SET
     request_count = stats_usage_buckets.request_count + excluded.request_count,
     terminal_request_count = stats_usage_buckets.terminal_request_count + excluded.terminal_request_count,
     failed_request_count = stats_usage_buckets.failed_request_count + excluded.failed_request_count,
@@ -583,6 +271,7 @@ INSERT INTO stats_usage_buckets (
     input_characters_sum = stats_usage_buckets.input_characters_sum + excluded.input_characters_sum,
     audio_duration_ms_sum = stats_usage_buckets.audio_duration_ms_sum + excluded.audio_duration_ms_sum,
     audio_duration_known_count = stats_usage_buckets.audio_duration_known_count + excluded.audio_duration_known_count,
+    tps_excluded_attempt_count = stats_usage_buckets.tps_excluded_attempt_count + excluded.tps_excluded_attempt_count,
     label = excluded.label,
     last_used_at = GREATEST(stats_usage_buckets.last_used_at, excluded.last_used_at);
     RETURN NEW;
@@ -606,70 +295,96 @@ BEGIN
         ELSE EXISTS (SELECT 1 FROM rejected_request_observations WHERE id = OLD.source_id)
     END INTO source_present;
     IF source_present THEN
-        UPDATE stats_usage_buckets SET
-            request_count = request_count - OLD.request_count,
-            terminal_request_count = terminal_request_count - OLD.terminal_request_count,
-            failed_request_count = failed_request_count - OLD.failed_request_count,
-            recovered_request_count = recovered_request_count - OLD.recovered_request_count,
-            recovery_known_request_count = recovery_known_request_count - OLD.recovery_known_request_count,
-            upstream_request_count = upstream_request_count - OLD.upstream_request_count,
-            upstream_error_count = upstream_error_count - OLD.upstream_error_count,
-            input_tokens_sum = input_tokens_sum - OLD.input_tokens_sum,
-            input_tokens_known = input_tokens_known - OLD.input_tokens_known,
-            output_tokens_sum = output_tokens_sum - OLD.output_tokens_sum,
-            output_tokens_known = output_tokens_known - OLD.output_tokens_known,
-            cache_read_tokens_sum = cache_read_tokens_sum - OLD.cache_read_tokens_sum,
-            cache_read_tokens_known = cache_read_tokens_known - OLD.cache_read_tokens_known,
-            cache_write_tokens_sum = cache_write_tokens_sum - OLD.cache_write_tokens_sum,
-            cache_write_tokens_known = cache_write_tokens_known - OLD.cache_write_tokens_known,
-            reasoning_tokens_sum = reasoning_tokens_sum - OLD.reasoning_tokens_sum,
-            reasoning_tokens_known = reasoning_tokens_known - OLD.reasoning_tokens_known,
-            duration_ms_sum = duration_ms_sum - OLD.duration_ms_sum,
-            duration_ms_count = duration_ms_count - OLD.duration_ms_count,
-            first_token_ms_sum = first_token_ms_sum - OLD.first_token_ms_sum,
-            first_token_ms_count = first_token_ms_count - OLD.first_token_ms_count,
-            successful_attempt_count = successful_attempt_count - OLD.successful_attempt_count,
-            successful_output_known_count = successful_output_known_count - OLD.successful_output_known_count,
-            successful_duration_known_count = successful_duration_known_count - OLD.successful_duration_known_count,
-            successful_output_sum = successful_output_sum - OLD.successful_output_sum,
-            successful_duration_sum = successful_duration_sum - OLD.successful_duration_sum,
-            cost_custom_nanos = cost_custom_nanos - OLD.cost_custom_nanos,
-            cost_usd_unconverted_nanos = cost_usd_unconverted_nanos - OLD.cost_usd_unconverted_nanos,
-            cost_known_count = cost_known_count - OLD.cost_known_count,
-            cost_unknown_count = cost_unknown_count - OLD.cost_unknown_count,
-            payg_cost_custom_nanos = payg_cost_custom_nanos - OLD.payg_cost_custom_nanos,
-            payg_cost_usd_unconverted_nanos = payg_cost_usd_unconverted_nanos - OLD.payg_cost_usd_unconverted_nanos,
-            payg_cost_known_count = payg_cost_known_count - OLD.payg_cost_known_count,
-            payg_cost_unknown_count = payg_cost_unknown_count - OLD.payg_cost_unknown_count,
-            billing_custom_nanos = billing_custom_nanos - OLD.billing_custom_nanos,
-            billing_usd_unconverted_nanos = billing_usd_unconverted_nanos - OLD.billing_usd_unconverted_nanos,
-            billing_charged_count = billing_charged_count - OLD.billing_charged_count,
-            billing_unknown_count = billing_unknown_count - OLD.billing_unknown_count,
-            image_count_sum = image_count_sum - OLD.image_count_sum,
-            input_characters_sum = input_characters_sum - OLD.input_characters_sum,
-            audio_duration_ms_sum = audio_duration_ms_sum - OLD.audio_duration_ms_sum,
-            audio_duration_known_count = audio_duration_known_count - OLD.audio_duration_known_count
-        WHERE scope = OLD.scope AND identity = OLD.identity AND bucket_start = OLD.bucket_start;
-        DELETE FROM stats_usage_buckets
-        WHERE scope = OLD.scope AND identity = OLD.identity AND bucket_start = OLD.bucket_start
-            AND request_count = 0 AND terminal_request_count = 0 AND failed_request_count = 0
-            AND recovered_request_count = 0 AND recovery_known_request_count = 0
-            AND upstream_request_count = 0 AND upstream_error_count = 0 AND input_tokens_sum = 0
-            AND input_tokens_known = 0 AND output_tokens_sum = 0 AND output_tokens_known = 0
-            AND cache_read_tokens_sum = 0 AND cache_read_tokens_known = 0
-            AND cache_write_tokens_sum = 0 AND cache_write_tokens_known = 0
-            AND reasoning_tokens_sum = 0 AND reasoning_tokens_known = 0 AND duration_ms_sum = 0
-            AND duration_ms_count = 0 AND first_token_ms_sum = 0 AND first_token_ms_count = 0
-            AND successful_attempt_count = 0 AND successful_output_known_count = 0
-            AND successful_duration_known_count = 0 AND successful_output_sum = 0
-            AND successful_duration_sum = 0 AND cost_custom_nanos = 0
-            AND cost_usd_unconverted_nanos = 0 AND cost_known_count = 0 AND cost_unknown_count = 0
-            AND payg_cost_custom_nanos = 0 AND payg_cost_usd_unconverted_nanos = 0
-            AND payg_cost_known_count = 0 AND payg_cost_unknown_count = 0
-            AND billing_custom_nanos = 0 AND billing_usd_unconverted_nanos = 0
-            AND billing_charged_count = 0 AND billing_unknown_count = 0
-            AND image_count_sum = 0 AND input_characters_sum = 0
-            AND audio_duration_ms_sum = 0 AND audio_duration_known_count = 0;
+UPDATE stats_usage_buckets SET
+    request_count = request_count - OLD.request_count,
+    terminal_request_count = terminal_request_count - OLD.terminal_request_count,
+    failed_request_count = failed_request_count - OLD.failed_request_count,
+    recovered_request_count = recovered_request_count - OLD.recovered_request_count,
+    recovery_known_request_count = recovery_known_request_count - OLD.recovery_known_request_count,
+    upstream_request_count = upstream_request_count - OLD.upstream_request_count,
+    upstream_error_count = upstream_error_count - OLD.upstream_error_count,
+    input_tokens_sum = input_tokens_sum - OLD.input_tokens_sum,
+    input_tokens_known = input_tokens_known - OLD.input_tokens_known,
+    output_tokens_sum = output_tokens_sum - OLD.output_tokens_sum,
+    output_tokens_known = output_tokens_known - OLD.output_tokens_known,
+    cache_read_tokens_sum = cache_read_tokens_sum - OLD.cache_read_tokens_sum,
+    cache_read_tokens_known = cache_read_tokens_known - OLD.cache_read_tokens_known,
+    cache_write_tokens_sum = cache_write_tokens_sum - OLD.cache_write_tokens_sum,
+    cache_write_tokens_known = cache_write_tokens_known - OLD.cache_write_tokens_known,
+    reasoning_tokens_sum = reasoning_tokens_sum - OLD.reasoning_tokens_sum,
+    reasoning_tokens_known = reasoning_tokens_known - OLD.reasoning_tokens_known,
+    duration_ms_sum = duration_ms_sum - OLD.duration_ms_sum,
+    duration_ms_count = duration_ms_count - OLD.duration_ms_count,
+    first_token_ms_sum = first_token_ms_sum - OLD.first_token_ms_sum,
+    first_token_ms_count = first_token_ms_count - OLD.first_token_ms_count,
+    successful_attempt_count = successful_attempt_count - OLD.successful_attempt_count,
+    successful_output_known_count = successful_output_known_count - OLD.successful_output_known_count,
+    successful_duration_known_count = successful_duration_known_count - OLD.successful_duration_known_count,
+    successful_output_sum = successful_output_sum - OLD.successful_output_sum,
+    successful_duration_sum = successful_duration_sum - OLD.successful_duration_sum,
+    cost_custom_nanos = cost_custom_nanos - OLD.cost_custom_nanos,
+    cost_usd_unconverted_nanos = cost_usd_unconverted_nanos - OLD.cost_usd_unconverted_nanos,
+    cost_known_count = cost_known_count - OLD.cost_known_count,
+    cost_unknown_count = cost_unknown_count - OLD.cost_unknown_count,
+    payg_cost_custom_nanos = payg_cost_custom_nanos - OLD.payg_cost_custom_nanos,
+    payg_cost_usd_unconverted_nanos = payg_cost_usd_unconverted_nanos - OLD.payg_cost_usd_unconverted_nanos,
+    payg_cost_known_count = payg_cost_known_count - OLD.payg_cost_known_count,
+    payg_cost_unknown_count = payg_cost_unknown_count - OLD.payg_cost_unknown_count,
+    billing_custom_nanos = billing_custom_nanos - OLD.billing_custom_nanos,
+    billing_usd_unconverted_nanos = billing_usd_unconverted_nanos - OLD.billing_usd_unconverted_nanos,
+    billing_charged_count = billing_charged_count - OLD.billing_charged_count,
+    billing_unknown_count = billing_unknown_count - OLD.billing_unknown_count,
+    image_count_sum = image_count_sum - OLD.image_count_sum,
+    input_characters_sum = input_characters_sum - OLD.input_characters_sum,
+    audio_duration_ms_sum = audio_duration_ms_sum - OLD.audio_duration_ms_sum,
+    audio_duration_known_count = audio_duration_known_count - OLD.audio_duration_known_count,
+    tps_excluded_attempt_count = tps_excluded_attempt_count - OLD.tps_excluded_attempt_count
+WHERE scope = OLD.scope AND identity = OLD.identity AND bucket_start = OLD.bucket_start;
+DELETE FROM stats_usage_buckets
+WHERE scope = OLD.scope AND identity = OLD.identity AND bucket_start = OLD.bucket_start
+    AND request_count = 0
+    AND terminal_request_count = 0
+    AND failed_request_count = 0
+    AND recovered_request_count = 0
+    AND recovery_known_request_count = 0
+    AND upstream_request_count = 0
+    AND upstream_error_count = 0
+    AND input_tokens_sum = 0
+    AND input_tokens_known = 0
+    AND output_tokens_sum = 0
+    AND output_tokens_known = 0
+    AND cache_read_tokens_sum = 0
+    AND cache_read_tokens_known = 0
+    AND cache_write_tokens_sum = 0
+    AND cache_write_tokens_known = 0
+    AND reasoning_tokens_sum = 0
+    AND reasoning_tokens_known = 0
+    AND duration_ms_sum = 0
+    AND duration_ms_count = 0
+    AND first_token_ms_sum = 0
+    AND first_token_ms_count = 0
+    AND successful_attempt_count = 0
+    AND successful_output_known_count = 0
+    AND successful_duration_known_count = 0
+    AND successful_output_sum = 0
+    AND successful_duration_sum = 0
+    AND cost_custom_nanos = 0
+    AND cost_usd_unconverted_nanos = 0
+    AND cost_known_count = 0
+    AND cost_unknown_count = 0
+    AND payg_cost_custom_nanos = 0
+    AND payg_cost_usd_unconverted_nanos = 0
+    AND payg_cost_known_count = 0
+    AND payg_cost_unknown_count = 0
+    AND billing_custom_nanos = 0
+    AND billing_usd_unconverted_nanos = 0
+    AND billing_charged_count = 0
+    AND billing_unknown_count = 0
+    AND image_count_sum = 0
+    AND input_characters_sum = 0
+    AND audio_duration_ms_sum = 0
+    AND audio_duration_known_count = 0
+    AND tps_excluded_attempt_count = 0;
     END IF;
     RETURN OLD;
 END $$;
@@ -683,105 +398,9 @@ CREATE FUNCTION public.stats_usage_delta() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 BEGIN
-INSERT INTO stats_usage_buckets (
-    scope,
-    identity,
-    bucket_start,
-    entity_id,
-    label,
-    request_count,
-    terminal_request_count,
-    failed_request_count,
-    recovered_request_count,
-    recovery_known_request_count,
-    upstream_request_count,
-    upstream_error_count,
-    input_tokens_sum,
-    input_tokens_known,
-    output_tokens_sum,
-    output_tokens_known,
-    cache_read_tokens_sum,
-    cache_read_tokens_known,
-    cache_write_tokens_sum,
-    cache_write_tokens_known,
-    reasoning_tokens_sum,
-    reasoning_tokens_known,
-    duration_ms_sum,
-    duration_ms_count,
-    first_token_ms_sum,
-    first_token_ms_count,
-    successful_attempt_count,
-    successful_output_known_count,
-    successful_duration_known_count,
-    successful_output_sum,
-    successful_duration_sum,
-    last_used_at,
-    cost_custom_nanos,
-    cost_usd_unconverted_nanos,
-    cost_known_count,
-    cost_unknown_count,
-    payg_cost_custom_nanos,
-    payg_cost_usd_unconverted_nanos,
-    payg_cost_known_count,
-    payg_cost_unknown_count,
-    billing_custom_nanos,
-    billing_usd_unconverted_nanos,
-    billing_charged_count,
-    billing_unknown_count,
-    image_count_sum,
-    input_characters_sum,
-    audio_duration_ms_sum,
-    audio_duration_known_count
-) VALUES (
-    NEW.scope,
-    NEW.identity,
-    NEW.bucket_start,
-    NEW.entity_id,
-    NEW.label,
-    NEW.request_count,
-    NEW.terminal_request_count,
-    NEW.failed_request_count,
-    NEW.recovered_request_count,
-    NEW.recovery_known_request_count,
-    NEW.upstream_request_count,
-    NEW.upstream_error_count,
-    NEW.input_tokens_sum,
-    NEW.input_tokens_known,
-    NEW.output_tokens_sum,
-    NEW.output_tokens_known,
-    NEW.cache_read_tokens_sum,
-    NEW.cache_read_tokens_known,
-    NEW.cache_write_tokens_sum,
-    NEW.cache_write_tokens_known,
-    NEW.reasoning_tokens_sum,
-    NEW.reasoning_tokens_known,
-    NEW.duration_ms_sum,
-    NEW.duration_ms_count,
-    NEW.first_token_ms_sum,
-    NEW.first_token_ms_count,
-    NEW.successful_attempt_count,
-    NEW.successful_output_known_count,
-    NEW.successful_duration_known_count,
-    NEW.successful_output_sum,
-    NEW.successful_duration_sum,
-    NEW.last_used_at,
-    NEW.cost_custom_nanos,
-    NEW.cost_usd_unconverted_nanos,
-    NEW.cost_known_count,
-    NEW.cost_unknown_count,
-    NEW.payg_cost_custom_nanos,
-    NEW.payg_cost_usd_unconverted_nanos,
-    NEW.payg_cost_known_count,
-    NEW.payg_cost_unknown_count,
-    NEW.billing_custom_nanos,
-    NEW.billing_usd_unconverted_nanos,
-    NEW.billing_charged_count,
-    NEW.billing_unknown_count,
-    NEW.image_count_sum,
-    NEW.input_characters_sum,
-    NEW.audio_duration_ms_sum,
-    NEW.audio_duration_known_count
-) ON CONFLICT (scope, identity, bucket_start) DO UPDATE SET
+INSERT INTO stats_usage_buckets (scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count)
+VALUES (NEW.scope, NEW.identity, NEW.bucket_start, NEW.entity_id, NEW.label, NEW.request_count, NEW.terminal_request_count, NEW.failed_request_count, NEW.recovered_request_count, NEW.recovery_known_request_count, NEW.upstream_request_count, NEW.upstream_error_count, NEW.input_tokens_sum, NEW.input_tokens_known, NEW.output_tokens_sum, NEW.output_tokens_known, NEW.cache_read_tokens_sum, NEW.cache_read_tokens_known, NEW.cache_write_tokens_sum, NEW.cache_write_tokens_known, NEW.reasoning_tokens_sum, NEW.reasoning_tokens_known, NEW.duration_ms_sum, NEW.duration_ms_count, NEW.first_token_ms_sum, NEW.first_token_ms_count, NEW.successful_attempt_count, NEW.successful_output_known_count, NEW.successful_duration_known_count, NEW.successful_output_sum, NEW.successful_duration_sum, NEW.last_used_at, NEW.cost_custom_nanos, NEW.cost_usd_unconverted_nanos, NEW.cost_known_count, NEW.cost_unknown_count, NEW.payg_cost_custom_nanos, NEW.payg_cost_usd_unconverted_nanos, NEW.payg_cost_known_count, NEW.payg_cost_unknown_count, NEW.billing_custom_nanos, NEW.billing_usd_unconverted_nanos, NEW.billing_charged_count, NEW.billing_unknown_count, NEW.image_count_sum, NEW.input_characters_sum, NEW.audio_duration_ms_sum, NEW.audio_duration_known_count, NEW.tps_excluded_attempt_count)
+ON CONFLICT (scope, identity, bucket_start) DO UPDATE SET
     request_count = stats_usage_buckets.request_count + excluded.request_count - OLD.request_count,
     terminal_request_count = stats_usage_buckets.terminal_request_count + excluded.terminal_request_count - OLD.terminal_request_count,
     failed_request_count = stats_usage_buckets.failed_request_count + excluded.failed_request_count - OLD.failed_request_count,
@@ -824,6 +443,7 @@ INSERT INTO stats_usage_buckets (
     input_characters_sum = stats_usage_buckets.input_characters_sum + excluded.input_characters_sum - OLD.input_characters_sum,
     audio_duration_ms_sum = stats_usage_buckets.audio_duration_ms_sum + excluded.audio_duration_ms_sum - OLD.audio_duration_ms_sum,
     audio_duration_known_count = stats_usage_buckets.audio_duration_known_count + excluded.audio_duration_known_count - OLD.audio_duration_known_count,
+    tps_excluded_attempt_count = stats_usage_buckets.tps_excluded_attempt_count + excluded.tps_excluded_attempt_count - OLD.tps_excluded_attempt_count,
     label = excluded.label,
     last_used_at = GREATEST(stats_usage_buckets.last_used_at, excluded.last_used_at);
     RETURN NEW;
@@ -850,121 +470,13 @@ BEGIN
             SELECT s.scope, s.identity, s.bucket_start FROM stats_usage_rejection_source AS s WHERE s.source_id = NEW.id
           );
     END IF;
-INSERT INTO stats_usage_checkpoints (
-    source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
-    terminal_request_count, failed_request_count, recovered_request_count,
-    recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum,
-    input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
-    cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum,
-    reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum,
-    first_token_ms_count, successful_attempt_count, successful_output_known_count,
-    successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at,
-    cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count,
-    payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count,
-    payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos,
-    billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum,
-    audio_duration_ms_sum, audio_duration_known_count
-)
-SELECT
-    source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
-    terminal_request_count, failed_request_count, recovered_request_count,
-    recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum,
-    input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
-    cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum,
-    reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum,
-    first_token_ms_count, successful_attempt_count, successful_output_known_count,
-    successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at,
-    cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count,
-    payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count,
-    payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos,
-    billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum,
-    audio_duration_ms_sum, audio_duration_known_count
+INSERT INTO stats_usage_checkpoints (source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count)
+SELECT source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count
 FROM stats_usage_rejection_source
 WHERE source_id = NEW.id
 ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
-    (
-        entity_id, label, request_count, terminal_request_count, failed_request_count,
-        recovered_request_count, recovery_known_request_count, upstream_request_count,
-        upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum,
-        output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum,
-        cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum,
-        duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count,
-        successful_output_known_count, successful_duration_known_count, successful_output_sum,
-        successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos,
-        cost_known_count, cost_unknown_count, payg_cost_custom_nanos,
-        payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count,
-        billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count,
-        billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum,
-        audio_duration_known_count
-    ) = (
-        EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count,
-        EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count,
-        EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count,
-        EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known,
-        EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum,
-        EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum,
-        EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum,
-        EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count,
-        EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count,
-        EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count,
-        EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum,
-        EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos,
-        EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count,
-        EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos,
-        EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count,
-        EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos,
-        EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum,
-        EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum,
-        EXCLUDED.audio_duration_known_count
-    )
-WHERE (
-    stats_usage_checkpoints.entity_id, stats_usage_checkpoints.label,
-    stats_usage_checkpoints.request_count, stats_usage_checkpoints.terminal_request_count,
-    stats_usage_checkpoints.failed_request_count, stats_usage_checkpoints.recovered_request_count,
-    stats_usage_checkpoints.recovery_known_request_count,
-    stats_usage_checkpoints.upstream_request_count, stats_usage_checkpoints.upstream_error_count,
-    stats_usage_checkpoints.input_tokens_sum, stats_usage_checkpoints.input_tokens_known,
-    stats_usage_checkpoints.output_tokens_sum, stats_usage_checkpoints.output_tokens_known,
-    stats_usage_checkpoints.cache_read_tokens_sum, stats_usage_checkpoints.cache_read_tokens_known,
-    stats_usage_checkpoints.cache_write_tokens_sum,
-    stats_usage_checkpoints.cache_write_tokens_known, stats_usage_checkpoints.reasoning_tokens_sum,
-    stats_usage_checkpoints.reasoning_tokens_known, stats_usage_checkpoints.duration_ms_sum,
-    stats_usage_checkpoints.duration_ms_count, stats_usage_checkpoints.first_token_ms_sum,
-    stats_usage_checkpoints.first_token_ms_count, stats_usage_checkpoints.successful_attempt_count,
-    stats_usage_checkpoints.successful_output_known_count,
-    stats_usage_checkpoints.successful_duration_known_count,
-    stats_usage_checkpoints.successful_output_sum, stats_usage_checkpoints.successful_duration_sum,
-    stats_usage_checkpoints.last_used_at, stats_usage_checkpoints.cost_custom_nanos,
-    stats_usage_checkpoints.cost_usd_unconverted_nanos, stats_usage_checkpoints.cost_known_count,
-    stats_usage_checkpoints.cost_unknown_count, stats_usage_checkpoints.payg_cost_custom_nanos,
-    stats_usage_checkpoints.payg_cost_usd_unconverted_nanos,
-    stats_usage_checkpoints.payg_cost_known_count, stats_usage_checkpoints.payg_cost_unknown_count,
-    stats_usage_checkpoints.billing_custom_nanos,
-    stats_usage_checkpoints.billing_usd_unconverted_nanos,
-    stats_usage_checkpoints.billing_charged_count, stats_usage_checkpoints.billing_unknown_count,
-    stats_usage_checkpoints.image_count_sum, stats_usage_checkpoints.input_characters_sum,
-    stats_usage_checkpoints.audio_duration_ms_sum, stats_usage_checkpoints.audio_duration_known_count
-) IS DISTINCT FROM (
-    EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count,
-    EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count,
-    EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count,
-    EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known,
-    EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum,
-    EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum,
-    EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum,
-    EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count,
-    EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count,
-    EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count,
-    EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum,
-    EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos,
-    EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count,
-    EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos,
-    EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count,
-    EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos,
-    EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum,
-    EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum,
-    EXCLUDED.audio_duration_known_count
-);
+    (entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count) = (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count)
+WHERE (stats_usage_checkpoints.entity_id, stats_usage_checkpoints.label, stats_usage_checkpoints.request_count, stats_usage_checkpoints.terminal_request_count, stats_usage_checkpoints.failed_request_count, stats_usage_checkpoints.recovered_request_count, stats_usage_checkpoints.recovery_known_request_count, stats_usage_checkpoints.upstream_request_count, stats_usage_checkpoints.upstream_error_count, stats_usage_checkpoints.input_tokens_sum, stats_usage_checkpoints.input_tokens_known, stats_usage_checkpoints.output_tokens_sum, stats_usage_checkpoints.output_tokens_known, stats_usage_checkpoints.cache_read_tokens_sum, stats_usage_checkpoints.cache_read_tokens_known, stats_usage_checkpoints.cache_write_tokens_sum, stats_usage_checkpoints.cache_write_tokens_known, stats_usage_checkpoints.reasoning_tokens_sum, stats_usage_checkpoints.reasoning_tokens_known, stats_usage_checkpoints.duration_ms_sum, stats_usage_checkpoints.duration_ms_count, stats_usage_checkpoints.first_token_ms_sum, stats_usage_checkpoints.first_token_ms_count, stats_usage_checkpoints.successful_attempt_count, stats_usage_checkpoints.successful_output_known_count, stats_usage_checkpoints.successful_duration_known_count, stats_usage_checkpoints.successful_output_sum, stats_usage_checkpoints.successful_duration_sum, stats_usage_checkpoints.last_used_at, stats_usage_checkpoints.cost_custom_nanos, stats_usage_checkpoints.cost_usd_unconverted_nanos, stats_usage_checkpoints.cost_known_count, stats_usage_checkpoints.cost_unknown_count, stats_usage_checkpoints.payg_cost_custom_nanos, stats_usage_checkpoints.payg_cost_usd_unconverted_nanos, stats_usage_checkpoints.payg_cost_known_count, stats_usage_checkpoints.payg_cost_unknown_count, stats_usage_checkpoints.billing_custom_nanos, stats_usage_checkpoints.billing_usd_unconverted_nanos, stats_usage_checkpoints.billing_charged_count, stats_usage_checkpoints.billing_unknown_count, stats_usage_checkpoints.image_count_sum, stats_usage_checkpoints.input_characters_sum, stats_usage_checkpoints.audio_duration_ms_sum, stats_usage_checkpoints.audio_duration_known_count, stats_usage_checkpoints.tps_excluded_attempt_count) IS DISTINCT FROM (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count);
     RETURN NEW;
 END $$;
 
@@ -989,121 +501,13 @@ BEGIN
             SELECT s.scope, s.identity, s.bucket_start FROM stats_usage_run_source AS s WHERE s.source_id = NEW.id
           );
     END IF;
-INSERT INTO stats_usage_checkpoints (
-    source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
-    terminal_request_count, failed_request_count, recovered_request_count,
-    recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum,
-    input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
-    cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum,
-    reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum,
-    first_token_ms_count, successful_attempt_count, successful_output_known_count,
-    successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at,
-    cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count,
-    payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count,
-    payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos,
-    billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum,
-    audio_duration_ms_sum, audio_duration_known_count
-)
-SELECT
-    source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
-    terminal_request_count, failed_request_count, recovered_request_count,
-    recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum,
-    input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
-    cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum,
-    reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum,
-    first_token_ms_count, successful_attempt_count, successful_output_known_count,
-    successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at,
-    cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count,
-    payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count,
-    payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos,
-    billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum,
-    audio_duration_ms_sum, audio_duration_known_count
+INSERT INTO stats_usage_checkpoints (source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count)
+SELECT source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count
 FROM stats_usage_run_source
 WHERE source_id = NEW.id
 ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
-    (
-        entity_id, label, request_count, terminal_request_count, failed_request_count,
-        recovered_request_count, recovery_known_request_count, upstream_request_count,
-        upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum,
-        output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum,
-        cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum,
-        duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count,
-        successful_output_known_count, successful_duration_known_count, successful_output_sum,
-        successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos,
-        cost_known_count, cost_unknown_count, payg_cost_custom_nanos,
-        payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count,
-        billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count,
-        billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum,
-        audio_duration_known_count
-    ) = (
-        EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count,
-        EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count,
-        EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count,
-        EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known,
-        EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum,
-        EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum,
-        EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum,
-        EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count,
-        EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count,
-        EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count,
-        EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum,
-        EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos,
-        EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count,
-        EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos,
-        EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count,
-        EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos,
-        EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum,
-        EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum,
-        EXCLUDED.audio_duration_known_count
-    )
-WHERE (
-    stats_usage_checkpoints.entity_id, stats_usage_checkpoints.label,
-    stats_usage_checkpoints.request_count, stats_usage_checkpoints.terminal_request_count,
-    stats_usage_checkpoints.failed_request_count, stats_usage_checkpoints.recovered_request_count,
-    stats_usage_checkpoints.recovery_known_request_count,
-    stats_usage_checkpoints.upstream_request_count, stats_usage_checkpoints.upstream_error_count,
-    stats_usage_checkpoints.input_tokens_sum, stats_usage_checkpoints.input_tokens_known,
-    stats_usage_checkpoints.output_tokens_sum, stats_usage_checkpoints.output_tokens_known,
-    stats_usage_checkpoints.cache_read_tokens_sum, stats_usage_checkpoints.cache_read_tokens_known,
-    stats_usage_checkpoints.cache_write_tokens_sum,
-    stats_usage_checkpoints.cache_write_tokens_known, stats_usage_checkpoints.reasoning_tokens_sum,
-    stats_usage_checkpoints.reasoning_tokens_known, stats_usage_checkpoints.duration_ms_sum,
-    stats_usage_checkpoints.duration_ms_count, stats_usage_checkpoints.first_token_ms_sum,
-    stats_usage_checkpoints.first_token_ms_count, stats_usage_checkpoints.successful_attempt_count,
-    stats_usage_checkpoints.successful_output_known_count,
-    stats_usage_checkpoints.successful_duration_known_count,
-    stats_usage_checkpoints.successful_output_sum, stats_usage_checkpoints.successful_duration_sum,
-    stats_usage_checkpoints.last_used_at, stats_usage_checkpoints.cost_custom_nanos,
-    stats_usage_checkpoints.cost_usd_unconverted_nanos, stats_usage_checkpoints.cost_known_count,
-    stats_usage_checkpoints.cost_unknown_count, stats_usage_checkpoints.payg_cost_custom_nanos,
-    stats_usage_checkpoints.payg_cost_usd_unconverted_nanos,
-    stats_usage_checkpoints.payg_cost_known_count, stats_usage_checkpoints.payg_cost_unknown_count,
-    stats_usage_checkpoints.billing_custom_nanos,
-    stats_usage_checkpoints.billing_usd_unconverted_nanos,
-    stats_usage_checkpoints.billing_charged_count, stats_usage_checkpoints.billing_unknown_count,
-    stats_usage_checkpoints.image_count_sum, stats_usage_checkpoints.input_characters_sum,
-    stats_usage_checkpoints.audio_duration_ms_sum, stats_usage_checkpoints.audio_duration_known_count
-) IS DISTINCT FROM (
-    EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count,
-    EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count,
-    EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count,
-    EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known,
-    EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum,
-    EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum,
-    EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum,
-    EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count,
-    EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count,
-    EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count,
-    EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum,
-    EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos,
-    EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count,
-    EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos,
-    EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count,
-    EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos,
-    EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum,
-    EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum,
-    EXCLUDED.audio_duration_known_count
-);
+    (entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count) = (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count)
+WHERE (stats_usage_checkpoints.entity_id, stats_usage_checkpoints.label, stats_usage_checkpoints.request_count, stats_usage_checkpoints.terminal_request_count, stats_usage_checkpoints.failed_request_count, stats_usage_checkpoints.recovered_request_count, stats_usage_checkpoints.recovery_known_request_count, stats_usage_checkpoints.upstream_request_count, stats_usage_checkpoints.upstream_error_count, stats_usage_checkpoints.input_tokens_sum, stats_usage_checkpoints.input_tokens_known, stats_usage_checkpoints.output_tokens_sum, stats_usage_checkpoints.output_tokens_known, stats_usage_checkpoints.cache_read_tokens_sum, stats_usage_checkpoints.cache_read_tokens_known, stats_usage_checkpoints.cache_write_tokens_sum, stats_usage_checkpoints.cache_write_tokens_known, stats_usage_checkpoints.reasoning_tokens_sum, stats_usage_checkpoints.reasoning_tokens_known, stats_usage_checkpoints.duration_ms_sum, stats_usage_checkpoints.duration_ms_count, stats_usage_checkpoints.first_token_ms_sum, stats_usage_checkpoints.first_token_ms_count, stats_usage_checkpoints.successful_attempt_count, stats_usage_checkpoints.successful_output_known_count, stats_usage_checkpoints.successful_duration_known_count, stats_usage_checkpoints.successful_output_sum, stats_usage_checkpoints.successful_duration_sum, stats_usage_checkpoints.last_used_at, stats_usage_checkpoints.cost_custom_nanos, stats_usage_checkpoints.cost_usd_unconverted_nanos, stats_usage_checkpoints.cost_known_count, stats_usage_checkpoints.cost_unknown_count, stats_usage_checkpoints.payg_cost_custom_nanos, stats_usage_checkpoints.payg_cost_usd_unconverted_nanos, stats_usage_checkpoints.payg_cost_known_count, stats_usage_checkpoints.payg_cost_unknown_count, stats_usage_checkpoints.billing_custom_nanos, stats_usage_checkpoints.billing_usd_unconverted_nanos, stats_usage_checkpoints.billing_charged_count, stats_usage_checkpoints.billing_unknown_count, stats_usage_checkpoints.image_count_sum, stats_usage_checkpoints.input_characters_sum, stats_usage_checkpoints.audio_duration_ms_sum, stats_usage_checkpoints.audio_duration_known_count, stats_usage_checkpoints.tps_excluded_attempt_count) IS DISTINCT FROM (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count);
     RETURN NEW;
 END $$;
 
@@ -1128,121 +532,22 @@ BEGIN
             SELECT s.scope, s.identity, s.bucket_start FROM stats_usage_turn_source AS s WHERE s.source_id = NEW.id
           );
     END IF;
-INSERT INTO stats_usage_checkpoints (
-    source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
-    terminal_request_count, failed_request_count, recovered_request_count,
-    recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum,
-    input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
-    cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum,
-    reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum,
-    first_token_ms_count, successful_attempt_count, successful_output_known_count,
-    successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at,
-    cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count,
-    payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count,
-    payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos,
-    billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum,
-    audio_duration_ms_sum, audio_duration_known_count
-)
-SELECT
-    source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count,
-    terminal_request_count, failed_request_count, recovered_request_count,
-    recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum,
-    input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum,
-    cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum,
-    reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum,
-    first_token_ms_count, successful_attempt_count, successful_output_known_count,
-    successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at,
-    cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count,
-    payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count,
-    payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos,
-    billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum,
-    audio_duration_ms_sum, audio_duration_known_count
+INSERT INTO stats_usage_checkpoints (source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count)
+SELECT source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count
 FROM stats_usage_turn_source
 WHERE source_id = NEW.id
 ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
-    (
-        entity_id, label, request_count, terminal_request_count, failed_request_count,
-        recovered_request_count, recovery_known_request_count, upstream_request_count,
-        upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum,
-        output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum,
-        cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum,
-        duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count,
-        successful_output_known_count, successful_duration_known_count, successful_output_sum,
-        successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos,
-        cost_known_count, cost_unknown_count, payg_cost_custom_nanos,
-        payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count,
-        billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count,
-        billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum,
-        audio_duration_known_count
-    ) = (
-        EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count,
-        EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count,
-        EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count,
-        EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known,
-        EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum,
-        EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum,
-        EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum,
-        EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count,
-        EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count,
-        EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count,
-        EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum,
-        EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos,
-        EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count,
-        EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos,
-        EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count,
-        EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos,
-        EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum,
-        EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum,
-        EXCLUDED.audio_duration_known_count
-    )
-WHERE (
-    stats_usage_checkpoints.entity_id, stats_usage_checkpoints.label,
-    stats_usage_checkpoints.request_count, stats_usage_checkpoints.terminal_request_count,
-    stats_usage_checkpoints.failed_request_count, stats_usage_checkpoints.recovered_request_count,
-    stats_usage_checkpoints.recovery_known_request_count,
-    stats_usage_checkpoints.upstream_request_count, stats_usage_checkpoints.upstream_error_count,
-    stats_usage_checkpoints.input_tokens_sum, stats_usage_checkpoints.input_tokens_known,
-    stats_usage_checkpoints.output_tokens_sum, stats_usage_checkpoints.output_tokens_known,
-    stats_usage_checkpoints.cache_read_tokens_sum, stats_usage_checkpoints.cache_read_tokens_known,
-    stats_usage_checkpoints.cache_write_tokens_sum,
-    stats_usage_checkpoints.cache_write_tokens_known, stats_usage_checkpoints.reasoning_tokens_sum,
-    stats_usage_checkpoints.reasoning_tokens_known, stats_usage_checkpoints.duration_ms_sum,
-    stats_usage_checkpoints.duration_ms_count, stats_usage_checkpoints.first_token_ms_sum,
-    stats_usage_checkpoints.first_token_ms_count, stats_usage_checkpoints.successful_attempt_count,
-    stats_usage_checkpoints.successful_output_known_count,
-    stats_usage_checkpoints.successful_duration_known_count,
-    stats_usage_checkpoints.successful_output_sum, stats_usage_checkpoints.successful_duration_sum,
-    stats_usage_checkpoints.last_used_at, stats_usage_checkpoints.cost_custom_nanos,
-    stats_usage_checkpoints.cost_usd_unconverted_nanos, stats_usage_checkpoints.cost_known_count,
-    stats_usage_checkpoints.cost_unknown_count, stats_usage_checkpoints.payg_cost_custom_nanos,
-    stats_usage_checkpoints.payg_cost_usd_unconverted_nanos,
-    stats_usage_checkpoints.payg_cost_known_count, stats_usage_checkpoints.payg_cost_unknown_count,
-    stats_usage_checkpoints.billing_custom_nanos,
-    stats_usage_checkpoints.billing_usd_unconverted_nanos,
-    stats_usage_checkpoints.billing_charged_count, stats_usage_checkpoints.billing_unknown_count,
-    stats_usage_checkpoints.image_count_sum, stats_usage_checkpoints.input_characters_sum,
-    stats_usage_checkpoints.audio_duration_ms_sum, stats_usage_checkpoints.audio_duration_known_count
-) IS DISTINCT FROM (
-    EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count,
-    EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count,
-    EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count,
-    EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known,
-    EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum,
-    EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum,
-    EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum,
-    EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count,
-    EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count,
-    EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count,
-    EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum,
-    EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos,
-    EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count,
-    EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos,
-    EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count,
-    EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos,
-    EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum,
-    EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum,
-    EXCLUDED.audio_duration_known_count
-);
+    (entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count) = (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count)
+WHERE (stats_usage_checkpoints.entity_id, stats_usage_checkpoints.label, stats_usage_checkpoints.request_count, stats_usage_checkpoints.terminal_request_count, stats_usage_checkpoints.failed_request_count, stats_usage_checkpoints.recovered_request_count, stats_usage_checkpoints.recovery_known_request_count, stats_usage_checkpoints.upstream_request_count, stats_usage_checkpoints.upstream_error_count, stats_usage_checkpoints.input_tokens_sum, stats_usage_checkpoints.input_tokens_known, stats_usage_checkpoints.output_tokens_sum, stats_usage_checkpoints.output_tokens_known, stats_usage_checkpoints.cache_read_tokens_sum, stats_usage_checkpoints.cache_read_tokens_known, stats_usage_checkpoints.cache_write_tokens_sum, stats_usage_checkpoints.cache_write_tokens_known, stats_usage_checkpoints.reasoning_tokens_sum, stats_usage_checkpoints.reasoning_tokens_known, stats_usage_checkpoints.duration_ms_sum, stats_usage_checkpoints.duration_ms_count, stats_usage_checkpoints.first_token_ms_sum, stats_usage_checkpoints.first_token_ms_count, stats_usage_checkpoints.successful_attempt_count, stats_usage_checkpoints.successful_output_known_count, stats_usage_checkpoints.successful_duration_known_count, stats_usage_checkpoints.successful_output_sum, stats_usage_checkpoints.successful_duration_sum, stats_usage_checkpoints.last_used_at, stats_usage_checkpoints.cost_custom_nanos, stats_usage_checkpoints.cost_usd_unconverted_nanos, stats_usage_checkpoints.cost_known_count, stats_usage_checkpoints.cost_unknown_count, stats_usage_checkpoints.payg_cost_custom_nanos, stats_usage_checkpoints.payg_cost_usd_unconverted_nanos, stats_usage_checkpoints.payg_cost_known_count, stats_usage_checkpoints.payg_cost_unknown_count, stats_usage_checkpoints.billing_custom_nanos, stats_usage_checkpoints.billing_usd_unconverted_nanos, stats_usage_checkpoints.billing_charged_count, stats_usage_checkpoints.billing_unknown_count, stats_usage_checkpoints.image_count_sum, stats_usage_checkpoints.input_characters_sum, stats_usage_checkpoints.audio_duration_ms_sum, stats_usage_checkpoints.audio_duration_known_count, stats_usage_checkpoints.tps_excluded_attempt_count) IS DISTINCT FROM (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count);
+    IF TG_OP = 'UPDATE' AND (OLD.route_id IS DISTINCT FROM NEW.route_id OR OLD.route_purpose IS DISTINCT FROM NEW.route_purpose) THEN
+INSERT INTO stats_usage_checkpoints (source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count)
+SELECT source_kind, source_id, scope, identity, bucket_start, entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count
+FROM stats_usage_attempt_source
+WHERE source_id IN (SELECT a2.id FROM target_attempt_observations a2 WHERE a2.model_turn_id = NEW.id)
+ON CONFLICT (source_kind, source_id, scope, identity, bucket_start) DO UPDATE SET
+    (entity_id, label, request_count, terminal_request_count, failed_request_count, recovered_request_count, recovery_known_request_count, upstream_request_count, upstream_error_count, input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known, cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known, reasoning_tokens_sum, reasoning_tokens_known, duration_ms_sum, duration_ms_count, first_token_ms_sum, first_token_ms_count, successful_attempt_count, successful_output_known_count, successful_duration_known_count, successful_output_sum, successful_duration_sum, last_used_at, cost_custom_nanos, cost_usd_unconverted_nanos, cost_known_count, cost_unknown_count, payg_cost_custom_nanos, payg_cost_usd_unconverted_nanos, payg_cost_known_count, payg_cost_unknown_count, billing_custom_nanos, billing_usd_unconverted_nanos, billing_charged_count, billing_unknown_count, image_count_sum, input_characters_sum, audio_duration_ms_sum, audio_duration_known_count, tps_excluded_attempt_count) = (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count)
+WHERE (stats_usage_checkpoints.entity_id, stats_usage_checkpoints.label, stats_usage_checkpoints.request_count, stats_usage_checkpoints.terminal_request_count, stats_usage_checkpoints.failed_request_count, stats_usage_checkpoints.recovered_request_count, stats_usage_checkpoints.recovery_known_request_count, stats_usage_checkpoints.upstream_request_count, stats_usage_checkpoints.upstream_error_count, stats_usage_checkpoints.input_tokens_sum, stats_usage_checkpoints.input_tokens_known, stats_usage_checkpoints.output_tokens_sum, stats_usage_checkpoints.output_tokens_known, stats_usage_checkpoints.cache_read_tokens_sum, stats_usage_checkpoints.cache_read_tokens_known, stats_usage_checkpoints.cache_write_tokens_sum, stats_usage_checkpoints.cache_write_tokens_known, stats_usage_checkpoints.reasoning_tokens_sum, stats_usage_checkpoints.reasoning_tokens_known, stats_usage_checkpoints.duration_ms_sum, stats_usage_checkpoints.duration_ms_count, stats_usage_checkpoints.first_token_ms_sum, stats_usage_checkpoints.first_token_ms_count, stats_usage_checkpoints.successful_attempt_count, stats_usage_checkpoints.successful_output_known_count, stats_usage_checkpoints.successful_duration_known_count, stats_usage_checkpoints.successful_output_sum, stats_usage_checkpoints.successful_duration_sum, stats_usage_checkpoints.last_used_at, stats_usage_checkpoints.cost_custom_nanos, stats_usage_checkpoints.cost_usd_unconverted_nanos, stats_usage_checkpoints.cost_known_count, stats_usage_checkpoints.cost_unknown_count, stats_usage_checkpoints.payg_cost_custom_nanos, stats_usage_checkpoints.payg_cost_usd_unconverted_nanos, stats_usage_checkpoints.payg_cost_known_count, stats_usage_checkpoints.payg_cost_unknown_count, stats_usage_checkpoints.billing_custom_nanos, stats_usage_checkpoints.billing_usd_unconverted_nanos, stats_usage_checkpoints.billing_charged_count, stats_usage_checkpoints.billing_unknown_count, stats_usage_checkpoints.image_count_sum, stats_usage_checkpoints.input_characters_sum, stats_usage_checkpoints.audio_duration_ms_sum, stats_usage_checkpoints.audio_duration_known_count, stats_usage_checkpoints.tps_excluded_attempt_count) IS DISTINCT FROM (EXCLUDED.entity_id, EXCLUDED.label, EXCLUDED.request_count, EXCLUDED.terminal_request_count, EXCLUDED.failed_request_count, EXCLUDED.recovered_request_count, EXCLUDED.recovery_known_request_count, EXCLUDED.upstream_request_count, EXCLUDED.upstream_error_count, EXCLUDED.input_tokens_sum, EXCLUDED.input_tokens_known, EXCLUDED.output_tokens_sum, EXCLUDED.output_tokens_known, EXCLUDED.cache_read_tokens_sum, EXCLUDED.cache_read_tokens_known, EXCLUDED.cache_write_tokens_sum, EXCLUDED.cache_write_tokens_known, EXCLUDED.reasoning_tokens_sum, EXCLUDED.reasoning_tokens_known, EXCLUDED.duration_ms_sum, EXCLUDED.duration_ms_count, EXCLUDED.first_token_ms_sum, EXCLUDED.first_token_ms_count, EXCLUDED.successful_attempt_count, EXCLUDED.successful_output_known_count, EXCLUDED.successful_duration_known_count, EXCLUDED.successful_output_sum, EXCLUDED.successful_duration_sum, EXCLUDED.last_used_at, EXCLUDED.cost_custom_nanos, EXCLUDED.cost_usd_unconverted_nanos, EXCLUDED.cost_known_count, EXCLUDED.cost_unknown_count, EXCLUDED.payg_cost_custom_nanos, EXCLUDED.payg_cost_usd_unconverted_nanos, EXCLUDED.payg_cost_known_count, EXCLUDED.payg_cost_unknown_count, EXCLUDED.billing_custom_nanos, EXCLUDED.billing_usd_unconverted_nanos, EXCLUDED.billing_charged_count, EXCLUDED.billing_unknown_count, EXCLUDED.image_count_sum, EXCLUDED.input_characters_sum, EXCLUDED.audio_duration_ms_sum, EXCLUDED.audio_duration_known_count, EXCLUDED.tps_excluded_attempt_count);
+    END IF;
     RETURN NEW;
 END $$;
 
@@ -1891,7 +1196,9 @@ CREATE TABLE public.model_turn_observations (
     finished_at bigint,
     last_event_sequence bigint NOT NULL,
     estimated_input_tokens bigint,
-    CONSTRAINT model_turn_observations_estimated_input_tokens_check CHECK ((estimated_input_tokens >= 0))
+    route_purpose text,
+    CONSTRAINT model_turn_observations_estimated_input_tokens_check CHECK ((estimated_input_tokens >= 0)),
+    CONSTRAINT model_turn_observations_route_purpose_check CHECK (((route_purpose IS NULL) OR (route_purpose = ANY (ARRAY['inference'::text, 'image_generation'::text, 'web_search'::text, 'audio_speech'::text, 'audio_transcription'::text]))))
 );
 
 
@@ -2476,7 +1783,9 @@ CREATE TABLE public.target_attempt_observations (
     engine_id text,
     image_count bigint,
     input_characters bigint,
-    audio_duration_ms bigint
+    audio_duration_ms bigint,
+    route_purpose text,
+    CONSTRAINT target_attempt_observations_route_purpose_check CHECK (((route_purpose IS NULL) OR (route_purpose = ANY (ARRAY['inference'::text, 'image_generation'::text, 'web_search'::text, 'audio_speech'::text, 'audio_transcription'::text]))))
 );
 
 
@@ -2506,15 +1815,29 @@ CREATE VIEW public.stats_usage_attempt_source AS
             ELSE 0
         END AS upstream_error_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN
+            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
             CASE
-                WHEN (a.input_tokens > a.cache_read_tokens) THEN (a.input_tokens - a.cache_read_tokens)
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) <> 'inference'::text))) THEN
+            CASE
+                WHEN (a.input_tokens > COALESCE(a.cache_read_tokens, (0)::bigint)) THEN (a.input_tokens - COALESCE(a.cache_read_tokens, (0)::bigint))
                 ELSE (0)::bigint
             END
             ELSE (0)::bigint
         END AS input_tokens_sum,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) <> 'inference'::text))) THEN 1
             ELSE 0
         END AS input_tokens_known,
         CASE
@@ -2564,19 +1887,47 @@ CREATE VIEW public.stats_usage_attempt_source AS
             ELSE 0
         END AS successful_attempt_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
             ELSE 0
         END AS successful_output_known_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN 1
             ELSE 0
         END AS successful_duration_known_count,
         CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.output_tokens, (0)::bigint)
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text)) THEN COALESCE(a.output_tokens, (0)::bigint)
             ELSE (0)::bigint
         END AS successful_output_sum,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN a.duration_ms
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN a.duration_ms
             ELSE (0)::bigint
         END AS successful_duration_sum,
     t.started_at AS last_used_at,
@@ -2643,7 +1994,18 @@ CREATE VIEW public.stats_usage_attempt_source AS
         CASE
             WHEN ((a.status = 'completed'::text) AND (a.audio_duration_ms IS NOT NULL)) THEN 1
             ELSE 0
-        END AS audio_duration_known_count
+        END AS audio_duration_known_count,
+        CASE
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) <> 'inference'::text)) THEN 1
+            ELSE 0
+        END AS tps_excluded_attempt_count
    FROM (public.target_attempt_observations a
      JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
 UNION ALL
@@ -2662,15 +2024,29 @@ UNION ALL
     0 AS upstream_request_count,
     0 AS upstream_error_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN
+            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
             CASE
-                WHEN (a.input_tokens > a.cache_read_tokens) THEN (a.input_tokens - a.cache_read_tokens)
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) <> 'inference'::text))) THEN
+            CASE
+                WHEN (a.input_tokens > COALESCE(a.cache_read_tokens, (0)::bigint)) THEN (a.input_tokens - COALESCE(a.cache_read_tokens, (0)::bigint))
                 ELSE (0)::bigint
             END
             ELSE (0)::bigint
         END AS input_tokens_sum,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) <> 'inference'::text))) THEN 1
             ELSE 0
         END AS input_tokens_known,
         CASE
@@ -2720,19 +2096,47 @@ UNION ALL
             ELSE 0
         END AS successful_attempt_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
             ELSE 0
         END AS successful_output_known_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN 1
             ELSE 0
         END AS successful_duration_known_count,
         CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.output_tokens, (0)::bigint)
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text)) THEN COALESCE(a.output_tokens, (0)::bigint)
             ELSE (0)::bigint
         END AS successful_output_sum,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN a.duration_ms
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN a.duration_ms
             ELSE (0)::bigint
         END AS successful_duration_sum,
     t.started_at AS last_used_at,
@@ -2799,7 +2203,18 @@ UNION ALL
         CASE
             WHEN ((a.status = 'completed'::text) AND (a.audio_duration_ms IS NOT NULL)) THEN 1
             ELSE 0
-        END AS audio_duration_known_count
+        END AS audio_duration_known_count,
+        CASE
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) <> 'inference'::text)) THEN 1
+            ELSE 0
+        END AS tps_excluded_attempt_count
    FROM (public.target_attempt_observations a
      JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
 UNION ALL
@@ -2818,15 +2233,29 @@ UNION ALL
     0 AS upstream_request_count,
     0 AS upstream_error_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN
+            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
             CASE
-                WHEN (a.input_tokens > a.cache_read_tokens) THEN (a.input_tokens - a.cache_read_tokens)
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) <> 'inference'::text))) THEN
+            CASE
+                WHEN (a.input_tokens > COALESCE(a.cache_read_tokens, (0)::bigint)) THEN (a.input_tokens - COALESCE(a.cache_read_tokens, (0)::bigint))
                 ELSE (0)::bigint
             END
             ELSE (0)::bigint
         END AS input_tokens_sum,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) <> 'inference'::text))) THEN 1
             ELSE 0
         END AS input_tokens_known,
         CASE
@@ -2876,19 +2305,47 @@ UNION ALL
             ELSE 0
         END AS successful_attempt_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
             ELSE 0
         END AS successful_output_known_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN 1
             ELSE 0
         END AS successful_duration_known_count,
         CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.output_tokens, (0)::bigint)
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text)) THEN COALESCE(a.output_tokens, (0)::bigint)
             ELSE (0)::bigint
         END AS successful_output_sum,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN a.duration_ms
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN a.duration_ms
             ELSE (0)::bigint
         END AS successful_duration_sum,
     t.started_at AS last_used_at,
@@ -2955,7 +2412,18 @@ UNION ALL
         CASE
             WHEN ((a.status = 'completed'::text) AND (a.audio_duration_ms IS NOT NULL)) THEN 1
             ELSE 0
-        END AS audio_duration_known_count
+        END AS audio_duration_known_count,
+        CASE
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) <> 'inference'::text)) THEN 1
+            ELSE 0
+        END AS tps_excluded_attempt_count
    FROM (public.target_attempt_observations a
      JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
 UNION ALL
@@ -2980,15 +2448,29 @@ UNION ALL
             ELSE 0
         END AS upstream_error_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN
+            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
             CASE
-                WHEN (a.input_tokens > a.cache_read_tokens) THEN (a.input_tokens - a.cache_read_tokens)
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) <> 'inference'::text))) THEN
+            CASE
+                WHEN (a.input_tokens > COALESCE(a.cache_read_tokens, (0)::bigint)) THEN (a.input_tokens - COALESCE(a.cache_read_tokens, (0)::bigint))
                 ELSE (0)::bigint
             END
             ELSE (0)::bigint
         END AS input_tokens_sum,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) <> 'inference'::text))) THEN 1
             ELSE 0
         END AS input_tokens_known,
         CASE
@@ -3041,19 +2523,47 @@ UNION ALL
             ELSE 0
         END AS successful_attempt_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
             ELSE 0
         END AS successful_output_known_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN 1
             ELSE 0
         END AS successful_duration_known_count,
         CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.output_tokens, (0)::bigint)
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text)) THEN COALESCE(a.output_tokens, (0)::bigint)
             ELSE (0)::bigint
         END AS successful_output_sum,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN a.duration_ms
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN a.duration_ms
             ELSE (0)::bigint
         END AS successful_duration_sum,
     t.started_at AS last_used_at,
@@ -3120,7 +2630,18 @@ UNION ALL
         CASE
             WHEN ((a.status = 'completed'::text) AND (a.audio_duration_ms IS NOT NULL)) THEN 1
             ELSE 0
-        END AS audio_duration_known_count
+        END AS audio_duration_known_count,
+        CASE
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) <> 'inference'::text)) THEN 1
+            ELSE 0
+        END AS tps_excluded_attempt_count
    FROM (public.target_attempt_observations a
      JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
   WHERE (a.backend_kind = 'provider'::text)
@@ -3146,15 +2667,29 @@ UNION ALL
             ELSE 0
         END AS upstream_error_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN
+            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
             CASE
-                WHEN (a.input_tokens > a.cache_read_tokens) THEN (a.input_tokens - a.cache_read_tokens)
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) <> 'inference'::text))) THEN
+            CASE
+                WHEN (a.input_tokens > COALESCE(a.cache_read_tokens, (0)::bigint)) THEN (a.input_tokens - COALESCE(a.cache_read_tokens, (0)::bigint))
                 ELSE (0)::bigint
             END
             ELSE (0)::bigint
         END AS input_tokens_sum,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND ((a.cache_read_tokens IS NOT NULL) OR (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) <> 'inference'::text))) THEN 1
             ELSE 0
         END AS input_tokens_known,
         CASE
@@ -3207,19 +2742,47 @@ UNION ALL
             ELSE 0
         END AS successful_attempt_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL)) THEN 1
             ELSE 0
         END AS successful_output_known_count,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN 1
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN 1
             ELSE 0
         END AS successful_duration_known_count,
         CASE
-            WHEN (a.status = 'completed'::text) THEN COALESCE(a.output_tokens, (0)::bigint)
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text)) THEN COALESCE(a.output_tokens, (0)::bigint)
             ELSE (0)::bigint
         END AS successful_output_sum,
         CASE
-            WHEN ((a.status = 'completed'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN a.duration_ms
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) = 'inference'::text) AND (a.output_tokens IS NOT NULL) AND (a.duration_ms IS NOT NULL)) THEN a.duration_ms
             ELSE (0)::bigint
         END AS successful_duration_sum,
     t.started_at AS last_used_at,
@@ -3286,7 +2849,18 @@ UNION ALL
         CASE
             WHEN ((a.status = 'completed'::text) AND (a.audio_duration_ms IS NOT NULL)) THEN 1
             ELSE 0
-        END AS audio_duration_known_count
+        END AS audio_duration_known_count,
+        CASE
+            WHEN ((a.status = 'completed'::text) AND (COALESCE(a.route_purpose, t.route_purpose, ( SELECT m.purpose
+               FROM public.models m
+              WHERE (m.id = t.route_id)
+             LIMIT 1),
+            CASE
+                WHEN (((a.image_count IS NOT NULL) OR (a.input_characters IS NOT NULL) OR (a.audio_duration_ms IS NOT NULL)) AND (a.input_tokens IS NULL) AND (a.output_tokens IS NULL)) THEN 'non_inference'::text
+                ELSE 'inference'::text
+            END) <> 'inference'::text)) THEN 1
+            ELSE 0
+        END AS tps_excluded_attempt_count
    FROM (public.target_attempt_observations a
      JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
   WHERE (a.backend_kind = 'worker'::text);
@@ -3344,7 +2918,9 @@ CREATE TABLE public.stats_usage_buckets (
     image_count_sum bigint DEFAULT 0 NOT NULL,
     input_characters_sum bigint DEFAULT 0 NOT NULL,
     audio_duration_ms_sum bigint DEFAULT 0 NOT NULL,
-    audio_duration_known_count bigint DEFAULT 0 NOT NULL
+    audio_duration_known_count bigint DEFAULT 0 NOT NULL,
+    tps_excluded_attempt_count bigint DEFAULT 0 NOT NULL,
+    CONSTRAINT stats_usage_buckets_tps_excluded_attempt_count_check CHECK ((tps_excluded_attempt_count >= 0))
 );
 
 
@@ -3402,7 +2978,9 @@ CREATE TABLE public.stats_usage_checkpoints (
     image_count_sum bigint DEFAULT 0 NOT NULL,
     input_characters_sum bigint DEFAULT 0 NOT NULL,
     audio_duration_ms_sum bigint DEFAULT 0 NOT NULL,
-    audio_duration_known_count bigint DEFAULT 0 NOT NULL
+    audio_duration_known_count bigint DEFAULT 0 NOT NULL,
+    tps_excluded_attempt_count bigint DEFAULT 0 NOT NULL,
+    CONSTRAINT stats_usage_checkpoints_tps_excluded_attempt_count_check CHECK ((tps_excluded_attempt_count >= 0))
 );
 
 
@@ -3460,7 +3038,8 @@ CREATE VIEW public.stats_usage_rejection_source AS
     0 AS image_count_sum,
     0 AS input_characters_sum,
     0 AS audio_duration_ms_sum,
-    0 AS audio_duration_known_count
+    0 AS audio_duration_known_count,
+    0 AS tps_excluded_attempt_count
    FROM public.rejected_request_observations r;
 
 
@@ -3554,7 +3133,8 @@ CREATE VIEW public.stats_usage_run_source AS
     0 AS image_count_sum,
     0 AS input_characters_sum,
     0 AS audio_duration_ms_sum,
-    0 AS audio_duration_known_count
+    0 AS audio_duration_known_count,
+    0 AS tps_excluded_attempt_count
    FROM (public.inference_run_observations r
      JOIN public.stats_usage_run_recovery_source recovery ON ((recovery.run_id = r.id)))
 UNION ALL
@@ -3607,7 +3187,8 @@ UNION ALL
     0 AS image_count_sum,
     0 AS input_characters_sum,
     0 AS audio_duration_ms_sum,
-    0 AS audio_duration_known_count
+    0 AS audio_duration_known_count,
+    0 AS tps_excluded_attempt_count
    FROM (public.inference_run_observations r
      JOIN ( SELECT target_attempt_observations.run_id,
             target_attempt_observations.provider_id,
@@ -3665,7 +3246,8 @@ UNION ALL
     0 AS image_count_sum,
     0 AS input_characters_sum,
     0 AS audio_duration_ms_sum,
-    0 AS audio_duration_known_count
+    0 AS audio_duration_known_count,
+    0 AS tps_excluded_attempt_count
    FROM (public.inference_run_observations r
      JOIN ( SELECT target_attempt_observations.run_id,
             target_attempt_observations.worker_id,
@@ -3732,7 +3314,8 @@ CREATE VIEW public.stats_usage_turn_source AS
     0 AS image_count_sum,
     0 AS input_characters_sum,
     0 AS audio_duration_ms_sum,
-    0 AS audio_duration_known_count
+    0 AS audio_duration_known_count,
+    0 AS tps_excluded_attempt_count
    FROM public.model_turn_observations t
 UNION ALL
  SELECT 'turn'::text AS source_kind,
@@ -3787,7 +3370,8 @@ UNION ALL
     0 AS image_count_sum,
     0 AS input_characters_sum,
     0 AS audio_duration_ms_sum,
-    0 AS audio_duration_known_count
+    0 AS audio_duration_known_count,
+    0 AS tps_excluded_attempt_count
    FROM public.model_turn_observations t
 UNION ALL
  SELECT 'turn'::text AS source_kind,
@@ -3842,7 +3426,8 @@ UNION ALL
     0 AS image_count_sum,
     0 AS input_characters_sum,
     0 AS audio_duration_ms_sum,
-    0 AS audio_duration_known_count
+    0 AS audio_duration_known_count,
+    0 AS tps_excluded_attempt_count
    FROM public.model_turn_observations t;
 
 
@@ -6312,7 +5897,7 @@ CREATE TRIGGER stats_usage_attempt_change AFTER INSERT OR DELETE ON public.targe
 -- Name: target_attempt_observations stats_usage_attempt_update; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER stats_usage_attempt_update AFTER UPDATE OF id, model_turn_id, run_id, backend_kind, provider_id, provider_name, worker_id, worker_name, engine_id, status, error_source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, first_token_ms, duration_ms, image_count, input_characters, audio_duration_ms, cost_basis, cost_usd_nanos, cost_custom_nanos, billing_state, billing_usd_nanos, billing_custom_nanos ON public.target_attempt_observations FOR EACH ROW WHEN (((old.id IS DISTINCT FROM new.id) OR (old.model_turn_id IS DISTINCT FROM new.model_turn_id) OR (old.run_id IS DISTINCT FROM new.run_id) OR (old.backend_kind IS DISTINCT FROM new.backend_kind) OR (old.provider_id IS DISTINCT FROM new.provider_id) OR (old.provider_name IS DISTINCT FROM new.provider_name) OR (old.worker_id IS DISTINCT FROM new.worker_id) OR (old.worker_name IS DISTINCT FROM new.worker_name) OR (old.engine_id IS DISTINCT FROM new.engine_id) OR (old.status IS DISTINCT FROM new.status) OR (old.error_source IS DISTINCT FROM new.error_source) OR (old.input_tokens IS DISTINCT FROM new.input_tokens) OR (old.output_tokens IS DISTINCT FROM new.output_tokens) OR (old.cache_read_tokens IS DISTINCT FROM new.cache_read_tokens) OR (old.cache_write_tokens IS DISTINCT FROM new.cache_write_tokens) OR (old.reasoning_tokens IS DISTINCT FROM new.reasoning_tokens) OR (old.first_token_ms IS DISTINCT FROM new.first_token_ms) OR (old.duration_ms IS DISTINCT FROM new.duration_ms) OR (old.image_count IS DISTINCT FROM new.image_count) OR (old.input_characters IS DISTINCT FROM new.input_characters) OR (old.audio_duration_ms IS DISTINCT FROM new.audio_duration_ms) OR (old.cost_basis IS DISTINCT FROM new.cost_basis) OR (old.cost_usd_nanos IS DISTINCT FROM new.cost_usd_nanos) OR (old.cost_custom_nanos IS DISTINCT FROM new.cost_custom_nanos) OR (old.billing_state IS DISTINCT FROM new.billing_state) OR (old.billing_usd_nanos IS DISTINCT FROM new.billing_usd_nanos) OR (old.billing_custom_nanos IS DISTINCT FROM new.billing_custom_nanos))) EXECUTE FUNCTION public.stats_usage_attempt_change();
+CREATE TRIGGER stats_usage_attempt_update AFTER UPDATE OF id, model_turn_id, run_id, backend_kind, provider_id, provider_name, worker_id, worker_name, engine_id, route_purpose, status, error_source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, first_token_ms, duration_ms, image_count, input_characters, audio_duration_ms, cost_basis, cost_usd_nanos, cost_custom_nanos, billing_state, billing_usd_nanos, billing_custom_nanos ON public.target_attempt_observations FOR EACH ROW WHEN (((old.id IS DISTINCT FROM new.id) OR (old.model_turn_id IS DISTINCT FROM new.model_turn_id) OR (old.run_id IS DISTINCT FROM new.run_id) OR (old.backend_kind IS DISTINCT FROM new.backend_kind) OR (old.provider_id IS DISTINCT FROM new.provider_id) OR (old.provider_name IS DISTINCT FROM new.provider_name) OR (old.worker_id IS DISTINCT FROM new.worker_id) OR (old.worker_name IS DISTINCT FROM new.worker_name) OR (old.engine_id IS DISTINCT FROM new.engine_id) OR (old.route_purpose IS DISTINCT FROM new.route_purpose) OR (old.status IS DISTINCT FROM new.status) OR (old.error_source IS DISTINCT FROM new.error_source) OR (old.input_tokens IS DISTINCT FROM new.input_tokens) OR (old.output_tokens IS DISTINCT FROM new.output_tokens) OR (old.cache_read_tokens IS DISTINCT FROM new.cache_read_tokens) OR (old.cache_write_tokens IS DISTINCT FROM new.cache_write_tokens) OR (old.reasoning_tokens IS DISTINCT FROM new.reasoning_tokens) OR (old.first_token_ms IS DISTINCT FROM new.first_token_ms) OR (old.duration_ms IS DISTINCT FROM new.duration_ms) OR (old.image_count IS DISTINCT FROM new.image_count) OR (old.input_characters IS DISTINCT FROM new.input_characters) OR (old.audio_duration_ms IS DISTINCT FROM new.audio_duration_ms) OR (old.cost_basis IS DISTINCT FROM new.cost_basis) OR (old.cost_usd_nanos IS DISTINCT FROM new.cost_usd_nanos) OR (old.cost_custom_nanos IS DISTINCT FROM new.cost_custom_nanos) OR (old.billing_state IS DISTINCT FROM new.billing_state) OR (old.billing_usd_nanos IS DISTINCT FROM new.billing_usd_nanos) OR (old.billing_custom_nanos IS DISTINCT FROM new.billing_custom_nanos))) EXECUTE FUNCTION public.stats_usage_attempt_change();
 
 
 --
@@ -6375,7 +5960,7 @@ CREATE TRIGGER stats_usage_turn_change AFTER INSERT OR DELETE ON public.model_tu
 -- Name: model_turn_observations stats_usage_turn_update; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER stats_usage_turn_update AFTER UPDATE OF id, route_id, model_display_name, api_key_id, api_key_name, started_at, finished_at ON public.model_turn_observations FOR EACH ROW WHEN (((old.id IS DISTINCT FROM new.id) OR (old.route_id IS DISTINCT FROM new.route_id) OR (old.model_display_name IS DISTINCT FROM new.model_display_name) OR (old.api_key_id IS DISTINCT FROM new.api_key_id) OR (old.api_key_name IS DISTINCT FROM new.api_key_name) OR (old.started_at IS DISTINCT FROM new.started_at) OR (old.finished_at IS DISTINCT FROM new.finished_at))) EXECUTE FUNCTION public.stats_usage_turn_change();
+CREATE TRIGGER stats_usage_turn_update AFTER UPDATE OF id, route_id, route_purpose, model_display_name, api_key_id, api_key_name, started_at, finished_at ON public.model_turn_observations FOR EACH ROW WHEN (((old.id IS DISTINCT FROM new.id) OR (old.route_id IS DISTINCT FROM new.route_id) OR (old.route_purpose IS DISTINCT FROM new.route_purpose) OR (old.model_display_name IS DISTINCT FROM new.model_display_name) OR (old.api_key_id IS DISTINCT FROM new.api_key_id) OR (old.api_key_name IS DISTINCT FROM new.api_key_name) OR (old.started_at IS DISTINCT FROM new.started_at) OR (old.finished_at IS DISTINCT FROM new.finished_at))) EXECUTE FUNCTION public.stats_usage_turn_change();
 
 
 --
