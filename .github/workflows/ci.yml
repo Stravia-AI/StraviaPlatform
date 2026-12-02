@@ -1679,7 +1679,7 @@ jobs:
     if: ${{ github.server_url != 'https://github.com' && ((github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.reuse_covers_macos != 'true') || (github.event_name == 'workflow_dispatch' && inputs.run_macos_cross_smoke)) }}
     runs-on: ubuntu-latest
     container:
-      image: git.stravia.cn/stravia/stravia-ci:x64
+      image: git.stravia.cn/stravia/stravia-ci:macos-cross
       credentials:
         username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
         password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
@@ -1706,7 +1706,17 @@ jobs:
           name: macos-smoke-shared-assets
           path: .
 
+      - name: Check prebuilt osxcross toolchain
+        id: osxcross-check
+        run: |
+          if [[ -x /opt/osxcross/target/bin/oa64-clang && -x /opt/osxcross/target/bin/o64-clang ]]; then
+            echo "prebuilt=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prebuilt=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Restore osxcross toolchain cache (when not prebuilt in image)
+        if: steps.osxcross-check.outputs.prebuilt != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: /opt/osxcross/target
@@ -1749,6 +1759,21 @@ jobs:
             sccache-macos-${{ matrix.suffix }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
             sccache-macos-${{ matrix.suffix }}-
 
+      - name: Restore macOS Cargo target cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+            target/${{ matrix.target }}/release/deps
+            target/${{ matrix.target }}/release/build
+            target/${{ matrix.target }}/release/.fingerprint
+          key: cargo-target-v1-macos-${{ matrix.suffix }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+          restore-keys: |
+            cargo-target-v1-macos-${{ matrix.suffix }}-
+
       - name: Prepare patched crates
         env:
           CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
@@ -1769,6 +1794,30 @@ jobs:
             --output-dir dist \
             --skip-updater-sign
           ls -lh dist/
+
+      - name: Prune macOS Cargo target cache
+        id: target-cache-prune
+        if: always()
+        env:
+          TARGET_CACHE_HIT: ${{ steps.target-cache.outputs.cache-hit }}
+        run: |
+          python3 .github/scripts/cargo_target_cache.py prune \
+            --profile-dir target/release \
+            --profile-dir "target/${{ matrix.target }}/release"
+
+      - name: Save macOS Cargo target cache
+        if: always() && steps.target-cache-prune.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: |
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+            target/${{ matrix.target }}/release/deps
+            target/${{ matrix.target }}/release/build
+            target/${{ matrix.target }}/release/.fingerprint
+          key: cargo-target-v1-macos-${{ matrix.suffix }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
 
       - name: Show sccache stats
         id: sccache-stats

@@ -165,17 +165,35 @@ let
       runHook postInstall
     '';
   };
-  rustBuild = {
-    inherit version;
-    cargoDeps = symlinkJoin {
+  # 将工作区成员在 Cargo.lock 中的版本号规范为固定占位值，使 cargoArtifacts 与
+  # cargoDeps 在仅 bump 发布版本号时保持相同 Nix store 哈希，稳定复用跨版本缓存。
+  dummyVersion = "0.0.0";
+  dummyCargoLockContents =
+    let
+      parts = lib.splitString "\n[[package]]\n" (builtins.readFile (source + "/Cargo.lock"));
+      header = builtins.head parts;
+      blocks = builtins.tail parts;
+      normalizeBlock =
+        block:
+        if lib.hasInfix "\nsource = " block then
+          block
+        else
+          builtins.replaceStrings
+            [ "\nversion = \"${version}\"\n" ]
+            [ "\nversion = \"${dummyVersion}\"\n" ]
+            block;
+    in
+    builtins.concatStringsSep "\n[[package]]\n" ([ header ] ++ map normalizeBlock blocks);
+  dummyCargoLock = builtins.toFile "Cargo.lock" dummyCargoLockContents;
+
+  mkCargoDeps =
+    lockFile:
+    symlinkJoin {
       # 主锁文件源必须在前，保留其 Cargo.lock 和包含 Git 依赖的 source 配置。
       name = "cargo-vendor-dir";
       paths = [
         (rustPlatform.importCargoLock {
-          lockFile = builtins.path {
-            path = source + "/Cargo.lock";
-            name = "Cargo.lock";
-          };
+          inherit lockFile;
           outputHashes = {
             "tokio-tungstenite-0.28.0" = "sha256-V1xmnrfRWOcZZogelZEA4vvyMj2awCfHVA5/glQ6KAI=";
             "tungstenite-0.27.0" = "sha256-VVHhk7l9J/sEmG3q/UuV/sQ3f+fGsmq5vumSy8vbMvw=";
@@ -184,6 +202,17 @@ let
         patchSources
       ];
     };
+
+  dummyCargoDeps = mkCargoDeps dummyCargoLock;
+
+  rustBuild = {
+    inherit version;
+    cargoDeps = mkCargoDeps (
+      builtins.path {
+        path = source + "/Cargo.lock";
+        name = "Cargo.lock";
+      }
+    );
     # cargoSetupHook 默认复制 vendor 目录并刷新 mtime，导致 build script 的
     # fingerprint 失效。保留 importCargoLock 生成的相对路径，换成只读链接。
     cargoVendorDir = "../cargo-vendor-dir";
@@ -231,22 +260,45 @@ let
     path = source + "/${vendorBuilderPath}";
     name = baseNameOf vendorBuilderPath;
   };
+  cargoArtifactsSource = cleanSource (
+    path:
+    (
+      builtins.elem path [
+        "Cargo.toml"
+        "rust-toolchain.toml"
+      ]
+      || inTree ".cargo" path
+      || inTree "backend" path
+    )
+    && path != "Cargo.lock"
+  );
   cargoArtifacts = stdenv.mkDerivation (
     rustBuild
     // {
       pname = "stravia-server-rust-deps";
+      version = dummyVersion;
+      cargoDeps = dummyCargoDeps;
       src = craneLib.mkDummySrc {
-        src = serverSource;
-        # patch-crate 仍需工作区补丁元数据。沿用实际的 vendor 构建器，
-        # 以同样的顺序和 feature 图预编译各 guest 的依赖。
+        src = cargoArtifactsSource;
+        cargoLock = dummyCargoLock;
+        # patch-crate 仍需工作区补丁元数据；剔除 workspace.package.version 后在
+        # extraDummyScript 补回固定占位版本，避免纯发版版本号 bump 失效全部依赖缓存。
         cleanCargoTomlFilter =
           path:
-          lib.take 2 path == [
+          path != [
             "workspace"
-            "metadata"
+            "package"
+            "version"
           ]
-          || craneLib.filters.cargoTomlDefault path;
+          && (
+            lib.take 2 path == [
+              "workspace"
+              "metadata"
+            ]
+            || craneLib.filters.cargoTomlDefault path
+          );
         extraDummyScript = ''
+          sed -i '/^\[workspace\.package\]$/a version = "${dummyVersion}"' "$out/Cargo.toml"
           cp -r ${rustPatches}/patches "$out/patches"
           cp --remove-destination ${vendorBuilder} "$out/${vendorBuilderPath}"
         '';
@@ -302,7 +354,7 @@ stdenv.mkDerivation (
         cargoArtifacts
         ;
       bunDeps = webui.bunDeps;
-      cargoDeps = rustBuild.cargoDeps;
+      cargoDeps = dummyCargoDeps;
     };
     meta = {
       description = "Stravia Server with embedded production WebUI and official Wasm vendors";
