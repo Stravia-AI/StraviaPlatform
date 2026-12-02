@@ -131,6 +131,22 @@ impl fmt::Display for TimestampGranularity {
     }
 }
 
+/// Deserializes `Option<f32>` safely inside internally-tagged enums even when
+/// Cargo feature unification enables `serde_json/arbitrary_precision`.
+fn deserialize_opt_f32<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<serde_json::Number>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(None),
+        Some(num) => num
+            .as_f64()
+            .map(|v| Some(v as f32))
+            .ok_or_else(|| serde::de::Error::custom("invalid float value")),
+    }
+}
+
 /// Text-to-speech task parameters dispatched inside [`TaskPayload::Tts`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TtsTaskPayload {
@@ -138,7 +154,11 @@ pub struct TtsTaskPayload {
     pub voice: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_f32"
+    )]
     pub speed: Option<f32>,
     pub response_format: AudioFormat,
     #[serde(default)]
@@ -164,7 +184,11 @@ pub struct SttTaskPayload {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keywords: Vec<String>,
     pub response_format: SttResponseFormat,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_f32"
+    )]
     pub temperature: Option<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timestamp_granularities: Vec<TimestampGranularity>,
