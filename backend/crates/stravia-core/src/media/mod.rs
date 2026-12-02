@@ -22,6 +22,7 @@ use stravia_runtime_contract::artifact::ArtifactRef;
 use stravia_runtime_contract::artifact::ArtifactStore;
 
 pub(crate) mod ingest;
+pub(crate) mod stt_bridge;
 
 pub(crate) struct AgentHost(pub AgentRunner);
 #[async_trait]
@@ -135,8 +136,14 @@ impl MediaHost for GatewayHost {
             .await
             .ok()?
             .into_iter()
-            .find(|route| route.id == id)?;
+            .find(|route| route.id == id || route.model_id == id)?;
         Some(route_metadata(&self.0, &route).await)
+    }
+    async fn audio_config(&self) -> stravia_media::host::SttBridgeAudioConfig {
+        stt_bridge::load_audio_config(&self.0.storage)
+            .await
+            .unwrap_or_default()
+            .into()
     }
     async fn authorize_capability(&self, principal: &Principal) -> bool {
         self.0
@@ -180,37 +187,46 @@ pub(crate) async fn route_metadata(
 ) -> MediaRoute {
     let mut targets = Vec::with_capacity(route.targets.len());
     for target in route.targets.iter().filter(|target| target.enabled) {
-        let Some((provider_id, model)) = target.destination.as_provider() else {
-            continue;
-        };
-        let metadata = gateway
-            .storage
-            .provider_models()
-            .find(provider_id.as_str(), model.as_str())
-            .await
-            .ok()
-            .flatten()
-            .map(|record| record.metadata);
-        if let Some(modality) = route.purpose
-            && !metadata
-                .as_ref()
-                .is_some_and(|metadata| metadata.supports_route_purpose(modality))
+        if let Some((provider_id, model)) = target.destination.as_provider() {
+            let metadata = gateway
+                .storage
+                .provider_models()
+                .find(provider_id.as_str(), model.as_str())
+                .await
+                .ok()
+                .flatten()
+                .map(|record| record.metadata);
+            if let Some(modality) = route.purpose
+                && !metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.supports_route_purpose(modality))
+            {
+                continue;
+            }
+            targets.push(MediaTarget {
+                provider_id: provider_id.clone().into(),
+                model: model.clone().into(),
+                input_modalities: metadata
+                    .as_ref()
+                    .map(|metadata| metadata.effective_modalities().input.clone())
+                    .unwrap_or_default(),
+            });
+        } else if let Some((worker_id, _engine_id, model_id)) = target.destination.as_worker()
+            && route.purpose == Some(crate::db::models::RoutePurpose::AudioTranscription)
         {
-            continue;
+            targets.push(MediaTarget {
+                provider_id: format!("worker:{worker_id}"),
+                model: model_id.clone().into(),
+                input_modalities: vec!["audio".into()],
+            });
         }
-        targets.push(MediaTarget {
-            provider_id: provider_id.clone().into(),
-            model: model.clone().into(),
-            input_modalities: metadata
-                .as_ref()
-                .map(|metadata| metadata.effective_modalities().input.clone())
-                .unwrap_or_default(),
-        });
     }
     MediaRoute {
         id: route.id.clone().into(),
         is_enabled: route.is_enabled,
         text_output: route.purpose == Some(crate::db::models::RoutePurpose::Inference),
+        audio_transcription: route.purpose
+            == Some(crate::db::models::RoutePurpose::AudioTranscription),
         targets,
     }
 }
@@ -239,5 +255,7 @@ mod ingest_tests;
 mod preprocessor_tests;
 #[cfg(test)]
 mod store_tests;
+#[cfg(test)]
+mod stt_bridge_tests;
 #[cfg(test)]
 mod validator_tests;

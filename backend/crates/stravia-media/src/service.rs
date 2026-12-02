@@ -27,7 +27,7 @@ pub struct MediaUnderstandingError {
 }
 
 impl MediaUnderstandingError {
-    pub(crate) fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
             message: message.into(),
@@ -39,6 +39,7 @@ impl MediaUnderstandingError {
 pub struct MediaUnderstandingService {
     runner: std::sync::Arc<dyn crate::host::MediaAgentHost>,
     preprocessor: MediaInputPreprocessor,
+    stt_bridge: Option<std::sync::Arc<dyn crate::host::AudioSttBridgeHost>>,
 }
 
 impl MediaUnderstandingService {
@@ -49,7 +50,16 @@ impl MediaUnderstandingService {
         Self {
             runner,
             preprocessor: MediaInputPreprocessor::new(derivatives, DERIVATIVE_STAGING_RETENTION),
+            stt_bridge: None,
         }
+    }
+
+    pub fn with_stt_bridge(
+        mut self,
+        stt_bridge: std::sync::Arc<dyn crate::host::AudioSttBridgeHost>,
+    ) -> Self {
+        self.stt_bridge = Some(stt_bridge);
+        self
     }
 
     pub async fn model_id(&self, kind: MediaKind) -> Option<String> {
@@ -221,8 +231,40 @@ impl MediaUnderstandingService {
                     source_bytes = prepared.iter().map(|audio| audio.source.size).sum::<u64>(),
                     "Audio preprocessing completed"
                 );
-                let (media, appended) = audio_attachments(&prepared, &ancestor_derivatives);
-                (media, appended, Vec::new())
+                let audio_cfg = if let Some(bridge) = self.stt_bridge.as_ref() {
+                    bridge.audio_config().await?
+                } else {
+                    crate::host::SttBridgeAudioConfig::default()
+                };
+                match audio_cfg.mode {
+                    crate::admin::AudioUnderstandingMode::NativeInference => {
+                        let (media, appended) = audio_attachments(&prepared, &ancestor_derivatives);
+                        (media, appended, Vec::new())
+                    }
+                    crate::admin::AudioUnderstandingMode::SttBridge => {
+                        let bridge = self.stt_bridge.as_ref().ok_or_else(|| {
+                            MediaUnderstandingError::new(
+                                "media_understanding_unavailable",
+                                "Audio STT bridge is unavailable",
+                            )
+                        })?;
+                        let mut transcripts = Vec::with_capacity(prepared.len());
+                        for audio in &prepared {
+                            let transcript = bridge
+                                .transcribe_source(
+                                    &principal,
+                                    &audio.source,
+                                    &audio_cfg,
+                                    cancellation.clone(),
+                                    deadline,
+                                )
+                                .await?;
+                            transcripts.push((audio.source.clone(), transcript));
+                        }
+                        let (media, limitations) = stt_bridge_audio_entries(&transcripts);
+                        (media, Vec::new(), limitations)
+                    }
+                }
             }
         };
         let prompt = serde_json::json!({
@@ -429,6 +471,39 @@ fn audio_attachments(
         }
     }
     (media, appended)
+}
+
+/// Builds `media[]` entries for `audio-understanding(stt_bridge)` isomorphic to
+/// Office document entries: each source Artifact carries its transcript in
+/// `text`, bounded by the same prompt character/byte budgets, and never exposes
+/// the internal derivative Artifact ID.
+fn stt_bridge_audio_entries(
+    transcripts: &[(
+        stravia_runtime_contract::artifact::ArtifactRef,
+        crate::host::SttTranscriptResult,
+    )],
+) -> (Vec<serde_json::Value>, Vec<String>) {
+    let mut media = Vec::with_capacity(transcripts.len());
+    let mut text_budget = MAX_TURN_DOCUMENT_PROMPT_BYTES;
+    let mut limitations = Vec::new();
+    for (index, (source, transcript)) in transcripts.iter().enumerate() {
+        let budget = MAX_DOCUMENT_PROMPT_BYTES.min(text_budget);
+        let (text, truncated) = crate::documents::truncate_utf8(&transcript.text, budget);
+        text_budget = text_budget.saturating_sub(text.len());
+        let mut entry = serde_json::json!({
+            "path": source.id.reference(),
+            "ordinal": index + 1,
+            "kind": "audio",
+            "text": text,
+        });
+        if truncated {
+            let msg = "Audio transcript was truncated to fit the prompt budget".to_owned();
+            entry["limitations"] = serde_json::json!([msg.clone()]);
+            limitations.push(msg);
+        }
+        media.push(entry);
+    }
+    (media, limitations)
 }
 
 fn validate_input(input: &MediaUnderstandingInput) -> Result<(), MediaUnderstandingError> {

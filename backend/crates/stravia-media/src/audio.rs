@@ -45,6 +45,14 @@ const FORMATS: &[AudioFormat] = &[
         mimes: &["audio/aiff", "audio/x-aiff"],
         matches: is_aiff,
     },
+    AudioFormat {
+        mimes: &["audio/mp4", "audio/m4a", "audio/x-m4a"],
+        matches: is_m4a,
+    },
+    AudioFormat {
+        mimes: &["audio/webm"],
+        matches: is_webm,
+    },
 ];
 
 /// Agent Definition 的 Artifact 策略白名单。
@@ -99,6 +107,16 @@ fn is_aiff(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && &bytes[..4] == b"FORM" && matches!(&bytes[8..12], b"AIFF" | b"AIFC")
 }
 
+/// ISO BMFF (`ftyp` box at offset 4) for M4A / MP4 audio containers.
+fn is_m4a(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[4..8] == b"ftyp"
+}
+
+/// EBML header (`1A 45 DF A3`) for WebM audio containers.
+fn is_webm(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +125,14 @@ mod tests {
         let mut bytes = b"RIFF\x24\x00\x00\x00WAVEfmt ".to_vec();
         bytes.extend_from_slice(&[0; 16]);
         bytes
+    }
+
+    fn m4a() -> Vec<u8> {
+        b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00".to_vec()
+    }
+
+    fn webm() -> Vec<u8> {
+        vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01]
     }
 
     #[test]
@@ -125,11 +151,25 @@ mod tests {
         assert!(bytes_match_mime("audio/flac", b"fLaC\x00\x00"));
         assert!(bytes_match_mime("audio/ogg", b"OggS\x00\x02"));
         assert!(bytes_match_mime("audio/aiff", b"FORM\x00\x00\x00\x00AIFF"));
+        assert!(bytes_match_mime("audio/mp4", &m4a()));
+        assert!(bytes_match_mime("audio/m4a", &m4a()));
+        assert!(bytes_match_mime("audio/x-m4a", &m4a()));
+        assert!(bytes_match_mime("audio/webm", &webm()));
+        assert!(bytes_match_mime("audio/webm;codecs=opus", &webm()));
+        assert!(!bytes_match_mime("audio/mp4", &webm()));
+        assert!(!bytes_match_mime("audio/m4a", b"not an m4a file"));
+        assert!(!bytes_match_mime("audio/webm", &m4a()));
+        assert!(!bytes_match_mime("audio/webm", b"not a webm file"));
     }
 
     #[test]
     fn unsupported_audio_containers_are_rejected_by_mime() {
         assert!(is_supported_audio_mime("audio/mpeg"));
+        assert!(is_supported_audio_mime("audio/mp4"));
+        assert!(is_supported_audio_mime("audio/m4a"));
+        assert!(is_supported_audio_mime("audio/x-m4a"));
+        assert!(is_supported_audio_mime("audio/webm"));
+        assert!(is_supported_audio_mime("audio/webm;codecs=opus"));
         assert!(!is_supported_audio_mime("audio/midi"));
         assert!(!is_supported_audio_mime("video/mp4"));
         assert!(!bytes_match_mime("audio/midi", b"MThd"));

@@ -527,6 +527,7 @@ async fn media_test_app_with_answer(
                 enabled: true,
                 model_id: Some(model.id.into()),
                 thinking_level: Some(stravia_runtime_contract::thinking::ThinkingLevel::Medium),
+                ..Default::default()
             },
         )
         .await
@@ -1233,6 +1234,7 @@ async fn artifact_download_remains_available_without_media_and_rejects_other_pri
                 enabled: false,
                 model_id: current.image.model_id,
                 thinking_level: current.image.thinking_level,
+                ..Default::default()
             },
         )
         .await

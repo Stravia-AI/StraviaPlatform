@@ -83,15 +83,26 @@ pub(super) async fn configure_gateway_extensions(
                     stravia_media::AUDIO_DEFINITION_ID,
                 ),
                 stravia_media::AUDIO_DEFINITION_REVISION,
-                Arc::new(stravia_media::MediaReportValidator::new(Arc::clone(store))),
+                Arc::new(
+                    stravia_media::MediaReportValidator::new(Arc::clone(store))
+                        .with_audio_transcripts(Arc::new(
+                            media::stt_bridge::GatewayAudioTranscriptEvidenceHost(
+                                gateway.background_clone(),
+                            ),
+                        )),
+                ),
             );
     }
     if let Some(store) = gateway.media_derivatives.as_ref() {
-        *gateway.media_understanding.write().await =
-            Some(stravia_media::MediaUnderstandingService::new(
+        *gateway.media_understanding.write().await = Some(
+            stravia_media::MediaUnderstandingService::new(
                 Arc::new(media::AgentHost(runner.clone())),
                 Arc::clone(store),
-            ));
+            )
+            .with_stt_bridge(Arc::new(media::stt_bridge::GatewayAudioSttBridgeHost(
+                gateway.background_clone(),
+            ))),
+        );
     }
     let definitions = gateway.agent_definitions.list().await;
     for record in &definitions {

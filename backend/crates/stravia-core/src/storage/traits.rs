@@ -1166,10 +1166,16 @@ pub trait AudioTranscriptDerivativeStore: Send + Sync {
         stt_route_id: &str,
         params_hash: &str,
     ) -> anyhow::Result<Option<crate::worker::AudioTranscriptDerivativeRecord>>;
+    async fn find_latest_for_source(
+        &self,
+        principal: &str,
+        source_artifact_id: &str,
+    ) -> anyhow::Result<Option<crate::worker::AudioTranscriptDerivativeRecord>>;
     async fn insert_ignore(
         &self,
         input: crate::worker::UpsertAudioTranscriptDerivative,
     ) -> anyhow::Result<bool>;
+    async fn delete_by_artifact(&self, artifact_id: &str) -> anyhow::Result<u64>;
     async fn purge_principal(&self, principal: &str) -> anyhow::Result<u64>;
 }
 

@@ -64,8 +64,61 @@ pub struct MediaRoute {
     pub is_enabled: bool,
     /// Route 声明的输出模态为文本。图片输出的生成 Route 即使接受图片输入，也不能承担理解。
     pub text_output: bool,
+    /// Route 用途是否为 `audio_transcription`（供 `audio-understanding(stt_bridge)` 绑定）。
+    pub audio_transcription: bool,
     pub targets: Vec<MediaTarget>,
 }
+
+/// Configuration for `audio-understanding` STT bridge mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SttBridgeAudioConfig {
+    pub mode: crate::admin::AudioUnderstandingMode,
+    pub stt_route_id: Option<String>,
+    pub default_language: Option<String>,
+    pub default_prompt: Option<String>,
+    pub max_audio_duration_sec: Option<u32>,
+}
+
+/// Result returned by [`AudioSttBridgeHost::transcribe_source`].
+#[derive(Debug, Clone)]
+pub struct SttTranscriptResult {
+    pub text: String,
+    pub derivative_artifact_id: ArtifactId,
+    pub audio_duration_ms: Option<i64>,
+    pub cache_hit: bool,
+    pub worker_id: Option<String>,
+    pub stt_model_id: Option<String>,
+}
+
+/// Host seam used by `MediaUnderstandingService` to execute hidden STT
+/// transcription with `audio_transcript_derivatives` write-once caching.
+#[async_trait]
+pub trait AudioSttBridgeHost: Send + Sync {
+    async fn audio_config(&self) -> Result<SttBridgeAudioConfig, crate::MediaUnderstandingError>;
+
+    async fn transcribe_source(
+        &self,
+        principal: &Principal,
+        source: &ArtifactRef,
+        config: &SttBridgeAudioConfig,
+        cancellation: stravia_runtime_contract::CancellationToken,
+        deadline: std::time::Instant,
+    ) -> Result<SttTranscriptResult, crate::MediaUnderstandingError>;
+}
+
+/// Host seam used by `MediaReportValidator` to verify audio transcript
+/// derivatives in `stt_bridge` mode without exposing derivative IDs in reports.
+#[async_trait]
+pub trait AudioTranscriptEvidenceHost: Send + Sync {
+    /// Returns the internal derivative artifact ID if `source_id` has a
+    /// verified persisted transcript derivative for `principal`.
+    async fn find_verified_transcript_derivative(
+        &self,
+        principal: &Principal,
+        source_id: &ArtifactId,
+    ) -> Result<Option<ArtifactId>, ()>;
+}
+
 #[derive(Debug)]
 pub struct MediaAuthorizationError {
     pub status: u16,
@@ -82,6 +135,9 @@ pub trait MediaHost: Send + Sync {
         model: &str,
     ) -> Result<Option<MediaRoute>, MediaAuthorizationError>;
     async fn active_route(&self, id: &str) -> Option<MediaRoute>;
+    async fn audio_config(&self) -> SttBridgeAudioConfig {
+        SttBridgeAudioConfig::default()
+    }
     async fn authorize_capability(&self, principal: &Principal) -> bool;
     async fn transparent_injection_enabled(&self, principal: &Principal) -> bool;
     async fn fetch_public_file(

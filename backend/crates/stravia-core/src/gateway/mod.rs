@@ -33,6 +33,7 @@ pub struct GatewayExtensions {
     pub worker_admission_policy: Option<Arc<dyn crate::worker::WorkerAdmissionPolicy>>,
     pub worker_extension_handlers: Vec<Arc<dyn crate::worker::WorkerExtensionHandler>>,
     pub worker_engine_upstream_source: Option<Arc<dyn crate::worker::WorkerEngineUpstreamSource>>,
+    pub media_preprocessor_backend: Option<Arc<dyn stravia_media::MediaPreprocessorBackend>>,
 }
 
 /// Factory invoked with a background-owned [`Gateway`] clone after storage and pools are
@@ -162,6 +163,8 @@ pub struct Gateway {
         Arc<parking_lot::RwLock<Arc<dyn crate::worker::WorkerEngineUpstreamSource>>>,
     pub(crate) orphan_ephemeral_cleaner:
         Arc<parking_lot::RwLock<Arc<dyn crate::worker::OrphanEphemeralFileCleaner>>>,
+    pub(crate) media_preprocessor_backend:
+        Arc<parking_lot::RwLock<Arc<dyn stravia_media::MediaPreprocessorBackend>>>,
     pub(crate) sidecar_bootstrap: crate::worker::SidecarBootstrapManager,
     pub(crate) worker_auth: crate::worker::WorkerAuthService,
     pub(crate) worker_connection_registry: Arc<dyn crate::worker::WorkerConnectionRegistry>,
@@ -240,6 +243,7 @@ impl Gateway {
             worker_extension_registry: Arc::clone(&self.worker_extension_registry),
             worker_engine_upstream_source: Arc::clone(&self.worker_engine_upstream_source),
             orphan_ephemeral_cleaner: Arc::clone(&self.orphan_ephemeral_cleaner),
+            media_preprocessor_backend: Arc::clone(&self.media_preprocessor_backend),
             sidecar_bootstrap: self.sidecar_bootstrap.clone(),
             worker_auth: self.worker_auth.clone(),
             worker_connection_registry: Arc::clone(&self.worker_connection_registry),
@@ -261,6 +265,16 @@ impl Gateway {
 
     pub fn worker_delete_guard(&self) -> Arc<dyn crate::worker::WorkerDeleteGuard> {
         Arc::clone(&self.worker_delete_guard.read())
+    }
+
+    pub fn media_preprocessor_backend(&self) -> Arc<dyn stravia_media::MediaPreprocessorBackend> {
+        Arc::clone(&self.media_preprocessor_backend.read())
+    }
+
+    pub async fn media_understanding_service(
+        &self,
+    ) -> Option<stravia_media::MediaUnderstandingService> {
+        self.media_understanding.read().await.clone()
     }
 
     pub fn maintenance_sweep_hook(&self) -> Arc<dyn crate::worker::MaintenanceSweepHook> {

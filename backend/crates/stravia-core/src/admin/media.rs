@@ -34,6 +34,19 @@ impl MediaAdminHost for AdminHost {
             .map(|_| ())
             .map_err(|_| ())
     }
+    async fn audio_config(&self) -> Result<stravia_media::admin::AudioUnderstandingConfig, ()> {
+        crate::media::stt_bridge::load_audio_config(&self.0.gw.storage)
+            .await
+            .map_err(|_| ())
+    }
+    async fn patch_audio_config(
+        &self,
+        config: stravia_media::admin::AudioUnderstandingConfig,
+    ) -> Result<(), ()> {
+        crate::media::stt_bridge::save_audio_config(&self.0.gw.storage, &config)
+            .await
+            .map_err(|_| ())
+    }
     async fn models(&self) -> Result<Vec<MediaAdminModel>, ()> {
         let mut result = Vec::new();
         for model in self.0.list_models().await.map_err(|_| ())? {
@@ -318,6 +331,7 @@ mod tests {
                     enabled: true,
                     model_id: Some(model.id.clone().into()),
                     thinking_level: Some(ThinkingLevel::Max),
+                    ..Default::default()
                 },
             )
             .await
@@ -333,6 +347,7 @@ mod tests {
                     enabled: true,
                     model_id: Some(model.id.clone().into()),
                     thinking_level: Some(ThinkingLevel::Medium),
+                    ..Default::default()
                 },
             )
             .await
@@ -346,6 +361,7 @@ mod tests {
                     enabled: true,
                     model_id: Some(model.id.clone().into()),
                     thinking_level: Some(ThinkingLevel::Medium),
+                    ..Default::default()
                 },
             )
             .await
@@ -366,6 +382,7 @@ mod tests {
                     enabled: true,
                     model_id: Some(audio_model.id.clone().into()),
                     thinking_level: Some(ThinkingLevel::Medium),
+                    ..Default::default()
                 },
             )
             .await

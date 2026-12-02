@@ -6,6 +6,7 @@ import { toast } from 'svelte-sonner'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { logicalModelOption, sortLogicalModels } from '#lib/logical-model.js'
+import { supportedThinkingLevel } from '#lib/media-understanding.js'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
@@ -16,12 +17,7 @@ import * as Field from '#lib/components/ui/field/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
-import type {
-  EligibleMediaModel,
-  MediaUnderstandingKind,
-  MediaUnderstandingKindConfig,
-  ThinkingLevel,
-} from '#lib/types.js'
+import type { MediaUnderstandingKind, MediaUnderstandingKindConfig, ThinkingLevel } from '#lib/types.js'
 
 interface Props {
   kind: MediaUnderstandingKind
@@ -85,16 +81,6 @@ const canSaveDraft = $derived(hasChanges && (!config.enabled || draftValid))
 const savedBindingReady = $derived(
   Boolean(savedModel && config.thinking_level && savedModel.supported_thinking_levels.includes(config.thinking_level)),
 )
-
-function supportedThinkingLevel(
-  model: EligibleMediaModel | undefined,
-  preferred?: ThinkingLevel | null,
-): ThinkingLevel | '' {
-  if (!model) return ''
-  if (preferred && model.supported_thinking_levels.includes(preferred)) return preferred
-  if (model.supported_thinking_levels.includes('medium')) return 'medium'
-  return model.supported_thinking_levels[0] ?? ''
-}
 
 function openEditor(): void {
   modelId = savedModel?.id ?? ''
