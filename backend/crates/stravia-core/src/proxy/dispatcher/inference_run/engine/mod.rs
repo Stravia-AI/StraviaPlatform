@@ -366,674 +366,884 @@ fn stabilize_media_generation_chain(
     sources.next().is_none()
 }
 
+struct PreparedOrchestration {
+    gw: Gateway,
+    executor: Arc<dyn ModelTurnExecutor>,
+    headers: HeaderMap,
+    request: Arc<AiRequest>,
+    ingress: ProtocolId,
+    ctx: RequestContext,
+    generation: GenerationChainRun,
+    projection: Option<ClientProjectionSession>,
+    ledger: RunLedger,
+}
+
+enum OrchestrationPreparation {
+    Ready(Box<PreparedOrchestration>),
+    Finished(Response),
+}
+
+struct PreAdmissionRejection {
+    stage: &'static str,
+    code: String,
+    response: Response,
+}
+
+struct StandaloneCompactionInput<'a> {
+    gw: &'a Gateway,
+    executor: Arc<dyn ModelTurnExecutor>,
+    headers: &'a HeaderMap,
+    ingress: ProtocolId,
+    request: &'a Arc<AiRequest>,
+    principal: &'a stravia_runtime_contract::Principal,
+    ctx: &'a RequestContext,
+    observer: &'a crate::interaction_observation::RunObserver,
+    compaction_records: &'a crate::model_turn::CompactionPublications,
+    history_epoch: i64,
+    prepared: Option<&'a crate::generation_chain::PreparedCompactionInput>,
+    atomic_parent_checkpoint_id: Option<uuid::Uuid>,
+    compaction_source_generation_id: Option<String>,
+    generation_root_id: Option<String>,
+    parent_target: crate::router::GenerationParentTarget,
+    phase: &'a mut PhaseTracker,
+}
+
+fn cancellation_pre_admission_rejection(ctx: &RequestContext) -> Box<PreAdmissionRejection> {
+    let deadline = ctx.deadline.is_exceeded();
+    let code = if deadline {
+        "deadline_exceeded"
+    } else {
+        "cancelled"
+    };
+    let response = if deadline {
+        error_response(504, "request deadline exceeded")
+    } else {
+        error_response(499, "request cancelled")
+    };
+    Box::new(PreAdmissionRejection {
+        stage: "generation_chain",
+        code: code.to_owned(),
+        response,
+    })
+}
+
+async fn begin_generation_chain(
+    gw: &Gateway,
+    principal: stravia_runtime_contract::Principal,
+    request: Arc<AiRequest>,
+    ctx: &RequestContext,
+) -> Result<crate::generation_chain::GenerationChainWrite, Box<PreAdmissionRejection>> {
+    let native_compaction_requested =
+        stravia_protocol_codec::codec::compaction::native_compaction_requested(&request);
+    let begin = tokio::select! {
+        begin = async {
+            if native_compaction_requested {
+                gw.generation_chains
+                    .begin_native_compaction(principal, request)
+                    .await
+            } else {
+                gw.generation_chains.begin(principal, request).await
+            }
+        } => begin,
+        _ = ctx.cancellation.cancelled() => {
+            return Err(cancellation_pre_admission_rejection(ctx));
+        }
+    };
+    begin.map_err(|error| {
+        let code = error.to_string();
+        let response = coded_error_response(StatusCode::BAD_REQUEST, &code, &code);
+        Box::new(PreAdmissionRejection {
+            stage: "protocol",
+            code,
+            response,
+        })
+    })
+}
+
+async fn prepare_compaction_chain(
+    gw: &Gateway,
+    principal: stravia_runtime_contract::Principal,
+    request: Arc<AiRequest>,
+    ctx: &RequestContext,
+) -> Result<crate::generation_chain::PreparedCompactionInput, Box<PreAdmissionRejection>> {
+    let prepare = tokio::select! {
+        prepare = gw.generation_chains.prepare_compaction(principal, request) => prepare,
+        _ = ctx.cancellation.cancelled() => {
+            return Err(cancellation_pre_admission_rejection(ctx));
+        }
+    };
+    prepare.map_err(|error| {
+        let code = error.to_string();
+        let response = coded_error_response(StatusCode::BAD_REQUEST, &code, &code);
+        Box::new(PreAdmissionRejection {
+            stage: "protocol",
+            code,
+            response,
+        })
+    })
+}
+
+struct CompactionSourceInput<'a> {
+    gw: &'a Gateway,
+    principal: &'a stravia_runtime_contract::Principal,
+    client_request: &'a AiRequest,
+    after_begin_input: Option<&'a Arc<AiRequest>>,
+    discovery_workspace: Option<&'a mut crate::generation_chain::GenerationDiscoveryWorkspace>,
+    ctx: &'a RequestContext,
+}
+
+async fn resolve_compaction_source(
+    input: CompactionSourceInput<'_>,
+) -> Result<Option<String>, Box<PreAdmissionRejection>> {
+    let CompactionSourceInput {
+        gw,
+        principal,
+        client_request,
+        after_begin_input,
+        discovery_workspace,
+        ctx,
+    } = input;
+    let prepared_source = tokio::select! {
+        source = async {
+            if let Some(request) = after_begin_input {
+                gw.generation_chains
+                    .compaction_source_after_begin(principal, request, discovery_workspace)
+                    .await
+            } else {
+                gw.generation_chains
+                    .compaction_source(principal, client_request, discovery_workspace)
+                    .await
+            }
+        } => source,
+        _ = ctx.cancellation.cancelled() => {
+            return Err(cancellation_pre_admission_rejection(ctx));
+        }
+    };
+    prepared_source.map_err(|error| {
+        let code = error.to_string();
+        let response = coded_error_response(StatusCode::BAD_REQUEST, &code, &code);
+        Box::new(PreAdmissionRejection {
+            stage: "protocol",
+            code,
+            response,
+        })
+    })
+}
+
+async fn execute_standalone_compaction(input: StandaloneCompactionInput<'_>) -> Response {
+    let StandaloneCompactionInput {
+        gw,
+        executor,
+        headers,
+        ingress,
+        request,
+        principal,
+        ctx,
+        observer,
+        compaction_records,
+        history_epoch,
+        prepared,
+        atomic_parent_checkpoint_id,
+        compaction_source_generation_id,
+        generation_root_id,
+        parent_target,
+        phase,
+    } = input;
+    let lineage = match crate::generation_chain::TurnLineage::for_compaction(
+        gw.storage.prompt_admissions().as_ref(),
+        gw.storage.vendor_plugins(),
+        principal,
+        &ctx.cancellation,
+        history_epoch,
+        prepared,
+        atomic_parent_checkpoint_id,
+        compaction_source_generation_id,
+        generation_root_id,
+        parent_target,
+    )
+    .await
+    {
+        Ok(lineage) => lineage,
+        Err(error) => {
+            return coded_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error.code(),
+                &error.to_string(),
+            );
+        }
+    };
+    let mut turn_input = TurnInput::new(principal.clone(), Arc::clone(request))
+        .with_execution(ctx.cancellation.clone(), ctx.deadline.clone())
+        .with_observer(observer.clone())
+        .with_extra_headers(forwarded_client_headers(headers))
+        .with_lineage(lineage);
+    turn_input.purpose = crate::model_turn::ModelTurnPurpose::Compact;
+    turn_input.root_request = ctx
+        .extensions
+        .get::<crate::rpm::RootRequest>()
+        .expect("admitted root RPM context");
+    turn_input.compaction_records = compaction_records.clone();
+    let mut turn = match executor.execute(turn_input).await {
+        Ok(turn) => turn,
+        Err(error) => {
+            return model_turn_error_response(error);
+        }
+    };
+    let response = match turn.output.next().await {
+        Some(Ok(CanonicalEvent::Compacted(response))) => {
+            compaction_response(ingress, request.as_ref(), *response)
+        }
+        Some(Err(error)) => {
+            return model_turn_error_response(error);
+        }
+        _ => {
+            return coded_error_response(
+                StatusCode::BAD_GATEWAY,
+                "invalid_compaction_response",
+                "Compact operation ended without a native result",
+            );
+        }
+    };
+    phase.finish();
+    response
+}
+
+#[inline(never)]
+fn prepare_orchestration<'a>(
+    input: RunInput,
+    inference_run: &'a mut Option<crate::hook::InferenceRun>,
+    phase: &'a mut PhaseTracker,
+) -> std::pin::Pin<Box<dyn Future<Output = OrchestrationPreparation> + Send + 'a>> {
+    // 在构造边界装箱，避免把准入、取消选择与独立压缩分支的状态机栈帧滞留在派发链路中。
+    Box::pin(async move {
+        let RunInput {
+            gateway: gw,
+            executor,
+            headers,
+            envelope: _,
+            request,
+            ingress,
+            context: mut ctx,
+        } = input;
+        let mut ingress_observer = ctx
+            .extensions
+            .take::<IngressObserver>()
+            .expect("Inference Run ingress observer");
+        ingress_observer.set_model(&request.model);
+        let mut request = request;
+        request.normalize_parameters();
+        crate::model_turn::normalize_request_headers(&mut request, |name| {
+            headers.get(name).and_then(|value| value.to_str().ok())
+        });
+        if request.parameters.background == Some(true) {
+            // This ingress executes synchronously; omit unsupported background
+            // delivery rather than rejecting otherwise representable inference.
+            request.parameters.background = None;
+        }
+        let previous_response_id = request
+            .parameters
+            .continuation
+            .as_ref()
+            .and_then(stravia_runtime_contract::protocol::ir::Continuation::previous_response_id)
+            .map(str::to_owned);
+        let credential = ClientCredential::from_inference_headers(&headers);
+        let authenticated_principal = match Security::new(gw.storage.auth())
+            .authenticated_principal(&credential)
+            .await
+        {
+            Ok(principal) => principal,
+            Err(error) => {
+                let response = inference_access_error_response(error);
+                return OrchestrationPreparation::Finished(reject_before_admission(
+                    &mut Some(ingress_observer),
+                    "authentication",
+                    "unauthorized",
+                    response,
+                ));
+            }
+        };
+        let api_key_name = authenticated_principal.api_key_name;
+        let principal = authenticated_principal.principal;
+        ingress_observer.set_authenticated_source(principal.api_key_id(), &api_key_name);
+        let execution_policy = match gw
+            .policy_resolver
+            .resolve(&crate::policy::PolicyRequestContext::inference(
+                principal.api_key_id(),
+                &request.model,
+            ))
+            .await
+        {
+            Ok(policy) => {
+                if !policy.allows_route(&request.model) {
+                    return OrchestrationPreparation::Finished(reject_before_admission(
+                        &mut Some(ingress_observer),
+                        "policy",
+                        "policy_route_denied",
+                        coded_error_response(
+                            StatusCode::FORBIDDEN,
+                            "policy_route_denied",
+                            "Requested route is denied by execution policy",
+                        ),
+                    ));
+                }
+                policy
+            }
+            Err(denial) => {
+                return OrchestrationPreparation::Finished(reject_before_admission(
+                    &mut Some(ingress_observer),
+                    "policy",
+                    &denial.code,
+                    coded_error_response(denial.status_code(), &denial.code, &denial.message),
+                ));
+            }
+        };
+        let rpm_limit = execution_policy.tighten_rpm_limit(authenticated_principal.rpm_limit);
+        let spend_limit_nanos =
+            execution_policy.tighten_spend_limit(authenticated_principal.spend_limit_nanos);
+        let compact = compaction::standalone_compaction_requested(&request);
+        let warmup = ingress == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
+            && request.parameters.generate == Some(false);
+        if warmup && compact {
+            return OrchestrationPreparation::Finished(reject_before_admission(
+                &mut Some(ingress_observer),
+                "protocol",
+                "invalid_request",
+                coded_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Warmup cannot request standalone compaction",
+                ),
+            ));
+        }
+        // Spend admission runs before attachment ingestion & RPM so a rejected root
+        // request never downloads external attachments or consumes an RPM window.
+        if let Err(error) = gw
+            .check_api_key_spend_limit(principal.api_key_id(), spend_limit_nanos)
+            .await
+        {
+            let response = inference_access_error_response(error);
+            return OrchestrationPreparation::Finished(reject_before_admission(
+                &mut Some(ingress_observer),
+                "admission",
+                "spend_limit",
+                response,
+            ));
+        }
+        if let Err(error) = gw.principal_admission.acquire(&principal, rpm_limit) {
+            let response = inference_access_error_response(error);
+            return OrchestrationPreparation::Finished(reject_before_admission(
+                &mut Some(ingress_observer),
+                "admission",
+                "rpm_limit",
+                response,
+            ));
+        }
+        if let Err(error) = crate::media::ingest::normalize_request(
+            &gw,
+            &principal,
+            &mut request,
+            &ctx.cancellation,
+        )
+        .await
+        {
+            return OrchestrationPreparation::Finished(reject_before_admission(
+                &mut Some(ingress_observer),
+                "attachments",
+                "attachment_ingest_failed",
+                attachment_ingest_error_response(error),
+            ));
+        }
+        let mut request = Arc::new(request);
+        let client_request = Arc::clone(&request);
+        ctx.auth_subject = Some(crate::proxy::context::AuthSubject {
+            api_key_id: Some(principal.api_key_id().to_owned()),
+            label: Some(api_key_name.clone()),
+        });
+        let compact_history_epoch = if compact {
+            match gw.storage.prompt_admissions().history_epoch().await {
+                Ok(epoch) => Some(epoch),
+                Err(error) => {
+                    return OrchestrationPreparation::Finished(reject_before_admission(
+                        &mut Some(ingress_observer),
+                        "admission",
+                        "atomic_state_unavailable",
+                        coded_error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "atomic_state_unavailable",
+                            &error.to_string(),
+                        ),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        let mut generation_chain_write = if !compact {
+            match begin_generation_chain(&gw, principal.clone(), request, &ctx).await {
+                Ok(mut write) => {
+                    if crate::generation_chain::generation_session_fingerprint(write.request())
+                        .is_none()
+                    {
+                        let root_id = write.root_id().to_owned();
+                        crate::generation_chain::set_generation_session_id(
+                            write.request_mut(),
+                            root_id,
+                        );
+                    }
+                    request = write.request_shared();
+                    Some(write)
+                }
+                Err(rejection) => {
+                    return OrchestrationPreparation::Finished(reject_before_admission(
+                        &mut Some(ingress_observer),
+                        rejection.stage,
+                        &rejection.code,
+                        rejection.response,
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        if warmup {
+            let model = gw.model_cache.read().await.resolve(&request.model).cloned();
+            let authorization = match model {
+                Some(model) => Security::new(gw.storage.auth())
+                    .authorize_principal_model(&principal, &model)
+                    .await
+                    .map(|_| ()),
+                None => Err(GatewayError::ModelNotFound {
+                    model: request.model.clone(),
+                }),
+            };
+            if let Err(error) = authorization {
+                return OrchestrationPreparation::Finished(reject_before_admission(
+                    &mut Some(ingress_observer),
+                    "authorization",
+                    "warmup_model_unavailable",
+                    inference_access_error_response(error),
+                ));
+            }
+        }
+        let (
+            compact_parent_id,
+            compact_root_id,
+            compact_has_new_user,
+            compact_pending_tool_result,
+            compact_parent_target,
+            compact_prepared,
+            compact_atomic_parent_checkpoint_id,
+            mut discovery_workspace,
+        ) = if compact {
+            let mut prepared =
+                match prepare_compaction_chain(&gw, principal.clone(), request, &ctx).await {
+                    Ok(prepared) => prepared,
+                    Err(rejection) => {
+                        return OrchestrationPreparation::Finished(reject_before_admission(
+                            &mut Some(ingress_observer),
+                            rejection.stage,
+                            &rejection.code,
+                            rejection.response,
+                        ));
+                    }
+                };
+            request = Arc::clone(&prepared.request);
+            let workspace = prepared.discovery_workspace.take();
+            let atomic_parent_checkpoint_id = prepared.atomic_parent_checkpoint_id;
+            (
+                prepared.parent_id.clone(),
+                prepared.root_id.clone(),
+                Some(prepared.has_new_user),
+                prepared.has_matching_pending_tool_result,
+                prepared.parent_target.clone(),
+                Some(prepared),
+                atomic_parent_checkpoint_id,
+                workspace,
+            )
+        } else {
+            (
+                None,
+                None,
+                None,
+                false,
+                crate::router::GenerationParentTarget::Unresolved,
+                None,
+                None,
+                generation_chain_write
+                    .as_mut()
+                    .and_then(|write| write.take_discovery_workspace()),
+            )
+        };
+        let compaction_source_generation_id = if compact && compact_parent_id.is_some() {
+            compact_parent_id.clone()
+        } else if !compact
+            && generation_chain_write
+                .as_ref()
+                .and_then(|write| write.parent_id())
+                .is_some()
+        {
+            generation_chain_write
+                .as_ref()
+                .and_then(|write| write.parent_id())
+                .map(str::to_owned)
+        } else if compact
+            || (ingress == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
+                && client_request.items.iter().any(|item| {
+                    item.role == stravia_runtime_contract::protocol::ir::Role::Assistant
+                        || item.is_compaction()
+                }))
+        {
+            let after_begin_input = if !compact {
+                generation_chain_write
+                    .as_ref()
+                    .map(|write| Arc::clone(write.admission_input()))
+            } else {
+                None
+            };
+            match resolve_compaction_source(CompactionSourceInput {
+                gw: &gw,
+                principal: &principal,
+                client_request: &client_request,
+                after_begin_input: after_begin_input.as_ref(),
+                discovery_workspace: discovery_workspace.as_mut(),
+                ctx: &ctx,
+            })
+            .await
+            {
+                Ok(source) => source,
+                Err(rejection) => {
+                    return OrchestrationPreparation::Finished(reject_before_admission(
+                        &mut Some(ingress_observer),
+                        rejection.stage,
+                        &rejection.code,
+                        rejection.response,
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        // Discovery materials belong only to admission preparation, not the
+        // Generation write's later model legs or upstream stream lifetime.
+        drop(discovery_workspace);
+        let execution_window = ctx.deadline.remaining();
+        let mut history_boundary_gaps = (0..=request.items.len()).collect::<Vec<_>>();
+        if crate::history_marker::request_needs_marker_resolution(&request) {
+            match crate::history_marker::resolve_request_markers(
+                gw.history_markers.as_ref(),
+                &principal,
+                Arc::make_mut(&mut request),
+            )
+            .await
+            {
+                Ok(resolution) => history_boundary_gaps = resolution.source_item_gaps,
+                Err(error) => {
+                    let response = coded_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "history_marker_unavailable",
+                        &error.to_string(),
+                    );
+                    return OrchestrationPreparation::Finished(reject_before_admission(
+                        &mut Some(ingress_observer),
+                        "restoration",
+                        "history_marker_unavailable",
+                        response,
+                    ));
+                }
+            }
+        }
+        if let Err(error) = crate::media::ingest::normalize_shared_request(
+            &gw,
+            &principal,
+            &mut request,
+            &ctx.cancellation,
+        )
+        .await
+        {
+            return OrchestrationPreparation::Finished(reject_before_admission(
+                &mut Some(ingress_observer),
+                "attachments",
+                "attachment_ingest_failed",
+                attachment_ingest_error_response(error),
+            ));
+        }
+        ctx.deadline
+            .reset(std::time::Instant::now() + execution_window);
+        if let Some(write) = generation_chain_write.as_mut()
+            && let Err(error) = write.admit_user_prompt().await
+        {
+            return OrchestrationPreparation::Finished(reject_before_admission(
+                &mut Some(ingress_observer),
+                "admission",
+                "user_prompt_admission_unavailable",
+                coded_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "user_prompt_admission_unavailable",
+                    &error.to_string(),
+                ),
+            ));
+        }
+        ctx.extensions.insert(crate::rpm::current_root_request());
+        let inherited_media_turns = generation_chain_write
+            .as_ref()
+            .map(|write| write.inherited_media_turns().to_vec())
+            .unwrap_or_default();
+        let generation_root_id = generation_chain_write
+            .as_ref()
+            .map(|write| write.root_id().to_owned())
+            .or(compact_root_id);
+        let generation_parent_id = generation_chain_write
+            .as_ref()
+            .and_then(|write| write.parent_id().map(ToOwned::to_owned))
+            .or(compact_parent_id);
+        let generation_node_id = generation_chain_write
+            .as_ref()
+            .map(|write| write.id().to_owned());
+        let has_new_user =
+            compact_has_new_user.unwrap_or_else(|| {
+                generation_chain_write.as_ref().map_or_else(
+                    || {
+                        request.items.iter().any(|item| {
+                            item.role == stravia_runtime_contract::protocol::ir::Role::User
+                        })
+                    },
+                    |write| {
+                        write.request_delta().items.iter().any(|item| {
+                            item.role == stravia_runtime_contract::protocol::ir::Role::User
+                        })
+                    },
+                )
+            });
+        let (route_id, model_display_name) = gw
+            .model_cache
+            .read()
+            .await
+            .resolve(&request.model)
+            .map(|model| {
+                (
+                    model.id.clone().into(),
+                    Some(model.effective_display_name().to_owned()),
+                )
+            })
+            .unwrap_or_else(|| (request.model.clone(), None));
+        // Admission carries the received client items plus the facts Generation
+        // Chain already confirmed; Run Attribution derives every grouping signal.
+        let observer = ingress_observer.admit(
+            RunStart {
+                id: ctx.request_id.clone(),
+                principal: principal.api_key_id().to_owned(),
+                api_key_id: Some(principal.api_key_id().to_owned()),
+                api_key_name: Some(api_key_name),
+                route_id,
+                model_display_name,
+                ingress_protocol: ingress.to_string(),
+            },
+            AdmissionFacts {
+                client_request: Arc::clone(&client_request),
+                has_new_user,
+                has_matching_pending_tool_result: has_new_user
+                    && (compact_pending_tool_result
+                        || generation_chain_write
+                            .as_ref()
+                            .is_some_and(|write| write.has_matching_pending_tool_result())),
+                generation_root_id: generation_root_id.clone(),
+                generation_parent_id: generation_parent_id.clone(),
+            },
+        );
+        // Generation Chain has removed restored parent history from this verified
+        // delta. Only newly submitted results belong to this run.
+        let submitted_items = generation_chain_write
+            .as_ref()
+            .map_or(client_request.items.as_slice(), |write| {
+                write.request_delta().items.as_slice()
+            });
+        observer.capture_client_tool_results(submitted_items);
+        if has_new_user {
+            observer.capture_user_input(&client_request.items);
+        }
+        if let Some(root_id) = generation_root_id.clone() {
+            observer.record(RunEvent::GenerationAssociated {
+                root_id,
+                parent_id: generation_parent_id,
+                has_new_user,
+            });
+        }
+        if (compact
+            || generation_chain_write
+                .as_ref()
+                .is_some_and(|write| write.crosses_compaction_boundary()))
+            && client_request
+                .items
+                .iter()
+                .any(stravia_runtime_contract::protocol::ir::AiItem::is_compaction)
+        {
+            match gw
+                .compaction
+                .resolve(&principal, &client_request.items)
+                .await
+            {
+                Ok(Some(source)) => {
+                    for registration_id in source.record_ids {
+                        observer.record(RunEvent::NativeCompactionAssociated {
+                            source_generation_id: source.source_generation_id.clone(),
+                            source_operation_id: Some(source.operation_id.clone()),
+                            registration_id,
+                        });
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return OrchestrationPreparation::Finished(coded_error_response(
+                        StatusCode::BAD_REQUEST,
+                        error.code(),
+                        &error.to_string(),
+                    ));
+                }
+            }
+        }
+        ctx.extensions.insert(observer.clone());
+        let compaction_records = crate::model_turn::CompactionPublications::default();
+        // The ledger is constructed once at admission; a malformed run fails here
+        // instead of at later extension lookups.
+        let ledger = RunLedger::new(
+            super::RunTerminalContext::new(
+                generation_node_id,
+                generation_root_id.clone(),
+                Arc::clone(&client_request),
+                gw.compaction.clone(),
+                principal.clone(),
+                compaction_records.clone(),
+            ),
+            compaction_records.clone(),
+        );
+        ctx.extensions.insert(ledger.clone());
+        if compact {
+            let epoch = compact_history_epoch.expect("standalone compact epoch");
+            let response = execute_standalone_compaction(StandaloneCompactionInput {
+                gw: &gw,
+                executor,
+                headers: &headers,
+                ingress,
+                request: &request,
+                principal: &principal,
+                ctx: &ctx,
+                observer: &observer,
+                compaction_records: &compaction_records,
+                history_epoch: epoch,
+                prepared: compact_prepared.as_ref(),
+                atomic_parent_checkpoint_id: compact_atomic_parent_checkpoint_id,
+                compaction_source_generation_id,
+                generation_root_id,
+                parent_target: compact_parent_target,
+                phase,
+            })
+            .await;
+            return OrchestrationPreparation::Finished(response);
+        }
+        let processed_source_items = generation_chain_write.as_ref().map_or(
+            0,
+            crate::generation_chain::GenerationChainWrite::processed_input_items,
+        );
+        let Some(&processed_input_items) = history_boundary_gaps.get(processed_source_items) else {
+            return OrchestrationPreparation::Finished(hook_failure_response(
+                "processed history cannot be projected into the request",
+            ));
+        };
+        let initial_lineage = Some(crate::generation_chain::TurnLineage::for_generation(
+            &principal,
+            generation_chain_write.as_ref(),
+            compaction_source_generation_id.clone(),
+            history_boundary_gaps,
+        ));
+        let mut generation = GenerationChainRun {
+            principal: principal.clone(),
+            write: generation_chain_write,
+            client_request,
+            previous_response_id: previous_response_id.clone(),
+            compaction_source_generation_id,
+            vendor_publications: Vec::new(),
+            initial_lineage,
+        };
+        if warmup {
+            let response =
+                warmup::complete(&gw, &request, &ctx, phase, &mut generation, &ledger).await;
+            phase.finish();
+            return OrchestrationPreparation::Finished(response);
+        }
+        let transparent_injections = crate::proxy::security::Security::new(gw.storage.auth())
+            .authorize_transparent_injections(&principal)
+            .await
+            .ok()
+            .map(Into::into);
+        let session_context = stravia_runtime_contract::hook::SessionContext {
+            tools_fixed: false,
+            request_id: ctx.request_id.clone(),
+            run_id: stravia_runtime_contract::identifier::new_id(),
+            interaction_id: Some(observer.interaction_id()),
+            ingress,
+            transport: stravia_runtime_contract::hook::TransportKind::Http,
+            inherited_media_turns,
+            principal,
+            transparent_injections,
+            cancellation: ctx.cancellation.clone(),
+            response_id: generation.write.as_ref().map(|write| write.id().to_owned()),
+            previous_response_id,
+        };
+        *inference_run = Some(
+            match gw.hook_runtime().begin(
+                session_context,
+                &request,
+                stravia_runtime_contract::hook::ContextCompleteness::from_request(&request),
+                processed_input_items,
+            ) {
+                Ok(run) => run,
+                Err(error) => {
+                    return OrchestrationPreparation::Finished(hook_failure_response(error));
+                }
+            },
+        );
+        let projection = Some(
+            ClientProjectionSession::new(
+                Arc::clone(&gw.history_markers),
+                generation.principal.clone(),
+                ingress,
+            )
+            .with_upload_gateway(gw.clone()),
+        );
+        OrchestrationPreparation::Ready(Box::new(PreparedOrchestration {
+            gw,
+            executor,
+            headers,
+            request,
+            ingress,
+            ctx,
+            generation,
+            projection,
+            ledger,
+        }))
+    })
+}
+
 pub(super) async fn orchestrate(
     input: RunInput,
     inference_run: &mut Option<crate::hook::InferenceRun>,
     phase: &mut PhaseTracker,
 ) -> Response {
-    let RunInput {
-        gateway: gw,
+    let prepared = match prepare_orchestration(input, inference_run, phase).await {
+        OrchestrationPreparation::Ready(prepared) => prepared,
+        OrchestrationPreparation::Finished(response) => return response,
+    };
+    let PreparedOrchestration {
+        gw,
         executor,
         headers,
-        envelope: _,
-        request,
+        mut request,
         ingress,
-        context: mut ctx,
-    } = input;
-    let mut ingress_observer = ctx
-        .extensions
-        .take::<IngressObserver>()
-        .expect("Inference Run ingress observer");
-    ingress_observer.set_model(&request.model);
-    let mut request = request;
-    request.normalize_parameters();
-    crate::model_turn::normalize_request_headers(&mut request, |name| {
-        headers.get(name).and_then(|value| value.to_str().ok())
-    });
-    if request.parameters.background == Some(true) {
-        // This ingress executes synchronously; omit unsupported background
-        // delivery rather than rejecting otherwise representable inference.
-        request.parameters.background = None;
-    }
-    let previous_response_id = request
-        .parameters
-        .continuation
-        .as_ref()
-        .and_then(stravia_runtime_contract::protocol::ir::Continuation::previous_response_id)
-        .map(str::to_owned);
-    let credential = ClientCredential::from_inference_headers(&headers);
-    let authenticated_principal = match Security::new(gw.storage.auth())
-        .authenticated_principal(&credential)
-        .await
-    {
-        Ok(principal) => principal,
-        Err(error) => {
-            let response = inference_access_error_response(error);
-            return reject_before_admission(
-                &mut Some(ingress_observer),
-                "authentication",
-                "unauthorized",
-                response,
-            );
-        }
-    };
-    let api_key_name = authenticated_principal.api_key_name;
-    let principal = authenticated_principal.principal;
-    ingress_observer.set_authenticated_source(principal.api_key_id(), &api_key_name);
-    let execution_policy = match gw
-        .policy_resolver
-        .resolve(&crate::policy::PolicyRequestContext::inference(
-            principal.api_key_id(),
-            &request.model,
-        ))
-        .await
-    {
-        Ok(policy) => {
-            if !policy.allows_route(&request.model) {
-                return reject_before_admission(
-                    &mut Some(ingress_observer),
-                    "policy",
-                    "policy_route_denied",
-                    coded_error_response(
-                        StatusCode::FORBIDDEN,
-                        "policy_route_denied",
-                        "Requested route is denied by execution policy",
-                    ),
-                );
-            }
-            policy
-        }
-        Err(denial) => {
-            return reject_before_admission(
-                &mut Some(ingress_observer),
-                "policy",
-                &denial.code,
-                coded_error_response(denial.status_code(), &denial.code, &denial.message),
-            );
-        }
-    };
-    let rpm_limit = execution_policy.tighten_rpm_limit(authenticated_principal.rpm_limit);
-    let spend_limit_nanos =
-        execution_policy.tighten_spend_limit(authenticated_principal.spend_limit_nanos);
-    let compact = compaction::standalone_compaction_requested(&request);
-    let warmup = ingress == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
-        && request.parameters.generate == Some(false);
-    if warmup && compact {
-        return reject_before_admission(
-            &mut Some(ingress_observer),
-            "protocol",
-            "invalid_request",
-            coded_error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "Warmup cannot request standalone compaction",
-            ),
-        );
-    }
-    // Spend admission runs before attachment ingestion & RPM so a rejected root
-    // request never downloads external attachments or consumes an RPM window.
-    if let Err(error) = gw
-        .check_api_key_spend_limit(principal.api_key_id(), spend_limit_nanos)
-        .await
-    {
-        let response = inference_access_error_response(error);
-        return reject_before_admission(
-            &mut Some(ingress_observer),
-            "admission",
-            "spend_limit",
-            response,
-        );
-    }
-    if let Err(error) = gw.principal_admission.acquire(&principal, rpm_limit) {
-        let response = inference_access_error_response(error);
-        return reject_before_admission(
-            &mut Some(ingress_observer),
-            "admission",
-            "rpm_limit",
-            response,
-        );
-    }
-    if let Err(error) =
-        crate::media::ingest::normalize_request(&gw, &principal, &mut request, &ctx.cancellation)
-            .await
-    {
-        return reject_before_admission(
-            &mut Some(ingress_observer),
-            "attachments",
-            "attachment_ingest_failed",
-            attachment_ingest_error_response(error),
-        );
-    }
-    let mut request = Arc::new(request);
-    let client_request = Arc::clone(&request);
-    ctx.auth_subject = Some(crate::proxy::context::AuthSubject {
-        api_key_id: Some(principal.api_key_id().to_owned()),
-        label: Some(api_key_name.clone()),
-    });
-    let compact_history_epoch = if compact {
-        match gw.storage.prompt_admissions().history_epoch().await {
-            Ok(epoch) => Some(epoch),
-            Err(error) => {
-                return reject_before_admission(
-                    &mut Some(ingress_observer),
-                    "admission",
-                    "atomic_state_unavailable",
-                    coded_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "atomic_state_unavailable",
-                        &error.to_string(),
-                    ),
-                );
-            }
-        }
-    } else {
-        None
-    };
-    let mut generation_chain_write = if !compact {
-        let native_compaction_requested =
-            stravia_protocol_codec::codec::compaction::native_compaction_requested(&request);
-        let begin = tokio::select! {
-            begin = async {
-                if native_compaction_requested {
-                    gw.generation_chains
-                        .begin_native_compaction(principal.clone(), request)
-                        .await
-                } else {
-                    gw.generation_chains.begin(principal.clone(), request).await
-                }
-            } => begin,
-            _ = ctx.cancellation.cancelled() => {
-                let deadline = ctx.deadline.is_exceeded();
-                let code = if deadline { "deadline_exceeded" } else { "cancelled" };
-                let response = if deadline {
-                    error_response(504, "request deadline exceeded")
-                } else {
-                    error_response(499, "request cancelled")
-                };
-                return reject_before_admission(
-                    &mut Some(ingress_observer),
-                    "generation_chain",
-                    code,
-                    response,
-                );
-            }
-        };
-        match begin {
-            Ok(mut write) => {
-                if crate::generation_chain::generation_session_fingerprint(write.request())
-                    .is_none()
-                {
-                    let root_id = write.root_id().to_owned();
-                    crate::generation_chain::set_generation_session_id(
-                        write.request_mut(),
-                        root_id,
-                    );
-                }
-                request = write.request_shared();
-                Some(write)
-            }
-            Err(error) => {
-                let code = error.to_string();
-                let response = coded_error_response(StatusCode::BAD_REQUEST, &code, &code);
-                return reject_before_admission(
-                    &mut Some(ingress_observer),
-                    "protocol",
-                    &code,
-                    response,
-                );
-            }
-        }
-    } else {
-        None
-    };
-    if warmup {
-        let model = gw.model_cache.read().await.resolve(&request.model).cloned();
-        let authorization = match model {
-            Some(model) => Security::new(gw.storage.auth())
-                .authorize_principal_model(&principal, &model)
-                .await
-                .map(|_| ()),
-            None => Err(GatewayError::ModelNotFound {
-                model: request.model.clone(),
-            }),
-        };
-        if let Err(error) = authorization {
-            return reject_before_admission(
-                &mut Some(ingress_observer),
-                "authorization",
-                "warmup_model_unavailable",
-                inference_access_error_response(error),
-            );
-        }
-    }
-    let (
-        compact_parent_id,
-        compact_root_id,
-        compact_has_new_user,
-        compact_pending_tool_result,
-        compact_parent_target,
-        compact_prepared,
-        compact_atomic_parent_checkpoint_id,
-        mut discovery_workspace,
-    ) = if compact {
-        let prepare = tokio::select! {
-            prepare = gw
-                .generation_chains
-                .prepare_compaction(principal.clone(), request) => prepare,
-            _ = ctx.cancellation.cancelled() => {
-                let deadline = ctx.deadline.is_exceeded();
-                let code = if deadline { "deadline_exceeded" } else { "cancelled" };
-                let response = if deadline {
-                    error_response(504, "request deadline exceeded")
-                } else {
-                    error_response(499, "request cancelled")
-                };
-                return reject_before_admission(
-                    &mut Some(ingress_observer),
-                    "generation_chain",
-                    code,
-                    response,
-                );
-            }
-        };
-        let mut prepared = match prepare {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                let code = error.to_string();
-                return reject_before_admission(
-                    &mut Some(ingress_observer),
-                    "protocol",
-                    &code,
-                    coded_error_response(StatusCode::BAD_REQUEST, &code, &code),
-                );
-            }
-        };
-        request = Arc::clone(&prepared.request);
-        let workspace = prepared.discovery_workspace.take();
-        let atomic_parent_checkpoint_id = prepared.atomic_parent_checkpoint_id;
-        (
-            prepared.parent_id.clone(),
-            prepared.root_id.clone(),
-            Some(prepared.has_new_user),
-            prepared.has_matching_pending_tool_result,
-            prepared.parent_target.clone(),
-            Some(prepared),
-            atomic_parent_checkpoint_id,
-            workspace,
-        )
-    } else {
-        (
-            None,
-            None,
-            None,
-            false,
-            crate::router::GenerationParentTarget::Unresolved,
-            None,
-            None,
-            generation_chain_write
-                .as_mut()
-                .and_then(|write| write.take_discovery_workspace()),
-        )
-    };
-    let compaction_source_generation_id = if compact && compact_parent_id.is_some() {
-        compact_parent_id.clone()
-    } else if !compact
-        && generation_chain_write
-            .as_ref()
-            .and_then(|write| write.parent_id())
-            .is_some()
-    {
-        generation_chain_write
-            .as_ref()
-            .and_then(|write| write.parent_id())
-            .map(str::to_owned)
-    } else if compact
-        || (ingress == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
-            && client_request.items.iter().any(|item| {
-                item.role == stravia_runtime_contract::protocol::ir::Role::Assistant
-                    || item.is_compaction()
-            }))
-    {
-        match gw
-            .generation_chains
-            .compaction_source(&principal, &client_request, discovery_workspace.as_mut())
-            .await
-        {
-            Ok(source) => source,
-            Err(error) => {
-                let code = error.to_string();
-                return reject_before_admission(
-                    &mut Some(ingress_observer),
-                    "protocol",
-                    &code,
-                    coded_error_response(StatusCode::BAD_REQUEST, &code, &code),
-                );
-            }
-        }
-    } else {
-        None
-    };
-    // Discovery materials belong only to admission preparation, not the
-    // Generation write's later model legs or upstream stream lifetime.
-    drop(discovery_workspace);
-    let execution_window = ctx.deadline.remaining();
-    let mut history_boundary_gaps = (0..=request.items.len()).collect::<Vec<_>>();
-    if crate::history_marker::request_needs_marker_resolution(&request) {
-        match crate::history_marker::resolve_request_markers(
-            gw.history_markers.as_ref(),
-            &principal,
-            Arc::make_mut(&mut request),
-        )
-        .await
-        {
-            Ok(resolution) => history_boundary_gaps = resolution.source_item_gaps,
-            Err(error) => {
-                let response = coded_error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "history_marker_unavailable",
-                    &error.to_string(),
-                );
-                return reject_before_admission(
-                    &mut Some(ingress_observer),
-                    "restoration",
-                    "history_marker_unavailable",
-                    response,
-                );
-            }
-        }
-    }
-    if let Err(error) = crate::media::ingest::normalize_shared_request(
-        &gw,
-        &principal,
-        &mut request,
-        &ctx.cancellation,
-    )
-    .await
-    {
-        return reject_before_admission(
-            &mut Some(ingress_observer),
-            "attachments",
-            "attachment_ingest_failed",
-            attachment_ingest_error_response(error),
-        );
-    }
-    ctx.deadline
-        .reset(std::time::Instant::now() + execution_window);
-    if let Some(write) = generation_chain_write.as_mut()
-        && let Err(error) = write.admit_user_prompt().await
-    {
-        return reject_before_admission(
-            &mut Some(ingress_observer),
-            "admission",
-            "user_prompt_admission_unavailable",
-            coded_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "user_prompt_admission_unavailable",
-                &error.to_string(),
-            ),
-        );
-    }
-    ctx.extensions.insert(crate::rpm::current_root_request());
-    let inherited_media_turns = generation_chain_write
-        .as_ref()
-        .map(|write| write.inherited_media_turns().to_vec())
-        .unwrap_or_default();
-    let generation_root_id = generation_chain_write
-        .as_ref()
-        .map(|write| write.root_id().to_owned())
-        .or(compact_root_id);
-    let generation_parent_id = generation_chain_write
-        .as_ref()
-        .and_then(|write| write.parent_id().map(ToOwned::to_owned))
-        .or(compact_parent_id);
-    let generation_node_id = generation_chain_write
-        .as_ref()
-        .map(|write| write.id().to_owned());
-    let has_new_user = compact_has_new_user.unwrap_or_else(|| {
-        generation_chain_write.as_ref().map_or_else(
-            || {
-                request
-                    .items
-                    .iter()
-                    .any(|item| item.role == stravia_runtime_contract::protocol::ir::Role::User)
-            },
-            |write| {
-                write
-                    .request_delta()
-                    .items
-                    .iter()
-                    .any(|item| item.role == stravia_runtime_contract::protocol::ir::Role::User)
-            },
-        )
-    });
-    let (route_id, model_display_name) = gw
-        .model_cache
-        .read()
-        .await
-        .resolve(&request.model)
-        .map(|model| {
-            (
-                model.id.clone().into(),
-                Some(model.effective_display_name().to_owned()),
-            )
-        })
-        .unwrap_or_else(|| (request.model.clone(), None));
-    // Admission carries the received client items plus the facts Generation
-    // Chain already confirmed; Run Attribution derives every grouping signal.
-    let observer = ingress_observer.admit(
-        RunStart {
-            id: ctx.request_id.clone(),
-            principal: principal.api_key_id().to_owned(),
-            api_key_id: Some(principal.api_key_id().to_owned()),
-            api_key_name: Some(api_key_name),
-            route_id,
-            model_display_name,
-            ingress_protocol: ingress.to_string(),
-        },
-        AdmissionFacts {
-            client_request: Arc::clone(&client_request),
-            has_new_user,
-            has_matching_pending_tool_result: has_new_user
-                && (compact_pending_tool_result
-                    || generation_chain_write
-                        .as_ref()
-                        .is_some_and(|write| write.has_matching_pending_tool_result())),
-            generation_root_id: generation_root_id.clone(),
-            generation_parent_id: generation_parent_id.clone(),
-        },
-    );
-    // Generation Chain has removed restored parent history from this verified
-    // delta. Only newly submitted results belong to this run.
-    let submitted_items = generation_chain_write
-        .as_ref()
-        .map_or(client_request.items.as_slice(), |write| {
-            write.request_delta().items.as_slice()
-        });
-    observer.capture_client_tool_results(submitted_items);
-    if has_new_user {
-        observer.capture_user_input(&client_request.items);
-    }
-    if let Some(root_id) = generation_root_id.clone() {
-        observer.record(RunEvent::GenerationAssociated {
-            root_id,
-            parent_id: generation_parent_id,
-            has_new_user,
-        });
-    }
-    if (compact
-        || generation_chain_write
-            .as_ref()
-            .is_some_and(|write| write.crosses_compaction_boundary()))
-        && client_request
-            .items
-            .iter()
-            .any(stravia_runtime_contract::protocol::ir::AiItem::is_compaction)
-    {
-        match gw
-            .compaction
-            .resolve(&principal, &client_request.items)
-            .await
-        {
-            Ok(Some(source)) => {
-                for registration_id in source.record_ids {
-                    observer.record(RunEvent::NativeCompactionAssociated {
-                        source_generation_id: source.source_generation_id.clone(),
-                        source_operation_id: Some(source.operation_id.clone()),
-                        registration_id,
-                    });
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                return coded_error_response(
-                    StatusCode::BAD_REQUEST,
-                    error.code(),
-                    &error.to_string(),
-                );
-            }
-        }
-    }
-    ctx.extensions.insert(observer.clone());
-    let compaction_records = crate::model_turn::CompactionPublications::default();
-    // The ledger is constructed once at admission; a malformed run fails here
-    // instead of at later extension lookups.
-    let ledger = RunLedger::new(
-        super::RunTerminalContext::new(
-            generation_node_id,
-            generation_root_id.clone(),
-            Arc::clone(&client_request),
-            gw.compaction.clone(),
-            principal.clone(),
-            compaction_records.clone(),
-        ),
-        compaction_records.clone(),
-    );
-    ctx.extensions.insert(ledger.clone());
-    if compact {
-        let epoch = compact_history_epoch.expect("standalone compact epoch");
-        let lineage = match crate::generation_chain::TurnLineage::for_compaction(
-            gw.storage.prompt_admissions().as_ref(),
-            gw.storage.vendor_plugins(),
-            &principal,
-            &ctx.cancellation,
-            epoch,
-            compact_prepared.as_ref(),
-            compact_atomic_parent_checkpoint_id,
-            compaction_source_generation_id,
-            generation_root_id,
-            compact_parent_target,
-        )
-        .await
-        {
-            Ok(lineage) => lineage,
-            Err(error) => {
-                return coded_error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    error.code(),
-                    &error.to_string(),
-                );
-            }
-        };
-        let mut turn_input = TurnInput::new(principal.clone(), Arc::clone(&request))
-            .with_execution(ctx.cancellation.clone(), ctx.deadline.clone())
-            .with_observer(observer.clone())
-            .with_extra_headers(forwarded_client_headers(&headers))
-            .with_lineage(lineage);
-        turn_input.purpose = crate::model_turn::ModelTurnPurpose::Compact;
-        turn_input.root_request = ctx
-            .extensions
-            .get::<crate::rpm::RootRequest>()
-            .expect("admitted root RPM context");
-        turn_input.compaction_records = compaction_records.clone();
-        let mut turn = match executor.execute(turn_input).await {
-            Ok(turn) => turn,
-            Err(error) => {
-                return model_turn_error_response(error);
-            }
-        };
-        let response = match turn.output.next().await {
-            Some(Ok(CanonicalEvent::Compacted(response))) => {
-                compaction_response(ingress, request.as_ref(), *response)
-            }
-            Some(Err(error)) => {
-                return model_turn_error_response(error);
-            }
-            _ => {
-                return coded_error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "invalid_compaction_response",
-                    "Compact operation ended without a native result",
-                );
-            }
-        };
-        phase.finish();
-        return response;
-    }
-    let processed_source_items = generation_chain_write.as_ref().map_or(
-        0,
-        crate::generation_chain::GenerationChainWrite::processed_input_items,
-    );
-    let Some(&processed_input_items) = history_boundary_gaps.get(processed_source_items) else {
-        return hook_failure_response("processed history cannot be projected into the request");
-    };
-    let initial_lineage = Some(crate::generation_chain::TurnLineage::for_generation(
-        &principal,
-        generation_chain_write.as_ref(),
-        compaction_source_generation_id.clone(),
-        history_boundary_gaps,
-    ));
-    let mut generation = GenerationChainRun {
-        principal: principal.clone(),
-        write: generation_chain_write,
-        client_request,
-        previous_response_id: previous_response_id.clone(),
-        compaction_source_generation_id,
-        vendor_publications: Vec::new(),
-        initial_lineage,
-    };
-    if warmup {
-        let response = warmup::complete(&gw, &request, &ctx, phase, &mut generation, &ledger).await;
-        phase.finish();
-        return response;
-    }
-    let transparent_injections = crate::proxy::security::Security::new(gw.storage.auth())
-        .authorize_transparent_injections(&principal)
-        .await
-        .ok()
-        .map(Into::into);
-    let session_context = stravia_runtime_contract::hook::SessionContext {
-        tools_fixed: false,
-        request_id: ctx.request_id.clone(),
-        run_id: stravia_runtime_contract::identifier::new_id(),
-        interaction_id: Some(observer.interaction_id()),
-        ingress,
-        transport: stravia_runtime_contract::hook::TransportKind::Http,
-        inherited_media_turns,
-        principal,
-        transparent_injections,
-        cancellation: ctx.cancellation.clone(),
-        response_id: generation.write.as_ref().map(|write| write.id().to_owned()),
-        previous_response_id,
-    };
-    *inference_run = Some(
-        match gw.hook_runtime().begin(
-            session_context,
-            &request,
-            stravia_runtime_contract::hook::ContextCompleteness::from_request(&request),
-            processed_input_items,
-        ) {
-            Ok(run) => run,
-            Err(error) => return hook_failure_response(error),
-        },
-    );
-    let mut projection = Some(
-        ClientProjectionSession::new(
-            Arc::clone(&gw.history_markers),
-            generation.principal.clone(),
-            ingress,
-        )
-        .with_upload_gateway(gw.clone()),
-    );
+        mut ctx,
+        mut generation,
+        mut projection,
+        ledger,
+    } = *prepared;
     let response = dispatch_pipeline_inner(DispatchContext {
         gw: gw.clone(),
         executor,

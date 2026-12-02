@@ -28,7 +28,7 @@ pub(crate) mod sql;
 mod tests;
 
 pub(crate) use descriptor::{
-    Descriptor, Slot, decode_descriptor, encode_descriptor, restore_slots, validate_slots,
+    Slot, decode_descriptor, encode_descriptor, restore_slots, validate_slots,
 };
 
 // 对外稳定名称：content_store::sqlite::… 与 content_store::postgres::…。

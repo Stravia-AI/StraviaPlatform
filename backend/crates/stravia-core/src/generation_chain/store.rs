@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 
 pub(super) const DISCOVERY_WORKSPACE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -12,6 +13,7 @@ pub(super) struct DecodedDiscoveryNode {
 /// Cached entries are immutable deltas, never accumulated history prefixes.
 pub(super) struct DiscoveryWorkspace {
     context: Option<stravia_runtime_contract::turn_chain::TurnReadContext>,
+    client_context: Option<stravia_runtime_contract::turn_chain::TurnReadContext>,
     budget: usize,
     last_hash_cache: Option<DiscoveryHashCache>,
 }
@@ -39,32 +41,34 @@ impl DiscoveryWorkspace {
                 )
                 .with_decoder(Self::decode_shared_node)
             }),
+            client_context: None,
             budget: DISCOVERY_WORKSPACE_BYTES,
             last_hash_cache: None,
         }
     }
 
-    pub(super) fn take_hash_cache_for(
-        &mut self,
+    pub(super) fn clone_hash_cache_for(
+        &self,
         request: &Arc<AiRequest>,
     ) -> Option<DiscoveryHashCache> {
         let ptr = Arc::as_ptr(request) as usize;
-        if self
-            .last_hash_cache
+        self.last_hash_cache
             .as_ref()
-            .is_some_and(|cache| cache.request_ptr == ptr)
-        {
-            self.last_hash_cache.take()
-        } else {
-            None
-        }
+            .filter(|cache| cache.request_ptr == ptr)
+            .cloned()
     }
 
     pub(super) fn into_request(self) -> Option<GenerationDiscoveryWorkspace> {
-        self.context
+        let has_full = self
+            .context
             .as_ref()
-            .is_some_and(|context| !context.is_empty())
-            .then_some(GenerationDiscoveryWorkspace(self))
+            .is_some_and(|context| !context.is_empty());
+        let has_client = self
+            .client_context
+            .as_ref()
+            .is_some_and(|context| !context.is_empty());
+        let has_hash_cache = self.last_hash_cache.is_some();
+        (has_full || has_client || has_hash_cache).then_some(GenerationDiscoveryWorkspace(self))
     }
 
     fn enable(&mut self, principal: &Principal) {
@@ -76,6 +80,26 @@ impl DiscoveryWorkspace {
                     self.budget,
                 )
                 .with_decoder(Self::decode_shared_node),
+            );
+        }
+    }
+
+    fn enable_client(&mut self, principal: &Principal) {
+        if self.budget == 0 {
+            return;
+        }
+        if !self
+            .client_context
+            .as_ref()
+            .is_some_and(|context| context.matches(principal, TurnNodeKind::Response))
+        {
+            self.client_context = Some(
+                stravia_runtime_contract::turn_chain::TurnReadContext::with_budget(
+                    principal,
+                    TurnNodeKind::Response,
+                    self.budget,
+                )
+                .with_decoder(Self::decode_shared_client_node),
             );
         }
     }
@@ -99,6 +123,7 @@ impl DiscoveryWorkspace {
                 )
                 .with_decoder(Self::decode_shared_node),
             ),
+            client_context: None,
             budget,
             last_hash_cache: None,
         }
@@ -140,6 +165,12 @@ impl DiscoveryWorkspace {
         Self::decode_node(node).map(|node| node as Arc<dyn std::any::Any + Send + Sync>)
     }
 
+    fn decode_shared_client_node(
+        node: stravia_runtime_contract::turn_chain::TurnNode,
+    ) -> Result<Arc<dyn std::any::Any + Send + Sync>, String> {
+        decode_client_node(node).map(|node| Arc::new(node) as Arc<dyn std::any::Any + Send + Sync>)
+    }
+
     fn decode_node(
         mut node: stravia_runtime_contract::turn_chain::TurnNode,
     ) -> Result<Arc<DecodedDiscoveryNode>, String> {
@@ -150,6 +181,118 @@ impl DiscoveryWorkspace {
             parent_id,
             persisted,
         }))
+    }
+
+    async fn read_client_nodes(
+        &mut self,
+        store: &crate::turn_chain::SqlTurnChainStore,
+        principal: &Principal,
+        id: &TurnNodeId,
+    ) -> Result<Vec<Arc<DecodedClientNode>>, TurnUnavailable> {
+        use tracing::Instrument as _;
+        self.enable_client(principal);
+        let Some(context) = self.client_context.as_mut() else {
+            let chain = store
+                .materialize_with_expiry_filtered(
+                    principal,
+                    TurnNodeKind::Response,
+                    id,
+                    Some(prefix_rebuild_slot_filter),
+                )
+                .await?;
+            return chain
+                .nodes
+                .into_iter()
+                .map(|node| {
+                    decode_client_node(node)
+                        .map(Arc::new)
+                        .map_err(TurnUnavailable::Decode)
+                })
+                .collect();
+        };
+        let span = tracing::info_span!(
+            target: "stravia::perf",
+            "generation_chain.client_history.load",
+            status = tracing::field::Empty
+        );
+        let chain = store
+            .materialize_in_context_filtered(
+                principal,
+                TurnNodeKind::Response,
+                id,
+                context,
+                prefix_rebuild_slot_filter,
+            )
+            .instrument(span.clone())
+            .await;
+        span.record("status", if chain.is_ok() { "completed" } else { "error" });
+        let mut chain = chain.inspect_err(|_| {
+            context.begin_read();
+        })?;
+        let mut nodes = Vec::with_capacity(chain.nodes.len());
+        for node in &mut chain.nodes {
+            let decoded = if let Some(decoded) = node.decoded.as_ref() {
+                Arc::clone(decoded)
+                    .downcast::<DecodedClientNode>()
+                    .map_err(|_| {
+                        context.begin_read();
+                        TurnUnavailable::Decode("invalid client history decode".into())
+                    })?
+            } else {
+                let raw = node.raw.take().ok_or_else(|| {
+                    context.begin_read();
+                    TurnUnavailable::Decode("missing client history payload".into())
+                })?;
+                Arc::new(
+                    decode_client_node(Arc::try_unwrap(raw).unwrap_or_else(|raw| (*raw).clone()))
+                        .map_err(|error| {
+                        context.begin_read();
+                        TurnUnavailable::Decode(error)
+                    })?,
+                )
+            };
+            nodes.push(decoded);
+        }
+        if context.admission_open() {
+            let decoded = nodes
+                .iter()
+                .map(|node| {
+                    let size = if context.retains_node(&node.id) {
+                        0
+                    } else {
+                        client_node_retained_bytes(node)
+                    };
+                    (
+                        Arc::clone(node) as Arc<dyn std::any::Any + Send + Sync>,
+                        size,
+                    )
+                })
+                .collect();
+            context.admit(&chain, decoded);
+        }
+        Ok(nodes)
+    }
+
+    pub(super) async fn visit_client_items_filtered(
+        &mut self,
+        store: &crate::turn_chain::SqlTurnChainStore,
+        principal: &Principal,
+        id: &TurnNodeId,
+        visit: impl FnMut(&str, &[Cow<'_, AiItem>], usize),
+    ) -> anyhow::Result<bool> {
+        if let Some((nodes, _)) = self.chain(principal, id, std::time::Instant::now()) {
+            tracing::Span::current().record("node_count", nodes.len() as u64);
+            visit_client_items_from_nodes(&nodes, visit);
+            return Ok(true);
+        }
+        let nodes = match self.read_client_nodes(store, principal, id).await {
+            Ok(nodes) => nodes,
+            Err(TurnUnavailable::Unavailable) => return Ok(false),
+            Err(error) => return Err(anyhow::Error::new(error)),
+        };
+        tracing::Span::current().record("node_count", nodes.len() as u64);
+        visit_client_items_from_client_nodes(&nodes, visit);
+        Ok(true)
     }
 
     async fn read(
@@ -303,6 +446,10 @@ pub(super) struct MaterializedGeneration {
     /// `history_unit_count(client_items)`，物化时与 context fingerprint 同遍算出，
     /// 供候选匹配直接引用，避免每次命中前重复投影整段历史。
     pub(super) client_item_units: usize,
+    /// 严格短于当前头节点 `client_items.len()` 的祖先节点 ID；
+    /// 当 `compaction_source` 命中头节点缓存且匹配成功时，可直接跳过这些不可能胜出或触发冲突的祖先。
+    #[serde(default)]
+    pub(super) shorter_ancestor_ids: Vec<String>,
     pub(super) payload_version: u32,
     #[serde(with = "cache_deadline")]
     pub(super) expires_at: std::time::Instant,
@@ -329,6 +476,7 @@ impl MaterializedGeneration {
             media_turn_messages,
             client_history,
             client_item_units: _,
+            shorter_ancestor_ids,
             payload_version: _,
             expires_at: _,
             retention_days: _,
@@ -348,6 +496,7 @@ impl MaterializedGeneration {
             )
             .saturating_add(effective_state.heap_bytes())
             .saturating_add(string_vec_bytes(compaction_record_ids))
+            .saturating_add(string_vec_bytes(shorter_ancestor_ids))
             .saturating_add(std::mem::size_of_val(media_turn_messages.as_slice()));
         for (_, turn_ids) in media_turn_messages {
             bytes = bytes.saturating_add(string_vec_bytes(turn_ids));
@@ -356,6 +505,85 @@ impl MaterializedGeneration {
             bytes = bytes.saturating_add(history.heap_bytes());
         }
         bytes
+    }
+}
+
+/// 流式规范单元前缀比对器：沿祖先链 root→head 边折叠客户端历史边与 `request.items` 逐项比对，
+/// 零 SHA-256、零整段复检；1-to-1 同构项走借用零拷贝快路径，多单元拆分/零单元项回退到规范单元队列，
+/// 语义与 `history_item_refs_equal(client_items, &request[..count])` 严格等价。
+struct StreamingPrefixMatcher<'a> {
+    request: &'a [AiItem],
+    req_idx: usize,
+    req_units: std::collections::VecDeque<serde_json::Value>,
+    still_matching: bool,
+}
+
+impl<'a> StreamingPrefixMatcher<'a> {
+    fn new(request: &'a [AiItem]) -> Self {
+        Self {
+            request,
+            req_idx: 0,
+            req_units: std::collections::VecDeque::new(),
+            still_matching: true,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.req_idx = 0;
+        self.req_units.clear();
+        self.still_matching = true;
+    }
+
+    fn push(&mut self, item: &AiItem) {
+        if !self.still_matching {
+            return;
+        }
+        // 快路径：绝大多数历史条目与请求条目一一对应，直接用借用视图比对，避免克隆大文本。
+        if self.req_units.is_empty()
+            && self.req_idx < self.request.len()
+            && stravia_runtime_contract::protocol::ir::canonical::history_item_refs_equal(
+                std::iter::once(item),
+                std::iter::once(&self.request[self.req_idx]),
+            )
+        {
+            self.req_idx += 1;
+            return;
+        }
+        for unit in stravia_runtime_contract::protocol::ir::canonical::history_item_values(item) {
+            while self.req_units.is_empty() {
+                if self.req_idx >= self.request.len() {
+                    self.still_matching = false;
+                    return;
+                }
+                let next = stravia_runtime_contract::protocol::ir::canonical::history_item_values(
+                    &self.request[self.req_idx],
+                );
+                self.req_idx += 1;
+                self.req_units.extend(next);
+            }
+            if self.req_units.front() != Some(&unit) {
+                self.still_matching = false;
+                return;
+            }
+            self.req_units.pop_front();
+        }
+    }
+
+    fn matches_prefix(&mut self, count: usize) -> bool {
+        if !self.still_matching || count > self.request.len() || !self.req_units.is_empty() {
+            return false;
+        }
+        while self.req_idx < count {
+            let next = stravia_runtime_contract::protocol::ir::canonical::history_item_values(
+                &self.request[self.req_idx],
+            );
+            self.req_idx += 1;
+            if !next.is_empty() {
+                self.req_units.extend(next);
+                return false;
+            }
+        }
+        self.req_idx == count && self.req_units.is_empty()
     }
 }
 
@@ -697,6 +925,18 @@ impl GenerationChainStore {
         allow_complete_window: bool,
         workspace: &mut DiscoveryWorkspace,
     ) -> Result<Option<DiscoveredGenerationPrefix>, String> {
+        self.discover_prefix_from(principal, request, 1, allow_complete_window, workspace)
+            .await
+    }
+
+    pub(super) async fn discover_prefix_from(
+        &self,
+        principal: &Principal,
+        request: &mut Arc<AiRequest>,
+        min_item_len: usize,
+        allow_complete_window: bool,
+        workspace: &mut DiscoveryWorkspace,
+    ) -> Result<Option<DiscoveredGenerationPrefix>, String> {
         let snapshot = Arc::clone(request);
         let client_request = canonical_client_history_request(&snapshot);
         let leading_control_items = request.items.len() - client_request.items.len();
@@ -704,7 +944,8 @@ impl GenerationChainStore {
             .items
             .len()
             .saturating_sub(usize::from(!allow_complete_window));
-        if limit == 0 {
+        let min_len = min_item_len.max(1);
+        if limit == 0 || min_len > limit {
             return Ok(None);
         }
         let controls_hash =
@@ -715,7 +956,7 @@ impl GenerationChainStore {
             stravia_runtime_contract::protocol::ir::canonical::hash_hex(&controls_hash);
         let session_fingerprint = generation_session_fingerprint(&client_request);
         let can_cache_for_admission = matches!(client_request, Cow::Borrowed(_));
-        let mut context_fingerprints = Vec::with_capacity(limit);
+        let mut context_fingerprints = Vec::with_capacity(limit - min_len + 1);
         let mut prefix_units = Vec::with_capacity(limit);
         let mut admission_prefixes = if can_cache_for_admission {
             Vec::with_capacity(limit)
@@ -726,7 +967,30 @@ impl GenerationChainStore {
             stravia_runtime_contract::protocol::ir::canonical::history_context_hash(&[]);
         let mut semantic_units = 0usize;
         let mut admission_units_ok = can_cache_for_admission;
-        for item in &client_request.items[..limit] {
+        let mut start_idx = 0usize;
+
+        // 若同一请求的严格前缀（例如刚跑完 begin() 的 0..N-1）已在 workspace 缓存，
+        // 且本次只查询更长的窗口（如仅完整窗口 N），直接从 tail_hash 续算剩余项，避免整段重算 SHA-256。
+        let request_ptr = Arc::as_ptr(&snapshot) as usize;
+        if can_cache_for_admission
+            && let Some(cached) = workspace.last_hash_cache.as_ref()
+            && cached.request_ptr == request_ptr
+            && cached.controls_hash == controls_hash
+            && cached.hashed_items <= limit
+            && cached.hashed_items > 0
+            && min_len > cached.hashed_items
+        {
+            for (units, hex) in &cached.prefixes {
+                prefix_units.push(u32::try_from(*units).unwrap_or(u32::MAX));
+                admission_prefixes.push((*units, hex.clone()));
+            }
+            context = cached.tail_hash;
+            semantic_units = cached.tail_units;
+            start_idx = cached.hashed_items;
+        }
+
+        for (idx, item) in client_request.items[start_idx..limit].iter().enumerate() {
+            let item_len = start_idx + idx + 1;
             // 计数与摘要共用借用投影，不为大文本生成临时 Value 副本。
             let (next, units) =
                 stravia_runtime_contract::protocol::ir::canonical::append_history_context_hash_with_count(
@@ -743,11 +1007,13 @@ impl GenerationChainStore {
             }
             let units = u32::try_from(semantic_units).unwrap_or(u32::MAX);
             prefix_units.push(units);
-            context_fingerprints.push((hex, units));
+            if item_len >= min_len {
+                context_fingerprints.push((hex, units));
+            }
         }
         if admission_units_ok {
             workspace.last_hash_cache = Some(DiscoveryHashCache {
-                request_ptr: Arc::as_ptr(&snapshot) as usize,
+                request_ptr,
                 controls_hash,
                 hashed_items: limit,
                 tail_hash: context,
@@ -901,6 +1167,24 @@ impl GenerationChainStore {
         Ok(None)
     }
 
+    pub(super) async fn visit_ancestor_client_items(
+        &self,
+        principal: &Principal,
+        id: &TurnNodeId,
+        workspace: &mut DiscoveryWorkspace,
+        visit: impl FnMut(&str, &[Cow<'_, AiItem>], usize),
+    ) -> anyhow::Result<bool> {
+        if let Some(sql) = self.sql_turn_chain.as_deref() {
+            workspace
+                .visit_client_items_filtered(sql, principal, id, visit)
+                .await
+        } else {
+            workspace
+                .visit_client_items(self.turn_chain.as_ref(), principal, id, visit)
+                .await
+        }
+    }
+
     #[tracing::instrument(
         target = "stravia::perf",
         name = "generation_chain.parent.compaction_source",
@@ -914,84 +1198,246 @@ impl GenerationChainStore {
         workspace: &mut DiscoveryWorkspace,
     ) -> Result<Option<(usize, String)>, BeginError> {
         let request = canonical_client_history_request(request);
-        let mut seen = std::collections::HashSet::new();
-        let mut source: Option<(usize, String)> = None;
+        let mut candidate_order: Vec<String> = Vec::new();
+        let mut candidate_positions: HashMap<String, Vec<usize>> = HashMap::new();
         for (position, item) in request.items.iter().enumerate().rev() {
             let Some(id) = item.id_ref().and_then(
                 stravia_protocol_codec::codec::open_responses::formatter::response_id_from_gateway_item_id,
             ) else {
                 continue;
             };
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            let node_id = TurnNodeId::new(&id);
-            let materialized = if let Some((nodes, expires_at)) =
-                workspace.chain(principal, &node_id, std::time::Instant::now())
-            {
-                materialize_discovery_nodes(&nodes, expires_at, self.retention.days())
-                    .map_err(|_| BeginError::CompactionUnavailable)?
-            } else {
-                if workspace.is_enabled_for(principal) {
-                    let (nodes, chain) = match workspace
-                        .read(self.turn_chain.as_ref(), principal, &node_id)
-                        .await
-                    {
-                        Ok(chain) => chain,
-                        Err(TurnUnavailable::Unavailable) => continue,
-                        Err(TurnUnavailable::Storage(_)) => {
-                            return Err(BeginError::CompactionStorageFailed);
-                        }
-                        Err(TurnUnavailable::Decode(_)) => {
-                            return Err(BeginError::CompactionUnavailable);
-                        }
-                    };
-                    workspace
-                        .fold(principal, &nodes, &chain, self.retention.days())
-                        .map_err(|_| BeginError::CompactionUnavailable)?
-                } else {
-                    let chain = match self
-                        .turn_chain
-                        .materialize_with_expiry(principal, TurnNodeKind::Response, &node_id)
-                        .await
-                    {
-                        Ok(chain) => chain,
-                        Err(TurnUnavailable::Unavailable) => continue,
-                        Err(TurnUnavailable::Storage(_)) => {
-                            return Err(BeginError::CompactionStorageFailed);
-                        }
-                        Err(TurnUnavailable::Decode(_)) => {
-                            return Err(BeginError::CompactionUnavailable);
-                        }
-                    };
-                    materialize_generation_nodes(
-                        chain.nodes,
-                        chain.expires_at,
-                        self.retention.days(),
-                    )
-                    .map_err(|_| BeginError::CompactionUnavailable)?
-                }
-            };
-            let count = materialized.client_items.len();
+            candidate_positions
+                .entry(id.clone())
+                .or_insert_with(|| {
+                    candidate_order.push(id);
+                    Vec::new()
+                })
+                .push(position);
+        }
+        tracing::Span::current().record("candidate_count", candidate_order.len() as u64);
+        if candidate_order.is_empty() {
+            return Ok(None);
+        }
+
+        let mut evaluated: HashSet<String> = HashSet::with_capacity(candidate_order.len());
+        let mut source: Option<(usize, String)> = None;
+        let principal_key = principal.continuation_key();
+
+        let evaluate_step = |node_id: &str,
+                             client_items: &[Cow<'_, AiItem>],
+                             matcher: &mut StreamingPrefixMatcher<'_>,
+                             evaluated: &mut HashSet<String>,
+                             source: &mut Option<(usize, String)>|
+         -> Result<(), BeginError> {
+            evaluated.insert(node_id.to_owned());
+            let count = client_items.len();
             // Compact instructions govern a new operation. A gateway-owned output identity
             // plus its complete client prefix proves the source without reusing its controls.
-            if position < count
-                && count <= request.items.len()
-                && materialized.client_items[position].id_ref() == item.id_ref()
-                && items_equal(&materialized.client_items, &request.items[..count])
+            if count <= request.items.len()
+                && let Some(positions) = candidate_positions.get(node_id)
+                && positions.iter().any(|&pos| {
+                    pos < count && client_items[pos].id_ref() == request.items[pos].id_ref()
+                })
+                && matcher.matches_prefix(count)
             {
                 if source
                     .as_ref()
-                    .is_some_and(|(best, other)| count == *best && id != *other)
+                    .is_some_and(|(best, other)| count == *best && node_id != other)
                 {
                     return Err(BeginError::CompactionConflict);
                 }
                 if source.as_ref().is_none_or(|(best, _)| count > *best) {
-                    source = Some((count, id));
+                    *source = Some((count, node_id.to_owned()));
                 }
             }
+            Ok(())
+        };
+
+        let evaluate_discovery_chain = |nodes: &[Arc<DecodedDiscoveryNode>],
+                                        evaluated: &mut HashSet<String>,
+                                        source: &mut Option<(usize, String)>|
+         -> Result<(), BeginError> {
+            let mut client_items: Vec<Cow<'_, AiItem>> = Vec::new();
+            let mut matcher = StreamingPrefixMatcher::new(&request.items);
+            for node in nodes {
+                let mut persisted = Cow::Borrowed(&node.persisted);
+                let (replace, input, output) = client_history_parts(&mut persisted);
+                if replace {
+                    client_items.clear();
+                    matcher.reset();
+                }
+                match input {
+                    Cow::Borrowed(items) => {
+                        for item in items {
+                            matcher.push(item.as_ref());
+                            client_items.push(Cow::Borrowed(item.as_ref()));
+                        }
+                    }
+                    Cow::Owned(items) => {
+                        for item in items {
+                            let owned = item.into_owned();
+                            matcher.push(&owned);
+                            client_items.push(Cow::Owned(owned));
+                        }
+                    }
+                }
+                match output {
+                    Cow::Borrowed(items) => {
+                        for item in items {
+                            matcher.push(item.as_ref());
+                            client_items.push(Cow::Borrowed(item.as_ref()));
+                        }
+                    }
+                    Cow::Owned(items) => {
+                        for item in items {
+                            let owned = item.into_owned();
+                            matcher.push(&owned);
+                            client_items.push(Cow::Owned(owned));
+                        }
+                    }
+                }
+                evaluate_step(
+                    node.id.as_str(),
+                    &client_items,
+                    &mut matcher,
+                    evaluated,
+                    source,
+                )?;
+            }
+            Ok(())
+        };
+
+        let evaluate_client_chain = |nodes: &[Arc<DecodedClientNode>],
+                                     evaluated: &mut HashSet<String>,
+                                     source: &mut Option<(usize, String)>|
+         -> Result<(), BeginError> {
+            let mut client_items: Vec<Cow<'_, AiItem>> = Vec::new();
+            let mut matcher = StreamingPrefixMatcher::new(&request.items);
+            for node in nodes {
+                if node.replace {
+                    client_items.clear();
+                    matcher.reset();
+                }
+                for item in node.input.iter().chain(&node.output) {
+                    matcher.push(item.as_ref());
+                    client_items.push(Cow::Borrowed(item.as_ref()));
+                }
+                evaluate_step(
+                    node.id.as_str(),
+                    &client_items,
+                    &mut matcher,
+                    evaluated,
+                    source,
+                )?;
+            }
+            Ok(())
+        };
+
+        for id in candidate_order {
+            if evaluated.contains(&id) {
+                continue;
+            }
+            let node_id = TurnNodeId::new(&id);
+            if let Some((nodes, _)) =
+                workspace.chain(principal, &node_id, std::time::Instant::now())
+            {
+                evaluate_discovery_chain(&nodes, &mut evaluated, &mut source)?;
+            } else if let Some(materialized) = self
+                .materialization_cache_get(&principal_key, &node_id)
+                .await
+            {
+                evaluated.insert(id.clone());
+                let count = materialized.client_items.len();
+                if count <= request.items.len()
+                    && let Some(positions) = candidate_positions.get(&id)
+                    && positions.iter().any(|&pos| {
+                        pos < count
+                            && materialized.client_items[pos].id_ref()
+                                == request.items[pos].id_ref()
+                    })
+                    && stravia_runtime_contract::protocol::ir::canonical::history_item_refs_equal(
+                        materialized.client_items.iter().map(AsRef::as_ref),
+                        &request.items[..count],
+                    )
+                {
+                    if source
+                        .as_ref()
+                        .is_some_and(|(best, other)| count == *best && id != *other)
+                    {
+                        return Err(BeginError::CompactionConflict);
+                    }
+                    if source.as_ref().is_none_or(|(best, _)| count > *best) {
+                        source = Some((count, id.clone()));
+                    }
+                    // 既然头节点已通过缓存验证匹配，所有严格短于它的同链祖先不可能胜出或触发同长冲突。
+                    for ancestor in &materialized.shorter_ancestor_ids {
+                        evaluated.insert(ancestor.clone());
+                    }
+                }
+            } else if let Some(sql) = self.sql_turn_chain.as_deref() {
+                match workspace.read_client_nodes(sql, principal, &node_id).await {
+                    Ok(nodes) => {
+                        evaluate_client_chain(&nodes, &mut evaluated, &mut source)?;
+                    }
+                    Err(TurnUnavailable::Unavailable) => {
+                        evaluated.insert(id);
+                    }
+                    Err(TurnUnavailable::Storage(_)) => {
+                        return Err(BeginError::CompactionStorageFailed);
+                    }
+                    Err(TurnUnavailable::Decode(_)) => {
+                        return Err(BeginError::CompactionUnavailable);
+                    }
+                }
+            } else if workspace.is_enabled_for(principal) {
+                let (nodes, chain) = match workspace
+                    .read(self.turn_chain.as_ref(), principal, &node_id)
+                    .await
+                {
+                    Ok(chain) => chain,
+                    Err(TurnUnavailable::Unavailable) => {
+                        evaluated.insert(id);
+                        continue;
+                    }
+                    Err(TurnUnavailable::Storage(_)) => {
+                        return Err(BeginError::CompactionStorageFailed);
+                    }
+                    Err(TurnUnavailable::Decode(_)) => {
+                        return Err(BeginError::CompactionUnavailable);
+                    }
+                };
+                evaluate_discovery_chain(&nodes, &mut evaluated, &mut source)?;
+                workspace.retain(principal, &nodes, &chain);
+            } else {
+                let chain = match self
+                    .turn_chain
+                    .materialize_with_expiry(principal, TurnNodeKind::Response, &node_id)
+                    .await
+                {
+                    Ok(chain) => chain,
+                    Err(TurnUnavailable::Unavailable) => {
+                        evaluated.insert(id);
+                        continue;
+                    }
+                    Err(TurnUnavailable::Storage(_)) => {
+                        return Err(BeginError::CompactionStorageFailed);
+                    }
+                    Err(TurnUnavailable::Decode(_)) => {
+                        return Err(BeginError::CompactionUnavailable);
+                    }
+                };
+                let nodes = chain
+                    .nodes
+                    .into_iter()
+                    .map(|node| {
+                        decode_client_node(node)
+                            .map(Arc::new)
+                            .map_err(|_| BeginError::CompactionUnavailable)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                evaluate_client_chain(&nodes, &mut evaluated, &mut source)?;
+            }
         }
-        tracing::Span::current().record("candidate_count", seen.len() as u64);
         Ok(source)
     }
 
@@ -1296,6 +1742,13 @@ impl GenerationChainStore {
             crate::performance::record_generation_cache_access(true);
             return Ok(materialized);
         }
+        if let Some(sql) = self.sql_turn_chain.as_deref() {
+            crate::performance::record_generation_cache_access(false);
+            let materialized = self.load_pruned_generation(sql, principal, id).await?;
+            self.materialization_cache_insert(principal_key, id.clone(), Arc::clone(&materialized))
+                .await;
+            return Ok(materialized);
+        }
         crate::performance::record_generation_cache_access(false);
         let (nodes, chain) = workspace
             .read(self.turn_chain.as_ref(), principal, id)
@@ -1319,15 +1772,45 @@ impl GenerationChainStore {
             return Ok(materialized);
         }
         crate::performance::record_generation_cache_access(false);
-        let chain = self.load_generation_chain(principal, id).await?;
-        let materialized = Arc::new(materialize_generation_nodes(
-            chain.nodes,
-            chain.expires_at,
-            self.retention.days(),
-        )?);
+        let materialized = if let Some(sql) = self.sql_turn_chain.as_deref() {
+            self.load_pruned_generation(sql, principal, id).await?
+        } else {
+            let chain = self.load_generation_chain(principal, id).await?;
+            Arc::new(materialize_generation_nodes(
+                chain.nodes,
+                chain.expires_at,
+                self.retention.days(),
+            )?)
+        };
         self.materialization_cache_insert(principal_key, id.clone(), Arc::clone(&materialized))
             .await;
         Ok(materialized)
+    }
+
+    async fn load_pruned_generation(
+        &self,
+        sql: &crate::turn_chain::SqlTurnChainStore,
+        principal: &Principal,
+        id: &TurnNodeId,
+    ) -> Result<Arc<MaterializedGeneration>, String> {
+        use tracing::Instrument as _;
+        let span = tracing::info_span!(
+            target: "stravia::perf",
+            "generation_chain.history.load",
+            status = tracing::field::Empty
+        );
+        let chain = sql
+            .materialize_with_expiry_chain_filtered(
+                principal,
+                TurnNodeKind::Response,
+                id,
+                generation_replay_slot_plan,
+            )
+            .instrument(span.clone())
+            .await;
+        span.record("status", if chain.is_ok() { "completed" } else { "error" });
+        let chain = chain.map_err(|error| error.to_string())?;
+        materialize_replay_nodes(chain.nodes, chain.expires_at, self.retention.days()).map(Arc::new)
     }
 
     /// 物化时按当时 N 记下有效期；命中时按当前 N 平移。N 调小会缩短缓存寿命，

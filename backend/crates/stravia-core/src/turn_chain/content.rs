@@ -21,7 +21,7 @@ use stravia_runtime_contract::protocol::ir::content::{
 };
 use stravia_runtime_contract::turn_chain::{TurnNode, TurnNodeId, TurnNodeKind, TurnReadContext};
 
-use crate::content_store::{self, Content, ContentDigest, Descriptor, Slot};
+use crate::content_store::{self, Content, ContentDigest, Slot};
 
 pub(super) use crate::content_store::LookupScope;
 pub(super) use crate::content_store::prepare_missing;
@@ -430,13 +430,21 @@ struct RestorePlan {
 /// 槽位过滤函数：返回 false 时仍核验槽位与引用完整性，但不拉取或恢复该槽正文。
 pub(crate) type SlotFilter = fn(&Value, &Slot) -> bool;
 
-fn plan_restore(nodes: &mut [StoredNode]) -> anyhow::Result<RestorePlan> {
-    plan_restore_filtered(nodes, None)
+/// 按 `(node_index, slot)` 判定是否拉取并恢复槽位正文的过滤闭包。
+pub(crate) type ChainSlotFilter = Box<dyn Fn(usize, &Slot) -> bool>;
+
+/// 整链槽位过滤规划函数：先解码整条祖先链骨架 `descriptors`，再返回按 `(node_index, slot)` 判定的过滤闭包。
+pub(crate) type ChainSlotPlan = fn(&[&Value]) -> ChainSlotFilter;
+
+#[derive(Clone, Copy)]
+pub(crate) enum RestoreFilter {
+    Slot(SlotFilter),
+    Chain(ChainSlotPlan),
 }
 
 fn plan_restore_filtered(
     nodes: &mut [StoredNode],
-    filter: Option<SlotFilter>,
+    filter: Option<RestoreFilter>,
 ) -> anyhow::Result<RestorePlan> {
     let scope_id = nodes[0].scope_id;
     let mut identities = HashSet::with_capacity(nodes.len());
@@ -462,11 +470,23 @@ fn plan_restore_filtered(
         mappings.push(mapping);
     }
 
-    let mut plans = Vec::with_capacity(nodes.len());
-    let mut uses: HashMap<i64, usize> = HashMap::new();
-    for (index, node) in nodes.iter_mut().enumerate() {
+    let mut descriptors = Vec::with_capacity(nodes.len());
+    for node in nodes.iter_mut() {
         let encoded = std::mem::take(&mut node.payload);
-        let descriptor: Descriptor = content_store::decode_descriptor(&encoded)?;
+        descriptors.push(content_store::decode_descriptor(&encoded)?);
+    }
+
+    let chain_matcher = match filter {
+        Some(RestoreFilter::Chain(plan)) => {
+            let data_refs: Vec<&Value> = descriptors.iter().map(|d| &d.data).collect();
+            Some(plan(&data_refs))
+        }
+        _ => None,
+    };
+
+    let mut plans = Vec::with_capacity(descriptors.len());
+    let mut uses: HashMap<i64, usize> = HashMap::new();
+    for (index, descriptor) in descriptors.into_iter().enumerate() {
         let mapping = &mappings[index];
         let mut seen = vec![false; mapping.len()];
         let mut kept = Vec::with_capacity(descriptor.slots.len());
@@ -476,7 +496,12 @@ fn plan_restore_filtered(
                 "history slot ordinal out of range"
             );
             seen[slot.ordinal] = true;
-            if filter.is_none_or(|keep| keep(&descriptor.data, &slot)) {
+            let keep = match (&filter, &chain_matcher) {
+                (Some(RestoreFilter::Slot(slot_filter)), _) => slot_filter(&descriptor.data, &slot),
+                (_, Some(matcher)) => matcher(index, &slot),
+                _ => true,
+            };
+            if keep {
                 *uses.entry(mapping[slot.ordinal]).or_default() += 1;
                 kept.push(slot);
             }
@@ -610,26 +635,28 @@ fn apply_plan(
 }
 
 macro_rules! restore_backend {
-    ($read:ident, $restore:ident, $restore_context:ident, $conn:ty) => {
+    ($read:ident, $restore:ident, $restore_context_filtered:ident, $conn:ty) => {
         pub(super) async fn $restore(
             connection: &mut $conn,
             nodes: Vec<StoredNode>,
         ) -> anyhow::Result<Vec<TurnNode>> {
-            $restore_context(connection, nodes, None, |node, _| Ok(node)).await
+            $restore_context_filtered(connection, nodes, None, None, |node, _| Ok(node)).await
         }
 
         /// 节点和 ordinal 映射来自同一条已核验归属的查询；只按缺失数值 ID
         /// 批读正文，每份正文验证后再恢复，避免共享引用重复传输大正文。
-        pub(super) async fn $restore_context<T>(
+        /// 允许通过 `RestoreFilter` 跳过调用方不需要的槽位正文（仍核验引用完整性）。
+        pub(super) async fn $restore_context_filtered<T>(
             connection: &mut $conn,
             mut nodes: Vec<StoredNode>,
             mut context: Option<&mut TurnReadContext>,
+            filter: Option<RestoreFilter>,
             mut finish: impl FnMut(TurnNode, Option<&TurnReadContext>) -> anyhow::Result<T> + Send,
         ) -> anyhow::Result<Vec<T>> {
             if nodes.is_empty() {
                 return Ok(Vec::new());
             }
-            let plan = plan_restore(&mut nodes)?;
+            let plan = plan_restore_filtered(&mut nodes, filter)?;
             let mut loaded: HashMap<i64, RestoredContent> = HashMap::with_capacity(plan.needed.len());
             if let Some(context) = context.as_deref() {
                 for id in &plan.needed {
@@ -664,13 +691,13 @@ macro_rules! restore_backend {
 restore_backend!(
     read_sqlite,
     restore_sqlite,
-    restore_sqlite_context,
+    restore_sqlite_context_filtered,
     sqlx::SqliteConnection<'_>
 );
 restore_backend!(
     read_postgres,
     restore_postgres,
-    restore_postgres_context,
+    restore_postgres_context_filtered,
     sqlx::PgConnection<'_>
 );
 
@@ -741,7 +768,7 @@ fn plan_upgrade_node(
     (index, node, filter): (usize, StoredNode, Option<SlotFilter>),
 ) -> anyhow::Result<UpgradeNode> {
     let mut nodes = vec![node];
-    let plan = plan_restore_filtered(&mut nodes, filter)?;
+    let plan = plan_restore_filtered(&mut nodes, filter.map(RestoreFilter::Slot))?;
     Ok((index, nodes, plan))
 }
 
