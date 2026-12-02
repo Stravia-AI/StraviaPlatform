@@ -69,7 +69,9 @@ const effectiveView = $derived<ProviderDetailView>(view === 'models' && !usesPro
 
 const routeReferences = $derived(
   (routesQuery.data ?? []).flatMap((route) =>
-    route.targets.filter((target) => target.provider_id === providerId).map((target) => ({ route, target })),
+    route.targets
+      .filter((target) => target.backend_kind === 'provider' && target.provider_id === providerId)
+      .map((target) => ({ route, target })),
   ),
 )
 

@@ -1242,7 +1242,7 @@ describe('Stravia desktop smoke', () => {
       route = createdRoute(
         await adminRequest(serverPort, '/models/bind', {
           method: 'POST',
-          body: JSON.stringify({ provider_id: provider.id, provider_model_id: modelId }),
+          body: JSON.stringify({ backend_kind: 'provider', provider_id: provider.id, model: modelId }),
         }),
       )
       expect(route.purpose).toBe('inference')

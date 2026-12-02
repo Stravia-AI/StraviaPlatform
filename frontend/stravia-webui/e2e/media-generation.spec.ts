@@ -66,7 +66,23 @@ for (const enabled of [false, true]) {
       } else {
         const input = route.request().postDataJSON()
         if (config.image.route_id) {
-          await route.fulfill({ status: 400, json: { code: 'ROUTE_IMAGE_GENERATION_BOUND' } })
+          await route.fulfill({
+            status: 409,
+            json: {
+              code: 'resource_in_use',
+              error: 'Route is still referenced by media generation',
+              params: {
+                blockers: [
+                  {
+                    kind: 'media_generation',
+                    id: 'image',
+                    label: 'Media Generation',
+                    detail: 'Image route',
+                  },
+                ],
+              },
+            },
+          })
           return
         }
         savedPurpose = input.purpose

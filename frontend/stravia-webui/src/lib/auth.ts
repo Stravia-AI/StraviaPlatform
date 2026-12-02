@@ -19,7 +19,7 @@ export function isResourceConflictError(error: unknown): error is ResourceConfli
   return error instanceof ResourceConflictError
 }
 
-function parseResourceBlockers(params?: Record<string, unknown>): ResourceBlocker[] {
+export function parseResourceBlockers(params?: Record<string, unknown>): ResourceBlocker[] {
   const raw = params?.blockers
   if (!Array.isArray(raw)) return []
   return raw.flatMap((entry): ResourceBlocker[] => {

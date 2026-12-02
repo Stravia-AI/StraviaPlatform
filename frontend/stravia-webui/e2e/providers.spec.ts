@@ -3204,7 +3204,7 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
     if (path === '/models/bind' && request.method() === 'POST') {
       const input = request.postDataJSON() as Record<string, unknown>
       bindBodies.push(input)
-      if (input.provider_model_id === 'gpt-existing') {
+      if (input.model === 'gpt-existing') {
         routes = [
           {
             ...routes[0],
@@ -3212,10 +3212,10 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
               ...routes[0].targets,
               {
                 id: 'target-primary',
+                backend_kind: 'provider',
                 model_id: 'route-existing',
                 provider_id: provider.id,
                 model: 'gpt-existing',
-                weight: 100,
                 priority: 2,
                 created_at: '2026-08-21T00:00:00Z',
               },
@@ -3230,7 +3230,7 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
         id: 'route-new',
         model_id: 'gpt-new',
         display_name: providerModels[1].name,
-        balance: 'weighted',
+        balance: 'traffic_equalization',
         target_provider: provider.id,
         target_model: 'gpt-new',
         is_enabled: true,
@@ -3238,11 +3238,11 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
         targets: [
           {
             id: 'target-new',
+            backend_kind: 'provider',
             model_id: 'route-new',
             created_at: '2026-08-21T00:00:00Z',
             provider_id: provider.id,
             model: 'gpt-new',
-            weight: 100,
             priority: 1,
           },
         ],
@@ -3264,7 +3264,7 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
     .filter({ hasText: 'Added this provider to model gpt-existing.' })
   await expect(existingToast).toBeVisible()
   await expect(page.locator('.route-page').getByText('Added this provider to model gpt-existing.')).toHaveCount(0)
-  expect(bindBodies[0]).toEqual({ provider_id: provider.id, provider_model_id: 'gpt-existing' })
+  expect(bindBodies[0]).toEqual({ backend_kind: 'provider', provider_id: provider.id, model: 'gpt-existing' })
 
   const newAction = page.getByRole('button', { name: 'Add gpt-new to a model' })
   await expect(newAction).toHaveText('Add model')
@@ -3273,7 +3273,7 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
   await expect(createdToast).toBeVisible()
   await expect(page.locator('.route-page').getByText('Created model gpt-new.')).toHaveCount(0)
   await expect(page).toHaveURL(`/providers/${provider.id}?view=models`)
-  expect(bindBodies[1]).toEqual({ provider_id: provider.id, provider_model_id: 'gpt-new' })
+  expect(bindBodies[1]).toEqual({ backend_kind: 'provider', provider_id: provider.id, model: 'gpt-new' })
 
   await page.goto('/models')
   const modelsTable = page.getByRole('table')

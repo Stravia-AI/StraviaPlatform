@@ -24,27 +24,39 @@ describe('route purpose recovery errors', () => {
           )
         }
       }
-      for (const code of [
-        'ROUTE_IMAGE_GENERATION_BOUND',
-        'ROUTE_WEB_SEARCH_BOUND',
-        'ROUTE_PURPOSE_UNCONFIGURED',
-        'ROUTE_NOT_FOUND',
-      ]) {
+      for (const code of ['ROUTE_PURPOSE_UNCONFIGURED', 'ROUTE_NOT_FOUND']) {
         const error = new Error(JSON.stringify({ code, params, message: 'RAW_ROUTE_SENTINEL' }))
         const message = localizeBackendErrorMessage(error, locale)
         expect(message).toContain(params.route_id)
         expect(message).not.toContain('RAW_ROUTE_SENTINEL')
       }
+      const workerParams = {
+        worker_id: 'worker-gpu-1',
+        engine_id: 'kokoro-tts',
+        model_id: 'kokoro-82m',
+        purpose: 'audio_speech',
+      }
+      for (const code of ['ROUTE_PURPOSE_MISMATCH', 'ROUTE_PURPOSE_UNREGISTERED']) {
+        const error = new Error(JSON.stringify({ code, params: workerParams, message: 'RAW_WORKER_SENTINEL' }))
+        const message = localizeBackendErrorMessage(error, locale)
+        expect(message).toContain(workerParams.worker_id)
+        expect(message).toContain(workerParams.engine_id)
+        expect(message).toContain(workerParams.model_id)
+        expect(message).not.toContain('RAW_WORKER_SENTINEL')
+      }
     }
   })
 
-  test('localizes historical and media errors without leaking backend fallback messages', () => {
+  test('localizes historical, worker, and conflict error codes without leaking backend fallback messages', () => {
     const codes = [
+      'resource_in_use',
+      'WORKER_NOT_FOUND',
+      'WORKER_MODEL_NOT_FOUND',
+      'WORKER_MODEL_UNAVAILABLE',
+      'THINKING_MAP_NOT_SUPPORTED',
       'ROUTE_PURPOSE_UNCONFIGURED',
       'ROUTE_PURPOSE_UNREGISTERED',
       'ROUTE_PURPOSE_MISMATCH',
-      'ROUTE_IMAGE_GENERATION_BOUND',
-      'ROUTE_WEB_SEARCH_BOUND',
       'route_purpose_unconfigured',
       'route_purpose_unavailable',
       'route_purpose_mismatch',
@@ -61,6 +73,18 @@ describe('route purpose recovery errors', () => {
       const drift = localizeBackendErrorMessage({ code: 'media_generation_targets_purpose_mismatch' }, locale)
       const missing = localizeBackendErrorMessage({ code: 'media_generation_targets_missing' }, locale)
       expect(drift).not.toBe(missing)
+      const workerMissing = localizeBackendErrorMessage(
+        { code: 'WORKER_NOT_FOUND', params: { worker_id: 'w-42' } },
+        locale,
+      )
+      expect(workerMissing).toContain('w-42')
+      const workerModelMissing = localizeBackendErrorMessage(
+        { code: 'WORKER_MODEL_NOT_FOUND', params: { worker_id: 'w-42', engine_id: 'whisper', model_id: 'large-v3' } },
+        locale,
+      )
+      expect(workerModelMissing).toContain('w-42')
+      expect(workerModelMissing).toContain('whisper')
+      expect(workerModelMissing).toContain('large-v3')
     }
   })
 
