@@ -21,6 +21,7 @@ use stravia_core::admin::identity::{AdminAuth, SingleAdminAuthProvider, SingleAd
 
 mod admin_entry;
 mod admin_routes;
+mod audio_transcription_routes;
 pub use admin_entry::AdminEntryPolicy;
 pub mod extensions;
 pub use extensions::{
@@ -110,6 +111,8 @@ pub fn build_http_app(gateway: Gateway, config: HttpAppConfig) -> Router {
         admin_router = admin_router.layer(build_admin_cors_layer(&config.desktop_cors_origins));
     }
     let worker_router = worker_routes::create_router(gateway.clone());
+    let audio_transcription_router = audio_transcription_routes::create_router(gateway.clone())
+        .layer(build_proxy_cors_layer(&config.proxy_cors_origins));
     let proxy_router = stravia_core::proxy::server::create_router(gateway)
         .layer(Extension(
             stravia_core::proxy::server::AllowedWebSocketOrigins::new(
@@ -128,7 +131,7 @@ pub fn build_http_app(gateway: Gateway, config: HttpAppConfig) -> Router {
             } else {
                 app
             };
-            return app.merge(worker_router);
+            return app.merge(worker_router).merge(audio_transcription_router);
         }
     }
 
@@ -138,7 +141,7 @@ pub fn build_http_app(gateway: Gateway, config: HttpAppConfig) -> Router {
     } else {
         app
     };
-    app.merge(worker_router)
+    app.merge(worker_router).merge(audio_transcription_router)
 }
 
 struct ServerState {
