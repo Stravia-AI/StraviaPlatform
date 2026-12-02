@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use stravia_protocol_codec::accumulator::CanonicalPartIndex;
 
+use crate::db::identity::BackendKind;
+use crate::db::models::RoutePurpose;
 use crate::pricing::{AttemptAmounts, CostBasis};
 
 pub type BundleStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
@@ -69,6 +71,12 @@ pub struct ConfirmedUsage {
     pub cache_read_tokens: Option<i64>,
     pub cache_write_tokens: Option<i64>,
     pub reasoning_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_characters: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_duration_ms: Option<i64>,
     /// 聚合值只累计已确认用量；单次上游用量事件不携带聚合覆盖信息。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<UsageCoverage>,
@@ -86,15 +94,32 @@ pub struct UsageCoverage {
 }
 
 impl ConfirmedUsage {
+    pub fn has_physical_metrics(&self) -> bool {
+        self.image_count.is_some()
+            || self.input_characters.is_some()
+            || self.audio_duration_ms.is_some()
+    }
+
     /// 只接收原始 attempt 快照；先逐 attempt 净化，再累计已知部分。
     pub(super) fn aggregate_management<'a>(attempts: impl Iterator<Item = &'a Self>) -> Self {
         let mut sums = [None::<i128>; 5];
         let mut missing = [0; 5];
+        let mut image_count: Option<i128> = None;
+        let mut input_characters: Option<i128> = None;
+        let mut audio_duration_ms: Option<i128> = None;
         let mut attempt_count = 0;
         for attempt in attempts {
             attempt_count += 1;
+            let net_input = if attempt.has_physical_metrics() {
+                management_input_tokens_non_inference(
+                    attempt.input_tokens,
+                    attempt.cache_read_tokens,
+                )
+            } else {
+                management_input_tokens(attempt.input_tokens, attempt.cache_read_tokens)
+            };
             for (index, incoming) in [
-                management_input_tokens(attempt.input_tokens, attempt.cache_read_tokens),
+                net_input,
                 attempt.output_tokens,
                 attempt.cache_read_tokens,
                 attempt.cache_write_tokens,
@@ -109,6 +134,15 @@ impl ConfirmedUsage {
                     missing[index] += 1;
                 }
             }
+            if let Some(value) = attempt.image_count {
+                image_count = Some(image_count.unwrap_or_default() + i128::from(value));
+            }
+            if let Some(value) = attempt.input_characters {
+                input_characters = Some(input_characters.unwrap_or_default() + i128::from(value));
+            }
+            if let Some(value) = attempt.audio_duration_ms {
+                audio_duration_ms = Some(audio_duration_ms.unwrap_or_default() + i128::from(value));
+            }
         }
         let sums = sums.map(|value| value.and_then(|sum| i64::try_from(sum).ok()));
         Self {
@@ -117,6 +151,9 @@ impl ConfirmedUsage {
             cache_read_tokens: sums[2],
             cache_write_tokens: sums[3],
             reasoning_tokens: sums[4],
+            image_count: image_count.and_then(|sum| i64::try_from(sum).ok()),
+            input_characters: input_characters.and_then(|sum| i64::try_from(sum).ok()),
+            audio_duration_ms: audio_duration_ms.and_then(|sum| i64::try_from(sum).ok()),
             coverage: Some(UsageCoverage {
                 attempt_count,
                 missing_input_tokens: missing[0],
@@ -133,6 +170,13 @@ pub(super) fn management_input_tokens(input: Option<i64>, cache_read: Option<i64
     input
         .zip(cache_read)
         .map(|(input, cache_read)| input.saturating_sub(cache_read).max(0))
+}
+
+pub(super) fn management_input_tokens_non_inference(
+    input: Option<i64>,
+    cache_read: Option<i64>,
+) -> Option<i64> {
+    input.map(|input| input.saturating_sub(cache_read.unwrap_or(0)).max(0))
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +257,7 @@ pub struct ClientErrorQuery {
     pub cursor: Option<String>,
     pub limit: Option<u32>,
     pub provider: Option<String>,
+    pub worker: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
     /// 客户端错误的类型（`failed` / `rejected`）；缺省为全部，非法值 400。
@@ -278,6 +323,7 @@ pub struct UpstreamErrorQuery {
     pub cursor: Option<String>,
     pub limit: Option<u32>,
     pub provider: Option<String>,
+    pub worker: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
     /// 查询时派生的结果（`recovered` / `caused_failure` / `in_progress` / `interrupted`）。
@@ -296,10 +342,24 @@ pub struct UpstreamErrorSummary {
     pub request_id: String,
     pub started_at: i64,
     pub duration_ms: Option<i64>,
+    #[serde(default)]
+    pub backend_kind: BackendKind,
     pub provider_id: Option<String>,
-    pub provider_name: String,
+    pub provider_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_id: Option<String>,
     /// 实际发往上游的模型。
     pub upstream_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_characters: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_duration_ms: Option<i64>,
     /// 客户端请求的路由模型（run.request_model）。
     pub model: Option<String>,
     pub model_display_name: Option<String>,
@@ -327,9 +387,23 @@ pub struct UpstreamAttemptTiming {
     pub started_at: i64,
     pub duration_ms: Option<i64>,
     pub status: String,
+    #[serde(default)]
+    pub backend_kind: BackendKind,
     pub provider_id: Option<String>,
-    pub provider_name: String,
+    pub provider_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_id: Option<String>,
     pub upstream_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_characters: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_duration_ms: Option<i64>,
     pub status_code: Option<i64>,
     pub error_code: Option<String>,
     pub error_source: Option<String>,
@@ -657,6 +731,8 @@ pub(crate) enum RunEvent {
         route_id: String,
         model_display_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        route_purpose: Option<RoutePurpose>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         estimated_input_tokens: Option<i64>,
     },
     ModelTurnFinished {
@@ -669,11 +745,21 @@ pub(crate) enum RunEvent {
         model_turn_id: String,
         attempt_id: String,
         target_id: String,
-        provider_id: String,
-        provider_name: String,
+        #[serde(default)]
+        backend_kind: BackendKind,
+        provider_id: Option<String>,
+        provider_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine_id: Option<String>,
         upstream_model: String,
         protocol: String,
         upstream_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route_purpose: Option<RoutePurpose>,
         /// Cost basis frozen when the attempt starts; recovery keeps it so an
         /// interrupted terminal records an unknown cost instead of dropping it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -909,6 +995,7 @@ pub struct ForestQuery {
     pub cursor: Option<String>,
     pub limit: Option<u32>,
     pub provider: Option<String>,
+    pub worker: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
     pub status: Option<String>,

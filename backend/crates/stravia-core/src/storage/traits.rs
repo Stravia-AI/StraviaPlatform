@@ -9,7 +9,7 @@ use crate::db::models::{
     ModelStats, OAuthCredential, Provider, ProviderCredentialVersion, ProviderStats, PutRoute,
     RouteConfig, StatsFilter, StatsOverview, StatsSeries, StatsWindow, TransparentInjectionSet,
     UpdateApiKey, UpdateProvider, UpdateWebProvider, UpsertOAuthCredential, WebAccessSettings,
-    WebProvider,
+    WebProvider, WorkerStats,
 };
 
 use crate::pricing::{Amount, CostBasis, CurrencyKind, CustomCurrency, SubscriptionPeriod};
@@ -758,6 +758,7 @@ pub trait UsageStatsStore: Send + Sync {
     ) -> anyhow::Result<Vec<StatsSeries>>;
     async fn stats_by_model(&self, window: StatsWindow) -> anyhow::Result<Vec<ModelStats>>;
     async fn stats_by_provider(&self, window: StatsWindow) -> anyhow::Result<Vec<ProviderStats>>;
+    async fn stats_by_worker(&self, window: StatsWindow) -> anyhow::Result<Vec<WorkerStats>>;
     async fn stats_by_api_key(&self, window: StatsWindow) -> anyhow::Result<Vec<ApiKeyStats>>;
 }
 

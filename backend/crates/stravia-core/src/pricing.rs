@@ -15,8 +15,9 @@ pub use crate::interaction_observation::ConfirmedUsage;
 use crate::provider_models::ModelCost;
 
 const NANOS_PER_UNIT: i64 = 1_000_000_000;
-/// 每百万 Token 单价 × Token 数 → 纳单位金额的系数（10⁹ / 10⁶）。
+/// 每百万 Token / 每百万字符单价 × 数量 → 纳单位金额的系数（10⁹ / 10⁶）。
 const NANOS_SCALE_PER_MILLION_TOKENS: i64 = 1_000;
+const MILLIS_PER_MINUTE: i64 = 60_000;
 const CONTEXT_OVER_200K_THRESHOLD: u64 = 200_000;
 const MILLIS_PER_SECOND: i64 = 1_000;
 const SECONDS_PER_DAY: i64 = 86_400;
@@ -294,6 +295,27 @@ pub enum BillingConfig {
         amount: Decimal,
         currency: CurrencyKind,
     },
+    PerImage {
+        #[serde(with = "decimal_string")]
+        amount: Decimal,
+        currency: CurrencyKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peak: Option<PeakPricing>,
+    },
+    PerMillionCharacters {
+        #[serde(with = "decimal_string")]
+        amount: Decimal,
+        currency: CurrencyKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peak: Option<PeakPricing>,
+    },
+    PerAudioMinute {
+        #[serde(with = "decimal_string")]
+        amount: Decimal,
+        currency: CurrencyKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peak: Option<PeakPricing>,
+    },
     PerToken {
         price: std::sync::Arc<ModelCost>,
     },
@@ -305,16 +327,22 @@ impl BillingConfig {
             Self::PerCall {
                 amount,
                 currency: kind,
-            } => {
-                if amount.is_sign_negative() {
-                    anyhow::bail!("billing amount must be non-negative");
-                }
-                if *kind == CurrencyKind::Custom && currency.is_none() {
-                    anyhow::bail!(
-                        "billing in custom currency requires a configured custom currency"
-                    );
-                }
+            } => validate_unit_price(*amount, *kind, None, currency, "billing")?,
+            Self::PerImage {
+                amount,
+                currency: kind,
+                peak,
             }
+            | Self::PerMillionCharacters {
+                amount,
+                currency: kind,
+                peak,
+            }
+            | Self::PerAudioMinute {
+                amount,
+                currency: kind,
+                peak,
+            } => validate_unit_price(*amount, *kind, peak.as_ref(), currency, "billing")?,
             Self::PerToken { price } => {
                 price.validate()?;
                 price.validate_currency(currency)?;
@@ -322,6 +350,277 @@ impl BillingConfig {
         }
         Ok(())
     }
+}
+
+/// Worker 或 Worker Model 的可选成本配置；缺省为 `Untracked`（不伪造 `$0.00`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum WorkerCostConfig {
+    #[default]
+    #[serde(alias = "none")]
+    Untracked,
+    PerCall {
+        #[serde(with = "decimal_string")]
+        amount: Decimal,
+        currency: CurrencyKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peak: Option<PeakPricing>,
+    },
+    PerImage {
+        #[serde(with = "decimal_string")]
+        amount: Decimal,
+        currency: CurrencyKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peak: Option<PeakPricing>,
+    },
+    PerMillionCharacters {
+        #[serde(with = "decimal_string")]
+        amount: Decimal,
+        currency: CurrencyKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peak: Option<PeakPricing>,
+    },
+    PerAudioMinute {
+        #[serde(with = "decimal_string")]
+        amount: Decimal,
+        currency: CurrencyKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peak: Option<PeakPricing>,
+    },
+    PerToken {
+        price: std::sync::Arc<ModelCost>,
+    },
+    Subscription {
+        period: SubscriptionPeriod,
+        #[serde(with = "decimal_string")]
+        amount: Decimal,
+        currency: CurrencyKind,
+    },
+}
+
+impl WorkerCostConfig {
+    /// Model 级配置优先于 Worker 默认配置；均缺省时为 `Untracked`。
+    pub fn resolve(
+        model_cost_json: Option<&str>,
+        worker_cost_json: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let raw = model_cost_json
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| worker_cost_json.map(str::trim).filter(|s| !s.is_empty()));
+        match raw {
+            Some(json) => Ok(serde_json::from_str(json)?),
+            None => Ok(Self::Untracked),
+        }
+    }
+
+    pub fn cost_basis(&self) -> CostBasis {
+        match self {
+            Self::Untracked => CostBasis::Untracked,
+            Self::Subscription { .. } => CostBasis::Subscription,
+            Self::PerCall { .. }
+            | Self::PerImage { .. }
+            | Self::PerMillionCharacters { .. }
+            | Self::PerAudioMinute { .. }
+            | Self::PerToken { .. } => CostBasis::Usage,
+        }
+    }
+
+    pub fn validate(&self, currency: Option<&CustomCurrency>) -> anyhow::Result<()> {
+        match self {
+            Self::Untracked => Ok(()),
+            Self::PerCall {
+                amount,
+                currency: kind,
+                peak,
+            }
+            | Self::PerImage {
+                amount,
+                currency: kind,
+                peak,
+            }
+            | Self::PerMillionCharacters {
+                amount,
+                currency: kind,
+                peak,
+            }
+            | Self::PerAudioMinute {
+                amount,
+                currency: kind,
+                peak,
+            } => validate_unit_price(*amount, *kind, peak.as_ref(), currency, "worker cost"),
+            Self::PerToken { price } => {
+                price.validate()?;
+                price.validate_currency(currency)?;
+                Ok(())
+            }
+            Self::Subscription {
+                amount,
+                currency: kind,
+                ..
+            } => validate_unit_price(*amount, *kind, None, currency, "worker subscription cost"),
+        }
+    }
+
+    pub fn estimate_cost(
+        &self,
+        usage: Option<&ConfirmedUsage>,
+        started_at: DateTime<Utc>,
+        currency: Option<&CustomCurrency>,
+    ) -> Option<Amount> {
+        match self {
+            Self::Untracked | Self::Subscription { .. } => None,
+            Self::PerCall {
+                amount,
+                currency: kind,
+                peak,
+            } => charge_unit(
+                Decimal::ONE,
+                *amount,
+                *kind,
+                peak.as_ref(),
+                Decimal::from(NANOS_PER_UNIT),
+                None,
+                started_at,
+                currency,
+            ),
+            Self::PerImage {
+                amount,
+                currency: kind,
+                peak,
+            } => {
+                let count = usage.and_then(|u| known_tokens(u.image_count))?;
+                charge_unit(
+                    Decimal::from(count),
+                    *amount,
+                    *kind,
+                    peak.as_ref(),
+                    Decimal::from(NANOS_PER_UNIT),
+                    None,
+                    started_at,
+                    currency,
+                )
+            }
+            Self::PerMillionCharacters {
+                amount,
+                currency: kind,
+                peak,
+            } => {
+                let chars = usage.and_then(|u| known_tokens(u.input_characters))?;
+                charge_unit(
+                    Decimal::from(chars),
+                    *amount,
+                    *kind,
+                    peak.as_ref(),
+                    Decimal::from(NANOS_SCALE_PER_MILLION_TOKENS),
+                    None,
+                    started_at,
+                    currency,
+                )
+            }
+            Self::PerAudioMinute {
+                amount,
+                currency: kind,
+                peak,
+            } => {
+                let duration_ms = usage.and_then(|u| known_tokens(u.audio_duration_ms))?;
+                charge_unit(
+                    Decimal::from(duration_ms),
+                    *amount,
+                    *kind,
+                    peak.as_ref(),
+                    Decimal::from(NANOS_PER_UNIT),
+                    Some(Decimal::from(MILLIS_PER_MINUTE)),
+                    started_at,
+                    currency,
+                )
+            }
+            Self::PerToken { price } => {
+                usage.and_then(|usage| estimate_cost(price, usage, started_at, currency))
+            }
+        }
+    }
+
+    pub fn subscription_plan(
+        &self,
+        effective_from: DateTime<Utc>,
+        currency: Option<&CustomCurrency>,
+    ) -> Option<CostPlanEntry> {
+        let Self::Subscription {
+            period,
+            amount,
+            currency: kind,
+        } = self
+        else {
+            return None;
+        };
+        Some(CostPlanEntry {
+            effective_from,
+            basis: CostBasis::Subscription,
+            period: Some(*period),
+            price: freeze_amount(*amount, *kind, currency),
+        })
+    }
+}
+
+fn validate_unit_price(
+    amount: Decimal,
+    kind: CurrencyKind,
+    peak: Option<&PeakPricing>,
+    currency: Option<&CustomCurrency>,
+    label: &str,
+) -> anyhow::Result<()> {
+    if amount.is_sign_negative() {
+        anyhow::bail!("{label} amount must be non-negative");
+    }
+    if kind == CurrencyKind::Custom && currency.is_none() {
+        anyhow::bail!("{label} in custom currency requires a configured custom currency");
+    }
+    if let Some(peak) = peak {
+        peak.validate()?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn charge_unit(
+    quantity: Decimal,
+    amount: Decimal,
+    kind: CurrencyKind,
+    peak: Option<&PeakPricing>,
+    nanos_scale: Decimal,
+    divisor: Option<Decimal>,
+    started_at: DateTime<Utc>,
+    currency: Option<&CustomCurrency>,
+) -> Option<Amount> {
+    if quantity.is_sign_negative() || amount.is_sign_negative() {
+        return None;
+    }
+    let multiplier = peak
+        .filter(|peak| peak.matches(started_at))
+        .map(|peak| peak.multiplier)
+        .unwrap_or(Decimal::ONE);
+    if multiplier <= Decimal::ZERO {
+        tracing::warn!("peak pricing multiplier is not positive");
+        return None;
+    }
+    let mut nanos = mul_checked(quantity, amount)?;
+    nanos = mul_checked(nanos, nanos_scale)?;
+    if multiplier != Decimal::ONE {
+        nanos = mul_checked(nanos, multiplier)?;
+    }
+    if let Some(divisor) = divisor {
+        nanos = div_checked(nanos, divisor)?;
+    }
+    let (usd_parts, custom_parts, has_custom) = match kind {
+        CurrencyKind::Usd => (nanos, Decimal::ZERO, false),
+        CurrencyKind::Custom => (Decimal::ZERO, nanos, true),
+    };
+    let (usd_nanos, custom_nanos) = convert_parts(usd_parts, custom_parts, currency, has_custom)?;
+    Some(Amount {
+        usd_nanos,
+        custom_nanos,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -462,6 +761,69 @@ pub fn bill(
                 tracing::warn!("per-call billing amount could not be converted");
                 BillingOutcome::Unknown
             }
+        },
+        BillingConfig::PerImage {
+            amount,
+            currency: kind,
+            peak,
+        } => match usage
+            .and_then(|u| known_tokens(u.image_count))
+            .and_then(|count| {
+                charge_unit(
+                    Decimal::from(count),
+                    *amount,
+                    *kind,
+                    peak.as_ref(),
+                    Decimal::from(NANOS_PER_UNIT),
+                    None,
+                    started_at,
+                    currency,
+                )
+            }) {
+            Some(amount) => BillingOutcome::Charged(amount),
+            None => BillingOutcome::Unknown,
+        },
+        BillingConfig::PerMillionCharacters {
+            amount,
+            currency: kind,
+            peak,
+        } => match usage
+            .and_then(|u| known_tokens(u.input_characters))
+            .and_then(|chars| {
+                charge_unit(
+                    Decimal::from(chars),
+                    *amount,
+                    *kind,
+                    peak.as_ref(),
+                    Decimal::from(NANOS_SCALE_PER_MILLION_TOKENS),
+                    None,
+                    started_at,
+                    currency,
+                )
+            }) {
+            Some(amount) => BillingOutcome::Charged(amount),
+            None => BillingOutcome::Unknown,
+        },
+        BillingConfig::PerAudioMinute {
+            amount,
+            currency: kind,
+            peak,
+        } => match usage
+            .and_then(|u| known_tokens(u.audio_duration_ms))
+            .and_then(|duration_ms| {
+                charge_unit(
+                    Decimal::from(duration_ms),
+                    *amount,
+                    *kind,
+                    peak.as_ref(),
+                    Decimal::from(NANOS_PER_UNIT),
+                    Some(Decimal::from(MILLIS_PER_MINUTE)),
+                    started_at,
+                    currency,
+                )
+            }) {
+            Some(amount) => BillingOutcome::Charged(amount),
+            None => BillingOutcome::Unknown,
         },
         BillingConfig::PerToken { price } => {
             match usage.and_then(|usage| estimate_cost(price, usage, started_at, currency)) {
@@ -927,7 +1289,7 @@ mod tests {
             cache_read_tokens: cache_read,
             cache_write_tokens: cache_write,
             reasoning_tokens: None,
-            coverage: None,
+            ..Default::default()
         }
     }
 
@@ -1896,5 +2258,196 @@ mod tests {
             Some(dec("0.25"))
         );
         assert_eq!(decoded.tiers[0].prices.input, Some(dec("0.5")));
+    }
+
+    #[test]
+    fn billing_physical_modes_precision_peak_and_dual_currency() {
+        let cur = currency("7.2", "7.0");
+        let peak_cfg = peak(&[("09:00", "12:00")], &[1], "1.5");
+        let peak_time = DateTime::parse_from_rfc3339("2026-10-26T02:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc); // Monday 10:30 Asia/Shanghai (in peak)
+        let off_peak = DateTime::parse_from_rfc3339("2026-10-26T06:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc); // Monday 14:00 Asia/Shanghai (off peak)
+
+        // PerImage: 3 images * $0.04 * 1.5 peak = $0.18 => 180_000_000 usd_nanos; custom = 180M * 7.2 = 1_296_000_000
+        let per_image = BillingConfig::PerImage {
+            amount: dec("0.04"),
+            currency: CurrencyKind::Usd,
+            peak: Some(peak_cfg.clone()),
+        };
+        per_image.validate(Some(&cur)).unwrap();
+        let img_usage = ConfirmedUsage {
+            image_count: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(
+            bill(&per_image, Some(&img_usage), peak_time, Some(&cur)),
+            BillingOutcome::Charged(Amount {
+                usd_nanos: 180_000_000,
+                custom_nanos: Some(1_296_000_000),
+            })
+        );
+        assert_eq!(
+            bill(&per_image, Some(&img_usage), off_peak, Some(&cur)),
+            BillingOutcome::Charged(Amount {
+                usd_nanos: 120_000_000,
+                custom_nanos: Some(864_000_000),
+            })
+        );
+        // Missing image_count => Unknown (never $0.00!)
+        assert_eq!(
+            bill(&per_image, Some(&ConfirmedUsage::default()), off_peak, None),
+            BillingOutcome::Unknown
+        );
+        assert_eq!(
+            bill(
+                &per_image,
+                Some(&ConfirmedUsage {
+                    image_count: Some(-1),
+                    ..Default::default()
+                }),
+                off_peak,
+                None
+            ),
+            BillingOutcome::Unknown
+        );
+
+        // PerMillionCharacters: 15_000 chars * $15 / 1M = $0.225 = 225_000_000 nanos
+        let per_mchar = BillingConfig::PerMillionCharacters {
+            amount: dec("15"),
+            currency: CurrencyKind::Usd,
+            peak: None,
+        };
+        per_mchar.validate(None).unwrap();
+        let tts_usage = ConfirmedUsage {
+            input_characters: Some(15_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            bill(&per_mchar, Some(&tts_usage), off_peak, None),
+            BillingOutcome::Charged(Amount {
+                usd_nanos: 225_000_000,
+                custom_nanos: None,
+            })
+        );
+        assert_eq!(
+            bill(&per_mchar, None, off_peak, None),
+            BillingOutcome::Unknown
+        );
+
+        // PerAudioMinute: 45_000 ms (0.75 min) * $0.006 / min = $0.0045 = 4_500_000 nanos
+        // Also test non-terminating division: 10_000 ms (1/6 min) * $0.01 / min = 1_666_666.666... => rounds MidpointAwayFromZero to 1_666_667 nanos
+        let per_audio = BillingConfig::PerAudioMinute {
+            amount: dec("0.006"),
+            currency: CurrencyKind::Usd,
+            peak: None,
+        };
+        per_audio.validate(None).unwrap();
+        assert_eq!(
+            bill(
+                &per_audio,
+                Some(&ConfirmedUsage {
+                    audio_duration_ms: Some(45_000),
+                    ..Default::default()
+                }),
+                off_peak,
+                None,
+            ),
+            BillingOutcome::Charged(Amount {
+                usd_nanos: 4_500_000,
+                custom_nanos: None,
+            })
+        );
+        let per_audio_third = BillingConfig::PerAudioMinute {
+            amount: dec("0.01"),
+            currency: CurrencyKind::Usd,
+            peak: None,
+        };
+        assert_eq!(
+            bill(
+                &per_audio_third,
+                Some(&ConfirmedUsage {
+                    audio_duration_ms: Some(10_000),
+                    ..Default::default()
+                }),
+                off_peak,
+                None,
+            ),
+            BillingOutcome::Charged(Amount {
+                usd_nanos: 1_666_667,
+                custom_nanos: None,
+            })
+        );
+
+        // PerToken on tokenless Worker attempt => Unknown (never $0.00)
+        let per_token = BillingConfig::PerToken {
+            price: std::sync::Arc::new(cost(Some("1"), Some("2"))),
+        };
+        assert_eq!(
+            bill(&per_token, Some(&tts_usage), off_peak, None),
+            BillingOutcome::Unknown
+        );
+    }
+
+    #[test]
+    fn worker_cost_config_defaults_to_untracked_and_model_overrides_worker() {
+        let resolved = WorkerCostConfig::resolve(None, None).unwrap();
+        assert_eq!(resolved, WorkerCostConfig::Untracked);
+        assert_eq!(resolved.cost_basis(), CostBasis::Untracked);
+        assert_eq!(resolved.cost_basis().attempt_basis(), None);
+        assert_eq!(resolved.estimate_cost(None, Utc::now(), None), None);
+
+        let worker_json = r#"{"mode":"per_audio_minute","amount":"0.006","currency":"usd"}"#;
+        let model_json = r#"{"mode":"per_million_characters","amount":"10","currency":"usd"}"#;
+
+        let from_worker = WorkerCostConfig::resolve(None, Some(worker_json)).unwrap();
+        assert_eq!(from_worker.cost_basis(), CostBasis::Usage);
+        assert_eq!(
+            from_worker.estimate_cost(
+                Some(&ConfirmedUsage {
+                    audio_duration_ms: Some(30_000),
+                    ..Default::default()
+                }),
+                Utc::now(),
+                None,
+            ),
+            Some(Amount {
+                usd_nanos: 3_000_000,
+                custom_nanos: None,
+            })
+        );
+
+        // Model config overrides worker default
+        let from_model = WorkerCostConfig::resolve(Some(model_json), Some(worker_json)).unwrap();
+        assert_eq!(
+            from_model.estimate_cost(
+                Some(&ConfirmedUsage {
+                    input_characters: Some(50_000),
+                    ..Default::default()
+                }),
+                Utc::now(),
+                None,
+            ),
+            Some(Amount {
+                usd_nanos: 500_000_000,
+                custom_nanos: None,
+            })
+        );
+
+        // Subscription plan
+        let sub_json = r#"{"mode":"subscription","period":"month","amount":"20","currency":"usd"}"#;
+        let sub = WorkerCostConfig::resolve(Some(sub_json), None).unwrap();
+        assert_eq!(sub.cost_basis(), CostBasis::Subscription);
+        let plan = sub.subscription_plan(Utc::now(), None).unwrap();
+        assert_eq!(plan.period, Some(SubscriptionPeriod::Month));
+        assert_eq!(
+            plan.price,
+            Some(Amount {
+                usd_nanos: 20_000_000_000,
+                custom_nanos: None,
+            })
+        );
     }
 }

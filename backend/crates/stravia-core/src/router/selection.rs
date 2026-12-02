@@ -1376,6 +1376,13 @@ mod tests {
             self.delegate.stats_by_provider(window).await
         }
 
+        async fn stats_by_worker(
+            &self,
+            window: crate::db::models::StatsWindow,
+        ) -> anyhow::Result<Vec<crate::db::models::WorkerStats>> {
+            self.delegate.stats_by_worker(window).await
+        }
+
         async fn stats_by_api_key(
             &self,
             window: crate::db::models::StatsWindow,

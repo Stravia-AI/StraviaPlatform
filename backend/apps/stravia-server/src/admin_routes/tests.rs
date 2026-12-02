@@ -3291,3 +3291,109 @@ async fn target_group_thinking_map_endpoints_update_shared_members_and_preserve_
     gateway.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn worker_stats_and_observation_worker_filter_http_endpoints() -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
+    let data_dir = tempfile::tempdir()?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await?;
+    let auth = AdminAuth::new(gateway.storage.clone());
+    auth.ensure_native_admin().await?;
+    let tokens = auth.login_native().await?;
+    let app = desktop_admin_router(gateway.clone(), auth);
+
+    // 1) GET /api/v1/stats/workers returns 200 with empty list on MemoryStorage
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/stats/workers")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await?)?;
+    assert_eq!(body["data"], serde_json::json!([]));
+
+    // 2) GET /api/v1/stats/workers rejects non-15m aligned window with 400
+    let bad_window = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/stats/workers?start_at=1000&end_at=2000")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(bad_window.status(), StatusCode::BAD_REQUEST);
+
+    // 3) GET /api/v1/stats/overview?worker_ids=w1 and /stats/series?worker_ids=w1 succeed
+    let overview = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/stats/overview?worker_ids=w1")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(overview.status(), StatusCode::OK);
+
+    let series = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/stats/series?worker_ids=w1")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(series.status(), StatusCode::OK);
+
+    // 4) Mutual exclusion: provider_ids + worker_ids => 400; api_key_ids + worker_ids => 400
+    let conflict_pw = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/stats/overview?provider_ids=p1&worker_ids=w1")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(conflict_pw.status(), StatusCode::BAD_REQUEST);
+
+    let conflict_kw = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/stats/series?api_key_ids=k1&worker_ids=w1")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(conflict_kw.status(), StatusCode::BAD_REQUEST);
+
+    // 5) /api/v1/observations/* accepts ?worker= query param cleanly
+    let obs_forest = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/observations/interactions?worker=w1")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(obs_forest.status(), StatusCode::OK);
+
+    let obs_upstream = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/observations/upstream-errors?worker=w1")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(obs_upstream.status(), StatusCode::OK);
+
+    gateway.shutdown().await;
+    Ok(())
+}

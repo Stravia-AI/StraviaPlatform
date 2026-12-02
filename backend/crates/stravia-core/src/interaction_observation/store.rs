@@ -396,12 +396,15 @@ impl ObservationStore {
             Option<i64>,
             Option<i64>,
             Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
         );
         let row: Option<UsageRow> = match self {
             Self::Sqlite(pool, _) => sqlite_read!(pool, |conn| {
-                sqlx::query_as("SELECT input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens FROM target_attempt_observations WHERE id=? AND usage_recorded=1").bind(attempt_id).fetch_optional(conn).await?
+                sqlx::query_as("SELECT input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms FROM target_attempt_observations WHERE id=? AND usage_recorded=1").bind(attempt_id).fetch_optional(conn).await?
             }),
-            Self::Postgres(pool, _) => sqlx::query_as("SELECT input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens FROM target_attempt_observations WHERE id=$1 AND usage_recorded").bind(attempt_id).fetch_optional(pool).await?,
+            Self::Postgres(pool, _) => sqlx::query_as("SELECT input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms FROM target_attempt_observations WHERE id=$1 AND usage_recorded").bind(attempt_id).fetch_optional(pool).await?,
         };
         Ok(row.map(
             |(
@@ -410,12 +413,18 @@ impl ObservationStore {
                 cache_read_tokens,
                 cache_write_tokens,
                 reasoning_tokens,
+                image_count,
+                input_characters,
+                audio_duration_ms,
             )| ConfirmedUsage {
                 input_tokens,
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
                 reasoning_tokens,
+                image_count,
+                input_characters,
+                audio_duration_ms,
                 coverage: None,
             },
         ))
@@ -2113,7 +2122,7 @@ impl ObservationStore {
         })?;
         let seq = match self {
             Self::Sqlite(pool, _) => sqlite_write!(pool, |tx| {
-                let attempts = sqlx::query("SELECT id,model_turn_id,started_at,first_token_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,usage_recorded FROM target_attempt_observations WHERE run_id=? AND status='running' ORDER BY id")
+                let attempts = sqlx::query("SELECT id,model_turn_id,started_at,first_token_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms,usage_recorded FROM target_attempt_observations WHERE run_id=? AND status='running' ORDER BY id")
                 .bind(run_id)
                 .fetch_all(&mut *tx).await?;
                 for attempt in attempts {
@@ -2125,6 +2134,9 @@ impl ObservationStore {
                             cache_read_tokens: attempt.try_get("cache_read_tokens")?,
                             cache_write_tokens: attempt.try_get("cache_write_tokens")?,
                             reasoning_tokens: attempt.try_get("reasoning_tokens")?,
+                            image_count: attempt.try_get("image_count")?,
+                            input_characters: attempt.try_get("input_characters")?,
+                            audio_duration_ms: attempt.try_get("audio_duration_ms")?,
                             coverage: None,
                         })
                     } else {
@@ -2188,7 +2200,7 @@ impl ObservationStore {
             })?,
             Self::Postgres(pool, _) => {
                 let mut tx = pool.begin().await?;
-                let attempts = sqlx::query("SELECT id,model_turn_id,started_at,first_token_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,usage_recorded FROM target_attempt_observations WHERE run_id=$1 AND status='running' ORDER BY id").bind(run_id).fetch_all(&mut *tx).await?;
+                let attempts = sqlx::query("SELECT id,model_turn_id,started_at,first_token_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms,usage_recorded FROM target_attempt_observations WHERE run_id=$1 AND status='running' ORDER BY id").bind(run_id).fetch_all(&mut *tx).await?;
                 for attempt in attempts {
                     let recorded: bool = attempt.try_get("usage_recorded")?;
                     let usage = if recorded {
@@ -2198,6 +2210,9 @@ impl ObservationStore {
                             cache_read_tokens: attempt.try_get("cache_read_tokens")?,
                             cache_write_tokens: attempt.try_get("cache_write_tokens")?,
                             reasoning_tokens: attempt.try_get("reasoning_tokens")?,
+                            image_count: attempt.try_get("image_count")?,
+                            input_characters: attempt.try_get("input_characters")?,
+                            audio_duration_ms: attempt.try_get("audio_duration_ms")?,
                             coverage: None,
                         })
                     } else {
@@ -3262,6 +3277,9 @@ pub(super) fn coalesce_usage(into: &mut Option<ConfirmedUsage>, newer: &Confirme
             current.cache_read_tokens = newer.cache_read_tokens.or(current.cache_read_tokens);
             current.cache_write_tokens = newer.cache_write_tokens.or(current.cache_write_tokens);
             current.reasoning_tokens = newer.reasoning_tokens.or(current.reasoning_tokens);
+            current.image_count = newer.image_count.or(current.image_count);
+            current.input_characters = newer.input_characters.or(current.input_characters);
+            current.audio_duration_ms = newer.audio_duration_ms.or(current.audio_duration_ms);
             if newer.coverage.is_some() {
                 current.coverage = newer.coverage.clone();
             }
@@ -3283,6 +3301,9 @@ fn merge_confirmed_usage<'a>(
             current.cache_read_tokens = usage.cache_read_tokens.or(current.cache_read_tokens);
             current.cache_write_tokens = usage.cache_write_tokens.or(current.cache_write_tokens);
             current.reasoning_tokens = usage.reasoning_tokens.or(current.reasoning_tokens);
+            current.image_count = usage.image_count.or(current.image_count);
+            current.input_characters = usage.input_characters.or(current.input_characters);
+            current.audio_duration_ms = usage.audio_duration_ms.or(current.audio_duration_ms);
         }
         None => *into = Some(Cow::Borrowed(usage)),
     }
@@ -3311,6 +3332,7 @@ async fn apply_sqlite(
             model_turn_id,
             route_id,
             model_display_name,
+            route_purpose,
             estimated_input_tokens,
         } => {
             let key: (Option<String>, Option<String>) = sqlx::query_as(
@@ -3319,7 +3341,7 @@ async fn apply_sqlite(
             .bind(iid)
             .fetch_one(&mut *tx)
             .await?;
-            sqlx::query("INSERT INTO model_turn_observations (id,run_id,interaction_id,route_id,model_display_name,api_key_id,api_key_name,status,started_at,last_event_sequence,estimated_input_tokens) VALUES (?,?,?,?,?,?,?,'running',?,?,?)").bind(model_turn_id).bind(rid).bind(iid).bind(route_id).bind(model_display_name).bind(key.0).bind(key.1).bind(now).bind(seq).bind(estimated_input_tokens).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO model_turn_observations (id,run_id,interaction_id,route_id,model_display_name,route_purpose,api_key_id,api_key_name,status,started_at,last_event_sequence,estimated_input_tokens) VALUES (?,?,?,?,?,?,?,?, 'running',?,?,?)").bind(model_turn_id).bind(rid).bind(iid).bind(route_id).bind(model_display_name).bind(route_purpose.map(crate::db::models::RoutePurpose::as_str)).bind(key.0).bind(key.1).bind(now).bind(seq).bind(estimated_input_tokens).execute(&mut *tx).await?;
             if !retention_detached {
                 sqlx::query("UPDATE inference_run_observations SET background_active=background_active+1 WHERE id=?").bind(rid).execute(&mut *tx).await?;
             }
@@ -3338,14 +3360,19 @@ async fn apply_sqlite(
             model_turn_id,
             attempt_id,
             target_id,
+            backend_kind,
             provider_id,
             provider_name,
+            worker_id,
+            worker_name,
+            engine_id,
             upstream_model,
             protocol,
+            route_purpose,
             cost_basis,
             ..
         } => {
-            sqlx::query("INSERT OR IGNORE INTO target_attempt_observations (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,cost_basis,status,started_at,last_event_sequence) VALUES (?,?,?,?,?,?,?,?,?,?,'running',?,?)").bind(attempt_id).bind(model_turn_id).bind(rid).bind(iid).bind(target_id).bind(provider_id).bind(provider_name).bind(upstream_model).bind(protocol).bind(cost_basis_column(*cost_basis)).bind(now).bind(seq).execute(&mut *tx).await?;
+            sqlx::query("INSERT OR IGNORE INTO target_attempt_observations (id,model_turn_id,run_id,interaction_id,target_id,backend_kind,provider_id,provider_name,worker_id,worker_name,engine_id,upstream_model,protocol,route_purpose,cost_basis,status,started_at,last_event_sequence) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'running',?,?)").bind(attempt_id).bind(model_turn_id).bind(rid).bind(iid).bind(target_id).bind(backend_kind.as_str()).bind(provider_id).bind(provider_name).bind(worker_id).bind(worker_name).bind(engine_id).bind(upstream_model).bind(protocol).bind(route_purpose.map(crate::db::models::RoutePurpose::as_str)).bind(cost_basis_column(*cost_basis)).bind(now).bind(seq).execute(&mut *tx).await?;
         }
         RunEvent::TargetAttemptFinished {
             attempt_id,
@@ -3362,13 +3389,13 @@ async fn apply_sqlite(
             let usage = finish_usage.or(usage.as_ref());
             let sql = match (amounts.is_some(), usage.is_some()) {
                 (true, true) => {
-                    "UPDATE target_attempt_observations SET status=?,status_code=?,error_code=?,error_source=?,error_message=?,upstream_error_code=?,finished_at=?,duration_ms=?,first_token_ms=?,cost_basis=?,cost_usd_nanos=?,cost_custom_nanos=?,billing_state=?,billing_usd_nanos=?,billing_custom_nanos=?,input_tokens=COALESCE(?,input_tokens),output_tokens=COALESCE(?,output_tokens),cache_read_tokens=COALESCE(?,cache_read_tokens),cache_write_tokens=COALESCE(?,cache_write_tokens),reasoning_tokens=COALESCE(?,reasoning_tokens),usage_recorded=1,last_event_sequence=? WHERE id=?"
+                    "UPDATE target_attempt_observations SET status=?,status_code=?,error_code=?,error_source=?,error_message=?,upstream_error_code=?,finished_at=?,duration_ms=?,first_token_ms=?,cost_basis=?,cost_usd_nanos=?,cost_custom_nanos=?,billing_state=?,billing_usd_nanos=?,billing_custom_nanos=?,input_tokens=COALESCE(?,input_tokens),output_tokens=COALESCE(?,output_tokens),cache_read_tokens=COALESCE(?,cache_read_tokens),cache_write_tokens=COALESCE(?,cache_write_tokens),reasoning_tokens=COALESCE(?,reasoning_tokens),image_count=COALESCE(?,image_count),input_characters=COALESCE(?,input_characters),audio_duration_ms=COALESCE(?,audio_duration_ms),usage_recorded=1,last_event_sequence=? WHERE id=?"
                 }
                 (true, false) => {
                     "UPDATE target_attempt_observations SET status=?,status_code=?,error_code=?,error_source=?,error_message=?,upstream_error_code=?,finished_at=?,duration_ms=?,first_token_ms=?,cost_basis=?,cost_usd_nanos=?,cost_custom_nanos=?,billing_state=?,billing_usd_nanos=?,billing_custom_nanos=?,last_event_sequence=? WHERE id=?"
                 }
                 (false, true) => {
-                    "UPDATE target_attempt_observations SET status=?,status_code=?,error_code=?,error_source=?,error_message=?,upstream_error_code=?,finished_at=?,duration_ms=?,first_token_ms=?,input_tokens=COALESCE(?,input_tokens),output_tokens=COALESCE(?,output_tokens),cache_read_tokens=COALESCE(?,cache_read_tokens),cache_write_tokens=COALESCE(?,cache_write_tokens),reasoning_tokens=COALESCE(?,reasoning_tokens),usage_recorded=1,last_event_sequence=? WHERE id=?"
+                    "UPDATE target_attempt_observations SET status=?,status_code=?,error_code=?,error_source=?,error_message=?,upstream_error_code=?,finished_at=?,duration_ms=?,first_token_ms=?,input_tokens=COALESCE(?,input_tokens),output_tokens=COALESCE(?,output_tokens),cache_read_tokens=COALESCE(?,cache_read_tokens),cache_write_tokens=COALESCE(?,cache_write_tokens),reasoning_tokens=COALESCE(?,reasoning_tokens),image_count=COALESCE(?,image_count),input_characters=COALESCE(?,input_characters),audio_duration_ms=COALESCE(?,audio_duration_ms),usage_recorded=1,last_event_sequence=? WHERE id=?"
                 }
                 (false, false) => {
                     "UPDATE target_attempt_observations SET status=?,status_code=?,error_code=?,error_source=?,error_message=?,upstream_error_code=?,finished_at=?,duration_ms=?,first_token_ms=?,last_event_sequence=? WHERE id=?"
@@ -3405,7 +3432,10 @@ async fn apply_sqlite(
                     .bind(usage.output_tokens)
                     .bind(usage.cache_read_tokens)
                     .bind(usage.cache_write_tokens)
-                    .bind(usage.reasoning_tokens);
+                    .bind(usage.reasoning_tokens)
+                    .bind(usage.image_count)
+                    .bind(usage.input_characters)
+                    .bind(usage.audio_duration_ms);
             }
             let changed = query
                 .bind(seq)
@@ -3466,6 +3496,7 @@ async fn apply_postgres(
             model_turn_id,
             route_id,
             model_display_name,
+            route_purpose,
             estimated_input_tokens,
         } => {
             let key: (Option<String>, Option<String>) = sqlx::query_as(
@@ -3474,7 +3505,7 @@ async fn apply_postgres(
             .bind(iid)
             .fetch_one(&mut *tx)
             .await?;
-            sqlx::query("INSERT INTO model_turn_observations (id,run_id,interaction_id,route_id,model_display_name,api_key_id,api_key_name,status,started_at,last_event_sequence,estimated_input_tokens) VALUES ($1,$2,$3,$4,$5,$6,$7,'running',$8,$9,$10)").bind(model_turn_id).bind(rid).bind(iid).bind(route_id).bind(model_display_name).bind(key.0).bind(key.1).bind(now).bind(seq).bind(estimated_input_tokens).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO model_turn_observations (id,run_id,interaction_id,route_id,model_display_name,route_purpose,api_key_id,api_key_name,status,started_at,last_event_sequence,estimated_input_tokens) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'running',$9,$10,$11)").bind(model_turn_id).bind(rid).bind(iid).bind(route_id).bind(model_display_name).bind(route_purpose.map(crate::db::models::RoutePurpose::as_str)).bind(key.0).bind(key.1).bind(now).bind(seq).bind(estimated_input_tokens).execute(&mut *tx).await?;
             if !retention_detached {
                 sqlx::query("UPDATE inference_run_observations SET background_active=background_active+1 WHERE id=$1").bind(rid).execute(&mut *tx).await?;
             }
@@ -3493,14 +3524,19 @@ async fn apply_postgres(
             model_turn_id,
             attempt_id,
             target_id,
+            backend_kind,
             provider_id,
             provider_name,
+            worker_id,
+            worker_name,
+            engine_id,
             upstream_model,
             protocol,
+            route_purpose,
             cost_basis,
             ..
         } => {
-            sqlx::query("INSERT INTO target_attempt_observations (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,cost_basis,status,started_at,last_event_sequence) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'running',$11,$12) ON CONFLICT (id) DO NOTHING").bind(attempt_id).bind(model_turn_id).bind(rid).bind(iid).bind(target_id).bind(provider_id).bind(provider_name).bind(upstream_model).bind(protocol).bind(cost_basis_column(*cost_basis)).bind(now).bind(seq).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO target_attempt_observations (id,model_turn_id,run_id,interaction_id,target_id,backend_kind,provider_id,provider_name,worker_id,worker_name,engine_id,upstream_model,protocol,route_purpose,cost_basis,status,started_at,last_event_sequence) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'running',$16,$17) ON CONFLICT (id) DO NOTHING").bind(attempt_id).bind(model_turn_id).bind(rid).bind(iid).bind(target_id).bind(backend_kind.as_str()).bind(provider_id).bind(provider_name).bind(worker_id).bind(worker_name).bind(engine_id).bind(upstream_model).bind(protocol).bind(route_purpose.map(crate::db::models::RoutePurpose::as_str)).bind(cost_basis_column(*cost_basis)).bind(now).bind(seq).execute(&mut *tx).await?;
         }
         RunEvent::TargetAttemptFinished {
             attempt_id,
@@ -3517,13 +3553,13 @@ async fn apply_postgres(
             let usage = finish_usage.or(usage.as_ref());
             let sql = match (amounts.is_some(), usage.is_some()) {
                 (true, true) => {
-                    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=$7,duration_ms=$8,first_token_ms=$9,cost_basis=$10,cost_usd_nanos=$11,cost_custom_nanos=$12,billing_state=$13,billing_usd_nanos=$14,billing_custom_nanos=$15,input_tokens=COALESCE($16,input_tokens),output_tokens=COALESCE($17,output_tokens),cache_read_tokens=COALESCE($18,cache_read_tokens),cache_write_tokens=COALESCE($19,cache_write_tokens),reasoning_tokens=COALESCE($20,reasoning_tokens),usage_recorded=TRUE,last_event_sequence=$21 WHERE id=$22"
+                    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=$7,duration_ms=$8,first_token_ms=$9,cost_basis=$10,cost_usd_nanos=$11,cost_custom_nanos=$12,billing_state=$13,billing_usd_nanos=$14,billing_custom_nanos=$15,input_tokens=COALESCE($16,input_tokens),output_tokens=COALESCE($17,output_tokens),cache_read_tokens=COALESCE($18,cache_read_tokens),cache_write_tokens=COALESCE($19,cache_write_tokens),reasoning_tokens=COALESCE($20,reasoning_tokens),image_count=COALESCE($21,image_count),input_characters=COALESCE($22,input_characters),audio_duration_ms=COALESCE($23,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$24 WHERE id=$25"
                 }
                 (true, false) => {
                     "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=$7,duration_ms=$8,first_token_ms=$9,cost_basis=$10,cost_usd_nanos=$11,cost_custom_nanos=$12,billing_state=$13,billing_usd_nanos=$14,billing_custom_nanos=$15,last_event_sequence=$16 WHERE id=$17"
                 }
                 (false, true) => {
-                    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=$7,duration_ms=$8,first_token_ms=$9,input_tokens=COALESCE($10,input_tokens),output_tokens=COALESCE($11,output_tokens),cache_read_tokens=COALESCE($12,cache_read_tokens),cache_write_tokens=COALESCE($13,cache_write_tokens),reasoning_tokens=COALESCE($14,reasoning_tokens),usage_recorded=TRUE,last_event_sequence=$15 WHERE id=$16"
+                    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=$7,duration_ms=$8,first_token_ms=$9,input_tokens=COALESCE($10,input_tokens),output_tokens=COALESCE($11,output_tokens),cache_read_tokens=COALESCE($12,cache_read_tokens),cache_write_tokens=COALESCE($13,cache_write_tokens),reasoning_tokens=COALESCE($14,reasoning_tokens),image_count=COALESCE($15,image_count),input_characters=COALESCE($16,input_characters),audio_duration_ms=COALESCE($17,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$18 WHERE id=$19"
                 }
                 (false, false) => {
                     "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=$7,duration_ms=$8,first_token_ms=$9,last_event_sequence=$10 WHERE id=$11"
@@ -3560,7 +3596,10 @@ async fn apply_postgres(
                     .bind(usage.output_tokens)
                     .bind(usage.cache_read_tokens)
                     .bind(usage.cache_write_tokens)
-                    .bind(usage.reasoning_tokens);
+                    .bind(usage.reasoning_tokens)
+                    .bind(usage.image_count)
+                    .bind(usage.input_characters)
+                    .bind(usage.audio_duration_ms);
             }
             let changed = query
                 .bind(seq)
@@ -3608,7 +3647,7 @@ async fn usage_sqlite(
     u: &ConfirmedUsage,
     seq: i64,
 ) -> anyhow::Result<bool> {
-    Ok(sqlx::query("UPDATE target_attempt_observations SET input_tokens=COALESCE(?,input_tokens),output_tokens=COALESCE(?,output_tokens),cache_read_tokens=COALESCE(?,cache_read_tokens),cache_write_tokens=COALESCE(?,cache_write_tokens),reasoning_tokens=COALESCE(?,reasoning_tokens),usage_recorded=1,last_event_sequence=? WHERE id=?").bind(u.input_tokens).bind(u.output_tokens).bind(u.cache_read_tokens).bind(u.cache_write_tokens).bind(u.reasoning_tokens).bind(seq).bind(aid).execute(&mut *tx).await?.rows_affected() > 0)
+    Ok(sqlx::query("UPDATE target_attempt_observations SET input_tokens=COALESCE(?,input_tokens),output_tokens=COALESCE(?,output_tokens),cache_read_tokens=COALESCE(?,cache_read_tokens),cache_write_tokens=COALESCE(?,cache_write_tokens),reasoning_tokens=COALESCE(?,reasoning_tokens),image_count=COALESCE(?,image_count),input_characters=COALESCE(?,input_characters),audio_duration_ms=COALESCE(?,audio_duration_ms),usage_recorded=1,last_event_sequence=? WHERE id=?").bind(u.input_tokens).bind(u.output_tokens).bind(u.cache_read_tokens).bind(u.cache_write_tokens).bind(u.reasoning_tokens).bind(u.image_count).bind(u.input_characters).bind(u.audio_duration_ms).bind(seq).bind(aid).execute(&mut *tx).await?.rows_affected() > 0)
 }
 async fn usage_postgres(
     tx: &mut sqlx::PgConnection<'_>,
@@ -3616,7 +3655,7 @@ async fn usage_postgres(
     u: &ConfirmedUsage,
     seq: i64,
 ) -> anyhow::Result<bool> {
-    Ok(sqlx::query("UPDATE target_attempt_observations SET input_tokens=COALESCE($1,input_tokens),output_tokens=COALESCE($2,output_tokens),cache_read_tokens=COALESCE($3,cache_read_tokens),cache_write_tokens=COALESCE($4,cache_write_tokens),reasoning_tokens=COALESCE($5,reasoning_tokens),usage_recorded=TRUE,last_event_sequence=$6 WHERE id=$7").bind(u.input_tokens).bind(u.output_tokens).bind(u.cache_read_tokens).bind(u.cache_write_tokens).bind(u.reasoning_tokens).bind(seq).bind(aid).execute(&mut *tx).await?.rows_affected() > 0)
+    Ok(sqlx::query("UPDATE target_attempt_observations SET input_tokens=COALESCE($1,input_tokens),output_tokens=COALESCE($2,output_tokens),cache_read_tokens=COALESCE($3,cache_read_tokens),cache_write_tokens=COALESCE($4,cache_write_tokens),reasoning_tokens=COALESCE($5,reasoning_tokens),image_count=COALESCE($6,image_count),input_characters=COALESCE($7,input_characters),audio_duration_ms=COALESCE($8,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$9 WHERE id=$10").bind(u.input_tokens).bind(u.output_tokens).bind(u.cache_read_tokens).bind(u.cache_write_tokens).bind(u.reasoning_tokens).bind(u.image_count).bind(u.input_characters).bind(u.audio_duration_ms).bind(seq).bind(aid).execute(&mut *tx).await?.rows_affected() > 0)
 }
 fn resolved_evidence(
     events: &[(i64, String, Option<String>, bool)],
@@ -4702,6 +4741,7 @@ mod tests {
                         retention_detached: false,
                         model_turn_id: run.into(),
                         route_id: "route".into(),
+                        route_purpose: None,
                         model_display_name: None,
                         estimated_input_tokens: None,
                     },
@@ -4716,8 +4756,13 @@ mod tests {
                         model_turn_id: run.into(),
                         attempt_id: run.into(),
                         target_id: "target".into(),
-                        provider_id: "provider".into(),
-                        provider_name: "provider".into(),
+                        backend_kind: crate::db::identity::BackendKind::Provider,
+                        provider_id: Some("provider".into()),
+                        provider_name: Some("provider".into()),
+                        worker_id: None,
+                        worker_name: None,
+                        engine_id: None,
+                        route_purpose: None,
                         upstream_model: "model".into(),
                         protocol: "responses".into(),
                         upstream_url: "http://localhost".into(),
@@ -4739,7 +4784,7 @@ mod tests {
                             cache_read_tokens: cache,
                             cache_write_tokens: None,
                             reasoning_tokens: None,
-                            coverage: None,
+                            ..Default::default()
                         },
                     },
                     4,
@@ -4760,7 +4805,7 @@ mod tests {
                             cache_read_tokens: cache,
                             cache_write_tokens: None,
                             reasoning_tokens: None,
-                            coverage: None,
+                            ..Default::default()
                         },
                     },
                     5,
@@ -4799,6 +4844,7 @@ mod tests {
                     retention_detached: false,
                     model_turn_id: id.into(),
                     route_id: "route".into(),
+                    route_purpose: None,
                     model_display_name: None,
                     estimated_input_tokens: None,
                 },
@@ -4814,8 +4860,13 @@ mod tests {
                         model_turn_id: id.into(),
                         attempt_id: format!("{id}-{attempt}"),
                         target_id: "target".into(),
-                        provider_id: "provider".into(),
-                        provider_name: "provider".into(),
+                        backend_kind: crate::db::identity::BackendKind::Provider,
+                        provider_id: Some("provider".into()),
+                        provider_name: Some("provider".into()),
+                        worker_id: None,
+                        worker_name: None,
+                        engine_id: None,
+                        route_purpose: None,
                         upstream_model: "model".into(),
                         protocol: "responses".into(),
                         upstream_url: "http://localhost".into(),
@@ -4855,7 +4906,7 @@ mod tests {
                     cache_read_tokens,
                     cache_write_tokens: None,
                     reasoning_tokens: Some(1),
-                    coverage: None,
+                    ..Default::default()
                 },
             };
             store.persist_run_event(id, id, &event, 4).await?;
@@ -4899,6 +4950,9 @@ mod tests {
             cache_read_tokens: Some(14),
             cache_write_tokens: None,
             reasoning_tokens: Some(3),
+            image_count: None,
+            input_characters: None,
+            audio_duration_ms: None,
             coverage: Some(UsageCoverage {
                 attempt_count: 4,
                 missing_input_tokens: 2,
@@ -5046,7 +5100,7 @@ mod tests {
                 cache_read_tokens: None,
                 cache_write_tokens: None,
                 reasoning_tokens: None,
-                coverage: None,
+                ..Default::default()
             },
         };
         for timestamp in [8, 9] {
@@ -5334,6 +5388,7 @@ mod tests {
                 retention_detached: false,
                 model_turn_id: format!("turn-{run}"),
                 route_id: "route".into(),
+                route_purpose: None,
                 model_display_name: None,
                 estimated_input_tokens: None,
             };
@@ -6118,6 +6173,7 @@ mod tests {
                         retention_detached: false,
                         model_turn_id: format!("{iid}-background"),
                         route_id: "route".into(),
+                        route_purpose: None,
                         model_display_name: None,
                         estimated_input_tokens: None,
                     },
@@ -6573,6 +6629,7 @@ mod tests {
                     retention_detached: false,
                     model_turn_id: "duplicate".into(),
                     route_id: "route".into(),
+                    route_purpose: None,
                     model_display_name: None,
                     estimated_input_tokens: None,
                 },
@@ -6584,6 +6641,7 @@ mod tests {
                     retention_detached: false,
                     model_turn_id: "duplicate".into(),
                     route_id: "route".into(),
+                    route_purpose: None,
                     model_display_name: None,
                     estimated_input_tokens: None,
                 },
@@ -6711,6 +6769,7 @@ mod tests {
                             retention_detached: false,
                             model_turn_id: "interleaved-turn".into(),
                             route_id: "route".into(),
+                            route_purpose: None,
                             model_display_name: None,
                             estimated_input_tokens: None,
                         },
@@ -6754,6 +6813,7 @@ mod tests {
                     retention_detached: false,
                     model_turn_id: "interleaved-turn".into(),
                     route_id: "route".into(),
+                    route_purpose: None,
                     model_display_name: None,
                     estimated_input_tokens: None,
                 },
@@ -6909,6 +6969,7 @@ mod tests {
             retention_detached: false,
             model_turn_id: id.into(),
             route_id: "route".into(),
+            route_purpose: None,
             model_display_name: None,
             estimated_input_tokens: None,
         };
@@ -7440,6 +7501,7 @@ mod tests {
                     retention_detached: false,
                     model_turn_id: "gap-turn".into(),
                     route_id: "route".into(),
+                    route_purpose: None,
                     model_display_name: None,
                     estimated_input_tokens: None,
                 },

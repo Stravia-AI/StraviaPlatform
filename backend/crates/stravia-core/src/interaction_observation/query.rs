@@ -57,8 +57,8 @@ const MAX_LIMIT: u32 = 200;
 const ROOT_TOKEN_TOTAL_SQL: &str = concat!(
     "SELECT tokens.root_id,CAST(SUM(tokens.token_count) AS BIGINT) AS token_total FROM (",
     "SELECT m.root_id,",
-    "COALESCE(CASE WHEN a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL ",
-    "THEN CASE WHEN a.input_tokens>a.cache_read_tokens THEN a.input_tokens-a.cache_read_tokens ELSE 0 END END,0)",
+    "COALESCE(CASE WHEN a.input_tokens IS NOT NULL AND (a.cache_read_tokens IS NOT NULL OR COALESCE(a.route_purpose,(SELECT mt.route_purpose FROM model_turn_observations mt WHERE mt.id=a.model_turn_id LIMIT 1),(SELECT mdl.purpose FROM models mdl WHERE mdl.id=(SELECT mt2.route_id FROM model_turn_observations mt2 WHERE mt2.id=a.model_turn_id LIMIT 1) LIMIT 1),'inference')<>'inference') ",
+    "THEN CASE WHEN a.input_tokens>COALESCE(a.cache_read_tokens,0) THEN a.input_tokens-COALESCE(a.cache_read_tokens,0) ELSE 0 END END,0)",
     "+COALESCE(a.output_tokens,0) AS token_count ",
     "FROM interaction_observations m JOIN target_attempt_observations a ON a.interaction_id=m.id ",
     "WHERE m.root_id IN (SELECT root_id FROM scope_roots) ",
@@ -76,13 +76,13 @@ const ROOT_TOKEN_TOTAL_SQL: &str = concat!(
 const TOKEN_ROOT_CHUNK: usize = 400;
 // 直接从当前窗口的 attempts 派生累计与覆盖信息，旧版持久化的 NULL 汇总无需回填。
 const INTERACTION_SELECT: &str = "SELECT i.id,i.root_id,i.parent_interaction_id,i.generation_root_id,i.first_route_id,i.first_model_display_name,i.status,i.started_at,i.last_active_at,
-CAST(SUM(CASE WHEN a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN CASE WHEN a.input_tokens>a.cache_read_tokens THEN a.input_tokens-a.cache_read_tokens ELSE 0 END END) AS BIGINT) input_tokens,
+CAST(SUM(CASE WHEN a.input_tokens IS NOT NULL AND (a.cache_read_tokens IS NOT NULL OR COALESCE(a.route_purpose,(SELECT mdl.purpose FROM models mdl WHERE mdl.id=r.route_id LIMIT 1),'inference')<>'inference') THEN CASE WHEN a.input_tokens>COALESCE(a.cache_read_tokens,0) THEN a.input_tokens-COALESCE(a.cache_read_tokens,0) ELSE 0 END END) AS BIGINT) input_tokens,
 CAST(SUM(a.output_tokens) AS BIGINT) output_tokens,
 CAST(SUM(a.cache_read_tokens) AS BIGINT) cache_read_tokens,
 CAST(SUM(a.cache_write_tokens) AS BIGINT) cache_write_tokens,
 CAST(SUM(a.reasoning_tokens) AS BIGINT) reasoning_tokens,
 COUNT(a.id) attempt_count,
-COUNT(a.id)-COUNT(CASE WHEN a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN 1 END) missing_input_tokens,
+COUNT(a.id)-COUNT(CASE WHEN a.input_tokens IS NOT NULL AND (a.cache_read_tokens IS NOT NULL OR COALESCE(a.route_purpose,(SELECT mdl.purpose FROM models mdl WHERE mdl.id=r.route_id LIMIT 1),'inference')<>'inference') THEN 1 END) missing_input_tokens,
 COUNT(a.id)-COUNT(a.output_tokens) missing_output_tokens,
 COUNT(a.id)-COUNT(a.cache_read_tokens) missing_cache_read_tokens,
 COUNT(a.id)-COUNT(a.cache_write_tokens) missing_cache_write_tokens,
@@ -93,13 +93,13 @@ CAST(MAX(CASE WHEN r.client_output_committed THEN 1 ELSE 0 END) AS BIGINT) clien
 CASE WHEN SUM(CASE WHEN r.debug_enabled THEN 1 ELSE 0 END)=0 THEN 'none' ELSE 'partial' END debug_status FROM interaction_observations i JOIN inference_run_observations r ON r.interaction_id=i.id LEFT JOIN target_attempt_observations a ON a.run_id=r.id ";
 // PostgreSQL promotes SUM(BIGINT) to NUMERIC; keep the public usage contract i64.
 const RUN_SELECT: &str = "SELECT r.id,r.parent_run_id,r.generation_node_id,r.generation_parent_id,r.route_id,r.model_display_name,r.ingress_protocol,r.status,r.terminal_reason,r.user_interrupted,r.debug_enabled,r.client_output_committed,r.started_at,r.finished_at,r.delivery_completed_at,
-CAST(SUM(CASE WHEN a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN CASE WHEN a.input_tokens>a.cache_read_tokens THEN a.input_tokens-a.cache_read_tokens ELSE 0 END END) AS BIGINT) input_tokens,
+CAST(SUM(CASE WHEN a.input_tokens IS NOT NULL AND (a.cache_read_tokens IS NOT NULL OR COALESCE(a.route_purpose,(SELECT mdl.purpose FROM models mdl WHERE mdl.id=r.route_id LIMIT 1),'inference')<>'inference') THEN CASE WHEN a.input_tokens>COALESCE(a.cache_read_tokens,0) THEN a.input_tokens-COALESCE(a.cache_read_tokens,0) ELSE 0 END END) AS BIGINT) input_tokens,
 CAST(SUM(a.output_tokens) AS BIGINT) output_tokens,
 CAST(SUM(a.cache_read_tokens) AS BIGINT) cache_read_tokens,
 CAST(SUM(a.cache_write_tokens) AS BIGINT) cache_write_tokens,
 CAST(SUM(a.reasoning_tokens) AS BIGINT) reasoning_tokens,
 COUNT(a.id) attempt_count,
-COUNT(a.id)-COUNT(CASE WHEN a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN 1 END) missing_input_tokens,
+COUNT(a.id)-COUNT(CASE WHEN a.input_tokens IS NOT NULL AND (a.cache_read_tokens IS NOT NULL OR COALESCE(a.route_purpose,(SELECT mdl.purpose FROM models mdl WHERE mdl.id=r.route_id LIMIT 1),'inference')<>'inference') THEN 1 END) missing_input_tokens,
 COUNT(a.id)-COUNT(a.output_tokens) missing_output_tokens,
 COUNT(a.id)-COUNT(a.cache_read_tokens) missing_cache_read_tokens,
 COUNT(a.id)-COUNT(a.cache_write_tokens) missing_cache_write_tokens,
@@ -114,10 +114,21 @@ fn project_management_usage(usage: Option<&mut Value>) {
     };
     let input = usage.get("input_tokens").and_then(Value::as_i64);
     let cache_read = usage.get("cache_read_tokens").and_then(Value::as_i64);
-    usage.insert(
-        "input_tokens".into(),
-        management_input_tokens(input, cache_read).into(),
-    );
+    let has_physical = usage.get("image_count").and_then(Value::as_i64).is_some()
+        || usage
+            .get("input_characters")
+            .and_then(Value::as_i64)
+            .is_some()
+        || usage
+            .get("audio_duration_ms")
+            .and_then(Value::as_i64)
+            .is_some();
+    let net_input = if has_physical {
+        management_input_tokens_non_inference(input, cache_read)
+    } else {
+        management_input_tokens(input, cache_read)
+    };
+    usage.insert("input_tokens".into(), net_input.into());
 }
 
 struct QueryWindow {
@@ -1717,6 +1728,9 @@ impl ObservationStore {
                     cache_read_tokens: run.cache_read_tokens,
                     cache_write_tokens: run.cache_write_tokens,
                     reasoning_tokens: run.reasoning_tokens,
+                    image_count: None,
+                    input_characters: None,
+                    audio_duration_ms: None,
                     coverage: Some(run.coverage),
                 },
                 events: run_events,
@@ -2120,6 +2134,9 @@ fn add_filters_sqlite(b: &mut QueryBuilder<sqlx::Sqlite>, q: &ForestQuery) {
     if let Some(v) = &q.provider {
         b.push(" AND EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.interaction_id=i.id AND (ta.provider_id=").push_bind(v).push(" OR ta.provider_name=").push_bind(v).push("))");
     }
+    if let Some(v) = &q.worker {
+        b.push(" AND EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.interaction_id=i.id AND ta.backend_kind='worker' AND ta.worker_id=").push_bind(v).push(")");
+    }
 }
 fn add_filters_postgres(b: &mut QueryBuilder<sqlx::Postgres>, q: &ForestQuery) {
     if let Some(v) = &q.status {
@@ -2137,6 +2154,9 @@ fn add_filters_postgres(b: &mut QueryBuilder<sqlx::Postgres>, q: &ForestQuery) {
     }
     if let Some(v) = &q.provider {
         b.push(" AND EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.interaction_id=i.id AND (ta.provider_id=").push_bind(v).push(" OR ta.provider_name=").push_bind(v).push("))");
+    }
+    if let Some(v) = &q.worker {
+        b.push(" AND EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.interaction_id=i.id AND ta.backend_kind='worker' AND ta.worker_id=").push_bind(v).push(")");
     }
 }
 fn add_root_filters_sqlite(b: &mut QueryBuilder<sqlx::Sqlite>, q: &ForestQuery) {
@@ -2157,6 +2177,9 @@ fn add_root_filters_sqlite(b: &mut QueryBuilder<sqlx::Sqlite>, q: &ForestQuery) 
     if let Some(v) = &q.provider {
         b.push(" AND EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.interaction_id=f.id AND (ta.provider_id=").push_bind(v).push(" OR ta.provider_name=").push_bind(v).push("))");
     }
+    if let Some(v) = &q.worker {
+        b.push(" AND EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.interaction_id=f.id AND ta.backend_kind='worker' AND ta.worker_id=").push_bind(v).push(")");
+    }
     b.push(")");
 }
 fn add_root_filters_postgres(b: &mut QueryBuilder<sqlx::Postgres>, q: &ForestQuery) {
@@ -2176,6 +2199,9 @@ fn add_root_filters_postgres(b: &mut QueryBuilder<sqlx::Postgres>, q: &ForestQue
     }
     if let Some(v) = &q.provider {
         b.push(" AND EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.interaction_id=f.id AND (ta.provider_id=").push_bind(v).push(" OR ta.provider_name=").push_bind(v).push("))");
+    }
+    if let Some(v) = &q.worker {
+        b.push(" AND EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.interaction_id=f.id AND ta.backend_kind='worker' AND ta.worker_id=").push_bind(v).push(")");
     }
     b.push(")");
 }
@@ -3143,6 +3169,9 @@ fn summary(
             cache_read_tokens: r.cache_read_tokens,
             cache_write_tokens: r.cache_write_tokens,
             reasoning_tokens: r.reasoning_tokens,
+            image_count: None,
+            input_characters: None,
+            audio_duration_ms: None,
             coverage: Some(r.coverage),
         },
         debug_status: r.debug_status,
@@ -3672,6 +3701,7 @@ mod tests {
                     retention_detached: false,
                     model_turn_id: turn_id.clone(),
                     route_id: route_id.into(),
+                    route_purpose: None,
                     model_display_name: model_display_name.map(str::to_owned),
                     estimated_input_tokens: None,
                 },
@@ -3686,8 +3716,13 @@ mod tests {
                     model_turn_id: turn_id.clone(),
                     attempt_id: attempt_id.clone(),
                     target_id: "target".into(),
-                    provider_id: provider_id.into(),
-                    provider_name: provider_name.into(),
+                    backend_kind: crate::db::identity::BackendKind::Provider,
+                    provider_id: Some(provider_id.into()),
+                    provider_name: Some(provider_name.into()),
+                    worker_id: None,
+                    worker_name: None,
+                    engine_id: None,
+                    route_purpose: None,
                     upstream_model: "model".into(),
                     protocol: "responses".into(),
                     upstream_url: "http://localhost".into(),
@@ -3709,7 +3744,7 @@ mod tests {
                         cache_read_tokens: Some(cache_read),
                         cache_write_tokens: Some(cache_write),
                         reasoning_tokens: None,
-                        coverage: None,
+                        ..Default::default()
                     },
                 },
                 at,
@@ -3773,6 +3808,7 @@ mod tests {
                         retention_detached: false,
                         model_turn_id: id.into(),
                         route_id: "route".into(),
+                        route_purpose: None,
                         model_display_name: None,
                         estimated_input_tokens: Some(
                             crate::router::selection::estimate_uncached_input_tokens(&request)
@@ -3837,6 +3873,7 @@ mod tests {
                 retention_detached: false,
                 model_turn_id: "known-input".into(),
                 route_id: "route".into(),
+                route_purpose: None,
                 model_display_name: None,
                 estimated_input_tokens: None,
             },
@@ -3844,8 +3881,13 @@ mod tests {
                 model_turn_id: "known-input".into(),
                 attempt_id: "known-input-a".into(),
                 target_id: "target".into(),
-                provider_id: "provider".into(),
-                provider_name: "provider".into(),
+                backend_kind: crate::db::identity::BackendKind::Provider,
+                provider_id: Some("provider".into()),
+                provider_name: Some("provider".into()),
+                worker_id: None,
+                worker_name: None,
+                engine_id: None,
+                route_purpose: None,
                 upstream_model: "model".into(),
                 protocol: "responses".into(),
                 upstream_url: "http://localhost".into(),
@@ -4027,6 +4069,7 @@ mod tests {
                         retention_detached: false,
                         model_turn_id: id.into(),
                         route_id: "route".into(),
+                        route_purpose: None,
                         model_display_name: None,
                         estimated_input_tokens: estimate,
                     },
@@ -4069,8 +4112,13 @@ mod tests {
                         model_turn_id: "pending".into(),
                         attempt_id: attempt_id.into(),
                         target_id: "target".into(),
-                        provider_id: "provider".into(),
-                        provider_name: "provider".into(),
+                        backend_kind: crate::db::identity::BackendKind::Provider,
+                        provider_id: Some("provider".into()),
+                        provider_name: Some("provider".into()),
+                        worker_id: None,
+                        worker_name: None,
+                        engine_id: None,
+                        route_purpose: None,
                         upstream_model: "model".into(),
                         protocol: "responses".into(),
                         upstream_url: "http://localhost".into(),
@@ -4897,6 +4945,7 @@ mod tests {
                     retention_detached: false,
                     model_turn_id: "snapshot-turn".into(),
                     route_id: "route".into(),
+                    route_purpose: None,
                     model_display_name: None,
                     estimated_input_tokens: None,
                 },
@@ -5008,6 +5057,7 @@ mod tests {
                     retention_detached: false,
                     model_turn_id: "history-child-turn".into(),
                     route_id: "route".into(),
+                    route_purpose: None,
                     model_display_name: None,
                     estimated_input_tokens: Some(9_000),
                 },

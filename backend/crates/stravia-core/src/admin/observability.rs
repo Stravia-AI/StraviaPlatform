@@ -545,6 +545,44 @@ impl AdminService {
         Ok(rows)
     }
 
+    pub async fn get_stats_by_worker(
+        &self,
+        window: StatsWindow,
+    ) -> anyhow::Result<Vec<WorkerStats>> {
+        window.validate()?;
+        let mut rows = self
+            .gw
+            .storage
+            .usage_stats()
+            .stats_by_worker(window)
+            .await?;
+        let currency = self.gw.custom_currency_snapshot();
+        for row in &mut rows {
+            let money = row.money;
+            let tracked = money.cost_known_count > 0 || money.cost_unknown_count > 0;
+            row.cost = tracked.then(|| {
+                display_money(
+                    Some(money.cost_custom_nanos),
+                    Some(money.cost_usd_unconverted_nanos),
+                    money.cost_known_count,
+                    money.cost_unknown_count,
+                    currency.as_deref(),
+                )
+            });
+            row.subscription = None;
+            let payg_tracked = money.payg_cost_known_count > 0 || money.payg_cost_unknown_count > 0;
+            row.allocated_cost = payg_tracked.then(|| {
+                actual_money(
+                    money,
+                    Some(SubscriptionCost::default()),
+                    currency.as_deref(),
+                )
+            });
+            row.currency = DisplayCurrency::from_snapshot(currency.as_deref());
+        }
+        Ok(rows)
+    }
+
     pub async fn get_stats_by_api_key(
         &self,
         window: StatsWindow,
@@ -786,6 +824,10 @@ fn empty_series_bucket(bucket_start: i64, bucket_ms: i64) -> StatsSeries {
         avg_duration_ms: None,
         avg_first_token_ms: None,
         avg_output_tps: None,
+        image_count: 0,
+        input_characters: 0,
+        audio_duration_ms: 0,
+        audio_duration_known_count: 0,
         money: UsageMoneyTotals::default(),
         actual_cost: DisplayMoney::default(),
         currency: DisplayCurrency::default(),
@@ -856,7 +898,7 @@ fn filter_stats_plans(plans: &mut BTreeMap<String, Vec<CostPlanEntry>>, filter: 
                 ids.iter().map(String::as_str).collect();
             plans.retain(|provider_id, _| selected.contains(provider_id.as_str()));
         }
-        StatsFilter::ApiKeys(_) => plans.clear(),
+        StatsFilter::ApiKeys(_) | StatsFilter::Workers(_) => plans.clear(),
     }
 }
 
