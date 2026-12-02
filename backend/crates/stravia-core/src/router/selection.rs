@@ -359,13 +359,25 @@ impl RouteSelector {
             }
 
             let now = Instant::now();
+            let preferred_rpm_remaining = rpm.preferred_rpm_wait_remaining(root, now);
             let dispatch = policy.inspect_worker_dispatch(
                 |target| rpm.is_target_rpm_blocked(target, now),
-                true,
+                preferred_rpm_remaining,
                 &route.targets,
                 excluded,
                 rpm.default_worker_wait_ms(),
             );
+
+            if let Some(pref_rpm_at) = dispatch.preferred_rpm_wait_at {
+                drop(queue_guard.take());
+                if let Some(observer) = observer {
+                    observer.commit_turn_start();
+                }
+                rpm.wait(root, pref_rpm_at, true, cancellation, deadline, rpm_version)
+                    .await
+                    .map_err(|error| error.model_error())?;
+                continue;
+            }
 
             if dispatch.idle_count > 0 {
                 if let Some(pref_wait_ms) = dispatch.preferred_busy_wait_ms {
@@ -409,7 +421,7 @@ impl RouteSelector {
                     return Err(AdmissionError::WorkerSlotBusy.model_error());
                 }
                 let mut until = started + budget;
-                if let Some((rpm_at, _)) = dispatch.earliest_rpm_at {
+                if let Some(rpm_at) = dispatch.earliest_rpm_at {
                     until = until.min(rpm_at);
                 }
                 if let Some(cooldown_ms) = dispatch.earliest_cooldown_ms {
@@ -432,11 +444,11 @@ impl RouteSelector {
             }
 
             drop(queue_guard.take());
-            if let Some((rpm_at, pref_wait)) = dispatch.earliest_rpm_at {
+            if let Some(rpm_at) = dispatch.earliest_rpm_at {
                 if let Some(observer) = observer {
                     observer.commit_turn_start();
                 }
-                rpm.wait(root, rpm_at, pref_wait, cancellation, deadline, rpm_version)
+                rpm.wait(root, rpm_at, false, cancellation, deadline, rpm_version)
                     .await
                     .map_err(|error| error.model_error())?;
                 continue;
@@ -509,13 +521,25 @@ impl RouteSelector {
             }
 
             let now = Instant::now();
+            let preferred_rpm_remaining = rpm.preferred_rpm_wait_remaining(root, now);
             let dispatch = policy.inspect_worker_dispatch(
                 |target| rpm.is_target_rpm_blocked(target, now),
-                true,
+                preferred_rpm_remaining,
                 &route.targets,
                 excluded,
                 rpm.default_worker_wait_ms(),
             );
+
+            if let Some(pref_rpm_at) = dispatch.preferred_rpm_wait_at {
+                drop(queue_guard.take());
+                if let Some(observer) = observer {
+                    observer.commit_turn_start();
+                }
+                rpm.wait(root, pref_rpm_at, true, cancellation, deadline, rpm_version)
+                    .await
+                    .map_err(|error| error.model_error())?;
+                continue;
+            }
 
             if dispatch.idle_count > 0 {
                 if let Some(pref_wait_ms) = dispatch.preferred_busy_wait_ms {
@@ -559,7 +583,7 @@ impl RouteSelector {
                     return Err(AdmissionError::WorkerSlotBusy.model_error());
                 }
                 let mut until = started + budget;
-                if let Some((rpm_at, _)) = dispatch.earliest_rpm_at {
+                if let Some(rpm_at) = dispatch.earliest_rpm_at {
                     until = until.min(rpm_at);
                 }
                 if let Some(cooldown_ms) = dispatch.earliest_cooldown_ms {
@@ -582,11 +606,11 @@ impl RouteSelector {
             }
 
             drop(queue_guard.take());
-            if let Some((rpm_at, pref_wait)) = dispatch.earliest_rpm_at {
+            if let Some(rpm_at) = dispatch.earliest_rpm_at {
                 if let Some(observer) = observer {
                     observer.commit_turn_start();
                 }
-                rpm.wait(root, rpm_at, pref_wait, cancellation, deadline, rpm_version)
+                rpm.wait(root, rpm_at, false, cancellation, deadline, rpm_version)
                     .await
                     .map_err(|error| error.model_error())?;
                 continue;

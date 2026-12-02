@@ -694,7 +694,8 @@ pub(crate) struct WorkerDispatchSnapshot {
     pub(crate) preferred_busy_wait_ms: Option<u64>,
     pub(crate) any_busy_workers: bool,
     pub(crate) busy_wait_budget_ms: Option<u64>,
-    pub(crate) earliest_rpm_at: Option<(Instant, bool)>,
+    pub(crate) preferred_rpm_wait_at: Option<Instant>,
+    pub(crate) earliest_rpm_at: Option<Instant>,
     pub(crate) earliest_cooldown_ms: Option<u64>,
 }
 
@@ -933,15 +934,16 @@ impl RouteAttemptPolicy {
         let mut idle_count = 0usize;
         let mut max_idle_priority: Option<i32> = None;
         let mut busy_workers: Vec<&RouteCandidate> = Vec::new();
-        let mut earliest_rpm_at: Option<(Instant, bool)> = None;
+        let mut preferred_rpm_wait_at: Option<Instant> = None;
+        let mut earliest_rpm_at: Option<Instant> = None;
 
         for candidate in &self.ordered {
             if let Some(rpm_at) = is_rpm_blocked(&candidate.target) {
-                let is_pref = preferred_rpm_remaining && preferred == Some(candidate.key.as_str());
-                earliest_rpm_at = Some(match earliest_rpm_at {
-                    Some((prev_at, prev_pref)) => (prev_at.min(rpm_at), prev_pref || is_pref),
-                    None => (rpm_at, is_pref),
-                });
+                if preferred_rpm_remaining && preferred == Some(candidate.key.as_str()) {
+                    preferred_rpm_wait_at =
+                        Some(preferred_rpm_wait_at.map_or(rpm_at, |prev| prev.min(rpm_at)));
+                }
+                earliest_rpm_at = Some(earliest_rpm_at.map_or(rpm_at, |prev| prev.min(rpm_at)));
                 continue;
             }
             match effective_worker_available_slots(candidate, &inner) {
@@ -1010,6 +1012,7 @@ impl RouteAttemptPolicy {
             preferred_busy_wait_ms,
             any_busy_workers,
             busy_wait_budget_ms,
+            preferred_rpm_wait_at,
             earliest_rpm_at,
             earliest_cooldown_ms,
         }

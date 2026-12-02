@@ -238,6 +238,18 @@ impl TargetAdmission {
         self.changed.notify_waiters();
     }
 
+    pub(crate) fn preferred_rpm_wait_remaining(&self, root: &RootRequest, now: Instant) -> bool {
+        let state = self.inner.lock();
+        let wait = root.wait.lock();
+        let used = wait.preferred
+            + wait
+                .preferred_started
+                .map_or(Duration::ZERO, |started| now - started);
+        !Duration::from_millis(state.config.preferred_wait_ms)
+            .saturating_sub(used)
+            .is_zero()
+    }
+
     fn next_at(state: &mut State, key: &DestinationKey, now: Instant) -> Option<Instant> {
         let &limit = state.limits.get(key)?;
         let window = state.windows.get_mut(key)?;
