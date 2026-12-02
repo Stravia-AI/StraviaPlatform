@@ -841,10 +841,10 @@ impl InMemoryWorkerConnectionRegistry {
                     runtime_id: runtime_id.clone(),
                 };
                 let registry = self.seams.extension_registry.read().clone();
-                if registry.get(&response.namespace).is_some() {
-                    if let Err(error) = registry.handle_response(&ctx, response.clone()).await {
-                        tracing::warn!(worker_id = %worker_id, error = ?error, "extension response handler error");
-                    }
+                if registry.get(&response.namespace).is_some()
+                    && let Err(error) = registry.handle_response(&ctx, response.clone()).await
+                {
+                    tracing::warn!(worker_id = %worker_id, error = ?error, "extension response handler error");
                 }
                 if let Some(tx) = tx {
                     let _ = tx.send(response);
@@ -1676,13 +1676,12 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             }
 
             let ext_registry = self.seams.extension_registry.read().clone();
-            if let Some(prev_rt) = old_grace_runtime {
-                if let Err(error) = ext_registry
+            if let Some(prev_rt) = old_grace_runtime
+                && let Err(error) = ext_registry
                     .on_worker_disconnected(&worker_id, Some(&prev_rt))
                     .await
-                {
-                    tracing::warn!(worker_id = %worker_id, error = ?error, "extension disconnect hook failed on runtime change");
-                }
+            {
+                tracing::warn!(worker_id = %worker_id, error = ?error, "extension disconnect hook failed on runtime change");
             }
 
             if !hello.active_ext_sessions.is_empty() {
@@ -1936,15 +1935,15 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                             seq: heartbeat_seq,
                             telemetry: None,
                         });
-                        if let Ok(encoded) = encode_platform_message(&hb) {
-                            if tx.try_send(OutboundCommand::Ping(Bytes::new())).is_err()
-                                || tx.try_send(OutboundCommand::Frame(encoded)).is_err()
-                            {
-                                break LoopExitReason::ProtocolViolation {
-                                    code: 1008,
-                                    reason: "outbound control queue overflow during heartbeat".to_owned(),
-                                };
-                            }
+                        if let Ok(encoded) = encode_platform_message(&hb)
+                            && (tx.try_send(OutboundCommand::Ping(Bytes::new())).is_err()
+                                || tx.try_send(OutboundCommand::Frame(encoded)).is_err())
+                        {
+                            break LoopExitReason::ProtocolViolation {
+                                code: 1008,
+                                reason: "outbound control queue overflow during heartbeat"
+                                    .to_owned(),
+                            };
                         }
                     }
                 }

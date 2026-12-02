@@ -562,10 +562,10 @@ async fn wire_observation_records_metadata_and_zero_raw_audio_bytes() -> anyhow:
                         {
                             all_trace_text.push_str(&String::from_utf8_lossy(&decoded));
                         }
-                    } else if name.ends_with(".jsonl") || name.ends_with(".ndjson") {
-                        if let Ok(text) = std::fs::read_to_string(&path) {
-                            all_trace_text.push_str(&text);
-                        }
+                    } else if (name.ends_with(".jsonl") || name.ends_with(".ndjson"))
+                        && let Ok(text) = std::fs::read_to_string(&path)
+                    {
+                        all_trace_text.push_str(&text);
                     }
                 }
             }

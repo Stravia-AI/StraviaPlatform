@@ -79,9 +79,11 @@ async fn ws_connect(addr: SocketAddr, bearer: &str) -> WebSocketStream<TcpStream
 }
 
 fn stt_node_snapshot(models: &[&str]) -> NodeSnapshot {
-    let mut caps = ModelCapabilityMetadata::default();
-    caps.supported_purposes = vec![ModelPurposeKind::AudioTranscription];
-    caps.supports_timestamps = true;
+    let caps = ModelCapabilityMetadata {
+        supported_purposes: vec![ModelPurposeKind::AudioTranscription],
+        supports_timestamps: true,
+        ..Default::default()
+    };
     NodeSnapshot {
         hardware: HardwareSnapshot {
             os: "linux".into(),
@@ -333,8 +335,10 @@ async fn admin_http_media_understanding_audio_stt_bridge_roundtrip_and_409_block
             cost_config_json: None,
         })
         .await?;
-    let mut caps = ModelCapabilityMetadata::default();
-    caps.supported_purposes = vec![ModelPurposeKind::AudioTranscription];
+    let caps = ModelCapabilityMetadata {
+        supported_purposes: vec![ModelPurposeKind::AudioTranscription],
+        ..Default::default()
+    };
     gateway
         .storage
         .workers()

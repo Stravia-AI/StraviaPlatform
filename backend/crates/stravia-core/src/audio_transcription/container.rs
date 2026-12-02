@@ -282,11 +282,10 @@ pub fn validate_and_sniff_audio(
         ContainerFamily::IsoBmff => {
             if let Some(ext_c @ (SttAudioContainer::Mp4 | SttAudioContainer::M4a)) = ext_container {
                 ext_c
-            } else if head_bytes.len() >= 12 && matches!(&head_bytes[8..12], b"M4A " | b"M4B ") {
-                SttAudioContainer::M4a
-            } else if normalized_mime
-                .as_deref()
-                .is_some_and(|m| m == "audio/m4a" || m == "audio/x-m4a")
+            } else if (head_bytes.len() >= 12 && matches!(&head_bytes[8..12], b"M4A " | b"M4B "))
+                || normalized_mime
+                    .as_deref()
+                    .is_some_and(|m| m == "audio/m4a" || m == "audio/x-m4a")
             {
                 SttAudioContainer::M4a
             } else {

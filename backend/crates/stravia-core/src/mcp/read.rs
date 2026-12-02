@@ -318,6 +318,7 @@ impl ReadTool {
         self.paginate_report(output, &context).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn deliver_stage2_webpage(
         &self,
         run_id: &str,

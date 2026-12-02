@@ -2315,7 +2315,7 @@ async fn deepseek_builtin_applies_thinking_and_tool_history_on_the_real_wire() -
                 targets: Some(vec![stravia_core::db::models::CreateTarget {
                     config_mode: None,
                     thinking_level_map,
-                    ..stravia_core::db::models::CreateTarget::from_target_config(&target)
+                    ..stravia_core::db::models::CreateTarget::from_target_config(target)
                 }]),
                 ..Default::default()
             },

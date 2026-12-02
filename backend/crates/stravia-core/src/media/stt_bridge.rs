@@ -402,12 +402,14 @@ impl AudioSttBridgeHost for GatewayAudioSttBridgeHost {
         }
 
         // 2. Cache MISS: execute hidden non-streaming transcription sharing outer RootRequest.
-        let mut fields = AudioTranscriptionFormFields::default();
-        fields.model = route.id.clone().into();
-        fields.language = config.default_language.clone();
-        fields.prompt = config.default_prompt.clone();
-        fields.response_format = response_format;
-        fields.stream = false;
+        let fields = AudioTranscriptionFormFields {
+            model: route.id.clone().into(),
+            language: config.default_language.clone(),
+            prompt: config.default_prompt.clone(),
+            response_format,
+            stream: false,
+            ..Default::default()
+        };
 
         let hidden_req = HiddenTranscriptionRequest::new(
             route.id.as_str(),

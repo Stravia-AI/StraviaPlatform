@@ -492,14 +492,15 @@ async fn parse_multipart_streaming(
             ));
         }
 
-        let mut staging: Option<(
+        type FileStagingState = (
             EphemeralStagingGuard,
             BufWriter<tokio::fs::File>,
             Sha256Hasher,
             u64,
             Vec<u8>,
             VecDeque<u8>,
-        )> = if is_file {
+        );
+        let mut staging: Option<FileStagingState> = if is_file {
             match gateway
                 .ephemeral_transfer_store()
                 .create_staging_file()
@@ -588,11 +589,9 @@ async fn parse_multipart_streaming(
                 }
 
                 let is_end = buf.len() >= after + 2 && &buf[after..after + 2] == b"--";
-                if is_end {
+                if is_end || (buf.len() >= after + 2 && &buf[after..after + 2] == b"\r\n") {
                     buf.drain(..after + 2);
-                } else if buf.len() >= after + 2 && &buf[after..after + 2] == b"\r\n" {
-                    buf.drain(..after + 2);
-                } else if buf.len() >= after + 1 && buf[after] == b'\n' {
+                } else if buf.len() > after && buf[after] == b'\n' {
                     buf.drain(..after + 1);
                 } else {
                     buf.drain(..after);

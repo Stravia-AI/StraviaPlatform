@@ -64,7 +64,8 @@ const TEMP_UPLOAD_ARTIFACT_RETENTION: Duration = Duration::from_secs(300);
 /// and revocation of every issued Worker transfer grant on ALL terminal paths
 /// (success, error, failover exhaustion, cancel, or drop).
 struct TranscriptionCleanupGuard {
-    gateway: Gateway,
+    transfer_service: crate::worker::WorkerTransferService,
+    ephemeral_store: crate::worker::EphemeralTransferStore,
     ephemeral_key: Option<String>,
     dispatched_tasks: Vec<(String, String)>,
     cleaned: bool,
@@ -73,7 +74,8 @@ struct TranscriptionCleanupGuard {
 impl TranscriptionCleanupGuard {
     fn new(gateway: Gateway, ephemeral_key: Option<String>) -> Self {
         Self {
-            gateway,
+            transfer_service: gateway.worker_transfer_service().clone(),
+            ephemeral_store: gateway.ephemeral_transfer_store().clone(),
             ephemeral_key,
             dispatched_tasks: Vec::new(),
             cleaned: false,
@@ -92,8 +94,7 @@ impl TranscriptionCleanupGuard {
         let tasks = std::mem::take(&mut self.dispatched_tasks);
         for (worker_id, task_id) in tasks {
             if let Err(err) = self
-                .gateway
-                .worker_transfer_service()
+                .transfer_service
                 .revoke_task_grants(&worker_id, &task_id)
                 .await
             {
@@ -106,11 +107,7 @@ impl TranscriptionCleanupGuard {
             }
         }
         if let Some(key) = self.ephemeral_key.take()
-            && let Err(err) = self
-                .gateway
-                .ephemeral_transfer_store()
-                .delete_key(&key)
-                .await
+            && let Err(err) = self.ephemeral_store.delete_key(&key).await
         {
             tracing::warn!(
                 ephemeral_key = %key,
@@ -127,7 +124,8 @@ impl Drop for TranscriptionCleanupGuard {
             return;
         }
         self.cleaned = true;
-        let gateway = self.gateway.clone();
+        let transfer_service = self.transfer_service.clone();
+        let ephemeral_store = self.ephemeral_store.clone();
         let ephemeral_key = self.ephemeral_key.take();
         let tasks = std::mem::take(&mut self.dispatched_tasks);
         if tasks.is_empty() && ephemeral_key.is_none() {
@@ -136,8 +134,7 @@ impl Drop for TranscriptionCleanupGuard {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 for (worker_id, task_id) in tasks {
-                    if let Err(err) = gateway
-                        .worker_transfer_service()
+                    if let Err(err) = transfer_service
                         .revoke_task_grants(&worker_id, &task_id)
                         .await
                     {
@@ -150,7 +147,7 @@ impl Drop for TranscriptionCleanupGuard {
                     }
                 }
                 if let Some(key) = ephemeral_key
-                    && let Err(err) = gateway.ephemeral_transfer_store().delete_key(&key).await
+                    && let Err(err) = ephemeral_store.delete_key(&key).await
                 {
                     tracing::warn!(
                         ephemeral_key = %key,
@@ -172,7 +169,7 @@ struct ActiveStreamCancelGuard {
     task_id: TaskId,
     model_turn_id: String,
     armed: bool,
-    cleanup: Option<TranscriptionCleanupGuard>,
+    cleanup: Option<Box<TranscriptionCleanupGuard>>,
     attempt: Option<AttemptObservation>,
     observer: Option<RunObserver>,
 }
@@ -549,8 +546,10 @@ pub async fn execute_gateway_transcription(
     request: AudioTranscriptionRequest,
     cancellation: CancellationToken,
 ) -> Result<AudioTranscriptionDelivery, AudioTranscriptionError> {
-    let mut cleanup =
-        TranscriptionCleanupGuard::new(gateway.clone(), Some(request.ephemeral_key.clone()));
+    let mut cleanup = Box::new(TranscriptionCleanupGuard::new(
+        gateway.clone(),
+        Some(request.ephemeral_key.clone()),
+    ));
 
     let mut ingress_observer = gateway.observation.observe_ingress(IngressStart {
         id: request.request_id.clone(),
@@ -832,7 +831,7 @@ pub async fn transcribe_artifact_hidden(
         });
     }
 
-    let cleanup = TranscriptionCleanupGuard::new(gateway.clone(), None);
+    let cleanup = Box::new(TranscriptionCleanupGuard::new(gateway.clone(), None));
     let input = AudioInputSource::Artifact {
         artifact_id: req.artifact_id,
         filename: req.filename,
@@ -889,7 +888,7 @@ enum RouteExecutionOutcome {
         text: String,
         worker_id: String,
         model_id: String,
-        cleanup: TranscriptionCleanupGuard,
+        cleanup: Box<TranscriptionCleanupGuard>,
     },
     Stream(TranscriptionSseStream),
 }
@@ -905,9 +904,9 @@ async fn execute_transcription_on_route(
     observer: Option<RunObserver>,
     cancellation: CancellationToken,
     deadline: Deadline,
-    mut cleanup: TranscriptionCleanupGuard,
+    mut cleanup: Box<TranscriptionCleanupGuard>,
     finish_observer_on_stream: bool,
-) -> Result<RouteExecutionOutcome, (AudioTranscriptionError, TranscriptionCleanupGuard)> {
+) -> Result<RouteExecutionOutcome, (AudioTranscriptionError, Box<TranscriptionCleanupGuard>)> {
     let selector = RouteSelector::new(
         gateway.storage.clone(),
         gateway.cache_affinity.clone(),

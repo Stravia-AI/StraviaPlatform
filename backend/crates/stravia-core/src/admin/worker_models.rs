@@ -1580,38 +1580,37 @@ impl AdminService {
             .workers()
             .get_latest_engine_spec_cache(ENGINE_ID_AUDIO_CPP)
             .await?
+            && let Some(specs) = cache.specs_json.as_array()
         {
-            if let Some(specs) = cache.specs_json.as_array() {
-                let matched = specs.iter().find(|s| {
-                    req.engine_family
-                        .as_deref()
-                        .is_some_and(|f| s.get("family").and_then(|v| v.as_str()) == Some(f))
-                        || s.get("source_repo").and_then(|v| v.as_str()) == Some(repo_id.as_str())
-                });
-                if let Some(spec) = matched {
-                    tasks = extract_str_array(spec.get("tasks"));
-                    languages = extract_str_array(spec.get("languages"));
-                    supports_streaming = spec
-                        .get("supports_streaming")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    builtin_voices = extract_str_array(
-                        spec.pointer("/ui/builtin_voices")
-                            .or_else(|| spec.get("builtin_voices")),
-                    );
-                    default_voice = spec
-                        .pointer("/ui/default_voice")
-                        .or_else(|| spec.get("default_voice"))
+            let matched = specs.iter().find(|s| {
+                req.engine_family
+                    .as_deref()
+                    .is_some_and(|f| s.get("family").and_then(|v| v.as_str()) == Some(f))
+                    || s.get("source_repo").and_then(|v| v.as_str()) == Some(repo_id.as_str())
+            });
+            if let Some(spec) = matched {
+                tasks = extract_str_array(spec.get("tasks"));
+                languages = extract_str_array(spec.get("languages"));
+                supports_streaming = spec
+                    .get("supports_streaming")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                builtin_voices = extract_str_array(
+                    spec.pointer("/ui/builtin_voices")
+                        .or_else(|| spec.get("builtin_voices")),
+                );
+                default_voice = spec
+                    .pointer("/ui/default_voice")
+                    .or_else(|| spec.get("default_voice"))
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                if let Some(fam) = spec.get("family").and_then(|v| v.as_str()) {
+                    license_url = cache
+                        .licenses_json
+                        .get(fam.to_ascii_lowercase())
+                        .and_then(|l| l.get("license_url"))
                         .and_then(|v| v.as_str())
                         .map(ToOwned::to_owned);
-                    if let Some(fam) = spec.get("family").and_then(|v| v.as_str()) {
-                        license_url = cache
-                            .licenses_json
-                            .get(fam.to_ascii_lowercase())
-                            .and_then(|l| l.get("license_url"))
-                            .and_then(|v| v.as_str())
-                            .map(ToOwned::to_owned);
-                    }
                 }
             }
         }

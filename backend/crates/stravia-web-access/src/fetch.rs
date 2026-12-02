@@ -435,8 +435,6 @@ fn map_reqwest_send_error(error: &reqwest::Error, via_proxy: bool, label: &str) 
         FetchTransportFailure::Tls
     } else if via_proxy {
         FetchTransportFailure::ProxyConnect
-    } else if error.is_connect() {
-        FetchTransportFailure::Connect
     } else {
         FetchTransportFailure::Connect
     };

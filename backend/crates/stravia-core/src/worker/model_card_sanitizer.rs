@@ -249,12 +249,10 @@ fn strip_raw_html_tags(input: &str, stripped_count: &mut usize) -> String {
             let next = bytes.get(i + 1).copied();
             let looks_like_tag =
                 matches!(next, Some(b'a'..=b'z' | b'A'..=b'Z' | b'/' | b'!' | b'?'));
-            if looks_like_tag {
-                if let Some(end_rel) = find_tag_close(&input[i + 1..]) {
-                    *stripped_count += 1;
-                    i = i + 1 + end_rel + 1;
-                    continue;
-                }
+            if looks_like_tag && let Some(end_rel) = find_tag_close(&input[i + 1..]) {
+                *stripped_count += 1;
+                i = i + 1 + end_rel + 1;
+                continue;
             }
         }
         let ch = input[i..].chars().next().unwrap();
@@ -322,37 +320,38 @@ fn sanitize_markdown_inline(line: &str, blocked_external_images: &mut usize) -> 
         }
 
         // Markdown image: `![alt](url ...)`
-        if bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
-            if let Some((alt, _url, end_idx)) = parse_md_bracket_paren(line, i + 1) {
-                *blocked_external_images += 1;
-                let clean_alt = alt.trim();
-                if clean_alt.is_empty() {
-                    out.push_str("[External image blocked]");
-                } else {
-                    out.push_str(&format!("[External image blocked: {clean_alt}]"));
-                }
-                i = end_idx;
-                continue;
+        if bytes[i] == b'!'
+            && bytes.get(i + 1) == Some(&b'[')
+            && let Some((alt, _url, end_idx)) = parse_md_bracket_paren(line, i + 1)
+        {
+            *blocked_external_images += 1;
+            let clean_alt = alt.trim();
+            if clean_alt.is_empty() {
+                out.push_str("[External image blocked]");
+            } else {
+                out.push_str(&format!("[External image blocked: {clean_alt}]"));
             }
+            i = end_idx;
+            continue;
         }
 
         // Markdown link: `[text](url ...)`
-        if bytes[i] == b'[' {
-            if let Some((text, url, end_idx)) = parse_md_bracket_paren(line, i) {
-                // Recursively sanitize inner text (e.g. linked badge image `[![alt](img)](href)`).
-                let inner = sanitize_markdown_inline(text, blocked_external_images);
-                if is_safe_markdown_link_url(url) {
-                    out.push('[');
-                    out.push_str(&inner);
-                    out.push_str("](");
-                    out.push_str(url.trim());
-                    out.push(')');
-                } else {
-                    out.push_str(&inner);
-                }
-                i = end_idx;
-                continue;
+        if bytes[i] == b'['
+            && let Some((text, url, end_idx)) = parse_md_bracket_paren(line, i)
+        {
+            // Recursively sanitize inner text (e.g. linked badge image `[![alt](img)](href)`).
+            let inner = sanitize_markdown_inline(text, blocked_external_images);
+            if is_safe_markdown_link_url(url) {
+                out.push('[');
+                out.push_str(&inner);
+                out.push_str("](");
+                out.push_str(url.trim());
+                out.push(')');
+            } else {
+                out.push_str(&inner);
             }
+            i = end_idx;
+            continue;
         }
 
         let ch = line[i..].chars().next().unwrap();
@@ -440,31 +439,29 @@ fn decode_html_entities(input: &str) -> String {
                     .bytes()
                     .take_while(|b| b.is_ascii_hexdigit())
                     .count();
-                if digits_len > 0 {
-                    if let Ok(code) = u32::from_str_radix(&hex_rest[..digits_len], 16)
-                        && let Some(ch) = char::from_u32(code)
-                    {
-                        out.push(ch);
-                        i += 1 + 2 + digits_len;
-                        if bytes.get(i) == Some(&b';') {
-                            i += 1;
-                        }
-                        continue;
+                if digits_len > 0
+                    && let Ok(code) = u32::from_str_radix(&hex_rest[..digits_len], 16)
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push(ch);
+                    i += 1 + 2 + digits_len;
+                    if bytes.get(i) == Some(&b';') {
+                        i += 1;
                     }
+                    continue;
                 }
             } else if let Some(dec_rest) = rest.strip_prefix('#') {
                 let digits_len = dec_rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-                if digits_len > 0 {
-                    if let Ok(code) = dec_rest[..digits_len].parse::<u32>()
-                        && let Some(ch) = char::from_u32(code)
-                    {
-                        out.push(ch);
-                        i += 1 + 1 + digits_len;
-                        if bytes.get(i) == Some(&b';') {
-                            i += 1;
-                        }
-                        continue;
+                if digits_len > 0
+                    && let Ok(code) = dec_rest[..digits_len].parse::<u32>()
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push(ch);
+                    i += 1 + 1 + digits_len;
+                    if bytes.get(i) == Some(&b';') {
+                        i += 1;
                     }
+                    continue;
                 }
             } else if let Some(semi) = rest.find(';') {
                 let name = &rest[..semi];

@@ -3175,6 +3175,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn setup_worker(
         storage: &DynStorage,
         registry: &MockWorkerRegistry,

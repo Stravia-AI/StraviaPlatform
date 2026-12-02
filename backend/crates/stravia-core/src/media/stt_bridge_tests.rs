@@ -149,9 +149,11 @@ async fn setup_gateway_with_routes(
         .await
         .expect("worker");
 
-    let mut stt_caps = ModelCapabilityMetadata::default();
-    stt_caps.supported_purposes = vec![ModelPurposeKind::AudioTranscription];
-    stt_caps.supports_timestamps = true;
+    let stt_caps = ModelCapabilityMetadata {
+        supported_purposes: vec![ModelPurposeKind::AudioTranscription],
+        supports_timestamps: true,
+        ..Default::default()
+    };
     gateway
         .storage
         .workers()
