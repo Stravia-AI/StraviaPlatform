@@ -1,6 +1,7 @@
 pub mod admin;
 mod admission;
 pub mod agent;
+pub mod audio_speech;
 pub mod audio_transcription;
 pub mod auth;
 mod compaction;

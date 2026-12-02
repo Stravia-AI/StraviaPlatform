@@ -21,6 +21,7 @@ use stravia_core::admin::identity::{AdminAuth, SingleAdminAuthProvider, SingleAd
 
 mod admin_entry;
 mod admin_routes;
+mod audio_speech_routes;
 mod audio_transcription_routes;
 pub use admin_entry::AdminEntryPolicy;
 pub mod extensions;
@@ -111,9 +112,11 @@ pub fn build_http_app(gateway: Gateway, config: HttpAppConfig) -> Router {
         admin_router = admin_router.layer(build_admin_cors_layer(&config.desktop_cors_origins));
     }
     let worker_router = worker_routes::create_router(gateway.clone());
+    let audio_speech_router = audio_speech_routes::create_router(gateway.clone());
     let audio_transcription_router = audio_transcription_routes::create_router(gateway.clone())
         .layer(build_proxy_cors_layer(&config.proxy_cors_origins));
     let proxy_router = stravia_core::proxy::server::create_router(gateway)
+        .merge(audio_speech_router)
         .layer(Extension(
             stravia_core::proxy::server::AllowedWebSocketOrigins::new(
                 config.proxy_cors_origins.clone(),

@@ -25,6 +25,15 @@ impl ClientCredential {
         Self { secret }
     }
 
+    pub(crate) fn from_raw(secret: Option<String>) -> Self {
+        Self {
+            secret: secret.and_then(|s| {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }),
+        }
+    }
+
     pub(crate) fn from_inference_headers(headers: &HeaderMap) -> Self {
         Self {
             secret: extract_api_key(headers),

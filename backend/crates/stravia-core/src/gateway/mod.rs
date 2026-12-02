@@ -392,6 +392,10 @@ impl Gateway {
         &self.storage
     }
 
+    pub fn audio_speech(&self) -> crate::audio_speech::AudioSpeechService {
+        crate::audio_speech::AudioSpeechService::new(self.clone())
+    }
+
     pub fn sqlite_pool(&self) -> Option<&SqlitePool> {
         self._sqlite_pool.as_ref()
     }
