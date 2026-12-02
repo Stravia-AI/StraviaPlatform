@@ -851,8 +851,9 @@ test.describe('statistics report without traffic', () => {
       const section = page.getByRole('region', { name: region, exact: true })
       await expect(section.getByText(text, { exact: true })).toBeVisible()
       await expect(section.locator('[data-slot="empty"]')).toHaveCount(0)
-      // Latency shares its grid rows with the always-present zero activity grid.
-      if (region !== 'Latency and speed') expect((await section.boundingBox())!.height).toBeLessThan(200)
+      // Latency shares its grid rows with the always-present zero activity grid;
+      // donut sections keep a 28px header row + 12px gap + 160px min-height body (200px).
+      if (region !== 'Latency and speed') expect((await section.boundingBox())!.height).toBeLessThanOrEqual(220)
     }
     await expect(page.getByRole('alert')).toHaveCount(0)
   })

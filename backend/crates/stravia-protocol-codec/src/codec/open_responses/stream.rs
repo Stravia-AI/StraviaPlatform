@@ -33,9 +33,27 @@ struct PendingFunctionCall {
     item_id: String,
     call_id: String,
     name: String,
+    namespace: Option<String>,
     arguments: String,
     status: Option<AiItemStatus>,
     done_emitted: bool,
+}
+
+impl PendingFunctionCall {
+    fn to_wire_item(&self, default_status: &str) -> serde_json::Value {
+        let mut item = serde_json::json!({
+            "type": "function_call",
+            "id": self.item_id,
+            "call_id": self.call_id,
+            "name": self.name,
+            "arguments": self.arguments,
+            "status": self.status.map(AiItemStatus::as_str).unwrap_or(default_status)
+        });
+        if let Some(namespace) = &self.namespace {
+            item["namespace"] = serde_json::Value::String(namespace.clone());
+        }
+        item
+    }
 }
 
 struct PendingOutputItem {
@@ -85,6 +103,7 @@ pub struct ResponsesStreamFormatter {
     reasoning_output_index: Option<usize>,
     sealed_reasoning_items: BTreeMap<usize, serde_json::Value>,
     tool_index_map: HashMap<usize, usize>,
+    pending_tool_namespaces: HashMap<usize, String>,
     tool_calls: Vec<PendingFunctionCall>,
     standalone_items: Vec<PendingOutputItem>,
     completed_message_content: HashMap<usize, Vec<serde_json::Value>>,
@@ -131,6 +150,7 @@ impl ResponsesStreamFormatter {
             reasoning_output_index: None,
             sealed_reasoning_items: BTreeMap::new(),
             tool_index_map: HashMap::new(),
+            pending_tool_namespaces: HashMap::new(),
             tool_calls: Vec::new(),
             standalone_items: Vec::new(),
             completed_message_content: HashMap::new(),
@@ -1175,19 +1195,13 @@ impl ResponsesStreamFormatter {
             })
             .to_string(),
         ));
+        let item = call.to_wire_item("completed");
         events.push(SseEvent::new(
             Some("response.output_item.done"),
             serde_json::json!({
                 "type": "response.output_item.done",
                 "output_index": call.output_index,
-                "item": {
-                    "type": "function_call",
-                    "id": call.item_id,
-                    "call_id": call.call_id,
-                    "name": call.name,
-                    "arguments": call.arguments,
-                    "status": call.status.map(AiItemStatus::as_str).unwrap_or("completed")
-                }
+                "item": item
             })
             .to_string(),
         ));
@@ -1282,14 +1296,7 @@ impl ResponsesStreamFormatter {
             let tool_done = serde_json::json!({
                 "type": "response.output_item.done",
                 "output_index": call.output_index,
-                "item": {
-                    "type": "function_call",
-                    "id": call.item_id,
-                    "call_id": call.call_id,
-                    "name": call.name,
-                    "arguments": call.arguments,
-                    "status": call.status.map(AiItemStatus::as_str).unwrap_or(default_item_status)
-                }
+                "item": call.to_wire_item(default_item_status)
             });
             events.push(SseEvent::new(
                 Some("response.output_item.done"),
@@ -1456,17 +1463,7 @@ impl ResponsesStreamFormatter {
             indexed_output.push((*output_index, item.clone()));
         }
         for call in &self.tool_calls {
-            indexed_output.push((
-                call.output_index,
-                serde_json::json!({
-                    "type": "function_call",
-                    "id": call.item_id,
-                    "call_id": call.call_id,
-                    "name": call.name,
-                    "arguments": call.arguments,
-                    "status": call.status.map(AiItemStatus::as_str).unwrap_or(default_item_status)
-                }),
-            ));
+            indexed_output.push((call.output_index, call.to_wire_item(default_item_status)));
         }
         for (output_index, item) in &self.indexed_function_outputs {
             indexed_output.push((*output_index, item.clone()));
@@ -1640,15 +1637,29 @@ impl ResponsesStreamFormatter {
                     *content_index,
                     text,
                 ),
+                AiStreamDelta::ToolCallNamespace { index, namespace } => {
+                    if let Some(pos) = self.tool_index_map.get(index).copied()
+                        && let Some(call) = self.tool_calls.get_mut(pos)
+                    {
+                        call.namespace = Some(namespace.clone());
+                    } else {
+                        self.pending_tool_namespaces
+                            .insert(*index, namespace.clone());
+                    }
+                }
                 AiStreamDelta::ToolCallStart { index, id, name } => {
                     self.finish_unindexed_message(&mut events);
                     self.ensure_started(&mut events);
                     self.seal_reasoning_item(&mut events);
+                    let namespace = self.pending_tool_namespaces.remove(index);
                     if let Some(pos) = self.tool_index_map.get(index).copied()
                         && let Some(call) = self.tool_calls.get_mut(pos)
                     {
                         if call.name.is_empty() && !name.is_empty() {
                             call.name = name.clone();
+                        }
+                        if call.namespace.is_none() && namespace.is_some() {
+                            call.namespace = namespace;
                         }
                         continue;
                     }
@@ -1667,22 +1678,27 @@ impl ResponsesStreamFormatter {
                         item_id: item_id.clone(),
                         call_id: call_id.clone(),
                         name: name.clone(),
+                        namespace: namespace.clone(),
                         arguments: String::new(),
                         status: None,
                         done_emitted: false,
                     });
 
+                    let mut added_item = serde_json::json!({
+                        "type": "function_call",
+                        "id": item_id,
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": "",
+                        "status": "in_progress"
+                    });
+                    if let Some(namespace) = namespace {
+                        added_item["namespace"] = serde_json::Value::String(namespace);
+                    }
                     let added = serde_json::json!({
                         "type": "response.output_item.added",
                         "output_index": output_index,
-                        "item": {
-                            "type": "function_call",
-                            "id": item_id,
-                            "call_id": call_id,
-                            "name": name,
-                            "arguments": "",
-                            "status": "in_progress"
-                        }
+                        "item": added_item
                     });
                     events.push(SseEvent::new(
                         Some("response.output_item.added"),
@@ -1879,7 +1895,26 @@ impl ResponsesStreamFormatter {
                         .and_then(|meta| meta.get("__open_responses_item_fields"))
                         .and_then(serde_json::Value::as_object)
                     {
-                        self.completed_item_fields.insert(*index, fields.clone());
+                        let target_output_index = if item.function_call_ref().is_some() {
+                            self.tool_index_map
+                                .get(index)
+                                .copied()
+                                .and_then(|pos| self.tool_calls.get_mut(pos))
+                                .map(|call| {
+                                    if call.namespace.is_none()
+                                        && let Some(ns) =
+                                            crate::codec::namespace_tools::map_namespace(fields)
+                                    {
+                                        call.namespace = Some(ns.to_owned());
+                                    }
+                                    call.output_index
+                                })
+                                .unwrap_or(*index)
+                        } else {
+                            *index
+                        };
+                        self.completed_item_fields
+                            .insert(target_output_index, fields.clone());
                     }
                     if let Some(native) = super::native_compaction_item(item) {
                         self.finish_unindexed_message(&mut events);

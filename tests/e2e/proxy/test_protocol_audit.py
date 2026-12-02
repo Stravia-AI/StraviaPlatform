@@ -230,11 +230,11 @@ def test_audit_waits_for_delivery_after_completed_trace(monkeypatch, identity, p
 def test_credential_evidence_accepts_real_preservation_boundary():
     args = credential_fixture()
     assert _credential_proof(*args)["failures"] == []
-    # ADR0063 does not mask arbitrary headers, body text, or URL parameters.
+    # ADR0063 masks Authorization / X-API-Key / X-Goog-API-Key headers, not body text or URL parameters.
     expected = args[2]
     checks = _credential_wire(expected, [
         {"direction": "client_to_platform", "headers": {"Authorization": "***"}},
-        {"direction": "platform_to_upstream", "headers": {"x-api-key": "benchmark-only"},
+        {"direction": "platform_to_upstream", "headers": {"x-api-key": "***"},
          "url": "https://example.test/?key=benchmark-only"}],
         {"client_to_platform": " ".join(expected["secrets"]).encode(),
          "platform_to_upstream": " ".join(expected["references"]).encode()})
@@ -249,7 +249,7 @@ def test_credential_audit_reads_ordered_and_legacy_headers():
         {"direction": "client_to_platform", "headers": {"Authorization": "***"}},
         {"direction": "platform_to_upstream", "headers": [
             {"name": "Authorization", "bytes": [42, 42, 42]},
-            {"name": "x-api-key", "bytes": list(b"benchmark-only")},
+            {"name": "x-api-key", "bytes": [42, 42, 42]},
             {"name": "aUtHoRiZaTiOn", "bytes": [42, 42, 42]},
         ]},
     ], {"client_to_platform": b"", "platform_to_upstream": b""})

@@ -2627,9 +2627,14 @@ fn classify_vendor_error(error: anyhow::Error) -> AttemptFailure {
             match error {
                 RuntimeError::Plugin {
                     kind,
+                    diagnostic_message,
                     upstream_status,
                     ..
-                } => classify_vendor_kind(kind, upstream_status, None),
+                } => classify_vendor_kind(
+                    kind,
+                    upstream_status,
+                    (!diagnostic_message.trim().is_empty()).then_some(diagnostic_message),
+                ),
                 RuntimeError::Cancelled => {
                     AttemptFailure::terminal("cancelled", "Vendor operation was cancelled")
                 }
@@ -2748,7 +2753,8 @@ fn classify_vendor_kind(
         ErrorKind::ResourceExhausted => AttemptFailure::terminal(
             "vendor_resource_exhausted",
             "Vendor plugin exceeded a resource limit",
-        ),
+        )
+        .with_diagnostic_message(diagnostic_message),
         ErrorKind::ProviderNotFound => AttemptFailure::terminal(
             "vendor_provider_not_found",
             "Vendor provider profile is no longer available",

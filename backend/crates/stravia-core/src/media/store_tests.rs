@@ -555,4 +555,92 @@ mod tests {
             Err(MediaStoreError::Corrupt)
         ));
     }
+
+    #[tokio::test]
+    async fn profile_derivatives_isolate_profiles_and_cache_keep_original() {
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let pool = crate::test_support::migrated_sqlite_file_pool(data_dir.path())
+            .await
+            .expect("SQLite pool");
+        let root = data_dir.path().join("artifacts");
+        let artifacts = Arc::new(LocalArtifactStore::sqlite(pool.clone(), &root));
+        let store = MediaDerivativeStore::sqlite(
+            pool,
+            Arc::new(super::super::ArtifactHost(Arc::clone(&artifacts))),
+        );
+        let owner = Principal::new("owner-profile");
+
+        let source = store
+            .create_source(&owner, "image/png", jpeg(42), Duration::from_secs(60))
+            .await
+            .expect("source artifact");
+
+        // Media Understanding default profile and proxy profile stay independent.
+        let understanding = store
+            .get_or_create_derivative(
+                &owner,
+                &source.id,
+                jpeg(99),
+                Duration::from_secs(60),
+                "image/jpeg",
+            )
+            .await
+            .expect("media understanding derivative");
+
+        let proxy_a = store
+            .get_or_create_profile_derivative(
+                &owner,
+                &source.id,
+                "proxy-img:v1:jpeg:e1568:q80",
+                jpeg(10),
+                Duration::from_secs(60),
+                "image/jpeg",
+            )
+            .await
+            .expect("proxy profile A derivative");
+        assert!(matches!(
+            proxy_a,
+            stravia_media::ProfileDerivativeLookup::Derivative(_)
+        ));
+        assert_ne!(proxy_a.artifact().id, understanding.derivative.id);
+
+        let keep_b = store
+            .record_keep_original(&owner, &source.id, "proxy-img:v1:jpeg:e2048:q90")
+            .await
+            .expect("keep original marker");
+        assert!(matches!(
+            &keep_b,
+            stravia_media::ProfileDerivativeLookup::KeepOriginal(art) if art.id == source.id
+        ));
+
+        // Lookups return each profile's exact entry independently.
+        assert_eq!(
+            store
+                .find_derivative(&owner, &source.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .derivative
+                .id,
+            understanding.derivative.id
+        );
+        assert_eq!(
+            store
+                .find_profile_derivative(&owner, &source.id, "proxy-img:v1:jpeg:e1568:q80")
+                .await
+                .unwrap()
+                .unwrap()
+                .artifact()
+                .id,
+            proxy_a.artifact().id
+        );
+        assert!(matches!(
+            store
+                .find_profile_derivative(&owner, &source.id, "proxy-img:v1:jpeg:e2048:q90")
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(stravia_media::ProfileDerivativeLookup::KeepOriginal(art)) if art.id == source.id
+        ));
+    }
 }

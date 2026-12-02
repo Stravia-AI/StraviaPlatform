@@ -1,11 +1,11 @@
 {
   "provenance": {
-    "client": "Claude Code 2.1.323",
-    "mode": "interactive PTY, isolated HOME, explicit medium effort",
+    "client": "Claude Code 2.1.334",
+    "mode": "interactive PTY, isolated HOME, mock OAuth login, explicit medium effort",
     "model": "claude-fable-5-2",
-    "capture": "First-party api.anthropic.com via loopback HTTPS CONNECT interception, no endpoint override; OAuth access token only; live upstream response",
-    "limitations": "One account and session. Betas can depend on model, features and account assignments. Request bodies, session identifiers and credentials are omitted.",
-    "captured_at": "2026-11-13T07:27:54.700570+00:00"
+    "capture": "First-party api.anthropic.com via loopback HTTPS CONNECT interception in isolated HOME with mock OAuth credentials and mock upstream SSE; no real account or live upstream used",
+    "limitations": "Isolated mock-login capture on Linux x86_64. Betas and remote feature assignments can depend on model, features, and account assignments. Request bodies, session/prompt/request identifiers, host, and credentials are redacted.",
+    "captured_at": "2026-12-02T07:35:04.095098+00:00"
   },
   "clienthello": {
     "alpn": [
@@ -296,7 +296,7 @@
     "method": "POST",
     "path": "/v1/messages?beta=true",
     "headers": {
-      "User-Agent": "claude-cli/2.1.323 (external, cli)",
+      "User-Agent": "claude-cli/2.1.334 (external, cli)",
       "X-Stainless-Package-Version": "0.128.0",
       "X-Stainless-Runtime-Version": "v26.12.1",
       "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,dangerous-tool-use-2026-09-03,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,afk-mode-2026-01-31,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07"
@@ -359,7 +359,7 @@
       },
       {
         "name": "User-Agent",
-        "value": "claude-cli/2.1.323 (external, cli)"
+        "value": "claude-cli/2.1.334 (external, cli)"
       },
       {
         "name": "X-Claude-Code-Session-Id",
@@ -415,7 +415,7 @@
       },
       {
         "name": "x-claude-1p-request-class",
-        "value": "<redacted>"
+        "value": "main"
       },
       {
         "name": "x-claude-code-prompt-id",
@@ -450,6 +450,6 @@
         "value": "<redacted>"
       }
     ],
-    "raw_head": "POST /v1/messages?beta=true HTTP/1.1\r\nAccept: application/json\r\nAuthorization: <redacted>\r\nContent-Type: application/json\r\nUser-Agent: claude-cli/2.1.323 (external, cli)\r\nX-Claude-Code-Session-Id: <redacted>\r\nX-Stainless-Arch: x64\r\nX-Stainless-Lang: js\r\nX-Stainless-OS: Linux\r\nX-Stainless-Package-Version: 0.128.0\r\nX-Stainless-Retry-Count: 0\r\nX-Stainless-Runtime: node\r\nX-Stainless-Runtime-Version: v26.12.1\r\nX-Stainless-Timeout: 600\r\nanthropic-beta: claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,dangerous-tool-use-2026-09-03,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,afk-mode-2026-01-31,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07\r\nanthropic-dangerous-direct-browser-access: true\r\nanthropic-version: 2023-06-01\r\nx-app: cli\r\nx-claude-1p-request-class: <redacted>\r\nx-claude-code-prompt-id: <redacted>\r\nx-claude-code-request-class: main\r\nx-claude-code-sandy-plover: []\r\nx-client-request-id: <redacted>\r\nConnection: keep-alive\r\nHost: <redacted>\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nContent-Length: <redacted>\r\n\r\n"
+    "raw_head": "POST /v1/messages?beta=true HTTP/1.1\r\nAccept: application/json\r\nAuthorization: <redacted>\r\nContent-Type: application/json\r\nUser-Agent: claude-cli/2.1.334 (external, cli)\r\nX-Claude-Code-Session-Id: <redacted>\r\nX-Stainless-Arch: x64\r\nX-Stainless-Lang: js\r\nX-Stainless-OS: Linux\r\nX-Stainless-Package-Version: 0.128.0\r\nX-Stainless-Retry-Count: 0\r\nX-Stainless-Runtime: node\r\nX-Stainless-Runtime-Version: v26.12.1\r\nX-Stainless-Timeout: 600\r\nanthropic-beta: claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,dangerous-tool-use-2026-09-03,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,afk-mode-2026-01-31,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07\r\nanthropic-dangerous-direct-browser-access: true\r\nanthropic-version: 2023-06-01\r\nx-app: cli\r\nx-claude-1p-request-class: main\r\nx-claude-code-prompt-id: <redacted>\r\nx-claude-code-request-class: main\r\nx-claude-code-sandy-plover: []\r\nx-client-request-id: <redacted>\r\nConnection: keep-alive\r\nHost: <redacted>\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nContent-Length: <redacted>\r\n\r\n"
   }
 }

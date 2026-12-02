@@ -1,17 +1,18 @@
 {
   "provenance": {
     "client": "official Antigravity CLI",
-    "version": "1.5.19",
+    "version": "1.5.21",
     "os": "linux",
     "arch": "amd64",
     "mode": "print",
-    "captured_at": "2026-11-28T03:39:01.084525+00:00",
+    "run": "run1",
+    "captured_at": "2026-12-01T16:21:01.833565+00:00",
     "invocation": "agy --model gemini-4-hydrogen-medium --disable-slash-commands --print \"Reply OK\"",
-    "capture": "独立 HOME/XDG 与空工作区；仅当前进程经 HTTPS_PROXY 信任 loopback TLS MITM 代理的临时 CA；经用户授权只读提取 consumer access token，不复制或刷新 refresh token。代理转发真实 Google HTTPS，ClientHello 来自承载该请求的同一连接。",
+    "capture": "独立 HOME/XDG 与空工作区；仅当前进程经 HTTPS_PROXY 信任 loopback TLS MITM 代理的临时 CA；经用户授权只读提取短期 consumer access token，不读取、复制或刷新 refresh token。代理转发真实 Google HTTPS，ClientHello 来自承载该请求的同一连接。",
     "operation": "streamGenerateContent",
     "status": 200,
-    "normalization": "ClientHello 随机数、会话、keyshare 材料和未知扩展经独立 decoder 去除；Host、Authorization、动态 Content-Length 脱敏。正文只保留结构键、合成提示存在与生成控制；不保存账号、会话、签名或系统提示。",
-    "limitations": "仅 Linux amd64 consumer print 模式；TLS 样本为客户端到 loopback 代理的握手，代理仅协商 HTTP/1.1，不代表代理到 Google 的握手或非代理直连行为。未验证 OAuth 交换、其他平台、TCP 时序或 WS。",
+    "normalization": "ClientHello 随机数、会话、keyshare 材料和未知扩展经独立 decoder 去除；Host、Authorization、动态 Content-Length 脱敏。正文只保留结构键、合成提示存在与生成控制；不保存账号、项目、会话、签名或系统提示。",
+    "limitations": "仅 Linux amd64 consumer print 模式；TLS 样本为客户端到 loopback 代理的握手，代理在 CCPA 上协商 HTTP/1.1（由 CLI newCloudCodeTransport 强制），不代表其他平台或直连 TCP 时序。",
     "model": "gemini-4-hydrogen-medium"
   },
   "clienthello": {
@@ -38,58 +39,63 @@
     ],
     "extension_details": [
       {
-        "body": null,
+        "type": 0,
+        "length": 38,
         "decoded": {
           "server_name_present": true
         },
-        "length": 38,
-        "payload_omitted": "extension payload may contain sensitive or unrecognized data",
-        "type": 0
+        "body": null,
+        "payload_omitted": "extension payload may contain sensitive or unrecognized data"
       },
       {
-        "body": [
-          1,
-          0
-        ],
+        "type": 11,
+        "length": 2,
         "decoded": {
           "point_formats": [
             0
           ]
         },
-        "length": 2,
-        "payload_omitted": null,
-        "type": 11
-      },
-      {
         "body": [
+          1,
           0
         ],
+        "payload_omitted": null
+      },
+      {
+        "type": 65281,
+        "length": 1,
         "decoded": {
           "renegotiation_info": true
         },
-        "length": 1,
-        "payload_omitted": null,
-        "type": 65281
+        "body": [
+          0
+        ],
+        "payload_omitted": null
       },
       {
-        "body": [],
+        "type": 23,
+        "length": 0,
         "decoded": {
           "extended_master_secret": true
         },
-        "length": 0,
-        "payload_omitted": null,
-        "type": 23
+        "body": [],
+        "payload_omitted": null
       },
       {
-        "body": [],
+        "type": 18,
+        "length": 0,
         "decoded": {
           "signed_certificate_timestamp": true
         },
-        "length": 0,
-        "payload_omitted": null,
-        "type": 18
+        "body": [],
+        "payload_omitted": null
       },
       {
+        "type": 5,
+        "length": 5,
+        "decoded": {
+          "status_request": true
+        },
         "body": [
           1,
           0,
@@ -97,14 +103,22 @@
           0,
           0
         ],
-        "decoded": {
-          "status_request": true
-        },
-        "length": 5,
-        "payload_omitted": null,
-        "type": 5
+        "payload_omitted": null
       },
       {
+        "type": 10,
+        "length": 16,
+        "decoded": {
+          "groups": [
+            4588,
+            4587,
+            4589,
+            29,
+            23,
+            24,
+            25
+          ]
+        },
         "body": [
           0,
           14,
@@ -123,22 +137,28 @@
           0,
           25
         ],
-        "decoded": {
-          "groups": [
-            4588,
-            4587,
-            4589,
-            29,
-            23,
-            24,
-            25
-          ]
-        },
-        "length": 16,
-        "payload_omitted": null,
-        "type": 10
+        "payload_omitted": null
       },
       {
+        "type": 13,
+        "length": 28,
+        "decoded": {
+          "algorithms": [
+            2308,
+            2309,
+            2310,
+            2052,
+            1027,
+            2055,
+            2053,
+            2054,
+            1025,
+            1281,
+            1537,
+            1283,
+            1539
+          ]
+        },
         "body": [
           0,
           26,
@@ -169,6 +189,11 @@
           6,
           3
         ],
+        "payload_omitted": null
+      },
+      {
+        "type": 50,
+        "length": 32,
         "decoded": {
           "algorithms": [
             2308,
@@ -183,14 +208,11 @@
             1281,
             1537,
             1283,
-            1539
+            1539,
+            513,
+            515
           ]
         },
-        "length": 28,
-        "payload_omitted": null,
-        "type": 13
-      },
-      {
         "body": [
           0,
           30,
@@ -225,30 +247,12 @@
           2,
           3
         ],
-        "decoded": {
-          "algorithms": [
-            2308,
-            2309,
-            2310,
-            2052,
-            1027,
-            2055,
-            2053,
-            2054,
-            1025,
-            1281,
-            1537,
-            1283,
-            1539,
-            513,
-            515
-          ]
-        },
-        "length": 32,
-        "payload_omitted": null,
-        "type": 50
+        "payload_omitted": null
       },
       {
+        "type": 16,
+        "length": 11,
+        "decoded": null,
         "body": [
           0,
           9,
@@ -262,12 +266,17 @@
           46,
           49
         ],
-        "decoded": null,
-        "length": 11,
-        "payload_omitted": null,
-        "type": 16
+        "payload_omitted": null
       },
       {
+        "type": 43,
+        "length": 5,
+        "decoded": {
+          "versions": [
+            772,
+            771
+          ]
+        },
         "body": [
           4,
           3,
@@ -275,18 +284,11 @@
           3,
           3
         ],
-        "decoded": {
-          "versions": [
-            772,
-            771
-          ]
-        },
-        "length": 5,
-        "payload_omitted": null,
-        "type": 43
+        "payload_omitted": null
       },
       {
-        "body": null,
+        "type": 51,
+        "length": 1258,
         "decoded": {
           "groups": [
             4588,
@@ -303,9 +305,8 @@
             }
           ]
         },
-        "length": 1258,
-        "payload_omitted": "extension payload may contain sensitive or unrecognized data",
-        "type": 51
+        "body": null,
+        "payload_omitted": "extension payload may contain sensitive or unrecognized data"
       }
     ],
     "extensions": [
@@ -371,7 +372,7 @@
       },
       {
         "name": "User-Agent",
-        "value": "antigravity/cli/1.5.19 (aidev_client; os_type=linux; arch=amd64; cl=1031513713; auth_method=consumer)"
+        "value": "antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=amd64; cl=1033148117; auth_method=consumer)"
       },
       {
         "name": "Content-Length",
@@ -390,7 +391,7 @@
         "value": "gzip"
       }
     ],
-    "raw_head": "POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: <redacted>\r\nUser-Agent: antigravity/cli/1.5.19 (aidev_client; os_type=linux; arch=amd64; cl=1031513713; auth_method=consumer)\r\nContent-Length: <redacted>\r\nAuthorization: <redacted>\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n"
+    "raw_head": "POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: <redacted>\r\nUser-Agent: antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=amd64; cl=1033148117; auth_method=consumer)\r\nContent-Length: <redacted>\r\nAuthorization: <redacted>\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n"
   },
   "body_pattern": {
     "envelope_keys": [
@@ -409,11 +410,7 @@
       "systemInstruction",
       "tools"
     ],
-    "generation_config_keys": [
-      "maxOutputTokens",
-      "thinkingConfig"
-    ],
-    "labels_keys": [
+    "label_keys": [
       "cascade_id",
       "last_step_index",
       "model_enum",
@@ -425,13 +422,21 @@
       "used_claude_conservative",
       "used_non_gemini_model"
     ],
-    "generation_config": {
-      "maxOutputTokens": 262144,
-      "thinkingConfig": {
-        "includeThoughts": true,
-        "thinkingLevel": "MEDIUM"
-      }
+    "model": "gemini-4-hydrogen-medium",
+    "userAgent": "antigravity",
+    "requestType": "agent",
+    "has_requestId": true,
+    "has_sessionId": true,
+    "has_systemInstruction": true,
+    "has_tools": true,
+    "generationConfig_keys": [
+      "maxOutputTokens",
+      "thinkingConfig"
+    ],
+    "thinkingConfig": {
+      "includeThoughts": true,
+      "thinkingLevel": "MEDIUM"
     },
-    "synthetic_prompt_present": true
+    "maxOutputTokens": 262144
   }
 }

@@ -1,3 +1,4 @@
+mod aicode;
 mod allowance;
 mod auth;
 mod catalog;
@@ -29,8 +30,11 @@ use stravia_vendor_sdk::{
 const VENDOR_ID: &str = "antigravity";
 const CHANNEL: &str = "oauth";
 const SYSTEM_PROMPT_PREFIX_OPTION: &str = "system_prompt_prefix";
-const BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
-const CLI_USER_AGENT: &str = "antigravity/cli/1.5.19 (aidev_client; os_type=linux; arch=amd64; cl=1031513713; auth_method=consumer)";
+pub(crate) const API_BACKEND_OPTION: &str = "api_backend";
+pub(crate) const BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
+pub(crate) const PROD_BASE_URL: &str = "https://cloudcode-pa.googleapis.com";
+pub(crate) const AICODE_BASE_URL: &str = "https://aicode.googleapis.com";
+const CLI_USER_AGENT: &str = "antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=amd64; cl=1033148117; auth_method=consumer)";
 
 pub fn descriptor() -> VendorDescriptor {
     let capabilities = BTreeSet::from([
@@ -88,6 +92,8 @@ pub fn descriptor() -> VendorDescriptor {
             website: Some("https://antigravity.google".into()),
             implementation: None,
             config_groups: Vec::new(),
+            // `api_backend` 暂不暴露到管理端 config_fields：当前上游 `enable-inference-traffic-migration`
+            // 尚未放量，默认固定走 CCPA；AICode 双栈实现保留在 `aicode.rs`，后续需要时再开放或切换。
             config_fields: vec![ConfigField {
                 key: SYSTEM_PROMPT_PREFIX_OPTION.into(),
                 label: messages::system_prompt_prefix(),
@@ -105,12 +111,18 @@ pub fn descriptor() -> VendorDescriptor {
             }],
             network: NetworkDeclaration {
                 base_url_field: None,
-                extra_origins: ["oauth2.googleapis.com"]
-                    .into_iter()
-                    .map(|host| OriginDeclaration {
-                        scheme: "https".into(), host: host.into(), port: None,
-                    })
-                    .collect(),
+                extra_origins: [
+                    "oauth2.googleapis.com",
+                    "cloudcode-pa.googleapis.com",
+                    "aicode.googleapis.com",
+                ]
+                .into_iter()
+                .map(|host| OriginDeclaration {
+                    scheme: "https".into(),
+                    host: host.into(),
+                    port: None,
+                })
+                .collect(),
                 field_origins: Vec::new(),
             },
             data_compat: DataCompatibility::default(),

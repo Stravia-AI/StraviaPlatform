@@ -66,7 +66,7 @@ uv run --locked --group test python -m tests.common.measure_protocol_http --bina
 
 保护引用与原凭据的 tokenizer 长度不同。因此 `input_tokens` 记录保护前客户端负载，`upstream_input_tokens` 记录真实受保护的模型输入；`output_tokens` 是按速率发送的模型输出，`client_output_tokens` / `actual_output_tokens` 是还原后的客户端文本。usage 对照模型侧实际计数，客户端 token/s 单独实测，不能用其中一个计数冒充另一个。
 
-**普通 Observation 与 Debug/Wire 的捕获范围不同，永久脱敏规则相同。** [ADR-0063](../adr/0063-record-four-direction-wire-debug-at-transport-boundaries.md) 只要求替换实际 HTTP `Authorization` header 值，header 名不区分大小写；其他 header、URL、body 和普通诊断 metadata 不作全局凭据字面量过滤。普通观测的完整可见正文直接与客户端完整正文逐字节摘要核对，不生成另一份 blanket-redaction 预期。bench 检查实际 Authorization 已遮蔽，以及 Anthropic `x-api-key` / Gemini URL `key` 的原始保真，**不宣称普通 Observation 或 Debug ZIP 不含凭据**。四方向 body 摘要仍与实际收发字节完全一致，客户端与历史中的合法还原正文不得被错误脱敏；业务凭据保护的上游无明文、发现事件与 Principal-scoped 映射验证另行执行。
+**普通 Observation 与 Debug/Wire 的捕获范围不同，永久脱敏规则相同。** [ADR-0063](../adr/0063-record-four-direction-wire-debug-at-transport-boundaries.md) 只要求替换实际 HTTP `Authorization`、`X-API-Key` 与 `X-Goog-API-Key` header 值，header 名不区分大小写；其他 header、URL、body 和普通诊断 metadata 不作全局凭据字面量过滤。普通观测的完整可见正文直接与客户端完整正文逐字节摘要核对，不生成另一份 blanket-redaction 预期。bench 检查实际 `Authorization` / Anthropic `x-api-key` 已遮蔽，以及 Gemini URL `key` 的原始保真，**不宣称普通 Observation 或 Debug ZIP 不含凭据**。四方向 body 摘要仍与实际收发字节完全一致，客户端与历史中的合法还原正文不得被错误脱敏；业务凭据保护的上游无明文、发现事件与 Principal-scoped 映射验证另行执行。
 
 普通观测中的非凭据字段允许保留完整的可逆引用，例如 Responses 原生内容元数据；引用不是原秘密，也不自行授予访问权。不能把引用一律判为秘密泄露。发现事件仍不得包含秘密或可恢复引用，客户端最终可见文本则必须完成实际还原。
 

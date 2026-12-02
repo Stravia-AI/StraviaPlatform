@@ -21,7 +21,9 @@ use stravia_runtime_contract::artifact::ArtifactReader;
 use stravia_runtime_contract::artifact::ArtifactRef;
 use stravia_runtime_contract::artifact::ArtifactStore;
 
+pub(crate) mod image_compression;
 pub(crate) mod ingest;
+pub(crate) mod inline_registry;
 pub(crate) mod stt_bridge;
 
 pub(crate) struct AgentHost(pub AgentRunner);

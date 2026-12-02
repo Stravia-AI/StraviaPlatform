@@ -558,6 +558,8 @@ impl ObservationStore {
         if hashes.is_empty() {
             return Ok(Vec::new());
         }
+        // 只多取 1 行用于保留上层 `> MAX_CANDIDATES` 的 resource_limit 语义，同时按最新优先返回以复用单次祖先链展开。
+        let limit = (crate::history_tail::MAX_CANDIDATES + 1) as i64;
         Ok(match self {
             Self::Sqlite(pool, _) => sqlite_read!(pool, |conn| {
                 let mut builder = sqlx::QueryBuilder::new(
@@ -573,7 +575,8 @@ impl ObservationStore {
                 for hash in hashes {
                     separated.push_bind(hash);
                 }
-                separated.push_unseparated(")");
+                separated.push_unseparated(") ORDER BY expires_at DESC, run_id DESC LIMIT ");
+                builder.push_bind(limit);
                 builder.build_query_as().fetch_all(conn).await?
             }),
             Self::Postgres(pool, _) => {
@@ -590,7 +593,8 @@ impl ObservationStore {
                 for hash in hashes {
                     separated.push_bind(hash);
                 }
-                separated.push_unseparated(")");
+                separated.push_unseparated(") ORDER BY expires_at DESC, run_id DESC LIMIT ");
+                builder.push_bind(limit);
                 builder.build_query_as().fetch_all(pool).await?
             }
         })
@@ -618,7 +622,7 @@ impl ObservationStore {
                 for id in tool_ids {
                     separated.push_bind(id);
                 }
-                separated.push_unseparated(")");
+                separated.push_unseparated(") ORDER BY expires_at DESC, run_id DESC");
                 builder.build_query_as().fetch_all(conn).await?
             }),
             Self::Postgres(pool, _) => {
@@ -633,7 +637,7 @@ impl ObservationStore {
                 for id in tool_ids {
                     separated.push_bind(id);
                 }
-                separated.push_unseparated(")");
+                separated.push_unseparated(") ORDER BY expires_at DESC, run_id DESC");
                 builder.build_query_as().fetch_all(pool).await?
             }
         })
@@ -664,7 +668,7 @@ impl ObservationStore {
                 for reference in marker_references {
                     separated.push_bind(reference);
                 }
-                separated.push_unseparated(")");
+                separated.push_unseparated(") ORDER BY expires_at DESC, run_id DESC");
                 builder.build_query_as().fetch_all(conn).await?
             }),
             Self::Postgres(pool, _) => {
@@ -681,7 +685,7 @@ impl ObservationStore {
                 for reference in marker_references {
                     separated.push_bind(reference);
                 }
-                separated.push_unseparated(")");
+                separated.push_unseparated(") ORDER BY expires_at DESC, run_id DESC");
                 builder.build_query_as().fetch_all(pool).await?
             }
         })
@@ -5359,6 +5363,46 @@ mod tests {
         );
         pending_tools_replacement_scenario(&store).await?;
         delivered_markers_replacement_scenario(&store).await?;
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tail_sources_by_hashes_caps_rows_and_orders_newest_first() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
+        let store = ObservationStore::Sqlite(
+            pool.clone(),
+            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
+        );
+        let total = crate::history_tail::MAX_CANDIDATES + 5;
+        for i in 0..total {
+            let run_id = format!("run-{i:04}");
+            let expires_at = 1_000 + i as i64;
+            admit_tool_run(&store, &run_id, None, "alice").await?;
+            store
+                .persist_client_completion(
+                    &run_id,
+                    &run_id,
+                    3,
+                    false,
+                    Some(TailSource {
+                        principal: "alice",
+                        last_unit_hash: "shared-tail-hash",
+                        pending_tool_ids: &[],
+                        delivered_markers: &[],
+                        expires_at,
+                    }),
+                )
+                .await?;
+        }
+
+        let rows = store
+            .tail_sources_by_hashes("alice", "excluding-run", &["shared-tail-hash".into()], 100)
+            .await?;
+        assert_eq!(rows.len(), crate::history_tail::MAX_CANDIDATES + 1);
+        assert_eq!(rows[0].0, format!("run-{:04}", total - 1));
+        assert_eq!(rows[1].0, format!("run-{:04}", total - 2));
         pool.close().await;
         Ok(())
     }

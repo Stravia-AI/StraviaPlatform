@@ -191,7 +191,9 @@ pub(super) fn model_turn_error_status(
         | "compaction_target_mismatch"
         | "invalid_compaction_state"
         | "vendor_request_invalid"
-        | "compaction_conflict" => StatusCode::BAD_REQUEST,
+        | "compaction_conflict"
+        | "tool_namespace_collision"
+        | "invalid_request" => StatusCode::BAD_REQUEST,
         "protocol_lossy_rejected" | "STRAVIA_PROTOCOL_LOSSY_REJECTED" => {
             StatusCode::UNPROCESSABLE_ENTITY
         }

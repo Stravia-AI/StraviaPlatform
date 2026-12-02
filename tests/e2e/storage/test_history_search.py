@@ -345,16 +345,38 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
     0063 新增 observation_delivered_markers 叶子表与索引；
     0064 仅原地清理 settings.web_search_config 中的已移除本地搜索字段，不修改表结构；
     0065 幂等升级 PostgreSQL 释放触发器为语句级，SQLite 为空操作；
-    0066 为 api_keys 增加 allow_all_models 列并刷新 SQLite 布尔触发器。
+    0066 为 api_keys 增加 allow_all_models 列并刷新 SQLite 布尔触发器；
+    0067 为 media_derivatives 增加 profile_key 列并将主键扩展为 (principal, source_artifact_id, profile_key)；
+    0068 刷新统计源视图、回填 api_key 统计检查点并新增独立模型分布窄桶表、视图与触发器。
     """
     if server.dsn is not None:
         import psycopg
 
         with psycopg.connect(server.dsn) as connection:
             versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, 67)], versions
+            assert versions == [(v,) for v in range(51, 69)], versions
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
+            assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
+            connection.execute("DROP TRIGGER stats_model_breakdown_turn_insert ON model_turn_observations")
+            connection.execute("DROP TRIGGER stats_model_breakdown_turn_update ON model_turn_observations")
+            connection.execute("DROP TRIGGER stats_model_breakdown_turn_reclaim ON model_turn_observations")
+            connection.execute("DROP TRIGGER stats_model_breakdown_attempt_insert ON target_attempt_observations")
+            connection.execute("DROP TRIGGER stats_model_breakdown_attempt_update ON target_attempt_observations")
+            connection.execute("DROP TRIGGER stats_model_breakdown_attempt_reclaim ON target_attempt_observations")
+            connection.execute("DROP VIEW stats_model_breakdown_turn_source, stats_model_breakdown_attempt_source")
+            connection.execute("DROP TABLE stats_model_breakdown_checkpoints, stats_model_breakdown_buckets")
+            connection.execute(
+                "DROP FUNCTION stats_model_breakdown_credit(), stats_model_breakdown_delta(),"
+                " stats_model_breakdown_debit(), stats_model_breakdown_turn_refresh(),"
+                " stats_model_breakdown_turn_reclaim(), stats_model_breakdown_attempt_refresh(),"
+                " stats_model_breakdown_attempt_reclaim()"
+            )
+            connection.execute("ALTER TABLE media_derivatives DROP CONSTRAINT media_derivatives_pkey")
+            connection.execute("ALTER TABLE media_derivatives DROP COLUMN profile_key")
+            connection.execute(
+                "ALTER TABLE media_derivatives ADD CONSTRAINT media_derivatives_pkey PRIMARY KEY (source_artifact_id)"
+            )
             connection.execute("ALTER TABLE api_keys DROP COLUMN allow_all_models")
             connection.execute("DROP TABLE observation_delivered_markers")
             connection.execute("ALTER TABLE vendor_atomic_checkpoints DROP COLUMN fork_count")
@@ -415,7 +437,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 "ALTER TABLE vendor_plugins ADD CONSTRAINT vendor_plugins_source_check"
                 " CHECK (source IN ('builtin', 'local'))"
             )
-            connection.execute("DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 66")
+            connection.execute("DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 68")
             [(latest,)] = connection.execute("SELECT MAX(version) FROM _sqlx_migrations").fetchall()
     else:
         # 0012 定义的 Target 表正是 0054 之前的形态；复用其建表、复制和约束。
@@ -423,12 +445,31 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
         target_schema = migration[migration.index("CREATE TABLE model_backends_new"):migration.index("-- RPM")]
         with closing(sqlite3.connect(server.data_dir / "db" / "gateway.db")) as connection, connection:
             versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, 67)], versions
+            assert versions == [(v,) for v in range(51, 69)], versions
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
+            assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
             connection.executescript(target_schema)
             connection.executescript(
-                "DROP TRIGGER IF EXISTS api_keys_boolean_insert;"
+                "DROP TRIGGER stats_model_breakdown_turn_insert;"
+                " DROP TRIGGER stats_model_breakdown_turn_update;"
+                " DROP TRIGGER stats_model_breakdown_turn_reclaim;"
+                " DROP TRIGGER stats_model_breakdown_attempt_insert;"
+                " DROP TRIGGER stats_model_breakdown_attempt_update;"
+                " DROP TRIGGER stats_model_breakdown_attempt_reclaim;"
+                " DROP VIEW stats_model_breakdown_turn_source;"
+                " DROP VIEW stats_model_breakdown_attempt_source;"
+                " DROP TABLE stats_model_breakdown_checkpoints;"
+                " DROP TABLE stats_model_breakdown_buckets;"
+                " DROP TABLE media_derivatives;"
+                " CREATE TABLE media_derivatives ("
+                " principal TEXT NOT NULL,"
+                " source_artifact_id TEXT PRIMARY KEY REFERENCES artifacts(id) ON DELETE CASCADE,"
+                " derivative_artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,"
+                " created_at INTEGER NOT NULL"
+                ");"
+                " CREATE INDEX idx_media_derivatives_derivative ON media_derivatives(derivative_artifact_id);"
+                " DROP TRIGGER IF EXISTS api_keys_boolean_insert;"
                 " DROP TRIGGER IF EXISTS api_keys_boolean_update;"
                 " ALTER TABLE api_keys DROP COLUMN allow_all_models;"
                 " CREATE TRIGGER api_keys_boolean_insert BEFORE INSERT ON api_keys"
@@ -513,7 +554,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 " INSERT INTO vendor_plugins_old SELECT vendor_id, version, source, descriptor, digest,"
                 " revision, data_epoch, installed_at FROM vendor_plugins;"
                 " DROP TABLE vendor_plugins; ALTER TABLE vendor_plugins_old RENAME TO vendor_plugins;"
-                " DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 66;"
+                " DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 68;"
             )
             [(latest,)] = connection.execute("SELECT MAX(version) FROM _sqlx_migrations").fetchall()
     assert latest == 50, latest

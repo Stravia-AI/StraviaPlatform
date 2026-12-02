@@ -14,9 +14,13 @@ interface Props {
   labelClass?: string
   /** 环中心的内容；悬停某个分项时收到该分项。 */
   center?: Snippet<[DonutSlice | null]>
+  /** 图例项标签后的紧凑附加内容（例如合并变体数或展开提示）。 */
+  legendExtra?: Snippet<[DonutSlice]>
+  /** 可选自定义图例行包裹（如 Tooltip 或 Popover 触发器）；参数二渲染默认行内元素，布尔值控制是否附带原生 title。 */
+  legendItem?: Snippet<[DonutSlice, Snippet<[boolean]>]>
 }
 
-let { slices, palette, ariaLabel, labelClass, center }: Props = $props()
+let { slices, palette, ariaLabel, labelClass, center, legendExtra, legendItem }: Props = $props()
 
 const TAU = Math.PI * 2
 // viewBox 以圆心为原点、半径 50；悬停的扇区向外伸出 EXPAND。
@@ -109,18 +113,36 @@ function sectorPath(start: number, end: number, outer: number): string {
       </div>
     {/if}
   </div>
-  <ul class="min-w-36 flex-1 space-y-1 text-sm">
+  <ul class="min-w-36 max-w-full flex-1 space-y-1 text-sm">
     {#each slices as slice (slice.key)}
+      {@const percent = formatPercent(total > 0 ? slice.value / total : 0)}
+      {@const color = palette[slice.slot]}
+      {#snippet rowContent(nativeTitle: boolean)}
+        <span class="size-2.5 shrink-0 rounded-[2px]" style:background={color}></span>
+        <span class={['min-w-0 truncate', labelClass]} title={nativeTitle ? slice.label : undefined}>
+          {slice.label}
+        </span>
+        {@render legendExtra?.(slice)}
+        <span class="font-technical ml-auto shrink-0 text-muted-foreground tabular-nums">
+          {percent}
+        </span>
+      {/snippet}
       <li
-        class="-mx-1.5 flex items-center gap-2 rounded-sm px-1.5 py-0.5 transition-colors duration-[140ms] data-[active=true]:bg-accent"
+        class="-mx-1.5 min-w-0 rounded-sm transition-colors duration-[140ms] data-[active=true]:bg-accent"
         data-active={activeKey === slice.key}
         onpointerenter={() => (activeKey = slice.key)}
-        onpointerleave={() => (activeKey = null)}>
-        <span class="size-2.5 shrink-0 rounded-[2px]" style:background={palette[slice.slot]}></span>
-        <span class={['truncate', labelClass]}>{slice.label}</span>
-        <span class="font-technical ml-auto text-muted-foreground tabular-nums">
-          {formatPercent(total > 0 ? slice.value / total : 0)}
-        </span>
+        onpointerleave={() => (activeKey = null)}
+        onfocusin={() => (activeKey = slice.key)}
+        onfocusout={() => {
+          if (activeKey === slice.key) activeKey = null
+        }}>
+        {#if legendItem}
+          {@render legendItem(slice, rowContent)}
+        {:else}
+          <div class="flex min-w-0 items-center gap-2 px-1.5 py-0.5">
+            {@render rowContent(true)}
+          </div>
+        {/if}
       </li>
     {/each}
   </ul>

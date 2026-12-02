@@ -665,9 +665,12 @@ def test_stats_filters_scope_overview_and_series_to_selected_identities(usage_en
 
     by_key = stats(env, "overview", api_key_ids=key_a)
     assert by_key["total_requests"] == 2
-    assert by_key["upstream_request_count"] == 0
+    assert by_key["upstream_request_count"] == 2
     assert by_key["upstream_error_count"] == 0
-    assert by_key["terminal_request_count"] == 0
+    assert by_key["terminal_request_count"] == 2
+    assert by_key["failed_request_count"] == 0
+    assert by_key["recovered_request_count"] == 0
+    assert by_key["recovery_known_request_count"] == 2
     assert by_key["total_input_tokens"] == 30
     assert by_key["total_output_tokens"] == 14
     assert stats(env, "overview", api_key_ids=f"{key_a},{key_b}")["total_requests"] == 3
@@ -679,7 +682,8 @@ def test_stats_filters_scope_overview_and_series_to_selected_identities(usage_en
     assert all(bucket["terminal_request_count"] == 0 for bucket in provider_series)
     key_series = stats(env, "series", api_key_ids=key_a)
     assert sum(bucket["request_count"] for bucket in key_series) == 2
-    assert all(bucket["upstream_request_count"] == 0 for bucket in key_series)
+    assert sum(bucket["upstream_request_count"] for bucket in key_series) == 2
+    assert sum(bucket["terminal_request_count"] for bucket in key_series) == 2
     assert stats(env, "series", provider_ids="provider-does-not-exist") == []
 
     for view in ("overview", "series"):

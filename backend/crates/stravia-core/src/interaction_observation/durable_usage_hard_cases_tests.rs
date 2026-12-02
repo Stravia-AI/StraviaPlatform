@@ -230,7 +230,7 @@ async fn cross_quarter_and_weighted_metrics(
     assert_eq!(coarse[0].avg_first_token_ms, Some(400.0));
     assert_eq!(coarse[0].avg_output_tps, Some(5.0));
     assert_eq!(
-        stats.stats_by_model(all).await?[0].avg_duration_ms,
+        stats.stats_by_model(all, StatsFilter::All).await?[0].avg_duration_ms,
         Some(7000.0)
     );
     assert_eq!(
@@ -288,9 +288,12 @@ async fn retention_and_failed_clear(
             .avg_output_tps,
         Some(5.0)
     );
-    assert_eq!(stats.stats_by_model(selected).await?[0].request_count, 3);
     assert_eq!(
-        stats.stats_by_model(selected).await?[0].avg_duration_ms,
+        stats.stats_by_model(selected, StatsFilter::All).await?[0].request_count,
+        3
+    );
+    assert_eq!(
+        stats.stats_by_model(selected, StatsFilter::All).await?[0].avg_duration_ms,
         Some(7000.0)
     );
     assert_eq!(

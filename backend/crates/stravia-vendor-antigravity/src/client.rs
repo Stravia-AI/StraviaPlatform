@@ -43,16 +43,110 @@ pub(crate) fn headers(provider: &ProviderSnapshot) -> Result<Fields, PluginError
     Ok(headers)
 }
 
-pub(crate) fn root(provider: &ProviderSnapshot) -> &str {
-    if provider.base_url.trim().is_empty() {
-        crate::BASE_URL
+pub(crate) fn get_headers(provider: &ProviderSnapshot) -> Result<Fields, PluginError> {
+    let token = credential(provider, "access_token")
+        .ok_or_else(|| plugin_error(ErrorKind::Auth, "Antigravity access token is missing"))?;
+    if token.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(plugin_error(
+            ErrorKind::Auth,
+            "Antigravity access token is malformed",
+        ));
+    }
+    let mut headers = Fields::new();
+    headers.slot("Host");
+    headers.append("User-Agent", crate::CLI_USER_AGENT.as_bytes());
+    headers.append("Authorization", format!("Bearer {token}").into_bytes());
+    headers.append("Accept-Encoding", b"gzip".as_slice());
+    Ok(headers)
+}
+
+pub(crate) fn is_google_managed_root(provider: &ProviderSnapshot) -> bool {
+    matches!(
+        provider.base_url.trim().trim_end_matches('/'),
+        "" | crate::BASE_URL | crate::PROD_BASE_URL
+    )
+}
+
+/// Resolves the active CCPA base URL (`daily` vs `prod`) without mutating state.
+/// Custom admin/test `base_url` overrides are respected verbatim.
+pub(crate) fn ccpa_root(host: &GuestHost, provider: &ProviderSnapshot) -> String {
+    let configured = provider.base_url.trim().trim_end_matches('/');
+    if !configured.is_empty() && configured != crate::BASE_URL && configured != crate::PROD_BASE_URL
+    {
+        return configured.to_owned();
+    }
+    if configured == crate::PROD_BASE_URL {
+        return crate::PROD_BASE_URL.to_owned();
+    }
+    if let Some(endpoint) = crate::aicode::load_route_state().ccpa_endpoint {
+        return endpoint.base_url().to_owned();
+    }
+    if let Some(endpoint) =
+        credential(provider, "ccpa_endpoint").and_then(crate::aicode::CcpaEndpoint::parse)
+    {
+        return endpoint.base_url().to_owned();
+    }
+    if let Ok(Some(session)) = crate::auth::optional_session(host, provider)
+        && let Some(endpoint) = session
+            .values
+            .get("ccpa_endpoint")
+            .and_then(Value::as_str)
+            .and_then(crate::aicode::CcpaEndpoint::parse)
+    {
+        return endpoint.base_url().to_owned();
+    }
+    crate::BASE_URL.to_owned()
+}
+
+pub(crate) fn endpoint_from_load_code_assist(payload: &Value) -> crate::aicode::CcpaEndpoint {
+    // 对齐 CLI 1.5.20 UpdateEndpointURL：paidTier.usesGcpTos == true 时切 prod，否则保持 daily。
+    if payload
+        .pointer("/paidTier/usesGcpTos")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        crate::aicode::CcpaEndpoint::Prod
     } else {
-        provider.base_url.trim_end_matches('/')
+        crate::aicode::CcpaEndpoint::Daily
     }
 }
 
-pub(crate) fn endpoint(provider: &ProviderSnapshot, rpc: &str) -> String {
-    format!("{}/v1internal:{rpc}", root(provider))
+pub(crate) fn record_load_code_assist(
+    discovery: &Value,
+    session: Option<&mut crate::auth::Session>,
+) {
+    let endpoint = endpoint_from_load_code_assist(discovery);
+    let user_tier = discovery
+        .pointer("/paidTier/id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tier_display_name = discovery
+        .pointer("/paidTier/name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(session) = session {
+        session
+            .values
+            .insert("ccpa_endpoint".into(), json!(endpoint.as_str()));
+        if let Some(tier) = user_tier {
+            session.values.insert("user_tier".into(), json!(tier));
+        }
+    }
+    crate::aicode::update_route_state(|state| {
+        state.ccpa_endpoint = Some(endpoint);
+        if let Some(tier) = user_tier {
+            state.user_tier = Some(tier.to_owned());
+        }
+        if let Some(name) = tier_display_name {
+            state.tier_display_name = Some(name.to_owned());
+        }
+    });
+}
+
+pub(crate) fn endpoint(host: &GuestHost, provider: &ProviderSnapshot, rpc: &str) -> String {
+    format!("{}/v1internal:{rpc}", ccpa_root(host, provider))
 }
 
 pub(crate) fn post_json(
@@ -64,7 +158,7 @@ pub(crate) fn post_json(
     request_json(
         host,
         "POST",
-        endpoint(provider, rpc),
+        endpoint(host, provider, rpc),
         headers(provider)?,
         serde_json::to_vec(body).map_err(|_| {
             plugin_error(
@@ -156,7 +250,7 @@ pub(crate) fn discover_project(
         let payload = request_json(
             host,
             "GET",
-            format!("{}/v1internal/{operation}", root(provider)),
+            format!("{}/v1internal/{operation}", ccpa_root(host, provider)),
             headers(provider)?,
             Vec::new(),
         )?;
@@ -179,6 +273,7 @@ pub(crate) fn discover_project(
             "Antigravity project validation failed",
         ));
     }
+    record_load_code_assist(&discovery, Some(session));
     if let Some(project) = project_value(&discovery) {
         if let Some(tier) = discovery
             .get("currentTier")
@@ -520,5 +615,27 @@ mod tests {
             Some(AiErrorKind::ServiceUnavailable)
         );
         assert_eq!(error.kind.retry_after(), Some(Duration::from_millis(1_500)));
+    }
+
+    #[test]
+    fn endpoint_from_load_code_assist_switches_only_on_gcp_tos() {
+        assert_eq!(
+            endpoint_from_load_code_assist(&json!({
+                "paidTier": {"id": "g1-ultra-tier", "usesGcpTos": true}
+            })),
+            crate::aicode::CcpaEndpoint::Prod
+        );
+        assert_eq!(
+            endpoint_from_load_code_assist(&json!({
+                "paidTier": {"id": "g1-pro-tier", "usesGcpTos": false}
+            })),
+            crate::aicode::CcpaEndpoint::Daily
+        );
+        assert_eq!(
+            endpoint_from_load_code_assist(&json!({
+                "currentTier": {"id": "standard-tier"}
+            })),
+            crate::aicode::CcpaEndpoint::Daily
+        );
     }
 }

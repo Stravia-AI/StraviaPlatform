@@ -231,6 +231,24 @@ fn clienthello_matches_independently_captured_fingerprints() {
             false,
         ),
         (
+            "antigravity",
+            include_str!("fixtures/antigravity-inference.repeat.json"),
+            false,
+            false,
+        ),
+        (
+            "antigravity-oauth",
+            include_str!("fixtures/antigravity-oauth.json"),
+            false,
+            false,
+        ),
+        (
+            "antigravity-oauth",
+            include_str!("fixtures/antigravity-oauth.repeat.json"),
+            false,
+            false,
+        ),
+        (
             "bun",
             include_str!("fixtures/bun-1.4.2-http.json"),
             false,
@@ -445,6 +463,7 @@ fn builtin_shapes_load_and_are_isolated_by_proxy_and_protocol() {
         "bun-1-3-14",
         "bun-1-4-4",
         "antigravity",
+        "antigravity-oauth",
         "codex-http",
         "codex-ws",
     ] {
@@ -657,4 +676,67 @@ fn plugin_shape_compilation_fails_closed() {
     shape.http1.slot_positions.host = Some("middle".into());
     assert!(base.with_plugin("component", &[shape]).is_err());
     assert!(base.get("plugin:example").is_none());
+}
+
+#[test]
+fn antigravity_oauth_shape_matches_go_h2_capture() {
+    use rama_http_types::proto::h2::{
+        PseudoHeader,
+        frame::{EarlyFrame, SettingId},
+    };
+
+    let registry = ShapeRegistry::builtin().unwrap();
+    let shape = registry.get("antigravity-oauth").unwrap();
+    assert_eq!(
+        shape.tls_for("direct", false).alpn_protocols,
+        [b"h2".to_vec(), b"http/1.1".to_vec()]
+    );
+    assert_eq!(shape.http2.setting_config.enable_push, Some(0));
+    assert_eq!(
+        shape.http2.setting_config.initial_window_size,
+        Some(4_194_304)
+    );
+    assert_eq!(shape.http2.setting_config.max_frame_size, Some(1_048_576));
+    assert_eq!(
+        shape.http2.setting_config.max_header_list_size,
+        Some(10_485_760)
+    );
+    let order: Vec<_> = shape.http2.setting_order.as_ref().unwrap().iter().collect();
+    assert_eq!(
+        order,
+        [
+            SettingId::EnablePush,
+            SettingId::InitialWindowSize,
+            SettingId::MaxFrameSize,
+            SettingId::MaxHeaderListSize,
+        ]
+    );
+    let pseudos: Vec<_> = shape
+        .http2
+        .pseudo_header_order
+        .as_ref()
+        .unwrap()
+        .iter()
+        .collect();
+    assert_eq!(
+        pseudos,
+        [
+            PseudoHeader::Authority,
+            PseudoHeader::Method,
+            PseudoHeader::Path,
+            PseudoHeader::Scheme,
+        ]
+    );
+    let early = shape.http2.early_frames.as_ref().unwrap();
+    assert_eq!(early.len(), 1);
+    match &early[0] {
+        EarlyFrame::WindowUpdate(update) => {
+            assert_eq!(
+                update.stream_id,
+                rama_http_core::h2::frame::StreamId::from(0u32)
+            );
+            assert_eq!(update.size_increment, 1_073_741_824);
+        }
+        other => panic!("unexpected early frame: {other:?}"),
+    }
 }

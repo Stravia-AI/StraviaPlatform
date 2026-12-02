@@ -1232,7 +1232,16 @@ impl ResponsesStreamParser {
                         .filter(|value| !value.is_empty())
                         .ok_or_else(|| anyhow::anyhow!("function_call name is missing"))?
                         .to_owned();
+                    let namespace = item
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned);
                     if self.started_tool_call_indexes.insert(index) {
+                        if let Some(namespace) = namespace {
+                            deltas.push(AiStreamDelta::ToolCallNamespace { index, namespace });
+                        }
                         deltas.push(AiStreamDelta::ToolCallStart {
                             index,
                             id: call_id,

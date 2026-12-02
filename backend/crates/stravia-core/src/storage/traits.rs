@@ -8,8 +8,8 @@ use crate::db::models::{
     ApiKeyStats, ApiKeyWithBindings, CreateApiKey, CreateProviderRecord, CreateWebProvider,
     ModelStats, OAuthCredential, Provider, ProviderCredentialVersion, ProviderStats, PutRoute,
     RouteConfig, StatsFilter, StatsOverview, StatsSeries, StatsWindow, TransparentInjectionSet,
-    UpdateApiKey, UpdateProvider, UpdateWebProvider, UpsertOAuthCredential, WebAccessSettings,
-    WebProvider, WorkerStats,
+    UpdateApiKey, UpdateProvider, UpdateWebProvider, UpsertOAuthCredential,
+    UpstreamModelBreakdownRow, WebAccessSettings, WebProvider, WorkerStats,
 };
 
 use crate::pricing::{Amount, CostBasis, CurrencyKind, CustomCurrency, SubscriptionPeriod};
@@ -742,7 +742,8 @@ pub struct RouteSchedulingUsage {
 pub trait UsageStatsStore: Send + Sync {
     async fn route_scheduling_snapshot(&self) -> RouteSchedulingUsage;
     /// 全局口径读取 `scope='global'`；过滤口径读取所选 `provider` / `api_key`
-    /// 边际桶并限定 `identity`，请求级分类列在过滤口径下恒为零。
+    /// 边际桶并限定 `identity`。`api_key` 口径包含完整请求级与上游指标，
+    /// `provider` 口径仅包含上游尝试指标。
     async fn stats_overview(
         &self,
         window: StatsWindow,
@@ -756,7 +757,16 @@ pub trait UsageStatsStore: Send + Sync {
         filter: StatsFilter,
         bucket_ms: i64,
     ) -> anyhow::Result<Vec<StatsSeries>>;
-    async fn stats_by_model(&self, window: StatsWindow) -> anyhow::Result<Vec<ModelStats>>;
+    async fn stats_by_model(
+        &self,
+        window: StatsWindow,
+        filter: StatsFilter,
+    ) -> anyhow::Result<Vec<ModelStats>>;
+    async fn stats_upstream_models(
+        &self,
+        window: StatsWindow,
+        filter: StatsFilter,
+    ) -> anyhow::Result<Vec<UpstreamModelBreakdownRow>>;
     async fn stats_by_provider(&self, window: StatsWindow) -> anyhow::Result<Vec<ProviderStats>>;
     async fn stats_by_worker(&self, window: StatsWindow) -> anyhow::Result<Vec<WorkerStats>>;
     async fn stats_by_api_key(&self, window: StatsWindow) -> anyhow::Result<Vec<ApiKeyStats>>;

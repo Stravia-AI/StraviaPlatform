@@ -605,8 +605,8 @@ SELECT
     0 AS failed_request_count,
     0 AS recovered_request_count,
     0 AS recovery_known_request_count,
-    0 AS upstream_request_count,
-    0 AS upstream_error_count,
+    CASE WHEN a.status='completed' OR (a.status='failed' AND a.error_source='upstream') THEN 1 ELSE 0 END AS upstream_request_count,
+    CASE WHEN a.status='failed' AND a.error_source='upstream' THEN 1 ELSE 0 END AS upstream_error_count,
     CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN CASE WHEN a.input_tokens>a.cache_read_tokens THEN a.input_tokens-a.cache_read_tokens ELSE (0)::bigint END ELSE (0)::bigint END AS input_tokens_sum,
     CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS input_tokens_known,
     CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN a.output_tokens ELSE (0)::bigint END AS output_tokens_sum,
@@ -925,7 +925,154 @@ JOIN (
     FROM target_attempt_observations
     WHERE backend_kind = 'worker'
     GROUP BY run_id, worker_id
-) w ON w.run_id = r.id;
+) w ON w.run_id = r.id
+UNION ALL
+SELECT
+    'run'::text AS source_kind,
+    r.id AS source_id,
+    'api_key'::text AS scope,
+    i.api_key_id AS identity,
+    (r.started_at / 900000) * 900000 AS bucket_start,
+    i.api_key_id AS entity_id,
+    COALESCE(NULLIF(i.api_key_name, ''::text), i.api_key_id) AS label,
+    0 AS request_count,
+    1 AS terminal_request_count,
+    CASE WHEN r.status='failed' THEN 1 ELSE 0 END AS failed_request_count,
+    recovery.recovered_request_count,
+    recovery.recovery_known_request_count,
+    0 AS upstream_request_count,
+    0 AS upstream_error_count,
+    0 AS input_tokens_sum,
+    0 AS input_tokens_known,
+    0 AS output_tokens_sum,
+    0 AS output_tokens_known,
+    0 AS cache_read_tokens_sum,
+    0 AS cache_read_tokens_known,
+    0 AS cache_write_tokens_sum,
+    0 AS cache_write_tokens_known,
+    0 AS reasoning_tokens_sum,
+    0 AS reasoning_tokens_known,
+    0 AS duration_ms_sum,
+    0 AS duration_ms_count,
+    0 AS first_token_ms_sum,
+    0 AS first_token_ms_count,
+    0 AS successful_attempt_count,
+    0 AS successful_output_known_count,
+    0 AS successful_duration_known_count,
+    0 AS successful_output_sum,
+    0 AS successful_duration_sum,
+    r.started_at AS last_used_at,
+    0 AS cost_custom_nanos,
+    0 AS cost_usd_unconverted_nanos,
+    0 AS cost_known_count,
+    0 AS cost_unknown_count,
+    0 AS payg_cost_custom_nanos,
+    0 AS payg_cost_usd_unconverted_nanos,
+    0 AS payg_cost_known_count,
+    0 AS payg_cost_unknown_count,
+    0 AS billing_custom_nanos,
+    0 AS billing_usd_unconverted_nanos,
+    0 AS billing_charged_count,
+    0 AS billing_unknown_count,
+    0 AS image_count_sum,
+    0 AS input_characters_sum,
+    0 AS audio_duration_ms_sum,
+    0 AS audio_duration_known_count
+FROM inference_run_observations r
+JOIN interaction_observations i ON i.id = r.interaction_id
+JOIN stats_usage_run_recovery_source AS recovery ON recovery.run_id = r.id
+WHERE i.api_key_id IS NOT NULL AND i.api_key_id <> ''
+  AND r.status IN ('completed','failed','waiting_client','superseded')
+  AND r.finished_at IS NOT NULL
+  AND (r.failure_json IS NOT NULL OR COALESCE(r.terminal_reason,'') NOT IN ('cancelled','client_disconnected','websocket_delivery_dropped','request_aborted'))
+  AND NOT r.rejected_before_target;
+
+DROP VIEW stats_model_breakdown_attempt_source;
+CREATE VIEW stats_model_breakdown_attempt_source AS
+SELECT
+    'attempt'::TEXT AS source_kind,
+    a.id AS source_id,
+    'provider'::TEXT AS filter_scope,
+    a.provider_id AS filter_id,
+    'upstream'::TEXT AS model_kind,
+    (t.started_at / 900000) * 900000 AS bucket_start,
+    a.provider_id AS provider_id,
+    a.upstream_model AS model_key,
+    a.upstream_model AS label,
+    1::BIGINT AS request_count
+FROM target_attempt_observations a
+JOIN model_turn_observations t ON t.id = a.model_turn_id
+WHERE (a.status = 'completed' OR (a.status = 'failed' AND a.error_source = 'upstream'))
+  AND a.backend_kind = 'provider' AND a.provider_id IS NOT NULL AND a.provider_id <> '' AND a.upstream_model <> ''
+UNION ALL
+SELECT
+    'attempt'::TEXT AS source_kind,
+    a.id AS source_id,
+    'provider'::TEXT AS filter_scope,
+    a.provider_id AS filter_id,
+    'route'::TEXT AS model_kind,
+    (t.started_at / 900000) * 900000 AS bucket_start,
+    ''::TEXT AS provider_id,
+    t.route_id AS model_key,
+    COALESCE(NULLIF(t.model_display_name, ''), t.route_id) AS label,
+    1::BIGINT AS request_count
+FROM target_attempt_observations a
+JOIN model_turn_observations t ON t.id = a.model_turn_id
+WHERE (a.status = 'completed' OR (a.status = 'failed' AND a.error_source = 'upstream'))
+  AND a.backend_kind = 'provider' AND a.provider_id IS NOT NULL AND a.provider_id <> '' AND t.route_id <> ''
+UNION ALL
+SELECT
+    'attempt'::TEXT AS source_kind,
+    a.id AS source_id,
+    'worker'::TEXT AS filter_scope,
+    a.worker_id AS filter_id,
+    'upstream'::TEXT AS model_kind,
+    (t.started_at / 900000) * 900000 AS bucket_start,
+    a.worker_id AS provider_id,
+    a.upstream_model AS model_key,
+    a.upstream_model AS label,
+    1::BIGINT AS request_count
+FROM target_attempt_observations a
+JOIN model_turn_observations t ON t.id = a.model_turn_id
+WHERE (a.status = 'completed' OR (a.status = 'failed' AND a.error_source = 'upstream'))
+  AND a.backend_kind = 'worker' AND a.worker_id IS NOT NULL AND a.worker_id <> '' AND a.upstream_model <> ''
+UNION ALL
+SELECT
+    'attempt'::TEXT AS source_kind,
+    a.id AS source_id,
+    'worker'::TEXT AS filter_scope,
+    a.worker_id AS filter_id,
+    'route'::TEXT AS model_kind,
+    (t.started_at / 900000) * 900000 AS bucket_start,
+    ''::TEXT AS provider_id,
+    t.route_id AS model_key,
+    COALESCE(NULLIF(t.model_display_name, ''), t.route_id) AS label,
+    1::BIGINT AS request_count
+FROM target_attempt_observations a
+JOIN model_turn_observations t ON t.id = a.model_turn_id
+WHERE (a.status = 'completed' OR (a.status = 'failed' AND a.error_source = 'upstream'))
+  AND a.backend_kind = 'worker' AND a.worker_id IS NOT NULL AND a.worker_id <> '' AND t.route_id <> ''
+UNION ALL
+SELECT
+    'attempt'::TEXT AS source_kind,
+    a.id AS source_id,
+    'api_key'::TEXT AS filter_scope,
+    t.api_key_id AS filter_id,
+    'upstream'::TEXT AS model_kind,
+    (t.started_at / 900000) * 900000 AS bucket_start,
+    CASE WHEN a.backend_kind = 'worker' THEN a.worker_id ELSE a.provider_id END AS provider_id,
+    a.upstream_model AS model_key,
+    a.upstream_model AS label,
+    1::BIGINT AS request_count
+FROM target_attempt_observations a
+JOIN model_turn_observations t ON t.id = a.model_turn_id
+WHERE (a.status = 'completed' OR (a.status = 'failed' AND a.error_source = 'upstream'))
+  AND (
+      (a.backend_kind = 'provider' AND a.provider_id IS NOT NULL AND a.provider_id <> '')
+      OR (a.backend_kind = 'worker' AND a.worker_id IS NOT NULL AND a.worker_id <> '')
+  )
+  AND a.upstream_model <> ''
+  AND t.api_key_id IS NOT NULL AND t.api_key_id <> '';
 
 DROP VIEW stats_usage_rejection_source;
 CREATE VIEW stats_usage_rejection_source AS
@@ -2059,3 +2206,20 @@ CREATE TRIGGER stats_usage_attempt_update
         OR (old.billing_custom_nanos IS DISTINCT FROM new.billing_custom_nanos)
     )
     EXECUTE FUNCTION stats_usage_attempt_change();
+
+DROP TRIGGER stats_model_breakdown_attempt_update ON target_attempt_observations;
+CREATE TRIGGER stats_model_breakdown_attempt_update
+    AFTER UPDATE OF id, model_turn_id, backend_kind, provider_id, worker_id, upstream_model, status, error_source
+    ON target_attempt_observations
+    FOR EACH ROW
+    WHEN (
+        OLD.id IS DISTINCT FROM NEW.id
+        OR OLD.model_turn_id IS DISTINCT FROM NEW.model_turn_id
+        OR OLD.backend_kind IS DISTINCT FROM NEW.backend_kind
+        OR OLD.provider_id IS DISTINCT FROM NEW.provider_id
+        OR OLD.worker_id IS DISTINCT FROM NEW.worker_id
+        OR OLD.upstream_model IS DISTINCT FROM NEW.upstream_model
+        OR OLD.status IS DISTINCT FROM NEW.status
+        OR OLD.error_source IS DISTINCT FROM NEW.error_source
+    )
+    EXECUTE FUNCTION stats_model_breakdown_attempt_refresh();

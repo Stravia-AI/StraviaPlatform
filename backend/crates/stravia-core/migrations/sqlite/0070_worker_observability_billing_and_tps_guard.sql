@@ -463,8 +463,8 @@ SELECT
     0 AS failed_request_count,
     0 AS recovered_request_count,
     0 AS recovery_known_request_count,
-    0 AS upstream_request_count,
-    0 AS upstream_error_count,
+    CASE WHEN a.status='completed' OR (a.status='failed' AND a.error_source='upstream') THEN 1 ELSE 0 END AS upstream_request_count,
+    CASE WHEN a.status='failed' AND a.error_source='upstream' THEN 1 ELSE 0 END AS upstream_error_count,
     CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND (a.cache_read_tokens IS NOT NULL OR (COALESCE(
     a.route_purpose,
     t.route_purpose,
@@ -999,7 +999,68 @@ JOIN (
     FROM target_attempt_observations
     WHERE backend_kind = 'worker'
     GROUP BY run_id, worker_id
-) w ON w.run_id = r.id;
+) w ON w.run_id = r.id
+UNION ALL
+SELECT
+    'run' AS source_kind,
+    r.id AS source_id,
+    'api_key' AS scope,
+    i.api_key_id AS identity,
+    (r.started_at / 900000) * 900000 AS bucket_start,
+    i.api_key_id AS entity_id,
+    COALESCE(NULLIF(i.api_key_name, ''), i.api_key_id) AS label,
+    0 AS request_count,
+    1 AS terminal_request_count,
+    CASE WHEN r.status='failed' THEN 1 ELSE 0 END AS failed_request_count,
+    recovery.recovered_request_count,
+    recovery.recovery_known_request_count,
+    0 AS upstream_request_count,
+    0 AS upstream_error_count,
+    0 AS input_tokens_sum,
+    0 AS input_tokens_known,
+    0 AS output_tokens_sum,
+    0 AS output_tokens_known,
+    0 AS cache_read_tokens_sum,
+    0 AS cache_read_tokens_known,
+    0 AS cache_write_tokens_sum,
+    0 AS cache_write_tokens_known,
+    0 AS reasoning_tokens_sum,
+    0 AS reasoning_tokens_known,
+    0 AS duration_ms_sum,
+    0 AS duration_ms_count,
+    0 AS first_token_ms_sum,
+    0 AS first_token_ms_count,
+    0 AS successful_attempt_count,
+    0 AS successful_output_known_count,
+    0 AS successful_duration_known_count,
+    0 AS successful_output_sum,
+    0 AS successful_duration_sum,
+    r.started_at AS last_used_at,
+    0 AS cost_custom_nanos,
+    0 AS cost_usd_unconverted_nanos,
+    0 AS cost_known_count,
+    0 AS cost_unknown_count,
+    0 AS payg_cost_custom_nanos,
+    0 AS payg_cost_usd_unconverted_nanos,
+    0 AS payg_cost_known_count,
+    0 AS payg_cost_unknown_count,
+    0 AS billing_custom_nanos,
+    0 AS billing_usd_unconverted_nanos,
+    0 AS billing_charged_count,
+    0 AS billing_unknown_count,
+    0 AS image_count_sum,
+    0 AS input_characters_sum,
+    0 AS audio_duration_ms_sum,
+    0 AS audio_duration_known_count,
+    0 AS tps_excluded_attempt_count
+FROM inference_run_observations r
+JOIN interaction_observations i ON i.id = r.interaction_id
+JOIN stats_usage_run_recovery_source AS recovery ON recovery.run_id = r.id
+WHERE i.api_key_id IS NOT NULL AND i.api_key_id <> ''
+  AND r.status IN ('completed','failed','waiting_client','superseded')
+  AND r.finished_at IS NOT NULL
+  AND (r.failure_json IS NOT NULL OR COALESCE(r.terminal_reason,'') NOT IN ('cancelled','client_disconnected','websocket_delivery_dropped','request_aborted'))
+  AND r.rejected_before_target = 0;
 
 CREATE VIEW stats_usage_rejection_source AS
 SELECT

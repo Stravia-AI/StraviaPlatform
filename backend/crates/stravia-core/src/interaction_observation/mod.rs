@@ -886,7 +886,7 @@ pub(crate) fn wire_headers_value(headers: &axum::http::HeaderMap) -> serde_json:
 
 pub(crate) fn wire_headers_value_for_async(headers: &axum::http::HeaderMap) -> serde_json::Value {
     let mut encoded = wire_headers_value(headers);
-    trace::redact_authorization_headers(&mut encoded);
+    trace::redact_credential_headers(&mut encoded);
     encoded
 }
 
@@ -2044,11 +2044,19 @@ mod snapshot_tests {
     use super::*;
 
     #[test]
-    fn async_wire_headers_mask_only_authorization() {
+    fn async_wire_headers_mask_credential_headers() {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
             axum::http::header::AUTHORIZATION,
             axum::http::HeaderValue::from_static("Bearer boundary-secret"),
+        );
+        headers.insert(
+            "x-api-key",
+            axum::http::HeaderValue::from_static("api-key-secret"),
+        );
+        headers.insert(
+            "x-goog-api-key",
+            axum::http::HeaderValue::from_static("google-key-secret"),
         );
         headers.insert(
             axum::http::header::COOKIE,
@@ -2057,6 +2065,8 @@ mod snapshot_tests {
 
         let encoded = wire_headers_value_for_async(&headers);
         assert_eq!(encoded["authorization"], "***");
+        assert_eq!(encoded["x-api-key"], "***");
+        assert_eq!(encoded["x-goog-api-key"], "***");
         assert_eq!(encoded["cookie"], "session=boundary-secret");
     }
 

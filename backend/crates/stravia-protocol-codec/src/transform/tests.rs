@@ -4937,3 +4937,397 @@ fn anthropic_cross_protocol_output_keeps_server_web_search_and_request_strips_sy
         "real upstream web_search_tool_result blocks must remain preserved on Anthropic->Anthropic"
     );
 }
+
+#[test]
+fn responses_namespace_tools_flatten_for_anthropic_gemini_and_chat_and_roundtrip_stream() {
+    use crate::accumulator::StreamResponseAccumulator;
+    use crate::codec::namespace_tools::{NamespaceToolProjection, item_namespace};
+
+    let raw_request = json!({
+        "model": "claude-sonnet-4-5",
+        "stream": true,
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "spawn a worker"}]
+            },
+            {
+                "type": "function_call",
+                "call_id": "call_prev",
+                "name": "spawn_agent",
+                "namespace": "multi_agent_v1",
+                "arguments": "{\"message\":\"check tests\"}"
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call_prev",
+                "output": "{\"agent_id\":\"worker-1\"}"
+            }
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "name": "exec_command",
+                "description": "Run a shell command",
+                "parameters": {"type": "object"}
+            },
+            {
+                "type": "namespace",
+                "name": "multi_agent_v1",
+                "description": "Multi-agent controls",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "spawn_agent",
+                        "description": "Spawn a subagent",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"message": {"type": "string"}},
+                            "required": ["message"]
+                        }
+                    }
+                ]
+            }
+        ],
+        "tool_choice": {"type": "function", "name": "spawn_agent"}
+    });
+
+    // 1. Anthropic Messages outbound flattening + streaming restoration to Open Responses SSE.
+    let anthropic_pair = ProtocolTransform::global()
+        .bind(OPEN_RESPONSES_2026_04_24, ANTHROPIC_MESSAGES_2023_06_01)
+        .expect("registered responses->anthropic pair");
+    let mut anthropic_req = anthropic_pair
+        .decode_request(raw_request.clone())
+        .expect("decode responses request");
+    let projection = NamespaceToolProjection::flatten_request(&mut anthropic_req)
+        .expect("flatten succeeds")
+        .expect("projection created");
+    let encoded_anthropic = anthropic_pair
+        .encode_request(anthropic_req)
+        .expect("encode anthropic request");
+
+    let anthropic_tools = encoded_anthropic.body["tools"]
+        .as_array()
+        .expect("tools array");
+    assert_eq!(anthropic_tools.len(), 2);
+    assert_eq!(anthropic_tools[0]["name"], "exec_command");
+    assert_eq!(anthropic_tools[1]["name"], "multi_agent_v1__spawn_agent");
+    assert_eq!(
+        anthropic_tools[1]["description"],
+        "Multi-agent controls\n\nSpawn a subagent"
+    );
+    assert_eq!(
+        encoded_anthropic.body["tool_choice"]["name"],
+        "multi_agent_v1__spawn_agent"
+    );
+    assert_eq!(
+        encoded_anthropic.body["messages"][1]["content"][0]["name"],
+        "multi_agent_v1__spawn_agent"
+    );
+
+    // Simulate Anthropic streaming a tool_use for multi_agent_v1__spawn_agent.
+    let mut decoder = ProtocolTransform::global()
+        .decode_stream(ANTHROPIC_MESSAGES_2023_06_01)
+        .expect("anthropic stream decoder");
+    let sse = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"multi_agent_v1__spawn_agent\",\"input\":{}}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"message\\\":\\\"hi\\\"}\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    );
+    let mut raw_deltas = decoder
+        .decode_chunk(sse.as_bytes())
+        .expect("parse anthropic sse");
+    raw_deltas.extend(decoder.finish().expect("finish anthropic sse"));
+
+    let mut restorer = projection.into_stream_restorer();
+    let mut restored_deltas = Vec::new();
+    for delta in raw_deltas {
+        restored_deltas.extend(restorer.push(delta));
+    }
+    restored_deltas.extend(restorer.finish());
+
+    // Accumulator persists restored (namespace, local_name) for generation_chain replay.
+    let mut accumulator = StreamResponseAccumulator::default();
+    accumulator.apply_all(&restored_deltas);
+    let accumulated = accumulator.into_ai_response();
+    assert_eq!(accumulated.items.len(), 1);
+    assert_eq!(
+        accumulated.items[0].function_call_ref().unwrap().name,
+        "spawn_agent"
+    );
+    assert_eq!(
+        item_namespace(&accumulated.items[0]),
+        Some("multi_agent_v1")
+    );
+
+    // ResponsesStreamFormatter emits `"namespace": "multi_agent_v1"` on added, done, and completed.
+    let mut encoder = anthropic_pair
+        .stream()
+        .expect("responses->anthropic stream session")
+        .into_parts()
+        .1;
+    let mut events = encoder
+        .encode_deltas(&restored_deltas)
+        .expect("encode deltas");
+    events.extend(encoder.finish().expect("finish stream"));
+
+    let parsed: Vec<Value> = events
+        .iter()
+        .filter_map(|e| serde_json::from_str(&e.data).ok())
+        .collect();
+    let added = parsed
+        .iter()
+        .find(|v| v["type"] == "response.output_item.added")
+        .expect("output_item.added");
+    assert_eq!(added["item"]["name"], "spawn_agent");
+    assert_eq!(added["item"]["namespace"], "multi_agent_v1");
+
+    let done = parsed
+        .iter()
+        .find(|v| v["type"] == "response.output_item.done")
+        .expect("output_item.done");
+    assert_eq!(done["item"]["name"], "spawn_agent");
+    assert_eq!(done["item"]["namespace"], "multi_agent_v1");
+
+    let completed = parsed
+        .iter()
+        .find(|v| v["type"] == "response.completed")
+        .expect("response.completed");
+    assert_eq!(completed["response"]["output"][0]["name"], "spawn_agent");
+    assert_eq!(
+        completed["response"]["output"][0]["namespace"],
+        "multi_agent_v1"
+    );
+
+    // 2. Google Gemini outbound flattening: functionDeclaration + history functionCall/functionResponse match.
+    let gemini_pair = ProtocolTransform::global()
+        .bind(
+            OPEN_RESPONSES_2026_04_24,
+            GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+        )
+        .expect("registered responses->gemini pair");
+    let gemini_req = gemini_pair
+        .decode_request(raw_request.clone())
+        .expect("decode responses request");
+    let encoded_gemini = gemini_pair
+        .encode_request(gemini_req)
+        .expect("encode gemini request");
+    let decls = encoded_gemini.body["tools"][0]["functionDeclarations"]
+        .as_array()
+        .expect("gemini functionDeclarations");
+    assert_eq!(decls.len(), 2);
+    assert_eq!(decls[1]["name"], "multi_agent_v1__spawn_agent");
+    assert_eq!(
+        encoded_gemini.body["contents"][1]["parts"][0]["functionCall"]["name"],
+        "multi_agent_v1__spawn_agent"
+    );
+    assert_eq!(
+        encoded_gemini.body["contents"][2]["parts"][0]["functionResponse"]["name"],
+        "multi_agent_v1__spawn_agent"
+    );
+
+    // 3. OpenAI Chat Completions outbound flattening.
+    let chat_pair = ProtocolTransform::global()
+        .bind(
+            OPEN_RESPONSES_2026_04_24,
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        )
+        .expect("registered responses->chat pair");
+    let chat_req = chat_pair
+        .decode_request(raw_request.clone())
+        .expect("decode responses request");
+    let encoded_chat = chat_pair
+        .encode_request(chat_req)
+        .expect("encode chat request");
+    assert_eq!(
+        encoded_chat.body["tools"][1]["function"]["name"],
+        "multi_agent_v1__spawn_agent"
+    );
+    assert_eq!(
+        encoded_chat.body["messages"][1]["tool_calls"][0]["function"]["name"],
+        "multi_agent_v1__spawn_agent"
+    );
+
+    // 4. Native Open Responses -> Open Responses preserves namespace tools & calls untouched.
+    let native_pair = ProtocolTransform::global()
+        .bind(OPEN_RESPONSES_2026_04_24, OPEN_RESPONSES_2026_04_24)
+        .expect("registered native responses pair");
+    let native_req = native_pair
+        .decode_request(raw_request)
+        .expect("decode native request");
+    let encoded_native = native_pair
+        .encode_request(native_req)
+        .expect("encode native request");
+    assert_eq!(encoded_native.body["tools"][1]["type"], "namespace");
+    assert_eq!(encoded_native.body["tools"][1]["name"], "multi_agent_v1");
+    assert_eq!(encoded_native.body["input"][1]["name"], "spawn_agent");
+    assert_eq!(
+        encoded_native.body["input"][1]["namespace"],
+        "multi_agent_v1"
+    );
+
+    // 5. Native Open Responses streaming preserves `namespace` on output_item.added, done, and completed.
+    let (mut native_dec, mut native_enc) = native_pair
+        .stream()
+        .expect("native responses stream")
+        .into_parts();
+    let created = crate::codec::open_responses::formatter::response_resource_snapshot(
+        "resp_n1",
+        "gpt-5.4",
+        "in_progress",
+        Vec::new(),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    );
+    let completed_item = json!({
+        "type": "function_call",
+        "id": "fc_1",
+        "call_id": "call_n1",
+        "name": "spawn_agent",
+        "namespace": "multi_agent_v1",
+        "arguments": "{\"message\":\"ok\"}",
+        "status": "completed"
+    });
+    let completed_snapshot = crate::codec::open_responses::formatter::response_resource_snapshot(
+        "resp_n1",
+        "gpt-5.4",
+        "completed",
+        vec![completed_item.clone()],
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    );
+    let sse_event = |event: &str, sequence_number: u64, payload: Value| {
+        let mut body = payload.as_object().expect("SSE payload object").clone();
+        body.insert("type".into(), Value::String(event.to_owned()));
+        body.insert("sequence_number".into(), sequence_number.into());
+        format!("event: {event}\ndata: {}\n\n", Value::Object(body))
+    };
+    let native_sse = [
+        sse_event("response.created", 0, json!({"response": created})),
+        sse_event(
+            "response.output_item.added",
+            1,
+            json!({
+                "output_index": 0,
+                "item": {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_n1",
+                    "name": "spawn_agent",
+                    "namespace": "multi_agent_v1",
+                    "arguments": "",
+                    "status": "in_progress"
+                }
+            }),
+        ),
+        sse_event(
+            "response.function_call_arguments.delta",
+            2,
+            json!({
+                "item_id": "fc_1",
+                "output_index": 0,
+                "delta": "{\"message\":\"ok\"}"
+            }),
+        ),
+        sse_event(
+            "response.function_call_arguments.done",
+            3,
+            json!({
+                "item_id": "fc_1",
+                "output_index": 0,
+                "arguments": "{\"message\":\"ok\"}"
+            }),
+        ),
+        sse_event(
+            "response.output_item.done",
+            4,
+            json!({
+                "output_index": 0,
+                "item": completed_item
+            }),
+        ),
+        sse_event(
+            "response.completed",
+            5,
+            json!({"response": completed_snapshot}),
+        ),
+    ]
+    .concat();
+    let mut native_deltas = native_dec
+        .decode_chunk(native_sse.as_bytes())
+        .expect("parse native sse");
+    native_deltas.extend(native_dec.finish().expect("finish native sse"));
+    let mut native_events = native_enc
+        .encode_deltas(&native_deltas)
+        .expect("encode native deltas");
+    native_events.extend(native_enc.finish().expect("finish native encoder"));
+    let native_parsed: Vec<Value> = native_events
+        .iter()
+        .filter_map(|e| serde_json::from_str(&e.data).ok())
+        .collect();
+    assert_eq!(
+        native_parsed
+            .iter()
+            .find(|v| v["type"] == "response.output_item.added")
+            .unwrap()["item"]["namespace"],
+        "multi_agent_v1"
+    );
+    assert_eq!(
+        native_parsed
+            .iter()
+            .find(|v| v["type"] == "response.output_item.done")
+            .unwrap()["item"]["namespace"],
+        "multi_agent_v1"
+    );
+    assert_eq!(
+        native_parsed
+            .iter()
+            .find(|v| v["type"] == "response.completed")
+            .unwrap()["response"]["output"][0]["namespace"],
+        "multi_agent_v1"
+    );
+}
+
+#[test]
+fn responses_namespace_collision_fails_closed_on_non_responses_egress() {
+    let pair = ProtocolTransform::global()
+        .bind(OPEN_RESPONSES_2026_04_24, ANTHROPIC_MESSAGES_2023_06_01)
+        .expect("registered pair");
+    let req = pair
+        .decode_request(json!({
+            "model": "claude-sonnet-4-5",
+            "input": "hello",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "multi_agent_v1__spawn_agent",
+                    "parameters": {"type": "object"}
+                },
+                {
+                    "type": "namespace",
+                    "name": "multi_agent_v1",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "spawn_agent",
+                            "parameters": {"type": "object"}
+                        }
+                    ]
+                }
+            ]
+        }))
+        .expect("decode succeeds");
+    let err = pair
+        .encode_request(req)
+        .expect_err("collision must fail closed on non-Responses egress");
+    assert!(
+        err.to_string().contains("collision"),
+        "unexpected error: {err}"
+    );
+}

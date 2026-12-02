@@ -1555,7 +1555,7 @@ async fn retry_fork_and_reload_preserve_visible_prompt_and_tool_lineage() {
                 200,
                 "text/event-stream",
                 SSE_TOOL_USE.replace("_read", "_Read"),
-                None,
+                Some("req_parent_1".into()),
             ),
         ])),
         routes: vec![(
@@ -1613,9 +1613,10 @@ async fn retry_fork_and_reload_preserve_visible_prompt_and_tool_lineage() {
         )
     };
     // The host forks the checkpoint into a distinct conversation cell namespace.
+    let checkpoint_cells = services.state.cells.lock().clone();
     let fork = Arc::new(MockServices {
         state: Arc::new(StateStore {
-            cells: Mutex::new(services.state.cells.lock().clone()),
+            cells: Mutex::new(checkpoint_cells.clone()),
             ..Default::default()
         }),
         routes: vec![(
@@ -1663,38 +1664,102 @@ async fn retry_fork_and_reload_preserve_visible_prompt_and_tool_lineage() {
     )
     .await
     .expect("fork continues from checkpoint");
-    let parent_requests = services.requests.lock();
-    let child_requests = fork.requests.lock();
-    let parent = &parent_requests[2];
-    let child = &child_requests[0];
-    assert_eq!(
-        wire_header(parent, "x-claude-code-session-id"),
-        parent_session
-    );
-    assert_ne!(
-        wire_header(child, "x-claude-code-session-id"),
-        parent_session
-    );
-    assert_ne!(wire_header(parent, "x-claude-code-prompt-id"), retry_prompt);
-    assert_ne!(
-        wire_header(parent, "x-claude-code-prompt-id"),
-        wire_header(child, "x-claude-code-prompt-id")
-    );
-    for sent in [parent, child] {
-        let history: Value =
-            serde_json::from_str(wire_header(sent, "x-claude-code-sandy-plover")).unwrap();
-        assert!(
-            history
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|tool| tool["name"] == "Read")
+    {
+        let parent_requests = services.requests.lock();
+        let child_requests = fork.requests.lock();
+        let parent = &parent_requests[2];
+        let child = &child_requests[0];
+        assert_eq!(
+            wire_header(parent, "x-claude-code-session-id"),
+            parent_session
         );
-        let body: Value = serde_json::from_slice(&sent.body).unwrap();
-        let identity: Value =
-            serde_json::from_str(body["metadata"]["user_id"].as_str().unwrap()).unwrap();
-        assert_eq!(identity["device_id"], device);
+        assert_ne!(
+            wire_header(child, "x-claude-code-session-id"),
+            parent_session
+        );
+        assert_ne!(wire_header(parent, "x-claude-code-prompt-id"), retry_prompt);
+        assert_ne!(
+            wire_header(parent, "x-claude-code-prompt-id"),
+            wire_header(child, "x-claude-code-prompt-id")
+        );
+        for sent in [parent, child] {
+            let history: Value =
+                serde_json::from_str(wire_header(sent, "x-claude-code-sandy-plover")).unwrap();
+            assert!(
+                history
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["name"] == "Read")
+            );
+            let body: Value = serde_json::from_slice(&sent.body).unwrap();
+            let identity: Value =
+                serde_json::from_str(body["metadata"]["user_id"].as_str().unwrap()).unwrap();
+            assert_eq!(identity["device_id"], device);
+        }
+        let child_body: Value = serde_json::from_slice(&child.body).unwrap();
+        assert_eq!(child_body["thread"], json!({"type":"create"}));
+        assert_eq!(child_body["diagnostics"]["previous_message_id"], "msg_1");
+        let child_billing = child_body["system"][0]["text"].as_str().unwrap();
+        assert!(
+            child_billing.contains("cc_prev_req=req_parent_1;"),
+            "{child_billing}"
+        );
     }
+
+    // Pure conversation fork via `forked_from_thread_transport_affinity` omits
+    // `metadata.user_id.parent_session_id` while still inheriting parent checkpoint
+    // `cc_prev_req` and `diagnostics.previous_message_id`.
+    let pure_fork = Arc::new(MockServices {
+        state: Arc::new(StateStore {
+            cells: Mutex::new(checkpoint_cells),
+            ..Default::default()
+        }),
+        routes: vec![(
+            UPSTREAM,
+            200,
+            "text/event-stream",
+            SSE_TOOL_USE.replace("_read", "_Read"),
+        )],
+        ..Default::default()
+    });
+    let mut pure_fork_provider = signed_in();
+    pure_fork_provider
+        .operation_metadata
+        .insert("transport_affinity".into(), json!("branch-child"));
+    pure_fork_provider.operation_metadata.insert(
+        "forked_from_thread_transport_affinity".into(),
+        json!("parent"),
+    );
+    pure_fork_provider
+        .operation_metadata
+        .insert("dialogue_prompt_index".into(), json!(2));
+    pure_fork_provider
+        .operation_metadata
+        .insert("user_turn_index".into(), json!(2));
+    run(
+        &reloaded_runtime,
+        &reloaded_plugin,
+        &pure_fork,
+        OperationInput::Infer {
+            provider: pure_fork_provider,
+            request: history_request(&[json!({"role":"user","content":"Pure branch?"})]),
+        },
+    )
+    .await
+    .expect("pure branch fork continues from checkpoint");
+    let pure_req = &pure_fork.requests.lock()[0];
+    let pure_body: Value = serde_json::from_slice(&pure_req.body).unwrap();
+    let pure_uid: Value =
+        serde_json::from_str(pure_body["metadata"]["user_id"].as_str().unwrap()).unwrap();
+    assert!(pure_uid.get("parent_session_id").is_none());
+    assert_eq!(pure_body["thread"], json!({"type":"create"}));
+    assert_eq!(pure_body["diagnostics"]["previous_message_id"], "msg_1");
+    let pure_billing = pure_body["system"][0]["text"].as_str().unwrap();
+    assert!(
+        pure_billing.contains("cc_prev_req=req_parent_1;"),
+        "{pure_billing}"
+    );
 }
 
 fn message_reply(id: &str, content: Value, stop_reason: &str) -> String {
@@ -1900,7 +1965,7 @@ async fn authorization_code_exchange_fills_identity_from_bootstrap() {
     let services = Arc::new(MockServices {
         routes: vec![
             (
-                "https://api.anthropic.com/v1/oauth/token",
+                "https://platform.claude.com/v1/oauth/token",
                 200,
                 "application/json",
                 json!({
@@ -1949,8 +2014,8 @@ async fn authorization_code_exchange_fills_identity_from_bootstrap() {
     else {
         panic!("expected authorization URL with a plugin-owned state");
     };
-    assert!(url.starts_with("https://claude.ai/oauth/authorize?client_id="));
-    // claude.ai 拒绝宿主默认 state 形态；插件必须改用 omp 同款 32 位小写 hex。
+    assert!(url.starts_with("https://claude.com/cai/oauth/authorize?client_id="));
+    // claude.com / claude.ai 拒绝宿主默认 state 形态；插件必须改用 omp 同款 32 位小写 hex。
     assert_eq!(state.len(), 32);
     assert!(
         state

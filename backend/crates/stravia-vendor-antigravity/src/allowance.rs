@@ -14,6 +14,36 @@ pub(crate) fn execute(
     host: &GuestHost,
     provider: &ProviderSnapshot,
 ) -> Result<AllowanceResponse, PluginError> {
+    let backend = crate::aicode::ApiBackend::from_provider(provider)?;
+    let stored = |key: &str| provider.credentials.get(key).and_then(Value::as_str);
+    if backend == crate::aicode::ApiBackend::Aicode {
+        let payload = crate::aicode::fetch_quota_status(host, provider).map_err(|failure| {
+            if failure
+                .status
+                .is_some_and(|status| crate::aicode::is_insufficient_scope(status, &failure.body))
+            {
+                crate::aicode::record_scope_cooldown(chrono::Utc::now().timestamp_millis());
+                return plugin_error(
+                    ErrorKind::Auth,
+                    "Antigravity AICode requires the auth/aicode OAuth scope; re-authorize the account",
+                );
+            }
+            failure.error
+        })?;
+        let summary = payload.get("quotaSummary").unwrap_or(&payload);
+        let mut response = parse(summary).ok_or_else(|| {
+            plugin_error(
+                ErrorKind::upstream_unknown(),
+                "Upstream AICode quota summary has no valid allowances or an unsupported shape",
+            )
+        })?;
+        response.account_label = first_account_label([stored("email"), stored("name")]);
+        if let Ok(license) = crate::aicode::fetch_licenses(host, provider) {
+            response.plan_label = license.tier_display_name.as_deref().and_then(display_name);
+            response.billing = billing_for_plan(response.plan_label.as_deref());
+        }
+        return Ok(response);
+    }
     let project = crate::client::project(host, provider)?;
     let payload = crate::client::post_json(
         host,
@@ -28,7 +58,6 @@ pub(crate) fn execute(
         )
     })?;
     // 登录时由 Google id_token 的 `email`、`name` 声明保存。
-    let stored = |key: &str| provider.credentials.get(key).and_then(Value::as_str);
     response.account_label = first_account_label([stored("email"), stored("name")]);
     // 等级只是附加展示信息，与 Command Code 的订阅查询一致：该请求失败时不让额度读取失败。
     let discovery = crate::client::post_json(
@@ -38,6 +67,9 @@ pub(crate) fn execute(
         &json!({"metadata":{"ideType":"ANTIGRAVITY"}}),
     )
     .ok();
+    if let Some(discovery) = discovery.as_ref() {
+        crate::client::record_load_code_assist(discovery, None);
+    }
     response.plan_label = discovery.as_ref().and_then(plan_label);
     response.billing = billing_for_plan(response.plan_label.as_deref());
     Ok(response)
@@ -125,7 +157,10 @@ fn insert(
 ) -> Option<()> {
     let object = bucket.as_object()?;
     let id = text(object, "bucketId")?;
-    let window = text(object, "window")?;
+    let window = match text(object, "window")? {
+        Some(window) => Some(window),
+        None => text(object, "refreshWindowLabel")?,
+    };
     let display = text(object, "displayName")?;
     let disabled = match object.get("disabled") {
         None => false,

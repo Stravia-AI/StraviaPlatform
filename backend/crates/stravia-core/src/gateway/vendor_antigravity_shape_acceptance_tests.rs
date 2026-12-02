@@ -72,7 +72,7 @@ async fn inference_listener() -> anyhow::Result<(
             !head
                 .split("\r\n")
                 .any(|line| line.to_ascii_lowercase().starts_with("transfer-encoding:")),
-            "unexpected Transfer-Encoding on 1.5.19 inference request"
+            "unexpected Transfer-Encoding on 1.5.21 inference request"
         );
         while request.len() - end < content_length {
             let count = stream.read(&mut buffer).await?;
@@ -272,7 +272,7 @@ async fn lifecycle_listener() -> anyhow::Result<(
                         stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
                         return Ok(());
                     }
-                    // CLI 1.5.19 sends buffered Content-Length HTTP/1.1 inference requests.
+                    // CLI 1.5.20 sends buffered Content-Length HTTP/1.1 inference requests.
                     let content_length = head
                         .split("\r\n")
                         .find_map(|line| {
@@ -507,6 +507,10 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
         sibling["request"]["labels"]["cascade_id"],
         resumed["request"]["labels"]["cascade_id"]
     );
+    assert_eq!(
+        sibling["request"]["sessionId"],
+        resumed["request"]["sessionId"]
+    );
     assert_dispatch_id(&sibling, "3");
     assert_eq!(
         sibling["request"]["labels"]["request_id"],
@@ -524,7 +528,7 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
             json!({"model":route,"input":"other family"}),
         )
         .await?;
-        let _ = with_real_time_limit(captured.recv())
+        let prior_wire = with_real_time_limit(captured.recv())
             .await?
             .context("other family inference")?;
         let prior_id = prior["id"].as_str().context("other family response id")?;
@@ -536,6 +540,15 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
         assert_eq!(labels["used_claude"], claude.to_string());
         assert_eq!(labels["used_claude_conservative"], claude.to_string());
         assert_eq!(labels["used_non_gemini_model"], "true");
+        // 同账号跨模型切换必须保持同一 cascade_id 与 sessionId（对齐 CLI 1.5.21）。
+        assert_eq!(
+            labels["cascade_id"],
+            prior_wire["request"]["labels"]["cascade_id"]
+        );
+        assert_eq!(
+            google["request"]["sessionId"],
+            prior_wire["request"]["sessionId"]
+        );
     }
     let tools =
         json!([{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}]);
@@ -579,6 +592,15 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
         tool_result["request"]["labels"]
             .get("last_execution_id")
             .is_none()
+    );
+    let last_content = tool_result["request"]["contents"]
+        .as_array()
+        .and_then(|contents| contents.last())
+        .context("tool continuation trailing content")?;
+    assert_eq!(last_content["role"], "model");
+    assert_eq!(
+        last_content["parts"][0]["functionResponse"]["response"],
+        json!({"output": "found"})
     );
 
     // A failed request has no response ID. Continue via the actual strict-prefix
@@ -702,6 +724,15 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
         .as_str()
         .context("mixed fallback trajectory")?;
     assert_mixed(&mixed_second, "0", "1", &format!("{fallback_trajectory}-0"));
+    // 跨账号 failover（不同 provider_id）必须隔离 cascade_id 与 sessionId，绝不向两个账号发送相同标识。
+    assert_ne!(
+        mixed_first["request"]["labels"]["cascade_id"],
+        mixed_second["request"]["labels"]["cascade_id"]
+    );
+    assert_ne!(
+        mixed_first["request"]["sessionId"],
+        mixed_second["request"]["sessionId"]
+    );
     let mixed_id = mixed["id"].as_str().context("mixed response id")?;
     lifecycle_response(
         &gateway,
@@ -713,6 +744,14 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
         .context("return to first provider")?;
     assert_eq!(mixed_return["model"], model);
     assert_mixed(&mixed_return, "2", "3", &format!("{trajectory}-1"));
+    assert_eq!(
+        mixed_return["request"]["labels"]["cascade_id"],
+        mixed_first["request"]["labels"]["cascade_id"]
+    );
+    assert_eq!(
+        mixed_return["request"]["sessionId"],
+        mixed_first["request"]["sessionId"]
+    );
     server.abort();
     Ok(())
 }

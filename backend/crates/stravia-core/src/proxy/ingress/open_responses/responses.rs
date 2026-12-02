@@ -83,7 +83,8 @@ pub async fn handler(
         .expect("registered ingress adapter");
     let request = match pair.decode_request(body) {
         Ok(request) => request,
-        Err(_) => {
+        Err(error) => {
+            tracing::debug!(error = %error, "rejected incompatible Open Responses request");
             return observation::reject(
                 observer,
                 "decode",
@@ -161,9 +162,6 @@ pub(crate) fn classify_standalone_compaction(
 }
 
 pub(super) fn has_unambiguous_bearer(headers: &HeaderMap) -> bool {
-    if headers.contains_key("x-api-key") || headers.contains_key("x-goog-api-key") {
-        return false;
-    }
     let mut values = headers.get_all(axum::http::header::AUTHORIZATION).iter();
     let Some(value) = values.next() else {
         return false;
@@ -177,7 +175,22 @@ pub(super) fn has_unambiguous_bearer(headers: &HeaderMap) -> bool {
     let mut parts = value.splitn(2, char::is_whitespace);
     let scheme = parts.next().unwrap_or_default();
     let token = parts.next().unwrap_or_default().trim();
-    scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()
+    if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
+        return false;
+    }
+    // 部分客户端（如 WorkBuddy / CodeBuddy）会同时携带 Authorization: Bearer 与
+    // X-API-Key；仅当附加凭据头的值全部与 Bearer token 完全一致时才视为无歧义。
+    for header_name in ["x-api-key", "x-goog-api-key"] {
+        for alt in headers.get_all(header_name) {
+            let Ok(alt) = alt.to_str() else {
+                return false;
+            };
+            if alt.trim() != token {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub(super) async fn authenticate(

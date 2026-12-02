@@ -125,16 +125,17 @@ async fn ensure_sqlite_foreign_keys(
 
 /// 已审查外键策略的 SQLite 迁移版本上界；新增迁移必须审查后推进该常量，
 /// 若涉及重建被外键引用的父表，须同时登记到 `SQLITE_FK_REBUILD_VERSIONS`。
-const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 68;
+const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 70;
 /// 需要关闭外键约束并在迁移前后做全库 `PRAGMA foreign_key_check` 审计的重构/重建迁移。
-const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40, 67];
+const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40, 69];
 
 fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> bool {
-    // 52/54/58 虽重建表，但目标表均无入站外键；65 仅升级 PostgreSQL 释放触发器（SQLite 为空操作）；
+    // 52/54/58/67 虽重建表，但目标表均无入站外键；65 仅升级 PostgreSQL 释放触发器（SQLite 为空操作）；
     // 66 仅给 api_keys 新增非外键列 allow_all_models、回填存量值并刷新布尔触发器；
-    // 67 重建被外键引用的 models 与 model_backends（且同步重建 target_attempt_observations），
+    // 68 仅刷新统计源视图、回填 api_key 统计检查点并新增独立模型分布窄桶表与触发器；
+    // 69 重建被外键引用的 models 与 model_backends（且同步重建 target_attempt_observations），
     // 已纳入 SQLITE_FK_REBUILD_VERSIONS 在迁移前后做全库 PRAGMA foreign_key_check 审计；
-    // 68 仅给观测表与统计桶/检查点追加非外键列并重建视图/触发器、回填检查点，不删除或重建父表；
+    // 70 仅给观测表与统计桶/检查点追加非外键列并重建视图/触发器、回填检查点，不删除或重建父表；
     // 其余已审查的非重建迁移不删除或重建父表，始终保持外键约束开启。
     // 新迁移须审查后推进 SQLITE_FK_POLICY_AUDITED_THROUGH；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if migration.version < 1
@@ -521,7 +522,7 @@ pub async fn run_sqlite_migrator(
         .fetch_one(pinned.connection())
         .await?;
         if !finalized {
-            // 0055 删除退役映射依赖 redaction_mapping_gc 外键级联，必须在关闭外键执行 0067 前保持外键开启完成 0055。
+            // 0055 删除退役映射依赖 redaction_mapping_gc 外键级联，必须在关闭外键执行 0069 前保持外键开启完成 0055。
             ensure_sqlite_foreign_keys(pinned.connection()).await?;
             crate::credential_mapping_upgrade::retire_sqlite(pinned.connection()).await?;
             runner
@@ -535,10 +536,10 @@ pub async fn run_sqlite_migrator(
         0,
         None,
     );
-    if requires_rebuild && runner.version_exists(67) && last_applied < 67 {
-        // 55..66 均不重建被引用表，保持外键开启直到 0067 重建前再关闭外键约束。
+    if requires_rebuild && runner.version_exists(69) && last_applied < 69 {
+        // 55..68 均不重建被引用表，保持外键开启直到 0069 重建前再关闭外键约束。
         runner
-            .run_direct(Some(66), pinned.connection(), false)
+            .run_direct(Some(68), pinned.connection(), false)
             .await?;
         sqlx::query("PRAGMA foreign_keys=OFF")
             .execute(pinned.connection())
@@ -1677,12 +1678,12 @@ mod tests {
                 .bind(bits & 1 != 0)
                 .execute(&pool).await.unwrap();
         }
-        // 49..=66 全部保持外键开启，增量升级不扫描无关历史表的既有孤儿，但新写入仍强制校验外键。
-        // 0067 重建被外键引用的父表，按策略须在迁移前后执行全库 PRAGMA foreign_key_check 审计。
+        // 49..=68 全部保持外键开启，增量升级不扫描无关历史表的既有孤儿，但新写入仍强制校验外键。
+        // 0069 重建被外键引用的父表，按策略须在迁移前后执行全库 PRAGMA foreign_key_check 审计。
         let non_rebuild_prefix = Migrator::with_migrations(
             SQLITE_MIGRATOR
                 .iter()
-                .filter(|migration| migration.version <= 66)
+                .filter(|migration| migration.version <= 68)
                 .cloned()
                 .collect(),
         );
@@ -4279,6 +4280,166 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn sqlite_0067_media_derivative_profiles_preserves_rows_and_keeps_fk_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = sqlite_file_pool_through(directory.path(), 66).await;
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let src_id = "a".repeat(64);
+        let deriv_a = "b".repeat(64);
+        let deriv_b = "c".repeat(64);
+        for id in [&src_id, &deriv_a, &deriv_b] {
+            sqlx::query(
+                "INSERT INTO artifacts (id, principal, mime_type, size, backend_key, state, expires_at, created_at) VALUES (?, 'api_key:p1', 'image/jpeg', 128, ?, 'ready', ?, ?)",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(now + 60_000)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO media_derivatives (principal, source_artifact_id, derivative_artifact_id, created_at) VALUES ('api_key:p1', ?, ?, ?)",
+        )
+        .bind(&src_id)
+        .bind(&deriv_a)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrate_sqlite(&pool, None).await.unwrap();
+
+        let fk_violations: Vec<(String, i64, String, i64)> =
+            sqlx::query_as("PRAGMA foreign_key_check")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(fk_violations.is_empty(), "FK violations: {fk_violations:?}");
+
+        let existing: (String, String) = sqlx::query_as(
+            "SELECT profile_key, derivative_artifact_id FROM media_derivatives WHERE principal = 'api_key:p1' AND source_artifact_id = ?",
+        )
+        .bind(&src_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(existing.0, "media-understanding:v1");
+        assert_eq!(existing.1, deriv_a);
+
+        // Multiple profile_keys for the same (principal, source_artifact_id) now coexist.
+        sqlx::query(
+            "INSERT INTO media_derivatives (principal, source_artifact_id, profile_key, derivative_artifact_id, created_at) VALUES ('api_key:p1', ?, 'proxy-img:v1:jpeg:e1568:q80', ?, ?)",
+        )
+        .bind(&src_id)
+        .bind(&deriv_b)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_derivatives WHERE principal = 'api_key:p1' AND source_artifact_id = ?",
+        )
+        .bind(&src_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 2);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn postgres_0067_media_derivative_profiles_when_configured() {
+        let Some(url) = std::env::var("DB_URL")
+            .ok()
+            .or_else(|| std::env::var("STRAVIA_TEST_POSTGRES_URL").ok())
+            .filter(|value| !value.trim().is_empty())
+        else {
+            return;
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "media_derivative_profiles",
+            66,
+            2,
+        )
+        .await
+        .unwrap();
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move {
+                let now = chrono::Utc::now().timestamp_millis();
+                let src_id = "a".repeat(64);
+                let deriv_a = "b".repeat(64);
+                let deriv_b = "c".repeat(64);
+                for id in [&src_id, &deriv_a, &deriv_b] {
+                    sqlx::query(
+                        "INSERT INTO artifacts (id, principal, mime_type, size, backend_key, state, expires_at, created_at) VALUES ($1, 'api_key:p1', 'image/jpeg', 128, $2, 'ready', $3, $4)",
+                    )
+                    .bind(id)
+                    .bind(id)
+                    .bind(now + 60_000)
+                    .bind(now)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                }
+                sqlx::query(
+                    "INSERT INTO media_derivatives (principal, source_artifact_id, derivative_artifact_id, created_at) VALUES ('api_key:p1', $1, $2, $3)",
+                )
+                .bind(&src_id)
+                .bind(&deriv_a)
+                .bind(now)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                migrate_postgres(&pool, None).await.unwrap();
+
+                let existing: (String, String) = sqlx::query_as(
+                    "SELECT profile_key, derivative_artifact_id FROM media_derivatives WHERE principal = 'api_key:p1' AND source_artifact_id = $1",
+                )
+                .bind(&src_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(existing.0, "media-understanding:v1");
+                assert_eq!(existing.1, deriv_a);
+
+                sqlx::query(
+                    "INSERT INTO media_derivatives (principal, source_artifact_id, profile_key, derivative_artifact_id, created_at) VALUES ('api_key:p1', $1, 'proxy-img:v1:jpeg:e1568:q80', $2, $3)",
+                )
+                .bind(&src_id)
+                .bind(&deriv_b)
+                .bind(now)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM media_derivatives WHERE principal = 'api_key:p1' AND source_artifact_id = $1",
+                )
+                .bind(&src_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(count, 2);
+            }
+        })
+        .await;
+        isolated.close().await.unwrap();
+        if let Err(error) = result {
+            if error.is_panic() {
+                std::panic::resume_unwind(error.into_panic());
+            }
+            panic!("0067 Postgres migration test panicked: {error}");
+        }
+    }
+
     #[test]
     fn sqlite_fk_policy_covers_all_embedded_migrations_and_rejects_unreviewed() {
         let latest = super::SQLITE_MIGRATOR
@@ -4321,22 +4482,241 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sqlite_worker_foundation_0067_constraints_stats_and_fk_integrity() {
-        let migration_67 = super::SQLITE_MIGRATOR
+    async fn sqlite_v67_to_v68_backfills_api_key_availability_and_model_breakdown() {
+        let pool = sqlite_pool_through(67).await;
+        let now = 1_770_000_000_000_i64;
+        let bucket = (now / 900_000) * 900_000;
+
+        sqlx::query(
+            "INSERT INTO interaction_observations
+             (id,principal,api_key_id,api_key_name,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+             VALUES ('ix-1','owner','key-1','Primary Key','ix-1','run-1','route-1','completed',?,?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO inference_run_observations
+             (id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,finished_at,last_event_sequence)
+             VALUES ('run-1','ix-1','responses','route-1','completed',0,?,?,?,0)",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(now + 100)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO model_turn_observations
+             (id,run_id,interaction_id,route_id,model_display_name,api_key_id,api_key_name,status,started_at,finished_at,last_event_sequence)
+             VALUES ('turn-1','run-1','ix-1','route-1','Route One','key-1','Primary Key','completed',?,?,0)",
+        )
+        .bind(now)
+        .bind(now + 100)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO target_attempt_observations
+             (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,error_source,started_at,finished_at,duration_ms,last_event_sequence)
+             VALUES ('att-fail','turn-1','run-1','ix-1','t1','prov-1','Prov 1','gpt-4o','openai_chat','failed','upstream',?,?,30,0),
+                    ('att-ok','turn-1','run-1','ix-1','t2','prov-2','Prov 2','openai/gpt-4o','openai_chat','completed',NULL,?,?,70,1)",
+        )
+        .bind(now)
+        .bind(now + 30)
+        .bind(now + 30)
+        .bind(now + 100)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // v67 时 api_key 桶无终态/恢复/上游尝试计数
+        let before: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT terminal_request_count, recovered_request_count, upstream_request_count, upstream_error_count
+             FROM stats_usage_buckets WHERE scope='api_key' AND identity='key-1' AND bucket_start=?",
+        )
+        .bind(bucket)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(before, (0, 0, 0, 0));
+
+        super::migrate_sqlite(&pool, None)
+            .await
+            .expect("upgrade v67 -> latest");
+
+        let after: (i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT request_count, terminal_request_count, recovered_request_count, upstream_request_count, upstream_error_count
+             FROM stats_usage_buckets WHERE scope='api_key' AND identity='key-1' AND bucket_start=?",
+        )
+        .bind(bucket)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(after, (1, 1, 1, 2, 1));
+
+        let upstream_count: i64 = sqlx::query_scalar(
+            "SELECT SUM(request_count) FROM stats_model_breakdown_buckets
+             WHERE filter_scope='provider' AND model_kind='upstream' AND bucket_start=?",
+        )
+        .bind(bucket)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(upstream_count, 2);
+
+        let api_key_routes: i64 = sqlx::query_scalar(
+            "SELECT SUM(request_count) FROM stats_model_breakdown_buckets
+             WHERE filter_scope='api_key' AND filter_id='key-1' AND model_kind='route' AND bucket_start=?",
+        )
+        .bind(bucket)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(api_key_routes, 1);
+
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn postgres_v67_to_v68_backfills_api_key_availability_and_model_breakdown_when_configured()
+     {
+        let Some(url) = std::env::var("DB_URL")
+            .ok()
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return;
+        };
+        let isolated =
+            crate::test_support::IsolatedPostgresSchema::connect_through(&url, "stats_0068", 67, 2)
+                .await
+                .unwrap();
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            async move {
+                let now = 1_770_000_000_000_i64;
+                let bucket = (now / 900_000) * 900_000;
+                sqlx::query(
+                    "INSERT INTO interaction_observations
+                     (id,principal,api_key_id,api_key_name,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+                     VALUES ('ix-1','owner','key-1','Primary Key','ix-1','run-1','route-1','completed',$1,$2)",
+                )
+                .bind(now)
+                .bind(now)
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO inference_run_observations
+                     (id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,finished_at,last_event_sequence)
+                     VALUES ('run-1','ix-1','responses','route-1','completed',FALSE,$1,$2,$3,0)",
+                )
+                .bind(now)
+                .bind(now)
+                .bind(now + 100)
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO model_turn_observations
+                     (id,run_id,interaction_id,route_id,model_display_name,api_key_id,api_key_name,status,started_at,finished_at,last_event_sequence)
+                     VALUES ('turn-1','run-1','ix-1','route-1','Route One','key-1','Primary Key','completed',$1,$2,0)",
+                )
+                .bind(now)
+                .bind(now + 100)
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO target_attempt_observations
+                     (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,error_source,started_at,finished_at,duration_ms,last_event_sequence)
+                     VALUES ('att-fail','turn-1','run-1','ix-1','t1','prov-1','Prov 1','gpt-4o','openai_chat','failed','upstream',$1,$2,30,0),
+                            ('att-ok','turn-1','run-1','ix-1','t2','prov-2','Prov 2','openai/gpt-4o','openai_chat','completed',NULL,$3,$4,70,1)",
+                )
+                .bind(now)
+                .bind(now + 30)
+                .bind(now + 30)
+                .bind(now + 100)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+                let before: (i64, i64, i64, i64) = sqlx::query_as(
+                    "SELECT COALESCE(SUM(terminal_request_count),0)::BIGINT,
+                            COALESCE(SUM(recovered_request_count),0)::BIGINT,
+                            COALESCE(SUM(upstream_request_count),0)::BIGINT,
+                            COALESCE(SUM(upstream_error_count),0)::BIGINT
+                     FROM stats_usage_buckets WHERE scope='api_key' AND identity='key-1'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(before, (0, 0, 0, 0));
+
+                migrate_postgres(&pool, None).await.unwrap();
+
+                let after: (i64, i64, i64, i64, i64) = sqlx::query_as(
+                    "SELECT COALESCE(SUM(terminal_request_count),0)::BIGINT,
+                            COALESCE(SUM(recovered_request_count),0)::BIGINT,
+                            COALESCE(SUM(recovery_known_request_count),0)::BIGINT,
+                            COALESCE(SUM(upstream_request_count),0)::BIGINT,
+                            COALESCE(SUM(upstream_error_count),0)::BIGINT
+                     FROM stats_usage_buckets WHERE scope='api_key' AND identity='key-1'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(after, (1, 1, 1, 2, 1));
+
+                let upstream_count: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(SUM(request_count), 0)::BIGINT
+                     FROM stats_model_breakdown_buckets
+                     WHERE filter_scope = 'provider' AND model_kind = 'upstream' AND bucket_start = $1",
+                )
+                .bind(bucket)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(upstream_count, 2);
+
+                let api_key_routes: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(SUM(request_count), 0)::BIGINT
+                     FROM stats_model_breakdown_buckets
+                     WHERE filter_scope = 'api_key' AND filter_id = 'key-1' AND model_kind = 'route' AND bucket_start = $1",
+                )
+                .bind(bucket)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(api_key_routes, 1);
+            }
+        })
+        .await;
+        isolated.close().await.unwrap();
+        if let Err(error) = result {
+            std::panic::resume_unwind(error.into_panic());
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_worker_foundation_0069_constraints_stats_and_fk_integrity() {
+        let migration_69 = super::SQLITE_MIGRATOR
             .iter()
-            .find(|m| m.version == 67)
-            .expect("0067 SQLite migration");
+            .find(|m| m.version == 69)
+            .expect("0069 SQLite migration");
         assert!(
-            !super::sqlite_migration_keeps_foreign_keys(migration_67),
-            "0067 rebuilds models/model_backends and must run under controlled FK rebuild audit"
+            !super::sqlite_migration_keeps_foreign_keys(migration_69),
+            "0069 rebuilds models/model_backends and must run under controlled FK rebuild audit"
         );
 
-        let dir = std::env::temp_dir().join(format!("stravia-0067-test-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("stravia-0069-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let pool = sqlite_file_pool_through(&dir, 66).await;
+        let pool = sqlite_file_pool_through(&dir, 68).await;
 
-        // Seed pre-0067 data across api_keys, providers, models, model_backends,
-        // observations, stats_usage_buckets, stats_usage_checkpoints, and api_key_spend.
+        // Seed pre-0069 data across api_keys, providers, models, model_backends,
+        // observations, stats_usage_buckets, stats_usage_checkpoints, stats_model_breakdown_buckets, and api_key_spend.
         sqlx::query("INSERT INTO api_keys(id, token, name) VALUES ('k1', 'sk-test-1', 'Key 1')")
             .execute(&pool)
             .await
@@ -4397,13 +4777,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(partial_workers, 0);
-        let applied_67: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 67 AND success = 1",
+        let applied_69: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 69 AND success = 1",
         )
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(applied_67, 0);
+        assert_eq!(applied_69, 0);
         sqlx::query("DROP TABLE audio_transcript_derivatives")
             .execute(&pool)
             .await
@@ -4449,7 +4829,7 @@ mod tests {
             .unwrap();
         assert_eq!(fk_enabled, 1);
 
-        // Pre-0067 bucket totals and api_key_spend remain intact without backfill drift.
+        // Pre-0069 bucket totals, model breakdown, and api_key_spend remain intact without backfill drift.
         let post_provider_ok: i64 = sqlx::query_scalar(
             "SELECT successful_attempt_count FROM stats_usage_buckets WHERE scope='provider' AND identity='p1' AND bucket_start=900000",
         )
@@ -4457,6 +4837,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(post_provider_ok, 1);
+        let post_pre_breakdown: i64 = sqlx::query_scalar(
+            "SELECT request_count FROM stats_model_breakdown_buckets WHERE filter_scope='provider' AND filter_id='p1' AND model_kind='upstream' AND provider_id='p1' AND model_key='gpt-4o' AND bucket_start=900000",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(post_pre_breakdown, 1);
         let pre_spend: i64 = sqlx::query_scalar(
             "SELECT spent_usd_unconverted_nanos FROM api_key_spend WHERE api_key_id='k1'",
         )
@@ -4613,7 +5000,7 @@ mod tests {
             "model_backends.worker_id ON DELETE RESTRICT must reject deleting referenced worker"
         );
 
-        // Verify target_attempt_observations mutex + worker stats + physical metrics + avg_output_tps denominator guard + api_key_spend.
+        // Verify target_attempt_observations mutex + worker stats + physical metrics + avg_output_tps denominator guard + api_key_spend + model breakdown.
         assert!(
             sqlx::query("INSERT INTO target_attempt_observations(id, model_turn_id, run_id, interaction_id, target_id, backend_kind, provider_id, provider_name, worker_id, worker_name, engine_id, upstream_model, protocol, status, started_at, last_event_sequence) VALUES ('att-bad', 'turn1', 'run1', 'int1', 't-w1', 'worker', 'p1', 'Provider One', 'w-remote', 'GPU Worker', 'kokoro', 'af_heart', 'worker_rpc', 'completed', 900000, 2)")
                 .execute(&pool)
@@ -4687,6 +5074,32 @@ mod tests {
             (1, 1, 2, 150, 4200, 1, 2500)
         );
 
+        // scope='api_key' keeps full request-level + upstream availability counts across provider & worker attempts.
+        let (k_term, k_up): (i64, i64) = sqlx::query_as(
+            "SELECT terminal_request_count, upstream_request_count FROM stats_usage_buckets WHERE scope='api_key' AND identity='k1' AND bucket_start=900000",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((k_term, k_up), (2, 2));
+
+        // stats_model_breakdown_buckets triggers survived target_attempt_observations rebuild and track worker attempts.
+        let (w_up_mb, w_rt_mb, k_up_w_mb): (i64, i64, i64) = (
+            sqlx::query_scalar("SELECT request_count FROM stats_model_breakdown_buckets WHERE filter_scope='worker' AND filter_id='w-remote' AND model_kind='upstream' AND provider_id='w-remote' AND model_key='af_heart' AND bucket_start=900000")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            sqlx::query_scalar("SELECT request_count FROM stats_model_breakdown_buckets WHERE filter_scope='worker' AND filter_id='w-remote' AND model_kind='route' AND provider_id='' AND model_key='tts-1' AND bucket_start=900000")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            sqlx::query_scalar("SELECT request_count FROM stats_model_breakdown_buckets WHERE filter_scope='api_key' AND filter_id='k1' AND model_kind='upstream' AND provider_id='w-remote' AND model_key='af_heart' AND bucket_start=900000")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+        );
+        assert_eq!((w_up_mb, w_rt_mb, k_up_w_mb), (1, 1, 1));
+
         // api_key_spend received att-w1 charge cleanly (5000 + 2500 = 7500).
         let post_spend: i64 = sqlx::query_scalar(
             "SELECT spent_usd_unconverted_nanos FROM api_key_spend WHERE api_key_id='k1'",
@@ -4700,7 +5113,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn postgres_worker_foundation_0067_when_configured() {
+    async fn postgres_worker_foundation_0069_when_configured() {
         let Some(url) = std::env::var("DB_URL")
             .ok()
             .or_else(|| std::env::var("DATABASE_URL").ok())
@@ -4710,7 +5123,7 @@ mod tests {
         let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
             &url,
             "worker_foundation",
-            66,
+            68,
             2,
         )
         .await
@@ -4768,13 +5181,13 @@ mod tests {
                 .await
                 .unwrap();
                 assert!(!partial_workers);
-                let applied_67: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 67 AND success)",
+                let applied_69: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 69 AND success)",
                 )
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-                assert!(!applied_67);
+                assert!(!applied_69);
                 sqlx::query("DROP TABLE audio_transcript_derivatives")
                     .execute(&pool)
                     .await
@@ -4958,6 +5371,30 @@ mod tests {
                 .unwrap();
                 assert_eq!((w_req, w_ok, w_img, w_char, w_aud, w_aud_known, w_bill), (1, 1, 2, 150, 4200, 1, 2500));
 
+                let (k_term, k_up): (i64, i64) = sqlx::query_as(
+                    "SELECT terminal_request_count, upstream_request_count FROM stats_usage_buckets WHERE scope='api_key' AND identity='k1' AND bucket_start=900000",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!((k_term, k_up), (2, 2));
+
+                let (w_up_mb, w_rt_mb, k_up_w_mb): (i64, i64, i64) = (
+                    sqlx::query_scalar("SELECT request_count FROM stats_model_breakdown_buckets WHERE filter_scope='worker' AND filter_id='w-remote' AND model_kind='upstream' AND provider_id='w-remote' AND model_key='af_heart' AND bucket_start=900000")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap(),
+                    sqlx::query_scalar("SELECT request_count FROM stats_model_breakdown_buckets WHERE filter_scope='worker' AND filter_id='w-remote' AND model_kind='route' AND provider_id='' AND model_key='tts-1' AND bucket_start=900000")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap(),
+                    sqlx::query_scalar("SELECT request_count FROM stats_model_breakdown_buckets WHERE filter_scope='api_key' AND filter_id='k1' AND model_kind='upstream' AND provider_id='w-remote' AND model_key='af_heart' AND bucket_start=900000")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap(),
+                );
+                assert_eq!((w_up_mb, w_rt_mb, k_up_w_mb), (1, 1, 1));
+
                 let post_spend: i64 = sqlx::query_scalar(
                     "SELECT spent_usd_unconverted_nanos FROM api_key_spend WHERE api_key_id='k1'",
                 )
@@ -4973,20 +5410,20 @@ mod tests {
             if error.is_panic() {
                 std::panic::resume_unwind(error.into_panic());
             }
-            panic!("0067 Postgres migration test panicked: {error}");
+            panic!("0069 Postgres migration test panicked: {error}");
         }
     }
 
     #[tokio::test]
-    #[ignore = "explicit large-DB benchmark for 0067 worker_foundation"]
-    async fn sqlite_worker_foundation_0067_large_db_benchmark() {
-        let rows: i64 = std::env::var("STRAVIA_0067_BENCH_ROWS")
+    #[ignore = "explicit large-DB benchmark for 0069 worker_foundation"]
+    async fn sqlite_worker_foundation_0069_large_db_benchmark() {
+        let rows: i64 = std::env::var("STRAVIA_0069_BENCH_ROWS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(250_000);
-        let dir = std::env::temp_dir().join(format!("stravia-0067-bench-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("stravia-0069-bench-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let pool = sqlite_file_pool_through(&dir, 66).await;
+        let pool = sqlite_file_pool_through(&dir, 68).await;
 
         sqlx::query("INSERT INTO api_keys(id, token, name) VALUES ('k1', 'sk-bench', 'Bench Key')")
             .execute(&pool)
@@ -5111,7 +5548,7 @@ mod tests {
         assert_eq!(post_spend, pre_spend);
 
         eprintln!(
-            "BENCH sqlite 0067 rows={rows} upgrade_ms={} rerun_ms={} pre_bytes={pre_bytes} post_bytes={post_bytes} delta_bytes={}",
+            "BENCH sqlite 0069 rows={rows} upgrade_ms={} rerun_ms={} pre_bytes={pre_bytes} post_bytes={post_bytes} delta_bytes={}",
             upgrade_elapsed.as_millis(),
             rerun_elapsed.as_millis(),
             post_bytes as i64 - pre_bytes as i64
@@ -5121,20 +5558,20 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "explicit large-DB benchmark for 0067 worker_foundation"]
-    async fn postgres_worker_foundation_0067_large_db_benchmark() {
+    #[ignore = "explicit large-DB benchmark for 0069 worker_foundation"]
+    async fn postgres_worker_foundation_0069_large_db_benchmark() {
         let Some(url) = std::env::var("DB_URL")
             .ok()
             .or_else(|| std::env::var("DATABASE_URL").ok())
         else {
             return;
         };
-        let rows: i64 = std::env::var("STRAVIA_0067_BENCH_ROWS")
+        let rows: i64 = std::env::var("STRAVIA_0069_BENCH_ROWS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(250_000);
         let isolated =
-            crate::test_support::IsolatedPostgresSchema::connect_through(&url, "bench_0067", 66, 2)
+            crate::test_support::IsolatedPostgresSchema::connect_through(&url, "bench_0069", 68, 2)
                 .await
                 .unwrap();
         let pool = isolated.pool.clone();
@@ -5178,7 +5615,7 @@ mod tests {
         .unwrap();
         if rows > 1000 {
             let bulk = rows - 1000;
-            sqlx::query("ALTER TABLE target_attempt_observations DISABLE TRIGGER stats_usage_attempt_change")
+            sqlx::query("ALTER TABLE target_attempt_observations DISABLE TRIGGER USER")
                 .execute(&pool)
                 .await
                 .unwrap();
@@ -5192,7 +5629,7 @@ mod tests {
             .await
             .unwrap();
             sqlx::query(
-                "ALTER TABLE target_attempt_observations ENABLE TRIGGER stats_usage_attempt_change",
+                "ALTER TABLE target_attempt_observations ENABLE TRIGGER USER",
             )
             .execute(&pool)
             .await
@@ -5252,7 +5689,7 @@ mod tests {
         assert_eq!(post_spend, pre_spend);
 
         eprintln!(
-            "BENCH postgres 0067 rows={rows} upgrade_ms={} rerun_ms={} pre_rel_bytes={pre_bytes} post_rel_bytes={post_bytes} delta_bytes={}",
+            "BENCH postgres 0069 rows={rows} upgrade_ms={} rerun_ms={} pre_rel_bytes={pre_bytes} post_rel_bytes={post_bytes} delta_bytes={}",
             upgrade_elapsed.as_millis(),
             rerun_elapsed.as_millis(),
             post_bytes - pre_bytes

@@ -173,6 +173,14 @@ pub(crate) fn ai_response_to_deltas(
                 deltas.push(AiStreamDelta::ThinkingSignature(signature.to_owned()));
             }
         } else if let Some(call) = item.function_call_ref() {
+            if let Some(namespace) =
+                stravia_protocol_codec::codec::namespace_tools::item_namespace(item)
+            {
+                deltas.push(AiStreamDelta::ToolCallNamespace {
+                    index: output_index,
+                    namespace: namespace.to_owned(),
+                });
+            }
             deltas.push(AiStreamDelta::ToolCallStart {
                 index: output_index,
                 id: call.id.to_string(),

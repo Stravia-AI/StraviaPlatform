@@ -26,6 +26,8 @@ env:
   XWIN_VERSION: "16"
   # Fallback cap for local disk sccache archives when no remote sccache backend is configured.
   SCCACHE_CACHE_SIZE: "5G"
+  # Match ci.yml so rustc `--color=always` produces identical sccache keys across CI & release.
+  CARGO_TERM_COLOR: always
   GITHUB_RELEASE_REPOSITORY: ${{ vars.RELEASE_GITHUB_REPOSITORY || 'Stravia-AI/StraviaPlatform' }}
   GITHUB_RELEASE_SERVER_URL: https://github.com
   GITHUB_RELEASE_API_URL: https://api.github.com
@@ -393,6 +395,22 @@ jobs:
             sccache-linux-x64-wasm-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
             sccache-linux-x64-wasm-
 
+      - name: Restore vendor plugins Cargo target cache
+        id: target-cache
+        if: steps.select.outputs.has_plugins == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+            target/wasm32-wasip2/release/deps
+            target/wasm32-wasip2/release/build
+            target/wasm32-wasip2/release/.fingerprint
+          key: cargo-target-v1-release-vendor-plugins-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+          restore-keys: |
+            cargo-target-v1-release-vendor-plugins-
+
       - name: Prepare patched crates
         if: steps.select.outputs.has_plugins == 'true'
         env:
@@ -494,6 +512,30 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Prune vendor plugins Cargo target cache
+        id: target-cache-prune
+        if: always() && steps.select.outputs.has_plugins == 'true'
+        env:
+          TARGET_CACHE_HIT: ${{ steps.target-cache.outputs.cache-hit }}
+        run: |
+          python3 .github/scripts/cargo_target_cache.py prune \
+            --profile-dir target/debug \
+            --profile-dir target/wasm32-wasip2/release
+
+      - name: Save vendor plugins Cargo target cache
+        if: always() && steps.select.outputs.has_plugins == 'true' && steps.target-cache-prune.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: |
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+            target/wasm32-wasip2/release/deps
+            target/wasm32-wasip2/release/build
+            target/wasm32-wasip2/release/.fingerprint
+          key: cargo-target-v1-release-vendor-plugins-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+
       - name: Show sccache stats
         id: sccache-stats
         if: always() && steps.select.outputs.has_plugins == 'true'
@@ -510,10 +552,11 @@ jobs:
           path: ~/.cache/sccache
           key: sccache-linux-x64-wasm-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}-plugins
 
-  # Combined Linux x64 build: compiles stravia-server (x64), stravia-desktop AppImage (x64),
-  # and stravia-server (arm64 cross) in one container to reuse stravia-core, sccache, and WebUI dist.
+  # Combined Linux x64 build: compiles stravia-server (x64) and stravia-desktop AppImage (x64)
+  # in one container to reuse stravia-core, target/release, sccache, and WebUI dist.
+  # Linux arm64 server runs in its own parallel job (`build-linux-arm64-server`) to shorten critical path.
   build-linux-x64:
-    name: Linux builds (x64 server + x64 desktop + arm64 server)
+    name: Linux builds (x64 server + x64 desktop)
     needs:
       - prepare
       - build-shared-assets
@@ -523,7 +566,7 @@ jobs:
       credentials:
         username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
         password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
-    timeout-minutes: 120
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -534,12 +577,11 @@ jobs:
           name: release-shared-assets
           path: .
 
-      - name: Bootstrap Linux x64 desktop + arm64 cross toolchain
+      - name: Bootstrap Linux x64 desktop toolchain
         id: bootstrap
         env:
           NEED_LINUX_DESKTOP: "1"
-          NEED_LINUX_ARM64: "1"
-          RUST_TARGETS: "x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu"
+          RUST_TARGETS: "x86_64-unknown-linux-gnu"
         run: bash .github/scripts/bootstrap_toolchain.sh
 
       - name: Cache Cargo registry and patched crates
@@ -582,6 +624,21 @@ jobs:
           restore-keys: |
             sccache-linux-x64-release-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
             sccache-linux-x64-release-
+
+      - name: Restore Linux x64 release Cargo target cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+            target/x86_64-unknown-linux-gnu/release/deps
+            target/x86_64-unknown-linux-gnu/release/build
+            target/x86_64-unknown-linux-gnu/release/.fingerprint
+          key: cargo-target-v1-release-linux-x64-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+          restore-keys: |
+            cargo-target-v1-release-linux-x64-
 
       - name: Validate updater signing credentials
         env:
@@ -644,22 +701,6 @@ jobs:
           cp "${bundles[0]}" "dist-desktop-x64/${asset}"
           cp "${bundles[0]}.sig" "dist-desktop-x64/${asset}.sig"
 
-      - name: Build & package Linux aarch64 server (cross)
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
-          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
-        run: |
-          set -euo pipefail
-          cargo build --locked -p stravia-server --release --target aarch64-unknown-linux-gnu
-          asset="stravia-server-v${VERSION}-linux-aarch64-gnu"
-          mkdir -p "package/${asset}" dist-server-arm64
-          install -m 0755 target/aarch64-unknown-linux-gnu/release/stravia-server "package/${asset}/stravia-server"
-          install -m 0644 LICENSE "package/${asset}/LICENSE"
-          tar -C package -czf "dist-server-arm64/${asset}.tar.gz" "${asset}"
-
       - name: Upload Linux x86_64 server asset
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
@@ -676,13 +717,29 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Upload Linux aarch64 server asset
-        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+      - name: Prune Linux x64 release Cargo target cache
+        id: target-cache-prune
+        if: always()
+        env:
+          TARGET_CACHE_HIT: ${{ steps.target-cache.outputs.cache-hit }}
+        run: |
+          python3 .github/scripts/cargo_target_cache.py prune \
+            --profile-dir target/release \
+            --profile-dir target/x86_64-unknown-linux-gnu/release
+
+      - name: Save Linux x64 release Cargo target cache
+        if: always() && steps.target-cache-prune.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
         with:
-          name: server-linux-aarch64-gnu
-          path: dist-server-arm64/*
-          if-no-files-found: error
-          retention-days: 7
+          path: |
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+            target/x86_64-unknown-linux-gnu/release/deps
+            target/x86_64-unknown-linux-gnu/release/build
+            target/x86_64-unknown-linux-gnu/release/.fingerprint
+          key: cargo-target-v1-release-linux-x64-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
 
       - name: Show sccache stats
         id: sccache-stats
@@ -699,6 +756,145 @@ jobs:
         with:
           path: ~/.cache/sccache
           key: sccache-linux-x64-release-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}
+
+  build-linux-arm64-server:
+    name: Linux server cross-build (aarch64)
+    needs:
+      - prepare
+      - build-shared-assets
+    runs-on: ubuntu-latest
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:x64
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download shared WebUI dist & bundled vendors
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: release-shared-assets
+          path: .
+
+      - name: Bootstrap Linux arm64 cross toolchain
+        id: bootstrap
+        env:
+          NEED_BUN: "0"
+          NEED_LINUX_ARM64: "1"
+          RUST_TARGETS: "aarch64-unknown-linux-gnu"
+        run: bash .github/scripts/bootstrap_toolchain.sh
+
+      - name: Cache Cargo registry and patched crates
+        id: cargo-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/patch
+            .task/checksum/prepare-crates
+          key: deps-cargo-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'patches/*+*.patch') }}
+          restore-keys: |
+            deps-cargo-v2-
+
+      - name: Restore Linux arm64 server sccache (rolling)
+        id: sccache-cache
+        if: steps.bootstrap.outputs.sccache_remote != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/sccache
+          key: sccache-linux-arm64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}-server
+          restore-keys: |
+            sccache-linux-arm64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
+            sccache-linux-arm64-
+
+      - name: Restore Linux arm64 server Cargo target cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+            target/aarch64-unknown-linux-gnu/release/deps
+            target/aarch64-unknown-linux-gnu/release/build
+            target/aarch64-unknown-linux-gnu/release/.fingerprint
+          key: cargo-target-v1-release-linux-arm64-server-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+          restore-keys: |
+            cargo-target-v1-release-linux-arm64-server-
+
+      - name: Prepare patched crates
+        env:
+          CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
+        run: bash .github/scripts/prepare_cargo_deps.sh
+
+      - name: Build & package Linux aarch64 server (cross)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: |
+          set -euo pipefail
+          cargo build --locked -p stravia-server --release --target aarch64-unknown-linux-gnu
+          asset="stravia-server-v${VERSION}-linux-aarch64-gnu"
+          mkdir -p "package/${asset}" dist-server-arm64
+          install -m 0755 target/aarch64-unknown-linux-gnu/release/stravia-server "package/${asset}/stravia-server"
+          install -m 0644 LICENSE "package/${asset}/LICENSE"
+          tar -C package -czf "dist-server-arm64/${asset}.tar.gz" "${asset}"
+
+      - name: Upload Linux aarch64 server asset
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: server-linux-aarch64-gnu
+          path: dist-server-arm64/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Prune Linux arm64 server Cargo target cache
+        id: target-cache-prune
+        if: always()
+        env:
+          TARGET_CACHE_HIT: ${{ steps.target-cache.outputs.cache-hit }}
+        run: |
+          python3 .github/scripts/cargo_target_cache.py prune \
+            --profile-dir target/release \
+            --profile-dir target/aarch64-unknown-linux-gnu/release
+
+      - name: Save Linux arm64 server Cargo target cache
+        if: always() && steps.target-cache-prune.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: |
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+            target/aarch64-unknown-linux-gnu/release/deps
+            target/aarch64-unknown-linux-gnu/release/build
+            target/aarch64-unknown-linux-gnu/release/.fingerprint
+          key: cargo-target-v1-release-linux-arm64-server-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+
+      - name: Show sccache stats
+        id: sccache-stats
+        if: always()
+        env:
+          CACHE_MATCHED_KEY: ${{ steps.sccache-cache.outputs.cache-matched-key }}
+          EXPECTED_KEY_PREFIX: sccache-linux-arm64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
+        run: bash .github/scripts/sccache_check_save.sh
+
+      - name: Save Linux arm64 server sccache (rolling, even on build failure)
+        if: always() && steps.sccache-stats.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ~/.cache/sccache
+          key: sccache-linux-arm64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}-server
 
   # Combined Windows MSVC cross-build per arch: compiles server + desktop NSIS in one container
   # sharing cargo-xwin SDK, target/<triple>/release/, sccache, and prebuilt WebUI dist.
@@ -787,6 +983,21 @@ jobs:
             sccache-${{ matrix.suffix }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
             sccache-${{ matrix.suffix }}-
 
+      - name: Restore Windows release Cargo target cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+            target/${{ matrix.target }}/release/deps
+            target/${{ matrix.target }}/release/build
+            target/${{ matrix.target }}/release/.fingerprint
+          key: cargo-target-v1-release-${{ matrix.suffix }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+          restore-keys: |
+            cargo-target-v1-release-${{ matrix.suffix }}-
+
       - name: Validate updater signing credentials
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -859,6 +1070,30 @@ jobs:
           path: dist-desktop/*
           if-no-files-found: error
           retention-days: 7
+
+      - name: Prune Windows release Cargo target cache
+        id: target-cache-prune
+        if: always()
+        env:
+          TARGET_CACHE_HIT: ${{ steps.target-cache.outputs.cache-hit }}
+        run: |
+          python3 .github/scripts/cargo_target_cache.py prune \
+            --profile-dir target/release \
+            --profile-dir "target/${{ matrix.target }}/release"
+
+      - name: Save Windows release Cargo target cache
+        if: always() && steps.target-cache-prune.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: |
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+            target/${{ matrix.target }}/release/deps
+            target/${{ matrix.target }}/release/build
+            target/${{ matrix.target }}/release/.fingerprint
+          key: cargo-target-v1-release-${{ matrix.suffix }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
 
       - name: Show sccache stats
         id: sccache-stats
@@ -948,6 +1183,21 @@ jobs:
           restore-keys: |
             sccache-linux-arm64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
             sccache-linux-arm64-
+
+      - name: Restore Linux arm64 desktop Cargo target cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+            target/aarch64-unknown-linux-gnu/release/deps
+            target/aarch64-unknown-linux-gnu/release/build
+            target/aarch64-unknown-linux-gnu/release/.fingerprint
+          key: cargo-target-v1-release-linux-arm64-desktop-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+          restore-keys: |
+            cargo-target-v1-release-linux-arm64-desktop-
 
       - name: Validate updater signing credentials
         env:
@@ -1105,6 +1355,30 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Prune Linux arm64 desktop Cargo target cache
+        id: target-cache-prune
+        if: always()
+        env:
+          TARGET_CACHE_HIT: ${{ steps.target-cache.outputs.cache-hit }}
+        run: |
+          python3 .github/scripts/cargo_target_cache.py prune \
+            --profile-dir target/release \
+            --profile-dir target/aarch64-unknown-linux-gnu/release
+
+      - name: Save Linux arm64 desktop Cargo target cache
+        if: always() && steps.target-cache-prune.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: |
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+            target/aarch64-unknown-linux-gnu/release/deps
+            target/aarch64-unknown-linux-gnu/release/build
+            target/aarch64-unknown-linux-gnu/release/.fingerprint
+          key: cargo-target-v1-release-linux-arm64-desktop-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+
       - name: Show sccache stats
         id: sccache-stats
         if: always()
@@ -1128,7 +1402,7 @@ jobs:
       - build-shared-assets
     runs-on: ubuntu-latest
     container:
-      image: git.stravia.cn/stravia/stravia-ci:x64
+      image: git.stravia.cn/stravia/stravia-ci:macos-cross
       credentials:
         username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
         password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
@@ -1155,7 +1429,17 @@ jobs:
           name: release-shared-assets
           path: .
 
+      - name: Check prebuilt osxcross toolchain
+        id: osxcross-check
+        run: |
+          if [[ -x /opt/osxcross/target/bin/oa64-clang && -x /opt/osxcross/target/bin/o64-clang ]]; then
+            echo "prebuilt=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prebuilt=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Restore osxcross toolchain cache (when not prebuilt in image)
+        if: steps.osxcross-check.outputs.prebuilt != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: /opt/osxcross/target
@@ -1198,6 +1482,21 @@ jobs:
             sccache-macos-${{ matrix.suffix }}-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
             sccache-macos-${{ matrix.suffix }}-
 
+      - name: Restore macOS Cargo target cache
+        id: target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+            target/${{ matrix.target }}/release/deps
+            target/${{ matrix.target }}/release/build
+            target/${{ matrix.target }}/release/.fingerprint
+          key: cargo-target-v1-macos-${{ matrix.suffix }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
+          restore-keys: |
+            cargo-target-v1-macos-${{ matrix.suffix }}-
+
       - name: Validate updater signing credentials
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -1232,6 +1531,30 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 7
+
+      - name: Prune macOS Cargo target cache
+        id: target-cache-prune
+        if: always()
+        env:
+          TARGET_CACHE_HIT: ${{ steps.target-cache.outputs.cache-hit }}
+        run: |
+          python3 .github/scripts/cargo_target_cache.py prune \
+            --profile-dir target/release \
+            --profile-dir "target/${{ matrix.target }}/release"
+
+      - name: Save macOS Cargo target cache
+        if: always() && steps.target-cache-prune.outputs.should_save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: |
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+            target/${{ matrix.target }}/release/deps
+            target/${{ matrix.target }}/release/build
+            target/${{ matrix.target }}/release/.fingerprint
+          key: cargo-target-v1-macos-${{ matrix.suffix }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
 
       - name: Show sccache stats
         id: sccache-stats
@@ -1304,11 +1627,12 @@ jobs:
     needs:
       - prepare
       - build-linux-x64
+      - build-linux-arm64-server
       - build-linux-arm64-desktop
       - build-windows
       - build-macos-cross
       - build-vendor-plugins
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build-linux-x64.result == 'success' && needs.build-linux-arm64-desktop.result == 'success' && needs.build-windows.result == 'success' && needs.build-vendor-plugins.result == 'success' && (needs.build-macos-cross.result == 'success' || needs.build-macos-cross.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build-linux-x64.result == 'success' && needs.build-linux-arm64-server.result == 'success' && needs.build-linux-arm64-desktop.result == 'success' && needs.build-windows.result == 'success' && needs.build-vendor-plugins.result == 'success' && (needs.build-macos-cross.result == 'success' || needs.build-macos-cross.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout manifest generator
@@ -1609,7 +1933,8 @@ jobs:
     needs:
       - prepare
       - build-linux-x64
-      - prepare-draft
+      - build-linux-arm64-server
+      - wait-ci
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1690,14 +2015,6 @@ jobs:
         run: |
           set -euo pipefail
           image_name="${IMAGE_NAME,,}"
-          tags=(--tag "${image_name}:${VERSION}")
-          if [[ "${PRERELEASE}" == "false" ]]; then
-            tags+=(
-              --tag "${image_name}:${MAJOR}.${MINOR}"
-              --tag "${image_name}:${MAJOR}"
-              --tag "${image_name}:latest"
-            )
-          fi
           docker buildx build \
             --file .github/docker/release.Dockerfile \
             --platform linux/amd64,linux/arm64 \
@@ -1708,8 +2025,17 @@ jobs:
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --label "org.opencontainers.image.version=${VERSION}" \
             --label "org.opencontainers.image.licenses=AGPL-3.0-only" \
-            "${tags[@]}" \
+            --tag "${image_name}:${VERSION}" \
             docker-context
+
+          if [[ "${PRERELEASE}" == "false" ]]; then
+            # Server-side multi-arch manifest aliases avoid BuildKit stalling on extra tag uploads.
+            docker buildx imagetools create \
+              --tag "${image_name}:${MAJOR}.${MINOR}" \
+              --tag "${image_name}:${MAJOR}" \
+              --tag "${image_name}:latest" \
+              "${image_name}:${VERSION}"
+          fi
 
   # Build the x86_64-linux NixOS server package in parallel with other platform builds
   # and push only its final runtime closure to Cachix (never build-time intermediate artifacts).
@@ -1728,6 +2054,32 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Compute exact Nix layer cache keys
+        id: nix-keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          paths_json="$(nix eval --json .#packages.x86_64-linux.stravia-server --apply 'pkg: {
+            bun2nix = pkg.bun2nix.outPath;
+            patch_crate = pkg.patchCrate.outPath;
+            bun_deps = pkg.bunDeps.outPath;
+            cargo_vendor = pkg.cargoDeps.outPath;
+            rust_deps = pkg.cargoArtifacts.outPath;
+          }')"
+          PATHS_JSON="${paths_json}" node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const data = JSON.parse(process.env.PATHS_JSON);
+            const lines = [];
+            for (const [k, storePath] of Object.entries(data)) {
+              const hash = path.basename(storePath).split("-")[0];
+              lines.push(`key_${k}=${hash}`);
+              lines.push(`path_${k}=${storePath}`);
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, lines.join("\n") + "\n");
+            console.log(lines.join("\n"));
+          '
+
       - name: Restore Nix bun2nix local cache
         id: nix-bun2nix-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -1740,32 +2092,32 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/nix-cache/patch-crate
-          key: nix-patch-crate-v1-${{ hashFiles('flake.lock', 'nix/patch-crate.nix') }}
+          key: nix-patch-crate-v2-${{ steps.nix-keys.outputs.key_patch_crate }}
 
       - name: Restore Nix bun-deps local cache
         id: nix-bun-deps-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/nix-cache/bun-deps
-          key: nix-bun-deps-v1-${{ hashFiles('flake.lock', 'nix/bun.nix', 'package.json', 'patches/**') }}
+          key: nix-bun-deps-v2-${{ steps.nix-keys.outputs.key_bun_deps }}
           restore-keys: |
-            nix-bun-deps-v1-
+            nix-bun-deps-v2-
 
       - name: Restore Nix cargo-vendor local cache
         id: nix-cargo-vendor-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/nix-cache/cargo-vendor
-          key: nix-cargo-vendor-v1-${{ hashFiles('flake.lock', 'Cargo.lock', 'nix/package.nix') }}
+          key: nix-cargo-vendor-v2-${{ steps.nix-keys.outputs.key_cargo_vendor }}
           restore-keys: |
-            nix-cargo-vendor-v1-
+            nix-cargo-vendor-v2-
 
       - name: Restore Nix rust-deps local cache
         id: nix-rust-deps-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/nix-cache/rust-deps
-          key: nix-rust-deps-v1-${{ hashFiles('flake.lock', 'Cargo.toml', 'backend/**/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', 'backend/crates/stravia-vendor-base/src/bin/stravia-build-vendors.rs') }}
+          key: nix-rust-deps-v2-${{ steps.nix-keys.outputs.key_rust_deps }}
 
       - name: Build Nix x86_64-linux stravia-server
         id: build
@@ -1840,26 +2192,29 @@ jobs:
           HIT_BUN_DEPS: ${{ steps.nix-bun-deps-cache.outputs.cache-hit }}
           HIT_CARGO_VENDOR: ${{ steps.nix-cargo-vendor-cache.outputs.cache-hit }}
           HIT_RUST_DEPS: ${{ steps.nix-rust-deps-cache.outputs.cache-hit }}
+          PATH_BUN2NIX: ${{ steps.nix-keys.outputs.path_bun2nix }}
+          PATH_PATCH_CRATE: ${{ steps.nix-keys.outputs.path_patch_crate }}
+          PATH_BUN_DEPS: ${{ steps.nix-keys.outputs.path_bun_deps }}
+          PATH_CARGO_VENDOR: ${{ steps.nix-keys.outputs.path_cargo_vendor }}
+          PATH_RUST_DEPS: ${{ steps.nix-keys.outputs.path_rust_deps }}
         run: |
           set -euo pipefail
           export_layer() {
             local hit="$1"
             local output_key="$2"
             local dir="$3"
-            local attr="$4"
+            local store_path="$4"
             if [[ "${hit}" == "true" ]]; then
               return 0
             fi
-            local store_path
-            store_path="$(nix eval --raw ".#packages.x86_64-linux.stravia-server.${attr}.outPath")"
             OUTPUT_KEY="${output_key}" bash .github/scripts/nix_local_cache.sh export "${dir}" "${store_path}"
           }
 
-          export_layer "${HIT_BUN2NIX}" save_bun2nix "${NIX_CACHE_ROOT}/bun2nix" bun2nix
-          export_layer "${HIT_PATCH_CRATE}" save_patch_crate "${NIX_CACHE_ROOT}/patch-crate" patchCrate
-          export_layer "${HIT_BUN_DEPS}" save_bun_deps "${NIX_CACHE_ROOT}/bun-deps" bunDeps
-          export_layer "${HIT_CARGO_VENDOR}" save_cargo_vendor "${NIX_CACHE_ROOT}/cargo-vendor" cargoDeps
-          export_layer "${HIT_RUST_DEPS}" save_rust_deps "${NIX_CACHE_ROOT}/rust-deps" cargoArtifacts
+          export_layer "${HIT_BUN2NIX}" save_bun2nix "${NIX_CACHE_ROOT}/bun2nix" "${PATH_BUN2NIX}"
+          export_layer "${HIT_PATCH_CRATE}" save_patch_crate "${NIX_CACHE_ROOT}/patch-crate" "${PATH_PATCH_CRATE}"
+          export_layer "${HIT_BUN_DEPS}" save_bun_deps "${NIX_CACHE_ROOT}/bun-deps" "${PATH_BUN_DEPS}"
+          export_layer "${HIT_CARGO_VENDOR}" save_cargo_vendor "${NIX_CACHE_ROOT}/cargo-vendor" "${PATH_CARGO_VENDOR}"
+          export_layer "${HIT_RUST_DEPS}" save_rust_deps "${NIX_CACHE_ROOT}/rust-deps" "${PATH_RUST_DEPS}"
 
       - name: Save Nix bun2nix local cache
         if: ${{ !cancelled() && steps.export-nix-caches.outputs.save_bun2nix == 'true' }}
@@ -1875,7 +2230,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/nix-cache/patch-crate
-          key: nix-patch-crate-v1-${{ hashFiles('flake.lock', 'nix/patch-crate.nix') }}
+          key: nix-patch-crate-v2-${{ steps.nix-keys.outputs.key_patch_crate }}
 
       - name: Save Nix bun-deps local cache
         if: ${{ !cancelled() && steps.export-nix-caches.outputs.save_bun_deps == 'true' }}
@@ -1883,7 +2238,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/nix-cache/bun-deps
-          key: nix-bun-deps-v1-${{ hashFiles('flake.lock', 'nix/bun.nix', 'package.json', 'patches/**') }}
+          key: nix-bun-deps-v2-${{ steps.nix-keys.outputs.key_bun_deps }}
 
       - name: Save Nix cargo-vendor local cache
         if: ${{ !cancelled() && steps.export-nix-caches.outputs.save_cargo_vendor == 'true' }}
@@ -1891,7 +2246,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/nix-cache/cargo-vendor
-          key: nix-cargo-vendor-v1-${{ hashFiles('flake.lock', 'Cargo.lock', 'nix/package.nix') }}
+          key: nix-cargo-vendor-v2-${{ steps.nix-keys.outputs.key_cargo_vendor }}
 
       - name: Save Nix rust-deps local cache
         if: ${{ !cancelled() && steps.export-nix-caches.outputs.save_rust_deps == 'true' }}
@@ -1899,13 +2254,14 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/nix-cache/rust-deps
-          key: nix-rust-deps-v1-${{ hashFiles('flake.lock', 'Cargo.toml', 'backend/**/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', 'backend/crates/stravia-vendor-base/src/bin/stravia-build-vendors.rs') }}
+          key: nix-rust-deps-v2-${{ steps.nix-keys.outputs.key_rust_deps }}
 
   publish-release:
     name: Publish release
     if: needs.prepare.outputs.publish == 'true'
     needs:
       - prepare
+      - prepare-draft
       - publish-image
       - publish-nix-cache
     runs-on: ubuntu-latest

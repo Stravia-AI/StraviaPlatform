@@ -1542,8 +1542,9 @@ impl StatsWindow {
     }
 }
 
-/// 用量统计的服务端筛选范围：`All` 读取全局桶；过滤值只读取对应的边际桶
-/// （`provider` / `api_key` / `worker` scope），因此请求级分类列在该口径下不可用。
+/// 用量统计的服务端筛选范围：`All` 读取全局桶；过滤值读取对应的边际桶
+/// （`provider` / `api_key` / `worker` scope）。`api_key` 具备完整请求级与上游统计，
+/// `provider` / `worker` 仅提供上游尝试级统计。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum StatsFilter {
     #[default]
@@ -1551,6 +1552,27 @@ pub enum StatsFilter {
     Providers(Vec<String>),
     ApiKeys(Vec<String>),
     Workers(Vec<String>),
+}
+
+/// 模型分布统计的聚合维度：`Route` 按网关路由模型聚合；`Upstream` 按底层调用模型聚合。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatsModelGroupBy {
+    #[default]
+    Route,
+    Upstream,
+}
+
+impl StatsModelGroupBy {
+    pub fn from_query_param(raw: Option<&str>) -> Result<Self, StatsQueryError> {
+        match raw {
+            None | Some("route") => Ok(Self::Route),
+            Some("upstream") => Ok(Self::Upstream),
+            Some(_) => Err(StatsQueryError(
+                "group_by must be one of 'route' or 'upstream'",
+            )),
+        }
+    }
 }
 
 impl StatsFilter {
@@ -1738,6 +1760,23 @@ pub struct StatsSeries {
     pub currency: DisplayCurrency,
 }
 
+/// 底层调用模型归并项下的原始供应商变体计数。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelStatsVariant {
+    pub provider_id: String,
+    pub provider: String,
+    pub upstream_model: String,
+    pub request_count: i64,
+}
+
+/// 存储层返回的底层模型原始聚合行，由服务层结合 Provider Catalog 与清单绑定做规范归并。
+#[derive(Debug, Clone, FromRow)]
+pub struct UpstreamModelBreakdownRow {
+    pub provider_id: String,
+    pub upstream_model: String,
+    pub request_count: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct ModelStats {
     pub model_id: Option<String>,
@@ -1767,6 +1806,14 @@ pub struct ModelStats {
     pub billing: DisplayMoney,
     #[sqlx(skip)]
     pub currency: DisplayCurrency,
+    /// 底层调用模型归并命中的规范模型 ID（仅 `group_by=upstream` 且命中目录时有值）。
+    #[sqlx(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_id: Option<String>,
+    /// 底层调用模型归并包含的原始变体明细（仅 `group_by=upstream` 时填充）。
+    #[sqlx(skip)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<ModelStatsVariant>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]

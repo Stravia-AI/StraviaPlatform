@@ -183,7 +183,9 @@ for (const routePath of ['/stats']) {
     expect(bothScaled.leftTicks).not.toEqual(tpsScaled.leftTicks)
   })
 
-  test(`${routePath} retains known metrics, genuine zero speed and unconnected gaps`, async ({ page }) => {
+  test(`${routePath} retains known metrics, genuine zero speed and smooth continuous curves without forged dots`, async ({
+    page,
+  }) => {
     await stubTraffic(page, { requests: 12, failed: 0, upstreamErrors: 0 })
     const start = new Date(2026, 8, 26, 12).getTime()
     await page.clock.setFixedTime(start + 9 * 3_600_000 + 5 * 60_000)
@@ -203,7 +205,7 @@ for (const routePath of ['/stats']) {
             latencyBucket(start, 4, 1000, null),
             latencyBucket(start, 5, 1200, null),
             latencyBucket(start, 6, 1400, 0),
-            // 第七小时没有请求，不能把第六与第八小时连起来。
+            // 第七小时没有请求：曲线保持平滑连续，但不能在空桶捏造实测圆点或悬浮值。
             latencyBucket(start, 8, 1800, 50_000),
             latencyBucket(start, 9, 2000, 0),
           ],
@@ -217,18 +219,25 @@ for (const routePath of ['/stats']) {
     await expect(section.getByText('—', { exact: true })).toBeVisible()
     await expect(section.getByText('0 tok/s', { exact: true })).toBeVisible()
     await waitForSettledLatencyCurves(chart)
-    const first = await curvePoints(chart.getByLabel('Time to first token', { exact: true }))
-    const speed = await curvePoints(chart.getByLabel('TPS', { exact: true }))
+    for (const metric of ['Time to first token', 'TPS']) {
+      const d = (await chart.getByLabel(metric, { exact: true }).getAttribute('d'))!
+      expect((d.match(/M/g) ?? []).length).toBe(1)
+      expect(d).toContain('C')
+    }
+    const first = await seriesDotPoints(chart, 'var(--chart-2)')
+    const speed = await seriesDotPoints(chart, 'var(--chart-1)')
+    expect(first).toHaveLength(7)
+    expect(speed).toHaveLength(7)
     const pitch = (first.at(-1)!.x - first[0].x) / 9
     const nearHour = (points: Array<{ x: number; y: number }>, hour: number) =>
       points.filter(({ x }) => Math.abs(x - first[0].x - pitch * hour) < pitch * 0.2)
     for (const hour of [1, 2, 7]) expect(nearHour(first, hour)).toHaveLength(0)
     for (const hour of [4, 5, 7]) expect(nearHour(speed, hour)).toHaveLength(0)
-    expect(nearHour(speed, 1).length).toBeGreaterThan(0)
-    expect(nearHour(first, 4).length).toBeGreaterThan(0)
+    expect(nearHour(speed, 1)).toHaveLength(1)
+    expect(nearHour(first, 4)).toHaveLength(1)
     const zero = nearHour(speed, 9)
-    expect(zero.length).toBeGreaterThan(0)
-    expect(Math.max(...speed.map(({ y }) => y)) - zero.at(-1)!.y).toBeLessThan(1)
+    expect(zero).toHaveLength(1)
+    expect(Math.max(...speed.map(({ y }) => y)) - zero[0].y).toBeLessThan(1)
     await chart.focus()
     await chart.press('Home')
     await chart.press('ArrowRight')
@@ -282,7 +291,10 @@ for (const routePath of ['/stats']) {
 
     const chart = page.getByLabel('Latency and speed chart', { exact: true })
     await expect(chart).toBeVisible()
-    for (const metric of ['Time to first token', 'TPS']) {
+    for (const [metric, fill] of [
+      ['Time to first token', 'var(--chart-2)'],
+      ['TPS', 'var(--chart-1)'],
+    ] as const) {
       const curve = chart.getByLabel(metric, { exact: true })
       await expect
         .poll(async () =>
@@ -300,11 +312,12 @@ for (const routePath of ['/stats']) {
           }),
         )
         .toBe(true)
-      const points = await curvePoints(curve)
-      const pitch = (points.at(-1)!.x - points[0].x) / 24
+      const dots = await seriesDotPoints(chart, fill)
+      expect(dots).toHaveLength(22)
+      const pitch = (dots.at(-1)!.x - dots[0].x) / 24
       expect(pitch).toBeGreaterThan(0)
       for (const missingHour of [7, 13, 14]) {
-        expect(points.some(({ x }) => Math.abs(x - points[0].x - pitch * missingHour) < pitch * 0.3)).toBe(false)
+        expect(dots.some(({ x }) => Math.abs(x - dots[0].x - pitch * missingHour) < pitch * 0.3)).toBe(false)
       }
     }
   })
@@ -857,6 +870,14 @@ async function curvePoints(curve: Locator): Promise<Array<{ x: number; y: number
       return { x: point.x, y: point.y }
     })
   })
+}
+
+async function seriesDotPoints(chart: Locator, fill: string): Promise<Array<{ x: number; y: number }>> {
+  return chart.evaluate((element, color) => {
+    return Array.from(element.querySelectorAll<SVGCircleElement>(`circle[fill="${color}"]`))
+      .map((circle) => ({ x: Number(circle.getAttribute('cx')), y: Number(circle.getAttribute('cy')) }))
+      .sort((a, b) => a.x - b.x)
+  }, fill)
 }
 
 async function waitForSettledLatencyCurves(chart: Locator) {

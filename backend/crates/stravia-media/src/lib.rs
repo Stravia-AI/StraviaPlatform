@@ -28,12 +28,13 @@ pub use offload::{
 pub use planner::hook as planning_hook;
 pub use platform::{model_is_image_capable, supports_image};
 pub use preprocessor::{
-    MAX_DERIVATIVE_BYTES, MAX_MEDIA_ARTIFACTS, MediaInputPreprocessor, MediaPreprocessError,
+    ImageNormalizeOptions, MAX_DERIVATIVE_BYTES, MAX_MEDIA_ARTIFACTS, MediaInputPreprocessor,
+    MediaPreprocessError, normalize_image_with_options_until,
 };
 pub use service::{
     DERIVATIVE_STAGING_RETENTION, MediaUnderstandingError, MediaUnderstandingService,
     safe_preprocess_error,
 };
-pub use store::MediaDerivativeStore;
+pub use store::{MEDIA_UNDERSTANDING_PROFILE_KEY, MediaDerivativeStore, ProfileDerivativeLookup};
 pub use types::{MediaKind, MediaReport, MediaUnderstandingInput, MediaUnderstandingResult};
 pub use validator::MediaReportValidator;

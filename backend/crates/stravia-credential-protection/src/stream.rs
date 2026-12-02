@@ -550,7 +550,9 @@ impl StreamRestorer {
                     self.flush_where(|key| key.unindexed(), &mut output);
                 }
             }
-            AiStreamDelta::ThinkingSignature(_) | AiStreamDelta::ProtectedThinkingStart { .. } => {
+            AiStreamDelta::ThinkingSignature(_)
+            | AiStreamDelta::ProtectedThinkingStart { .. }
+            | AiStreamDelta::ToolCallNamespace { .. } => {
                 self.flush_where(|key| key.unindexed(), &mut output)
             }
             AiStreamDelta::Done { .. }

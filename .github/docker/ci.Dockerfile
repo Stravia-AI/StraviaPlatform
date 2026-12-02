@@ -4,6 +4,8 @@
 # - `x64` (default): full Linux x86_64/aarch64 server, Linux x86_64 desktop,
 #   Windows x86_64/aarch64 MSVC (cargo-xwin + Wine + KVM), macOS cross-packaging
 #   (rcodesign + DMG tools), Wasm (wasm32-wasip2), and cargo-nextest.
+# - `macos-cross`: extends `x64` with prebuilt osxcross + MacOSX 15.5 SDK under
+#   `/opt/osxcross/target` so macOS cross jobs skip live SDK downloads & toolchain builds.
 # - `arm64-desktop`: shares the compiled toolchain base with arm64 multiarch
 #   GTK/WebKit2GTK sysroot for cross-compiling & bundling Linux aarch64 AppImages.
 # - `nix`: standalone Ubuntu 24.04 + Node.js 24 + single-user Nix + Cachix image
@@ -166,6 +168,38 @@ RUN set -eux; \
         --xwin-version "${XWIN_VERSION}" \
         --xwin-arch x86_64,aarch64; \
     fi
+
+# macOS cross-compilation image: extends `x64` with prebuilt osxcross + MacOSX 15.5 SDK
+# under `/opt/osxcross/target` so CI & release macOS jobs never rebuild cctools/libtapi/ld64.
+FROM x64 AS macos-cross
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG OSXCROSS_REV=899260caf42d609293b12b88e8260d78b702cbf6
+ARG MACOS_SDK_VERSION=15.5
+ARG MACOS_SDK_URL=https://github.com/joseluisq/macosx-sdks/releases/download/15.5/MacOSX15.5.sdk.tar.xz
+ARG MACOS_SDK_SHA256=c15cf0f3f17d714d1aa5a642da8e118db53d79429eb015771ba816aa7c6c1cbd
+
+ENV OSXCROSS_ROOT=/opt/osxcross \
+    PATH=/opt/osxcross/target/bin:/usr/local/cargo/bin:/usr/local/bun/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN set -eux; \
+    git clone https://github.com/tpoechtrager/osxcross.git "${OSXCROSS_ROOT}"; \
+    git -C "${OSXCROSS_ROOT}" checkout "${OSXCROSS_REV}"; \
+    sdk_tarball="${OSXCROSS_ROOT}/tarballs/MacOSX${MACOS_SDK_VERSION}.sdk.tar.xz"; \
+    curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "${MACOS_SDK_URL}" -o "${sdk_tarball}"; \
+    if [ -n "${MACOS_SDK_SHA256}" ]; then \
+      printf '%s  %s\n' "${MACOS_SDK_SHA256}" "${sdk_tarball}" | sha256sum -c -; \
+    fi; \
+    (cd "${OSXCROSS_ROOT}" && CC=clang CXX=clang++ UNATTENDED=1 OSX_VERSION_MIN=11.0 ./build.sh); \
+    sdk_dir="$(find "${OSXCROSS_ROOT}/target/SDK" -maxdepth 1 -mindepth 1 -type d -name 'MacOSX*.sdk' | head -n 1)"; \
+    arm_ar="$(find "${OSXCROSS_ROOT}/target/bin" -maxdepth 1 -name 'aarch64-apple-darwin[0-9]*-ar' | head -n 1)"; \
+    x64_ar="$(find "${OSXCROSS_ROOT}/target/bin" -maxdepth 1 -name 'x86_64-apple-darwin[0-9]*-ar' | head -n 1)"; \
+    [ -n "${sdk_dir}" ] && ln -sfn "${sdk_dir}" "${OSXCROSS_ROOT}/target/SDK/current"; \
+    [ -n "${arm_ar}" ] && ln -sfn "${arm_ar}" "${OSXCROSS_ROOT}/target/bin/aarch64-apple-darwin-ar"; \
+    [ -n "${x64_ar}" ] && ln -sfn "${x64_ar}" "${OSXCROSS_ROOT}/target/bin/x86_64-apple-darwin-ar"; \
+    find "${OSXCROSS_ROOT}" -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +; \
+    oa64-clang --version; \
+    o64-clang --version
 
 # Standalone Linux x64 Nix + Cachix image for Nix flake checks and x86_64-linux binary cache builds.
 # Keeps Nix isolated from `base`/`x64` while keeping Node.js 24 and zstd for Forgejo Actions steps.

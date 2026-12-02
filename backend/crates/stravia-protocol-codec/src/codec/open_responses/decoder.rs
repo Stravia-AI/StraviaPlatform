@@ -77,20 +77,32 @@ impl ResponsesDecoder {
                     });
                 }
                 Value::Array(items) => {
+                    let drop_empty_companion_pages = items
+                        .iter()
+                        .any(|item| !is_empty_companion_page_context(item));
                     let current_items = items
                         .iter()
-                        .filter(|item| !is_item_reference(item))
+                        .filter(|item| {
+                            !is_item_reference(item)
+                                && !(drop_empty_companion_pages
+                                    && is_empty_companion_page_context(item))
+                        })
                         .filter_map(|item| {
                             let id = item.get("id").and_then(Value::as_str)?;
                             decode_input_item(item).transpose().map(|decoded| {
                                 decoded.map(|mut message| {
-                                    set_input_graph_metadata(&mut message, item);
+                                    if !is_standalone_unpaired_tool_output(item) {
+                                        set_input_graph_metadata(&mut message, item);
+                                    }
                                     (id.to_owned(), message)
                                 })
                             })
                         })
                         .collect::<Result<HashMap<_, _>>>()?;
                     for item in &items {
+                        if drop_empty_companion_pages && is_empty_companion_page_context(item) {
+                            continue;
+                        }
                         let is_reference = is_item_reference(item);
                         let decoded = if is_reference {
                             if let Some(message) = item
@@ -106,7 +118,7 @@ impl ResponsesDecoder {
                             decode_input_item(item)?
                         };
                         if let Some(mut message) = decoded {
-                            if !is_reference {
+                            if !is_reference && !is_standalone_unpaired_tool_output(item) {
                                 set_input_graph_metadata(&mut message, item);
                             }
                             messages.push(message);
@@ -716,6 +728,11 @@ pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
                 .map(str::to_owned);
             Ok(Some(AiItem::reasoning(summary, content, signature)))
         }
+        "function_call_output" | "custom_tool_call_output"
+            if is_standalone_unpaired_tool_output(item) =>
+        {
+            Ok(Some(decode_standalone_tool_output(item, item_type)?))
+        }
         "function_call_output" => {
             let call_id = item
                 .get("call_id")
@@ -798,6 +815,159 @@ pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
         }
         other => anyhow::bail!("unsupported Open Responses input item type: {other}"),
     }
+}
+
+fn is_standalone_unpaired_tool_output(item: &Value) -> bool {
+    let Some(obj) = item.as_object() else {
+        return false;
+    };
+    if !matches!(
+        obj.get("type").and_then(Value::as_str),
+        Some("function_call_output" | "custom_tool_call_output")
+    ) {
+        return false;
+    }
+    let missing_call_id = match obj.get("call_id") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(call_id)) => call_id.trim().is_empty(),
+        Some(_) => false,
+    };
+    let has_name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| !name.trim().is_empty());
+    missing_call_id && has_name
+}
+
+/// Codex Desktop / ChatGPT Desktop unconditionally attaches empty Companion Page
+/// snapshots (`page_id: null`, `document_view: null`) on every turn even when no
+/// page is open. Drop those empty snapshots when other input items exist.
+fn is_empty_companion_page_context(item: &Value) -> bool {
+    if !is_standalone_unpaired_tool_output(item) {
+        return false;
+    }
+    let Some(name) = item.get("name").and_then(Value::as_str).map(str::trim) else {
+        return false;
+    };
+    let is_open_page = name == "codex_apps_open_page";
+    let is_selected_part = name.starts_with("codex_apps_selected_page_part_");
+    if !is_open_page && !is_selected_part {
+        return false;
+    }
+    let Some(output) = item.get("output") else {
+        return false;
+    };
+    let Value::String(raw) = output else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    if is_open_page {
+        return !map.is_empty() && map.values().all(Value::is_null);
+    }
+    let page_null = map.get("page_id").is_some_and(Value::is_null);
+    let doc_null = map.get("document_view").is_none_or(Value::is_null);
+    let selection_empty = map
+        .get("selection")
+        .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()));
+    page_null && doc_null && selection_empty
+}
+
+fn escape_xml_attr(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '"' => escaped.push_str("&quot;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn decode_standalone_tool_output(item: &Value, item_type: &str) -> Result<AiItem> {
+    let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("{item_type} missing 'name'"))?;
+    let namespace = item
+        .get("namespace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let output = item
+        .get("output")
+        .ok_or_else(|| anyhow::anyhow!("{item_type} missing 'output'"))?;
+
+    let open_tag = match namespace {
+        Some(ns) => format!(
+            "<external_tool_context namespace=\"{}\" name=\"{}\">",
+            escape_xml_attr(ns),
+            escape_xml_attr(name)
+        ),
+        None => format!("<external_tool_context name=\"{}\">", escape_xml_attr(name)),
+    };
+    let close_tag = "</external_tool_context>";
+
+    let content = match output {
+        Value::String(text) => {
+            MessageContent::Text(format!("{open_tag}\n{text}\n{close_tag}").into())
+        }
+        Value::Array(_) => {
+            match decode_message_item(
+                &serde_json::json!({
+                    "role": "user",
+                    "content": output
+                }),
+                true,
+            )? {
+                Some(decoded) => match decoded.content {
+                    MessageContent::Text(text) => {
+                        MessageContent::Text(format!("{open_tag}\n{text}\n{close_tag}").into())
+                    }
+                    MessageContent::Blocks(mut blocks) => {
+                        let mut wrapped = Vec::with_capacity(blocks.len() + 2);
+                        wrapped.push(ContentBlock::Text {
+                            text: open_tag.into(),
+                            cache_control: None,
+                        });
+                        wrapped.append(&mut blocks);
+                        wrapped.push(ContentBlock::Text {
+                            text: close_tag.to_owned().into(),
+                            cache_control: None,
+                        });
+                        MessageContent::Blocks(wrapped)
+                    }
+                },
+                None => MessageContent::Text(format!("{open_tag}\n{close_tag}").into()),
+            }
+        }
+        _ => anyhow::bail!("{item_type} 'output' must be a string or array"),
+    };
+
+    let mut message = AiItem {
+        role: Role::User,
+        content,
+        tool_calls: None,
+        tool_call_id: None,
+        meta: None,
+    };
+    message.set_graph_metadata(
+        None,
+        None,
+        AiItemProvenance::Client,
+        AiItemAudience::Provider,
+    );
+    Ok(message)
 }
 
 fn decode_message_item(item: &Value, allow_video: bool) -> Result<Option<AiItem>> {

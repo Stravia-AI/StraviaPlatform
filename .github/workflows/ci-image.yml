@@ -55,6 +55,33 @@ jobs:
             --push \
             .
 
+      - name: Build and push git.stravia.cn/stravia/stravia-ci:macos-cross
+        env:
+          IMAGE: git.stravia.cn/stravia/stravia-ci
+          SHORT_SHA: ${{ github.sha }}
+          MACOS_SDK_URL: ${{ vars.MACOS_SDK_URL || 'https://github.com/joseluisq/macosx-sdks/releases/download/15.5/MacOSX15.5.sdk.tar.xz' }}
+          MACOS_SDK_SHA256: ${{ vars.MACOS_SDK_SHA256 || 'c15cf0f3f17d714d1aa5a642da8e118db53d79429eb015771ba816aa7c6c1cbd' }}
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --file .github/docker/ci.Dockerfile \
+            --target macos-cross \
+            --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu/ \
+            --build-arg APT_MIRROR_PORTS=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ \
+            --build-arg NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
+            --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+            --build-arg "MACOS_SDK_URL=${MACOS_SDK_URL}" \
+            --build-arg "MACOS_SDK_SHA256=${MACOS_SDK_SHA256}" \
+            --cache-from=type=registry,ref=${IMAGE}:buildcache \
+            --cache-from=type=registry,ref=${IMAGE}:buildcache-macos-cross \
+            --cache-to=type=registry,ref=${IMAGE}:buildcache-macos-cross,mode=max \
+            --tag "${IMAGE}:macos-cross" \
+            --tag "${IMAGE}:macos-cross-${SHORT_SHA:0:12}" \
+            --provenance=false \
+            --sbom=false \
+            --push \
+            .
+
       - name: Build and push git.stravia.cn/stravia/stravia-ci:arm64-desktop
         env:
           IMAGE: git.stravia.cn/stravia/stravia-ci
@@ -89,7 +116,7 @@ jobs:
             --target nix \
             --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu/ \
             --build-arg NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
-            --build-arg "NIX_SUBSTITUTER_MIRROR=https://mirror.sjtu.edu.cn/nix-channels/store?priority=25 https://mirrors.ustc.edu.cn/nix-channels/store?priority=30" \
+            --build-arg "NIX_SUBSTITUTER_MIRROR=https://mirror.sjtu.edu.cn/nix-channels/store?priority=25" \
             --cache-from="type=registry,ref=${IMAGE}:buildcache-nix" \
             --cache-to="type=registry,ref=${IMAGE}:buildcache-nix,mode=max" \
             --tag "${IMAGE}:nix" \

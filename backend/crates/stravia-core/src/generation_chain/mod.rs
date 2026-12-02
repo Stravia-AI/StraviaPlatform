@@ -714,7 +714,8 @@ impl GenerationChain {
     async fn compaction_source_prefix(
         &self,
         principal: &Principal,
-        request: &AiRequest,
+        request: &Arc<AiRequest>,
+        only_complete_window: bool,
         workspace: &mut DiscoveryWorkspace,
     ) -> Result<Option<(usize, String)>, BeginError> {
         let canonical = canonical_client_history_request(request);
@@ -729,10 +730,15 @@ impl GenerationChain {
             return Ok(identity);
         }
         let leading_controls = request.items.len() - canonical.items.len();
-        let mut probe = Arc::new(request.clone());
+        let min_len = if only_complete_window {
+            canonical.items.len()
+        } else {
+            identity.as_ref().map_or(1, |(count, _)| count + 1)
+        };
+        let mut probe = Arc::clone(request);
         let strict = self
             .store
-            .discover_prefix(principal, &mut probe, true, workspace)
+            .discover_prefix_from(principal, &mut probe, min_len, true, workspace)
             .await
             .map_err(|_| BeginError::CompactionUnavailable)?
             .and_then(|prefix| {
@@ -754,11 +760,41 @@ impl GenerationChain {
         request: &AiRequest,
         discovery_workspace: Option<&mut GenerationDiscoveryWorkspace>,
     ) -> Result<Option<String>, BeginError> {
+        let request = Arc::new(request.clone());
+        self.compaction_source_inner(principal, &request, false, discovery_workspace)
+            .await
+    }
+
+    /// 紧随 `begin()` 未命中父节点后调用：严格前缀 `1..N-1` 已由 `begin()` 验证无命中，
+    /// 仅复核完整窗口 `N` 并复用 `Arc<AiRequest>` 与 `DiscoveryHashCache`，避免整段克隆与重算哈希。
+    pub(crate) async fn compaction_source_after_begin(
+        &self,
+        principal: &Principal,
+        request: &Arc<AiRequest>,
+        discovery_workspace: Option<&mut GenerationDiscoveryWorkspace>,
+    ) -> Result<Option<String>, BeginError> {
+        self.compaction_source_inner(principal, request, true, discovery_workspace)
+            .await
+    }
+
+    async fn compaction_source_inner(
+        &self,
+        principal: &Principal,
+        request: &Arc<AiRequest>,
+        only_complete_window: bool,
+        discovery_workspace: Option<&mut GenerationDiscoveryWorkspace>,
+    ) -> Result<Option<String>, BeginError> {
         self.pending_commits
             .wait_for_relevant(principal, request)
             .await;
-        let mut request = request.clone();
-        request.items.retain(|item| !item.is_compaction_trigger());
+        let has_trigger = request.items.iter().any(AiItem::is_compaction_trigger);
+        let request = if has_trigger {
+            let mut stripped = request.as_ref().clone();
+            stripped.items.retain(|item| !item.is_compaction_trigger());
+            Arc::new(stripped)
+        } else {
+            Arc::clone(request)
+        };
         let native = self.resolve_compaction(principal, &request).await?;
         let explicit = crate::router::parent_id_from_request(&request);
         let mut owned_workspace = DiscoveryWorkspace::new(principal, discovery_workspace.is_none());
@@ -766,8 +802,14 @@ impl GenerationChain {
             .map(|workspace| workspace.workspace())
             .unwrap_or(&mut owned_workspace);
         let source_prefix = self
-            .compaction_source_prefix(principal, &request, workspace)
+            .compaction_source_prefix(
+                principal,
+                &request,
+                only_complete_window && !has_trigger,
+                workspace,
+            )
             .await?;
+        let parent_from_prefix = explicit.is_none() && source_prefix.is_some();
         let parent = explicit
             .or_else(|| source_prefix.map(|(_, id)| id))
             .or_else(|| {
@@ -776,10 +818,12 @@ impl GenerationChain {
                     .and_then(|native| native.source_generation_id.clone())
             });
         if let Some(parent) = parent.as_deref() {
-            self.store
-                .source_parent(principal, parent, workspace)
-                .await
-                .map_err(|_| BeginError::PreviousResponseNotFound)?;
+            if !parent_from_prefix {
+                self.store
+                    .source_parent(principal, parent, workspace)
+                    .await
+                    .map_err(|_| BeginError::PreviousResponseNotFound)?;
+            }
             if let Some(source) = native
                 .as_ref()
                 .and_then(|native| native.source_generation_id.as_deref())
@@ -855,15 +899,11 @@ impl GenerationChain {
         workspace: &mut Option<GenerationDiscoveryWorkspace>,
         visit: impl FnMut(&str, &[Cow<'_, AiItem>], usize) + Send,
     ) -> anyhow::Result<bool> {
-        workspace
+        let workspace = workspace
             .get_or_insert_with(|| GenerationDiscoveryWorkspace::new(principal))
-            .workspace()
-            .visit_client_items(
-                self.store.turn_chain.as_ref(),
-                principal,
-                &TurnNodeId::new(node),
-                visit,
-            )
+            .workspace();
+        self.store
+            .visit_ancestor_client_items(principal, &TurnNodeId::new(node), workspace, visit)
             .await
     }
 
@@ -1130,7 +1170,7 @@ impl GenerationChain {
             crate::router::stamp_previous_response_id(Arc::make_mut(&mut request), parent_id);
         }
 
-        let discovery_hash_cache = workspace.take_hash_cache_for(&admission_input);
+        let discovery_hash_cache = workspace.clone_hash_cache_for(&admission_input);
 
         Ok(GenerationChainWrite {
             chain: self.clone(),
@@ -1204,9 +1244,11 @@ impl GenerationChain {
             .retain(|item| !item.is_compaction_trigger());
         let client_request = canonical_client_history_request(&source_request).into_owned();
         let leading_controls = source_request.items.len() - client_request.items.len();
+        let source_request_arc = Arc::new(source_request);
         let source_prefix = self
-            .compaction_source_prefix(&principal, &source_request, workspace)
+            .compaction_source_prefix(&principal, &source_request_arc, false, workspace)
             .await?;
+        let mut source_request = Arc::unwrap_or_clone(source_request_arc);
         let mut write = self.begin_ready(principal, request, workspace).await?;
         let Some((matched_items, source_id)) = source_prefix else {
             return Ok(write);

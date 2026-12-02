@@ -7,8 +7,8 @@ export interface StatsWindow {
 }
 
 /**
- * 总览与时间序列的维度筛选；三者互斥，因为长期汇总桶只按单一维度累计。
- * 筛选后请求级分类（终结、失败、自动恢复）与模型占比不可得，页面据此显示不可用状态。
+ * 总览、时间序列与模型分布的维度筛选；三者互斥，因为长期汇总桶只按单一维度累计。
+ * `api_key_ids` 具备完整请求级与上游尝试级指标；`provider_ids` / `worker_ids` 仅提供上游尝试级指标。
  */
 export type StatsFilter =
   { provider_ids: readonly string[] } | { api_key_ids: readonly string[] } | { worker_ids: readonly string[] }
@@ -81,6 +81,16 @@ export interface StatsSeries extends PhysicalMetricsTotals {
   actual_cost: MoneyAmount
 }
 
+/** 模型分布统计的聚合维度：`route` 按网关路由模型，`upstream` 按底层调用模型。 */
+export type StatsModelGroupBy = 'route' | 'upstream'
+
+export interface ModelStatsVariant {
+  provider_id: string
+  provider: string
+  upstream_model: string
+  request_count: number
+}
+
 export interface ModelStats extends PhysicalMetricsTotals {
   model_id: string | null
   deleted: boolean
@@ -93,6 +103,8 @@ export interface ModelStats extends PhysicalMetricsTotals {
   currency: DisplayCurrency
   cost: MoneyAmount
   billing: MoneyAmount
+  canonical_id?: string | null
+  variants?: ModelStatsVariant[]
 }
 
 export interface ProviderStats {

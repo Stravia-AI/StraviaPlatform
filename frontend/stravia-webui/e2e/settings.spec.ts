@@ -7,7 +7,7 @@ import type {
   MediaUnderstandingKindConfig,
   UpdateMediaUnderstandingConfig,
 } from '../src/lib/types'
-import { prepareApp } from './prepare-app'
+import { defaultImageCompressionSettings, prepareApp } from './prepare-app'
 
 const disabledAudio: MediaUnderstandingKindConfig = {
   enabled: false,
@@ -145,6 +145,127 @@ test('external signed downloads and S3 storage take effect only after their shee
   })
   await page.reload()
   await expect(external).toBeChecked()
+})
+
+test('inline image compression defaults to enabled, toggles immediately, and saves policy changes from its sheet', async ({
+  page,
+}) => {
+  let saved = {
+    client_base_url: 'https://client.example/prefix',
+    external_signed_downloads: false,
+    file_public_base_url: null as string | null,
+    upload_prompt_injection: false,
+    s3: null,
+    image_compression: { ...defaultImageCompressionSettings },
+  }
+  const writes: (typeof saved)[] = []
+  await page.route('**/api/v1/settings/artifact_settings', async (route) => {
+    if (route.request().method() === 'PUT') {
+      saved = JSON.parse(route.request().postDataJSON().value)
+      writes.push(saved)
+    }
+    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+  })
+
+  await page.goto('/settings?view=data')
+  const section = page.locator('#artifacts')
+  const toggle = page.locator('#artifact-image-compression')
+  const editPolicy = section.getByRole('button', { name: /^Edit.*Compression policy/ })
+
+  // Enabled by default with active policy summary.
+  await expect(toggle).toBeChecked()
+  await expect(section).toContainText('Tool images and older turns above budget')
+  await expect(section).toContainText('1568 px · Q80 · 24 → 16 MiB')
+
+  // Disabling saves immediately and hides the nested policy row while keeping thresholds intact.
+  await toggle.click()
+  await expect(toggle).not.toBeChecked()
+  await expect.poll(() => writes.length).toBe(1)
+  expect(saved.image_compression).toEqual({ ...defaultImageCompressionSettings, enabled: false })
+  await expect(editPolicy).toHaveCount(0)
+
+  // Re-enabling restores the nested policy row immediately.
+  await toggle.click()
+  await expect(toggle).toBeChecked()
+  await expect.poll(() => writes.length).toBe(2)
+  expect(saved.image_compression.enabled).toBe(true)
+  await expect(editPolicy).toBeVisible()
+
+  // Open the compression sheet and inspect initial defaults.
+  await editPolicy.click()
+  const sheet = page.getByRole('dialog', { name: 'Inline image compression' })
+  await expect(sheet).toBeVisible()
+  await expect(sheet.locator('#artifact-image-compression-tool-results')).toBeChecked()
+  await expect(sheet.locator('#artifact-image-compression-budget-watermark')).toBeChecked()
+  await expect(sheet.locator('#artifact-image-compression-max-edge')).toHaveValue('1568')
+  await expect(sheet.locator('#artifact-image-compression-jpeg-quality')).toHaveValue('80')
+  await expect(sheet.locator('#artifact-image-compression-min-source')).toHaveValue('256')
+  await expect(sheet.locator('#artifact-image-compression-trigger-budget')).toHaveValue('24')
+  await expect(sheet.locator('#artifact-image-compression-target-budget')).toHaveValue('16')
+  await expect(sheet.locator('#artifact-image-compression-keep-recent-turns')).toHaveValue('2')
+
+  const saveButton = sheet.getByRole('button', { name: 'Save file settings', exact: true })
+
+  // Target budget exceeding trigger budget blocks submission locally with an inline error.
+  await sheet.locator('#artifact-image-compression-target-budget').fill('30')
+  await expect(sheet.locator('#artifact-image-compression-target-budget-error')).toBeVisible()
+  await expect(saveButton).toBeDisabled()
+  expect(writes).toHaveLength(2)
+
+  // Edit strategies and thresholds and persist via PUT.
+  await sheet.locator('#artifact-image-compression-tool-results').click()
+  await sheet.locator('#artifact-image-compression-max-edge').fill('1280')
+  await sheet.locator('#artifact-image-compression-jpeg-quality').fill('75')
+  await sheet.locator('#artifact-image-compression-min-source').fill('512')
+  await sheet.locator('#artifact-image-compression-trigger-budget').fill('32')
+  await sheet.locator('#artifact-image-compression-target-budget').fill('20')
+  await sheet.locator('#artifact-image-compression-keep-recent-turns').fill('3')
+  await expect(saveButton).toBeEnabled()
+  await saveButton.click()
+  await expect(sheet).toHaveCount(0)
+  await expect.poll(() => writes.length).toBe(3)
+  expect(saved.image_compression).toEqual({
+    enabled: true,
+    tool_results_static: false,
+    budget_watermark: true,
+    min_source_bytes: 512 * 1024,
+    max_edge: 1280,
+    jpeg_quality: 75,
+    trigger_total_bytes: 32 * 1024 * 1024,
+    target_total_bytes: 20 * 1024 * 1024,
+    keep_recent_turns: 3,
+  })
+  await expect(section).toContainText('Older turns above budget only')
+  await expect(section).toContainText('1280 px · Q75 · 32 → 20 MiB')
+
+  // Persisted values survive reload.
+  await page.reload()
+  await expect(toggle).toBeChecked()
+  await expect(section).toContainText('Older turns above budget only')
+  await expect(section).toContainText('1280 px · Q75 · 32 → 20 MiB')
+
+  // Narrow viewport (320px) stays overflow-free for both the section and open sheet.
+  await page.setViewportSize({ width: 320, height: 900 })
+  await expect(toggle).toBeVisible()
+  await expect(editPolicy).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+
+  await editPolicy.click()
+  await expect(sheet).toBeVisible()
+  await expect(sheet.locator('#artifact-image-compression-max-edge')).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+
+  // Turning off budget compaction hides the budget fields and updates the summary after save.
+  await sheet.locator('#artifact-image-compression-budget-watermark').click()
+  await expect(sheet.locator('#artifact-image-compression-trigger-budget')).toHaveCount(0)
+  await sheet.locator('#artifact-image-compression-tool-results').click()
+  await saveButton.click()
+  await expect(sheet).toHaveCount(0)
+  await expect.poll(() => writes.length).toBe(4)
+  expect(saved.image_compression.budget_watermark).toBe(false)
+  expect(saved.image_compression.tool_results_static).toBe(true)
+  await expect(section).toContainText('Tool result images only')
+  await expect(section).toContainText('1280 px · Q75')
 })
 
 for (const locale of ['en-US', 'zh-CN']) {

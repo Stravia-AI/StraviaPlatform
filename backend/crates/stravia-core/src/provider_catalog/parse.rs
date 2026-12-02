@@ -49,6 +49,7 @@ pub(super) fn parse_snapshot(
     let providers = parse_providers(&providers_raw)?;
     let canonical_models = parse_canonical_models(canonical_models_body)?;
     let canonical_summaries = canonical_summaries(&canonical_models);
+    let canonical_index = Arc::new(CanonicalModelIndex::build(&canonical_models));
     Ok(CatalogSnapshot {
         version: version.clone(),
         providers_version: version,
@@ -56,6 +57,7 @@ pub(super) fn parse_snapshot(
         providers_raw,
         canonical_models,
         canonical_summaries,
+        canonical_index,
     })
 }
 

@@ -4,20 +4,22 @@ import { Axis, Chart, Circle, Path, Svg, Tooltip, type ChartState } from 'layerc
 import { chartMotion } from '#lib/chart-motion.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
 import { formatNumber, formatTime } from '#lib/format.js'
-import type { LatencyChartPoint } from '#lib/stats-chart.js'
+import { monotoneCubicPath, type ChartXYPoint, type LatencyChartPoint } from '#lib/stats-chart.js'
 
 type LatencyChartContext = ChartState<LatencyChartPoint>
 
 let { data, formatBucket = formatTime }: { data: LatencyChartPoint[]; formatBucket?: (value: Date) => string } =
   $props()
 
-// 窗口、筛选或悬停区间切换时折线与圆点一起缓动；layerchart 只在创建时读取该配置。
+// 窗口、筛选或悬停区间切换时圆点随数据缓动；曲线路径关闭补间避免三次贝塞尔变形扭曲。
 const motion = chartMotion()
 
 let context = $state<LatencyChartContext>()
 let keyboardIndex = $state(0)
 const selectedPoint = $derived(data[Math.min(keyboardIndex, data.length - 1)])
 const descriptionId = $props.id()
+const firstTokenSingle = $derived(data.filter((point) => point.firstToken != null).length === 1)
+const outputTpsSingle = $derived(data.filter((point) => point.outputTps != null).length === 1)
 const limits = $derived.by(() => {
   let firstToken = 0
   let outputTps = 0
@@ -28,22 +30,19 @@ const limits = $derived.by(() => {
   return { firstToken: firstToken > 0 ? firstToken * 1.1 : 1, outputTps: outputTps > 0 ? outputTps * 1.1 : 1 }
 })
 
-// Path 直接使用各指标的真实 scale；缺值重新起笔，不能跨空桶连接。
+// 仅收集有实测值的点并用单调三次曲线连续绘制，空桶不断线；单点返回空串由圆点呈现。
 function linePath(chart: LatencyChartContext, metric: 'firstToken' | 'outputTps'): string {
   const scale = metric === 'firstToken' ? chart.yScale : chart.y1Scale
   if (!scale) return ''
-  let path = ''
-  let connected = false
+  const coords: ChartXYPoint[] = []
   for (const point of data) {
     const value = point[metric]
-    if (value == null) {
-      connected = false
-      continue
-    }
-    path += `${connected ? 'L' : 'M'}${chart.xScale(point.bucket)},${scale(value)}`
-    connected = true
+    if (value == null) continue
+    const x = Number(chart.xScale(point.bucket))
+    const y = Number(scale(value))
+    if (Number.isFinite(x) && Number.isFinite(y)) coords.push({ x, y })
   }
-  return path
+  return monotoneCubicPath(coords)
 }
 
 function showBucket(index: number) {
@@ -139,7 +138,7 @@ function metricValue(value: number | null, unit: string): string {
           fill="none"
           stroke="var(--chart-2)"
           strokeWidth={2}
-          {motion} />
+          motion="none" />
         <Path
           pathData={linePath(chart, 'outputTps')}
           aria-label={m.stats_tps()}
@@ -147,14 +146,14 @@ function metricValue(value: number | null, unit: string): string {
           stroke="var(--chart-1)"
           strokeWidth={2}
           stroke-dasharray="6 4"
-          {motion} />
-        <!-- 圆点按序号对位，才能随折线一起移动；按时间作 key 会在切换区间时整批消失再出现。 -->
+          motion="none" />
+        <!-- 圆点仅落在有实测数据的桶上，按序号对位以便平滑跟随数据切换。 -->
         {#each data as point, index (index)}
           {#if point.firstToken != null}
             <Circle
               cx={Number(chart.xScale(point.bucket))}
               cy={Number(chart.yScale(point.firstToken))}
-              r={2}
+              r={firstTokenSingle ? 3 : 2}
               fill="var(--chart-2)"
               aria-hidden="true"
               {motion} />
@@ -163,7 +162,7 @@ function metricValue(value: number | null, unit: string): string {
             <Circle
               cx={Number(chart.xScale(point.bucket))}
               cy={Number(chart.y1Scale(point.outputTps))}
-              r={2}
+              r={outputTpsSingle ? 3 : 2}
               fill="var(--chart-1)"
               aria-hidden="true"
               {motion} />

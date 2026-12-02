@@ -104,6 +104,7 @@ impl<'a> OutputLifecycle<'a> {
             precommit: PrecommitBuffer::default(),
             emitted_delta: false,
             pending_failure: None,
+            namespace_restorer: None,
         }
         .run(prepared)
         .await
@@ -200,6 +201,8 @@ struct Operation<'a, 'b> {
     emitted_delta: bool,
     precommit: PrecommitBuffer,
     pending_failure: Option<AttemptFailure>,
+    namespace_restorer:
+        Option<stravia_protocol_codec::codec::namespace_tools::NamespaceStreamRestorer>,
 }
 
 impl Operation<'_, '_> {
@@ -349,16 +352,38 @@ impl Operation<'_, '_> {
                 .model
                 .clone_from(&prepared.dispatch_model);
         }
-        crate::media::ingest::materialize_request(
+        context.inline_media = crate::media::ingest::materialize_request_for_vendor(
             gateway,
             principal,
             &mut request,
             prepared.route.egress,
+            execution_handle.protocol(),
+            operation_cancellation,
         )
         .await
         .map_err(|error| {
             AttemptFailure::terminal("attachment_delivery_failed", error.to_string())
         })?;
+        self.namespace_restorer = if prepared.route.egress.is_some_and(|egress| {
+            egress.protocol != stravia_runtime_contract::protocol::ids::Protocol::OpenResponses
+        }) && stravia_protocol_codec::codec::namespace_tools::NamespaceToolProjection::needs_flattening(
+            &request,
+        ) {
+            match stravia_protocol_codec::codec::namespace_tools::NamespaceToolProjection::flatten_request(
+                Arc::make_mut(&mut request),
+            ) {
+                Ok(Some(projection)) => Some(projection.into_stream_restorer()),
+                Ok(None) => None,
+                Err(error) => {
+                    return Err(AttemptFailure::terminal(
+                        error.error_code(),
+                        error.to_string(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let vendor_request = if prepared.compact {
             VendorRequest::Compact(request)
         } else {
@@ -481,7 +506,20 @@ impl Operation<'_, '_> {
         }
 
         match (compact, result) {
-            (false, OperationOutput::Infer(response)) => {
+            (false, OperationOutput::Infer(mut response)) => {
+                if let Some(mut restorer) = self.namespace_restorer.take() {
+                    let trailing = restorer.finish();
+                    for delta in trailing {
+                        self.deliver_delta(
+                            delta,
+                            publication.clone(),
+                            prepared.preserve_upstream_error,
+                            &prepared.upstream_state,
+                        )
+                        .await?;
+                    }
+                    restorer.projection().restore_response(&mut response);
+                }
                 if !self.emitted_delta {
                     // Synthetic deltas are observable and may become persisted history before the
                     // terminal response is consumed. Externalize output media first so neither path
@@ -539,11 +577,6 @@ impl Operation<'_, '_> {
         preserve_upstream_error: bool,
         upstream_state: &AtomicU8,
     ) -> Result<(), AttemptFailure> {
-        let gateway = self.lifecycle.gateway;
-        let principal = self.lifecycle.principal;
-        let parent_cancellation = self.lifecycle.parent_cancellation;
-        let operation_cancellation = self.lifecycle.operation_cancellation;
-        let deadline = self.lifecycle.deadline;
         vendor_event.publication.ensure_current().map_err(|_| {
             AttemptFailure::terminal("cancelled", "Vendor result can no longer be published")
         })?;
@@ -552,57 +585,20 @@ impl Operation<'_, '_> {
             RuntimeEvent::UpstreamStarted => {
                 // 插件事件可能先于 Host RPM 准入；只有宿主实际发送才能标记开始。
             }
-            RuntimeEvent::Delta(mut delta) => {
-                let _local_work = UpstreamLocalWork::begin(upstream_state, deadline.clone());
-                if matches!(&delta, AiStreamDelta::ItemDone { .. }) {
-                    let normalization = tokio::select! {
-                        biased;
-                        _ = parent_cancellation.cancelled() => {
-                            operation_cancellation.cancel();
-                            return Err(AttemptFailure::terminal(
-                                interruption_error(deadline).code,
-                                interruption_error(deadline).message,
-                            ));
-                        }
-                        () = deadline.wait() => {
-                            operation_cancellation.cancel();
-                            return Err(AttemptFailure::terminal(
-                                "deadline_exceeded",
-                                "Model Turn deadline exceeded",
-                            ));
-                        }
-                        result = crate::media::ingest::normalize_stream_delta(
-                            gateway,
-                            principal,
-                            &mut delta,
-                            operation_cancellation,
-                        ) => result,
-                    };
-                    normalization.map_err(|error| {
-                        AttemptFailure::terminal("output_media_ingest_failed", error.to_string())
-                    })?;
-                }
-                self.emitted_delta = true;
-                self.lifecycle.streamed = true;
-                if matches!(&delta, AiStreamDelta::Usage(_)) {
-                    // 尚未提交输出的失败也保留上游已报告用量，不提前确认累计中的快照。
-                    self.attempt.observe_delta(&delta);
-                }
-                if !self.lifecycle.committed {
-                    if matches!(
-                        delta,
-                        AiStreamDelta::StreamError { .. } | AiStreamDelta::UnexpectedEof
-                    ) {
-                        self.pending_failure =
-                            Some(stream_delta_failure(&delta, preserve_upstream_error));
-                        return Ok(());
-                    }
-                    let commits = self.precommit.push(delta, publication)?;
-                    if commits {
-                        self.commit(Vec::new(), true).await?;
+            RuntimeEvent::Delta(delta) => {
+                if let Some(restorer) = self.namespace_restorer.as_mut() {
+                    for restored in restorer.push(delta) {
+                        self.deliver_delta(
+                            restored,
+                            publication.clone(),
+                            preserve_upstream_error,
+                            upstream_state,
+                        )
+                        .await?;
                     }
                 } else {
-                    self.send_delta(delta, &publication).await?;
+                    self.deliver_delta(delta, publication, preserve_upstream_error, upstream_state)
+                        .await?;
                 }
             }
             RuntimeEvent::Completed | RuntimeEvent::Compacted => {
@@ -619,6 +615,71 @@ impl Operation<'_, '_> {
                     classify_vendor_kind(kind, upstream_status, Some(message))
                 });
             }
+        }
+        Ok(())
+    }
+
+    async fn deliver_delta(
+        &mut self,
+        mut delta: AiStreamDelta,
+        publication: VendorPublicationFence,
+        preserve_upstream_error: bool,
+        upstream_state: &AtomicU8,
+    ) -> Result<(), AttemptFailure> {
+        let gateway = self.lifecycle.gateway;
+        let principal = self.lifecycle.principal;
+        let parent_cancellation = self.lifecycle.parent_cancellation;
+        let operation_cancellation = self.lifecycle.operation_cancellation;
+        let deadline = self.lifecycle.deadline;
+        let _local_work = UpstreamLocalWork::begin(upstream_state, deadline.clone());
+        if matches!(&delta, AiStreamDelta::ItemDone { .. }) {
+            let normalization = tokio::select! {
+                biased;
+                _ = parent_cancellation.cancelled() => {
+                    operation_cancellation.cancel();
+                    return Err(AttemptFailure::terminal(
+                        interruption_error(deadline).code,
+                        interruption_error(deadline).message,
+                    ));
+                }
+                () = deadline.wait() => {
+                    operation_cancellation.cancel();
+                    return Err(AttemptFailure::terminal(
+                        "deadline_exceeded",
+                        "Model Turn deadline exceeded",
+                    ));
+                }
+                result = crate::media::ingest::normalize_stream_delta(
+                    gateway,
+                    principal,
+                    &mut delta,
+                    operation_cancellation,
+                ) => result,
+            };
+            normalization.map_err(|error| {
+                AttemptFailure::terminal("output_media_ingest_failed", error.to_string())
+            })?;
+        }
+        self.emitted_delta = true;
+        self.lifecycle.streamed = true;
+        if matches!(&delta, AiStreamDelta::Usage(_)) {
+            // 尚未提交输出的失败也保留上游已报告用量，不提前确认累计中的快照。
+            self.attempt.observe_delta(&delta);
+        }
+        if !self.lifecycle.committed {
+            if matches!(
+                delta,
+                AiStreamDelta::StreamError { .. } | AiStreamDelta::UnexpectedEof
+            ) {
+                self.pending_failure = Some(stream_delta_failure(&delta, preserve_upstream_error));
+                return Ok(());
+            }
+            let commits = self.precommit.push(delta, publication)?;
+            if commits {
+                self.commit(Vec::new(), true).await?;
+            }
+        } else {
+            self.send_delta(delta, &publication).await?;
         }
         Ok(())
     }

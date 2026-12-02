@@ -85,6 +85,7 @@ fn precommit_payload_bytes(delta: &AiStreamDelta) -> usize {
             .saturating_add(obfuscation.as_ref().map_or(0, String::capacity)),
         D::Unknown { raw } => raw.capacity(),
         D::ProtectedThinkingStart { .. } | D::Usage(_) => 0,
+        D::ToolCallNamespace { namespace, .. } => namespace.capacity(),
         D::ItemDone { item, .. } => item_payload_bytes(item),
         // These variants always commit, and are never subject to this budget.
         D::ToolCallStart { .. }

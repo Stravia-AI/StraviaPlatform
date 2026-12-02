@@ -55,29 +55,29 @@ fn filtered_scope(filter: &StatsFilter) -> Option<&'static str> {
 }
 
 /// Provider / Worker 口径的“请求数”是带上游结论的 Target 尝试数；请求级分类列不按 Provider / Worker 记账。
-/// API key 口径沿用该表自己的请求数；上游与请求级分类列不归属于 API key。
+/// API key 口径沿用自身请求数，同时提供完整请求级终态/自动恢复与上游尝试指标。
 fn filtered_columns(filter: &StatsFilter, request_alias: &str) -> Option<(String, &'static str)> {
-    let (request_expr, upstream_columns) = match filter {
+    let columns = match filter {
         StatsFilter::All => return None,
-        StatsFilter::Providers(_) | StatsFilter::Workers(_) => (
-            "COALESCE(SUM(upstream_request_count), 0)",
-            "COALESCE(SUM(upstream_request_count), 0) AS upstream_request_count,
-       COALESCE(SUM(upstream_error_count), 0) AS upstream_error_count",
-        ),
-        StatsFilter::ApiKeys(_) => (
-            "COALESCE(SUM(request_count), 0)",
-            "0 AS upstream_request_count,
-       0 AS upstream_error_count",
-        ),
-    };
-    let columns = format!(
-        "{request_expr} AS {request_alias},
+        StatsFilter::Providers(_) | StatsFilter::Workers(_) => format!(
+            "COALESCE(SUM(upstream_request_count), 0) AS {request_alias},
        0 AS terminal_request_count,
        0 AS failed_request_count,
        0 AS recovered_request_count,
        0 AS recovery_known_request_count,
-       {upstream_columns}"
-    );
+       COALESCE(SUM(upstream_request_count), 0) AS upstream_request_count,
+       COALESCE(SUM(upstream_error_count), 0) AS upstream_error_count"
+        ),
+        StatsFilter::ApiKeys(_) => format!(
+            "COALESCE(SUM(request_count), 0) AS {request_alias},
+       COALESCE(SUM(terminal_request_count), 0) AS terminal_request_count,
+       COALESCE(SUM(failed_request_count), 0) AS failed_request_count,
+       COALESCE(SUM(recovered_request_count), 0) AS recovered_request_count,
+       COALESCE(SUM(recovery_known_request_count), 0) AS recovery_known_request_count,
+       COALESCE(SUM(upstream_request_count), 0) AS upstream_request_count,
+       COALESCE(SUM(upstream_error_count), 0) AS upstream_error_count"
+        ),
+    };
     Some((columns, filtered_scope(filter).expect("filtered scope")))
 }
 
@@ -272,8 +272,55 @@ impl UsageStatsStore for SqliteUsageStatsStore {
         Ok(query.fetch_all(&self.pool).await?)
     }
 
-    async fn stats_by_model(&self, window: StatsWindow) -> anyhow::Result<Vec<ModelStats>> {
+    async fn stats_by_model(
+        &self,
+        window: StatsWindow,
+        filter: StatsFilter,
+    ) -> anyhow::Result<Vec<ModelStats>> {
         window.validate()?;
+        filter.validate()?;
+        if let Some(scope) = filtered_scope(&filter) {
+            let identities = filter_identities_json(&filter)?.expect("filtered scope has ids");
+            return Ok(sqlx::query_as::<_, ModelStats>(sqlx::AssertSqlSafe(format!(
+                "SELECT NULLIF(b.model_key, '') AS model_id,
+       MAX(b.label) AS model,
+       NOT EXISTS (SELECT 1 FROM models live WHERE live.id = b.model_key) AS deleted,
+       COALESCE(SUM(b.request_count), 0) AS request_count,
+       NULL AS total_input_tokens,
+       NULL AS total_output_tokens,
+       NULL AS total_reasoning_tokens,
+       NULL AS avg_duration_ms,
+       0 AS image_count,
+       0 AS input_characters,
+       0 AS audio_duration_ms,
+       0 AS audio_duration_known_count,
+       0 AS cost_custom_nanos,
+       0 AS cost_usd_unconverted_nanos,
+       0 AS cost_known_count,
+       0 AS cost_unknown_count,
+       0 AS payg_cost_custom_nanos,
+       0 AS payg_cost_usd_unconverted_nanos,
+       0 AS payg_cost_known_count,
+       0 AS payg_cost_unknown_count,
+       0 AS billing_custom_nanos,
+       0 AS billing_usd_unconverted_nanos,
+       0 AS billing_charged_count,
+       0 AS billing_unknown_count
+FROM stats_model_breakdown_buckets b
+WHERE b.filter_scope = '{scope}'
+  AND b.filter_id IN (SELECT value FROM json_each(?3))
+  AND b.model_kind = 'route'
+  AND b.bucket_start >= COALESCE(?1, -9223372036854775808)
+  AND b.bucket_start < COALESCE(?2, 9223372036854775807)
+GROUP BY b.model_key
+ORDER BY request_count DESC, b.model_key"
+            )))
+            .bind(window.start_at)
+            .bind(window.end_at)
+            .bind(identities)
+            .fetch_all(&self.pool)
+            .await?);
+        }
         Ok(sqlx::query_as::<_, ModelStats>(sqlx::AssertSqlSafe(format!(
             "SELECT entity_id AS model_id, MAX(label) AS model, NOT EXISTS (SELECT 1 FROM models live WHERE live.id = b.entity_id) AS deleted, COALESCE(SUM(request_count), 0) AS request_count,
        CASE WHEN SUM(input_tokens_known) > 0 THEN SUM(input_tokens_sum) END AS total_input_tokens,
@@ -287,6 +334,58 @@ impl UsageStatsStore for SqliteUsageStatsStore {
         .bind(window.end_at)
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    async fn stats_upstream_models(
+        &self,
+        window: StatsWindow,
+        filter: StatsFilter,
+    ) -> anyhow::Result<Vec<crate::db::models::UpstreamModelBreakdownRow>> {
+        window.validate()?;
+        filter.validate()?;
+        if let Some(scope) = filtered_scope(&filter) {
+            let identities = filter_identities_json(&filter)?.expect("filtered scope has ids");
+            return Ok(
+                sqlx::query_as::<_, crate::db::models::UpstreamModelBreakdownRow>(
+                    sqlx::AssertSqlSafe(format!(
+                        "SELECT provider_id,
+       model_key AS upstream_model,
+       COALESCE(SUM(request_count), 0) AS request_count
+FROM stats_model_breakdown_buckets
+WHERE filter_scope = '{scope}'
+  AND filter_id IN (SELECT value FROM json_each(?3))
+  AND model_kind = 'upstream'
+  AND bucket_start >= COALESCE(?1, -9223372036854775808)
+  AND bucket_start < COALESCE(?2, 9223372036854775807)
+GROUP BY provider_id, model_key
+ORDER BY request_count DESC, provider_id, model_key"
+                    )),
+                )
+                .bind(window.start_at)
+                .bind(window.end_at)
+                .bind(identities)
+                .fetch_all(&self.pool)
+                .await?,
+            );
+        }
+        Ok(
+            sqlx::query_as::<_, crate::db::models::UpstreamModelBreakdownRow>(
+                "SELECT provider_id,
+       model_key AS upstream_model,
+       COALESCE(SUM(request_count), 0) AS request_count
+FROM stats_model_breakdown_buckets
+WHERE filter_scope IN ('provider', 'worker')
+  AND model_kind = 'upstream'
+  AND bucket_start >= COALESCE(?1, -9223372036854775808)
+  AND bucket_start < COALESCE(?2, 9223372036854775807)
+GROUP BY provider_id, model_key
+ORDER BY request_count DESC, provider_id, model_key",
+            )
+            .bind(window.start_at)
+            .bind(window.end_at)
+            .fetch_all(&self.pool)
+            .await?,
+        )
     }
 
     async fn stats_by_provider(&self, window: StatsWindow) -> anyhow::Result<Vec<ProviderStats>> {
@@ -1620,7 +1719,7 @@ mod tests {
         // Display buckets begin at the absolute selected start, independent of browser timezone.
         assert_eq!(day[0].bucket_start, window(3).start_at.unwrap());
 
-        let models = store.stats_by_model(window(3)).await?;
+        let models = store.stats_by_model(window(3), StatsFilter::All).await?;
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].total_input_tokens, Some(7));
         assert_eq!(models[0].total_output_tokens, Some(50));
@@ -1669,7 +1768,7 @@ mod tests {
             vec![(Some("old-provider"), "Old Provider", 1, 0, None)]
         );
         let old_model = store
-            .stats_by_model(StatsWindow::default())
+            .stats_by_model(StatsWindow::default(), StatsFilter::All)
             .await?
             .into_iter()
             .find(|model| model.model == "unknown-cache")
@@ -1785,7 +1884,7 @@ mod tests {
                 expected
             );
             assert_eq!(
-                store.stats_by_model(window(3)).await?[0].total_input_tokens,
+                store.stats_by_model(window(3), StatsFilter::All).await?[0].total_input_tokens,
                 expected
             );
             assert_eq!(
@@ -1842,7 +1941,7 @@ mod tests {
         // 无子 attempt 时修订 Turn 身份、标签及时间桶，不能被 guard 漏掉。
         sqlx::query("UPDATE model_turn_observations SET route_id='revision-model-b',model_display_name='Revised model',api_key_id=NULL,api_key_name='',started_at=1800000,finished_at=NULL WHERE id='revision-a'")
             .execute(pool).await?;
-        let models = store.stats_by_model(selected).await?;
+        let models = store.stats_by_model(selected, StatsFilter::All).await?;
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].model_id.as_deref(), Some("revision-model-b"));
         assert_eq!(models[0].model, "Revised model");
@@ -1851,10 +1950,13 @@ mod tests {
         assert_eq!(keys[0].api_key_name, "Unknown API Key");
         assert!(
             store
-                .stats_by_model(StatsWindow {
-                    start_at: Some(900_000),
-                    end_at: Some(1_800_000),
-                })
+                .stats_by_model(
+                    StatsWindow {
+                        start_at: Some(900_000),
+                        end_at: Some(1_800_000),
+                    },
+                    StatsFilter::All,
+                )
                 .await?
                 .is_empty()
         );
@@ -1971,7 +2073,7 @@ mod tests {
         .await?;
         sqlx::query("UPDATE target_attempt_observations SET model_turn_id='revision-b',output_tokens=9 WHERE id='revision-attempt'")
             .execute(pool).await?;
-        let models = store.stats_by_model(selected).await?;
+        let models = store.stats_by_model(selected, StatsFilter::All).await?;
         let moved = models
             .iter()
             .find(|model| model.model_id.as_deref() == Some("revision-model-c"))
@@ -2067,7 +2169,7 @@ mod tests {
                 .sum::<i64>(),
             50
         );
-        let models = store.stats_by_model(selected).await?;
+        let models = store.stats_by_model(selected, StatsFilter::All).await?;
         assert_eq!(models.len(), 2);
         assert!(
             models
@@ -2094,7 +2196,13 @@ mod tests {
         assert_eq!(retained.total_input_tokens, Some(14));
         assert_eq!(retained.total_output_tokens, Some(50));
         assert_eq!(retained.avg_output_tps, Some(5.0));
-        assert_eq!(store.stats_by_model(selected).await?.len(), 2);
+        assert_eq!(
+            store
+                .stats_by_model(selected, StatsFilter::All)
+                .await?
+                .len(),
+            2
+        );
         assert_eq!(store.stats_by_api_key(selected).await?.len(), 2);
         // Legacy/internal turns can legitimately have no API key attribution.
         insert_turn(
@@ -2102,7 +2210,7 @@ mod tests {
             "durable-unknown-key",
             start + BASE_BUCKET_MS,
             "Same name",
-            "temporary-key",
+            "",
         )
         .await?;
         sqlx::query("UPDATE model_turn_observations SET api_key_id=NULL,api_key_name='' WHERE id='durable-unknown-key'")
@@ -2261,12 +2369,12 @@ mod tests {
             .stats_overview(window(1), StatsFilter::ApiKeys(vec!["key-a".to_owned()]))
             .await?;
         assert_eq!(api_key_a.total_requests, 2);
-        assert_eq!(api_key_a.upstream_request_count, 0);
-        assert_eq!(api_key_a.upstream_error_count, 0);
-        assert_eq!(api_key_a.terminal_request_count, 0);
+        assert_eq!(api_key_a.upstream_request_count, 2);
+        assert_eq!(api_key_a.upstream_error_count, 1);
+        assert_eq!(api_key_a.terminal_request_count, 2);
         assert_eq!(api_key_a.failed_request_count, 0);
         assert_eq!(api_key_a.recovered_request_count, 0);
-        assert_eq!(api_key_a.recovery_known_request_count, 0);
+        assert_eq!(api_key_a.recovery_known_request_count, 2);
         assert_eq!(api_key_a.total_input_tokens, Some(6));
         assert_eq!(api_key_a.total_output_tokens, Some(3));
 
@@ -2344,7 +2452,7 @@ mod tests {
                 .iter()
                 .map(|bucket| bucket.upstream_request_count)
                 .sum::<i64>(),
-            0
+            2
         );
         assert_eq!(
             api_key_series
@@ -2545,6 +2653,172 @@ mod tests {
         assert_eq!(worker_series.len(), 1);
         assert_eq!(worker_series[0].input_characters, 1200);
         assert_eq!(worker_series[0].audio_duration_ms, 6000);
+
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn model_breakdown_and_api_key_availability_survive_detail_cleanup() -> anyhow::Result<()>
+    {
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
+        let now = chrono::Utc::now().timestamp_millis() - 10_000;
+        let bucket = (now / 900_000) * 900_000;
+        let selected = StatsWindow {
+            start_at: Some(bucket),
+            end_at: Some(bucket + 900_000),
+        };
+
+        // key-a: 1次首次成功（route-chat -> openai/gpt-4o），1次重试自动恢复（route-code -> p1 失败 + p2 成功）
+        insert_turn(&pool, "run-ok", now, "route-chat", "key-a").await?;
+        sqlx::query(
+            "INSERT INTO target_attempt_observations
+             (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,finished_at,duration_ms,last_event_sequence)
+             VALUES ('att-ok','run-ok','run-ok','run-ok','t1','prov-1','OpenAI','gpt-4o','openai_chat','completed',?,?,100,0)",
+        )
+        .bind(now)
+        .bind(now + 100)
+        .execute(&pool)
+        .await?;
+
+        insert_turn(&pool, "run-rec", now, "route-code", "key-a").await?;
+        sqlx::query("UPDATE inference_run_observations SET finished_at=? WHERE id='run-rec'")
+            .bind(now + 150)
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO target_attempt_observations
+             (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,error_source,started_at,finished_at,duration_ms,last_event_sequence)
+             VALUES ('att-rec-fail','run-rec','run-rec','run-rec','t1','prov-1','OpenAI','gpt-4o','openai_chat','failed','upstream',?,?,50,0)",
+        )
+        .bind(now)
+        .bind(now + 50)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO target_attempt_observations
+             (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,finished_at,duration_ms,last_event_sequence)
+             VALUES ('att-rec-ok','run-rec','run-rec','run-rec','t2','prov-2','OpenRouter','openai/gpt-4o','openai_chat','completed',?,?,80,1)",
+        )
+        .bind(now + 50)
+        .bind(now + 130)
+        .execute(&pool)
+        .await?;
+
+        // key-b: 1次终态失败（route-chat -> prov-2 上游失败）
+        insert_turn(&pool, "run-fail", now, "route-chat", "key-b").await?;
+        sqlx::query(
+            "UPDATE inference_run_observations SET status='failed', failure_json='{\"kind\":\"upstream\"}' WHERE id='run-fail'",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO target_attempt_observations
+             (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,error_source,started_at,finished_at,duration_ms,last_event_sequence)
+             VALUES ('att-fail','run-fail','run-fail','run-fail','t2','prov-2','OpenRouter','claude-sonnet-4-5-thinking','anthropic','failed','upstream',?,?,40,0)",
+        )
+        .bind(now)
+        .bind(now + 40)
+        .execute(&pool)
+        .await?;
+
+        // 模拟观测写入器在尝试落盘后刷新 run 恢复口径（含 api_key 维度 checkpoint）
+        let mut conn = pool.acquire().await?;
+        for ix in ["run-ok", "run-rec", "run-fail"] {
+            crate::storage::sql::recovery::refresh_sqlite(&mut conn, ix).await?;
+        }
+        drop(conn);
+
+        let store = SqliteUsageStatsStore {
+            pool: pool.clone(),
+            route_snapshot: crate::storage::RouteSnapshotCache::default(),
+        };
+
+        // 1. API Key 可用率口径验证
+        let key_a_overview = store
+            .stats_overview(selected, StatsFilter::ApiKeys(vec!["key-a".to_owned()]))
+            .await?;
+        assert_eq!(key_a_overview.terminal_request_count, 2);
+        assert_eq!(key_a_overview.failed_request_count, 0);
+        assert_eq!(key_a_overview.recovered_request_count, 1);
+        assert_eq!(key_a_overview.recovery_known_request_count, 2);
+        assert_eq!(key_a_overview.upstream_request_count, 3);
+        assert_eq!(key_a_overview.upstream_error_count, 1);
+
+        let key_b_overview = store
+            .stats_overview(selected, StatsFilter::ApiKeys(vec!["key-b".to_owned()]))
+            .await?;
+        assert_eq!(key_b_overview.terminal_request_count, 1);
+        assert_eq!(key_b_overview.failed_request_count, 1);
+        assert_eq!(key_b_overview.recovered_request_count, 0);
+        assert_eq!(key_b_overview.upstream_request_count, 1);
+        assert_eq!(key_b_overview.upstream_error_count, 1);
+
+        // 2. 路由模型筛选分布
+        let prov1_routes = store
+            .stats_by_model(selected, StatsFilter::Providers(vec!["prov-1".to_owned()]))
+            .await?;
+        assert_eq!(prov1_routes.len(), 2);
+        assert_eq!(prov1_routes.iter().map(|r| r.request_count).sum::<i64>(), 2);
+
+        let key_a_routes = store
+            .stats_by_model(selected, StatsFilter::ApiKeys(vec!["key-a".to_owned()]))
+            .await?;
+        assert_eq!(key_a_routes.len(), 2);
+        assert_eq!(key_a_routes.iter().map(|r| r.request_count).sum::<i64>(), 2);
+
+        // 3. 底层模型分布（全局 / 供应商筛选 / API Key 筛选）
+        let all_upstream = store
+            .stats_upstream_models(selected, StatsFilter::All)
+            .await?;
+        assert_eq!(all_upstream.iter().map(|r| r.request_count).sum::<i64>(), 4);
+        let prov2_upstream = store
+            .stats_upstream_models(selected, StatsFilter::Providers(vec!["prov-2".to_owned()]))
+            .await?;
+        assert_eq!(prov2_upstream.len(), 2);
+        let key_a_upstream = store
+            .stats_upstream_models(selected, StatsFilter::ApiKeys(vec!["key-a".to_owned()]))
+            .await?;
+        assert_eq!(
+            key_a_upstream.iter().map(|r| r.request_count).sum::<i64>(),
+            3
+        );
+
+        // 4. 明细清理仅回收检查点，长期分布桶与 API Key 可用率桶不受影响
+        sqlx::query("DELETE FROM target_attempt_observations")
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM model_turn_observations")
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM inference_run_observations")
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM interaction_observations")
+            .execute(&pool)
+            .await?;
+
+        let remaining_checkpoints: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM stats_model_breakdown_checkpoints")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(remaining_checkpoints, 0);
+
+        let retained_upstream = store
+            .stats_upstream_models(selected, StatsFilter::All)
+            .await?;
+        assert_eq!(
+            retained_upstream
+                .iter()
+                .map(|r| r.request_count)
+                .sum::<i64>(),
+            4
+        );
+        let retained_key_a = store
+            .stats_overview(selected, StatsFilter::ApiKeys(vec!["key-a".to_owned()]))
+            .await?;
+        assert_eq!(retained_key_a.terminal_request_count, 2);
+        assert_eq!(retained_key_a.recovered_request_count, 1);
 
         pool.close().await;
         Ok(())
