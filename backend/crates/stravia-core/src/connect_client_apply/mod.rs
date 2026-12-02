@@ -27,7 +27,6 @@ use support::{ConfigPaths, error};
 #[serde(rename_all = "kebab-case")]
 pub enum ConnectClientId {
     CodexCli,
-    Chatgpt,
     ClaudeCode,
     Opencode,
     Openclaw,
@@ -170,9 +169,7 @@ fn plan_client_config(
     }
 
     match input.tool {
-        ConnectClientId::CodexCli | ConnectClientId::Chatgpt => {
-            codex::plan(input, &paths, existing_files)
-        }
+        ConnectClientId::CodexCli => codex::plan(input, &paths, existing_files),
         ConnectClientId::ClaudeCode => claude::plan(input, &paths, existing_files),
         ConnectClientId::Opencode => opencode::plan(input, &paths, existing_files),
         ConnectClientId::Openclaw => openclaw::plan(input, &paths, existing_files),

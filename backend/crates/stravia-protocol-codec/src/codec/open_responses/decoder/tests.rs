@@ -627,3 +627,164 @@ fn client_function_call_arguments_pass_through_verbatim_even_when_not_json() {
         .collect::<Vec<_>>();
     assert_eq!(arguments, ["{\"path\":\"/tmp/x\""]);
 }
+
+#[test]
+fn drops_empty_companion_page_standalone_outputs_when_other_items_exist() {
+    let request = ResponsesDecoder
+        .decode_request(serde_json::json!({
+            "model": "gpt-5.4",
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "id": "fco_open",
+                    "name": "codex_apps_open_page",
+                    "namespace": "agent",
+                    "output": "{\"page_id\":null}",
+                    "internal_chat_message_metadata_passthrough": {}
+                },
+                {
+                    "type": "function_call_output",
+                    "id": "fco_sel",
+                    "name": "codex_apps_selected_page_part_9f2a",
+                    "namespace": "agent",
+                    "output": "{\"page_id\":null,\"document_view\":null}"
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "second turn prompt"}]
+                }
+            ]
+        }))
+        .expect("empty companion page snapshots should not fail decode");
+
+    assert_eq!(request.items.len(), 1);
+    assert_eq!(request.items[0].role, Role::User);
+    assert_eq!(request.items[0].content.to_text(), "second turn prompt");
+}
+
+#[test]
+fn folds_standalone_unpaired_tool_output_into_untrusted_user_context_without_leaking_wire_fields() {
+    let request = ResponsesDecoder
+        .decode_request(serde_json::json!({
+            "model": "gpt-5.4",
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "id": "fco_goal",
+                    "name": "goal_objective",
+                    "namespace": "agent",
+                    "internal_chat_message_metadata_passthrough": {"origin": "desktop"},
+                    "output": "Ship Problem 1 and Problem 2 cleanly."
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "name": "create_thread",
+                    "output": "<codex_delegation>Run tests</codex_delegation>"
+                }
+            ]
+        }))
+        .expect("named standalone tool outputs should fold into user context");
+
+    assert_eq!(request.items.len(), 2);
+
+    assert_eq!(request.items[0].role, Role::User);
+    assert!(request.items[0].tool_call_id.is_none());
+    assert!(request.items[0].id_ref().is_none());
+    assert!(
+        request.items[0]
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("__open_responses_item_fields"))
+            .is_none(),
+        "raw function_call_output wire fields must not leak onto folded user message"
+    );
+    assert_eq!(
+        request.items[0].content.to_text(),
+        "<external_tool_context namespace=\"agent\" name=\"goal_objective\">\nShip Problem 1 and Problem 2 cleanly.\n</external_tool_context>"
+    );
+
+    assert_eq!(request.items[1].role, Role::User);
+    assert_eq!(
+        request.items[1].content.to_text(),
+        "<external_tool_context name=\"create_thread\">\n<codex_delegation>Run tests</codex_delegation>\n</external_tool_context>"
+    );
+}
+
+#[test]
+fn standalone_tool_output_preserves_multimodal_blocks_and_sole_empty_page_fallback() {
+    let multimodal = ResponsesDecoder
+        .decode_request(serde_json::json!({
+            "model": "gpt-5.4",
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "name": "codex_apps_open_page",
+                    "namespace": "agent",
+                    "output": [
+                        {"type": "input_text", "text": "Current page preview"},
+                        {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+                    ]
+                }
+            ]
+        }))
+        .expect("multimodal standalone output should preserve image blocks");
+
+    assert_eq!(multimodal.items.len(), 1);
+    assert_eq!(multimodal.items[0].role, Role::User);
+    let MessageContent::Blocks(blocks) = &multimodal.items[0].content else {
+        panic!("expected multimodal blocks");
+    };
+    assert_eq!(blocks.len(), 4);
+    assert!(matches!(
+        &blocks[0],
+        ContentBlock::Text { text, .. }
+            if text.as_str() == "<external_tool_context namespace=\"agent\" name=\"codex_apps_open_page\">"
+    ));
+    assert!(matches!(
+        &blocks[1],
+        ContentBlock::Text { text, .. } if text.as_str() == "Current page preview"
+    ));
+    assert!(matches!(&blocks[2], ContentBlock::Image { .. }));
+    assert!(matches!(
+        &blocks[3],
+        ContentBlock::Text { text, .. } if text.as_str() == "</external_tool_context>"
+    ));
+
+    // Sole empty companion page must fold rather than failing with empty input.
+    let sole = ResponsesDecoder
+        .decode_request(serde_json::json!({
+            "model": "gpt-5.4",
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "name": "codex_apps_open_page",
+                    "namespace": "agent",
+                    "output": "{\"page_id\":null}"
+                }
+            ]
+        }))
+        .expect("sole empty companion page should fold instead of rejecting empty input");
+    assert_eq!(sole.items.len(), 1);
+    assert_eq!(sole.items[0].role, Role::User);
+}
+
+#[test]
+fn anonymous_function_call_output_without_call_id_or_name_still_fails_closed() {
+    let err = ResponsesDecoder
+        .decode_request(serde_json::json!({
+            "model": "gpt-5.4",
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "id": "fco_not_a_call_id",
+                    "output": "orphan"
+                }
+            ]
+        }))
+        .expect_err("anonymous function_call_output without call_id must fail closed");
+    assert!(
+        err.to_string().contains("call_id"),
+        "unexpected error: {err}"
+    );
+}

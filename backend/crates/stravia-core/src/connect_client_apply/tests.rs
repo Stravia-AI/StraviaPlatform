@@ -292,7 +292,6 @@ fn default_resolution_ignores_project_local_and_per_file_overrides() {
 fn all_non_claude_clients_target_responses_and_avoid_compatible_protocols() {
     let non_claude_clients = [
         ConnectClientId::CodexCli,
-        ConnectClientId::Chatgpt,
         ConnectClientId::Opencode,
         ConnectClientId::Openclaw,
         ConnectClientId::HermesAgent,
