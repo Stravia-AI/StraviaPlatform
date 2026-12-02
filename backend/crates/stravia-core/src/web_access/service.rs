@@ -190,14 +190,32 @@ impl WebAccessService {
         snapshot.engine.search(request).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn fetch_in_run(
         &self,
         run_id: &str,
         api_key_id: &str,
         request: FetchRequest,
     ) -> Result<FetchExecutionReport, WebAccessError> {
+        self.fetch_in_run_with_context(
+            run_id,
+            api_key_id,
+            request,
+            FetchExecutionContext::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn fetch_in_run_with_context(
+        &self,
+        run_id: &str,
+        api_key_id: &str,
+        request: FetchRequest,
+        mut context: FetchExecutionContext,
+    ) -> Result<FetchExecutionReport, WebAccessError> {
         let snapshot = self.run_snapshot(run_id, api_key_id)?;
-        snapshot.engine.fetch(request).await
+        context.api_key_id = Some(api_key_id.to_owned());
+        snapshot.engine.fetch_with_context(request, &context).await
     }
 
     pub(super) fn run_snapshot(
@@ -351,6 +369,7 @@ impl WebAccessService {
                 Ok(adapter) => adapters.push(adapter),
                 Err(error) => adapters.push(Arc::new(UnavailableAdapter {
                     id: provider.id.clone(),
+                    kind: provider.kind.clone(),
                     search: capabilities.search,
                     fetch: capabilities.fetch,
                     error,
@@ -413,6 +432,7 @@ fn unavailable_proxy_configuration() -> WebAccessError {
 
 struct UnavailableAdapter {
     id: String,
+    kind: String,
     search: bool,
     fetch: bool,
     error: WebAccessError,
@@ -422,6 +442,10 @@ struct UnavailableAdapter {
 impl WebProviderAdapter for UnavailableAdapter {
     fn provider_id(&self) -> &str {
         &self.id
+    }
+
+    fn provider_kind(&self) -> Option<&str> {
+        Some(&self.kind)
     }
 
     fn supports_search(&self) -> bool {

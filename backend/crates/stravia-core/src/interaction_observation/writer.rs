@@ -376,6 +376,11 @@ fn failure_bytes(value: &FailureDiagnostic) -> usize {
 }
 
 fn diagnostics_bytes(value: &super::PlatformToolDiagnostics) -> usize {
+    let ext_bytes: usize = value
+        .extension_metadata
+        .as_ref()
+        .map(|map| map.iter().map(|(k, v)| k.len() + v.len()).sum())
+        .unwrap_or(0);
     optional_len(&value.execution_location)
         + optional_len(&value.worker_id)
         + optional_len(&value.web_provider_id)
@@ -383,6 +388,7 @@ fn diagnostics_bytes(value: &super::PlatformToolDiagnostics) -> usize {
         + optional_len(&value.fallback_reason)
         + std::mem::size_of_val(&value.attempts)
         + std::mem::size_of_val(&value.transferred_bytes)
+        + ext_bytes
 }
 
 fn event_bytes(event: &RunEvent) -> usize {

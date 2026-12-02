@@ -10,6 +10,7 @@ pub struct GatewayBuilder {
     mcp_catalog_provider: Option<Arc<dyn crate::mcp::McpCatalogProvider>>,
     agent_definitions: Vec<stravia_runtime_contract::agent::AgentDefinitionSpec>,
     web_provider_factories: Vec<Arc<dyn stravia_web_access::WebProviderFactory>>,
+    public_read_fetch_policy_hook: Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>>,
     policy_resolver: Option<Arc<dyn crate::policy::PolicyResolver>>,
     extension_factory: Option<Arc<dyn GatewayExtensionFactory>>,
     worker_delete_guard: Option<Arc<dyn crate::worker::WorkerDeleteGuard>>,
@@ -35,6 +36,7 @@ impl GatewayBuilder {
             mcp_catalog_provider: None,
             agent_definitions: Vec::new(),
             web_provider_factories: Vec::new(),
+            public_read_fetch_policy_hook: None,
             policy_resolver: None,
             extension_factory: None,
             worker_delete_guard: None,
@@ -103,6 +105,15 @@ impl GatewayBuilder {
         factory: Arc<dyn stravia_web_access::WebProviderFactory>,
     ) -> Self {
         self.web_provider_factories.push(factory);
+        self
+    }
+
+    /// Install an optional pre-Stage-1 routing hook for standard public webpage reads.
+    pub fn public_read_fetch_policy_hook(
+        mut self,
+        hook: Arc<dyn crate::web_access::PublicReadFetchPolicyHook>,
+    ) -> Self {
+        self.public_read_fetch_policy_hook = Some(hook);
         self
     }
 
@@ -184,7 +195,8 @@ impl GatewayBuilder {
             mut mcp_tools,
             mut mcp_catalog_provider,
             agent_definitions,
-            web_provider_factories,
+            mut web_provider_factories,
+            mut public_read_fetch_policy_hook,
             mut policy_resolver,
             extension_factory,
             mut worker_delete_guard,
@@ -196,22 +208,21 @@ impl GatewayBuilder {
             mut media_preprocessor_backend,
             worker_control_plane_config,
         } = self;
-        let mut registry = stravia_web_access::WebProviderRegistry::new();
-        for factory in web_provider_factories {
-            registry.register(factory).map_err(anyhow::Error::msg)?;
-        }
         let mut gateway = if let Some(storage) = storage {
             Gateway::from_storage(config, storage).await?
         } else {
             Gateway::new(config).await?
         };
-        gateway.web_provider_registry = Arc::new(registry);
         if let Some(factory) = extension_factory {
             let ext = factory.build_extensions(&gateway.background_clone());
             hooks.extend(ext.hooks);
             tools.extend(ext.platform_tools);
             dynamic_tool_loaders.extend(ext.dynamic_tool_loaders);
             mcp_tools.extend(ext.mcp_tools);
+            web_provider_factories.extend(ext.web_provider_factories);
+            if public_read_fetch_policy_hook.is_none() {
+                public_read_fetch_policy_hook = ext.public_read_fetch_policy_hook;
+            }
             if mcp_catalog_provider.is_none() {
                 mcp_catalog_provider = ext.mcp_catalog_provider;
             }
@@ -237,6 +248,14 @@ impl GatewayBuilder {
             if media_preprocessor_backend.is_none() {
                 media_preprocessor_backend = ext.media_preprocessor_backend;
             }
+        }
+        let mut registry = stravia_web_access::WebProviderRegistry::new();
+        for factory in web_provider_factories {
+            registry.register(factory).map_err(anyhow::Error::msg)?;
+        }
+        gateway.web_provider_registry = Arc::new(registry);
+        if let Some(hook) = public_read_fetch_policy_hook {
+            *gateway.public_read_fetch_policy_hook.write() = Some(hook);
         }
         if let Some(resolver) = policy_resolver {
             gateway.policy_resolver = resolver;

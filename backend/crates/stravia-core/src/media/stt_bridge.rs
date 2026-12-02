@@ -387,6 +387,7 @@ impl AudioSttBridgeHost for GatewayAudioSttBridgeHost {
                     fallback_reason: Some("stt_cache_hit".into()),
                     attempts: Some(0),
                     transferred_bytes: Some(0),
+                    extension_metadata: None,
                 });
                 return Ok(SttTranscriptResult {
                     text,
@@ -494,6 +495,7 @@ impl AudioSttBridgeHost for GatewayAudioSttBridgeHost {
             fallback_reason: None,
             attempts: Some(1),
             transferred_bytes: Some(transferred_bytes),
+            extension_metadata: None,
         });
 
         Ok(SttTranscriptResult {

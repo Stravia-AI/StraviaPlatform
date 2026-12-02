@@ -3,6 +3,8 @@
 //! 请求和结果由 core 作为 Internal Web Access wire contract 回导出；适配器只实现本
 //! crate 的 trait，不依赖 Gateway、HTTP 路由或桌面运行时。
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 pub mod address_policy;
@@ -220,6 +222,7 @@ pub struct AdapterSuccess<T> {
     pub result: T,
     pub native_usage: Option<ProviderUsage>,
     pub worker_id: Option<String>,
+    pub extension_metadata: Option<BTreeMap<String, String>>,
 }
 
 impl<T> AdapterSuccess<T> {
@@ -229,6 +232,7 @@ impl<T> AdapterSuccess<T> {
             result,
             native_usage,
             worker_id: None,
+            extension_metadata: None,
         }
     }
 
@@ -237,6 +241,25 @@ impl<T> AdapterSuccess<T> {
         self.worker_id = Some(worker_id.into());
         self
     }
+
+    /// 附带可选的内部诊断扩展元数据（不向外部模型或客户端响应暴露）。
+    pub fn with_extension_metadata(mut self, metadata: BTreeMap<String, String>) -> Self {
+        if !metadata.is_empty() {
+            self.extension_metadata = Some(metadata);
+        }
+        self
+    }
+}
+
+/// 进程内执行上下文，由 Core 透传给 [`WebProviderAdapter::fetch_with_context`]。
+///
+/// 不属于外部 JSON wire 协议字段；不需要调用方上下文或路由提示的适配器可继续只实现
+/// [`WebProviderAdapter::fetch`]。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FetchExecutionContext {
+    pub api_key_id: Option<String>,
+    pub preferred_provider_kind: Option<String>,
+    pub metadata: BTreeMap<String, String>,
 }
 
 #[async_trait::async_trait]
@@ -248,6 +271,11 @@ pub trait WebProviderAdapter: Send + Sync {
     /// 返回日志与诊断使用的稳定 Provider id。
     fn provider_id(&self) -> &str {
         "anonymous"
+    }
+
+    /// 返回可选的 Provider 类型标识，供内部路由提示匹配。
+    fn provider_kind(&self) -> Option<&str> {
+        None
     }
 
     /// 该适配器是否可参与搜索列表。
@@ -266,6 +294,15 @@ pub trait WebProviderAdapter: Send + Sync {
         &self,
         request: &FetchRequest,
     ) -> Result<AdapterSuccess<Vec<FetchResult>>, ProviderFailure>;
+
+    /// 携带进程内执行上下文访问页面；默认委托给 [`Self::fetch`]。
+    async fn fetch_with_context(
+        &self,
+        request: &FetchRequest,
+        _context: &FetchExecutionContext,
+    ) -> Result<AdapterSuccess<Vec<FetchResult>>, ProviderFailure> {
+        self.fetch(request).await
+    }
 }
 
 /// 构造一个不含页面内容的逐 URL 失败结果。

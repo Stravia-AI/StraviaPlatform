@@ -323,21 +323,26 @@ impl ReadTool {
         &self,
         run_id: &str,
         url: String,
-        fallback_reason: &'static str,
+        fallback_reason: String,
+        fetch_context: crate::web_access::FetchExecutionContext,
         stage1_attempts: u32,
         stage1_bytes: u64,
         options: &ReadOptions,
         context: &ToolExecutionContext,
     ) -> Result<PlatformToolOutput, PlatformToolError> {
+        let base_metadata = fetch_context.metadata.clone();
         let request = crate::web_access::FetchRequest {
             urls: vec![url],
             max_characters: 500_000,
         };
         let report = match before_execution(
             &context.cancellation,
-            self.gateway
-                .web_access()
-                .fetch_in_run(run_id, context.principal.api_key_id(), request),
+            self.gateway.web_access().fetch_in_run_with_context(
+                run_id,
+                context.principal.api_key_id(),
+                request,
+                fetch_context,
+            ),
         )
         .await?
         {
@@ -349,9 +354,10 @@ impl ReadTool {
                         worker_id: None,
                         web_provider_id: None,
                         fetch_stage: Some("stage2_web_provider".into()),
-                        fallback_reason: Some(fallback_reason.into()),
+                        fallback_reason: Some(fallback_reason),
                         attempts: Some(stage1_attempts),
                         transferred_bytes: Some(stage1_bytes),
+                        extension_metadata: non_empty_metadata(base_metadata),
                     },
                 );
                 return Err(PlatformToolError::new(error.to_string()));
@@ -362,17 +368,22 @@ impl ReadTool {
         } else {
             "platform_local"
         };
+        let mut merged_metadata = base_metadata;
+        if let Some(adapter_meta) = report.diagnostics.extension_metadata {
+            merged_metadata.extend(adapter_meta);
+        }
         crate::tool_execution::record_platform_tool_diagnostics(
             crate::interaction_observation::PlatformToolDiagnostics {
                 execution_location: Some(execution_location.into()),
                 worker_id: report.diagnostics.worker_id,
                 web_provider_id: report.diagnostics.web_provider_id,
                 fetch_stage: Some("stage2_web_provider".into()),
-                fallback_reason: Some(fallback_reason.into()),
+                fallback_reason: Some(fallback_reason),
                 attempts: Some(stage1_attempts.saturating_add(report.diagnostics.attempts)),
                 transferred_bytes: Some(
                     stage1_bytes.saturating_add(report.diagnostics.transferred_bytes),
                 ),
+                extension_metadata: non_empty_metadata(merged_metadata),
             },
         );
         if report.response.is_execution_error() {
@@ -668,6 +679,101 @@ impl ReadTool {
         let active_run_id = _guard
             .as_ref()
             .map_or(context.run_id.as_str(), |guard| guard.run_id.as_str());
+        let stage1_mode = !options.raw && !options.download;
+        let mut allow_stage2_escalation = true;
+        let mut preferred_provider_kind: Option<String> = None;
+        let mut policy_metadata = std::collections::BTreeMap::new();
+
+        if stage1_mode && let Some(hook) = self.gateway.public_read_fetch_policy_hook() {
+            let decision = before_execution(
+                &context.cancellation,
+                hook.evaluate(&crate::web_access::PublicReadFetchPolicyRequest {
+                    url: &url,
+                    api_key_id: context.principal.api_key_id(),
+                }),
+            )
+            .await?;
+            match decision {
+                crate::web_access::PublicReadFetchPolicyDecision::FailClosed {
+                    public_message,
+                    fallback_reason,
+                    metadata,
+                } => {
+                    crate::tool_execution::record_platform_tool_diagnostics(
+                        crate::interaction_observation::PlatformToolDiagnostics {
+                            execution_location: Some("platform_local".into()),
+                            worker_id: None,
+                            web_provider_id: None,
+                            fetch_stage: Some("policy_rejected".into()),
+                            fallback_reason,
+                            attempts: Some(0),
+                            transferred_bytes: Some(0),
+                            extension_metadata: non_empty_metadata(metadata),
+                        },
+                    );
+                    return Err(PlatformToolError::new(public_message));
+                }
+                crate::web_access::PublicReadFetchPolicyDecision::DirectStage2 {
+                    provider_kind_or_id,
+                    fail_closed,
+                    fallback_reason,
+                    metadata,
+                } => {
+                    require(
+                        context.read_scope.networking() && enabled.networking(),
+                        "Networking is unavailable in this run",
+                    )?;
+                    if service
+                        .has_fetch_providers_in_run(active_run_id, context.principal.api_key_id())
+                    {
+                        let fetch_context = crate::web_access::FetchExecutionContext {
+                            api_key_id: Some(context.principal.api_key_id().to_owned()),
+                            preferred_provider_kind: provider_kind_or_id,
+                            metadata,
+                        };
+                        return Box::pin(self.deliver_stage2_webpage(
+                            active_run_id,
+                            url,
+                            fallback_reason,
+                            fetch_context,
+                            0,
+                            0,
+                            &options,
+                            &context,
+                        ))
+                        .await;
+                    }
+                    if fail_closed {
+                        crate::tool_execution::record_platform_tool_diagnostics(
+                            crate::interaction_observation::PlatformToolDiagnostics {
+                                execution_location: Some("platform_local".into()),
+                                worker_id: None,
+                                web_provider_id: None,
+                                fetch_stage: Some("stage2_web_provider".into()),
+                                fallback_reason: Some(fallback_reason),
+                                attempts: Some(0),
+                                transferred_bytes: Some(0),
+                                extension_metadata: non_empty_metadata(metadata),
+                            },
+                        );
+                        return Err(PlatformToolError::new("Web Fetch is unavailable"));
+                    }
+                    policy_metadata = metadata;
+                }
+                crate::web_access::PublicReadFetchPolicyDecision::Stage1Only { metadata } => {
+                    allow_stage2_escalation = false;
+                    policy_metadata = metadata;
+                }
+                crate::web_access::PublicReadFetchPolicyDecision::DefaultAutoEscalate {
+                    provider_kind_or_id,
+                    metadata,
+                } => {
+                    preferred_provider_kind = provider_kind_or_id;
+                    policy_metadata = metadata;
+                }
+            }
+        }
+
         let proxy_resolver = before_execution(
             &context.cancellation,
             service
@@ -684,12 +790,12 @@ impl ReadTool {
                     fallback_reason: None,
                     attempts: Some(0),
                     transferred_bytes: Some(0),
+                    extension_metadata: non_empty_metadata(policy_metadata.clone()),
                 },
             );
             PlatformToolError::new(error)
         })?;
 
-        let stage1_mode = !options.raw && !options.download;
         let stage1 = match before_execution(
             &context.cancellation,
             self.public_fetcher.fetch_stage1(
@@ -704,16 +810,23 @@ impl ReadTool {
             Ok(stage1) => stage1,
             Err(error) => {
                 if stage1_mode
+                    && allow_stage2_escalation
                     && let Some(reason) = error.stage1_escalation_reason()
                     && context.read_scope.networking()
                     && enabled.networking()
                     && service
                         .has_fetch_providers_in_run(active_run_id, context.principal.api_key_id())
                 {
+                    let fetch_context = crate::web_access::FetchExecutionContext {
+                        api_key_id: Some(context.principal.api_key_id().to_owned()),
+                        preferred_provider_kind,
+                        metadata: policy_metadata,
+                    };
                     return Box::pin(self.deliver_stage2_webpage(
                         active_run_id,
                         url,
-                        reason.as_fallback_reason(),
+                        reason.as_fallback_reason().to_owned(),
+                        fetch_context,
                         1,
                         0,
                         &options,
@@ -730,6 +843,7 @@ impl ReadTool {
                         fallback_reason: None,
                         attempts: Some(1),
                         transferred_bytes: Some(0),
+                        extension_metadata: non_empty_metadata(policy_metadata),
                     },
                 );
                 return Err(PlatformToolError::new(error.to_string()));
@@ -748,6 +862,7 @@ impl ReadTool {
                         fallback_reason: None,
                         attempts: Some(stage1.attempts),
                         transferred_bytes: Some(stage1.transferred_bytes),
+                        extension_metadata: None,
                     },
                 );
                 return Err(PlatformToolError::new(format!(
@@ -784,6 +899,7 @@ impl ReadTool {
                     fallback_reason: None,
                     attempts: Some(stage1.attempts),
                     transferred_bytes: Some(stage1.transferred_bytes),
+                    extension_metadata: None,
                 },
             );
             return Box::pin(self.read_bytes(
@@ -798,20 +914,28 @@ impl ReadTool {
         }
 
         if !(200..300).contains(&stage1.status) {
-            if let Some(reason) = stravia_web_access::fetch::classify_stage1_http_escalation(
-                stage1.status,
-                &stage1.content_type,
-                stage1.headers_waf_challenge,
-                &stage1.body,
-                None,
-            ) && context.read_scope.networking()
+            if allow_stage2_escalation
+                && let Some(reason) = stravia_web_access::fetch::classify_stage1_http_escalation(
+                    stage1.status,
+                    &stage1.content_type,
+                    stage1.headers_waf_challenge,
+                    &stage1.body,
+                    None,
+                )
+                && context.read_scope.networking()
                 && enabled.networking()
                 && service.has_fetch_providers_in_run(active_run_id, context.principal.api_key_id())
             {
+                let fetch_context = crate::web_access::FetchExecutionContext {
+                    api_key_id: Some(context.principal.api_key_id().to_owned()),
+                    preferred_provider_kind,
+                    metadata: policy_metadata,
+                };
                 return Box::pin(self.deliver_stage2_webpage(
                     active_run_id,
                     stage1.final_url,
-                    reason.as_fallback_reason(),
+                    reason.as_fallback_reason().to_owned(),
+                    fetch_context,
                     stage1.attempts,
                     stage1.transferred_bytes,
                     &options,
@@ -828,6 +952,7 @@ impl ReadTool {
                     fallback_reason: None,
                     attempts: Some(stage1.attempts),
                     transferred_bytes: Some(stage1.transferred_bytes),
+                    extension_metadata: non_empty_metadata(policy_metadata),
                 },
             );
             return Err(PlatformToolError::new(format!(
@@ -852,13 +977,21 @@ impl ReadTool {
                 &stage1.body,
                 extracted_text,
             ) {
-                if service.has_fetch_providers_in_run(active_run_id, context.principal.api_key_id())
+                if allow_stage2_escalation
+                    && service
+                        .has_fetch_providers_in_run(active_run_id, context.principal.api_key_id())
                 {
+                    let fetch_context = crate::web_access::FetchExecutionContext {
+                        api_key_id: Some(context.principal.api_key_id().to_owned()),
+                        preferred_provider_kind,
+                        metadata: policy_metadata,
+                    };
                     return self
                         .deliver_stage2_webpage(
                             active_run_id,
                             stage1.final_url,
-                            reason.as_fallback_reason(),
+                            reason.as_fallback_reason().to_owned(),
+                            fetch_context,
                             stage1.attempts,
                             stage1.transferred_bytes,
                             &options,
@@ -875,6 +1008,7 @@ impl ReadTool {
                         fallback_reason: None,
                         attempts: Some(stage1.attempts),
                         transferred_bytes: Some(stage1.transferred_bytes),
+                        extension_metadata: non_empty_metadata(policy_metadata),
                     },
                 );
                 return match converted {
@@ -901,6 +1035,7 @@ impl ReadTool {
                     fallback_reason: None,
                     attempts: Some(stage1.attempts),
                     transferred_bytes: Some(stage1.transferred_bytes),
+                    extension_metadata: non_empty_metadata(policy_metadata),
                 },
             );
             let text = converted.map_err(|error| PlatformToolError::new(error.to_string()))?;
@@ -914,23 +1049,29 @@ impl ReadTool {
             .await;
         }
 
-        if stage1.headers_waf_challenge
+        if allow_stage2_escalation
+            && stage1.headers_waf_challenge
             && context.read_scope.networking()
             && enabled.networking()
             && service.has_fetch_providers_in_run(active_run_id, context.principal.api_key_id())
         {
-            return Box::pin(
-                self.deliver_stage2_webpage(
-                    active_run_id,
-                    stage1.final_url,
-                    stravia_web_access::fetch::Stage1EscalationReason::WafChallenge
-                        .as_fallback_reason(),
-                    stage1.attempts,
-                    stage1.transferred_bytes,
-                    &options,
-                    &context,
-                ),
-            )
+            let fetch_context = crate::web_access::FetchExecutionContext {
+                api_key_id: Some(context.principal.api_key_id().to_owned()),
+                preferred_provider_kind,
+                metadata: policy_metadata,
+            };
+            return Box::pin(self.deliver_stage2_webpage(
+                active_run_id,
+                stage1.final_url,
+                stravia_web_access::fetch::Stage1EscalationReason::WafChallenge
+                    .as_fallback_reason()
+                    .to_owned(),
+                fetch_context,
+                stage1.attempts,
+                stage1.transferred_bytes,
+                &options,
+                &context,
+            ))
             .await;
         }
 
@@ -954,6 +1095,7 @@ impl ReadTool {
                 fallback_reason: None,
                 attempts: Some(stage1.attempts),
                 transferred_bytes: Some(stage1.transferred_bytes),
+                extension_metadata: non_empty_metadata(policy_metadata),
             },
         );
         Box::pin(self.read_bytes(
@@ -1857,5 +1999,15 @@ impl HookSession for ReadPlanningSession {
             scope,
             advertised: explicit.then_some(enabled),
         }))
+    }
+}
+
+fn non_empty_metadata(
+    metadata: std::collections::BTreeMap<String, String>,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    if metadata.is_empty() {
+        None
+    } else {
+        Some(metadata)
     }
 }

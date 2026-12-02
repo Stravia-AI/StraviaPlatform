@@ -998,6 +998,7 @@ async fn stage1_builtin_http_fetches_html_without_web_providers_and_records_diag
             fallback_reason: None,
             attempts: Some(1),
             transferred_bytes: Some(expected_len),
+            extension_metadata: None,
         })
     );
 }

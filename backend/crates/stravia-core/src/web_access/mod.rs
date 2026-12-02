@@ -26,8 +26,14 @@ use stravia_web_access_contract::{SearchMode, SearchResult};
 pub use types::*;
 
 mod engine;
+mod fetch_policy;
 mod policy;
 mod service;
+
+pub use fetch_policy::{
+    PublicReadFetchPolicyDecision, PublicReadFetchPolicyHook, PublicReadFetchPolicyRequest,
+};
+pub use stravia_web_access_contract::FetchExecutionContext;
 
 #[cfg(test)]
 use engine::{AdapterSuccess, ProviderFailure, ProviderUsage, WebAccessEngine, WebProviderAdapter};

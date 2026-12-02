@@ -8345,6 +8345,7 @@ mod snapshot_tests {
                 fallback_reason: Some("http_403_upgraded".into()),
                 attempts: Some(2),
                 transferred_bytes: Some(4096),
+                extension_metadata: None,
             }),
         });
         run.record(visible_item("diag-answer", "clean webpage answer"));

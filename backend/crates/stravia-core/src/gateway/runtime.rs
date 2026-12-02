@@ -814,6 +814,7 @@ impl Gateway {
             model_turn: model_turn::unreachable_executor(),
             web_access_run_snapshots: web_access::WebAccessRunSnapshotStore::default(),
             web_provider_registry: Arc::new(stravia_web_access::WebProviderRegistry::new()),
+            public_read_fetch_policy_hook: Arc::new(parking_lot::RwLock::new(None)),
             policy_resolver: Arc::new(crate::policy::AllowAllPolicyResolver),
             web_search_runner_state: Arc::new(tokio::sync::RwLock::new(None)),
             route_media_mutation: Arc::new(tokio::sync::Mutex::new(())),
@@ -907,6 +908,16 @@ impl Gateway {
         }
         if let Some(source) = ext.worker_engine_upstream_source.take() {
             *gw.worker_engine_upstream_source.write() = source;
+        }
+        if !ext.web_provider_factories.is_empty() {
+            let mut registry = stravia_web_access::WebProviderRegistry::new();
+            for factory in std::mem::take(&mut ext.web_provider_factories) {
+                registry.register(factory).map_err(anyhow::Error::msg)?;
+            }
+            gw.web_provider_registry = Arc::new(registry);
+        }
+        if let Some(hook) = ext.public_read_fetch_policy_hook.take() {
+            *gw.public_read_fetch_policy_hook.write() = Some(hook);
         }
         {
             let scheduler = Arc::clone(&gw.worker_download_scheduler);

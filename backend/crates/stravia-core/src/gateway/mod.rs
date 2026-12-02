@@ -34,6 +34,8 @@ pub struct GatewayExtensions {
     pub worker_extension_handlers: Vec<Arc<dyn crate::worker::WorkerExtensionHandler>>,
     pub worker_engine_upstream_source: Option<Arc<dyn crate::worker::WorkerEngineUpstreamSource>>,
     pub media_preprocessor_backend: Option<Arc<dyn stravia_media::MediaPreprocessorBackend>>,
+    pub web_provider_factories: Vec<Arc<dyn stravia_web_access::WebProviderFactory>>,
+    pub public_read_fetch_policy_hook: Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>>,
 }
 
 /// Factory invoked with a background-owned [`Gateway`] clone after storage and pools are
@@ -138,6 +140,8 @@ pub struct Gateway {
     pub(crate) model_turn: Arc<dyn model_turn::ModelTurnExecutor>,
     pub(crate) web_access_run_snapshots: web_access::WebAccessRunSnapshotStore,
     pub(crate) web_provider_registry: Arc<stravia_web_access::WebProviderRegistry>,
+    pub(crate) public_read_fetch_policy_hook:
+        Arc<parking_lot::RwLock<Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>>>>,
     pub(crate) policy_resolver: Arc<dyn crate::policy::PolicyResolver>,
     pub(crate) web_search_runner_state:
         Arc<tokio::sync::RwLock<Option<stravia_web_search::WebSearchRunner>>>,
@@ -226,6 +230,7 @@ impl Gateway {
             model_turn: Arc::clone(&self.model_turn),
             web_access_run_snapshots: self.web_access_run_snapshots.clone(),
             web_provider_registry: Arc::clone(&self.web_provider_registry),
+            public_read_fetch_policy_hook: Arc::clone(&self.public_read_fetch_policy_hook),
             policy_resolver: Arc::clone(&self.policy_resolver),
             web_search_runner_state: Arc::clone(&self.web_search_runner_state),
             route_media_mutation: Arc::clone(&self.route_media_mutation),
@@ -261,6 +266,12 @@ impl Gateway {
 
     pub fn instance_id(&self) -> &str {
         &self.instance_id
+    }
+
+    pub fn public_read_fetch_policy_hook(
+        &self,
+    ) -> Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>> {
+        self.public_read_fetch_policy_hook.read().clone()
     }
 
     pub fn worker_delete_guard(&self) -> Arc<dyn crate::worker::WorkerDeleteGuard> {
