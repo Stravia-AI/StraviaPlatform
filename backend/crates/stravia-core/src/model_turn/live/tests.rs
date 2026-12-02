@@ -681,3 +681,22 @@ fn invalid_vendor_kind_preserves_diagnostic_message() {
         Some("Antigravity requires trusted lifecycle metadata")
     );
 }
+
+#[test]
+fn resource_exhausted_plugin_error_preserves_diagnostic_message() {
+    let runtime_error = stravia_vendor_runtime::RuntimeError::from_guest(
+        stravia_vendor_sdk::ErrorKind::ResourceExhausted,
+        "request JSON exceeds host codec request size limit".into(),
+        None,
+    );
+    let failure = super::classify_vendor_error(runtime_error.into());
+    assert_eq!(failure.error.code, "vendor_resource_exhausted");
+    assert_eq!(
+        failure.error.message,
+        "Vendor plugin exceeded a resource limit"
+    );
+    assert_eq!(
+        failure.diagnostic.message.as_deref(),
+        Some("request JSON exceeds host codec request size limit")
+    );
+}

@@ -1,6 +1,19 @@
 import type { Page } from '@playwright/test'
+import type { ImageCompressionSettings } from '../src/lib/admin-client'
 import type { UpdateStatus } from '../src/lib/product-update'
 import type { CapabilitiesResponse, ProviderMetadata } from '../src/lib/types'
+
+export const defaultImageCompressionSettings = {
+  enabled: true,
+  tool_results_static: true,
+  budget_watermark: true,
+  min_source_bytes: 256 * 1024,
+  max_edge: 1568,
+  jpeg_quality: 80,
+  trigger_total_bytes: 24 * 1024 * 1024,
+  target_total_bytes: 16 * 1024 * 1024,
+  keep_recent_turns: 2,
+} satisfies ImageCompressionSettings
 
 /** Community Edition capabilities: no license and no commercial capabilities. */
 export const communityCapabilities = {
@@ -194,6 +207,7 @@ const settingValues: Record<string, string> = {
     file_public_base_url: null,
     upload_prompt_injection: false,
     s3: null,
+    image_compression: defaultImageCompressionSettings,
   }),
   log_retention_days: '7',
   outbound_proxy: JSON.stringify({ proxies: [] }),

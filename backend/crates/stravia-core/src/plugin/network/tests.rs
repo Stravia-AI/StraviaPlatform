@@ -2446,3 +2446,202 @@ async fn requested_age_none_releases_parked_socket_at_sixty_minutes() {
         .expect("local upstream observed socket release");
     assert_eq!(server.connections.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn http_start_and_websocket_expand_deferred_inline_media_body_only() {
+    use async_trait::async_trait;
+    use base64::Engine as _;
+    use bytes::Bytes;
+    use std::collections::HashMap;
+    use stravia_runtime_contract::Principal;
+    use stravia_runtime_contract::artifact::{
+        ArtifactByteStream, ArtifactDownload, ArtifactError, ArtifactId, ArtifactReader,
+        ArtifactRef, ArtifactSettings, ArtifactStore,
+    };
+
+    struct InlineStubStore {
+        blobs: HashMap<ArtifactId, (String, Bytes)>,
+    }
+
+    #[async_trait]
+    impl ArtifactStore for InlineStubStore {
+        async fn configure(&self, _settings: &ArtifactSettings) -> Result<(), ArtifactError> {
+            Ok(())
+        }
+
+        async fn ingest(
+            &self,
+            _principal: &Principal,
+            _mime_type: &str,
+            _declared_size: Option<u64>,
+            _stream: ArtifactByteStream,
+            _retention: Duration,
+        ) -> Result<ArtifactRef, ArtifactError> {
+            unreachable!()
+        }
+
+        async fn download(
+            &self,
+            _principal: &Principal,
+            _id: &ArtifactId,
+            _retention: Duration,
+            _settings: &ArtifactSettings,
+        ) -> Result<ArtifactDownload, ArtifactError> {
+            unreachable!()
+        }
+
+        async fn download_relay(
+            &self,
+            _principal: &Principal,
+            _id: &ArtifactId,
+            _retention: Duration,
+            _settings: &ArtifactSettings,
+        ) -> Result<ArtifactDownload, ArtifactError> {
+            unreachable!()
+        }
+
+        async fn read_download(&self, _token: &str) -> Result<ArtifactReader, ArtifactError> {
+            unreachable!()
+        }
+
+        async fn read_bytes(
+            &self,
+            _principal: &Principal,
+            id: &ArtifactId,
+            _retention: Duration,
+        ) -> Result<(ArtifactRef, Bytes), ArtifactError> {
+            let (mime, bytes) = self.blobs.get(id).ok_or(ArtifactError::NotFound)?;
+            Ok((
+                ArtifactRef {
+                    id: id.clone(),
+                    mime_type: mime.clone(),
+                    size: bytes.len() as u64,
+                },
+                bytes.clone(),
+            ))
+        }
+
+        async fn open(
+            &self,
+            _principal: &Principal,
+            _id: &ArtifactId,
+        ) -> Result<ArtifactReader, ArtifactError> {
+            unreachable!()
+        }
+
+        async fn extend_retention(
+            &self,
+            _principal: &Principal,
+            _id: &ArtifactId,
+            _retention: Duration,
+        ) -> Result<(), ArtifactError> {
+            Ok(())
+        }
+
+        async fn sweep_expired(&self) -> Result<u64, ArtifactError> {
+            Ok(0)
+        }
+    }
+
+    let id = ArtifactId::new("d".repeat(64));
+    // 1.5 MiB synthetic blob to verify multi-megabyte body expansion + exact Content-Length slot.
+    let raw_blob = Bytes::from(vec![0xABu8; 1_500_000]);
+    let expected_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_blob);
+    let store = Arc::new(InlineStubStore {
+        blobs: HashMap::from([(id.clone(), ("image/png".into(), raw_blob.clone()))]),
+    });
+
+    let mut registry = crate::media::inline_registry::InlineMediaRegistry::new();
+    let token = registry.register(
+        id,
+        raw_blob.len() as u64,
+        store,
+        Principal::new("key-inline"),
+        Duration::from_secs(60),
+    );
+    let registry = Arc::new(registry);
+
+    // 1. Verify HTTP POST expands body, sets exact expanded Content-Length, and never expands headers.
+    let captured = Arc::new(parking_lot::Mutex::new(None::<(String, String, Vec<u8>)>));
+    let captured_handler = Arc::clone(&captured);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route(
+            "/upload",
+            axum::routing::post(move |headers: axum::http::HeaderMap, body: Bytes| {
+                let captured = Arc::clone(&captured_handler);
+                async move {
+                    let content_len = headers
+                        .get("content-length")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let echo_hdr = headers
+                        .get("x-handle-header")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    *captured.lock() = Some((content_len, echo_hdr, body.to_vec()));
+                    axum::http::StatusCode::OK
+                }
+            }),
+        )
+        .layer(axum::extract::DefaultBodyLimit::disable());
+    let http_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http_url = format!("http://{address}/upload");
+    let http_net = network(&http_url, Arc::new(VendorWebSocketPool::default()))
+        .with_inline_media(Some(Arc::clone(&registry)));
+    let mut headers = Fields::new();
+    headers.slot("Content-Length");
+    headers.append("content-type", "application/json");
+    headers.append("x-handle-header", token.as_str());
+    let body_json = serde_json::json!({ "data": token });
+    let response = http_net
+        .http_start(
+            Request {
+                method: "POST".into(),
+                url: http_url,
+                headers,
+                body: serde_json::to_vec(&body_json).unwrap(),
+            },
+            Options::new(),
+        )
+        .expect("start deferred-media HTTP request");
+    assert_eq!(response.status().await.unwrap(), 200);
+    let (content_len, echo_hdr, wire_body) = captured.lock().take().expect("captured HTTP request");
+    assert_eq!(
+        echo_hdr, token,
+        "deferred inline handles must never be expanded inside HTTP headers"
+    );
+    assert_eq!(
+        content_len,
+        wire_body.len().to_string(),
+        "Content-Length slot must reflect exact expanded body length"
+    );
+    let wire_json: serde_json::Value = serde_json::from_slice(&wire_body).unwrap();
+    assert_eq!(wire_json["data"], expected_b64);
+    http_task.abort();
+
+    // 2. Verify WebSocket text send expands deferred handles before transmission.
+    let ws_server = test_server().await;
+    let ws_net = network(&ws_server.url, Arc::new(VendorWebSocketPool::default()))
+        .with_inline_media(Some(registry));
+    let socket = checkout(&ws_net, &ws_server.url).await;
+    socket
+        .send(WebSocketMessage::Text(format!("{{\"img\":\"{token}\"}}")))
+        .await
+        .expect("send expanded WebSocket text frame");
+    let reply = socket
+        .next()
+        .await
+        .expect("read WebSocket echo")
+        .expect("echo frame");
+    let WebSocketMessage::Text(ack_text) = reply else {
+        panic!("expected echoed text frame");
+    };
+    assert_eq!(ack_text, format!("ack:{{\"img\":\"{expected_b64}\"}}"));
+}

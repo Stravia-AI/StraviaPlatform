@@ -277,6 +277,7 @@ pub(crate) struct VendorNetwork {
     response_continuation_available: Arc<AtomicBool>,
     send_admission: Option<crate::rpm::SendAdmission>,
     cookie_scope: Option<Arc<CookieScope>>,
+    inline_media: Option<Arc<crate::media::inline_registry::InlineMediaRegistry>>,
 }
 
 enum CookieScope {
@@ -338,7 +339,40 @@ impl VendorNetwork {
             response_continuation_available: Arc::new(AtomicBool::new(false)),
             send_admission: None,
             cookie_scope: None,
+            inline_media: None,
         }
+    }
+
+    pub(crate) fn with_inline_media(
+        mut self,
+        inline_media: Option<Arc<crate::media::inline_registry::InlineMediaRegistry>>,
+    ) -> Self {
+        self.inline_media = inline_media;
+        self
+    }
+
+    async fn expand_inline_media_bytes(&self, body: Vec<u8>) -> Result<Vec<u8>, HostFailure> {
+        let Some(registry) = self.inline_media.as_ref() else {
+            return Ok(body);
+        };
+        registry.expand_bytes(body).await.map_err(|error| {
+            HostFailure::new(
+                ErrorKind::Invalid,
+                format!("failed to materialize deferred inline media: {error}"),
+            )
+        })
+    }
+
+    async fn expand_inline_media_text(&self, text: String) -> Result<String, HostFailure> {
+        let Some(registry) = self.inline_media.as_ref() else {
+            return Ok(text);
+        };
+        registry.expand_text(text).await.map_err(|error| {
+            HostFailure::new(
+                ErrorKind::Invalid,
+                format!("failed to materialize deferred inline media: {error}"),
+            )
+        })
     }
 
     pub(crate) fn with_cookie_scope(
@@ -769,10 +803,15 @@ impl VendorNetwork {
             .ok_or_else(|| HostFailure::new(ErrorKind::Unsupported, "unknown network shape"))?;
         let encoded =
             option(&options, net::keys::REQUEST_ENCODING).unwrap_or("identity") != "identity";
+        let has_inline_media = self
+            .inline_media
+            .as_ref()
+            .is_some_and(|registry| !registry.is_empty());
+        let deferred_body_len = encoded || has_inline_media;
         let mut headers = fields::plan_http(
             request.headers.into_vec(),
             &url,
-            (!encoded).then_some(request.body.len()),
+            (!deferred_body_len).then_some(request.body.len()),
             shape,
         )
         .map_err(|error| HostFailure::new(ErrorKind::Invalid, error))?;
@@ -780,11 +819,15 @@ impl VendorNetwork {
         let sending = network.clone();
         let task = tokio::spawn(
             async move {
+                let raw_body = tokio::select! {
+                    _ = sending.cancelled() => return Err(cancelled()),
+                    body = sending.expand_inline_media_bytes(request.body) => body?,
+                };
                 let body = tokio::select! {
                     _ = sending.cancelled() => return Err(cancelled()),
-                    body = http::encode(request.body, &options) => body?,
+                    body = http::encode(raw_body, &options) => body?,
                 };
-                if encoded {
+                if deferred_body_len {
                     let shape = sending
                         .shapes
                         .get(option(&options, net::keys::SHAPE).unwrap_or("default"))
@@ -1464,6 +1507,23 @@ impl HostWebSocket for ScopedWebSocket {
             self.socket.lock().await.take();
             return Err(failure);
         }
+        let message = match message {
+            WebSocketMessage::Text(text) => {
+                let expanded = tokio::select! {
+                    _ = self.network.cancelled() => return Err(cancelled()),
+                    result = self.network.expand_inline_media_text(text) => result?,
+                };
+                WebSocketMessage::Text(expanded)
+            }
+            WebSocketMessage::Binary(bytes) => {
+                let expanded = tokio::select! {
+                    _ = self.network.cancelled() => return Err(cancelled()),
+                    result = self.network.expand_inline_media_bytes(bytes) => result?,
+                };
+                WebSocketMessage::Binary(expanded)
+            }
+            other => other,
+        };
         self.wire_message("upstream_request", &message);
         let mut guard = self.socket.lock().await;
         let socket = guard
