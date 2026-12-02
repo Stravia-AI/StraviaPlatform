@@ -190,7 +190,7 @@ def _native_route(env: dict[str, Any], base_url: str, name: str, *, vendor: str 
     provider_id = body["data"]["id"]
     status, body = http_request("POST", f"{env['admin']}/api/v1/providers/{provider_id}/models", payload={"model_id": "native-model", "metadata": {"name": name, "modalities": {"input": ["text"], "output": ["text"]}, "reasoning_efforts": ["none", "low", "medium", "high"], "limit": {"context": 100000}}}, headers=env["auth"])
     assert status == 201, body
-    status, body = http_request("POST", f"{env['admin']}/api/v1/models", payload={"model_id": name, "purpose": "inference", "targets": [{"provider_id": provider_id, "model": "native-model"}]}, headers=env["auth"])
+    status, body = http_request("POST", f"{env['admin']}/api/v1/models", payload={"model_id": name, "purpose": "inference", "targets": [{"backend_kind": "provider", "provider_id": provider_id, "model": "native-model"}]}, headers=env["auth"])
     assert status == 200 and "data" in body, body
     route_id = body["data"]["id"]
     status, body = http_request("POST", f"{env['admin']}/api/v1/api-keys", payload={"name": name, "model_ids": [route_id]}, headers=env["auth"])
@@ -396,6 +396,7 @@ def _fallback_target(env, model, fallback_model):
         assert status == 200, body
         target = body["data"]["targets"][0]
         targets.append({
+            "backend_kind": "provider",
             "provider_id": target["provider_id"], "model": target["model"],
             "priority": priority, "enabled": True,
             "target_retry_budget": 1, "target_cooldown_ms": 0,

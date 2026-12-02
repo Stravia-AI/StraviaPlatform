@@ -358,7 +358,12 @@ async fn image_reference_blocks_text_even_when_disabled_until_explicitly_cleared
         )
         .await
         .expect_err("disabled image generation still holds its Route reference");
-    assert!(error.to_string().contains("ROUTE_IMAGE_GENERATION_BOUND"));
+    let in_use = error
+        .downcast_ref::<crate::ResourceInUseError>()
+        .expect("changing purpose of bound route must return ResourceInUseError");
+    assert_eq!(in_use.blockers.len(), 1);
+    assert_eq!(in_use.blockers[0].kind, "media_generation");
+    assert_eq!(in_use.blockers[0].id, "image");
     assert_eq!(
         admin.get_model(&route.model_id).await?.purpose,
         Some(crate::db::models::RoutePurpose::ImageGeneration)

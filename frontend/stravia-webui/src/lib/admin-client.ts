@@ -1,6 +1,13 @@
 import type { QueryClient } from '@tanstack/svelte-query'
 import type { StatsFilter, StatsWindow } from '#lib/types/stats.js'
-import { apiBase, authenticatedFetch, decodeAdmin, isTauri } from '#lib/auth.js'
+import {
+  apiBase,
+  authenticatedFetch,
+  decodeAdmin,
+  isResourceConflictError,
+  isTauri,
+  ResourceConflictError,
+} from '#lib/auth.js'
 import type { ConnectClientApplyPlan } from '#lib/connect-client-apply.js'
 import type { ConnectClientApplyRequest } from '#lib/connect.js'
 import type { Locale } from '#lib/paraglide/runtime.js'
@@ -117,9 +124,13 @@ import type {
   MarketplaceView,
   MarketplaceInstallInput,
   MarketplaceProgress,
+  ResourceBlocker,
+  WorkerSummaryView,
+  WorkerModelInventoryItem,
 } from '#lib/types.js'
 
-export { isTauri }
+export { isResourceConflictError, isTauri, ResourceConflictError }
+export type { ResourceBlocker }
 
 export interface ArtifactS3Settings {
   endpoint: string
@@ -535,6 +546,11 @@ export const admin = {
       request<Route>('POST', `/models/${encodeURIComponent(routeId)}/target-groups/thinking-map/regenerate`, input),
     targetStatuses: (routeId: string) =>
       request<TargetRuntimeStatus[]>('GET', `/models/${encodeURIComponent(routeId)}/target-statuses`),
+  },
+  workers: {
+    list: () => request<WorkerSummaryView[]>('GET', '/workers'),
+    listModels: (workerId: string) =>
+      request<WorkerModelInventoryItem[]>('GET', `/workers/${encodeURIComponent(workerId)}/models`),
   },
   apiKeys: {
     list: () => request<ApiKey[]>('GET', '/api-keys'),

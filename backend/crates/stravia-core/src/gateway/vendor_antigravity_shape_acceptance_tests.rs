@@ -377,7 +377,7 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
             "antigravity":{"default":model,"variants":[{"id":model,"metadata":{"apiProvider":1,"modelProvider":4}}]}}),
         template_id: None,
     }).await?;
-    let route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":"agy-lifecycle", "purpose":"inference", "targets":[{"provider_id":provider.id,"model":model,"enabled":true,"target_retry_budget":0}]}))?).await?;
+    let route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":"agy-lifecycle", "purpose":"inference", "targets":[{"backend_kind":"provider","provider_id":provider.id,"model":model,"enabled":true,"target_retry_budget":0}]}))?).await?;
     let mut route_ids = vec![route.id];
     gateway
         .admin()
@@ -398,8 +398,8 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
         template_id: None,
     }).await?;
     let fallback_route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":"agy-mixed-fallback","purpose":"inference","targets":[
-        {"provider_id":provider.id,"model":model,"enabled":true,"priority":100,"target_retry_budget":0,"target_cooldown_ms":0},
-        {"provider_id":fallback_provider.id,"model":fallback_model,"enabled":true,"priority":0,"target_retry_budget":0,"target_cooldown_ms":0}
+        {"backend_kind":"provider","provider_id":provider.id,"model":model,"enabled":true,"priority":100,"target_retry_budget":0,"target_cooldown_ms":0},
+        {"backend_kind":"provider","provider_id":fallback_provider.id,"model":fallback_model,"enabled":true,"priority":0,"target_retry_budget":0,"target_cooldown_ms":0}
     ]}))?).await?;
     route_ids.push(fallback_route.id);
     for (model, route, api_provider) in [
@@ -411,10 +411,10 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
                 "antigravity":{"default":model,"variants":[{"id":model,"metadata":{"apiProvider":api_provider,"modelProvider":1}}]}}),
             template_id: None,
         }).await?;
-        let route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":route,"purpose":"inference","targets":[{"provider_id":provider.id,"model":model,"enabled":true,"target_retry_budget":0}]}))?).await?;
+        let route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":route,"purpose":"inference","targets":[{"backend_kind":"provider","provider_id":provider.id,"model":model,"enabled":true,"target_retry_budget":0}]}))?).await?;
         route_ids.push(route.id);
     }
-    let retry_route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":"agy-retry","purpose":"inference","targets":[{"provider_id":provider.id,"model":model,"enabled":true,"target_retry_budget":1,"target_cooldown_ms":0}]}))?).await?;
+    let retry_route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":"agy-retry","purpose":"inference","targets":[{"backend_kind":"provider","provider_id":provider.id,"model":model,"enabled":true,"target_retry_budget":1,"target_cooldown_ms":0}]}))?).await?;
     route_ids.push(retry_route.id);
     let key = gateway.admin().create_api_key(serde_json::from_value(json!({"name":"lifecycle", "model_ids":route_ids, "transparent_injection_enabled":false}))?).await?;
     let root = lifecycle_response(

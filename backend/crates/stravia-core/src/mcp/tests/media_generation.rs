@@ -1243,8 +1243,8 @@ async fn route_failover_handles_typed_status_and_transport_failures() {
             .unwrap();
         fixture.app.gateway.admin().update_model(&fixture.route_id, serde_json::from_value(json!({
             "targets":[
-                {"provider_id":provider,"model":"gpt-5.4","enabled":true,"priority":100,"target_retry_budget":0},
-                {"provider_id":provider,"model":"gpt-5.2","enabled":true,"priority":0,"target_retry_budget":0}
+                {"backend_kind":"provider","provider_id":provider,"model":"gpt-5.4","enabled":true,"priority":100,"target_retry_budget":0},
+                {"backend_kind":"provider","provider_id":provider,"model":"gpt-5.2","enabled":true,"priority":0,"target_retry_budget":0}
             ]
         })).unwrap()).await.unwrap();
         fixture.replies.lock().push_back(failure);

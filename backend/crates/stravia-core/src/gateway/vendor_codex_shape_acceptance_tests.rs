@@ -318,7 +318,7 @@ async fn acceptance(http: bool) -> anyhow::Result<()> {
         metadata: json!({"id":MODEL,"name":MODEL,"modalities":{"input":["text"],"output":["text"]}}), template_id: None,
     }).await?;
     let route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":ROUTE,"purpose":"inference",
-        "targets":[{"provider_id":provider.id,"model":MODEL,"enabled":true,"target_retry_budget":1}]}))?).await?;
+        "targets":[{"backend_kind":"provider","provider_id":provider.id,"model":MODEL,"enabled":true,"target_retry_budget":1}]}))?).await?;
     let key = gateway.admin().create_api_key(serde_json::from_value(json!({"name":"Codex acceptance", "model_ids":[route.id],"transparent_injection_enabled":false}))?).await?;
     let server = tokio::spawn(serve(listener, acceptor, http));
     let response = tokio::time::timeout(
@@ -485,7 +485,7 @@ async fn legacy_boundary_continuation(
         metadata: json!({"id":MODEL,"name":MODEL,"use_responses_lite":true,"reasoning_efforts":["xhigh"],"modalities":{"input":["text"],"output":["text"]}}), template_id: None,
     }).await?;
     let route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":ROUTE,"purpose":"inference",
-        "targets":[{"provider_id":provider.id,"model":MODEL,"enabled":true,"target_retry_budget":0}]}))?).await?;
+        "targets":[{"backend_kind":"provider","provider_id":provider.id,"model":MODEL,"enabled":true,"target_retry_budget":0}]}))?).await?;
     let key = gateway.admin().create_api_key(serde_json::from_value(json!({"name":"Codex continuation", "model_ids":[route.id],"transparent_injection_enabled":false}))?).await?;
     let (captured, mut requests) = mpsc::unbounded_channel::<Value>();
     let server = tokio::spawn(async move {

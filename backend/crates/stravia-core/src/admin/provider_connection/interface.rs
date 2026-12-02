@@ -721,10 +721,10 @@ mod tests {
             )
             .await?;
         admin
-            .bind_route(BindRouteInput {
+            .bind_route(BindRouteInput::Provider {
                 route_id: None,
                 provider_id: provider.id.clone(),
-                provider_model_id: "disposable-model".into(),
+                model: "disposable-model".into(),
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,

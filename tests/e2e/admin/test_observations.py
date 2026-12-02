@@ -73,11 +73,12 @@ def _create_route(
         "model_id": name,
         "purpose": "inference",
         "display_name": f"{name} display",
-        "targets": [{"provider_id": provider_id, "model": "gpt-4o-mini"}],
+        "targets": [{"backend_kind": "provider", "provider_id": provider_id, "model": "gpt-4o-mini"}],
     }
     if retry_budget is not None or first_token_timeout_ms is not None:
         route_payload["targets"] = [
             {
+                "backend_kind": "provider",
                 "provider_id": provider_id,
                 "model": "gpt-4o-mini",
                 "enabled": True,

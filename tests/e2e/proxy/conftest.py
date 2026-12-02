@@ -161,7 +161,7 @@ def _configure_proxy_routes(
                 payload={
                     "model_id": replay_model,
                     "purpose": "inference",
-                    "targets": [{"provider_id": provider_ids[protocol], "model": replay_model}],
+                    "targets": [{"backend_kind": "provider", "provider_id": provider_ids[protocol], "model": replay_model}],
                 },
                 headers=admin_headers,
             )

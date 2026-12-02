@@ -1801,7 +1801,7 @@ async fn route_purpose_http_contract_rejects_invalid_and_mismatched_writes() -> 
     let app = create_unprotected_router(gateway);
     let base = serde_json::json!({
         "model_id": "modality-contract",
-        "targets": [{"provider_id": provider.id, "model": "vision"}]
+        "targets": [{"backend_kind": "provider", "provider_id": provider.id, "model": "vision"}]
     });
     for modality in [
         None,
@@ -1931,8 +1931,9 @@ async fn route_bind_endpoint_owns_one_click_target_creation() -> anyhow::Result<
         .await?;
     let app = create_unprotected_router(gateway);
     let body = serde_json::to_vec(&serde_json::json!({
+        "backend_kind": "provider",
         "provider_id": provider.id,
-        "provider_model_id": "route-model"
+        "model": "route-model"
     }))?;
 
     for _ in 0..2 {
@@ -3176,6 +3177,7 @@ async fn target_group_thinking_map_endpoints_update_shared_members_and_preserve_
                         "purpose": "inference",
                         "targets": [
                             {
+                                "backend_kind": "provider",
                                 "provider_id": provider_ids[0],
                                 "model": "shared-model",
                                 "enabled": true,
@@ -3185,6 +3187,7 @@ async fn target_group_thinking_map_endpoints_update_shared_members_and_preserve_
                                 "thinking_level_map": hidden_all,
                             },
                             {
+                                "backend_kind": "provider",
                                 "provider_id": provider_ids[1],
                                 "model": "shared-model",
                                 "enabled": true,
@@ -3394,6 +3397,376 @@ async fn worker_stats_and_observation_worker_filter_http_endpoints() -> anyhow::
         .await?;
     assert_eq!(obs_upstream.status(), StatusCode::OK);
 
+    gateway.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn polymorphic_models_http_api_bind_unbind_target_statuses_and_409_blockers()
+-> anyhow::Result<()> {
+    use stravia_core::worker::{ControlFrame, WorkerControlStream};
+    use stravia_worker_contract::{
+        HardwareSnapshot, Hello, ModelCapabilityMetadata, ModelInstallState, ModelPurposeKind,
+        NodeSnapshot, PlatformToWorkerMessage, ProtocolVersion, RuntimeId, RuntimeSnapshot,
+        StorageSnapshot, TelemetrySnapshot, WorkerEngineId, WorkerModelId, WorkerModelSnapshot,
+        WorkerToPlatformMessage,
+    };
+
+    let data_dir = tempfile::tempdir()?;
+    let gateway = memory_gateway(data_dir.path()).await?;
+    let provider = gateway
+        .admin()
+        .create_provider(CreateProvider {
+            name: Some("Hybrid Audio Provider".into()),
+            source: ProviderSourceInput::Custom {
+                vendor: "custom".into(),
+                channel: "default".into(),
+                protocol: Some("openai-compatible".into()),
+                base_url: "https://example.test/v1".into(),
+                models_source: None,
+                static_models: None,
+            },
+            credential: ProviderCredentialInput::None,
+            vendor_options: Default::default(),
+            proxy_mode: "none".into(),
+        })
+        .await?;
+    gateway
+        .admin()
+        .create_manual_provider_model(
+            &provider.id,
+            "cloud-tts",
+            CreateManualProviderModel {
+                metadata: serde_json::json!({
+                    "id": "cloud-tts",
+                    "name": "Cloud TTS",
+                    "modalities": {"input": ["text"], "output": ["audio"]},
+                    "capabilities": ["audio_speech"]
+                }),
+                template_id: None,
+            },
+        )
+        .await?;
+    gateway
+        .admin()
+        .create_manual_provider_model(
+            &provider.id,
+            "cloud-img",
+            CreateManualProviderModel {
+                metadata: serde_json::json!({
+                    "id": "cloud-img",
+                    "name": "Cloud Image",
+                    "modalities": {"input": ["text"], "output": ["image"]}
+                }),
+                template_id: None,
+            },
+        )
+        .await?;
+
+    // Create worker + model + connect live mock worker reporting queued_tasks = 3
+    let created_worker = gateway
+        .admin()
+        .create_worker(stravia_core::admin::workers::CreateWorkerRequest {
+            name: "http-audio-worker".into(),
+            notes: None,
+            tags: None,
+            node_policy: None,
+        })
+        .await?;
+    let worker_id = created_worker.worker.id.clone();
+    let enrolled = gateway
+        .worker_auth()
+        .enroll_worker(&created_worker.enrollment_token.token, None)
+        .await?;
+    let auth_worker = gateway
+        .worker_auth()
+        .authenticate_worker_bearer(enrolled.worker_credential.expose_secret())
+        .await?;
+    gateway
+        .storage
+        .workers()
+        .sync_worker_models(
+            &worker_id,
+            &[stravia_core::worker::ReportedWorkerModel {
+                engine_id: "audiocpp".into(),
+                model_id: "kokoro".into(),
+                install_state: ModelInstallState::Ready,
+                disk_bytes: 128_000_000,
+                capabilities: ModelCapabilityMetadata {
+                    supported_purposes: vec![ModelPurposeKind::AudioSpeech],
+                    supports_streaming: true,
+                    ..Default::default()
+                },
+                source: None,
+                last_reported_at: 1_700_000_000_000,
+            }],
+            1_700_000_000_000,
+        )
+        .await?;
+
+    // Connect a live worker stream to verify live worker_online + active_queue_depth
+    let (mut client_stream, server_stream) = WorkerControlStream::duplex(32);
+    let registry = gateway.worker_connection_registry().clone();
+    let serve_handle =
+        tokio::spawn(async move { registry.serve_connection(auth_worker, server_stream).await });
+
+    // Send Hello + Heartbeat with queued_tasks = 3
+    let hello = WorkerToPlatformMessage::Hello(Box::new(Hello {
+        runtime_id: RuntimeId::new("rt-http-1"),
+        protocol_version: ProtocolVersion::new(1, 0),
+        worker_software_version: "0.7.10".into(),
+        supported_features: vec![],
+        snapshot: NodeSnapshot {
+            hardware: HardwareSnapshot {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                hostname: Some("test-host".into()),
+                cpu_model: "Test CPU".into(),
+                cpu_cores: 8,
+                total_memory_bytes: 16 * 1024 * 1024 * 1024,
+                available_memory_bytes: 12 * 1024 * 1024 * 1024,
+                gpu_devices: vec![],
+                storage: StorageSnapshot {
+                    runtime_root_total_bytes: 100 * 1024 * 1024 * 1024,
+                    runtime_root_available_bytes: 50 * 1024 * 1024 * 1024,
+                    state_dir_available_bytes: None,
+                },
+            },
+            runtime: RuntimeSnapshot {
+                worker_software_version: "0.7.10".into(),
+                protocol_version: ProtocolVersion::new(1, 0),
+                supported_features: vec![],
+                installed_components: vec![],
+                installed_engines: vec![],
+            },
+            models: vec![WorkerModelSnapshot {
+                engine_id: WorkerEngineId::new("audiocpp"),
+                model_id: WorkerModelId::new("kokoro"),
+                install_state: ModelInstallState::Ready,
+                disk_bytes: 128_000_000,
+                shared_blob_bytes: None,
+                capabilities: ModelCapabilityMetadata {
+                    supported_purposes: vec![ModelPurposeKind::AudioSpeech],
+                    supports_streaming: true,
+                    ..Default::default()
+                },
+                source: None,
+            }],
+            capability_slots: vec![],
+            available_capabilities: vec![stravia_worker_contract::WorkerCapability::Tts],
+        },
+        active_task_ids: vec![],
+        completed_unacked_task_ids: vec![],
+        active_ext_sessions: vec![],
+        active_download_jobs: vec![],
+    }));
+    client_stream
+        .sink
+        .send(ControlFrame::Text(serde_json::to_string(&hello)?))
+        .await?;
+    let ack = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        client_stream.source.recv(),
+    )
+    .await??
+    .expect("expected HelloAck");
+    let ControlFrame::Text(ack_txt) = ack else {
+        panic!("expected HelloAck text frame");
+    };
+    let msg: PlatformToWorkerMessage = serde_json::from_str(&ack_txt)?;
+    assert!(matches!(msg, PlatformToWorkerMessage::HelloAck(_)));
+
+    let hb = WorkerToPlatformMessage::Heartbeat(stravia_worker_contract::Heartbeat {
+        seq: 1,
+        telemetry: Some(TelemetrySnapshot {
+            active_tasks: 1,
+            queued_tasks: 3,
+            active_downloads: 0,
+            ..Default::default()
+        }),
+    });
+    client_stream
+        .sink
+        .send(ControlFrame::Text(serde_json::to_string(&hb)?))
+        .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let app = create_unprotected_router(gateway.clone());
+
+    // 1. Implicit provider-only payload without backend_kind MUST fail (zero shims)
+    let implicit = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/models")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&serde_json::json!({
+                    "model_id": "bad-implicit",
+                    "purpose": "audio_speech",
+                    "targets": [{"provider_id": provider.id, "model": "cloud-tts"}]
+                }))?))?,
+        )
+        .await?;
+    assert!(implicit.status().is_client_error());
+
+    // 2. Create mixed audio_speech route with provider + worker + PerMillionCharacters billing
+    let created = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/models")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&serde_json::json!({
+                    "model_id": "tts-http",
+                    "purpose": "audio_speech",
+                    "billing": {
+                        "mode": "per_million_characters",
+                        "amount": "12.5",
+                        "currency": "usd"
+                    },
+                    "targets": [
+                        {
+                            "backend_kind": "provider",
+                            "provider_id": provider.id,
+                            "model": "cloud-tts",
+                            "priority": 10
+                        },
+                        {
+                            "backend_kind": "worker",
+                            "worker_id": worker_id,
+                            "engine_id": "audiocpp",
+                            "model": "kokoro",
+                            "priority": 10,
+                            "max_queue_wait_ms": 2500
+                        }
+                    ]
+                }))?))?,
+        )
+        .await?;
+    assert_eq!(created.status(), StatusCode::OK);
+    let created_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(created.into_body(), usize::MAX).await?)?;
+    assert_eq!(created_json["data"]["purpose"], "audio_speech");
+    assert_eq!(
+        created_json["data"]["billing"]["mode"],
+        "per_million_characters"
+    );
+    assert_eq!(
+        created_json["data"]["targets"].as_array().map(Vec::len),
+        Some(2)
+    );
+
+    // 3. GET /api/v1/models/{route_id}/target-statuses returns live worker fields
+    let status_resp = app
+        .clone()
+        .oneshot(Request::get("/api/v1/models/tts-http/target-statuses").body(Body::empty())?)
+        .await?;
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(status_resp.into_body(), usize::MAX).await?)?;
+    let statuses = status_json["data"].as_array().expect("statuses array");
+    assert_eq!(statuses.len(), 2);
+    let worker_status = statuses
+        .iter()
+        .find(|s| s["backend_kind"] == "worker")
+        .expect("worker status");
+    assert_eq!(worker_status["worker_id"], worker_id);
+    assert_eq!(worker_status["engine_id"], "audiocpp");
+    assert_eq!(worker_status["model"], "kokoro");
+    assert_eq!(worker_status["worker_online"], true);
+    assert_eq!(worker_status["model_ready"], true);
+    assert_eq!(worker_status["active_queue_depth"], 3);
+
+    // 4. POST /api/v1/models/bind & /unbind for worker target
+    let bind_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/models/bind")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&serde_json::json!({
+                    "backend_kind": "worker",
+                    "worker_id": worker_id,
+                    "engine_id": "audiocpp",
+                    "model": "kokoro",
+                    "max_queue_wait_ms": 1500
+                }))?))?,
+        )
+        .await?;
+    assert_eq!(bind_resp.status(), StatusCode::OK);
+    let unbind_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/models/unbind")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&serde_json::json!({
+                    "backend_kind": "worker",
+                    "route_id": "kokoro",
+                    "worker_id": worker_id,
+                    "engine_id": "audiocpp",
+                    "model": "kokoro"
+                }))?))?,
+        )
+        .await?;
+    assert_eq!(unbind_resp.status(), StatusCode::OK);
+
+    // 5. 409 resource_in_use blockers[] on PUT purpose change & DELETE of bound route
+    let img_create = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/models")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&serde_json::json!({
+                    "model_id": "img-http-bound",
+                    "purpose": "image_generation",
+                    "targets": [{
+                        "backend_kind": "provider",
+                        "provider_id": provider.id,
+                        "model": "cloud-img"
+                    }]
+                }))?))?,
+        )
+        .await?;
+    assert_eq!(img_create.status(), StatusCode::OK);
+    gateway
+        .storage
+        .settings()
+        .set(
+            "media_generation_config",
+            &serde_json::json!({"enabled": false, "image": {"route_id": "img-http-bound"}})
+                .to_string(),
+        )
+        .await?;
+
+    let conflict_put = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/models/img-http-bound")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"purpose":"inference"}"#))?,
+        )
+        .await?;
+    assert_eq!(conflict_put.status(), StatusCode::CONFLICT);
+    let conflict_put_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(conflict_put.into_body(), usize::MAX).await?)?;
+    assert_eq!(conflict_put_json["code"], "resource_in_use");
+    assert_eq!(
+        conflict_put_json["params"]["blockers"][0]["kind"],
+        "media_generation"
+    );
+
+    let conflict_del = app
+        .clone()
+        .oneshot(Request::delete("/api/v1/models/img-http-bound").body(Body::empty())?)
+        .await?;
+    assert_eq!(conflict_del.status(), StatusCode::CONFLICT);
+    let conflict_del_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(conflict_del.into_body(), usize::MAX).await?)?;
+    assert_eq!(conflict_del_json["code"], "resource_in_use");
+    assert_eq!(
+        conflict_del_json["params"]["blockers"][0]["kind"],
+        "media_generation"
+    );
+
+    drop(client_stream);
+    serve_handle.abort();
     gateway.shutdown().await;
     Ok(())
 }

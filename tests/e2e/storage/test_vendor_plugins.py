@@ -139,7 +139,7 @@ def _create_connection(
             "model_id": model_id,
             "purpose": "inference",
             "display_name": f"{name} route",
-            "targets": [{"provider_id": provider_id, "model": "fixture-model"}],
+            "targets": [{"backend_kind": "provider", "provider_id": provider_id, "model": "fixture-model"}],
         },
     )
     assert status == 200, body

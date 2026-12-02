@@ -1,4 +1,41 @@
 import * as m from '#lib/paraglide/messages.js'
+import type { ResourceBlocker } from '#lib/types/worker.js'
+
+export class ResourceConflictError extends Error {
+  readonly status = 409 as const
+  readonly code = 'resource_in_use' as const
+  readonly blockers: ResourceBlocker[]
+  readonly params?: Record<string, unknown>
+
+  constructor(message: string, blockers: ResourceBlocker[], params?: Record<string, unknown>) {
+    super(message)
+    this.name = 'ResourceConflictError'
+    this.blockers = blockers
+    this.params = params
+  }
+}
+
+export function isResourceConflictError(error: unknown): error is ResourceConflictError {
+  return error instanceof ResourceConflictError
+}
+
+function parseResourceBlockers(params?: Record<string, unknown>): ResourceBlocker[] {
+  const raw = params?.blockers
+  if (!Array.isArray(raw)) return []
+  return raw.flatMap((entry): ResourceBlocker[] => {
+    if (!entry || typeof entry !== 'object') return []
+    const item = entry as Record<string, unknown>
+    if (typeof item.kind !== 'string' || typeof item.id !== 'string' || typeof item.label !== 'string') return []
+    return [
+      {
+        kind: item.kind,
+        id: item.id,
+        label: item.label,
+        detail: typeof item.detail === 'string' ? item.detail : null,
+      },
+    ]
+  })
+}
 
 export type AuthMode = 'setup' | 'server' | 'desktop' | 'unavailable'
 
@@ -85,6 +122,10 @@ export async function decodeAdmin<T>(response: Response): Promise<T> {
         : undefined
     const message =
       typeof object?.error === 'string' ? object.error : (structured?.message ?? `HTTP ${response.status}`)
+    const code = structured?.code ?? object?.code
+    if (response.status === 409 && code === 'resource_in_use') {
+      throw new ResourceConflictError(message, parseResourceBlockers(object?.params), object?.params)
+    }
     const error = new Error(message) as Error & {
       code?: string
       params?: Record<string, unknown>
@@ -92,7 +133,7 @@ export async function decodeAdmin<T>(response: Response): Promise<T> {
       details?: ErrorPayload['details']
     }
     error.status = response.status
-    if (structured?.code ?? object?.code) error.code = structured?.code ?? object?.code
+    if (code) error.code = code
     if (object?.params) error.params = object.params
     if (object?.details) error.details = object.details
     throw error

@@ -536,9 +536,9 @@ def test_target_retries_and_failover_keep_provider_text_protected(admin_env: dic
         status, body = http_request(
             "PUT", f"{env['admin']}/api/v1/models/{model}",
             payload={"targets": [
-                {"provider_id": first_provider, "model": "gpt-4o-mini", "priority": 1,
+                {"backend_kind": "provider", "provider_id": first_provider, "model": "gpt-4o-mini", "priority": 1,
                  "target_retry_budget": 1, "target_cooldown_ms": 0},
-                {"provider_id": second_provider, "model": "gpt-4o-mini", "priority": 0,
+                {"backend_kind": "provider", "provider_id": second_provider, "model": "gpt-4o-mini", "priority": 0,
                  "target_retry_budget": 0, "target_cooldown_ms": 0},
             ]},
             headers=env["auth"],
