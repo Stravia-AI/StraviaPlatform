@@ -99,8 +99,6 @@ import type {
   ExternalSearchRoute,
   MediaUnderstandingConfigView,
   MediaUnderstandingKind,
-  AudioUnderstandingMode,
-  EligibleSttRoute,
   UpdateMediaUnderstandingConfig,
   MediaGenerationConfig,
   MediaGenerationConfigView,

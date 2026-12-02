@@ -391,6 +391,22 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       return m.media_generation_provider_missing({}, options)
     case 'media_generation_target_incompatible':
       return m.media_generation_target_incompatible({}, options)
+    case 'MEDIA_UNDERSTANDING_STT_ROUTE_REQUIRED':
+      return m.backend_error_media_understanding_stt_route_required({}, options)
+    case 'MEDIA_UNDERSTANDING_STT_ROUTE_UNAVAILABLE':
+      return m.backend_error_media_understanding_stt_route_unavailable({}, options)
+    case 'MEDIA_UNDERSTANDING_MODEL_REQUIRED':
+      return m.backend_error_media_understanding_model_required({}, options)
+    case 'MEDIA_UNDERSTANDING_MODEL_UNAVAILABLE':
+      return m.backend_error_media_understanding_model_unavailable({}, options)
+    case 'MEDIA_UNDERSTANDING_THINKING_LEVEL_REQUIRED':
+      return m.backend_error_media_understanding_thinking_level_required({}, options)
+    case 'MEDIA_UNDERSTANDING_THINKING_LEVEL_UNAVAILABLE':
+      return m.backend_error_media_understanding_thinking_level_unavailable({}, options)
+    case 'MEDIA_UNDERSTANDING_MODE_UNSUPPORTED':
+      return m.backend_error_media_understanding_mode_unsupported({}, options)
+    case 'MEDIA_UNDERSTANDING_CONFIG_UNAVAILABLE':
+      return m.backend_error_media_understanding_config_unavailable({}, options)
     default:
       return m.backend_error_unknown({ message: payload.message || raw }, options)
   }
