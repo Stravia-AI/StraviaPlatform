@@ -484,6 +484,7 @@ mod tests {
             id: "media-route".into(),
             is_enabled: true,
             text_output: true,
+            audio_transcription: false,
             targets: vec![
                 crate::host::MediaTarget {
                     provider_id: "native".into(),

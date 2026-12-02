@@ -1425,6 +1425,22 @@ impl AudioTranscriptDerivativeStore for MemoryStorage {
             .cloned())
     }
 
+    async fn find_latest_for_source(
+        &self,
+        principal: &str,
+        source_artifact_id: &str,
+    ) -> anyhow::Result<Option<AudioTranscriptDerivativeRecord>> {
+        let state = self.worker_state.read().await;
+        Ok(state
+            .audio_transcripts
+            .values()
+            .filter(|row| {
+                row.principal == principal && row.source_artifact_id == source_artifact_id
+            })
+            .max_by_key(|row| row.created_at)
+            .cloned())
+    }
+
     async fn insert_ignore(&self, input: UpsertAudioTranscriptDerivative) -> anyhow::Result<bool> {
         let source_artifact_id =
             normalize_non_empty(&input.source_artifact_id, "source_artifact_id")?;
@@ -1455,6 +1471,15 @@ impl AudioTranscriptDerivativeStore for MemoryStorage {
             },
         );
         Ok(true)
+    }
+
+    async fn delete_by_artifact(&self, artifact_id: &str) -> anyhow::Result<u64> {
+        let mut state = self.worker_state.write().await;
+        let before = state.audio_transcripts.len();
+        state.audio_transcripts.retain(|_, row| {
+            row.source_artifact_id != artifact_id && row.derivative_artifact_id != artifact_id
+        });
+        Ok((before - state.audio_transcripts.len()) as u64)
     }
 
     async fn purge_principal(&self, principal: &str) -> anyhow::Result<u64> {

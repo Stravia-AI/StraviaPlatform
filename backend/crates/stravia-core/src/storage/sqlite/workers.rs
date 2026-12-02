@@ -2209,6 +2209,25 @@ impl AudioTranscriptDerivativeStore for SqliteStorage {
         Ok(row.map(Into::into))
     }
 
+    async fn find_latest_for_source(
+        &self,
+        principal: &str,
+        source_artifact_id: &str,
+    ) -> anyhow::Result<Option<AudioTranscriptDerivativeRecord>> {
+        let row = sqlx::query_as::<_, AudioTranscriptRow>(
+            "SELECT source_artifact_id, stt_route_id, params_hash, principal, \
+                    derivative_artifact_id, audio_duration_ms, created_at \
+             FROM audio_transcript_derivatives \
+             WHERE source_artifact_id = ? AND principal = ? \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(source_artifact_id)
+        .bind(principal)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Into::into))
+    }
+
     async fn insert_ignore(&self, input: UpsertAudioTranscriptDerivative) -> anyhow::Result<bool> {
         let source_artifact_id =
             normalize_non_empty(&input.source_artifact_id, "source_artifact_id")?;
@@ -2241,6 +2260,20 @@ impl AudioTranscriptDerivativeStore for SqliteStorage {
         .await?;
         tx.commit().await?;
         Ok(res.rows_affected() == 1)
+    }
+
+    async fn delete_by_artifact(&self, artifact_id: &str) -> anyhow::Result<u64> {
+        let mut tx = self.pool.begin_write().await?;
+        let res = sqlx::query(
+            "DELETE FROM audio_transcript_derivatives \
+             WHERE source_artifact_id = ? OR derivative_artifact_id = ?",
+        )
+        .bind(artifact_id)
+        .bind(artifact_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected())
     }
 
     async fn purge_principal(&self, principal: &str) -> anyhow::Result<u64> {

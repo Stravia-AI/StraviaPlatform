@@ -198,6 +198,16 @@ impl<'a> RouteModule<'a> {
                     serde_json::json!({"route_id": route_id, "action": "unbind_web_search"}),
                 ));
             }
+            let media_blockers = self
+                .find_media_understanding_route_blockers(&current, Some(purpose))
+                .await?;
+            if !media_blockers.is_empty() {
+                return Err(crate::error::ResourceInUseError::new(
+                    "Unbind this Route in Media Understanding before changing its purpose",
+                    media_blockers,
+                )
+                .into());
+            }
             let retained;
             let targets = match input.targets.as_deref() {
                 Some(targets) => targets,
@@ -606,8 +616,74 @@ impl<'a> RouteModule<'a> {
         }
     }
 
+    async fn find_media_understanding_route_blockers(
+        &self,
+        route: &RouteConfig,
+        new_purpose: Option<RoutePurpose>,
+    ) -> anyhow::Result<Vec<crate::error::ResourceBlocker>> {
+        let mut blockers = Vec::new();
+        let matches_route =
+            |bound: &str| bound == route.id.as_str() || bound == route.model_id.as_str();
+
+        let audio_cfg = crate::media::stt_bridge::load_audio_config(&self.gw.storage)
+            .await
+            .unwrap_or_default();
+        if let Some(stt_id) = audio_cfg.stt_route_id.as_deref()
+            && matches_route(stt_id)
+            && new_purpose != Some(RoutePurpose::AudioTranscription)
+        {
+            blockers.push(crate::error::ResourceBlocker::new(
+                "media_understanding_audio_stt",
+                stravia_media::AUDIO_DEFINITION_ID,
+                "Audio Understanding (STT Bridge)",
+                Some(format!(
+                    "Bound as audio_transcription route ({})",
+                    route.model_id
+                )),
+            ));
+        }
+
+        if let Ok(audio_def) = self
+            .gw
+            .agent_definitions
+            .get_current(&stravia_runtime_contract::agent::AgentDefinitionId::new(
+                stravia_media::AUDIO_DEFINITION_ID,
+            ))
+            .await
+            && (audio_def.config.enabled
+                || audio_cfg.mode == stravia_media::AudioUnderstandingMode::SttBridge)
+            && audio_def
+                .config
+                .model_id
+                .as_deref()
+                .is_some_and(matches_route)
+            && new_purpose != Some(RoutePurpose::Inference)
+        {
+            blockers.push(crate::error::ResourceBlocker::new(
+                "media_understanding_audio",
+                stravia_media::AUDIO_DEFINITION_ID,
+                "Audio Understanding",
+                Some(format!("Bound as inference route ({})", route.model_id)),
+            ));
+        }
+
+        Ok(blockers)
+    }
+
     pub(crate) async fn delete(&self, route_id: &str) -> anyhow::Result<()> {
         let _guard = self.gw.route_media_mutation.lock().await;
+        if let Ok(current) = self.get(route_id).await {
+            let blockers = self
+                .find_media_understanding_route_blockers(&current, None)
+                .await?;
+            if !blockers.is_empty() {
+                return Err(crate::error::ResourceInUseError::new(
+                    "Route is bound by Media Understanding; unbind it before deleting",
+                    blockers,
+                )
+                .into());
+            }
+        }
         self.delete_record(route_id).await
     }
 

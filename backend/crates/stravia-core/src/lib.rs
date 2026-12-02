@@ -62,6 +62,12 @@ pub use gateway::{
     Gateway, GatewayBuilder, GatewayExtensionFactory, GatewayExtensions, PreparedGateway,
     RuntimeStorageKind,
 };
+pub use stravia_media::{
+    ExecutionLocation, FALLBACK_WORKER_UNAVAILABLE_TO_LOCAL, MediaOffloadError,
+    MediaPreprocessCapability, MediaPreprocessOutcome, MediaPreprocessRequest,
+    MediaPreprocessorBackend, NoopMediaPreprocessorBackend, OffloadPolicy,
+    execute_with_offload_policy,
+};
 pub(crate) use tool_execution::{PreparedMarkerExecution, StartedMarkerDelivery};
 pub use worker::{
     AuthenticatedWorker, CE_MAX_ONLINE_WORKERS, CeSingleWorkerAdmissionPolicy,

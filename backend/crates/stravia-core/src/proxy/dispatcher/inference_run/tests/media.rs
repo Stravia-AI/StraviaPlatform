@@ -178,6 +178,7 @@ async fn media_only_injection_rejects_guessed_search_before_research_execution()
                 enabled: true,
                 model_id: Some(parent.id.clone().into()),
                 thinking_level: Some(stravia_runtime_contract::thinking::ThinkingLevel::Medium),
+                ..Default::default()
             },
         )
         .await
@@ -383,6 +384,7 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
                 enabled: true,
                 model_id: Some(media_model.id.into()),
                 thinking_level: Some(stravia_runtime_contract::thinking::ThinkingLevel::Medium),
+                ..Default::default()
             },
         )
         .await
@@ -774,6 +776,7 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
                 enabled: true,
                 model_id: Some(media_model.id.into()),
                 thinking_level: Some(stravia_runtime_contract::thinking::ThinkingLevel::Medium),
+                ..Default::default()
             },
         )
         .await
@@ -907,6 +910,7 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
                 enabled: false,
                 model_id: None,
                 thinking_level: None,
+                ..Default::default()
             },
         )
         .await

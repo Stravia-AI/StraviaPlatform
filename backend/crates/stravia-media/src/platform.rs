@@ -43,6 +43,16 @@ pub fn model_is_eligible(model: &crate::host::MediaRoute, kind: MediaKind) -> bo
         })
 }
 
+/// `audio-understanding(stt_bridge)` 下的文本分析路由：已启用、`inference` 文本输出、至少有一个启用 Target。
+pub fn model_is_text_inference_eligible(model: &crate::host::MediaRoute) -> bool {
+    model.is_enabled && model.text_output && !model.targets.is_empty()
+}
+
+/// `audio-understanding(stt_bridge)` 下的语音转写路由：已启用、`audio_transcription` 用途、至少有一个启用 Target。
+pub fn model_is_stt_eligible(model: &crate::host::MediaRoute) -> bool {
+    model.is_enabled && model.audio_transcription && !model.targets.is_empty()
+}
+
 pub fn output_schema() -> Value {
     serde_json::json!({
         "type": "object",
@@ -82,7 +92,30 @@ pub async fn is_available(
     let Some(model) = model else {
         return false;
     };
-    if !model_is_eligible(&model, kind) {
+    if kind == MediaKind::Audio {
+        let audio_cfg = gateway.host.audio_config().await;
+        match audio_cfg.mode {
+            crate::admin::AudioUnderstandingMode::NativeInference => {
+                if !model_is_eligible(&model, kind) {
+                    return false;
+                }
+            }
+            crate::admin::AudioUnderstandingMode::SttBridge => {
+                if !model_is_text_inference_eligible(&model) {
+                    return false;
+                }
+                let Some(stt_route_id) = audio_cfg.stt_route_id.as_deref() else {
+                    return false;
+                };
+                let Some(stt_route) = gateway.host.active_route(stt_route_id).await else {
+                    return false;
+                };
+                if !model_is_stt_eligible(&stt_route) {
+                    return false;
+                }
+            }
+        }
+    } else if !model_is_eligible(&model, kind) {
         return false;
     }
     gateway.host.authorize_capability(principal).await

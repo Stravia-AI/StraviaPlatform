@@ -829,6 +829,9 @@ impl Gateway {
             worker_admission_policy,
             worker_extension_registry,
             orphan_ephemeral_cleaner,
+            media_preprocessor_backend: Arc::new(parking_lot::RwLock::new(Arc::new(
+                stravia_media::NoopMediaPreprocessorBackend,
+            ))),
             sidecar_bootstrap,
             worker_auth,
             worker_connection_registry,
@@ -883,6 +886,9 @@ impl Gateway {
         }
         if let Some(policy) = ext.worker_admission_policy.take() {
             *gw.worker_admission_policy.write() = policy;
+        }
+        if let Some(backend) = ext.media_preprocessor_backend.take() {
+            *gw.media_preprocessor_backend.write() = backend;
         }
         if !ext.worker_extension_handlers.is_empty() {
             *gw.worker_extension_registry.write() =

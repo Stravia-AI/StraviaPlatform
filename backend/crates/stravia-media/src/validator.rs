@@ -146,11 +146,23 @@ fn answer_markers(answer: &str) -> Result<Vec<&str>, String> {
 
 pub struct MediaReportValidator {
     store: Arc<MediaDerivativeStore>,
+    audio_transcripts: Option<Arc<dyn crate::host::AudioTranscriptEvidenceHost>>,
 }
 
 impl MediaReportValidator {
     pub fn new(store: Arc<MediaDerivativeStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            audio_transcripts: None,
+        }
+    }
+
+    pub fn with_audio_transcripts(
+        mut self,
+        audio_transcripts: Arc<dyn crate::host::AudioTranscriptEvidenceHost>,
+    ) -> Self {
+        self.audio_transcripts = Some(audio_transcripts);
+        self
     }
 
     async fn evidence(
@@ -216,6 +228,26 @@ impl MediaReportValidator {
                     if shown_audio.contains(&source.id) {
                         retained.insert(source.id.clone());
                         evidence.insert(source.id);
+                    } else if source.has_text
+                        && let Some(verifier) = self.audio_transcripts.as_ref()
+                    {
+                        let derivative_id = verifier
+                            .find_verified_transcript_derivative(principal, &source.id)
+                            .await
+                            .map_err(|_| {
+                                AgentRunError::new(
+                                    "media_report_invalid",
+                                    "Media transcript evidence is unavailable",
+                                )
+                            })?;
+                        if let Some(derivative_id) = derivative_id {
+                            // Retain both source and internal transcript derivative,
+                            // but ONLY expose the original audio source Artifact ID
+                            // as citable evidence in `report.artifacts`.
+                            retained.insert(derivative_id);
+                            retained.insert(source.id.clone());
+                            evidence.insert(source.id);
+                        }
                     }
                 }
                 DeclaredKind::Image => {

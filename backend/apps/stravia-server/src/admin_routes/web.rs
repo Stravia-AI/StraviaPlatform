@@ -196,3 +196,7 @@ pub(super) fn web_search_config_error(
     )
         .into_response()
 }
+
+#[cfg(test)]
+#[path = "media_understanding_tests.rs"]
+mod media_understanding_tests;

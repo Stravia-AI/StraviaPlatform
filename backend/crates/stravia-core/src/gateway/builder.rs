@@ -17,6 +17,7 @@ pub struct GatewayBuilder {
     worker_entitlement_provider: Option<Arc<dyn crate::worker::WorkerEntitlementProvider>>,
     worker_admission_policy: Option<Arc<dyn crate::worker::WorkerAdmissionPolicy>>,
     worker_extension_handlers: Vec<Arc<dyn crate::worker::WorkerExtensionHandler>>,
+    media_preprocessor_backend: Option<Arc<dyn stravia_media::MediaPreprocessorBackend>>,
     worker_control_plane_config: Option<crate::worker::WorkerControlPlaneConfig>,
 }
 
@@ -40,6 +41,7 @@ impl GatewayBuilder {
             worker_entitlement_provider: None,
             worker_admission_policy: None,
             worker_extension_handlers: Vec::new(),
+            media_preprocessor_backend: None,
             worker_control_plane_config: None,
         }
     }
@@ -114,6 +116,14 @@ impl GatewayBuilder {
         self
     }
 
+    pub fn media_preprocessor_backend(
+        mut self,
+        backend: Arc<dyn stravia_media::MediaPreprocessorBackend>,
+    ) -> Self {
+        self.media_preprocessor_backend = Some(backend);
+        self
+    }
+
     pub fn maintenance_sweep_hook(
         mut self,
         hook: Arc<dyn crate::worker::MaintenanceSweepHook>,
@@ -172,6 +182,7 @@ impl GatewayBuilder {
             mut worker_entitlement_provider,
             mut worker_admission_policy,
             mut worker_extension_handlers,
+            mut media_preprocessor_backend,
             worker_control_plane_config,
         } = self;
         let mut registry = stravia_web_access::WebProviderRegistry::new();
@@ -209,6 +220,9 @@ impl GatewayBuilder {
                 worker_admission_policy = ext.worker_admission_policy;
             }
             worker_extension_handlers.extend(ext.worker_extension_handlers);
+            if media_preprocessor_backend.is_none() {
+                media_preprocessor_backend = ext.media_preprocessor_backend;
+            }
         }
         if let Some(resolver) = policy_resolver {
             gateway.policy_resolver = resolver;
@@ -218,6 +232,9 @@ impl GatewayBuilder {
         }
         if let Some(guard) = worker_delete_guard {
             *gateway.worker_delete_guard.write() = guard;
+        }
+        if let Some(backend) = media_preprocessor_backend {
+            *gateway.media_preprocessor_backend.write() = backend;
         }
         if let Some(hook) = maintenance_sweep_hook {
             *gateway.maintenance_sweep_hook.write() = hook;
