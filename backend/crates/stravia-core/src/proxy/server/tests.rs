@@ -509,10 +509,7 @@ async fn responses_rejects_ambiguous_credentials() {
             ("authorization", "Bearer primary"),
             ("x-api-key", "different"),
         ],
-        vec![
-            ("authorization", "Bearer primary"),
-            ("x-api-key", ""),
-        ],
+        vec![("authorization", "Bearer primary"), ("x-api-key", "")],
         vec![
             ("authorization", "Bearer primary"),
             ("x-api-key", "primary"),
