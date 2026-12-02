@@ -196,9 +196,12 @@ test('selecting Providers filters the charts and clears API Key selection, and v
   expect(
     requests.some((url) => url.pathname.endsWith('/series') && url.searchParams.get('provider_ids') === 'provider-a'),
   ).toBe(true)
-  // 筛选口径没有请求成功率和模型占比，明确说明而不是留空或显示整体数字。
-  await expect(page.getByText("Request success rate isn't available for a selection.")).toBeVisible()
-  await expect(page.getByText("Model share isn't available for a selection.")).toBeVisible()
+  // 筛选 Provider 后显示上游成功率趋势和对应筛选口径的模型分布。
+  await expect(region(page, 'Upstream success')).toBeVisible()
+  await expect(region(page, 'Models').getByText('Everyday model')).toBeVisible()
+  expect(
+    requests.some((url) => url.pathname.endsWith('/models') && url.searchParams.get('provider_ids') === 'provider-a'),
+  ).toBe(true)
 
   await tableRow(page, 'Providers', 'Beta').click()
   await expect(page.getByRole('status').filter({ hasText: 'Selected Providers: 2' })).toBeVisible()
@@ -210,15 +213,19 @@ test('selecting Providers filters the charts and clears API Key selection, and v
     )
     .toBe('provider-a,provider-b')
 
-  // 选 API Key 会取消全部 Provider，图表改按 API Key 口径。
+  // 选 API Key 会取消全部 Provider，图表改按 API Key 口径并恢复完整请求成功率视图。
   await tableRow(page, 'API Key usage', 'Desktop client').click()
   await expect(tableRow(page, 'Providers', 'Alpha')).toHaveAttribute('aria-selected', 'false')
   await expect(tableRow(page, 'Providers', 'Beta')).toHaveAttribute('aria-selected', 'false')
   await expect(metric(page, 'Input Tokens')).toContainText('222')
   await expect(page.getByRole('status').filter({ hasText: 'Selected API Keys: 1' })).toBeVisible()
+  await expect(region(page, 'Request success')).toBeVisible()
   expect(
     lastRequest(requests, 'overview', (url) => url.searchParams.has('api_key_ids'))?.searchParams.get('api_key_ids'),
   ).toBe('key-a')
+  expect(
+    requests.some((url) => url.pathname.endsWith('/models') && url.searchParams.get('api_key_ids') === 'key-a'),
+  ).toBe(true)
   expect(requests.every((url) => !(url.searchParams.has('api_key_ids') && url.searchParams.has('provider_ids')))).toBe(
     true,
   )
@@ -232,7 +239,7 @@ test('selecting Providers filters the charts and clears API Key selection, and v
   await expect(tableRow(page, 'Providers', 'Beta')).toHaveAttribute('aria-selected', 'false')
   await expect(metric(page, 'Input Tokens')).toContainText('600')
   await expect(page.getByRole('status').filter({ hasText: 'selected' })).toHaveCount(0)
-  await expect(page.getByText("Request success rate isn't available for a selection.")).toHaveCount(0)
+  await expect(region(page, 'Request success')).toBeVisible()
 })
 
 test('mobile rows select by tap or Enter and expose the pressed state', async ({ page }) => {
@@ -335,4 +342,188 @@ test('hovering a legend item enlarges its slice, dims the others and shows its v
   await page.mouse.move(5, 5)
   await expect.poll(() => area('cache-read')).toBeLessThanOrEqual(before + 0.5)
   await expect(breakdown.getByText('1K', { exact: true })).toBeVisible()
+})
+
+test('Models panel toggles Route vs Upstream, shows merged variants on hover, and expands Other popover', async ({
+  page,
+}) => {
+  await prepareApp(page)
+  const requests: URL[] = []
+  await page.route('**/api/v1/stats/**', async (route) => {
+    const url = new URL(route.request().url())
+    requests.push(url)
+    if (url.pathname.endsWith('/overview')) {
+      await route.fulfill({
+        json: {
+          data: {
+            total_requests: 120,
+            terminal_request_count: 100,
+            failed_request_count: 2,
+            recovered_request_count: 3,
+            recovery_known_request_count: 100,
+            upstream_request_count: 105,
+            upstream_error_count: 5,
+            total_input_tokens: 600,
+            total_output_tokens: 100,
+            total_cache_read_tokens: 200,
+            total_cache_write_tokens: 10,
+            total_reasoning_tokens: null,
+            avg_duration_ms: 120,
+            avg_first_token_ms: 40,
+            avg_output_tps: 25,
+            currency: CURRENCY,
+            cost: money,
+            payg_cost: money,
+            billing: money,
+            subscription: null,
+            actual_cost: money,
+          },
+        },
+      })
+    } else if (url.pathname.endsWith('/models')) {
+      const upstream = url.searchParams.get('group_by') === 'upstream'
+      const data = upstream
+        ? [
+            {
+              model_id: 'openai/gpt-4o',
+              canonical_id: 'openai/gpt-4o',
+              deleted: false,
+              model: 'GPT-4o',
+              request_count: 50,
+              total_input_tokens: null,
+              total_output_tokens: null,
+              total_reasoning_tokens: null,
+              avg_duration_ms: null,
+              currency: CURRENCY,
+              cost: money,
+              billing: money,
+              variants: [
+                { provider_id: 'p1', provider: 'OpenAI', upstream_model: 'gpt-4o', request_count: 30 },
+                { provider_id: 'p2', provider: 'OpenRouter', upstream_model: 'openai/gpt-4o', request_count: 20 },
+              ],
+            },
+            {
+              model_id: 'anthropic/claude-sonnet-4-5',
+              canonical_id: 'anthropic/claude-sonnet-4-5',
+              deleted: false,
+              model: 'Claude Sonnet 4.5',
+              request_count: 30,
+              total_input_tokens: null,
+              total_output_tokens: null,
+              total_reasoning_tokens: null,
+              avg_duration_ms: null,
+              currency: CURRENCY,
+              cost: money,
+              billing: money,
+              variants: [
+                {
+                  provider_id: 'p1',
+                  provider: 'Anthropic',
+                  upstream_model: 'claude-sonnet-4-5-thinking',
+                  request_count: 30,
+                },
+              ],
+            },
+            {
+              model_id: 'google/gemini-2.5-pro',
+              canonical_id: 'google/gemini-2.5-pro',
+              deleted: false,
+              model: 'Gemini 2.5 Pro',
+              request_count: 10,
+              total_input_tokens: null,
+              total_output_tokens: null,
+              total_reasoning_tokens: null,
+              avg_duration_ms: null,
+              currency: CURRENCY,
+              cost: money,
+              billing: money,
+            },
+            {
+              model_id: 'deepseek/deepseek-v3',
+              canonical_id: 'deepseek/deepseek-v3',
+              deleted: false,
+              model: 'DeepSeek V3',
+              request_count: 5,
+              total_input_tokens: null,
+              total_output_tokens: null,
+              total_reasoning_tokens: null,
+              avg_duration_ms: null,
+              currency: CURRENCY,
+              cost: money,
+              billing: money,
+            },
+            {
+              model_id: 'qwen/qwen-3',
+              canonical_id: 'qwen/qwen-3',
+              deleted: false,
+              model: 'Qwen 3',
+              request_count: 3,
+              total_input_tokens: null,
+              total_output_tokens: null,
+              total_reasoning_tokens: null,
+              avg_duration_ms: null,
+              currency: CURRENCY,
+              cost: money,
+              billing: money,
+            },
+            {
+              model_id: 'custom/local-model',
+              canonical_id: null,
+              deleted: false,
+              model: 'Custom Local',
+              request_count: 2,
+              total_input_tokens: null,
+              total_output_tokens: null,
+              total_reasoning_tokens: null,
+              avg_duration_ms: null,
+              currency: CURRENCY,
+              cost: money,
+              billing: money,
+            },
+          ]
+        : [
+            {
+              model_id: 'route-main',
+              deleted: false,
+              model: 'Route Main',
+              request_count: 100,
+              total_input_tokens: 600,
+              total_output_tokens: 100,
+              total_reasoning_tokens: null,
+              avg_duration_ms: 100,
+              currency: CURRENCY,
+              cost: money,
+              billing: money,
+            },
+          ]
+      await route.fulfill({ json: { data } })
+    } else {
+      await route.fulfill({ json: { data: [] } })
+    }
+  })
+
+  await page.setViewportSize({ width: 1600, height: 1000 })
+  await page.goto('/stats')
+  const modelsRegion = region(page, 'Models')
+  await expect(modelsRegion.getByText('Route Main')).toBeVisible()
+
+  await modelsRegion.getByRole('radio', { name: 'Upstream', exact: true }).click()
+  await expect(modelsRegion.getByText('GPT-4o')).toBeVisible()
+  expect(
+    requests.some((url) => url.pathname.endsWith('/models') && url.searchParams.get('group_by') === 'upstream'),
+  ).toBe(true)
+
+  // 合并了多个供应商变体的模型悬停展示变体明细。
+  await modelsRegion.getByText('GPT-4o').hover()
+  const tooltip = page.locator('[data-slot="tooltip-content"][data-state$="open"]')
+  await expect(tooltip).toContainText('OpenAI')
+  await expect(tooltip).toContainText('gpt-4o')
+  await expect(tooltip).toContainText('OpenRouter')
+  await expect(tooltip).toContainText('openai/gpt-4o')
+
+  // 点击“Other”展开长尾模型 Popover。
+  await modelsRegion.getByRole('button', { name: 'Show 2 other models' }).click()
+  const popover = page.locator('[data-slot="popover-content"]')
+  await expect(popover).toContainText('Qwen 3')
+  await expect(popover).toContainText('Custom Local')
 })

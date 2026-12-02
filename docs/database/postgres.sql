@@ -175,6 +175,205 @@ $$;
 
 
 --
+-- Name: stats_model_breakdown_attempt_reclaim(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.stats_model_breakdown_attempt_reclaim() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    DELETE FROM stats_model_breakdown_checkpoints
+    WHERE source_kind = 'attempt' AND source_id = OLD.id;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: stats_model_breakdown_attempt_refresh(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.stats_model_breakdown_attempt_refresh() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        DELETE FROM stats_model_breakdown_checkpoints
+        WHERE source_kind = 'attempt' AND source_id = OLD.id
+          AND NOT EXISTS (
+              SELECT 1 FROM stats_model_breakdown_attempt_source AS s
+              WHERE s.source_id = NEW.id
+                AND s.filter_scope = stats_model_breakdown_checkpoints.filter_scope
+                AND s.filter_id = stats_model_breakdown_checkpoints.filter_id
+                AND s.model_kind = stats_model_breakdown_checkpoints.model_kind
+                AND s.bucket_start = stats_model_breakdown_checkpoints.bucket_start
+                AND s.provider_id = stats_model_breakdown_checkpoints.provider_id
+                AND s.model_key = stats_model_breakdown_checkpoints.model_key
+          );
+    END IF;
+    INSERT INTO stats_model_breakdown_checkpoints (
+        source_kind, source_id, filter_scope, filter_id, model_kind,
+        bucket_start, provider_id, model_key, label, request_count
+    )
+    SELECT
+        source_kind, source_id, filter_scope, filter_id, model_kind,
+        bucket_start, provider_id, model_key, label, request_count
+    FROM stats_model_breakdown_attempt_source
+    WHERE source_id = NEW.id
+    ON CONFLICT (source_kind, source_id, filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
+        label = EXCLUDED.label,
+        request_count = EXCLUDED.request_count
+    WHERE (stats_model_breakdown_checkpoints.label, stats_model_breakdown_checkpoints.request_count)
+          IS DISTINCT FROM (EXCLUDED.label, EXCLUDED.request_count);
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: stats_model_breakdown_credit(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.stats_model_breakdown_credit() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    INSERT INTO stats_model_breakdown_buckets (
+        filter_scope, filter_id, model_kind, bucket_start,
+        provider_id, model_key, label, request_count
+    ) VALUES (
+        NEW.filter_scope, NEW.filter_id, NEW.model_kind, NEW.bucket_start,
+        NEW.provider_id, NEW.model_key, NEW.label, NEW.request_count
+    )
+    ON CONFLICT (filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
+        label = EXCLUDED.label,
+        request_count = stats_model_breakdown_buckets.request_count + EXCLUDED.request_count;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: stats_model_breakdown_debit(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.stats_model_breakdown_debit() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF (OLD.source_kind = 'attempt' AND EXISTS (SELECT 1 FROM target_attempt_observations WHERE id = OLD.source_id))
+       OR (OLD.source_kind <> 'attempt' AND EXISTS (SELECT 1 FROM model_turn_observations WHERE id = OLD.source_id))
+    THEN
+        UPDATE stats_model_breakdown_buckets
+        SET request_count = request_count - OLD.request_count
+        WHERE filter_scope = OLD.filter_scope
+          AND filter_id = OLD.filter_id
+          AND model_kind = OLD.model_kind
+          AND bucket_start = OLD.bucket_start
+          AND provider_id = OLD.provider_id
+          AND model_key = OLD.model_key;
+        DELETE FROM stats_model_breakdown_buckets
+        WHERE filter_scope = OLD.filter_scope
+          AND filter_id = OLD.filter_id
+          AND model_kind = OLD.model_kind
+          AND bucket_start = OLD.bucket_start
+          AND provider_id = OLD.provider_id
+          AND model_key = OLD.model_key
+          AND request_count <= 0;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: stats_model_breakdown_delta(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.stats_model_breakdown_delta() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    INSERT INTO stats_model_breakdown_buckets (
+        filter_scope, filter_id, model_kind, bucket_start,
+        provider_id, model_key, label, request_count
+    ) VALUES (
+        NEW.filter_scope, NEW.filter_id, NEW.model_kind, NEW.bucket_start,
+        NEW.provider_id, NEW.model_key, NEW.label, NEW.request_count - OLD.request_count
+    )
+    ON CONFLICT (filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
+        label = EXCLUDED.label,
+        request_count = stats_model_breakdown_buckets.request_count + EXCLUDED.request_count;
+    DELETE FROM stats_model_breakdown_buckets
+    WHERE filter_scope = NEW.filter_scope
+      AND filter_id = NEW.filter_id
+      AND model_kind = NEW.model_kind
+      AND bucket_start = NEW.bucket_start
+      AND provider_id = NEW.provider_id
+      AND model_key = NEW.model_key
+      AND request_count <= 0;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: stats_model_breakdown_turn_reclaim(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.stats_model_breakdown_turn_reclaim() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    DELETE FROM stats_model_breakdown_checkpoints
+    WHERE source_kind = 'turn' AND source_id = OLD.id;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: stats_model_breakdown_turn_refresh(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.stats_model_breakdown_turn_refresh() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        DELETE FROM stats_model_breakdown_checkpoints
+        WHERE source_kind = 'turn' AND source_id = OLD.id
+          AND NOT EXISTS (
+              SELECT 1 FROM stats_model_breakdown_turn_source AS s
+              WHERE s.source_id = NEW.id
+                AND s.filter_scope = stats_model_breakdown_checkpoints.filter_scope
+                AND s.filter_id = stats_model_breakdown_checkpoints.filter_id
+                AND s.model_kind = stats_model_breakdown_checkpoints.model_kind
+                AND s.bucket_start = stats_model_breakdown_checkpoints.bucket_start
+                AND s.provider_id = stats_model_breakdown_checkpoints.provider_id
+                AND s.model_key = stats_model_breakdown_checkpoints.model_key
+          );
+    END IF;
+    INSERT INTO stats_model_breakdown_checkpoints (
+        source_kind, source_id, filter_scope, filter_id, model_kind,
+        bucket_start, provider_id, model_key, label, request_count
+    )
+    SELECT
+        source_kind, source_id, filter_scope, filter_id, model_kind,
+        bucket_start, provider_id, model_key, label, request_count
+    FROM stats_model_breakdown_turn_source
+    WHERE source_id = NEW.id
+    ON CONFLICT (source_kind, source_id, filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
+        label = EXCLUDED.label,
+        request_count = EXCLUDED.request_count
+    WHERE (stats_model_breakdown_checkpoints.label, stats_model_breakdown_checkpoints.request_count)
+          IS DISTINCT FROM (EXCLUDED.label, EXCLUDED.request_count);
+    RETURN NULL;
+END;
+$$;
+
+
+--
 -- Name: stats_usage_attempt_change(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -2389,6 +2588,107 @@ CREATE TABLE public.target_attempt_observations (
 
 
 --
+-- Name: stats_model_breakdown_attempt_source; Type: VIEW; Schema: public; Owner: -
+--
+
+CREATE VIEW public.stats_model_breakdown_attempt_source AS
+ SELECT 'attempt'::text AS source_kind,
+    a.id AS source_id,
+    'provider'::text AS filter_scope,
+    a.provider_id AS filter_id,
+    'upstream'::text AS model_kind,
+    ((t.started_at / 900000) * 900000) AS bucket_start,
+    a.provider_id,
+    a.upstream_model AS model_key,
+    a.upstream_model AS label,
+    (1)::bigint AS request_count
+   FROM (public.target_attempt_observations a
+     JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
+  WHERE (((a.status = 'completed'::text) OR ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text))) AND (a.provider_id <> ''::text) AND (a.upstream_model <> ''::text))
+UNION ALL
+ SELECT 'attempt'::text AS source_kind,
+    a.id AS source_id,
+    'provider'::text AS filter_scope,
+    a.provider_id AS filter_id,
+    'route'::text AS model_kind,
+    ((t.started_at / 900000) * 900000) AS bucket_start,
+    ''::text AS provider_id,
+    t.route_id AS model_key,
+    COALESCE(NULLIF(t.model_display_name, ''::text), t.route_id) AS label,
+    (1)::bigint AS request_count
+   FROM (public.target_attempt_observations a
+     JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
+  WHERE (((a.status = 'completed'::text) OR ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text))) AND (a.provider_id <> ''::text) AND (t.route_id <> ''::text))
+UNION ALL
+ SELECT 'attempt'::text AS source_kind,
+    a.id AS source_id,
+    'api_key'::text AS filter_scope,
+    t.api_key_id AS filter_id,
+    'upstream'::text AS model_kind,
+    ((t.started_at / 900000) * 900000) AS bucket_start,
+    a.provider_id,
+    a.upstream_model AS model_key,
+    a.upstream_model AS label,
+    (1)::bigint AS request_count
+   FROM (public.target_attempt_observations a
+     JOIN public.model_turn_observations t ON ((t.id = a.model_turn_id)))
+  WHERE (((a.status = 'completed'::text) OR ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text))) AND (a.provider_id <> ''::text) AND (a.upstream_model <> ''::text) AND (t.api_key_id IS NOT NULL) AND (t.api_key_id <> ''::text));
+
+
+--
+-- Name: stats_model_breakdown_buckets; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.stats_model_breakdown_buckets (
+    filter_scope text NOT NULL,
+    filter_id text NOT NULL,
+    model_kind text NOT NULL,
+    bucket_start bigint NOT NULL,
+    provider_id text NOT NULL,
+    model_key text NOT NULL,
+    label text NOT NULL,
+    request_count bigint DEFAULT 0 NOT NULL
+);
+
+
+--
+-- Name: stats_model_breakdown_checkpoints; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.stats_model_breakdown_checkpoints (
+    source_kind text NOT NULL,
+    source_id text NOT NULL,
+    filter_scope text NOT NULL,
+    filter_id text NOT NULL,
+    model_kind text NOT NULL,
+    bucket_start bigint NOT NULL,
+    provider_id text NOT NULL,
+    model_key text NOT NULL,
+    label text NOT NULL,
+    request_count bigint DEFAULT 0 NOT NULL
+);
+
+
+--
+-- Name: stats_model_breakdown_turn_source; Type: VIEW; Schema: public; Owner: -
+--
+
+CREATE VIEW public.stats_model_breakdown_turn_source AS
+ SELECT 'turn'::text AS source_kind,
+    id AS source_id,
+    'api_key'::text AS filter_scope,
+    api_key_id AS filter_id,
+    'route'::text AS model_kind,
+    ((started_at / 900000) * 900000) AS bucket_start,
+    ''::text AS provider_id,
+    route_id AS model_key,
+    COALESCE(NULLIF(model_display_name, ''::text), route_id) AS label,
+    (1)::bigint AS request_count
+   FROM public.model_turn_observations t
+  WHERE ((api_key_id IS NOT NULL) AND (api_key_id <> ''::text) AND (route_id <> ''::text));
+
+
+--
 -- Name: stats_usage_attempt_source; Type: VIEW; Schema: public; Owner: -
 --
 
@@ -2691,8 +2991,14 @@ UNION ALL
     0 AS failed_request_count,
     0 AS recovered_request_count,
     0 AS recovery_known_request_count,
-    0 AS upstream_request_count,
-    0 AS upstream_error_count,
+        CASE
+            WHEN ((a.status = 'completed'::text) OR ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text))) THEN 1
+            ELSE 0
+        END AS upstream_request_count,
+        CASE
+            WHEN ((a.status = 'failed'::text) AND (a.error_source = 'upstream'::text)) THEN 1
+            ELSE 0
+        END AS upstream_error_count,
         CASE
             WHEN ((a.status = 'completed'::text) AND (a.input_tokens IS NOT NULL) AND (a.cache_read_tokens IS NOT NULL)) THEN
             CASE
@@ -3270,7 +3576,61 @@ UNION ALL
             target_attempt_observations.provider_id,
             max(target_attempt_observations.provider_name) AS provider_name
            FROM public.target_attempt_observations
-          GROUP BY target_attempt_observations.run_id, target_attempt_observations.provider_id) p ON ((p.run_id = r.id)));
+          GROUP BY target_attempt_observations.run_id, target_attempt_observations.provider_id) p ON ((p.run_id = r.id)))
+UNION ALL
+ SELECT 'run'::text AS source_kind,
+    r.id AS source_id,
+    'api_key'::text AS scope,
+    i.api_key_id AS identity,
+    ((r.started_at / 900000) * 900000) AS bucket_start,
+    i.api_key_id AS entity_id,
+    COALESCE(NULLIF(i.api_key_name, ''::text), i.api_key_id) AS label,
+    0 AS request_count,
+    1 AS terminal_request_count,
+        CASE
+            WHEN (r.status = 'failed'::text) THEN 1
+            ELSE 0
+        END AS failed_request_count,
+    recovery.recovered_request_count,
+    recovery.recovery_known_request_count,
+    0 AS upstream_request_count,
+    0 AS upstream_error_count,
+    0 AS input_tokens_sum,
+    0 AS input_tokens_known,
+    0 AS output_tokens_sum,
+    0 AS output_tokens_known,
+    0 AS cache_read_tokens_sum,
+    0 AS cache_read_tokens_known,
+    0 AS cache_write_tokens_sum,
+    0 AS cache_write_tokens_known,
+    0 AS reasoning_tokens_sum,
+    0 AS reasoning_tokens_known,
+    0 AS duration_ms_sum,
+    0 AS duration_ms_count,
+    0 AS first_token_ms_sum,
+    0 AS first_token_ms_count,
+    0 AS successful_attempt_count,
+    0 AS successful_output_known_count,
+    0 AS successful_duration_known_count,
+    0 AS successful_output_sum,
+    0 AS successful_duration_sum,
+    r.started_at AS last_used_at,
+    0 AS cost_custom_nanos,
+    0 AS cost_usd_unconverted_nanos,
+    0 AS cost_known_count,
+    0 AS cost_unknown_count,
+    0 AS payg_cost_custom_nanos,
+    0 AS payg_cost_usd_unconverted_nanos,
+    0 AS payg_cost_known_count,
+    0 AS payg_cost_unknown_count,
+    0 AS billing_custom_nanos,
+    0 AS billing_usd_unconverted_nanos,
+    0 AS billing_charged_count,
+    0 AS billing_unknown_count
+   FROM ((public.inference_run_observations r
+     JOIN public.interaction_observations i ON ((i.id = r.interaction_id)))
+     JOIN public.stats_usage_run_recovery_source recovery ON ((recovery.run_id = r.id)))
+  WHERE ((i.api_key_id IS NOT NULL) AND (i.api_key_id <> ''::text) AND (r.status = ANY (ARRAY['completed'::text, 'failed'::text, 'waiting_client'::text, 'superseded'::text])) AND (r.finished_at IS NOT NULL) AND ((r.failure_json IS NOT NULL) OR (COALESCE(r.terminal_reason, ''::text) <> ALL (ARRAY['cancelled'::text, 'client_disconnected'::text, 'websocket_delivery_dropped'::text, 'request_aborted'::text]))) AND (NOT r.rejected_before_target));
 
 
 --
@@ -4367,6 +4727,22 @@ ALTER TABLE ONLY public.settings
 
 
 --
+-- Name: stats_model_breakdown_buckets stats_model_breakdown_buckets_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stats_model_breakdown_buckets
+    ADD CONSTRAINT stats_model_breakdown_buckets_pkey PRIMARY KEY (filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key);
+
+
+--
+-- Name: stats_model_breakdown_checkpoints stats_model_breakdown_checkpoints_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.stats_model_breakdown_checkpoints
+    ADD CONSTRAINT stats_model_breakdown_checkpoints_pkey PRIMARY KEY (source_kind, source_id, filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key);
+
+
+--
 -- Name: stats_usage_buckets stats_usage_buckets_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5244,6 +5620,13 @@ CREATE INDEX reversible_redaction_mappings_pending_until_idx ON public.reversibl
 
 
 --
+-- Name: stats_model_breakdown_window_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX stats_model_breakdown_window_idx ON public.stats_model_breakdown_buckets USING btree (filter_scope, model_kind, bucket_start);
+
+
+--
 -- Name: stats_usage_window_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5444,6 +5827,69 @@ CREATE TRIGGER public_tool_executions_release_marker AFTER DELETE ON public.publ
 --
 
 CREATE TRIGGER retain_terminal_tool_execution AFTER UPDATE OF execution_state ON public.history_markers FOR EACH ROW EXECUTE FUNCTION public.retain_terminal_tool_execution();
+
+
+--
+-- Name: target_attempt_observations stats_model_breakdown_attempt_insert; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER stats_model_breakdown_attempt_insert AFTER INSERT ON public.target_attempt_observations FOR EACH ROW WHEN (((new.status = 'completed'::text) OR ((new.status = 'failed'::text) AND (new.error_source = 'upstream'::text)))) EXECUTE FUNCTION public.stats_model_breakdown_attempt_refresh();
+
+
+--
+-- Name: target_attempt_observations stats_model_breakdown_attempt_reclaim; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER stats_model_breakdown_attempt_reclaim AFTER DELETE ON public.target_attempt_observations FOR EACH ROW EXECUTE FUNCTION public.stats_model_breakdown_attempt_reclaim();
+
+
+--
+-- Name: target_attempt_observations stats_model_breakdown_attempt_update; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER stats_model_breakdown_attempt_update AFTER UPDATE OF id, model_turn_id, provider_id, upstream_model, status, error_source ON public.target_attempt_observations FOR EACH ROW WHEN (((old.id IS DISTINCT FROM new.id) OR (old.model_turn_id IS DISTINCT FROM new.model_turn_id) OR (old.provider_id IS DISTINCT FROM new.provider_id) OR (old.upstream_model IS DISTINCT FROM new.upstream_model) OR (old.status IS DISTINCT FROM new.status) OR (old.error_source IS DISTINCT FROM new.error_source))) EXECUTE FUNCTION public.stats_model_breakdown_attempt_refresh();
+
+
+--
+-- Name: stats_model_breakdown_checkpoints stats_model_breakdown_credit; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER stats_model_breakdown_credit AFTER INSERT ON public.stats_model_breakdown_checkpoints FOR EACH ROW EXECUTE FUNCTION public.stats_model_breakdown_credit();
+
+
+--
+-- Name: stats_model_breakdown_checkpoints stats_model_breakdown_debit; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER stats_model_breakdown_debit AFTER DELETE ON public.stats_model_breakdown_checkpoints FOR EACH ROW EXECUTE FUNCTION public.stats_model_breakdown_debit();
+
+
+--
+-- Name: stats_model_breakdown_checkpoints stats_model_breakdown_delta; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER stats_model_breakdown_delta AFTER UPDATE ON public.stats_model_breakdown_checkpoints FOR EACH ROW EXECUTE FUNCTION public.stats_model_breakdown_delta();
+
+
+--
+-- Name: model_turn_observations stats_model_breakdown_turn_insert; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER stats_model_breakdown_turn_insert AFTER INSERT ON public.model_turn_observations FOR EACH ROW WHEN (((new.api_key_id IS NOT NULL) AND (new.api_key_id <> ''::text) AND (new.route_id <> ''::text))) EXECUTE FUNCTION public.stats_model_breakdown_turn_refresh();
+
+
+--
+-- Name: model_turn_observations stats_model_breakdown_turn_reclaim; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER stats_model_breakdown_turn_reclaim AFTER DELETE ON public.model_turn_observations FOR EACH ROW EXECUTE FUNCTION public.stats_model_breakdown_turn_reclaim();
+
+
+--
+-- Name: model_turn_observations stats_model_breakdown_turn_update; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER stats_model_breakdown_turn_update AFTER UPDATE OF id, route_id, model_display_name, api_key_id, started_at ON public.model_turn_observations FOR EACH ROW WHEN (((old.id IS DISTINCT FROM new.id) OR (old.route_id IS DISTINCT FROM new.route_id) OR (old.model_display_name IS DISTINCT FROM new.model_display_name) OR (old.api_key_id IS DISTINCT FROM new.api_key_id) OR (old.started_at IS DISTINCT FROM new.started_at))) EXECUTE FUNCTION public.stats_model_breakdown_turn_refresh();
 
 
 --

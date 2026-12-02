@@ -195,10 +195,12 @@ test.describe('statistics request success chart', () => {
     expect(styles.final.dash).toBe('none')
     expect(styles.firstPass.dash).not.toBe('none')
 
-    // 差值带填充两线之间，并在缺桶处断开。
+    // 差值带平滑连续填充两线之间（单调三次样条闭合路径）。
     const band = region.locator('path[data-slot="recovery-band"]')
     await expect(band).toHaveCount(1)
-    expect(((await band.getAttribute('d'))!.match(/M/g) ?? []).length).toBe(2)
+    const bandD = (await band.getAttribute('d'))!
+    expect((bandD.match(/M/g) ?? []).length).toBe(1)
+    expect(bandD).toContain('C')
   })
 
   test('the window aggregate always comes from the overview totals', async ({ page }) => {
@@ -320,7 +322,7 @@ test.describe('statistics request success chart', () => {
     )
   })
 
-  test('a bucket without traffic breaks both lines and the recovery band instead of interpolating', async ({
+  test('a bucket without traffic keeps smooth continuous curves without forging dots or tooltip values', async ({
     page,
   }) => {
     await page.clock.setFixedTime(NOW)
@@ -329,14 +331,18 @@ test.describe('statistics request success chart', () => {
     await page.goto('/stats')
     const { region, slider } = await availability(page)
     await expect(slider).toHaveAttribute('aria-valuemax', '4')
-    // 5 个桶中第 3 个缺桶：两条线与差值带各自重新起笔。
+    // 5 个桶中第 3 个缺桶：两条线与差值带单调平滑连续（不出现断线），但圆点只在 4 个实测桶绘制。
     for (const label of ['First-pass success rate', 'Final success rate']) {
       const path = region.locator(`path[aria-label="${label}"]`)
-      const commands = (await path.getAttribute('d'))!.match(/M/g) ?? []
-      expect(commands.length).toBe(2)
+      const d = (await path.getAttribute('d'))!
+      expect((d.match(/M/g) ?? []).length).toBe(1)
+      expect(d).toContain('C')
     }
     const band = region.locator('path[data-slot="recovery-band"]')
-    expect(((await band.getAttribute('d'))!.match(/M/g) ?? []).length).toBe(2)
+    const bandD = (await band.getAttribute('d'))!
+    expect((bandD.match(/M/g) ?? []).length).toBe(1)
+    expect(bandD).toContain('C')
+    await expect(slider.locator('circle')).toHaveCount(8)
 
     await slider.focus()
     await page.keyboard.press('ArrowRight')

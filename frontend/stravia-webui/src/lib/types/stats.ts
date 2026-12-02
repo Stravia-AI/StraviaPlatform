@@ -73,6 +73,16 @@ export interface StatsSeries {
   actual_cost: MoneyAmount
 }
 
+/** 模型分布统计的聚合维度：`route` 按网关路由模型，`upstream` 按底层调用模型。 */
+export type StatsModelGroupBy = 'route' | 'upstream'
+
+export interface ModelStatsVariant {
+  provider_id: string
+  provider: string
+  upstream_model: string
+  request_count: number
+}
+
 export interface ModelStats {
   model_id: string | null
   deleted: boolean
@@ -85,6 +95,8 @@ export interface ModelStats {
   currency: DisplayCurrency
   cost: MoneyAmount
   billing: MoneyAmount
+  canonical_id?: string | null
+  variants?: ModelStatsVariant[]
 }
 
 export interface ProviderStats {

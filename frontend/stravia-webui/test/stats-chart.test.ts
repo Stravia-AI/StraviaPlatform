@@ -6,6 +6,8 @@ import {
   buildAvailabilitySummary,
   buildLatencyChart,
   hoverWindows,
+  monotoneCubicBandPath,
+  monotoneCubicPath,
   planActivityGrid,
   tokenBreakdown,
 } from '../src/lib/stats-chart'
@@ -204,7 +206,7 @@ describe('availability chart', () => {
         upstream_request_count: 10,
         upstream_error_count: 0,
       }),
-    ).toEqual({ final: 0.9, firstPass: 0.7 })
+    ).toEqual({ final: 0.9, firstPass: 0.7, upstreamAttemptSuccess: 1 })
   })
 
   test('an empty window has no points and neutral overview aggregates', () => {
@@ -218,8 +220,8 @@ describe('availability chart', () => {
         upstream_request_count: 0,
         upstream_error_count: 0,
       }),
-    ).toEqual({ final: null, firstPass: null })
-    // 只有上游尝试、没有已终结请求时，两条请求线仍然未知。
+    ).toEqual({ final: null, firstPass: null, upstreamAttemptSuccess: null })
+    // 只有上游尝试、没有已终结请求时，两条请求线仍然未知，上游成功率仍按真实尝试计数给出。
     expect(
       buildAvailabilitySummary({
         terminal_request_count: 0,
@@ -229,7 +231,7 @@ describe('availability chart', () => {
         upstream_request_count: 4,
         upstream_error_count: 1,
       }),
-    ).toEqual({ final: null, firstPass: null })
+    ).toEqual({ final: null, firstPass: null, upstreamAttemptSuccess: 0.75 })
     // 恢复判定未覆盖全部已终结请求：最终成功率照常，一次通过率保持未知。
     expect(
       buildAvailabilitySummary({
@@ -240,7 +242,55 @@ describe('availability chart', () => {
         upstream_request_count: 10,
         upstream_error_count: 0,
       }),
-    ).toEqual({ final: 0.9, firstPass: null })
+    ).toEqual({ final: 0.9, firstPass: null, upstreamAttemptSuccess: 1 })
+  })
+})
+
+describe('monotone cubic spline paths', () => {
+  test('returns empty string for 0 or 1 points and straight segment for 2 points', () => {
+    expect(monotoneCubicPath([])).toBe('')
+    expect(monotoneCubicPath([{ x: 10, y: 20 }])).toBe('')
+    expect(
+      monotoneCubicPath([
+        { x: 0, y: 100 },
+        { x: 50, y: 20 },
+      ]),
+    ).toBe('M0,100L50,20')
+  })
+
+  test('never overshoots flat boundaries (e.g. 0% / 100% rate plateaus) and emits one continuous subpath', () => {
+    const path = monotoneCubicPath([
+      { x: 0, y: 0 },
+      { x: 20, y: 0 },
+      { x: 40, y: 100 },
+      { x: 80, y: 100 },
+      { x: 100, y: 50 },
+    ])
+    // 单一连续子路径（仅首部一个 M，无断线）
+    expect(path.match(/M/g)?.length).toBe(1)
+    expect(path.match(/C/g)?.length).toBe(4)
+
+    // 所有贝塞尔控制点 y 均落在 [0, 100] 内，无过冲
+    const segments = path.slice(1).split('C').slice(1)
+    for (const seg of segments) {
+      const nums = seg.split(',').map(Number)
+      expect(nums).toHaveLength(6)
+      for (const y of [nums[1], nums[3], nums[5]]) {
+        expect(y).toBeGreaterThanOrEqual(0)
+        expect(y).toBeLessThanOrEqual(100)
+      }
+    }
+  })
+
+  test('band path closes smoothly with matching cubic control points for upper and lower edges', () => {
+    const band = monotoneCubicBandPath([
+      { x: 0, yUpper: 0, yLower: 20 },
+      { x: 30, yUpper: 0, yLower: 40 },
+      { x: 60, yUpper: 10, yLower: 50 },
+    ])
+    expect(band.startsWith('M0,0C')).toBe(true)
+    expect(band.endsWith('Z')).toBe(true)
+    expect(band.match(/C/g)?.length).toBe(4)
   })
 })
 

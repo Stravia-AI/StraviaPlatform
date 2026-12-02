@@ -6,7 +6,7 @@ SET recovered_request_count = recovery.recovered_request_count,
     recovery_known_request_count = recovery.recovery_known_request_count
 FROM stats_usage_run_recovery_source AS recovery
 JOIN inference_run_observations AS r ON r.id = recovery.run_id
-WHERE c.source_kind = 'run' AND c.scope = 'global'
+WHERE c.source_kind = 'run' AND c.scope IN ('global', 'api_key')
   AND c.source_id = r.id AND r.interaction_id = $1
   AND (c.recovered_request_count <> recovery.recovered_request_count
        OR c.recovery_known_request_count <> recovery.recovery_known_request_count)";

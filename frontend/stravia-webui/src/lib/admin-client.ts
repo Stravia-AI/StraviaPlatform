@@ -210,13 +210,19 @@ function queryString(query: object): string {
   return params.size > 0 ? `?${params}` : ''
 }
 
-function statsPath(path: string, window?: StatsWindow, bucket?: number, filter?: StatsFilter): string {
+function statsPath(
+  path: string,
+  window?: StatsWindow,
+  bucket?: number,
+  filter?: StatsFilter,
+  extra?: Record<string, string | undefined>,
+): string {
   // 后端 Query 不接受重复键，id 列表以逗号分隔；id 不含逗号。
   const ids = {
     provider_ids: filter && 'provider_ids' in filter ? filter.provider_ids.join(',') : undefined,
     api_key_ids: filter && 'api_key_ids' in filter ? filter.api_key_ids.join(',') : undefined,
   }
-  return `${path}${queryString({ ...window, bucket, ...ids })}`
+  return `${path}${queryString({ ...window, bucket, ...ids, ...extra })}`
 }
 
 export async function adminRequest<T>(
@@ -638,7 +644,11 @@ export const admin = {
       request<StatsOverview>('GET', statsPath('/stats/overview', window, undefined, filter)),
     series: (window?: StatsWindow, bucket?: number, filter?: StatsFilter) =>
       request<StatsSeries[]>('GET', statsPath('/stats/series', window, bucket, filter)),
-    models: (window?: StatsWindow) => request<ModelStats[]>('GET', statsPath('/stats/models', window)),
+    models: (window?: StatsWindow, filter?: StatsFilter, groupBy?: 'route' | 'upstream') =>
+      request<ModelStats[]>(
+        'GET',
+        statsPath('/stats/models', window, undefined, filter, groupBy ? { group_by: groupBy } : undefined),
+      ),
     providers: (window?: StatsWindow) => request<ProviderStats[]>('GET', statsPath('/stats/providers', window)),
     apiKeys: (window?: StatsWindow) => request<ApiKeyStats[]>('GET', statsPath('/stats/api-keys', window)),
   },

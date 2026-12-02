@@ -674,6 +674,32 @@ CREATE TABLE settings (
     updated_at TEXT DEFAULT (datetime('now'))
 );
 
+CREATE TABLE stats_model_breakdown_buckets (
+    filter_scope  TEXT NOT NULL,
+    filter_id     TEXT NOT NULL,
+    model_kind    TEXT NOT NULL,
+    bucket_start  INTEGER NOT NULL,
+    provider_id   TEXT NOT NULL,
+    model_key     TEXT NOT NULL,
+    label         TEXT NOT NULL,
+    request_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key)
+);
+
+CREATE TABLE stats_model_breakdown_checkpoints (
+    source_kind   TEXT NOT NULL,
+    source_id     TEXT NOT NULL,
+    filter_scope  TEXT NOT NULL,
+    filter_id     TEXT NOT NULL,
+    model_kind    TEXT NOT NULL,
+    bucket_start  INTEGER NOT NULL,
+    provider_id   TEXT NOT NULL,
+    model_key     TEXT NOT NULL,
+    label         TEXT NOT NULL,
+    request_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (source_kind, source_id, filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key)
+);
+
 CREATE TABLE stats_usage_buckets (
     scope TEXT NOT NULL,
     identity TEXT NOT NULL,
@@ -1140,6 +1166,9 @@ CREATE INDEX reversible_redaction_mappings_last_detected_at_idx
 CREATE INDEX reversible_redaction_mappings_pending_until_idx
     ON reversible_redaction_mappings(pending_until);
 
+CREATE INDEX stats_model_breakdown_window_idx
+    ON stats_model_breakdown_buckets (filter_scope, model_kind, bucket_start);
+
 CREATE INDEX stats_usage_window_idx ON stats_usage_buckets (scope, bucket_start);
 
 CREATE INDEX target_attempts_analytics_idx ON target_attempt_observations(started_at, provider_id, upstream_model, target_id, status);
@@ -1193,6 +1222,72 @@ CREATE INDEX vendor_atomic_journal_nodes_previous_idx ON vendor_atomic_journal_n
 CREATE INDEX vendor_atomic_journal_pins_lease_idx ON vendor_atomic_journal_pins(principal, admission_id, lease_id);
 
 CREATE INDEX vendor_atomic_lineages_created_idx ON vendor_atomic_lineages(created_at_ms);
+
+CREATE VIEW stats_model_breakdown_attempt_source AS
+SELECT
+    'attempt' AS source_kind,
+    a.id AS source_id,
+    'provider' AS filter_scope,
+    a.provider_id AS filter_id,
+    'upstream' AS model_kind,
+    (t.started_at / 900000) * 900000 AS bucket_start,
+    a.provider_id AS provider_id,
+    a.upstream_model AS model_key,
+    a.upstream_model AS label,
+    1 AS request_count
+FROM target_attempt_observations a
+JOIN model_turn_observations t ON t.id = a.model_turn_id
+WHERE (a.status = 'completed' OR (a.status = 'failed' AND a.error_source = 'upstream'))
+  AND a.provider_id <> '' AND a.upstream_model <> ''
+UNION ALL
+SELECT
+    'attempt' AS source_kind,
+    a.id AS source_id,
+    'provider' AS filter_scope,
+    a.provider_id AS filter_id,
+    'route' AS model_kind,
+    (t.started_at / 900000) * 900000 AS bucket_start,
+    '' AS provider_id,
+    t.route_id AS model_key,
+    COALESCE(NULLIF(t.model_display_name, ''), t.route_id) AS label,
+    1 AS request_count
+FROM target_attempt_observations a
+JOIN model_turn_observations t ON t.id = a.model_turn_id
+WHERE (a.status = 'completed' OR (a.status = 'failed' AND a.error_source = 'upstream'))
+  AND a.provider_id <> '' AND t.route_id <> ''
+UNION ALL
+SELECT
+    'attempt' AS source_kind,
+    a.id AS source_id,
+    'api_key' AS filter_scope,
+    t.api_key_id AS filter_id,
+    'upstream' AS model_kind,
+    (t.started_at / 900000) * 900000 AS bucket_start,
+    a.provider_id AS provider_id,
+    a.upstream_model AS model_key,
+    a.upstream_model AS label,
+    1 AS request_count
+FROM target_attempt_observations a
+JOIN model_turn_observations t ON t.id = a.model_turn_id
+WHERE (a.status = 'completed' OR (a.status = 'failed' AND a.error_source = 'upstream'))
+  AND a.provider_id <> '' AND a.upstream_model <> ''
+  AND t.api_key_id IS NOT NULL AND t.api_key_id <> '';
+
+CREATE VIEW stats_model_breakdown_turn_source AS
+SELECT
+    'turn' AS source_kind,
+    t.id AS source_id,
+    'api_key' AS filter_scope,
+    t.api_key_id AS filter_id,
+    'route' AS model_kind,
+    (t.started_at / 900000) * 900000 AS bucket_start,
+    '' AS provider_id,
+    t.route_id AS model_key,
+    COALESCE(NULLIF(t.model_display_name, ''), t.route_id) AS label,
+    1 AS request_count
+FROM model_turn_observations t
+WHERE t.api_key_id IS NOT NULL AND t.api_key_id <> ''
+  AND t.route_id <> '';
 
 CREATE VIEW stats_usage_attempt_source AS
 SELECT
@@ -1306,8 +1401,8 @@ SELECT
     0 AS failed_request_count,
     0 AS recovered_request_count,
     0 AS recovery_known_request_count,
-    0 AS upstream_request_count,
-    0 AS upstream_error_count,
+    CASE WHEN a.status='completed' OR (a.status='failed' AND a.error_source='upstream') THEN 1 ELSE 0 END AS upstream_request_count,
+    CASE WHEN a.status='failed' AND a.error_source='upstream' THEN 1 ELSE 0 END AS upstream_error_count,
     CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN CASE WHEN a.input_tokens>a.cache_read_tokens THEN a.input_tokens-a.cache_read_tokens ELSE 0 END ELSE 0 END AS input_tokens_sum,
     CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS input_tokens_known,
     CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN a.output_tokens ELSE 0 END AS output_tokens_sum,
@@ -1571,7 +1666,63 @@ SELECT
     0 AS billing_usd_unconverted_nanos,
     0 AS billing_charged_count,
     0 AS billing_unknown_count
-FROM inference_run_observations r JOIN (SELECT run_id,provider_id,MAX(provider_name) AS provider_name FROM target_attempt_observations GROUP BY run_id,provider_id) p ON p.run_id=r.id;
+FROM inference_run_observations r JOIN (SELECT run_id,provider_id,MAX(provider_name) AS provider_name FROM target_attempt_observations GROUP BY run_id,provider_id) p ON p.run_id=r.id
+UNION ALL
+SELECT
+    'run' AS source_kind,
+    r.id AS source_id,
+    'api_key' AS scope,
+    i.api_key_id AS identity,
+    (r.started_at / 900000) * 900000 AS bucket_start,
+    i.api_key_id AS entity_id,
+    COALESCE(NULLIF(i.api_key_name,''),i.api_key_id) AS label,
+    0 AS request_count,
+    1 AS terminal_request_count,
+    CASE WHEN r.status='failed' THEN 1 ELSE 0 END AS failed_request_count,
+    recovery.recovered_request_count,
+    recovery.recovery_known_request_count,
+    0 AS upstream_request_count,
+    0 AS upstream_error_count,
+    0 AS input_tokens_sum,
+    0 AS input_tokens_known,
+    0 AS output_tokens_sum,
+    0 AS output_tokens_known,
+    0 AS cache_read_tokens_sum,
+    0 AS cache_read_tokens_known,
+    0 AS cache_write_tokens_sum,
+    0 AS cache_write_tokens_known,
+    0 AS reasoning_tokens_sum,
+    0 AS reasoning_tokens_known,
+    0 AS duration_ms_sum,
+    0 AS duration_ms_count,
+    0 AS first_token_ms_sum,
+    0 AS first_token_ms_count,
+    0 AS successful_attempt_count,
+    0 AS successful_output_known_count,
+    0 AS successful_duration_known_count,
+    0 AS successful_output_sum,
+    0 AS successful_duration_sum,
+    r.started_at AS last_used_at,
+    0 AS cost_custom_nanos,
+    0 AS cost_usd_unconverted_nanos,
+    0 AS cost_known_count,
+    0 AS cost_unknown_count,
+    0 AS payg_cost_custom_nanos,
+    0 AS payg_cost_usd_unconverted_nanos,
+    0 AS payg_cost_known_count,
+    0 AS payg_cost_unknown_count,
+    0 AS billing_custom_nanos,
+    0 AS billing_usd_unconverted_nanos,
+    0 AS billing_charged_count,
+    0 AS billing_unknown_count
+FROM inference_run_observations r
+JOIN interaction_observations i ON i.id = r.interaction_id
+JOIN stats_usage_run_recovery_source AS recovery ON recovery.run_id = r.id
+WHERE i.api_key_id IS NOT NULL AND i.api_key_id <> ''
+  AND r.status IN ('completed','failed','waiting_client','superseded')
+  AND r.finished_at IS NOT NULL
+  AND (r.failure_json IS NOT NULL OR COALESCE(r.terminal_reason,'') NOT IN ('cancelled','client_disconnected','websocket_delivery_dropped','request_aborted'))
+  AND r.rejected_before_target = 0;
 
 CREATE VIEW stats_usage_turn_source AS
 SELECT
@@ -1915,6 +2066,196 @@ BEGIN
         retention_ms = COALESCE((SELECT CAST(value AS BIGINT) * 86400000 FROM settings WHERE name = 'log_retention_days'), retention_ms),
         expires_at = NEW.updated_at + COALESCE((SELECT CAST(value AS BIGINT) * 86400000 FROM settings WHERE name = 'log_retention_days'), retention_ms)
     WHERE marker_reference = NEW.reference AND retention_started_at IS NULL;
+END;
+
+CREATE TRIGGER stats_model_breakdown_attempt_insert
+AFTER INSERT ON target_attempt_observations
+WHEN NEW.status = 'completed' OR (NEW.status = 'failed' AND NEW.error_source = 'upstream')
+BEGIN
+    INSERT INTO stats_model_breakdown_checkpoints (
+        source_kind, source_id, filter_scope, filter_id, model_kind,
+        bucket_start, provider_id, model_key, label, request_count
+    )
+    SELECT
+        source_kind, source_id, filter_scope, filter_id, model_kind,
+        bucket_start, provider_id, model_key, label, request_count
+    FROM stats_model_breakdown_attempt_source
+    WHERE source_id = NEW.id
+    ON CONFLICT (source_kind, source_id, filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
+        label = excluded.label,
+        request_count = excluded.request_count
+    WHERE stats_model_breakdown_checkpoints.label IS NOT excluded.label
+       OR stats_model_breakdown_checkpoints.request_count IS NOT excluded.request_count;
+END;
+
+CREATE TRIGGER stats_model_breakdown_attempt_reclaim
+AFTER DELETE ON target_attempt_observations
+BEGIN
+    DELETE FROM stats_model_breakdown_checkpoints
+    WHERE source_kind = 'attempt' AND source_id = OLD.id;
+END;
+
+CREATE TRIGGER stats_model_breakdown_attempt_update
+AFTER UPDATE OF id, model_turn_id, provider_id, upstream_model, status, error_source ON target_attempt_observations
+WHEN OLD.id IS NOT NEW.id
+  OR OLD.model_turn_id IS NOT NEW.model_turn_id
+  OR OLD.provider_id IS NOT NEW.provider_id
+  OR OLD.upstream_model IS NOT NEW.upstream_model
+  OR OLD.status IS NOT NEW.status
+  OR OLD.error_source IS NOT NEW.error_source
+BEGIN
+    DELETE FROM stats_model_breakdown_checkpoints
+    WHERE source_kind = 'attempt' AND source_id = OLD.id
+      AND NOT EXISTS (
+          SELECT 1 FROM stats_model_breakdown_attempt_source AS s
+          WHERE s.source_id = NEW.id
+            AND s.filter_scope = stats_model_breakdown_checkpoints.filter_scope
+            AND s.filter_id = stats_model_breakdown_checkpoints.filter_id
+            AND s.model_kind = stats_model_breakdown_checkpoints.model_kind
+            AND s.bucket_start = stats_model_breakdown_checkpoints.bucket_start
+            AND s.provider_id = stats_model_breakdown_checkpoints.provider_id
+            AND s.model_key = stats_model_breakdown_checkpoints.model_key
+      );
+    INSERT INTO stats_model_breakdown_checkpoints (
+        source_kind, source_id, filter_scope, filter_id, model_kind,
+        bucket_start, provider_id, model_key, label, request_count
+    )
+    SELECT
+        source_kind, source_id, filter_scope, filter_id, model_kind,
+        bucket_start, provider_id, model_key, label, request_count
+    FROM stats_model_breakdown_attempt_source
+    WHERE source_id = NEW.id
+    ON CONFLICT (source_kind, source_id, filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
+        label = excluded.label,
+        request_count = excluded.request_count
+    WHERE stats_model_breakdown_checkpoints.label IS NOT excluded.label
+       OR stats_model_breakdown_checkpoints.request_count IS NOT excluded.request_count;
+END;
+
+CREATE TRIGGER stats_model_breakdown_credit
+AFTER INSERT ON stats_model_breakdown_checkpoints
+BEGIN
+    INSERT INTO stats_model_breakdown_buckets (
+        filter_scope, filter_id, model_kind, bucket_start,
+        provider_id, model_key, label, request_count
+    ) VALUES (
+        NEW.filter_scope, NEW.filter_id, NEW.model_kind, NEW.bucket_start,
+        NEW.provider_id, NEW.model_key, NEW.label, NEW.request_count
+    )
+    ON CONFLICT (filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
+        label = excluded.label,
+        request_count = stats_model_breakdown_buckets.request_count + excluded.request_count;
+END;
+
+CREATE TRIGGER stats_model_breakdown_debit
+AFTER DELETE ON stats_model_breakdown_checkpoints
+WHEN CASE OLD.source_kind
+    WHEN 'attempt' THEN EXISTS (SELECT 1 FROM target_attempt_observations WHERE id = OLD.source_id)
+    ELSE EXISTS (SELECT 1 FROM model_turn_observations WHERE id = OLD.source_id)
+END
+BEGIN
+    UPDATE stats_model_breakdown_buckets
+    SET request_count = request_count - OLD.request_count
+    WHERE filter_scope = OLD.filter_scope
+      AND filter_id = OLD.filter_id
+      AND model_kind = OLD.model_kind
+      AND bucket_start = OLD.bucket_start
+      AND provider_id = OLD.provider_id
+      AND model_key = OLD.model_key;
+    DELETE FROM stats_model_breakdown_buckets
+    WHERE filter_scope = OLD.filter_scope
+      AND filter_id = OLD.filter_id
+      AND model_kind = OLD.model_kind
+      AND bucket_start = OLD.bucket_start
+      AND provider_id = OLD.provider_id
+      AND model_key = OLD.model_key
+      AND request_count <= 0;
+END;
+
+CREATE TRIGGER stats_model_breakdown_delta
+AFTER UPDATE ON stats_model_breakdown_checkpoints
+BEGIN
+    INSERT INTO stats_model_breakdown_buckets (
+        filter_scope, filter_id, model_kind, bucket_start,
+        provider_id, model_key, label, request_count
+    ) VALUES (
+        NEW.filter_scope, NEW.filter_id, NEW.model_kind, NEW.bucket_start,
+        NEW.provider_id, NEW.model_key, NEW.label, NEW.request_count - OLD.request_count
+    )
+    ON CONFLICT (filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
+        label = excluded.label,
+        request_count = stats_model_breakdown_buckets.request_count + excluded.request_count;
+    DELETE FROM stats_model_breakdown_buckets
+    WHERE filter_scope = NEW.filter_scope
+      AND filter_id = NEW.filter_id
+      AND model_kind = NEW.model_kind
+      AND bucket_start = NEW.bucket_start
+      AND provider_id = NEW.provider_id
+      AND model_key = NEW.model_key
+      AND request_count <= 0;
+END;
+
+CREATE TRIGGER stats_model_breakdown_turn_insert
+AFTER INSERT ON model_turn_observations
+WHEN NEW.api_key_id IS NOT NULL AND NEW.api_key_id <> '' AND NEW.route_id <> ''
+BEGIN
+    INSERT INTO stats_model_breakdown_checkpoints (
+        source_kind, source_id, filter_scope, filter_id, model_kind,
+        bucket_start, provider_id, model_key, label, request_count
+    )
+    SELECT
+        source_kind, source_id, filter_scope, filter_id, model_kind,
+        bucket_start, provider_id, model_key, label, request_count
+    FROM stats_model_breakdown_turn_source
+    WHERE source_id = NEW.id
+    ON CONFLICT (source_kind, source_id, filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
+        label = excluded.label,
+        request_count = excluded.request_count
+    WHERE stats_model_breakdown_checkpoints.label IS NOT excluded.label
+       OR stats_model_breakdown_checkpoints.request_count IS NOT excluded.request_count;
+END;
+
+CREATE TRIGGER stats_model_breakdown_turn_reclaim
+AFTER DELETE ON model_turn_observations
+BEGIN
+    DELETE FROM stats_model_breakdown_checkpoints
+    WHERE source_kind = 'turn' AND source_id = OLD.id;
+END;
+
+CREATE TRIGGER stats_model_breakdown_turn_update
+AFTER UPDATE OF id, route_id, model_display_name, api_key_id, started_at ON model_turn_observations
+WHEN OLD.id IS NOT NEW.id
+  OR OLD.route_id IS NOT NEW.route_id
+  OR OLD.model_display_name IS NOT NEW.model_display_name
+  OR OLD.api_key_id IS NOT NEW.api_key_id
+  OR OLD.started_at IS NOT NEW.started_at
+BEGIN
+    DELETE FROM stats_model_breakdown_checkpoints
+    WHERE source_kind = 'turn' AND source_id = OLD.id
+      AND NOT EXISTS (
+          SELECT 1 FROM stats_model_breakdown_turn_source AS s
+          WHERE s.source_id = NEW.id
+            AND s.filter_scope = stats_model_breakdown_checkpoints.filter_scope
+            AND s.filter_id = stats_model_breakdown_checkpoints.filter_id
+            AND s.model_kind = stats_model_breakdown_checkpoints.model_kind
+            AND s.bucket_start = stats_model_breakdown_checkpoints.bucket_start
+            AND s.provider_id = stats_model_breakdown_checkpoints.provider_id
+            AND s.model_key = stats_model_breakdown_checkpoints.model_key
+      );
+    INSERT INTO stats_model_breakdown_checkpoints (
+        source_kind, source_id, filter_scope, filter_id, model_kind,
+        bucket_start, provider_id, model_key, label, request_count
+    )
+    SELECT
+        source_kind, source_id, filter_scope, filter_id, model_kind,
+        bucket_start, provider_id, model_key, label, request_count
+    FROM stats_model_breakdown_turn_source
+    WHERE source_id = NEW.id
+    ON CONFLICT (source_kind, source_id, filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
+        label = excluded.label,
+        request_count = excluded.request_count
+    WHERE stats_model_breakdown_checkpoints.label IS NOT excluded.label
+       OR stats_model_breakdown_checkpoints.request_count IS NOT excluded.request_count;
 END;
 
 CREATE TRIGGER stats_usage_attempt_insert

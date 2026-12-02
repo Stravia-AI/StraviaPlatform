@@ -398,29 +398,281 @@ impl AdminService {
         Ok(rows)
     }
 
-    pub async fn get_stats_by_model(&self, window: StatsWindow) -> anyhow::Result<Vec<ModelStats>> {
+    pub async fn get_stats_by_model(
+        &self,
+        window: StatsWindow,
+        filter: StatsFilter,
+        group_by: StatsModelGroupBy,
+    ) -> anyhow::Result<Vec<ModelStats>> {
         window.validate()?;
-        let mut rows = self.gw.storage.usage_stats().stats_by_model(window).await?;
+        filter.validate()?;
         let currency = self.gw.custom_currency_snapshot();
-        for row in &mut rows {
-            let money = row.money;
-            row.cost = display_money(
-                Some(money.cost_custom_nanos),
-                Some(money.cost_usd_unconverted_nanos),
-                money.cost_known_count,
-                money.cost_unknown_count,
-                currency.as_deref(),
-            );
-            row.billing = display_money(
-                Some(money.billing_custom_nanos),
-                Some(money.billing_usd_unconverted_nanos),
-                money.billing_charged_count,
-                money.billing_unknown_count,
-                currency.as_deref(),
-            );
-            row.currency = DisplayCurrency::from_snapshot(currency.as_deref());
+        match group_by {
+            StatsModelGroupBy::Route => {
+                let mut rows = self
+                    .gw
+                    .storage
+                    .usage_stats()
+                    .stats_by_model(window, filter)
+                    .await?;
+                for row in &mut rows {
+                    let money = row.money;
+                    row.cost = display_money(
+                        Some(money.cost_custom_nanos),
+                        Some(money.cost_usd_unconverted_nanos),
+                        money.cost_known_count,
+                        money.cost_unknown_count,
+                        currency.as_deref(),
+                    );
+                    row.billing = display_money(
+                        Some(money.billing_custom_nanos),
+                        Some(money.billing_usd_unconverted_nanos),
+                        money.billing_charged_count,
+                        money.billing_unknown_count,
+                        currency.as_deref(),
+                    );
+                    row.currency = DisplayCurrency::from_snapshot(currency.as_deref());
+                }
+                Ok(rows)
+            }
+            StatsModelGroupBy::Upstream => {
+                self.aggregate_upstream_model_stats(window, filter, currency.as_deref())
+                    .await
+            }
         }
-        Ok(rows)
+    }
+
+    async fn aggregate_upstream_model_stats(
+        &self,
+        window: StatsWindow,
+        filter: StatsFilter,
+        currency: Option<&CustomCurrency>,
+    ) -> anyhow::Result<Vec<ModelStats>> {
+        use std::collections::{BTreeSet, HashMap};
+
+        use crate::provider_models::{SourceStamp, model_id_match_key};
+
+        #[derive(Clone)]
+        struct ProviderModelBinding {
+            canonical_id: Option<String>,
+            display_name: Option<String>,
+        }
+
+        #[derive(Default)]
+        struct ProviderModelLookup {
+            exact: HashMap<String, ProviderModelBinding>,
+            loose: HashMap<String, Option<ProviderModelBinding>>,
+        }
+
+        impl ProviderModelLookup {
+            fn find(&self, model_id: &str) -> Option<&ProviderModelBinding> {
+                if let Some(binding) = self.exact.get(model_id.trim()) {
+                    return Some(binding);
+                }
+                let key = model_id_match_key(model_id);
+                if key.is_empty() {
+                    return None;
+                }
+                self.loose.get(&key).and_then(Option::as_ref)
+            }
+        }
+
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        enum GroupKey {
+            Canonical(String),
+            Fallback(String),
+            Raw(String),
+        }
+
+        struct GroupAccumulator {
+            model_id: Option<String>,
+            canonical_id: Option<String>,
+            label: String,
+            label_priority_count: i64,
+            request_count: i64,
+            variants: Vec<ModelStatsVariant>,
+        }
+
+        let rows = self
+            .gw
+            .storage
+            .usage_stats()
+            .stats_upstream_models(window, filter)
+            .await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let canonical_index = self.gw.provider_catalog.canonical_index().await;
+        let provider_ids: BTreeSet<String> = rows
+            .iter()
+            .map(|row| row.provider_id.clone())
+            .collect();
+        let provider_names: HashMap<String, String> = self
+            .gw
+            .storage
+            .providers()
+            .list()
+            .await?
+            .into_iter()
+            .map(|provider| (provider.id, provider.name))
+            .collect();
+
+        let mut provider_lookups: HashMap<String, ProviderModelLookup> =
+            HashMap::with_capacity(provider_ids.len());
+        for provider_id in provider_ids {
+            let records = self
+                .gw
+                .storage
+                .provider_models()
+                .list_for_provider(&provider_id)
+                .await?;
+            let mut lookup = ProviderModelLookup::default();
+            for record in records {
+                let canonical_id = match record.snapshot_state.source() {
+                    Some(SourceStamp::Canonical { model_id }) => Some(model_id.clone()),
+                    _ => record
+                        .metadata
+                        .extensions
+                        .get("canonical_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                };
+                let display_name = record
+                    .metadata
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned);
+                let binding = ProviderModelBinding {
+                    canonical_id,
+                    display_name,
+                };
+                lookup
+                    .exact
+                    .insert(record.model_id.trim().to_owned(), binding.clone());
+                let loose_key = model_id_match_key(&record.model_id);
+                if !loose_key.is_empty() {
+                    lookup
+                        .loose
+                        .entry(loose_key)
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some(binding));
+                }
+            }
+            provider_lookups.insert(provider_id, lookup);
+        }
+
+        let mut groups: HashMap<GroupKey, GroupAccumulator> = HashMap::new();
+        for row in rows {
+            let binding = provider_lookups
+                .get(row.provider_id.as_str())
+                .and_then(|lookup| lookup.find(&row.upstream_model));
+            let resolved = canonical_index.resolve(
+                &row.upstream_model,
+                binding.and_then(|b| b.display_name.as_deref()),
+                binding.and_then(|b| b.canonical_id.as_deref()),
+            );
+
+            let (key, model_id, canonical_id, label) = if let Some(identity) = resolved {
+                (
+                    GroupKey::Canonical(identity.id.clone()),
+                    Some(identity.id.clone()),
+                    Some(identity.id),
+                    identity.name,
+                )
+            } else {
+                let match_key = model_id_match_key(&row.upstream_model);
+                let fallback_label = binding
+                    .and_then(|b| b.display_name.clone())
+                    .unwrap_or_else(|| row.upstream_model.clone());
+                if !match_key.is_empty() {
+                    (
+                        GroupKey::Fallback(match_key.clone()),
+                        Some(match_key),
+                        None,
+                        fallback_label,
+                    )
+                } else {
+                    (
+                        GroupKey::Raw(row.upstream_model.clone()),
+                        Some(row.upstream_model.clone()),
+                        None,
+                        fallback_label,
+                    )
+                }
+            };
+
+            let provider_name = provider_names
+                .get(&row.provider_id)
+                .cloned()
+                .unwrap_or_else(|| row.provider_id.clone());
+            let variant = ModelStatsVariant {
+                provider_id: row.provider_id,
+                provider: provider_name,
+                upstream_model: row.upstream_model,
+                request_count: row.request_count,
+            };
+
+            groups
+                .entry(key)
+                .and_modify(|acc| {
+                    acc.request_count += variant.request_count;
+                    if acc.canonical_id.is_none()
+                        && variant.request_count > acc.label_priority_count
+                    {
+                        acc.label = label.clone();
+                        acc.label_priority_count = variant.request_count;
+                    }
+                    acc.variants.push(variant.clone());
+                })
+                .or_insert_with(|| GroupAccumulator {
+                    model_id,
+                    canonical_id,
+                    label,
+                    label_priority_count: variant.request_count,
+                    request_count: variant.request_count,
+                    variants: vec![variant],
+                });
+        }
+
+        let display_currency = DisplayCurrency::from_snapshot(currency);
+        let empty_money = display_money(Some(0), Some(0), 0, 0, currency);
+        let mut result: Vec<ModelStats> = groups
+            .into_values()
+            .map(|mut acc| {
+                acc.variants.sort_by(|a, b| {
+                    b.request_count
+                        .cmp(&a.request_count)
+                        .then_with(|| a.provider.cmp(&b.provider))
+                        .then_with(|| a.upstream_model.cmp(&b.upstream_model))
+                });
+                ModelStats {
+                    model_id: acc.model_id,
+                    deleted: false,
+                    model: acc.label,
+                    request_count: acc.request_count,
+                    total_input_tokens: None,
+                    total_output_tokens: None,
+                    total_reasoning_tokens: None,
+                    avg_duration_ms: None,
+                    money: UsageMoneyTotals::default(),
+                    cost: empty_money.clone(),
+                    billing: empty_money.clone(),
+                    currency: display_currency.clone(),
+                    canonical_id: acc.canonical_id,
+                    variants: acc.variants,
+                }
+            })
+            .collect();
+
+        result.sort_by(|a, b| {
+            b.request_count
+                .cmp(&a.request_count)
+                .then_with(|| a.model.cmp(&b.model))
+        });
+        Ok(result)
     }
 
     pub async fn get_stats_by_provider(
@@ -1177,6 +1429,104 @@ mod tests {
         assert_eq!(api_key.total_requests, 1);
         assert!(api_key.subscription.is_none());
         assert_eq!(api_key.actual_cost.amount, "0.5");
+
+        gateway.shutdown().await;
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upstream_model_stats_aggregate_across_providers_and_preserve_variants()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
+        let now = chrono::Utc::now().timestamp_millis() - 10_000;
+        let bucket = (now / 900_000) * 900_000;
+
+        sqlx::query(
+            "INSERT INTO providers (id, name, protocol, base_url, api_key, is_enabled, priority)
+             VALUES ('prov-openai', 'OpenAI Direct', 'openai_chat', 'https://api.openai.com', 'k', 1, 0),
+                    ('prov-or', 'OpenRouter', 'openai_chat', 'https://openrouter.ai', 'k', 1, 1)",
+        )
+        .execute(&pool)
+        .await?;
+
+        // 直接写入窄桶：跨供应商 gpt-4o、Claude thinking 变体、以及无目录记录的自定义模型
+        for (provider_id, model_key, count) in [
+            ("prov-openai", "gpt-4o", 5_i64),
+            ("prov-or", "openai/gpt-4o", 3_i64),
+            ("prov-openai", "claude-sonnet-4-5", 4_i64),
+            ("prov-or", "anthropic/claude-sonnet-4-5-thinking", 2_i64),
+            ("prov-openai", "lab-a/Custom-Model-X", 1_i64),
+            ("prov-or", "lab-b/custom-model-x", 2_i64),
+        ] {
+            sqlx::query(
+                "INSERT INTO stats_model_breakdown_buckets
+                 (filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key, label, request_count)
+                 VALUES ('provider', ?, 'upstream', ?, ?, ?, ?, ?)",
+            )
+            .bind(provider_id)
+            .bind(bucket)
+            .bind(provider_id)
+            .bind(model_key)
+            .bind(model_key)
+            .bind(count)
+            .execute(&pool)
+            .await?;
+        }
+
+        let storage = Arc::new(SqliteStorage::from_pool(pool.clone()));
+        let gateway = Gateway::from_storage(
+            crate::config::GatewayConfig {
+                data_dir: directory.path().to_path_buf(),
+                ..Default::default()
+            },
+            storage,
+        )
+        .await?;
+        let admin = gateway.admin();
+        let window = StatsWindow {
+            start_at: Some(bucket),
+            end_at: Some(bucket + 900_000),
+        };
+
+        let upstream = admin
+            .get_stats_by_model(window, StatsFilter::All, StatsModelGroupBy::Upstream)
+            .await?;
+        assert_eq!(upstream.len(), 3);
+
+        // 1. GPT-4o 跨供应商归并（5 + 3 = 8）
+        assert_eq!(upstream[0].canonical_id.as_deref(), Some("openai/gpt-4o"));
+        assert_eq!(upstream[0].request_count, 8);
+        assert_eq!(upstream[0].variants.len(), 2);
+        assert_eq!(upstream[0].variants[0].provider, "OpenAI Direct");
+        assert_eq!(upstream[0].variants[0].request_count, 5);
+        assert_eq!(upstream[0].variants[1].provider, "OpenRouter");
+        assert_eq!(upstream[0].variants[1].upstream_model, "openai/gpt-4o");
+
+        // 2. Claude Sonnet 4.5 与 -thinking 变体归并（4 + 2 = 6）
+        assert_eq!(
+            upstream[1].canonical_id.as_deref(),
+            Some("anthropic/claude-sonnet-4-5")
+        );
+        assert_eq!(upstream[1].request_count, 6);
+        assert_eq!(upstream[1].variants.len(), 2);
+
+        // 3. 未收录目录的自定义模型按 model_id_match_key 兜底归并（1 + 2 = 3）
+        assert_eq!(upstream[2].canonical_id, None);
+        assert_eq!(upstream[2].model_id.as_deref(), Some("custom-model-x"));
+        assert_eq!(upstream[2].request_count, 3);
+        assert_eq!(upstream[2].variants.len(), 2);
+
+        // 4. 按供应商筛选仅保留该供应商变体
+        let filtered = admin
+            .get_stats_by_model(
+                window,
+                StatsFilter::Providers(vec!["prov-or".to_owned()]),
+                StatsModelGroupBy::Upstream,
+            )
+            .await?;
+        assert_eq!(filtered.iter().map(|item| item.request_count).sum::<i64>(), 7);
 
         gateway.shutdown().await;
         pool.close().await;
