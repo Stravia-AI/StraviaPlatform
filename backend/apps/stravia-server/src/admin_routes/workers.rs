@@ -1891,30 +1891,13 @@ mod tests {
         Ok((gateway, app, tokens.access_token))
     }
 
-    async fn enroll_and_connect_mock_worker(
+    async fn connect_mock_worker_session(
         gw: &Gateway,
+        auth: stravia_core::worker::AuthenticatedWorker,
         name: &str,
         with_audio_engine: bool,
-    ) -> anyhow::Result<(String, WorkerControlStream)> {
-        let created = gw
-            .admin()
-            .create_worker(CreateWorkerRequest {
-                name: name.to_owned(),
-                notes: None,
-                tags: Some(Vec::new()),
-                node_policy: None,
-            })
-            .await?;
-        let worker_id = created.worker.id.clone();
-        let enrolled = gw
-            .worker_auth()
-            .enroll_worker(&created.enrollment_token.token, None)
-            .await?;
-        let auth = gw
-            .worker_auth()
-            .authenticate_worker_bearer(enrolled.worker_credential.expose_secret())
-            .await?;
-
+        runtime_id: &str,
+    ) -> anyhow::Result<WorkerControlStream> {
         let (mut client_stream, server_stream) = WorkerControlStream::duplex(64);
         let reg = Arc::clone(gw.worker_connection_registry());
         tokio::spawn(async move {
@@ -1947,7 +1930,7 @@ mod tests {
         };
 
         let hello = WorkerToPlatformMessage::Hello(Box::new(Hello {
-            runtime_id: RuntimeId::new(format!("rt-{name}")),
+            runtime_id: RuntimeId::new(runtime_id),
             protocol_version: ProtocolVersion::new(1, 0),
             worker_software_version: "0.1.0".to_owned(),
             supported_features: Vec::new(),
@@ -2037,6 +2020,54 @@ mod tests {
         let ack_msg: PlatformToWorkerMessage = serde_json::from_str(&ack_txt)?;
         assert!(matches!(ack_msg, PlatformToWorkerMessage::HelloAck(_)));
 
+        Ok(client_stream)
+    }
+
+    async fn enroll_and_connect_mock_worker_with_auth(
+        gw: &Gateway,
+        name: &str,
+        with_audio_engine: bool,
+    ) -> anyhow::Result<(
+        String,
+        stravia_core::worker::AuthenticatedWorker,
+        WorkerControlStream,
+    )> {
+        let created = gw
+            .admin()
+            .create_worker(CreateWorkerRequest {
+                name: name.to_owned(),
+                notes: None,
+                tags: Some(Vec::new()),
+                node_policy: None,
+            })
+            .await?;
+        let worker_id = created.worker.id.clone();
+        let enrolled = gw
+            .worker_auth()
+            .enroll_worker(&created.enrollment_token.token, None)
+            .await?;
+        let auth = gw
+            .worker_auth()
+            .authenticate_worker_bearer(enrolled.worker_credential.expose_secret())
+            .await?;
+        let client_stream = connect_mock_worker_session(
+            gw,
+            auth.clone(),
+            name,
+            with_audio_engine,
+            &format!("rt-{name}"),
+        )
+        .await?;
+        Ok((worker_id, auth, client_stream))
+    }
+
+    async fn enroll_and_connect_mock_worker(
+        gw: &Gateway,
+        name: &str,
+        with_audio_engine: bool,
+    ) -> anyhow::Result<(String, WorkerControlStream)> {
+        let (worker_id, _auth, client_stream) =
+            enroll_and_connect_mock_worker_with_auth(gw, name, with_audio_engine).await?;
         Ok((worker_id, client_stream))
     }
 
@@ -2591,7 +2622,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
 
         // Create two workers (w1 online, w2 pending) to verify cross-worker license sharing
-        let (w1_id, mut w1_stream) = enroll_and_connect_mock_worker(&gw, "dl-w1", true).await?;
+        let (w1_id, w1_auth, mut w1_stream) =
+            enroll_and_connect_mock_worker_with_auth(&gw, "dl-w1", true).await?;
         let (_, c2) = send_json(
             &app,
             &token,
@@ -2784,11 +2816,45 @@ mod tests {
             }
         }
 
-        // 7. Reconnect auto-resume + 5-failure retry cap on Job 2
+        // 7. Reconnect deduplication + crash-restart auto-resume + 5-failure retry cap on Job 2
+        // While Worker still reports job2 active, online reconciliation must NOT burn a retry.
+        gw.worker_download_scheduler()
+            .handle_worker_online(&w1_id)
+            .await?;
+        let unchanged = gw
+            .storage
+            .workers()
+            .get_download_job(&job2_id)
+            .await?
+            .unwrap();
+        assert_eq!(unchanged.retry_count, 0);
+
+        // Now simulate 4 real Worker restarts where `Hello.active_download_jobs` is empty.
         for expected_retry in 1..=4u32 {
-            gw.worker_download_scheduler()
-                .handle_worker_online(&w1_id)
-                .await?;
+            drop(w1_stream);
+            w1_stream = connect_mock_worker_session(
+                &gw,
+                w1_auth.clone(),
+                "dl-w1",
+                true,
+                &format!("rt-dl-w1-restart-{expected_retry}"),
+            )
+            .await?;
+            // Worker receives auto-resume ModelDownloadStart from the scheduler event loop
+            let resumed_frame =
+                tokio::time::timeout(Duration::from_secs(3), w1_stream.source.recv())
+                    .await??
+                    .expect("expected auto-resume ModelDownloadStart for job2");
+            let ControlFrame::Text(resumed_txt) = resumed_frame else {
+                anyhow::bail!("expected text ModelDownloadStart on reconnect {expected_retry}");
+            };
+            let resumed_msg: PlatformToWorkerMessage = serde_json::from_str(&resumed_txt)?;
+            match resumed_msg {
+                PlatformToWorkerMessage::ModelDownloadStart(start) => {
+                    assert_eq!(start.job_id.as_str(), job2_id);
+                }
+                other => anyhow::bail!("expected ModelDownloadStart(job2), got {other:?}"),
+            }
             let j = gw
                 .storage
                 .workers()
@@ -2800,19 +2866,28 @@ mod tests {
                 stravia_core::worker::WorkerDownloadJobStatus::Running
             );
             assert_eq!(j.retry_count, expected_retry);
-            // Worker receives auto-resume ModelDownloadStart
-            let _ = tokio::time::timeout(Duration::from_secs(2), w1_stream.source.recv()).await??;
         }
-        // 5th consecutive reconnect failure -> transitions to `failed` (preserving .part for manual retry)
-        gw.worker_download_scheduler()
-            .handle_worker_online(&w1_id)
-            .await?;
-        let failed_j2 = gw
-            .storage
-            .workers()
-            .get_download_job(&job2_id)
-            .await?
-            .unwrap();
+
+        // 5th consecutive crash-restart -> transitions to `failed` (preserving .part for manual retry)
+        drop(w1_stream);
+        let _w1_stream_final =
+            connect_mock_worker_session(&gw, w1_auth.clone(), "dl-w1", true, "rt-dl-w1-restart-5")
+                .await?;
+        let failed_j2 = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let job = gw
+                    .storage
+                    .workers()
+                    .get_download_job(&job2_id)
+                    .await?
+                    .unwrap();
+                if job.status == stravia_core::worker::WorkerDownloadJobStatus::Failed {
+                    return anyhow::Ok(job);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
         assert_eq!(
             failed_j2.status,
             stravia_core::worker::WorkerDownloadJobStatus::Failed
