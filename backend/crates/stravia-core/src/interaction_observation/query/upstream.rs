@@ -318,4 +318,35 @@ impl ObservationStore {
         };
         Ok(rows)
     }
+
+    pub(crate) async fn list_worker_target_attempts(
+        &self,
+        worker_id: &str,
+        limit: i64,
+    ) -> anyhow::Result<Vec<WorkerTargetAttemptRecord>> {
+        let limit = limit.clamp(1, 500);
+        let rows: Vec<WorkerTargetAttemptRecord> = match self {
+            Self::Sqlite(pool, _) => sqlx::query_as(
+                "SELECT id,interaction_id,run_id,worker_id,engine_id,upstream_model,route_purpose,status,started_at,duration_ms,image_count,input_characters,audio_duration_ms,error_code,error_message \
+                 FROM target_attempt_observations \
+                 WHERE backend_kind='worker' AND worker_id=? \
+                 ORDER BY started_at DESC, id DESC LIMIT ?",
+            )
+            .bind(worker_id)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?,
+            Self::Postgres(pool, _) => sqlx::query_as(
+                "SELECT id,interaction_id,run_id,worker_id,engine_id,upstream_model,route_purpose,status,started_at,duration_ms,image_count,input_characters,audio_duration_ms,error_code,error_message \
+                 FROM target_attempt_observations \
+                 WHERE backend_kind='worker' AND worker_id=$1 \
+                 ORDER BY started_at DESC, id DESC LIMIT $2",
+            )
+            .bind(worker_id)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?,
+        };
+        Ok(rows)
+    }
 }
