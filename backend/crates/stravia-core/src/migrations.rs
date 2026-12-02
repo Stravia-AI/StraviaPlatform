@@ -503,14 +503,12 @@ pub async fn run_sqlite_migrator(
         .fetch_one(pinned.connection())
         .await?;
         if !finalized {
-            // 更早的重建可能关闭了外键；删除映射时必须让 GC 队列外键级联。
+            // 更早的重建可能关闭了外键；删除映射与执行 0053 必须保持外键开启以触发 GC 级联。
             ensure_sqlite_foreign_keys(pinned.connection()).await?;
             crate::credential_mapping_upgrade::run_sqlite(pinned.connection()).await?;
-            if requires_rebuild {
-                sqlx::query("PRAGMA foreign_keys=OFF")
-                    .execute(pinned.connection())
-                    .await?;
-            }
+            runner
+                .run_direct(Some(53), pinned.connection(), false)
+                .await?;
         }
     }
     if runner.version_exists(55) && last_applied < 55 {
@@ -523,14 +521,12 @@ pub async fn run_sqlite_migrator(
         .fetch_one(pinned.connection())
         .await?;
         if !finalized {
-            // 清理映射依赖 GC 外键级联；若后续还有重建表迁移（如 0067），必须重新关闭外键约束。
+            // 0055 删除退役映射依赖 redaction_mapping_gc 外键级联，必须在关闭外键执行 0067 前保持外键开启完成 0055。
             ensure_sqlite_foreign_keys(pinned.connection()).await?;
             crate::credential_mapping_upgrade::retire_sqlite(pinned.connection()).await?;
-            if requires_rebuild {
-                sqlx::query("PRAGMA foreign_keys=OFF")
-                    .execute(pinned.connection())
-                    .await?;
-            }
+            runner
+                .run_direct(Some(55), pinned.connection(), false)
+                .await?;
         }
     }
     report(
@@ -539,6 +535,19 @@ pub async fn run_sqlite_migrator(
         0,
         None,
     );
+    if requires_rebuild && runner.version_exists(67) && last_applied < 67 {
+        // 55..66 均不重建被引用表，保持外键开启直到 0067 重建前再关闭外键约束。
+        runner
+            .run_direct(Some(66), pinned.connection(), false)
+            .await?;
+        sqlx::query("PRAGMA foreign_keys=OFF")
+            .execute(pinned.connection())
+            .await?;
+    } else if requires_rebuild {
+        sqlx::query("PRAGMA foreign_keys=OFF")
+            .execute(pinned.connection())
+            .await?;
+    }
     runner.run_direct(None, pinned.connection(), false).await?;
     report("migration_verify", "Verifying database integrity", 0, None);
     if requires_rebuild {
