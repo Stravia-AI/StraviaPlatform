@@ -520,14 +520,18 @@ impl InferenceRun {
 
     pub fn classify_tool_calls(&self, response: &AiResponse) -> ClassifiedToolCalls {
         let mut classified = ClassifiedToolCalls::default();
-        for call in response.tool_calls() {
-            if let Some(tool_id) = self.exposed_tools.get(&call.name) {
-                classified.platform.push(PlatformToolCall {
-                    tool_id: tool_id.clone(),
-                    call: call.clone(),
-                });
-            } else {
-                classified.client.push(call.clone());
+        for item in &response.items {
+            let is_namespaced =
+                stravia_protocol_codec::codec::namespace_tools::item_namespace(item).is_some();
+            for call in item.tool_calls.as_deref().into_iter().flatten() {
+                if !is_namespaced && let Some(tool_id) = self.exposed_tools.get(&call.name) {
+                    classified.platform.push(PlatformToolCall {
+                        tool_id: tool_id.clone(),
+                        call: call.clone(),
+                    });
+                } else {
+                    classified.client.push(call.clone());
+                }
             }
         }
         classified

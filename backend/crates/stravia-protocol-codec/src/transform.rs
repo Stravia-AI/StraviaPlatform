@@ -295,6 +295,15 @@ impl ProtocolPair {
     ) -> Result<EncodedRequest, TransformError> {
         reject_anthropic_request(self.egress, &canonical)?;
         let target = adapter(self.egress)?;
+        if self.egress.protocol != Protocol::OpenResponses && target.capabilities().function_calling
+        {
+            crate::codec::namespace_tools::NamespaceToolProjection::flatten_request(&mut canonical)
+                .map_err(|source| TransformError::Wire {
+                    endpoint: self.egress,
+                    direction: TransformDirection::ClientRequest.as_str(),
+                    source: source.into(),
+                })?;
+        }
         prune_request(self, &mut canonical, target.capabilities(), None);
         let path = target.request_path(&canonical.model, canonical.stream.enabled);
         let (body, headers) =

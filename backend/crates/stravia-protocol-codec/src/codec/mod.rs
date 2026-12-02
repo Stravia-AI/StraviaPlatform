@@ -5,6 +5,7 @@ pub mod anthropic;
 pub mod compaction;
 mod control_projection;
 pub mod google;
+pub mod namespace_tools;
 pub mod open_responses;
 pub mod openai;
 pub mod reasoning;

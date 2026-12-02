@@ -556,6 +556,7 @@ pub(super) struct ClientProjectionSession {
     pending_tool_names: HashMap<usize, String>,
     exposed_tool_names: HashSet<String>,
     platform_tool_indices: HashSet<usize>,
+    namespaced_tool_indices: HashSet<usize>,
     projected_thinking_items: HashSet<usize>,
     known_protected_thinking_indices: HashSet<usize>,
     streamed_protected_thinking_indices: HashSet<usize>,
@@ -598,6 +599,7 @@ impl ClientProjectionSession {
             pending_tool_names: HashMap::new(),
             exposed_tool_names: HashSet::new(),
             platform_tool_indices: HashSet::new(),
+            namespaced_tool_indices: HashSet::new(),
             projected_thinking_items: HashSet::new(),
             known_protected_thinking_indices: HashSet::new(),
             streamed_protected_thinking_indices: HashSet::new(),
@@ -707,6 +709,7 @@ impl ClientProjectionSession {
         self.exposed_tool_names.clear();
         self.exposed_tool_names.extend(exposed_tool_names);
         self.platform_tool_indices.clear();
+        self.namespaced_tool_indices.clear();
         self.projected_thinking_items.clear();
         self.known_protected_thinking_indices.clear();
         self.streamed_protected_thinking_indices.clear();
@@ -1348,7 +1351,8 @@ impl ClientProjectionSession {
             | AiStreamDelta::ReasoningSummaryDelta {
                 output_index: None, ..
             } => Some(UnindexedItemKind::Thinking),
-            AiStreamDelta::ToolCallStart { .. }
+            AiStreamDelta::ToolCallNamespace { .. }
+            | AiStreamDelta::ToolCallStart { .. }
             | AiStreamDelta::ToolCallDelta { .. }
             | AiStreamDelta::ToolCallComplete { .. } => Some(UnindexedItemKind::Tool),
             _ => None,
@@ -1439,7 +1443,14 @@ impl ClientProjectionSession {
         let mut visible = Vec::new();
         for delta in deltas {
             match &delta {
+                AiStreamDelta::ToolCallNamespace { index, .. } => {
+                    self.namespaced_tool_indices.insert(*index);
+                }
                 AiStreamDelta::ToolCallStart { index, name, .. } => {
+                    if self.namespaced_tool_indices.contains(index) {
+                        visible.push(delta);
+                        continue;
+                    }
                     if self.pending_tool_deltas.contains_key(index) {
                         let index = *index;
                         let accumulated = self.pending_tool_names.entry(index).or_default();
@@ -1494,7 +1505,9 @@ impl ClientProjectionSession {
                     continue;
                 }
                 AiStreamDelta::ToolCallComplete { index, tool_call } => {
-                    if self.exposed_tool_names.contains(&tool_call.name) {
+                    if !self.namespaced_tool_indices.contains(index)
+                        && self.exposed_tool_names.contains(&tool_call.name)
+                    {
                         self.pending_tool_deltas.remove(index);
                         self.pending_tool_names.remove(index);
                         self.platform_tool_indices.insert(*index);
@@ -1506,9 +1519,13 @@ impl ClientProjectionSession {
                     self.pending_tool_names.remove(index);
                 }
                 AiStreamDelta::ItemDone { index, item } => {
-                    let platform = item
-                        .function_call_ref()
-                        .is_some_and(|call| self.exposed_tool_names.contains(&call.name));
+                    let is_namespaced = self.namespaced_tool_indices.contains(index)
+                        || stravia_protocol_codec::codec::namespace_tools::item_namespace(item)
+                            .is_some();
+                    let platform = !is_namespaced
+                        && item
+                            .function_call_ref()
+                            .is_some_and(|call| self.exposed_tool_names.contains(&call.name));
                     if platform {
                         self.pending_tool_deltas.remove(index);
                         self.pending_tool_names.remove(index);
@@ -1524,7 +1541,8 @@ impl ClientProjectionSession {
             }
             let hidden_platform_delta = match &delta {
                 AiStreamDelta::ToolCallStart { index, name, .. }
-                    if self.exposed_tool_names.contains(name) =>
+                    if !self.namespaced_tool_indices.contains(index)
+                        && self.exposed_tool_names.contains(name) =>
                 {
                     self.platform_tool_indices.insert(*index);
                     true
@@ -1534,17 +1552,22 @@ impl ClientProjectionSession {
                 }
                 AiStreamDelta::ToolCallComplete { index, tool_call } => {
                     let hidden = self.platform_tool_indices.contains(index)
-                        || self.exposed_tool_names.contains(&tool_call.name);
+                        || (!self.namespaced_tool_indices.contains(index)
+                            && self.exposed_tool_names.contains(&tool_call.name));
                     if hidden {
                         self.platform_tool_indices.insert(*index);
                     }
                     hidden
                 }
                 AiStreamDelta::ItemDone { index, item } => {
+                    let is_namespaced = self.namespaced_tool_indices.contains(index)
+                        || stravia_protocol_codec::codec::namespace_tools::item_namespace(item)
+                            .is_some();
                     let hidden = self.platform_tool_indices.contains(index)
-                        || item
-                            .function_call_ref()
-                            .is_some_and(|call| self.exposed_tool_names.contains(&call.name));
+                        || (!is_namespaced
+                            && item
+                                .function_call_ref()
+                                .is_some_and(|call| self.exposed_tool_names.contains(&call.name)));
                     if hidden {
                         self.platform_tool_indices.insert(*index);
                     }

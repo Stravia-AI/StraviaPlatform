@@ -83,7 +83,8 @@ pub async fn handler(
         .expect("registered ingress adapter");
     let request = match pair.decode_request(body) {
         Ok(request) => request,
-        Err(_) => {
+        Err(error) => {
+            tracing::debug!(error = %error, "rejected incompatible Open Responses request");
             return observation::reject(
                 observer,
                 "decode",

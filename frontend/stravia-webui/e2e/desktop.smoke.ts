@@ -1325,6 +1325,7 @@ describe('Stravia desktop smoke', () => {
         model: 'user-current-model',
         approval_policy: 'never',
         model_provider: 'stravia',
+        features: { api_key_model_discovery: true },
         model_providers: {
           existing: { name: 'Existing provider', base_url: 'https://existing.invalid/v1' },
           stravia: { model_catalog_url: catalogUrl, supports_websockets: true, experimental_bearer_token: apiKeyValue },

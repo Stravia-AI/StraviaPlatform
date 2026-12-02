@@ -62,6 +62,8 @@ pub enum StreamDelta {
     },
     /// Thinking signature for multi-turn passback (Anthropic).
     ThinkingSignature(String),
+    /// Namespace of an upcoming or active tool call (`function_call.namespace`).
+    ToolCallNamespace { index: usize, namespace: String },
     /// A tool call is starting.
     ToolCallStart {
         index: usize,
@@ -107,6 +109,7 @@ impl StreamDelta {
             Self::ThinkingDeltaWithMetadata { .. } => "thinking_delta_with_metadata",
             Self::ReasoningSummaryDelta { .. } => "reasoning_summary_delta",
             Self::ThinkingSignature(_) => "thinking_signature",
+            Self::ToolCallNamespace { .. } => "tool_call_namespace",
             Self::ToolCallStart { .. } => "tool_call_start",
             Self::ToolCallDelta { .. } => "tool_call_delta",
             Self::ToolCallComplete { .. } => "tool_call_complete",
@@ -133,6 +136,10 @@ mod tests {
                 model: "gpt".into(),
             },
             StreamDelta::TextDelta("hi".into()),
+            StreamDelta::ToolCallNamespace {
+                index: 0,
+                namespace: "multi_agent_v1".into(),
+            },
             StreamDelta::ToolCallStart {
                 index: 0,
                 id: "c".into(),

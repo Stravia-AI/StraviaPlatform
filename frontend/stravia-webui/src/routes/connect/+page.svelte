@@ -474,32 +474,21 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                 <h2 id="cli-output-title" class="route-section-title font-structural">
                   {m.providers_connection_check_stage_configuration()}
                 </h2>
-                <div class="flex flex-col items-start gap-2">
-                  <div class="flex flex-wrap gap-2">
-                    {#if isTauri}
-                      <Button
-                        onclick={() => void applySelectedClient()}
-                        disabled={!connectClientInput || !connectPlanQuery.data || applyingClient}>
-                        {#if applyingClient}<Spinner data-icon="inline-start" />{:else}<CheckIcon
-                            data-icon="inline-start" />{/if}{applyingClient
-                          ? m.connect_applying()
-                          : cliToolId === 'chatgpt'
-                            ? m.connect_apply_both()
-                            : m.connect_apply()}
-                      </Button>
-                    {/if}
+                <div class="flex flex-wrap gap-2">
+                  {#if isTauri}
                     <Button
-                      variant={isTauri ? 'outline' : 'default'}
-                      onclick={copyGeneratedCliConfig}
-                      disabled={!generatedCliConfig}>
-                      <ClipboardCopyIcon data-icon="inline-start" />{cliToolId === 'chatgpt'
-                        ? m.connect_copy_both()
-                        : m.connect_copy_configuration()}
+                      onclick={() => void applySelectedClient()}
+                      disabled={!connectClientInput || !connectPlanQuery.data || applyingClient}>
+                      {#if applyingClient}<Spinner data-icon="inline-start" />{:else}<CheckIcon
+                          data-icon="inline-start" />{/if}{applyingClient ? m.connect_applying() : m.connect_apply()}
                     </Button>
-                  </div>
-                  {#if cliToolId === 'chatgpt'}
-                    <p class="text-sm">{m.connect_chatgpt_shared_config()}</p>
                   {/if}
+                  <Button
+                    variant={isTauri ? 'outline' : 'default'}
+                    onclick={copyGeneratedCliConfig}
+                    disabled={!generatedCliConfig}>
+                    <ClipboardCopyIcon data-icon="inline-start" />{m.connect_copy_configuration()}
+                  </Button>
                 </div>
               </div>
               {#if connectPlanQuery.isError}
