@@ -152,10 +152,15 @@ impl SessionStore {
     }
 
     /// `body` 是 prepare 之后的完整请求体；消息摘要用于识别同一提示词谱系。
+    /// `fork_parent` 为 `(parent_scope, parent_session_id)`；当会话从父检查点分叉且
+    /// 尚未落盘自身状态时，仅继承父检查点的诊断/请求链锚点（`cc_prev_req` 与
+    /// `diagnostics.previous_message_id`），同时以新 `prompt_id` 和 `ThreadMode::Create`
+    /// 启动独立分支，避免与父分支竞争同一个上游 thread tip。
     pub(crate) fn plan(
         &self,
         scope: &str,
         session_id: String,
+        fork_parent: Option<(&str, &str)>,
         body: &Value,
         now_ms: i64,
         allow_threads: bool,
@@ -175,6 +180,21 @@ impl SessionStore {
         let entry = scope_entry.filter(|e| {
             e.session_id == session_id && now_ms.saturating_sub(e.touched_ms) <= RETENTION_MS
         });
+        let inherited = if entry.is_none() {
+            fork_parent
+                .filter(|(parent_scope, parent_sid)| {
+                    valid_id(parent_scope) && valid_id(parent_sid) && *parent_sid != session_id
+                })
+                .and_then(|(parent_scope, parent_sid)| {
+                    self.sessions.get(parent_scope).filter(|e| {
+                        e.session_id == parent_sid
+                            && now_ms.saturating_sub(e.touched_ms) <= RETENTION_MS
+                    })
+                })
+        } else {
+            None
+        };
+        let lineage_entry = entry.or(inherited);
         let enabled = allow_threads
             && thread_compatible(object)
             && !scope_entry
@@ -230,13 +250,13 @@ impl SessionStore {
 
         Ok(Plan {
             context: WireContext {
-                previous_request_id: entry.and_then(|e| e.last_request_id.clone()),
+                previous_request_id: lineage_entry.and_then(|e| e.last_request_id.clone()),
                 session_id,
                 prompt_id,
                 // 宿主在发送前提供持久逻辑谱系位置；截断历史不能推断序数。
                 prompt_index: 0,
                 turn_index: 0,
-                previous_message_id: entry.and_then(|e| e.last_message_id.clone()),
+                previous_message_id: lineage_entry.and_then(|e| e.last_message_id.clone()),
             },
             scope: scope.to_owned(),
             mode,
@@ -655,7 +675,7 @@ mod tests {
         let mut store = SessionStore::from_bytes(Some(br#"{"oauth":"kept"}"#)).unwrap();
         let first_body = json!({"messages": [{"role": "user", "content": "hello"}]});
         let first = store
-            .plan("scope", "session".into(), &first_body, 0, false)
+            .plan("scope", "session".into(), None, &first_body, 0, false)
             .unwrap();
         let prompt = first.context.prompt_id.clone();
         store
@@ -671,13 +691,13 @@ mod tests {
         let store = SessionStore::from_bytes(Some(&bytes)).unwrap();
         let next_body = json!({"messages": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "tool call"}, {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "x", "content": "ok"}]}]});
         let next = store
-            .plan("scope", "session".into(), &next_body, 2, false)
+            .plan("scope", "session".into(), None, &next_body, 2, false)
             .unwrap();
         assert_eq!(next.context.prompt_id, prompt);
         assert_eq!(next.context.previous_message_id.as_deref(), Some("msg_1"));
         assert_eq!(next.context.previous_request_id.as_deref(), Some("req_1"));
         let isolated = store
-            .plan("other", "session".into(), &next_body, 2, false)
+            .plan("other", "session".into(), None, &next_body, 2, false)
             .unwrap();
         assert_eq!(isolated.context.previous_message_id, None);
     }
@@ -687,10 +707,10 @@ mod tests {
         let mut store = SessionStore::from_bytes(None).unwrap();
         let body = json!({"messages": [{"role": "user", "content": "q"}]});
         let older = store
-            .plan("scope", "session".into(), &body, 0, false)
+            .plan("scope", "session".into(), None, &body, 0, false)
             .unwrap();
         let newer = store
-            .plan("scope", "session".into(), &body, 1, false)
+            .plan("scope", "session".into(), None, &body, 1, false)
             .unwrap();
         store
             .commit(&newer, &[], "msg_new", Some("req_new"), 10)
@@ -699,7 +719,7 @@ mod tests {
             .commit(&older, &[], "msg_old", Some("req_old"), 5)
             .unwrap();
         let plan = store
-            .plan("scope", "session".into(), &body, 11, false)
+            .plan("scope", "session".into(), None, &body, 11, false)
             .unwrap();
         assert_eq!(plan.context.previous_message_id.as_deref(), Some("msg_new"));
         assert_eq!(plan.context.previous_request_id.as_deref(), Some("req_new"));
@@ -710,7 +730,9 @@ mod tests {
         let mut store = SessionStore::from_bytes(None).unwrap();
         let first = json!({"messages":[{"role":"user","content":"q"}]});
         let reply = json!({"role":"assistant","content":"a"});
-        let plan = store.plan("s", "session".into(), &first, 0, true).unwrap();
+        let plan = store
+            .plan("s", "session".into(), None, &first, 0, true)
+            .unwrap();
         assert_eq!(plan.mode, ThreadMode::Create);
         store
             .commit(&plan, std::slice::from_ref(&reply), "msg_1", None, 1)
@@ -718,7 +740,7 @@ mod tests {
         let next = json!({"messages":[{"role":"user","content":"q"}, reply, {"role":"user","content":"next"}]});
         let get = |body: &Value, now| {
             store
-                .plan("s", "session".into(), body, now, true)
+                .plan("s", "session".into(), None, body, now, true)
                 .unwrap()
                 .mode
         };
@@ -744,7 +766,7 @@ mod tests {
         changed["context_management"]["edits"][0]["keep"] = json!("all");
         assert_eq!(get(&changed, 2), ThreadMode::Create);
         let bad = store
-            .plan("other", "session".into(), &first, 0, true)
+            .plan("other", "session".into(), None, &first, 0, true)
             .unwrap();
         store
             .commit(
@@ -757,7 +779,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .plan("other", "session".into(), &next, 2, true)
+                .plan("other", "session".into(), None, &next, 2, true)
                 .unwrap()
                 .mode,
             ThreadMode::Create
@@ -769,12 +791,16 @@ mod tests {
         let mut store = SessionStore::from_bytes(None).unwrap();
         let body = json!({"messages":[{"role":"user","content":"q"}]});
         let reply = json!({"role":"assistant","content":"a"});
-        let first = store.plan("s", "session".into(), &body, 0, true).unwrap();
+        let first = store
+            .plan("s", "session".into(), None, &body, 0, true)
+            .unwrap();
         store
             .commit(&first, std::slice::from_ref(&reply), "msg_1", None, 1)
             .unwrap();
         let next = json!({"messages":[{"role":"user","content":"q"}, reply, {"role":"user","content":"next"}]});
-        let old = store.plan("s", "session".into(), &next, 2, true).unwrap();
+        let old = store
+            .plan("s", "session".into(), None, &next, 2, true)
+            .unwrap();
         store
             .commit(
                 &old,
@@ -810,14 +836,14 @@ mod tests {
         let store = SessionStore::from_bytes(Some(&saved)).unwrap();
         assert_eq!(
             store
-                .plan("s", "other-session".into(), &body, 6, true)
+                .plan("s", "other-session".into(), None, &body, 6, true)
                 .unwrap()
                 .mode,
             ThreadMode::Off
         );
         assert_eq!(
             store
-                .plan("s", "session".into(), &body, 2 + RETENTION_MS, true)
+                .plan("s", "session".into(), None, &body, 2 + RETENTION_MS, true)
                 .unwrap()
                 .mode,
             ThreadMode::Create
@@ -828,13 +854,15 @@ mod tests {
     fn first_create_rejection_can_be_persisted() {
         let mut store = SessionStore::from_bytes(None).unwrap();
         let body = json!({"messages":[{"role":"user","content":"q"}]});
-        let plan = store.plan("s", "session".into(), &body, 10, true).unwrap();
+        let plan = store
+            .plan("s", "session".into(), None, &body, 10, true)
+            .unwrap();
         assert!(store.reject(&plan, true));
         let saved = store.to_bytes().unwrap();
         let store = SessionStore::from_bytes(Some(&saved)).unwrap();
         assert_eq!(
             store
-                .plan("s", "session".into(), &body, 11, true)
+                .plan("s", "session".into(), None, &body, 11, true)
                 .unwrap()
                 .mode,
             ThreadMode::Off
@@ -846,7 +874,7 @@ mod tests {
         let mut store = SessionStore::from_bytes(None).unwrap();
         let body = json!({"messages": [{"role": "user", "content": "q"}]});
         let plan = store
-            .plan("scope", "session".into(), &body, 0, false)
+            .plan("scope", "session".into(), None, &body, 0, false)
             .unwrap();
         store.commit(&plan, &[], "msg_1", Some("req_1"), 1).unwrap();
         let mut state: Value = serde_json::from_slice(&store.to_bytes().unwrap()).unwrap();
@@ -854,7 +882,7 @@ mod tests {
         state["claude_threads"]["sessions"]["scope"]["thread"] = json!({"legacy": true});
         let store = SessionStore::from_bytes(Some(&serde_json::to_vec(&state).unwrap())).unwrap();
         let plan = store
-            .plan("scope", "session".into(), &body, 2, false)
+            .plan("scope", "session".into(), None, &body, 2, false)
             .unwrap();
         assert_eq!(plan.context.previous_message_id.as_deref(), Some("msg_1"));
         let saved: Value = serde_json::from_slice(&store.to_bytes().unwrap()).unwrap();
@@ -868,5 +896,113 @@ mod tests {
                 .get("disabled")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn fork_inherits_parent_diagnostics_starts_fresh_thread_and_then_continues() {
+        let mut store = SessionStore::from_bytes(None).unwrap();
+        let turn1 = json!({"messages":[{"role":"user","content":"first"}]});
+        let reply1 = json!({"role":"assistant","content":"answer 1"});
+        let p1 = store
+            .plan("parent_scope", "parent_sid".into(), None, &turn1, 10, true)
+            .unwrap();
+        let parent_prompt = p1.context.prompt_id.clone();
+        store
+            .commit(
+                &p1,
+                std::slice::from_ref(&reply1),
+                "msg_p1",
+                Some("req_p1"),
+                11,
+            )
+            .unwrap();
+
+        // Forked child shares cloned conversation store, has new scope & session_id.
+        let fork_turn = json!({"messages":[
+            {"role":"user","content":"first"},
+            reply1,
+            {"role":"user","content":"forked question"}
+        ]});
+        let child_p1 = store
+            .plan(
+                "child_scope",
+                "child_sid".into(),
+                Some(("parent_scope", "parent_sid")),
+                &fork_turn,
+                12,
+                true,
+            )
+            .unwrap();
+        assert_eq!(child_p1.mode, ThreadMode::Create);
+        assert_ne!(child_p1.context.prompt_id, parent_prompt);
+        assert_eq!(
+            child_p1.context.previous_message_id.as_deref(),
+            Some("msg_p1")
+        );
+        assert_eq!(
+            child_p1.context.previous_request_id.as_deref(),
+            Some("req_p1")
+        );
+
+        let reply_c1 = json!({"role":"assistant","content":"child answer 1"});
+        store
+            .commit(
+                &child_p1,
+                std::slice::from_ref(&reply_c1),
+                "msg_c1",
+                Some("req_c1"),
+                13,
+            )
+            .unwrap();
+
+        // Second turn inside forked child continues its own thread and chains req_c1/msg_c1.
+        let fork_turn2 = json!({"messages":[
+            {"role":"user","content":"first"},
+            {"role":"assistant","content":"answer 1"},
+            {"role":"user","content":"forked question"},
+            reply_c1,
+            {"role":"user","content":"forked follow-up"}
+        ]});
+        let child_p2 = store
+            .plan(
+                "child_scope",
+                "child_sid".into(),
+                Some(("parent_scope", "parent_sid")),
+                &fork_turn2,
+                14,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            child_p2.mode,
+            ThreadMode::Continue {
+                offset: 4,
+                previous_message_id: "msg_c1".into()
+            }
+        );
+        assert_eq!(
+            child_p2.context.previous_message_id.as_deref(),
+            Some("msg_c1")
+        );
+        assert_eq!(
+            child_p2.context.previous_request_id.as_deref(),
+            Some("req_c1")
+        );
+
+        // Fresh subagent with an empty conversation store never inherits anything.
+        let empty = SessionStore::from_bytes(None).unwrap();
+        let sub = empty
+            .plan(
+                "sub_scope",
+                "sub_sid".into(),
+                Some(("parent_scope", "parent_sid")),
+                &turn1,
+                15,
+                true,
+            )
+            .unwrap();
+        assert_eq!(sub.mode, ThreadMode::Create);
+        assert_eq!(sub.context.previous_message_id, None);
+        assert_eq!(sub.context.previous_request_id, None);
     }
 }

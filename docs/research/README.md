@@ -17,7 +17,8 @@
 | [antigravity-oauth.md](antigravity-oauth.md) | `stravia-vendor-antigravity` | OAuth、项目准入、额度与线协议形态（含 proto3 零值与缺失区分） |
 | [antigravity-model-mapping.md](antigravity-model-mapping.md) | `stravia-vendor-antigravity` | Agent 推理模型目录筛选与 family/effort 合并证据 |
 | [antigravity-cli-web-search.md](antigravity-cli-web-search.md) | `stravia-vendor-antigravity` | 独立搜索操作、grounding 与来源校验实证 |
-| [claude-code-fable-5-2.md](claude-code-fable-5-2.md) | `stravia-vendor-claudecode` | Claude Code CLI 原生与 Stravia 的思考/effort/beta 对照 |
+| [claude-code-2-1-334.md](claude-code-2-1-334.md) | `stravia-vendor-claudecode` | Claude Code `2.1.334` 协议常量、OAuth 端点、头序、多轮调用、Fork 与 TLS 实证 |
+| [claude-code-fable-5-2.md](claude-code-fable-5-2.md) | `stravia-vendor-claudecode` | Claude Code CLI 原生与 Stravia 的思考/effort/beta 对照（2.1.323 历史实测） |
 | [codex-cli-0-172-alignment.md](codex-cli-0-172-alignment.md) | `stravia-vendor-codex` | Codex CLI `0.172.0` 传输、Responses Lite 与推理档位对齐实证 |
 | [devin-cli-3000-15-14-alignment.md](devin-cli-3000-15-14-alignment.md) | `stravia-vendor-devin` | Devin CLI `3000.15.14` H2/Connect gzip 抓包与 `GetCliModelConfigs` 元数据实证 |
 | [grok-oauth.md](grok-oauth.md) | `stravia-vendor-grok` | Grok OAuth Device Flow 上游对照与信任边界（注：文中早期架构设想为历史记录） |

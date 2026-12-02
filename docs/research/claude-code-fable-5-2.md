@@ -71,7 +71,7 @@
 |原生六档结果|全部 HTTP 200、SSE `message_stop`、`OK`|全部 HTTP 200、SSE `message_stop`、`OK`|
 |Gateway 六档结果|全部 HTTP 200、`OK`|全部 HTTP 200、`OK`|
 
-独立 medium 捕获分别保存为 [Sonnet fixture](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/claude-code-sonnet-2-1-323.json) 和 [Opus fixture](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/claude-code-opus-2-1-323.json)，不是将 Fable 的型号名替换后生成。两份 fixture 保留完整脱敏 ClientHello、请求头顺序及静态值、正文控制字段和响应完成性；账号、会话、凭据、原始提示及工具正文不保留。请求类别头的已观测静态值 `main` 保留。
+原 2.1.323 的独立 medium 捕获（`claude-code-sonnet-2-1-323.json`、`claude-code-opus-2-1-323.json`）已由 2.1.334 采集替代并清理，现行脱敏夹具与对齐实证见 [Claude Code 2.1.334 实证](claude-code-2-1-334.md)（[Opus fixture](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/claude-code.json) 与 [Sonnet fixture](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/claude-code-sonnet-2-1-334.json)）。两份 fixture 保留完整脱敏 ClientHello、请求头顺序及静态值、正文控制字段和响应完成性；账号、会话、凭据、原始提示及工具正文不保留。请求类别头的已观测静态值 `main` 保留。
 
 Stravia 对照使用实际发行 Wasm、全新 SQLite、真实 `/v1/models` 同步及 Route 创建，再经 Gateway `/v1/responses` 与宿主 TLS 访问同一上游，Target retry budget 为 0。每个型号按默认、low、medium、high、xhigh、max 顺序调用，未指定客户端输出上限；原生目录的 `max_tokens=128000` 因此实际参与推理。首轮 Sonnet 六档已完成后，临时验证器复用本地 API Key 名称而报 `API_KEY_NAME_CONFLICT`，尚未发送 Opus 推理；改为按型号唯一命名后单独完成 Opus 六档。该验证器错误不是产品或上游模型失败。
 
