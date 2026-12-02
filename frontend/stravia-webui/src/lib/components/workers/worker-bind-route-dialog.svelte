@@ -31,21 +31,11 @@ interface Props {
   onBound?: (routeId: string) => void
 }
 
-let {
-  open = $bindable(false),
-  worker,
-  preselectedModel = null,
-  lockModel = false,
-  onBound,
-}: Props = $props()
+let { open = $bindable(false), worker, preselectedModel = null, lockModel = false, onBound }: Props = $props()
 
 const queryClient = useQueryClient()
 
-const routesQuery = createQuery(() => ({
-  queryKey: ['models'],
-  queryFn: admin.models.list,
-  enabled: open,
-}))
+const routesQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list, enabled: open }))
 
 const workerModelsQuery = createQuery(() => ({
   queryKey: ['worker-models', worker.id],
@@ -92,7 +82,7 @@ const existingRouteOptions = $derived.by<SearchComboboxOption[]>(() => {
   return filtered.map((route) => ({
     value: route.model_id,
     label: effectiveModelDisplayName(route),
-    detail: logicalModelSecondaryId(route) ?? (route.purpose ?? undefined),
+    detail: logicalModelSecondaryId(route) ?? route.purpose ?? undefined,
     keywords: [route.model_id, route.display_name ?? '', route.purpose ?? ''],
   }))
 })

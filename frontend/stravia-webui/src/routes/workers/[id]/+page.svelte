@@ -20,16 +20,10 @@ import {
   isWorkerQuotaExceededError,
 } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import {
-  ensureBuildExtensionsRegistered,
-  type WorkerDetailTabContribution,
-} from '#lib/extensions/index.js'
+import { ensureBuildExtensionsRegistered, type WorkerDetailTabContribution } from '#lib/extensions/index.js'
 import { formatBytes } from '#lib/format.js'
 import type { OnlineWorkerRef, ResourceBlocker, WorkerDetailView, WorkerSseEvent } from '#lib/types/worker.js'
-import {
-  patchComponentJobsFromSse,
-  type LiveComponentJobState,
-} from '#lib/worker-models-workspace.js'
+import { patchComponentJobsFromSse, type LiveComponentJobState } from '#lib/worker-models-workspace.js'
 import { subscribeWorkerEvents } from '#lib/workers-sse.js'
 import {
   applyWorkerSseToDetail,
@@ -74,10 +68,7 @@ const workerQuery = createQuery(() => ({
   enabled: Boolean(workerId),
 }))
 
-const routesQuery = createQuery(() => ({
-  queryKey: ['models'],
-  queryFn: admin.models.list,
-}))
+const routesQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
 
 const worker = $derived(workerQuery.data)
 const status = $derived(worker ? resolveWorkerStatus(worker) : null)
@@ -154,12 +145,16 @@ function dismissLiveComponentJob(componentId: string): void {
 
 $effect(() => {
   const id = workerId
-  if (!id) return
   liveComponentJobs = {}
   latestModelsEvent = null
+  sseEverConnected = false
+  sseConnected = false
+  if (!id) return
+  let active = true
   const subscription = subscribeWorkerEvents({
     workerId: id,
     onEvent: (event) => {
+      if (!active || id !== workerId) return
       let needsRefetch = false
       queryClient.setQueryData<WorkerDetailView>(['worker', id], (current) => {
         if (!current) return current
@@ -181,11 +176,7 @@ $effect(() => {
       if (event.type === 'worker_models_changed') {
         void queryClient.invalidateQueries({ queryKey: ['worker-models', id] })
       }
-      if (
-        event.type === 'worker_tasks_changed' ||
-        event.type === 'model_download' ||
-        event.type === 'component_job'
-      ) {
+      if (event.type === 'worker_tasks_changed' || event.type === 'model_download' || event.type === 'component_job') {
         tasksRefreshSignal += 1
       }
       if (needsRefetch) {
@@ -194,11 +185,15 @@ $effect(() => {
       }
     },
     onConnectionChange: (connected) => {
+      if (!active || id !== workerId) return
       sseConnected = connected
       if (connected) sseEverConnected = true
     },
   })
-  return () => subscription.close()
+  return () => {
+    active = false
+    subscription.close()
+  }
 })
 
 const hardwareSummaryText = $derived.by(() => {
@@ -259,7 +254,10 @@ const isRevoked = $derived(worker?.admin_state === 'revoked')
 const primaryActionKind = $derived.by((): 'enroll' | 'drain' | 'activate' | null => {
   if (!worker || worker.admin_state === 'revoked') return null
   if (worker.admin_state === 'draining' || worker.admin_state === 'disabled') return 'activate'
-  if (worker.admin_state === 'pending' || (worker.deployment_mode === 'remote' && worker.connection_state === 'offline')) {
+  if (
+    worker.admin_state === 'pending' ||
+    (worker.deployment_mode === 'remote' && worker.connection_state === 'offline')
+  ) {
     return 'enroll'
   }
   if (worker.admin_state === 'active' && worker.connection_state === 'online') return 'drain'

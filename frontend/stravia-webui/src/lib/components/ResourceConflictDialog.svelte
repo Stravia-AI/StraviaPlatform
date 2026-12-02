@@ -22,12 +22,7 @@ import * as m from '#lib/paraglide/messages.js'
 import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
 import RotateCwIcon from '@lucide/svelte/icons/rotate-cw'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
-import {
-  blockerDisplayId,
-  blockerHref,
-  blockerKindLabel,
-  groupBlockersByKind,
-} from '#lib/resource-conflict.js'
+import { blockerDisplayId, blockerHref, blockerKindLabel, groupBlockersByKind } from '#lib/resource-conflict.js'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -65,9 +60,7 @@ function handleNavigate(): void {
 </script>
 
 <AlertDialog.Root {open} onOpenChange={handleOpenChange}>
-  <AlertDialog.Content
-    data-slot="resource-conflict-dialog"
-    class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-lg">
+  <AlertDialog.Content data-slot="resource-conflict-dialog" class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-lg">
     <AlertDialog.Header class="place-items-start! text-left!">
       <div class="flex w-full items-start gap-2.5">
         <span
@@ -94,9 +87,7 @@ function handleNavigate(): void {
     </AlertDialog.Header>
 
     {#if groups.length > 0}
-      <div
-        data-slot="resource-conflict-blockers"
-        class="flex max-h-[50svh] flex-col gap-3 overflow-y-auto pr-0.5">
+      <div data-slot="resource-conflict-blockers" class="flex max-h-[50svh] flex-col gap-3 overflow-y-auto pr-0.5">
         {#each groups as group (group.kind)}
           <div class="overflow-hidden rounded-lg border border-border bg-card" data-blocker-kind={group.kind}>
             <div class="flex items-center justify-between gap-2 border-b border-border bg-muted/35 px-3 py-1.5">
@@ -109,9 +100,7 @@ function handleNavigate(): void {
               {#each group.items as blocker (`${blocker.kind}:${blocker.id}:${blocker.label}`)}
                 {@const href = blockerHref(blocker)}
                 {@const distinctId = blockerDisplayId(blocker)}
-                <li
-                  data-slot="resource-conflict-blocker"
-                  class="flex items-start justify-between gap-3 px-3 py-2.5">
+                <li data-slot="resource-conflict-blocker" class="flex items-start justify-between gap-3 px-3 py-2.5">
                   <div class="min-w-0 flex-1 space-y-0.5">
                     <p class="text-sm font-medium text-foreground wrap-anywhere">{blocker.label}</p>
                     {#if distinctId || blocker.detail}
@@ -129,12 +118,7 @@ function handleNavigate(): void {
                     {/if}
                   </div>
                   {#if href}
-                    <Button
-                      {href}
-                      variant="outline"
-                      size="xs"
-                      class="shrink-0"
-                      onclick={handleNavigate}>
+                    <Button {href} variant="outline" size="xs" class="shrink-0" onclick={handleNavigate}>
                       {m.resource_conflict_open_blocker()}
                       <ArrowUpRightIcon data-icon="inline-end" />
                     </Button>

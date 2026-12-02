@@ -18,7 +18,10 @@ import type {
   WorkerDetailView,
 } from '#lib/types/worker.js'
 import {
+  buildFilesFromCardVariant,
+  buildFilesFromDiscoverPackage,
   deriveUpstreamLicenseUrl,
+  downloadFileBlockMessage,
   hardwareFitPresentation,
   licenseClassPresentation,
   type ModelCardTarget,
@@ -76,12 +79,8 @@ const cardQuery = createQuery(() => ({
 const card = $derived(cardQuery.data)
 const discoverItem = $derived(target?.discoverItem ?? null)
 
-const effectiveTasks = $derived(
-  (card?.tasks.length ? card.tasks : discoverItem?.tasks) ?? [],
-)
-const effectiveLanguages = $derived(
-  (card?.languages.length ? card.languages : discoverItem?.languages) ?? [],
-)
+const effectiveTasks = $derived((card?.tasks.length ? card.tasks : discoverItem?.tasks) ?? [])
+const effectiveLanguages = $derived((card?.languages.length ? card.languages : discoverItem?.languages) ?? [])
 const effectiveVoices = $derived(
   (card?.builtin_voices.length ? card.builtin_voices : discoverItem?.builtin_voices) ?? [],
 )
@@ -105,7 +104,7 @@ const safeLicenseUrl = $derived(
   <Sheet.Content
     side="right"
     data-slot="worker-model-card-sheet"
-    class="route-overlay-content w-full! gap-0 overflow-hidden p-0 sm:max-w-[44rem]!"
+    class="route-overlay-content w-full! gap-0 overflow-hidden p-0 sm:max-w-[40rem]!"
     closeLabel={m.common_close()}>
     <Sheet.Header class="border-b">
       <Sheet.Title>{target?.display_name || target?.repo_id || m.workers_card_title()}</Sheet.Title>
@@ -137,7 +136,9 @@ const safeLicenseUrl = $derived(
         {@const fitMeta = effectiveFit ? hardwareFitPresentation(effectiveFit.tier) : null}
 
         <!-- Structured Capabilities, Hardware Fit & License Summary -->
-        <section class="flex flex-col gap-3 rounded-lg border border-border bg-card p-3.5" aria-label={m.workers_card_metadata_section()}>
+        <section
+          class="flex flex-col gap-3 rounded-lg border border-border bg-card p-3.5"
+          aria-label={m.workers_card_metadata_section()}>
           <div class="flex flex-wrap items-center gap-2">
             {#if fitMeta}
               {#if fitMeta.tier === 'recommended' || fitMeta.tier === 'insufficient_memory'}
@@ -173,9 +174,7 @@ const safeLicenseUrl = $derived(
               {m.workers_card_vram_estimate({
                 estimated: formatBytes(effectiveFit.estimated_vram_bytes),
                 available:
-                  effectiveFit.available_memory_bytes != null
-                    ? formatBytes(effectiveFit.available_memory_bytes)
-                    : '—',
+                  effectiveFit.available_memory_bytes != null ? formatBytes(effectiveFit.available_memory_bytes) : '—',
               })}
               {#if effectiveFit.active_backend}
                 · {effectiveFit.active_backend.toUpperCase()}
@@ -263,6 +262,7 @@ const safeLicenseUrl = $derived(
             <div class="divide-y divide-border rounded-lg border border-border">
               {#each discoverItem.packages as pkg (pkg.package_id)}
                 {@const pkgFit = hardwareFitPresentation(pkg.hardware_fit.tier)}
+                {@const pkgFiles = buildFilesFromDiscoverPackage(discoverItem, pkg)}
                 <div class="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5">
                   <div class="min-w-0 flex-1 space-y-0.5">
                     <div class="flex flex-wrap items-center gap-2">
@@ -283,6 +283,9 @@ const safeLicenseUrl = $derived(
                         bytes: formatBytes(pkg.hardware_fit.estimated_vram_bytes),
                       })}
                     </p>
+                    {#if !pkgFit.requiresEngineInstall && !pkgFiles.ok}
+                      <p class="text-xs text-muted-foreground">{downloadFileBlockMessage(pkgFiles.reason)}</p>
+                    {/if}
                   </div>
 
                   {#if pkgFit.requiresEngineInstall}
@@ -298,6 +301,7 @@ const safeLicenseUrl = $derived(
                       type="button"
                       variant={pkgFit.requiresSoftConfirm ? 'outline' : 'default'}
                       size="xs"
+                      disabled={!pkgFiles.ok}
                       onclick={() => onDownloadPackage?.(discoverItem, pkg)}>
                       <DownloadIcon data-icon="inline-start" />{m.workers_discover_download_action()}
                     </Button>
@@ -314,6 +318,7 @@ const safeLicenseUrl = $derived(
             <div class="divide-y divide-border rounded-lg border border-border">
               {#each card.variants as variant (variant.filename)}
                 {@const varFit = hardwareFitPresentation(variant.hardware_fit.tier)}
+                {@const varFiles = buildFilesFromCardVariant(card, variant)}
                 <div class="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5">
                   <div class="min-w-0 flex-1 space-y-0.5">
                     <div class="flex flex-wrap items-center gap-2">
@@ -333,6 +338,9 @@ const safeLicenseUrl = $derived(
                         bytes: formatBytes(variant.hardware_fit.estimated_vram_bytes),
                       })}
                     </p>
+                    {#if !varFit.requiresEngineInstall && !varFiles.ok}
+                      <p class="text-xs text-muted-foreground">{downloadFileBlockMessage(varFiles.reason)}</p>
+                    {/if}
                   </div>
 
                   {#if varFit.requiresEngineInstall}
@@ -348,6 +356,7 @@ const safeLicenseUrl = $derived(
                       type="button"
                       variant={varFit.requiresSoftConfirm ? 'outline' : 'default'}
                       size="xs"
+                      disabled={!varFiles.ok}
                       onclick={() => onDownloadCardVariant?.(card, variant)}>
                       <DownloadIcon data-icon="inline-start" />{m.workers_discover_download_action()}
                     </Button>
@@ -364,9 +373,7 @@ const safeLicenseUrl = $derived(
             {m.workers_card_readme_title()}
           </h3>
           <div class="rounded-lg border border-border bg-background/60 p-4">
-            <SafeMarkdown
-              markdown={card.sanitized_markdown}
-              blockedExternalImages={card.blocked_external_images} />
+            <SafeMarkdown markdown={card.sanitized_markdown} blockedExternalImages={card.blocked_external_images} />
           </div>
         </section>
       {/if}

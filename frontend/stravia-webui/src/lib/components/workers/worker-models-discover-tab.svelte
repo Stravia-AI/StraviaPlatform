@@ -24,8 +24,11 @@ import type {
   WorkerModelInventoryItem,
 } from '#lib/types/worker.js'
 import {
+  buildFilesFromDiscoverPackage,
+  buildFilesFromHubSelection,
   buildHubWorkerModelId,
   DEFAULT_DISCOVER_FIT_FILTER,
+  downloadFileBlockMessage,
   hardwareFitPresentation,
   licenseClassPresentation,
   matchesDiscoverFitFilter,
@@ -188,9 +191,7 @@ let hubSelectedRepoId = $state<string | null>(null)
 let hubWorkerModelId = $state('')
 let hubSelectedFiles = $state<Record<string, boolean>>({})
 
-const hubResolved = $derived(
-  hubRepos.find((r) => r.repo_id === hubSelectedRepoId) ?? hubRepos[0] ?? null,
-)
+const hubResolved = $derived(hubRepos.find((r) => r.repo_id === hubSelectedRepoId) ?? hubRepos[0] ?? null)
 
 const hubKindOptions: SegmentedControlOption<HubKind>[] = $derived([
   { value: 'huggingface', label: 'Hugging Face' },
@@ -198,9 +199,7 @@ const hubKindOptions: SegmentedControlOption<HubKind>[] = $derived([
 ])
 
 const selectedHubFilenames = $derived(
-  (hubResolved?.variants ?? [])
-    .filter((v) => Boolean(hubSelectedFiles[v.filename]))
-    .map((v) => v.filename),
+  (hubResolved?.variants ?? []).filter((v) => Boolean(hubSelectedFiles[v.filename])).map((v) => v.filename),
 )
 
 const selectedHubTotalBytes = $derived(
@@ -209,12 +208,17 @@ const selectedHubTotalBytes = $derived(
     .reduce((acc, v) => acc + v.size_bytes, 0),
 )
 
+const selectedHubFilesResult = $derived(
+  hubResolved ? buildFilesFromHubSelection(hubResolved, selectedHubFilenames) : null,
+)
+
 function selectResolvedRepo(repo: HubResolvedRepoView): void {
   hubSelectedRepoId = repo.repo_id
+  const downloadableVariants = repo.variants.filter((v) => buildFilesFromHubSelection(repo, [v.filename]).ok)
   const firstPreferred =
-    repo.variants.find((v) => v.hardware_fit.tier === 'recommended') ??
-    repo.variants.find((v) => v.hardware_fit.tier === 'compatible') ??
-    repo.variants[0]
+    downloadableVariants.find((v) => v.hardware_fit.tier === 'recommended') ??
+    downloadableVariants.find((v) => v.hardware_fit.tier === 'compatible') ??
+    downloadableVariants[0]
   if (firstPreferred) {
     hubSelectedFiles = { [firstPreferred.filename]: true }
     hubWorkerModelId = buildHubWorkerModelId(repo.hub, repo.repo_id, [firstPreferred.filename])
@@ -314,9 +318,11 @@ function triggerHubDownload(): void {
     <div class="flex flex-col gap-3 rounded-lg border border-border bg-card/50 p-3">
       <div class="flex flex-wrap items-center gap-2.5">
         <div class="relative min-w-48 flex-1 sm:max-w-64">
-          <SearchIcon class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <SearchIcon
+            class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
           <Input
             class="pl-8 text-xs"
+            aria-label={m.workers_discover_search_placeholder()}
             placeholder={m.workers_discover_search_placeholder()}
             bind:value={queryText} />
         </div>
@@ -332,10 +338,8 @@ function triggerHubDownload(): void {
           </Select.Trigger>
           <Select.Content>
             <Select.Item value="all">{m.workers_discover_all_tasks()}</Select.Item>
-            <Select.Item value="stt">STT</Select.Item>
             <Select.Item value="tts">TTS</Select.Item>
-            <Select.Item value="vad">VAD</Select.Item>
-            <Select.Item value="wake">Wake</Select.Item>
+            <Select.Item value="asr">ASR</Select.Item>
           </Select.Content>
         </Select.Root>
 
@@ -417,6 +421,7 @@ function triggerHubDownload(): void {
       <div class="divide-y divide-border border-y">
         {#each filteredDiscoverItems as item (item.family)}
           {@const selectedPkg = resolveSelectedPackage(item)}
+          {@const selectedPkgFiles = selectedPkg ? buildFilesFromDiscoverPackage(item, selectedPkg) : null}
           {@const activeFit = selectedPkg?.hardware_fit ?? item.hardware_fit}
           {@const fitMeta = hardwareFitPresentation(activeFit.tier)}
           {@const licMeta = licenseClassPresentation(item.license_class)}
@@ -492,7 +497,9 @@ function triggerHubDownload(): void {
                     type="single"
                     value={selectedPkg.package_id}
                     onValueChange={(val: string) => setSelectedPackage(item.family, val)}>
-                    <Select.Trigger class="w-auto min-w-44 max-w-full gap-2 text-xs" aria-label={m.workers_discover_package_aria()}>
+                    <Select.Trigger
+                      class="w-auto min-w-44 max-w-full gap-2 text-xs"
+                      aria-label={m.workers_discover_package_aria()}>
                       <span class="truncate">
                         {selectedPkg.label || selectedPkg.package_id} ({formatBytes(selectedPkg.weight_bytes)})
                       </span>
@@ -540,13 +547,16 @@ function triggerHubDownload(): void {
                     type="button"
                     variant={fitMeta.requiresSoftConfirm ? 'outline' : 'default'}
                     size="sm"
-                    disabled={!isOnline}
+                    disabled={!isOnline || !selectedPkgFiles?.ok}
                     onclick={() => onDownloadPackage(item, selectedPkg)}>
                     <DownloadIcon data-icon="inline-start" />{m.workers_discover_download_action()}
                   </Button>
                 {/if}
               </div>
             </div>
+            {#if !fitMeta.requiresEngineInstall && selectedPkg && selectedPkgFiles && !selectedPkgFiles.ok}
+              <p class="text-xs text-muted-foreground">{downloadFileBlockMessage(selectedPkgFiles.reason)}</p>
+            {/if}
           </article>
         {/each}
       </div>
@@ -699,23 +709,26 @@ function triggerHubDownload(): void {
           <div class="flex flex-col gap-3">
             <Field.Field class="max-w-md">
               <Field.Label for="hub-worker-model-id">{m.workers_import_model_id_label()}</Field.Label>
-              <Input
-                id="hub-worker-model-id"
-                class="font-technical text-xs"
-                bind:value={hubWorkerModelId} />
+              <Input id="hub-worker-model-id" class="font-technical text-xs" bind:value={hubWorkerModelId} />
             </Field.Field>
 
             <div class="divide-y divide-border rounded-lg border border-border">
-              {#each hubResolved.variants as variant (variant.filename)}
+              {#each hubResolved.variants as variant, variantIdx (variant.filename)}
                 {@const varFit = hardwareFitPresentation(variant.hardware_fit.tier)}
-                <label class="flex cursor-pointer flex-wrap items-center justify-between gap-3 px-3 py-2.5 hover:bg-muted/30">
+                {@const varFiles = buildFilesFromHubSelection(hubResolved, [variant.filename])}
+                {@const variantCheckboxId = `hub-variant-${variantIdx}`}
+                <div class="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5 hover:bg-muted/30">
                   <div class="flex min-w-0 flex-1 items-start gap-2.5">
                     <Checkbox
+                      id={variantCheckboxId}
                       checked={Boolean(hubSelectedFiles[variant.filename])}
+                      disabled={!varFiles.ok}
                       onCheckedChange={(checked: boolean | 'indeterminate') =>
                         toggleHubFile(variant.filename, checked === true)}
                       class="mt-0.5" />
-                    <div class="min-w-0 flex-1 space-y-0.5">
+                    <label
+                      for={variantCheckboxId}
+                      class={['min-w-0 flex-1 space-y-0.5', varFiles.ok ? 'cursor-pointer' : 'cursor-not-allowed']}>
                       <div class="flex flex-wrap items-center gap-2">
                         <span class="font-technical text-xs font-medium text-foreground wrap-anywhere">
                           {variant.filename}
@@ -736,9 +749,12 @@ function triggerHubDownload(): void {
                           · {variant.checksum.kind}
                         {/if}
                       </p>
-                    </div>
+                      {#if !varFiles.ok}
+                        <p class="text-xs text-muted-foreground">{downloadFileBlockMessage(varFiles.reason)}</p>
+                      {/if}
+                    </label>
                   </div>
-                </label>
+                </div>
               {/each}
             </div>
 
@@ -752,7 +768,7 @@ function triggerHubDownload(): void {
               <Button
                 type="button"
                 size="sm"
-                disabled={!isOnline || selectedHubFilenames.length === 0}
+                disabled={!isOnline || !selectedHubFilesResult?.ok}
                 onclick={triggerHubDownload}>
                 <DownloadIcon data-icon="inline-start" />{m.workers_hub_download_selected()}
               </Button>

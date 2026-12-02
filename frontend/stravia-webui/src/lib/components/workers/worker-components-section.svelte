@@ -93,10 +93,7 @@ function setSelectedVariant(componentId: string, variant: string): void {
   selectedVariants = { ...selectedVariants, [componentId]: variant }
 }
 
-function componentStatusMeta(item: WorkerComponentItem): {
-  tone: 'healthy' | 'warning' | 'neutral'
-  label: string
-} {
+function componentStatusMeta(item: WorkerComponentItem): { tone: 'healthy' | 'warning' | 'neutral'; label: string } {
   if (item.running) return { tone: 'healthy', label: m.workers_comp_status_running() }
   if (item.installed) return { tone: 'neutral', label: m.workers_comp_status_installed() }
   return { tone: 'neutral', label: m.workers_comp_status_not_installed() }
@@ -155,7 +152,9 @@ async function triggerInstall(item: WorkerComponentItem): Promise<void> {
       variant,
       version: item.latest_version ?? undefined,
     })
-    toast.success(m.workers_comp_install_started({ name: item.display_name, variant: formatAcceleratorBackend(variant) }))
+    toast.success(
+      m.workers_comp_install_started({ name: item.display_name, variant: formatAcceleratorBackend(variant) }),
+    )
     await queryClient.invalidateQueries({ queryKey: ['worker-components', worker.id] })
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
@@ -276,13 +275,11 @@ async function executeUninstall(
           {@const isJobRunning = liveJob?.status === 'running' || Boolean(item.active_job_id)}
           {@const preflight = preflightByComponent[item.component_id]}
           {@const safeReleaseUrl = isSafeHttpUrl(item.latest_release_url)}
-          {@const variantSegmentedOptions = item.available_variants.map(
-            (v): SegmentedControlOption<string> => ({
-              value: v.variant,
-              label: v.label,
-              disabled: !v.supported,
-            }),
-          )}
+          {@const variantSegmentedOptions = item.available_variants.map((v): SegmentedControlOption<string> => ({
+            value: v.variant,
+            label: v.label,
+            disabled: !v.supported,
+          }))}
 
           <article class="flex flex-col gap-4 py-4" data-component-id={item.component_id}>
             <!-- Component identity + version + controls -->
@@ -366,7 +363,9 @@ async function executeUninstall(
                       value={selectedVariant}
                       disabled={isJobRunning}
                       onValueChange={(val: string) => setSelectedVariant(item.component_id, val)}>
-                      <Select.Trigger class="w-full" aria-label={m.workers_comp_variant_aria({ name: item.display_name })}>
+                      <Select.Trigger
+                        class="w-full"
+                        aria-label={m.workers_comp_variant_aria({ name: item.display_name })}>
                         {selectedVariantOpt?.label ?? formatAcceleratorBackend(selectedVariant)}
                       </Select.Trigger>
                       <Select.Content>
@@ -498,11 +497,16 @@ async function executeUninstall(
                     <StatusIndicator
                       compact
                       tone={preflight.passed ? 'healthy' : 'error'}
-                      label={preflight.passed ? m.workers_comp_preflight_passed() : m.workers_comp_preflight_issues()} />
+                      label={preflight.passed
+                        ? m.workers_comp_preflight_passed()
+                        : m.workers_comp_preflight_issues()} />
                   </div>
-                  <div class="flex flex-wrap items-center gap-x-4 gap-y-1 font-technical text-xs text-muted-foreground tabular-nums">
+                  <div
+                    class="flex flex-wrap items-center gap-x-4 gap-y-1 font-technical text-xs text-muted-foreground tabular-nums">
                     <span>{preflight.os}/{preflight.arch}</span>
-                    <span>{m.workers_comp_preflight_disk_free({ bytes: formatBytes(preflight.available_disk_bytes) })}</span>
+                    <span>
+                      {m.workers_comp_preflight_disk_free({ bytes: formatBytes(preflight.available_disk_bytes) })}
+                    </span>
                   </div>
                 </div>
 

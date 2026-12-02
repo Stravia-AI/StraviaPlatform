@@ -215,16 +215,8 @@ describe('WebUiExtensionRegistry', () => {
     custom.register({
       id: 'sample-plugin',
       publicRoutes: [
-        {
-          id: 'public-item',
-          pattern: '/public/:slug',
-          load: () => Promise.resolve({ default: dummyComponent }),
-        },
-        {
-          id: 'public-static',
-          pattern: '/public/health',
-          load: () => Promise.resolve({ default: dummyComponent }),
-        },
+        { id: 'public-item', pattern: '/public/:slug', load: () => Promise.resolve({ default: dummyComponent }) },
+        { id: 'public-static', pattern: '/public/health', load: () => Promise.resolve({ default: dummyComponent }) },
         {
           id: 'public-gated',
           pattern: '/gated/:id',

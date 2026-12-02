@@ -81,14 +81,7 @@ for (const enabled of [false, true]) {
               code: 'resource_in_use',
               error: 'Route is still referenced by media generation',
               params: {
-                blockers: [
-                  {
-                    kind: 'media_generation',
-                    id: 'image',
-                    label: 'Media Generation',
-                    detail: 'Image route',
-                  },
-                ],
+                blockers: [{ kind: 'media_generation', id: 'image', label: 'Media Generation', detail: 'Image route' }],
               },
             },
           })

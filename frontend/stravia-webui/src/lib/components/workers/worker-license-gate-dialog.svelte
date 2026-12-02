@@ -137,7 +137,8 @@ function handleOpenChange(nextOpen: boolean): void {
           </div>
         {/if}
 
-        <label class="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border/80 bg-background p-3 text-xs">
+        <label
+          class="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border/80 bg-background p-3 text-xs">
           <Checkbox bind:checked={acknowledged} disabled={submitting} class="mt-0.5" />
           <span class="leading-relaxed text-foreground">{m.workers_license_gate_checkbox()}</span>
         </label>
@@ -152,10 +153,7 @@ function handleOpenChange(nextOpen: boolean): void {
       <Button type="button" variant="outline" disabled={submitting} onclick={() => handleOpenChange(false)}>
         {m.common_cancel()}
       </Button>
-      <Button
-        type="button"
-        disabled={submitting || !acknowledged || !context}
-        onclick={() => void onAccept()}>
+      <Button type="button" disabled={submitting || !acknowledged || !context} onclick={() => void onAccept()}>
         {#if submitting}<Spinner data-icon="inline-start" />{/if}
         {m.workers_license_gate_accept_action()}
       </Button>

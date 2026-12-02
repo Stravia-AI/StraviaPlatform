@@ -539,12 +539,7 @@ async function save(): Promise<void> {
           <Button type="button" variant="outline" size="sm" disabled={saving} onclick={resetDraft}>
             {m.common_cancel()}
           </Button>
-          <Button
-            type="button"
-            size="sm"
-            disabled={saving || !validation.canSave}
-            aria-busy={saving}
-            onclick={save}>
+          <Button type="button" size="sm" disabled={saving || !validation.canSave} aria-busy={saving} onclick={save}>
             {#if saving}<Spinner data-icon="inline-start" />{/if}{m.media_understanding_audio_save_settings()}
           </Button>
         </div>

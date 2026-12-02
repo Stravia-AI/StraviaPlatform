@@ -32,16 +32,7 @@ export interface SafeMarkdownDocument {
   strippedHtmlTags: number
 }
 
-const DANGEROUS_BLOCK_TAGS = [
-  'script',
-  'style',
-  'iframe',
-  'object',
-  'embed',
-  'svg',
-  'noscript',
-  'template',
-] as const
+const DANGEROUS_BLOCK_TAGS = ['script', 'style', 'iframe', 'object', 'embed', 'svg', 'noscript', 'template'] as const
 
 const MAX_INLINE_DEPTH = 4
 
@@ -387,11 +378,12 @@ export function parseSafeMarkdown(raw: string): SafeMarkdownDocument {
 
     const withoutDangerous = stripDangerousHtmlBlocks(segment.text, counters)
     const withoutComments = stripHtmlComments(withoutDangerous, counters)
-    const lines = withoutComments.split('\n')
+    const rawLines = withoutComments.split('\n')
+    const cleanLines = rawLines.map((line) => stripInlineHtmlTags(line, counters))
     let i = 0
 
-    while (i < lines.length) {
-      const rawLine = lines[i]
+    while (i < rawLines.length) {
+      const rawLine = rawLines[i]
       const trimmed = rawLine.trim()
 
       if (!trimmed) {
@@ -399,7 +391,7 @@ export function parseSafeMarkdown(raw: string): SafeMarkdownDocument {
         continue
       }
 
-      const cleanLine = stripInlineHtmlTags(rawLine, counters)
+      const cleanLine = cleanLines[i]
       const cleanTrimmed = cleanLine.trim()
       if (!cleanTrimmed) {
         i += 1
@@ -425,8 +417,8 @@ export function parseSafeMarkdown(raw: string): SafeMarkdownDocument {
       // Blockquote
       if (cleanTrimmed.startsWith('>')) {
         const quoteLines: string[] = []
-        while (i < lines.length) {
-          const cleaned = stripInlineHtmlTags(lines[i], counters).trim()
+        while (i < cleanLines.length) {
+          const cleaned = cleanLines[i].trim()
           if (!cleaned.startsWith('>')) break
           quoteLines.push(cleaned.replace(/^>\s?/, ''))
           i += 1
@@ -457,9 +449,8 @@ export function parseSafeMarkdown(raw: string): SafeMarkdownDocument {
       if (unorderedFirst !== null) {
         const items: SafeInlineToken[][] = [parseInline(unorderedFirst.trim(), counters)]
         i += 1
-        while (i < lines.length) {
-          const cleaned = stripInlineHtmlTags(lines[i], counters)
-          const nextItem = isUnorderedListItem(cleaned)
+        while (i < cleanLines.length) {
+          const nextItem = isUnorderedListItem(cleanLines[i])
           if (nextItem === null) break
           items.push(parseInline(nextItem.trim(), counters))
           i += 1
@@ -473,9 +464,8 @@ export function parseSafeMarkdown(raw: string): SafeMarkdownDocument {
       if (orderedFirst !== null) {
         const items: SafeInlineToken[][] = [parseInline(orderedFirst.trim(), counters)]
         i += 1
-        while (i < lines.length) {
-          const cleaned = stripInlineHtmlTags(lines[i], counters)
-          const nextItem = isOrderedListItem(cleaned)
+        while (i < cleanLines.length) {
+          const nextItem = isOrderedListItem(cleanLines[i])
           if (nextItem === null) break
           items.push(parseInline(nextItem.trim(), counters))
           i += 1
@@ -487,11 +477,11 @@ export function parseSafeMarkdown(raw: string): SafeMarkdownDocument {
       // Paragraph (collect consecutive text lines until blank or next block starter)
       const paraLines: string[] = [cleanTrimmed]
       i += 1
-      while (i < lines.length) {
-        const nextRaw = lines[i]
+      while (i < rawLines.length) {
+        const nextRaw = rawLines[i]
         const nextTrim = nextRaw.trim()
         if (!nextTrim) break
-        const nextClean = stripInlineHtmlTags(nextRaw, counters)
+        const nextClean = cleanLines[i]
         const nextCleanTrim = nextClean.trim()
         if (!nextCleanTrim) {
           i += 1
@@ -516,9 +506,5 @@ export function parseSafeMarkdown(raw: string): SafeMarkdownDocument {
     }
   }
 
-  return {
-    blocks,
-    blockedExternalImages: counters.blockedExternalImages,
-    strippedHtmlTags: counters.strippedHtmlTags,
-  }
+  return { blocks, blockedExternalImages: counters.blockedExternalImages, strippedHtmlTags: counters.strippedHtmlTags }
 }

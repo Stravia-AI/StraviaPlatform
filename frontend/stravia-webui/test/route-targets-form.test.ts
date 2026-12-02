@@ -26,6 +26,7 @@ import {
   routeSupportedThinkingLevels,
   sameTypeProvidersForBatchAdd,
   secondsToMilliseconds,
+  serializeRouteTarget,
   setTargetConfigMode,
   stepModelGroup,
   stepTargetSplitMerge,
@@ -867,6 +868,36 @@ describe('route targets form', () => {
     ])
     expect(groups).toHaveLength(2)
     expect(groups.map((group) => group.providerType)).toEqual(['worker:gpu-node-1:faster-whisper', 'openai'])
+
+    const serialized = mixedRoute.targets.map(serializeRouteTarget)
+    expect(serialized).toEqual([
+      {
+        backend_kind: 'worker',
+        worker_id: 'gpu-node-1',
+        engine_id: 'faster-whisper',
+        model: 'whisper-large-v3',
+        enabled: true,
+        priority: 10,
+        first_token_timeout_ms: 30_000,
+        target_retry_budget: 2,
+        target_cooldown_ms: 60_000,
+        config_mode: undefined,
+        max_queue_wait_ms: 15_000,
+        thinking_level_map: [],
+      },
+      {
+        backend_kind: 'provider',
+        provider_id: 'openai-1',
+        model: 'whisper-large-v3',
+        enabled: true,
+        priority: 10,
+        first_token_timeout_ms: 30_000,
+        target_retry_budget: 2,
+        target_cooldown_ms: 60_000,
+        config_mode: undefined,
+        thinking_level_map: [],
+      },
+    ])
   })
 })
 

@@ -96,9 +96,7 @@ function extractSourceLabel(job: LiveDownloadJob): string | null {
 
 function findInstalledForJob(job: LiveDownloadJob): WorkerModelInventoryItem | null {
   return (
-    installedModels.find(
-      (item) => item.engine_id === job.engine_id && item.model_id === job.worker_model_id,
-    ) ?? null
+    installedModels.find((item) => item.engine_id === job.engine_id && item.model_id === job.worker_model_id) ?? null
   )
 }
 
@@ -216,7 +214,8 @@ async function confirmCancel(): Promise<void> {
                 <span class="font-technical tabular-nums">
                   {#if job.total_bytes > 0}
                     {formatBytes(job.downloaded_bytes)} / {formatBytes(job.total_bytes)}
-                    {#if pct != null} ({pct}%){/if}
+                    {#if pct != null}
+                      ({pct}%){/if}
                   {:else}
                     {formatBytes(job.downloaded_bytes)}
                   {/if}
@@ -313,10 +312,7 @@ async function confirmCancel(): Promise<void> {
           </div>
 
           {#if job.status === 'running' || job.status === 'queued' || job.status === 'paused'}
-            <Progress
-              value={pct}
-              max={100}
-              aria-label={`${job.worker_model_id} ${statusMeta.label}`} />
+            <Progress value={pct} max={100} aria-label={`${job.worker_model_id} ${statusMeta.label}`} />
           {/if}
 
           {#if job.status === 'failed' && job.error_message}

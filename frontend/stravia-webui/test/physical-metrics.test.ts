@@ -17,12 +17,7 @@ describe('physical metric visibility detection', () => {
         { image_count: 0, input_characters: 0, audio_duration_ms: 0 },
         { image_count: null, input_characters: undefined, audio_duration_ms: 0 },
       ]),
-    ).toEqual({
-      images: false,
-      inputCharacters: false,
-      audioDuration: false,
-      any: false,
-    })
+    ).toEqual({ images: false, inputCharacters: false, audioDuration: false, any: false })
   })
 
   test('enables only the individual physical dimensions that have positive values', () => {
@@ -31,12 +26,7 @@ describe('physical metric visibility detection', () => {
         { image_count: 0, input_characters: 48_200, audio_duration_ms: 0 },
         { image_count: 0, input_characters: 0, audio_duration_ms: 204_000 },
       ]),
-    ).toEqual({
-      images: false,
-      inputCharacters: true,
-      audioDuration: true,
-      any: true,
-    })
+    ).toEqual({ images: false, inputCharacters: true, audioDuration: true, any: true })
 
     expect(detectPhysicalMetricsVisibility([{ image_count: 1 }])).toEqual({
       images: true,
@@ -80,12 +70,11 @@ describe('physical metric formatters', () => {
   })
 
   test('composes combined physical summaries only for positive metrics', () => {
-    expect(formatPhysicalMetricsSummary({ image_count: 0, input_characters: 0, audio_duration_ms: 0 }, 'en-US')).toBeNull()
     expect(
-      formatPhysicalMetricsParts(
-        { image_count: 3, input_characters: 48_200, audio_duration_ms: 204_000 },
-        'en-US',
-      ),
+      formatPhysicalMetricsSummary({ image_count: 0, input_characters: 0, audio_duration_ms: 0 }, 'en-US'),
+    ).toBeNull()
+    expect(
+      formatPhysicalMetricsParts({ image_count: 3, input_characters: 48_200, audio_duration_ms: 204_000 }, 'en-US'),
     ).toEqual(['3 images', '48.2K chars', '3m 24s'])
     expect(
       formatPhysicalMetricsSummary({ image_count: 0, input_characters: 48_200, audio_duration_ms: 204_000 }, 'en-US'),

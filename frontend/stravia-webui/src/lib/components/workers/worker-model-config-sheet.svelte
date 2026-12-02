@@ -9,11 +9,7 @@ import { toast } from 'svelte-sonner'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
-import type {
-  WorkerDetailView,
-  WorkerModelInventoryItem,
-  WorkerModelSelectionPolicy,
-} from '#lib/types/worker.js'
+import type { WorkerDetailView, WorkerModelInventoryItem, WorkerModelSelectionPolicy } from '#lib/types/worker.js'
 import {
   parseTtsDefaults,
   serializeTtsDefaults,
@@ -66,26 +62,32 @@ function formFromModel(item: WorkerModelInventoryItem | null): ConfigFormState {
 let form = $state<ConfigFormState>(formFromModel(untrack(() => model)))
 let saving = $state(false)
 let saveError = $state('')
-let syncedKey = ''
+let syncedModelIdentity = ''
+let syncedUpdatedAt: number | null = null
 
 const baseline = new DraftBaseline(() => form)
-const guard = new DraftGuard({
-  dirty: () => Boolean(open && model && baseline.dirty),
-  busy: () => saving,
-})
+const guard = new DraftGuard({ dirty: () => Boolean(open && model && baseline.dirty), busy: () => saving })
 
 $effect(() => {
   if (!open || !model) {
-    syncedKey = ''
+    syncedModelIdentity = ''
+    syncedUpdatedAt = null
     saveError = ''
     return
   }
-  const key = `${model.engine_id}:${model.model_id}:${model.updated_at}`
-  if (key !== syncedKey) {
-    syncedKey = key
+  const identity = `${model.engine_id}:${model.model_id}`
+  if (identity !== syncedModelIdentity) {
+    syncedModelIdentity = identity
+    syncedUpdatedAt = model.updated_at
     form = formFromModel(model)
     baseline.reset()
     saveError = ''
+    return
+  }
+  if (model.updated_at !== syncedUpdatedAt && !baseline.dirty && !saving) {
+    syncedUpdatedAt = model.updated_at
+    form = formFromModel(model)
+    baseline.reset()
   }
 })
 
@@ -197,10 +199,7 @@ async function handleSave(event: SubmitEvent): Promise<void> {
                 labelFor="worker-model-display-name"
                 hint={m.workers_models_config_display_name_hint()}
                 layout="stacked">
-                <Input
-                  id="worker-model-display-name"
-                  bind:value={form.displayName}
-                  placeholder={model.model_id} />
+                <Input id="worker-model-display-name" bind:value={form.displayName} placeholder={model.model_id} />
               </SettingRow>
 
               <SettingRow
@@ -222,7 +221,9 @@ async function handleSave(event: SubmitEvent): Promise<void> {
 
           <SettingsSection
             id="worker-model-tts-defaults"
-            title={isTtsCapable ? m.workers_models_config_tts_section() : m.workers_models_config_voice_defaults_section()}>
+            title={isTtsCapable
+              ? m.workers_models_config_tts_section()
+              : m.workers_models_config_voice_defaults_section()}>
             <fieldset class="m-0 border-0 p-0" disabled={saving}>
               <SettingRow
                 title={m.workers_models_config_default_voice()}
@@ -309,9 +310,7 @@ async function handleSave(event: SubmitEvent): Promise<void> {
                 hint={m.workers_models_config_fallback_voice_hint()}
                 layout="inline">
                 {#snippet children({ titleId })}
-                  <Switch
-                    aria-labelledby={titleId}
-                    bind:checked={form.fallbackUnknownVoiceToDefault} />
+                  <Switch aria-labelledby={titleId} bind:checked={form.fallbackUnknownVoiceToDefault} />
                 {/snippet}
               </SettingRow>
             </fieldset>
@@ -330,7 +329,10 @@ async function handleSave(event: SubmitEvent): Promise<void> {
             type="button"
             variant="outline"
             disabled={saving}
-            onclick={() => guard.request(() => { open = false })}>
+            onclick={() =>
+              guard.request(() => {
+                open = false
+              })}>
             {m.common_cancel()}
           </Button>
           <Button type="submit" disabled={saving || Boolean(validationError) || !baseline.dirty}>

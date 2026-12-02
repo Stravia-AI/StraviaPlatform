@@ -106,13 +106,19 @@ export function extractBackendErrorCode(error: unknown): string | null {
   return typeof code === 'string' && code.length > 0 ? code : null
 }
 
-function hasMediaGenerationBlocker(params?: Record<string, unknown>): boolean {
+function findMediaGenerationBlockerKind(params?: Record<string, unknown>): 'image' | 'speech' | null {
   const blockers = params?.blockers
-  if (!Array.isArray(blockers)) return false
-  return blockers.some(
-    (blocker) =>
-      blocker && typeof blocker === 'object' && (blocker as Record<string, unknown>).kind === 'media_generation',
-  )
+  if (!Array.isArray(blockers)) return null
+  let foundGeneric = false
+  for (const blocker of blockers) {
+    if (!blocker || typeof blocker !== 'object') continue
+    const record = blocker as Record<string, unknown>
+    if (record.kind !== 'media_generation') continue
+    if (record.id === 'speech') return 'speech'
+    if (record.id === 'image') return 'image'
+    foundGeneric = true
+  }
+  return foundGeneric ? 'image' : null
 }
 
 export function isRouteBindingError(error: unknown): boolean {
@@ -121,7 +127,7 @@ export function isRouteBindingError(error: unknown): boolean {
   return (
     code === 'ROUTE_IMAGE_GENERATION_BOUND' ||
     code === 'ROUTE_WEB_SEARCH_BOUND' ||
-    (code === 'resource_in_use' && hasMediaGenerationBlocker(payload?.params))
+    (code === 'resource_in_use' && findMediaGenerationBlockerKind(payload?.params) !== null)
   )
 }
 export function unrepresentableThinkingTarget(error: unknown): { providerId: string; modelId: string } | null {
@@ -294,7 +300,11 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
     case 'target_purpose_mismatch':
       return m.backend_error_route_purpose_mismatch({}, options)
     case 'resource_in_use': {
-      if (hasMediaGenerationBlocker(payload.params)) {
+      const mediaGenerationBlocker = findMediaGenerationBlockerKind(payload.params)
+      if (mediaGenerationBlocker === 'speech') {
+        return m.backend_error_route_speech_generation_bound({}, options)
+      }
+      if (mediaGenerationBlocker === 'image') {
         return m.backend_error_route_image_generation_bound({}, options)
       }
       return m.backend_error_resource_in_use({}, options)

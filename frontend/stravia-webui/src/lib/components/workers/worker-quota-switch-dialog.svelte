@@ -19,13 +19,7 @@ interface Props {
   onSwitched?: () => void | Promise<void>
 }
 
-let {
-  open = $bindable(false),
-  targetWorker,
-  currentOnlineWorker,
-  maxOnlineWorkers = 1,
-  onSwitched,
-}: Props = $props()
+let { open = $bindable(false), targetWorker, currentOnlineWorker, maxOnlineWorkers = 1, onSwitched }: Props = $props()
 
 const queryClient = useQueryClient()
 let busyAction = $state<'disable-and-activate' | 'drain' | null>(null)
@@ -56,22 +50,14 @@ async function disableAndActivate(): Promise<void> {
     disabledCurrent = true
     await admin.workers.activate(targetWorker.id)
     await invalidateWorkerQueries([currentOnlineWorker.id, targetWorker.id])
-    toast.success(
-      m.workers_quota_switch_success({
-        previous: currentOnlineWorker.name,
-        next: targetWorker.name,
-      }),
-    )
+    toast.success(m.workers_quota_switch_success({ previous: currentOnlineWorker.name, next: targetWorker.name }))
     open = false
     await onSwitched?.()
   } catch (error) {
     const detail = localizeBackendErrorMessage(error)
     if (disabledCurrent) {
       await invalidateWorkerQueries([currentOnlineWorker.id, targetWorker.id])
-      errorMessage = m.workers_quota_switch_partial_error({
-        previous: currentOnlineWorker.name,
-        error: detail,
-      })
+      errorMessage = m.workers_quota_switch_partial_error({ previous: currentOnlineWorker.name, error: detail })
     } else {
       errorMessage = detail
     }

@@ -17,15 +17,9 @@ describe('WorkerQuotaExceededError', () => {
       JSON.stringify({
         code: 'worker_quota_exceeded',
         error: 'Edition allows up to 1 active online worker',
-        params: {
-          current_online_worker: { id: 'wrk_local_01', name: 'local-sidecar' },
-          max_online_workers: 1,
-        },
+        params: { current_online_worker: { id: 'wrk_local_01', name: 'local-sidecar' }, max_online_workers: 1 },
       }),
-      {
-        status: 409,
-        headers: { 'Content-Type': 'application/json' },
-      },
+      { status: 409, headers: { 'Content-Type': 'application/json' } },
     )
 
     let caught: unknown
@@ -46,13 +40,10 @@ describe('WorkerQuotaExceededError', () => {
   })
 
   test('decodeAdmin falls back to standard error when worker_quota_exceeded omits current_online_worker', async () => {
-    const response = new Response(
-      JSON.stringify({
-        code: 'worker_quota_exceeded',
-        error: 'Worker quota exceeded',
-      }),
-      { status: 409, headers: { 'Content-Type': 'application/json' } },
-    )
+    const response = new Response(JSON.stringify({ code: 'worker_quota_exceeded', error: 'Worker quota exceeded' }), {
+      status: 409,
+      headers: { 'Content-Type': 'application/json' },
+    })
 
     let caught: unknown
     try {
@@ -87,12 +78,7 @@ describe('workers-sse', () => {
       }),
     ).toEqual({
       type: 'worker_state',
-      payload: {
-        worker_id: 'wrk_1',
-        admin_state: 'active',
-        connection_state: 'online',
-        timestamp_ms: 1700000000000,
-      },
+      payload: { worker_id: 'wrk_1', admin_state: 'active', connection_state: 'online', timestamp_ms: 1700000000000 },
     })
 
     expect(
@@ -140,12 +126,7 @@ describe('workers-sse', () => {
         data: JSON.stringify({
           worker_id: 'wrk_1',
           job_id: 'dl_1',
-          progress: {
-            job_id: 'dl_1',
-            stage: 'downloading',
-            downloaded_bytes: 100,
-            total_bytes: 1000,
-          },
+          progress: { job_id: 'dl_1', stage: 'downloading', downloaded_bytes: 100, total_bytes: 1000 },
           timestamp_ms: 1700000003000,
         }),
       })?.type,
@@ -203,12 +184,7 @@ describe('workers-sse', () => {
           })
         },
       })
-      return Promise.resolve(
-        new Response(stream, {
-          status: 200,
-          headers: { 'Content-Type': 'text/event-stream' },
-        }),
-      )
+      return Promise.resolve(new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }))
     }
 
     const done = Promise.withResolvers<void>()
@@ -229,10 +205,46 @@ describe('workers-sse', () => {
 
     await done.promise
     sub.close()
+    await Promise.resolve()
+    await Promise.resolve()
 
     expect(fetchCalls).toBe(1)
     expect(received).toEqual(['state:draining', 'tasks:2'])
-    expect(connectionStates[0]).toBe(true)
+    expect(connectionStates).toEqual([true])
+  })
+
+  test('close() never emits onConnectionChange(false) when closed mid-stream or before fetch resolves', async () => {
+    const connectionStates: boolean[] = []
+    const fetchGate = Promise.withResolvers<Response>()
+    let receivedAbortSignal: AbortSignal | null | undefined
+
+    const sub = subscribeWorkerEvents({
+      workerId: 'wrk_2',
+      fetchFn: (_path, init) => {
+        receivedAbortSignal = init?.signal
+        return fetchGate.promise
+      },
+      onConnectionChange: (connected) => {
+        connectionStates.push(connected)
+      },
+    })
+
+    // Close before fetch resolves (simulates rapid workerId switch / unmount)
+    sub.close()
+    expect(receivedAbortSignal?.aborted).toBe(true)
+
+    // Even if fetch subsequently resolves with an open stream, no connected/disconnected callbacks fire
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.close()
+      },
+    })
+    fetchGate.resolve(new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }))
+
+    await fetchGate.promise
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(connectionStates).toEqual([])
   })
 })
 
@@ -334,12 +346,7 @@ describe('worker helpers', () => {
       node_policy: {},
       capability_slots: [],
       available_capabilities: [],
-      entitlement_summary: {
-        generation: 1,
-        has_official_grant: false,
-        node_policy: {},
-        effective_capabilities: [],
-      },
+      entitlement_summary: { generation: 1, has_official_grant: false, node_policy: {}, effective_capabilities: [] },
       active_task_ids: [],
       active_downloads: [],
       active_component_job_ids: [],

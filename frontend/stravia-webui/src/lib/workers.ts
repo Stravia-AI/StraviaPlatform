@@ -13,14 +13,7 @@ import type {
 export type WorkerStatusTone = 'healthy' | 'warning' | 'error' | 'neutral'
 
 export type WorkerStatusKey =
-  | 'online'
-  | 'reconnecting'
-  | 'draining'
-  | 'draining_offline'
-  | 'pending'
-  | 'disabled'
-  | 'revoked'
-  | 'offline'
+  'online' | 'reconnecting' | 'draining' | 'draining_offline' | 'pending' | 'disabled' | 'revoked' | 'offline'
 
 export interface WorkerStatusPresentation {
   key: WorkerStatusKey
@@ -127,7 +120,10 @@ export function bytesPerSecToMibInput(bytesPerSec: number | null | undefined): s
   return Number.isInteger(mib) ? String(mib) : mib.toFixed(1).replace(/\.0$/, '')
 }
 
-export function formatGraceRemaining(expiresAtMs: number | null | undefined, nowMs: number = Date.now()): string | null {
+export function formatGraceRemaining(
+  expiresAtMs: number | null | undefined,
+  nowMs: number = Date.now(),
+): string | null {
   if (expiresAtMs == null || !Number.isFinite(expiresAtMs)) return null
   const remainingSec = Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000))
   if (remainingSec === 0) return '0s'
@@ -217,18 +213,11 @@ export function applyWorkerSseToList(
       if (gpuSummary && telemetry.gpu_devices.length > 0) {
         const usedVram = telemetry.gpu_devices.reduce((sum, g) => sum + g.used_vram_bytes, 0)
         const freeVram = telemetry.gpu_devices.reduce((sum, g) => sum + g.free_vram_bytes, 0)
-        gpuSummary = {
-          ...gpuSummary,
-          used_vram_bytes: usedVram,
-          free_vram_bytes: freeVram,
-        }
+        gpuSummary = { ...gpuSummary, used_vram_bytes: usedVram, free_vram_bytes: freeVram }
       }
       let storageSummary = current.storage_summary ?? null
       if (storageSummary && telemetry.runtime_root_available_bytes != null) {
-        storageSummary = {
-          ...storageSummary,
-          runtime_root_available_bytes: telemetry.runtime_root_available_bytes,
-        }
+        storageSummary = { ...storageSummary, runtime_root_available_bytes: telemetry.runtime_root_available_bytes }
       }
       updated = {
         ...current,
@@ -241,8 +230,9 @@ export function applyWorkerSseToList(
           total_slots: totalSlots,
           used_slots: usedSlots,
           available_slots: availableSlots,
-          available_capabilities:
-            current.telemetry_summary?.available_capabilities ?? [...new Set(slots.map((s) => s.capability))],
+          available_capabilities: current.telemetry_summary?.available_capabilities ?? [
+            ...new Set(slots.map((s) => s.capability)),
+          ],
         },
         active_task_count: telemetry.active_tasks,
         active_download_count: telemetry.active_downloads,
@@ -252,11 +242,7 @@ export function applyWorkerSseToList(
     }
     case 'worker_models_changed': {
       const readyCount = event.payload.models.filter((model) => model.install_state === 'ready').length
-      updated = {
-        ...current,
-        installed_model_count: readyCount,
-        updated_at: event.payload.timestamp_ms,
-      }
+      updated = { ...current, installed_model_count: readyCount, updated_at: event.payload.timestamp_ms }
       break
     }
     case 'worker_tasks_changed': {
@@ -327,11 +313,7 @@ export function applyWorkerSseToDetail(
       }
     case 'worker_tasks_changed':
       return {
-        detail: {
-          ...detail,
-          active_task_ids: event.payload.active_task_ids,
-          last_seen_at: event.payload.timestamp_ms,
-        },
+        detail: { ...detail, active_task_ids: event.payload.active_task_ids, last_seen_at: event.payload.timestamp_ms },
         needsRefetch: false,
       }
     case 'model_download': {
@@ -384,10 +366,7 @@ export function applyWorkerSseToDetail(
       const nextJobs = detail.active_component_job_ids.includes(job_id)
         ? detail.active_component_job_ids
         : [...detail.active_component_job_ids, job_id]
-      return {
-        detail: { ...detail, active_component_job_ids: nextJobs },
-        needsRefetch: false,
-      }
+      return { detail: { ...detail, active_component_job_ids: nextJobs }, needsRefetch: false }
     }
   }
 }

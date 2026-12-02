@@ -24,10 +24,11 @@ import type {
   WorkerSseEvent,
 } from '#lib/types/worker.js'
 import {
+  buildCardVariantDownloadRequest,
   buildFilesFromDiscoverPackage,
   buildFilesFromHubSelection,
   buildFilesFromUpdateCheck,
-  buildHubWorkerModelId,
+  downloadFileBlockMessage,
   isActiveDownloadStatus,
   patchDownloadJobsFromSse,
   type LicenseGateContext,
@@ -247,11 +248,15 @@ async function confirmInsufficientMemoryDownload(): Promise<void> {
 // ── Entry points from child tabs & Model Card Sheet ──
 
 function handleDownloadDiscoverPackage(item: DiscoverModelItem, pkg: DiscoverModelPackage): void {
-  const files = buildFilesFromDiscoverPackage(item, pkg)
+  const resolved = buildFilesFromDiscoverPackage(item, pkg)
+  if (!resolved.ok) {
+    toast.error(downloadFileBlockMessage(resolved.reason))
+    return
+  }
   const payload: EnqueueModelDownloadRequest = {
     engine_id: item.engine_id,
     worker_model_id: pkg.worker_model_id,
-    files,
+    files: resolved.files,
     source_metadata: {
       source_kind: 'engine_spec',
       source_repo: item.source_repo ?? null,
@@ -281,47 +286,18 @@ function handleDownloadDiscoverPackage(item: DiscoverModelItem, pkg: DiscoverMod
 }
 
 function handleDownloadCardVariant(card: ModelCardApiResponse, variant: HubResolvedVariant): void {
-  const revision = card.revision?.trim() || 'main'
-  const encodedPath = variant.filename
-    .split('/')
-    .map((seg) => encodeURIComponent(seg))
-    .join('/')
-  const candidateUrl =
-    card.hub === 'modelscope'
-      ? `https://modelscope.cn/models/${card.repo_id}/resolve/${encodeURIComponent(revision)}/${encodedPath}`
-      : `https://huggingface.co/${card.repo_id}/resolve/${encodeURIComponent(revision)}/${encodedPath}`
-
-  const files = [
-    {
-      file_key: variant.filename,
-      size_bytes: variant.size_bytes,
-      checksum: variant.checksum ?? { kind: 'sha256' as const, sha256: '0'.repeat(64) },
-      candidate_urls: [candidateUrl],
-      hub_path: variant.filename,
-    },
-  ]
-  const payload: EnqueueModelDownloadRequest = {
-    engine_id: 'audio.cpp',
-    worker_model_id: buildHubWorkerModelId(card.hub, card.repo_id, [variant.filename]),
-    files,
-    source_metadata: {
-      source_kind: card.hub === 'modelscope' ? 'modelscope' : 'hf',
-      source_repo: card.repo_id,
-      source_revision: revision,
-      license_id: card.license_id ?? null,
-      license_class: card.license_class,
-      gated: card.gated,
-    },
-    model_source_key: card.model_source_key,
-    license_id: card.license_id ?? undefined,
-    license_class: card.license_class,
-    license_url: card.license_url ?? undefined,
-    gated: card.gated,
-    hub: card.hub,
+  const built = buildCardVariantDownloadRequest(
+    card,
+    variant,
+    cardTarget?.engine_family ?? cardTarget?.discoverItem?.engine_id,
+  )
+  if (!built.ok) {
+    toast.error(downloadFileBlockMessage(built.reason))
+    return
   }
   void submitDownloadIntent({
     displayName: `${card.repo_id} · ${variant.filename}`,
-    payload,
+    payload: built.payload,
     hardwareFit: variant.hardware_fit,
     licenseUrl: card.license_url,
     hub: card.hub,
@@ -339,8 +315,11 @@ function handleDownloadHubSelection(
   workerModelId: string,
   engineId: string,
 ): void {
-  const files = buildFilesFromHubSelection(resolved, filenames)
-  if (files.length === 0) return
+  const filesResult = buildFilesFromHubSelection(resolved, filenames)
+  if (!filesResult.ok) {
+    toast.error(downloadFileBlockMessage(filesResult.reason))
+    return
+  }
   // Check worst-case hardware fit among selected files
   const selectedVariants = resolved.variants.filter((v) => filenames.includes(v.filename))
   const worstFit =
@@ -351,7 +330,7 @@ function handleDownloadHubSelection(
   const payload: EnqueueModelDownloadRequest = {
     engine_id: engineId,
     worker_model_id: workerModelId,
-    files,
+    files: filesResult.files,
     source_metadata: {
       source_kind: resolved.hub === 'modelscope' ? 'modelscope' : 'hf',
       source_repo: resolved.repo_id,
@@ -380,21 +359,22 @@ function handleDownloadHubSelection(
 }
 
 function handleDownloadModelUpdate(model: WorkerModelInventoryItem, update: ModelCheckUpdateResponse): void {
-  const files = buildFilesFromUpdateCheck(model, update)
-  if (files.length === 0) {
-    toast.error(m.workers_models_update_no_files())
+  const filesResult = buildFilesFromUpdateCheck(model, update)
+  if (!filesResult.ok) {
+    toast.error(
+      filesResult.reason === 'no_files'
+        ? m.workers_models_update_no_files()
+        : downloadFileBlockMessage(filesResult.reason),
+    )
     return
   }
   const hub: HubKind = model.source?.source_kind === 'modelscope' ? 'modelscope' : 'huggingface'
   const payload: EnqueueModelDownloadRequest = {
     engine_id: model.engine_id,
     worker_model_id: model.model_id,
-    files,
+    files: filesResult.files,
     source_metadata: model.source
-      ? {
-          ...model.source,
-          source_revision: update.remote_revision ?? model.source.source_revision ?? 'main',
-        }
+      ? { ...model.source, source_revision: update.remote_revision ?? model.source.source_revision ?? 'main' }
       : undefined,
     license_id: model.license_badge?.license_id ?? model.source?.license_id ?? undefined,
     license_class: model.license_badge?.license_class ?? model.source?.license_class ?? undefined,
@@ -412,9 +392,12 @@ function handleDownloadModelUpdate(model: WorkerModelInventoryItem, update: Mode
 }
 </script>
 
-<section class="route-section flex flex-col gap-5" data-slot="worker-models-workspace" aria-label={m.workers_tab_models()}>
+<section
+  class="route-section flex flex-col gap-5"
+  data-slot="worker-models-workspace"
+  aria-label={m.workers_tab_models()}>
   <Tabs.Root bind:value={activeTab}>
-    <Tabs.List variant="line" class="w-full justify-start border-b border-border pb-0">
+    <Tabs.List aria-label={m.workers_tab_models()}>
       <Tabs.Trigger value="installed" data-models-tab="installed">
         <span>{m.workers_models_tab_installed()}</span>
         {#if installedModels.length > 0}

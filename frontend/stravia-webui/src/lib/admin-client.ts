@@ -664,7 +664,6 @@ export const admin = {
             force: req.force ? 'true' : undefined,
             drain_mode: req.drain_mode ?? undefined,
           })}`,
-          req,
         ),
     },
     models: {
@@ -679,9 +678,9 @@ export const admin = {
       delete: (workerId: string, engineId: string, modelId: string, query: DeleteWorkerModelQuery = {}) =>
         request<WorkerModelDeleteResult>(
           'DELETE',
-          `/workers/${encodeURIComponent(workerId)}/models/${encodeURIComponent(engineId)}/${encodeURIComponent(modelId)}${queryString({
-            run_gc: query.run_gc ? 'true' : undefined,
-          })}`,
+          `/workers/${encodeURIComponent(workerId)}/models/${encodeURIComponent(engineId)}/${encodeURIComponent(modelId)}${queryString(
+            { run_gc: query.run_gc ? 'true' : undefined },
+          )}`,
         ),
       checkUpdate: (workerId: string, engineId: string, modelId: string) =>
         request<ModelCheckUpdateResponse>(
@@ -714,11 +713,7 @@ export const admin = {
       list: (workerId: string) =>
         request<WorkerModelDownloadJobRecord[]>('GET', `/workers/${encodeURIComponent(workerId)}/model-downloads`),
       enqueue: (workerId: string, req: EnqueueModelDownloadRequest) =>
-        request<WorkerModelDownloadJobRecord>(
-          'POST',
-          `/workers/${encodeURIComponent(workerId)}/model-downloads`,
-          req,
-        ),
+        request<WorkerModelDownloadJobRecord>('POST', `/workers/${encodeURIComponent(workerId)}/model-downloads`, req),
       pause: (workerId: string, jobId: string) =>
         request<WorkerModelDownloadJobRecord>(
           'POST',

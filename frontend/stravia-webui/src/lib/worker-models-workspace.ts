@@ -6,10 +6,13 @@ import type {
   ComponentJobEventPayload,
   DiscoverModelItem,
   DiscoverModelPackage,
+  EnqueueModelDownloadRequest,
   FileChecksum,
   HardwareFitTier,
   HubKind,
   HubResolvedRepoView,
+  HubResolvedVariant,
+  ModelCardApiResponse,
   ModelCheckUpdateResponse,
   ModelDownloadEventPayload,
   ModelDownloadFile,
@@ -51,10 +54,7 @@ export interface LicenseGateContext {
 
 export const VALID_SELECTION_POLICIES = ['auto', 'force_disabled'] as const
 
-const SELECTION_POLICY_MAP: Record<WorkerModelSelectionPolicy, true> = {
-  auto: true,
-  force_disabled: true,
-}
+const SELECTION_POLICY_MAP: Record<WorkerModelSelectionPolicy, true> = { auto: true, force_disabled: true }
 
 export function isValidSelectionPolicy(value: unknown): value is WorkerModelSelectionPolicy {
   return typeof value === 'string' && Object.hasOwn(SELECTION_POLICY_MAP, value)
@@ -87,10 +87,7 @@ export interface HardwareFitPresentation {
   requiresEngineInstall: boolean
 }
 
-export function hardwareFitPresentation(
-  tier: HardwareFitTier,
-  locale: Locale = getLocale(),
-): HardwareFitPresentation {
+export function hardwareFitPresentation(tier: HardwareFitTier, locale: Locale = getLocale()): HardwareFitPresentation {
   const options = { locale }
   switch (tier) {
     case 'recommended':
@@ -128,24 +125,7 @@ export function hardwareFitPresentation(
   }
 }
 
-// ── License Gate Predicate & Presentation ──
-
-export interface LicenseGateCheckInput {
-  license_class?: WorkerModelLicenseClass | null
-  gated?: boolean
-  license_accepted?: boolean
-}
-
-/**
- * Mirrors backend `license_requires_acceptance`:
- * CommercialAllowed + non-gated proceeds directly; any non-commercial, conditional,
- * unclear, unknown, or gated model requires explicit instance-wide acceptance first.
- */
-export function requiresLicenseAcceptance(input: LicenseGateCheckInput): boolean {
-  if (input.license_accepted === true) return false
-  if (input.gated === true) return true
-  return input.license_class !== 'commercial_allowed'
-}
+// ── License Presentation ──
 
 export interface LicenseClassPresentation {
   tone: 'healthy' | 'warning' | 'neutral'
@@ -160,11 +140,7 @@ export function licenseClassPresentation(
   const options = { locale }
   switch (licenseClass) {
     case 'commercial_allowed':
-      return {
-        tone: 'healthy',
-        label: m.workers_license_class_commercial({}, options),
-        warningDetail: null,
-      }
+      return { tone: 'healthy', label: m.workers_license_class_commercial({}, options), warningDetail: null }
     case 'non_commercial':
       return {
         tone: 'warning',
@@ -232,11 +208,7 @@ export function parseTtsDefaults(defaultsJson: Record<string, unknown> | null | 
       }
     }
   }
-  return {
-    defaultVoice,
-    voiceAliases,
-    fallbackUnknownVoiceToDefault,
-  }
+  return { defaultVoice, voiceAliases, fallbackUnknownVoiceToDefault }
 }
 
 export function validateVoiceAliasRows(rows: readonly VoiceAliasRow[]): {
@@ -263,11 +235,7 @@ export function validateVoiceAliasRows(rows: readonly VoiceAliasRow[]): {
     }
   }
 
-  return {
-    valid: duplicates.size === 0 && incompleteCount === 0,
-    duplicateAliases: [...duplicates],
-    incompleteCount,
-  }
+  return { valid: duplicates.size === 0 && incompleteCount === 0, duplicateAliases: [...duplicates], incompleteCount }
 }
 
 export function serializeTtsDefaults(
@@ -334,32 +302,52 @@ function buildHubCandidateUrl(hub: HubKind, repoId: string, revision: string, pa
   return `https://huggingface.co/${repoId}/resolve/${encodeURIComponent(revision)}/${encodedPath}`
 }
 
-function coerceFileChecksum(raw: unknown, sizeBytes: number): FileChecksum {
+const ZERO_SHA256 = '0'.repeat(64)
+
+export type DownloadFileBlockReason = 'no_files' | 'missing_checksum'
+
+export type ResolvedDownloadFiles =
+  { ok: true; files: ModelDownloadFile[] } | { ok: false; reason: DownloadFileBlockReason; files: [] }
+
+export function downloadFileBlockMessage(reason: DownloadFileBlockReason, locale: Locale = getLocale()): string {
+  const options = { locale }
+  return reason === 'missing_checksum'
+    ? m.workers_download_missing_checksum_hint({}, options)
+    : m.workers_download_missing_files_hint({}, options)
+}
+
+function coerceFileChecksum(raw: unknown, sizeBytes: number): FileChecksum | null {
   if (raw && typeof raw === 'object') {
     const obj = raw as Record<string, unknown>
-    if (obj.kind === 'sha256' && typeof obj.sha256 === 'string' && obj.sha256.trim()) {
-      return { kind: 'sha256', sha256: obj.sha256.trim() }
+    if (obj.kind === 'sha256' && typeof obj.sha256 === 'string') {
+      const sha256 = obj.sha256.trim()
+      if (sha256 && sha256 !== ZERO_SHA256) {
+        return { kind: 'sha256', sha256 }
+      }
     }
-    if (obj.kind === 'git_blob_sha1' && typeof obj.oid === 'string' && obj.oid.trim()) {
-      return {
-        kind: 'git_blob_sha1',
-        oid: obj.oid.trim(),
-        size: typeof obj.size === 'number' ? obj.size : sizeBytes,
+    if (obj.kind === 'git_blob_sha1' && typeof obj.oid === 'string') {
+      const oid = obj.oid.trim()
+      if (oid) {
+        return { kind: 'git_blob_sha1', oid, size: typeof obj.size === 'number' ? obj.size : sizeBytes }
       }
     }
   }
-  if (typeof raw === 'string' && raw.trim()) {
-    return { kind: 'sha256', sha256: raw.trim() }
+  if (typeof raw === 'string') {
+    const sha256 = raw.trim()
+    if (sha256 && sha256 !== ZERO_SHA256) {
+      return { kind: 'sha256', sha256 }
+    }
   }
-  return { kind: 'sha256', sha256: '0'.repeat(64) }
+  return null
 }
 
 export function buildFilesFromDiscoverPackage(
   item: DiscoverModelItem,
   pkg: DiscoverModelPackage,
-): ModelDownloadFile[] {
+): ResolvedDownloadFiles {
   const revision = 'main'
   const files: ModelDownloadFile[] = []
+  let sawMissingChecksum = false
 
   for (const rawFile of pkg.files ?? []) {
     if (!rawFile || typeof rawFile !== 'object') continue
@@ -370,14 +358,13 @@ export function buildFilesFromDiscoverPackage(
       ''
     if (!fileKey) continue
     const sizeBytes =
-      typeof rawFile.size_bytes === 'number'
-        ? rawFile.size_bytes
-        : typeof rawFile.size === 'number'
-          ? rawFile.size
-          : 0
+      typeof rawFile.size_bytes === 'number' ? rawFile.size_bytes : typeof rawFile.size === 'number' ? rawFile.size : 0
     const checksum = coerceFileChecksum(rawFile.checksum ?? rawFile.sha256, sizeBytes)
-    const hubPath =
-      typeof rawFile.hub_path === 'string' && rawFile.hub_path.trim() ? rawFile.hub_path.trim() : fileKey
+    if (!checksum) {
+      sawMissingChecksum = true
+      continue
+    }
+    const hubPath = typeof rawFile.hub_path === 'string' && rawFile.hub_path.trim() ? rawFile.hub_path.trim() : fileKey
     let candidateUrls: string[] = []
     if (Array.isArray(rawFile.candidate_urls)) {
       candidateUrls = rawFile.candidate_urls.filter((u): u is string => typeof u === 'string' && Boolean(u.trim()))
@@ -386,76 +373,139 @@ export function buildFilesFromDiscoverPackage(
     } else if (item.source_repo) {
       candidateUrls = [buildHubCandidateUrl('huggingface', item.source_repo, revision, hubPath)]
     }
-    files.push({
-      file_key: fileKey,
-      size_bytes: sizeBytes,
-      checksum,
-      candidate_urls: candidateUrls,
-      hub_path: hubPath,
-    })
+    files.push({ file_key: fileKey, size_bytes: sizeBytes, checksum, candidate_urls: candidateUrls, hub_path: hubPath })
   }
 
+  if (sawMissingChecksum) {
+    return { ok: false, reason: 'missing_checksum', files: [] }
+  }
   if (files.length === 0) {
-    const fallbackName = `${pkg.package_id}.gguf`
-    files.push({
-      file_key: fallbackName,
-      size_bytes: pkg.weight_bytes,
-      checksum: { kind: 'sha256', sha256: '0'.repeat(64) },
-      candidate_urls: item.source_repo
-        ? [buildHubCandidateUrl('huggingface', item.source_repo, revision, fallbackName)]
-        : [],
-      hub_path: fallbackName,
-    })
+    return { ok: false, reason: 'no_files', files: [] }
   }
-
-  return files
+  return { ok: true, files }
 }
 
 export function buildFilesFromHubSelection(
   repo: HubResolvedRepoView,
   selectedPaths: readonly string[],
-): ModelDownloadFile[] {
+): ResolvedDownloadFiles {
   const revision = repo.revision?.trim() || 'main'
   const selectedSet = new Set(selectedPaths)
   const matchedEntries = repo.files.filter((entry) => selectedSet.has(entry.path))
+  const sourceEntries =
+    matchedEntries.length > 0
+      ? matchedEntries.map((entry) => ({ path: entry.path, size_bytes: entry.size_bytes, checksum: entry.checksum }))
+      : repo.variants
+          .filter((variant) => selectedSet.has(variant.filename))
+          .map((variant) => ({ path: variant.filename, size_bytes: variant.size_bytes, checksum: variant.checksum }))
 
-  if (matchedEntries.length > 0) {
-    return matchedEntries.map((entry) => ({
-      file_key: entry.path,
-      size_bytes: entry.size_bytes,
-      checksum: entry.checksum ?? { kind: 'sha256', sha256: '0'.repeat(64) },
-      candidate_urls: [buildHubCandidateUrl(repo.hub, repo.repo_id, revision, entry.path)],
-      hub_path: entry.path,
-    }))
+  if (sourceEntries.length === 0) {
+    return { ok: false, reason: 'no_files', files: [] }
   }
 
-  // Fallback to variants list if `repo.files` was empty (e.g. search summary with variants only)
-  return repo.variants
-    .filter((variant) => selectedSet.has(variant.filename))
-    .map((variant) => ({
-      file_key: variant.filename,
-      size_bytes: variant.size_bytes,
-      checksum: variant.checksum ?? { kind: 'sha256', sha256: '0'.repeat(64) },
-      candidate_urls: [buildHubCandidateUrl(repo.hub, repo.repo_id, revision, variant.filename)],
-      hub_path: variant.filename,
-    }))
+  const files: ModelDownloadFile[] = []
+  for (const entry of sourceEntries) {
+    const checksum = coerceFileChecksum(entry.checksum, entry.size_bytes)
+    if (!checksum) {
+      return { ok: false, reason: 'missing_checksum', files: [] }
+    }
+    files.push({
+      file_key: entry.path,
+      size_bytes: entry.size_bytes,
+      checksum,
+      candidate_urls: [buildHubCandidateUrl(repo.hub, repo.repo_id, revision, entry.path)],
+      hub_path: entry.path,
+    })
+  }
+  return { ok: true, files }
+}
+
+export function buildFilesFromCardVariant(
+  card: Pick<ModelCardApiResponse, 'hub' | 'repo_id' | 'revision'>,
+  variant: Pick<HubResolvedVariant, 'filename' | 'size_bytes' | 'checksum'>,
+): ResolvedDownloadFiles {
+  const filename = variant.filename.trim()
+  if (!filename) {
+    return { ok: false, reason: 'no_files', files: [] }
+  }
+  const checksum = coerceFileChecksum(variant.checksum, variant.size_bytes)
+  if (!checksum) {
+    return { ok: false, reason: 'missing_checksum', files: [] }
+  }
+  const revision = card.revision?.trim() || 'main'
+  return {
+    ok: true,
+    files: [
+      {
+        file_key: filename,
+        size_bytes: variant.size_bytes,
+        checksum,
+        candidate_urls: [buildHubCandidateUrl(card.hub, card.repo_id, revision, filename)],
+        hub_path: filename,
+      },
+    ],
+  }
+}
+
+export function buildCardVariantDownloadRequest(
+  card: ModelCardApiResponse,
+  variant: HubResolvedVariant,
+  engineFamily?: string | null,
+): { ok: true; payload: EnqueueModelDownloadRequest } | { ok: false; reason: DownloadFileBlockReason } {
+  const resolved = buildFilesFromCardVariant(card, variant)
+  if (!resolved.ok) return { ok: false, reason: resolved.reason }
+  const revision = card.revision?.trim() || 'main'
+  const engineId = engineFamily?.trim() || 'audio.cpp'
+  return {
+    ok: true,
+    payload: {
+      engine_id: engineId,
+      worker_model_id: buildHubWorkerModelId(card.hub, card.repo_id, [variant.filename]),
+      files: resolved.files,
+      source_metadata: {
+        source_kind: card.hub === 'modelscope' ? 'modelscope' : 'hf',
+        source_repo: card.repo_id,
+        source_revision: revision,
+        license_id: card.license_id ?? null,
+        license_class: card.license_class,
+        gated: card.gated,
+      },
+      model_source_key: card.model_source_key,
+      license_id: card.license_id ?? undefined,
+      license_class: card.license_class,
+      license_url: card.license_url ?? undefined,
+      gated: card.gated,
+      hub: card.hub,
+    },
+  }
 }
 
 export function buildFilesFromUpdateCheck(
   model: WorkerModelInventoryItem,
   check: ModelCheckUpdateResponse,
-): ModelDownloadFile[] {
+): ResolvedDownloadFiles {
+  if (check.changed_files.length === 0) {
+    return { ok: false, reason: 'no_files', files: [] }
+  }
   const hub: HubKind = model.source?.source_kind === 'modelscope' ? 'modelscope' : 'huggingface'
   const repoId = model.source?.source_repo?.trim() ?? ''
   const revision = check.remote_revision?.trim() || model.source?.source_revision?.trim() || 'main'
 
-  return check.changed_files.map((file) => ({
-    file_key: file.path,
-    size_bytes: file.size_bytes,
-    checksum: file.checksum ?? { kind: 'sha256', sha256: '0'.repeat(64) },
-    candidate_urls: repoId ? [buildHubCandidateUrl(hub, repoId, revision, file.path)] : [],
-    hub_path: file.path,
-  }))
+  const files: ModelDownloadFile[] = []
+  for (const file of check.changed_files) {
+    const checksum = coerceFileChecksum(file.checksum, file.size_bytes)
+    if (!checksum) {
+      return { ok: false, reason: 'missing_checksum', files: [] }
+    }
+    files.push({
+      file_key: file.path,
+      size_bytes: file.size_bytes,
+      checksum,
+      candidate_urls: repoId ? [buildHubCandidateUrl(hub, repoId, revision, file.path)] : [],
+      hub_path: file.path,
+    })
+  }
+  return { ok: true, files }
 }
 
 // ── Live SSE Patching: Download Queue & Component Jobs ──
@@ -485,10 +535,7 @@ export function downloadProgressPercent(downloadedBytes: number, totalBytes: num
   return Math.min(100, Math.max(0, Math.round((Math.max(0, downloadedBytes) / totalBytes) * 100)))
 }
 
-export function downloadStageLabel(
-  stage: string | null | undefined,
-  locale: Locale = getLocale(),
-): string {
+export function downloadStageLabel(stage: string | null | undefined, locale: Locale = getLocale()): string {
   const options = { locale }
   switch (stage) {
     case 'preflight':
@@ -533,13 +580,8 @@ export function patchDownloadJobsFromSse(
 ): { jobs: LiveDownloadJob[]; needsRefetch: boolean; completedModel: string | null } {
   const idx = jobs.findIndex((item) => item.id === event.job_id)
   if (idx === -1) {
-    const completedModel =
-      event.finished?.outcome.status === 'completed' ? event.finished.outcome.model.model_id : null
-    return {
-      jobs: [...jobs],
-      needsRefetch: true,
-      completedModel,
-    }
+    const completedModel = event.finished?.outcome.status === 'completed' ? event.finished.outcome.model.model_id : null
+    return { jobs: [...jobs], needsRefetch: true, completedModel }
   }
 
   const current = jobs[idx]
@@ -556,7 +598,7 @@ export function patchDownloadJobsFromSse(
       downloadedBytes = current.total_bytes || current.downloaded_bytes
     } else if (outcome.status === 'failed') {
       nextStatus = 'failed'
-      errorCode = outcome.error.code ?? 'download_failed'
+      errorCode = outcome.error.code || 'download_failed'
       errorMessage = outcome.error.message
     } else if (outcome.status === 'cancelled') {
       nextStatus = 'cancelled'
@@ -577,8 +619,7 @@ export function patchDownloadJobsFromSse(
     return {
       jobs: next,
       needsRefetch: true,
-      completedModel:
-        outcome.status === 'completed' ? outcome.model.model_id || current.worker_model_id : null,
+      completedModel: outcome.status === 'completed' ? outcome.model.model_id || current.worker_model_id : null,
     }
   }
 
@@ -587,8 +628,7 @@ export function patchDownloadJobsFromSse(
   }
 
   const p = event.progress
-  const nextStage: WorkerDownloadJobStage | null | undefined =
-    p.stage === 'unknown' ? current.stage : p.stage
+  const nextStage: WorkerDownloadJobStage | null | undefined = p.stage === 'unknown' ? current.stage : p.stage
   const next = [...jobs]
   next[idx] = {
     ...current,
@@ -636,10 +676,7 @@ export function patchComponentJobsFromSse(
       error_message: outcome.status === 'failed' ? outcome.error.message : null,
       updated_at: event.timestamp_ms,
     }
-    return {
-      jobs: { ...currentMap, [event.component_id]: nextState },
-      finishedOutcome: outcome,
-    }
+    return { jobs: { ...currentMap, [event.component_id]: nextState }, finishedOutcome: outcome }
   }
 
   if (!event.progress) {
@@ -658,12 +695,13 @@ export function patchComponentJobsFromSse(
     error_message: null,
     updated_at: event.timestamp_ms,
   }
-  return {
-    jobs: { ...currentMap, [event.component_id]: nextState },
-  }
+  return { jobs: { ...currentMap, [event.component_id]: nextState } }
 }
 
-export function componentProgressPercent(downloadedBytes: number, totalBytes: number | null | undefined): number | null {
+export function componentProgressPercent(
+  downloadedBytes: number,
+  totalBytes: number | null | undefined,
+): number | null {
   if (totalBytes == null || !Number.isFinite(totalBytes) || totalBytes <= 0) return null
   return Math.min(100, Math.max(0, Math.round((Math.max(0, downloadedBytes) / totalBytes) * 100)))
 }

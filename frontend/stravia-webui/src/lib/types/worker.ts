@@ -98,9 +98,7 @@ export interface WorkerCredentialView {
 }
 
 export type OutboundProxyPolicy =
-  | { mode: 'none' }
-  | { mode: 'system' }
-  | { mode: 'explicit'; url: string; no_proxy?: string[] }
+  { mode: 'none' } | { mode: 'system' } | { mode: 'explicit'; url: string; no_proxy?: string[] }
 
 export interface NodePolicy {
   disabled_capabilities?: WorkerCapability[]
@@ -350,11 +348,7 @@ export type WorkerModelSourceKind = 'engine_spec' | 'hf' | 'modelscope' | 'local
 export type WorkerModelLicenseClass = 'commercial_allowed' | 'conditional' | 'non_commercial' | 'unclear' | 'unknown'
 
 export type WorkerModelPurposeKind =
-  | 'audio_speech'
-  | 'audio_transcription'
-  | 'image_generation'
-  | 'media_preprocess'
-  | (string & {})
+  'audio_speech' | 'audio_transcription' | 'image_generation' | 'media_preprocess' | (string & {})
 
 export interface WorkerModelCapabilityMetadata {
   supported_purposes: WorkerModelPurposeKind[]
@@ -455,9 +449,11 @@ export interface WorkerTasksQuery {
 }
 
 export interface WorkerTaskError {
-  code?: string
+  code: string
+  category?: string | null
   message: string
-  retryable?: boolean
+  details?: unknown
+  retry_after_ms?: number | null
 }
 
 export interface ComponentProgress {
@@ -664,9 +660,7 @@ export interface HardwareFitEstimate {
   reason: string
 }
 
-export type FileChecksum =
-  | { kind: 'sha256'; sha256: string }
-  | { kind: 'git_blob_sha1'; oid: string; size: number }
+export type FileChecksum = { kind: 'sha256'; sha256: string } | { kind: 'git_blob_sha1'; oid: string; size: number }
 
 export interface UpdateWorkerModelRequest {
   selection_policy?: WorkerModelSelectionPolicy

@@ -162,6 +162,7 @@ export function subscribeWorkerEvents(options: SubscribeWorkerEventsOptions): Wo
           headers: { Accept: 'text/event-stream' },
           signal: currentController.signal,
         })
+        if (stopped || currentController.signal.aborted) break
         if (!response.ok || !response.body) {
           throw new Error(`Worker events stream HTTP ${response.status}`)
         }
@@ -170,10 +171,7 @@ export function subscribeWorkerEvents(options: SubscribeWorkerEventsOptions): Wo
         armHeartbeat()
 
         const pending: EventSourceMessage[] = []
-        const parser = createParser({
-          onEvent: (message) => pending.push(message),
-          onComment: () => armHeartbeat(),
-        })
+        const parser = createParser({ onEvent: (message) => pending.push(message), onComment: () => armHeartbeat() })
         const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
 
         try {
@@ -199,7 +197,9 @@ export function subscribeWorkerEvents(options: SubscribeWorkerEventsOptions): Wo
         if (!timedOut && error instanceof DOMException && error.name === 'AbortError') break
       } finally {
         clearHeartbeat()
-        onConnectionChange?.(false)
+        if (!stopped) {
+          onConnectionChange?.(false)
+        }
       }
 
       if (stopped) break

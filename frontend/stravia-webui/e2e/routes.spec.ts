@@ -286,7 +286,10 @@ for (const [purpose, next, settings, linkLabel, blockerKind] of [
     await page.getByRole('button', { name: 'Save model', exact: true }).click()
     const conflictDialog = page.locator('[data-slot="resource-conflict-dialog"]')
     await expect(conflictDialog).toBeVisible()
-    await expect(conflictDialog.getByRole('link', { name: 'Open', exact: true })).toHaveAttribute('href', `/${settings}`)
+    await expect(conflictDialog.getByRole('link', { name: 'Open', exact: true })).toHaveAttribute(
+      'href',
+      `/${settings}`,
+    )
     await conflictDialog.getByRole('button', { name: 'Close', exact: true }).click()
     await expect(page.locator('#route-display-name')).toHaveValue('Unsaved switch')
     await expect(selector).toHaveText(next)

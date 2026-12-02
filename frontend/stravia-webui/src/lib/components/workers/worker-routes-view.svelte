@@ -28,10 +28,7 @@ let { worker }: Props = $props()
 
 const queryClient = useQueryClient()
 
-const routesQuery = createQuery(() => ({
-  queryKey: ['models'],
-  queryFn: admin.models.list,
-}))
+const routesQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
 
 interface RouteReference {
   route: Route
@@ -198,7 +195,8 @@ async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Pr
       </div>
     </div>
   {:else}
-    {@const columns = '@min-[48rem]/worker-routes:grid-cols-[minmax(10rem,1.4fr)_minmax(10rem,1.4fr)_8rem_10rem_5.5rem]'}
+    {@const columns =
+      '@min-[48rem]/worker-routes:grid-cols-[minmax(10rem,1.4fr)_minmax(10rem,1.4fr)_8rem_10rem_5.5rem]'}
     <div role="table" aria-label={m.workers_tab_routes()} class="@container/worker-routes border-y">
       <div
         role="row"
@@ -218,17 +216,12 @@ async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Pr
         {@const statusMeta = targetStatusPresentation(runtimeStatus)}
         <div
           role="row"
-          class={[
-            'grid gap-x-6 gap-y-2 py-3 not-first:border-t @min-[48rem]/worker-routes:items-center',
-            columns,
-          ]}>
+          class={['grid gap-x-6 gap-y-2 py-3 not-first:border-t @min-[48rem]/worker-routes:items-center', columns]}>
           <div role="cell" class="min-w-0">
             <span class="block text-xs text-muted-foreground @min-[48rem]/worker-routes:hidden">
               {m.providers_route_client_model()}
             </span>
-            <a
-              class="block font-medium hover:underline"
-              href={resolve('/models/[id]', { id: ref.route.model_id })}>
+            <a class="block font-medium hover:underline" href={resolve('/models/[id]', { id: ref.route.model_id })}>
               <span class="block break-words">{effectiveModelDisplayName(ref.route)}</span>
               {#if logicalModelSecondaryId(ref.route)}
                 <span class="block font-technical text-xs font-normal break-all text-muted-foreground">

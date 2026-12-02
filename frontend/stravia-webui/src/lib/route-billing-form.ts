@@ -12,12 +12,7 @@ import {
 import type { CurrencyKind, RouteBilling, RoutePurpose } from '#lib/types.js'
 
 export type RouteBillingMode =
-  | 'none'
-  | 'per_call'
-  | 'per_token'
-  | 'per_image'
-  | 'per_million_characters'
-  | 'per_audio_minute'
+  'none' | 'per_call' | 'per_token' | 'per_image' | 'per_million_characters' | 'per_audio_minute'
 
 export type UnitBillingMode = Exclude<RouteBillingMode, 'none' | 'per_token'>
 export type PeakUnitBillingMode = Exclude<UnitBillingMode, 'per_call'>
@@ -33,9 +28,7 @@ export interface RouteBillingDraft {
 const nonNegativeDecimalPattern = /^(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/
 
 export function isUnitBillingMode(mode: RouteBillingMode): mode is UnitBillingMode {
-  return (
-    mode === 'per_call' || mode === 'per_image' || mode === 'per_million_characters' || mode === 'per_audio_minute'
-  )
+  return mode === 'per_call' || mode === 'per_image' || mode === 'per_million_characters' || mode === 'per_audio_minute'
 }
 
 export function supportsUnitPeakPricing(mode: RouteBillingMode): mode is PeakUnitBillingMode {
@@ -113,13 +106,7 @@ export function routeBillingDraftFromModel(billing: RouteBilling | null | undefi
     return { mode: 'per_token', amount: '', currency: 'usd', peak: null, price: priceFormFromCost(billing.price) }
   }
   if (billing.mode === 'per_call') {
-    return {
-      mode: 'per_call',
-      amount: billing.amount,
-      currency: billing.currency,
-      peak: null,
-      price: emptyPriceForm(),
-    }
+    return { mode: 'per_call', amount: billing.amount, currency: billing.currency, peak: null, price: emptyPriceForm() }
   }
   return {
     mode: billing.mode,
@@ -135,9 +122,7 @@ export function validateUnitBillingAmount(amount: string): string {
   return nonNegativeDecimalPattern.test(value) && Number(value) >= 0 ? '' : m.billing_amount_invalid()
 }
 
-export function buildRouteBilling(
-  draft: RouteBillingDraft,
-): { billing: RouteBilling | null; errors: string[] } {
+export function buildRouteBilling(draft: RouteBillingDraft): { billing: RouteBilling | null; errors: string[] } {
   if (draft.mode === 'none') {
     return { billing: null, errors: [] }
   }
@@ -155,10 +140,7 @@ export function buildRouteBilling(
 
   if (draft.mode === 'per_call') {
     if (errors.length > 0) return { billing: null, errors }
-    return {
-      billing: { mode: 'per_call', amount: draft.amount.trim(), currency: draft.currency },
-      errors: [],
-    }
+    return { billing: { mode: 'per_call', amount: draft.amount.trim(), currency: draft.currency }, errors: [] }
   }
 
   if (draft.peak) {

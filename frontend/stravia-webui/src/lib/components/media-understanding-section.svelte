@@ -17,10 +17,10 @@ import * as Field from '#lib/components/ui/field/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
-import type { MediaUnderstandingKind, MediaUnderstandingKindConfig, ThinkingLevel } from '#lib/types.js'
+import type { MediaUnderstandingKindConfig, ThinkingLevel } from '#lib/types.js'
 
 interface Props {
-  kind: MediaUnderstandingKind
+  kind: 'image'
   config: MediaUnderstandingKindConfig
 }
 
@@ -28,28 +28,15 @@ let { kind, config }: Props = $props()
 
 const queryClient = useQueryClient()
 
-// 每种模态拥有独立的启用状态与模型绑定，文案按模态区分，页面与 Sheet 共用同一套交互。
-const labelTable = {
-  image: {
-    title: () => m.media_understanding_image_title(),
-    enable: () => m.media_understanding_image_enable(),
-    requirement: () => m.media_understanding_image_model_requirement(),
-    modelTitle: () => m.media_understanding_image_model_title(),
-    editBinding: () => m.media_understanding_image_edit_binding(),
-    saveBinding: () => m.media_understanding_image_save_binding(),
-    addModel: () => m.media_understanding_image_add_logical_model(),
-  },
-  audio: {
-    title: () => m.media_understanding_audio_title(),
-    enable: () => m.media_understanding_audio_enable(),
-    requirement: () => m.media_understanding_audio_model_requirement(),
-    modelTitle: () => m.media_understanding_audio_model_title(),
-    editBinding: () => m.media_understanding_audio_edit_binding(),
-    saveBinding: () => m.media_understanding_audio_save_binding(),
-    addModel: () => m.media_understanding_audio_add_logical_model(),
-  },
+const labels = {
+  title: () => m.media_understanding_image_title(),
+  enable: () => m.media_understanding_image_enable(),
+  requirement: () => m.media_understanding_image_model_requirement(),
+  modelTitle: () => m.media_understanding_image_model_title(),
+  editBinding: () => m.media_understanding_image_edit_binding(),
+  saveBinding: () => m.media_understanding_image_save_binding(),
+  addModel: () => m.media_understanding_image_add_logical_model(),
 }
-const labels = $derived(labelTable[kind])
 
 let toggleSaving = $state(false)
 let toggleError = $state('')

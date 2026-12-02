@@ -73,10 +73,7 @@ const queryClient = useQueryClient()
 const isOnline = $derived(worker.connection_state === 'online' && worker.admin_state !== 'revoked')
 
 // Fetch routes so each installed model can show its bound routes & link directly to them
-const routesQuery = createQuery(() => ({
-  queryKey: ['models'],
-  queryFn: admin.models.list,
-}))
+const routesQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
 
 const boundRoutesByModelKey = $derived.by(() => {
   const map: Record<string, Route[]> = {}
@@ -187,9 +184,7 @@ async function executeDelete(item: WorkerModelInventoryItem, fromConflict = fals
   else deleting = true
 
   try {
-    await admin.workers.models.delete(worker.id, item.engine_id, item.model_id, {
-      run_gc: deleteRunGc,
-    })
+    await admin.workers.models.delete(worker.id, item.engine_id, item.model_id, { run_gc: deleteRunGc })
     toast.success(m.workers_models_delete_success({ name: item.display_name || item.model_id }))
     deleteConfirmOpen = false
     conflictOpen = false
@@ -219,11 +214,9 @@ async function executeDelete(item: WorkerModelInventoryItem, fromConflict = fals
 let gcDialogOpen = $state(false)
 let gcLoading = $state(false)
 let gcRunning = $state(false)
-let gcPreview = $state<{
-  reclaimed_bytes: number
-  removed_blob_count: number
-  removed_staging_dirs: number
-} | null>(null)
+let gcPreview = $state<{ reclaimed_bytes: number; removed_blob_count: number; removed_staging_dirs: number } | null>(
+  null,
+)
 let gcError = $state('')
 
 async function openGcDialog(): Promise<void> {
@@ -310,9 +303,11 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
   <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
     <div class="flex flex-1 flex-wrap items-center gap-2">
       <div class="relative min-w-48 flex-1 sm:max-w-72">
-        <SearchIcon class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+        <SearchIcon
+          class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
         <Input
           class="pl-8 text-xs"
+          aria-label={m.workers_models_installed_search_placeholder()}
           placeholder={m.workers_models_installed_search_placeholder()}
           bind:value={search} />
       </div>
@@ -358,10 +353,7 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
   <!-- Summary line -->
   {#if !isPending && !isError && models.length > 0}
     <p class="font-technical text-xs text-muted-foreground tabular-nums">
-      {m.workers_models_installed_disk_summary({
-        count: models.length,
-        bytes: formatBytes(totalDiskBytes),
-      })}
+      {m.workers_models_installed_disk_summary({ count: models.length, bytes: formatBytes(totalDiskBytes) })}
     </p>
   {/if}
 
@@ -419,11 +411,11 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
                 <StatusIndicator
                   compact
                   tone={policyDisabled ? 'warning' : 'healthy'}
-                  label={policyDisabled
-                    ? m.workers_models_policy_force_disabled()
-                    : m.workers_models_policy_auto()} />
+                  label={policyDisabled ? m.workers_models_policy_force_disabled() : m.workers_models_policy_auto()} />
                 {#if licId}
-                  <Badge variant={licMeta?.tone === 'warning' ? 'outline' : 'secondary'} class="font-technical text-[11px]">
+                  <Badge
+                    variant={licMeta?.tone === 'warning' ? 'outline' : 'secondary'}
+                    class="font-technical text-[11px]">
                     {licId}
                   </Badge>
                 {/if}
@@ -536,11 +528,7 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
                     {/if}
                   </span>
                 </div>
-                <Button
-                  type="button"
-                  size="xs"
-                  disabled={!isOnline}
-                  onclick={() => onDownloadUpdate(item, updateInfo)}>
+                <Button type="button" size="xs" disabled={!isOnline} onclick={() => onDownloadUpdate(item, updateInfo)}>
                   {m.workers_models_download_update_action()}
                 </Button>
               {:else}
@@ -645,9 +633,7 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
 
     <AlertDialog.Footer>
       <AlertDialog.Cancel disabled={gcRunning}>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action
-        disabled={gcLoading || gcRunning || Boolean(gcError)}
-        onclick={() => void runStorageGc()}>
+      <AlertDialog.Action disabled={gcLoading || gcRunning || Boolean(gcError)} onclick={() => void runStorageGc()}>
         {#if gcRunning}<Spinner data-icon="inline-start" />{/if}
         {m.workers_models_gc_confirm_action()}
       </AlertDialog.Action>

@@ -157,7 +157,8 @@ async function showRunInDiagnostics(runId: string) {
   {@const summary = observationEventSummary(event)}
   <!-- 原始详情展示存储的事件：合并事件拆出的尝试行与轮次行都指向同一条存储记录。 -->
   {@const stored = event.stored ?? event}
-  {@const toolDiagnostics = event.kind === 'platform_tool_finished' ? parsePlatformToolDiagnostics(event.payload) : null}
+  {@const toolDiagnostics =
+    event.kind === 'platform_tool_finished' ? parsePlatformToolDiagnostics(event.payload) : null}
   <li class="stream-item">
     <Collapsible.Root {...rowDisclosure('event', eventKey(event))}>
       <Collapsible.Trigger
@@ -572,7 +573,9 @@ async function showRunInDiagnostics(runId: string) {
             </div>
             <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm">
               <span class="min-w-0 break-words">{attempt.upstream_model ?? '—'}</span>
-              <span class="inline-flex items-center gap-1.5 text-muted-foreground" data-backend-kind={attemptBackend.kind}>
+              <span
+                class="inline-flex items-center gap-1.5 text-muted-foreground"
+                data-backend-kind={attemptBackend.kind}>
                 <span>{attemptBackend.label}</span>
                 {#if attemptBackend.isWorker}
                   <Badge variant="secondary" class="h-4 rounded-sm px-1.5 text-[10px] font-medium">

@@ -5,9 +5,7 @@ import { isSafeHttpUrl, parseSafeMarkdown } from '../src/lib/safe-markdown'
 
 describe('isSafeHttpUrl', () => {
   test('accepts only http and https URLs', () => {
-    expect(isSafeHttpUrl('https://huggingface.co/hexgrad/Kokoro-82M')).toBe(
-      'https://huggingface.co/hexgrad/Kokoro-82M',
-    )
+    expect(isSafeHttpUrl('https://huggingface.co/hexgrad/Kokoro-82M')).toBe('https://huggingface.co/hexgrad/Kokoro-82M')
     expect(isSafeHttpUrl('http://localhost:8080/license')).toBe('http://localhost:8080/license')
   })
 
@@ -40,11 +38,7 @@ describe('parseSafeMarkdown', () => {
     expect(doc.blockedExternalImages).toBe(1)
     expect(doc.strippedHtmlTags).toBeGreaterThan(0)
     expect(doc.blocks.length).toBe(2)
-    expect(doc.blocks[0]).toEqual({
-      type: 'heading',
-      level: 1,
-      tokens: [{ type: 'text', text: 'Safe Title' }],
-    })
+    expect(doc.blocks[0]).toEqual({ type: 'heading', level: 1, tokens: [{ type: 'text', text: 'Safe Title' }] })
     // Confirm zero script/iframe text leaks into paragraphs
     const serialized = JSON.stringify(doc.blocks)
     expect(serialized).not.toContain('window.pwned')
@@ -108,14 +102,7 @@ describe('parseSafeMarkdown', () => {
     ].join('\n')
 
     const doc = parseSafeMarkdown(raw)
-    expect(doc.blocks.map((b) => b.type)).toEqual([
-      'heading',
-      'list',
-      'list',
-      'blockquote',
-      'hr',
-      'code',
-    ])
+    expect(doc.blocks.map((b) => b.type)).toEqual(['heading', 'list', 'list', 'blockquote', 'hr', 'code'])
 
     const ul = doc.blocks[1]
     expect(ul).toEqual({
@@ -144,11 +131,30 @@ describe('parseSafeMarkdown', () => {
     })
   })
 
+  test('counts inline HTML tags once across paragraphs, blockquotes, and list items without double-counting', () => {
+    const raw = [
+      'Paragraph with <span>one</span> inline tag pair.',
+      '',
+      '> Quote with <b>bold</b> tag pair.',
+      '',
+      '- List item with <em>emphasis</em> tag pair.',
+    ].join('\n')
+
+    const doc = parseSafeMarkdown(raw)
+    // 3 opening + 3 closing inline HTML tags = 6 total (never doubled to 12)
+    expect(doc.strippedHtmlTags).toBe(6)
+    expect(doc.blocks.map((b) => b.type)).toEqual(['paragraph', 'blockquote', 'list'])
+    const serialized = JSON.stringify(doc.blocks)
+    expect(serialized).not.toContain('<span>')
+    expect(serialized).not.toContain('<b>')
+    expect(serialized).not.toContain('<em>')
+    expect(serialized).toContain('one')
+    expect(serialized).toContain('bold')
+    expect(serialized).toContain('emphasis')
+  })
+
   test('SafeMarkdown.svelte contains zero raw {@html} and zero <img> tags', () => {
-    const source = readFileSync(
-      resolve(import.meta.dir, '../src/lib/components/SafeMarkdown.svelte'),
-      'utf8',
-    )
+    const source = readFileSync(resolve(import.meta.dir, '../src/lib/components/SafeMarkdown.svelte'), 'utf8')
     expect(source).not.toContain('{@html')
     expect(source).not.toMatch(/<img\b/i)
   })

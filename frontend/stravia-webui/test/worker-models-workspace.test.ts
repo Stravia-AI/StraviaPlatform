@@ -1,20 +1,19 @@
 import { describe, expect, test } from 'bun:test'
-import {
-  decodeAdmin,
-  isLicenseAcceptanceRequiredError,
-  LicenseAcceptanceRequiredError,
-} from '../src/lib/auth'
+import { decodeAdmin, isLicenseAcceptanceRequiredError, LicenseAcceptanceRequiredError } from '../src/lib/auth'
 import type {
   ComponentJobEventPayload,
   DiscoverModelItem,
   DiscoverModelPackage,
   HubResolvedRepoView,
+  ModelCardApiResponse,
   ModelCheckUpdateResponse,
   ModelDownloadEventPayload,
   WorkerModelDownloadJobRecord,
   WorkerModelInventoryItem,
 } from '../src/lib/types/worker'
 import {
+  buildCardVariantDownloadRequest,
+  buildFilesFromCardVariant,
   buildFilesFromDiscoverPackage,
   buildFilesFromHubSelection,
   buildFilesFromUpdateCheck,
@@ -28,7 +27,6 @@ import {
   parseTtsDefaults,
   patchComponentJobsFromSse,
   patchDownloadJobsFromSse,
-  requiresLicenseAcceptance,
   serializeTtsDefaults,
   VALID_SELECTION_POLICIES,
   validateVoiceAliasRows,
@@ -73,23 +71,6 @@ describe('LicenseAcceptanceRequiredError (HTTP 412)', () => {
       expect(caught.gated).toBe(true)
       expect(caught.gatedTokenConfigured).toBe(false)
     }
-  })
-
-  test('requiresLicenseAcceptance enforces commercial-allowed non-gated bypass and gates all others', () => {
-    expect(requiresLicenseAcceptance({ license_class: 'commercial_allowed', gated: false })).toBe(false)
-    expect(requiresLicenseAcceptance({ license_class: 'commercial_allowed', gated: true })).toBe(true)
-    expect(requiresLicenseAcceptance({ license_class: 'conditional', gated: false })).toBe(true)
-    expect(requiresLicenseAcceptance({ license_class: 'non_commercial', gated: false })).toBe(true)
-    expect(requiresLicenseAcceptance({ license_class: 'unclear', gated: false })).toBe(true)
-    expect(requiresLicenseAcceptance({ license_class: 'unknown', gated: false })).toBe(true)
-    expect(requiresLicenseAcceptance({ license_class: null, gated: false })).toBe(true)
-    expect(
-      requiresLicenseAcceptance({
-        license_class: 'non_commercial',
-        gated: true,
-        license_accepted: true,
-      }),
-    ).toBe(false)
   })
 })
 
@@ -275,23 +256,14 @@ describe('SSE download & component job patching', () => {
     const step2 = patchDownloadJobsFromSse(step1.jobs, completedEvent)
     expect(step2.completedModel).toBe('kokoro-82m')
     expect(step2.needsRefetch).toBe(true)
-    expect(step2.jobs[0]).toMatchObject({
-      status: 'completed',
-      downloaded_bytes: 1_000_000,
-      bytes_per_sec: null,
-    })
+    expect(step2.jobs[0]).toMatchObject({ status: 'completed', downloaded_bytes: 1_000_000, bytes_per_sec: null })
   })
 
   test('flags refetch when download SSE event refers to an unknown job_id', () => {
     const unknownEvent: ModelDownloadEventPayload = {
       worker_id: 'wrk_01',
       job_id: 'dl_unknown',
-      progress: {
-        job_id: 'dl_unknown',
-        stage: 'downloading',
-        downloaded_bytes: 100,
-        total_bytes: 1000,
-      },
+      progress: { job_id: 'dl_unknown', stage: 'downloading', downloaded_bytes: 100, total_bytes: 1000 },
       timestamp_ms: 1733011200000,
     }
     const res = patchDownloadJobsFromSse([baseJob], unknownEvent)
@@ -334,12 +306,7 @@ describe('SSE download & component job patching', () => {
         component_id: 'engine-audio',
         outcome: {
           status: 'installed',
-          component: {
-            component_id: 'engine-audio',
-            version: '0.4.2',
-            variant: 'cuda',
-            active: true,
-          },
+          component: { component_id: 'engine-audio', version: '0.4.2', variant: 'cuda', active: true },
         },
       },
       timestamp_ms: 1733011260000,
@@ -348,12 +315,7 @@ describe('SSE download & component job patching', () => {
     const s2 = patchComponentJobsFromSse(s1.jobs, doneEvt)
     expect(s2.finishedOutcome).toEqual({
       status: 'installed',
-      component: {
-        component_id: 'engine-audio',
-        version: '0.4.2',
-        variant: 'cuda',
-        active: true,
-      },
+      component: { component_id: 'engine-audio', version: '0.4.2', variant: 'cuda', active: true },
     })
     expect(s2.jobs['engine-audio']?.status).toBe('installed')
   })
@@ -364,9 +326,7 @@ describe('download file payload builders', () => {
     expect(buildHubWorkerModelId('huggingface', 'hexgrad/Kokoro-82M', ['kokoro-q8.gguf'])).toBe(
       'hf/hexgrad/Kokoro-82M@kokoro-q8',
     )
-    expect(buildHubWorkerModelId('modelscope', 'org/repo', ['a.gguf', 'b.json'])).toBe(
-      'ms/org/repo@a-2f',
-    )
+    expect(buildHubWorkerModelId('modelscope', 'org/repo', ['a.gguf', 'b.json'])).toBe('ms/org/repo@a-2f')
 
     const fit = {
       tier: 'recommended' as const,
@@ -402,25 +362,22 @@ describe('download file payload builders', () => {
       quant: 'Q8_0',
       weight_bytes: 120_000_000,
       hardware_fit: fit,
+      files: [{ file_key: 'kokoro-q8.gguf', size_bytes: 120_000_000, checksum: { kind: 'sha256', sha256: 'abcd' } }],
+    }
+
+    const pkgFiles = buildFilesFromDiscoverPackage(discoverItem, pkg)
+    expect(pkgFiles).toEqual({
+      ok: true,
       files: [
         {
           file_key: 'kokoro-q8.gguf',
           size_bytes: 120_000_000,
           checksum: { kind: 'sha256', sha256: 'abcd' },
+          candidate_urls: ['https://huggingface.co/hexgrad/Kokoro-82M/resolve/main/kokoro-q8.gguf'],
+          hub_path: 'kokoro-q8.gguf',
         },
       ],
-    }
-
-    const pkgFiles = buildFilesFromDiscoverPackage(discoverItem, pkg)
-    expect(pkgFiles).toEqual([
-      {
-        file_key: 'kokoro-q8.gguf',
-        size_bytes: 120_000_000,
-        checksum: { kind: 'sha256', sha256: 'abcd' },
-        candidate_urls: ['https://huggingface.co/hexgrad/Kokoro-82M/resolve/main/kokoro-q8.gguf'],
-        hub_path: 'kokoro-q8.gguf',
-      },
-    ])
+    })
 
     const resolved: HubResolvedRepoView = {
       hub: 'huggingface',
@@ -434,29 +391,48 @@ describe('download file payload builders', () => {
       license_class: 'commercial_allowed',
       tags: ['tts'],
       files: [
-        { path: 'kokoro-q8.gguf', size_bytes: 120_000_000, checksum: null, lfs: true },
-        { path: 'kokoro-f16.gguf', size_bytes: 240_000_000, checksum: null, lfs: true },
+        {
+          path: 'kokoro-q8.gguf',
+          size_bytes: 120_000_000,
+          checksum: { kind: 'sha256', sha256: 'a'.repeat(64) },
+          lfs: true,
+        },
+        {
+          path: 'kokoro-f16.gguf',
+          size_bytes: 240_000_000,
+          checksum: { kind: 'git_blob_sha1', oid: 'b'.repeat(40), size: 240_000_000 },
+          lfs: true,
+        },
       ],
       variants: [
-        { filename: 'kokoro-q8.gguf', size_bytes: 120_000_000, checksum: null, hardware_fit: fit },
-        { filename: 'kokoro-f16.gguf', size_bytes: 240_000_000, checksum: null, hardware_fit: fit },
+        {
+          filename: 'kokoro-q8.gguf',
+          size_bytes: 120_000_000,
+          checksum: { kind: 'sha256', sha256: 'a'.repeat(64) },
+          hardware_fit: fit,
+        },
+        {
+          filename: 'kokoro-f16.gguf',
+          size_bytes: 240_000_000,
+          checksum: { kind: 'git_blob_sha1', oid: 'b'.repeat(40), size: 240_000_000 },
+          hardware_fit: fit,
+        },
       ],
       hardware_fit: fit,
     }
 
     const hubFiles = buildFilesFromHubSelection(resolved, ['kokoro-f16.gguf'])
-    expect(hubFiles).toHaveLength(1)
-    expect(hubFiles[0]?.file_key).toBe('kokoro-f16.gguf')
+    expect(hubFiles.ok).toBe(true)
+    if (hubFiles.ok) {
+      expect(hubFiles.files).toHaveLength(1)
+      expect(hubFiles.files[0]?.file_key).toBe('kokoro-f16.gguf')
+      expect(hubFiles.files[0]?.checksum).toEqual({ kind: 'git_blob_sha1', oid: 'b'.repeat(40), size: 240_000_000 })
+    }
 
     const installed = {
       engine_id: 'audio.cpp',
       model_id: 'kokoro-82m',
-      source: {
-        source_kind: 'hf',
-        source_repo: 'hexgrad/Kokoro-82M',
-        source_revision: 'old',
-        gated: false,
-      },
+      source: { source_kind: 'hf', source_repo: 'hexgrad/Kokoro-82M', source_revision: 'old', gated: false },
     } as WorkerModelInventoryItem
 
     const updateResp: ModelCheckUpdateResponse = {
@@ -464,8 +440,109 @@ describe('download file payload builders', () => {
       net_download_bytes: 120_000_000,
       current_revision: 'old',
       remote_revision: 'new',
-      changed_files: [{ path: 'kokoro-q8.gguf', size_bytes: 120_000_000, checksum: null }],
+      changed_files: [
+        { path: 'kokoro-q8.gguf', size_bytes: 120_000_000, checksum: { kind: 'sha256', sha256: 'c'.repeat(64) } },
+      ],
     }
-    expect(buildFilesFromUpdateCheck(installed, updateResp)[0]?.file_key).toBe('kokoro-q8.gguf')
+    const updateFiles = buildFilesFromUpdateCheck(installed, updateResp)
+    expect(updateFiles.ok).toBe(true)
+    if (updateFiles.ok) {
+      expect(updateFiles.files[0]?.file_key).toBe('kokoro-q8.gguf')
+    }
+  })
+
+  test('blocks downloads instead of fabricating zero SHA-256 or synthetic filenames and preserves card engine family', () => {
+    const fit = {
+      tier: 'recommended' as const,
+      estimated_vram_bytes: 500_000_000,
+      available_memory_bytes: 8_000_000_000,
+      reason: 'fits comfortably in VRAM',
+    }
+
+    const discoverItem = {
+      family: 'whisper',
+      display_name: 'Whisper',
+      description: 'ASR',
+      engine_id: 'whisper.cpp',
+      tasks: ['asr'],
+      languages: ['en'],
+      supports_streaming: false,
+      builtin_voices: [],
+      source_repo: 'ggerganov/whisper.cpp',
+      model_source_key: 'huggingface:ggerganov/whisper.cpp@main',
+      license_id: 'mit',
+      license_class: 'commercial_allowed',
+      gated: false,
+      license_accepted: true,
+      hardware_fit: fit,
+      packages: [],
+    } as DiscoverModelItem
+
+    expect(
+      buildFilesFromDiscoverPackage(discoverItem, {
+        package_id: 'base',
+        worker_model_id: 'whisper-base',
+        label: 'Base',
+        weight_bytes: 100,
+        hardware_fit: fit,
+        files: [],
+      }),
+    ).toEqual({ ok: false, reason: 'no_files', files: [] })
+
+    expect(
+      buildFilesFromDiscoverPackage(discoverItem, {
+        package_id: 'base',
+        worker_model_id: 'whisper-base',
+        label: 'Base',
+        weight_bytes: 100,
+        hardware_fit: fit,
+        files: [{ file_key: 'ggml-base.bin', size_bytes: 100, checksum: { kind: 'sha256', sha256: '0'.repeat(64) } }],
+      }),
+    ).toEqual({ ok: false, reason: 'missing_checksum', files: [] })
+
+    const card: ModelCardApiResponse = {
+      hub: 'huggingface',
+      repo_id: 'ggerganov/whisper.cpp',
+      revision: 'main',
+      model_source_key: 'huggingface:ggerganov/whisper.cpp@main',
+      sanitized_markdown: '# Whisper',
+      blocked_external_images: 0,
+      stripped_html_tags: 0,
+      license_id: 'mit',
+      license_class: 'commercial_allowed',
+      gated: false,
+      license_accepted: true,
+      gated_token_configured: false,
+      tasks: ['asr'],
+      languages: ['en'],
+      supports_streaming: false,
+      builtin_voices: [],
+      variants: [],
+      hardware_fit: fit,
+    }
+
+    const unverifiedVariant = { filename: 'ggml-base.bin', size_bytes: 140_000_000, checksum: null, hardware_fit: fit }
+    expect(buildFilesFromCardVariant(card, unverifiedVariant)).toEqual({
+      ok: false,
+      reason: 'missing_checksum',
+      files: [],
+    })
+    expect(buildCardVariantDownloadRequest(card, unverifiedVariant, 'whisper.cpp')).toEqual({
+      ok: false,
+      reason: 'missing_checksum',
+    })
+
+    const verifiedVariant = {
+      filename: 'ggml-base.bin',
+      size_bytes: 140_000_000,
+      checksum: { kind: 'sha256' as const, sha256: 'd'.repeat(64) },
+      hardware_fit: fit,
+    }
+    const built = buildCardVariantDownloadRequest(card, verifiedVariant, 'whisper.cpp')
+    expect(built.ok).toBe(true)
+    if (built.ok) {
+      expect(built.payload.engine_id).toBe('whisper.cpp')
+      expect(built.payload.files[0]?.checksum).toEqual({ kind: 'sha256', sha256: 'd'.repeat(64) })
+    }
   })
 })

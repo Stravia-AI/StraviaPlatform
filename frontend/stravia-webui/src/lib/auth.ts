@@ -97,7 +97,8 @@ export function parseLicenseAcceptanceParams(
   const licenseClass: WorkerModelLicenseClass = Object.hasOwn(VALID_LICENSE_CLASSES, rawClass)
     ? (rawClass as WorkerModelLicenseClass)
     : 'unclear'
-  const licenseUrl = typeof params.license_url === 'string' && params.license_url.trim() ? params.license_url.trim() : null
+  const licenseUrl =
+    typeof params.license_url === 'string' && params.license_url.trim() ? params.license_url.trim() : null
   return {
     model_source_key: modelSourceKey,
     license_id: licenseId,
@@ -119,10 +120,7 @@ export function parseWorkerQuotaParams(
   const name = typeof workerObj.name === 'string' && workerObj.name.trim() ? workerObj.name : workerObj.id
   const rawMax = params.max_online_workers
   const maxOnlineWorkers = typeof rawMax === 'number' && Number.isFinite(rawMax) && rawMax > 0 ? Math.floor(rawMax) : 1
-  return {
-    currentOnlineWorker: { id: workerObj.id, name },
-    maxOnlineWorkers,
-  }
+  return { currentOnlineWorker: { id: workerObj.id, name }, maxOnlineWorkers }
 }
 
 export function parseResourceBlockers(params?: Record<string, unknown>): ResourceBlocker[] {
@@ -133,12 +131,7 @@ export function parseResourceBlockers(params?: Record<string, unknown>): Resourc
     const item = entry as Record<string, unknown>
     if (typeof item.kind !== 'string' || typeof item.id !== 'string' || typeof item.label !== 'string') return []
     return [
-      {
-        kind: item.kind,
-        id: item.id,
-        label: item.label,
-        detail: typeof item.detail === 'string' ? item.detail : null,
-      },
+      { kind: item.kind, id: item.id, label: item.label, detail: typeof item.detail === 'string' ? item.detail : null },
     ]
   })
 }

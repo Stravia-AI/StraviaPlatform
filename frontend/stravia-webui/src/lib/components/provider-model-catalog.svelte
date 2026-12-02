@@ -504,7 +504,9 @@ onDestroy(() => {
 function modelReferences(modelId: string): Array<{ route: Route; target: Route['targets'][number] }> {
   return routes.flatMap((route) =>
     route.targets
-      .filter((target) => target.backend_kind === 'provider' && target.provider_id === providerId && target.model === modelId)
+      .filter(
+        (target) => target.backend_kind === 'provider' && target.provider_id === providerId && target.model === modelId,
+      )
       .map((target) => ({ route, target })),
   )
 }

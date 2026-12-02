@@ -11,9 +11,7 @@ export interface StatsWindow {
  * 筛选后请求级分类（终结、失败、自动恢复）与模型占比不可得，页面据此显示不可用状态。
  */
 export type StatsFilter =
-  | { provider_ids: readonly string[] }
-  | { api_key_ids: readonly string[] }
-  | { worker_ids: readonly string[] }
+  { provider_ids: readonly string[] } | { api_key_ids: readonly string[] } | { worker_ids: readonly string[] }
 
 export interface PhysicalMetricsTotals {
   image_count?: number

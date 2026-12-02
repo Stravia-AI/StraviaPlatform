@@ -283,13 +283,15 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
     {#if gpu}
       <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
         <span class="truncate text-sm font-medium" title={gpu.primary_name}>
-          {gpu.primary_name}{#if gpu.gpu_count > 1} ×{gpu.gpu_count}{/if}
+          {gpu.primary_name}{#if gpu.gpu_count > 1}
+            ×{gpu.gpu_count}{/if}
         </span>
         <span class="font-technical text-[11px] text-muted-foreground">
           {formatAcceleratorBackend(gpu.backend)}
         </span>
       </div>
-      <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-technical text-xs text-muted-foreground tabular-nums">
+      <div
+        class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-technical text-xs text-muted-foreground tabular-nums">
         <span>{formatBytes(gpu.used_vram_bytes)} / {formatBytes(gpu.total_vram_bytes)}</span>
         {#if telemetry && telemetry.total_slots > 0}
           <span>{m.workers_slots_compact({ used: telemetry.used_slots, total: telemetry.total_slots })}</span>
@@ -298,7 +300,9 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
           <span class="text-foreground">{m.workers_active_tasks_compact({ count: worker.active_task_count })}</span>
         {/if}
         {#if worker.active_download_count > 0}
-          <span class="text-primary">{m.workers_active_downloads_compact({ count: worker.active_download_count })}</span>
+          <span class="text-primary">
+            {m.workers_active_downloads_compact({ count: worker.active_download_count })}
+          </span>
         {/if}
       </div>
     {:else if worker.os || worker.arch || storage || telemetry}
@@ -314,7 +318,8 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
         {/if}
       </div>
       {#if (telemetry && telemetry.total_slots > 0) || worker.active_task_count > 0 || worker.active_download_count > 0}
-        <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-technical text-xs text-muted-foreground tabular-nums">
+        <div
+          class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-technical text-xs text-muted-foreground tabular-nums">
           {#if telemetry && telemetry.total_slots > 0}
             <span>{m.workers_slots_compact({ used: telemetry.used_slots, total: telemetry.total_slots })}</span>
           {/if}
@@ -322,7 +327,9 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
             <span class="text-foreground">{m.workers_active_tasks_compact({ count: worker.active_task_count })}</span>
           {/if}
           {#if worker.active_download_count > 0}
-            <span class="text-primary">{m.workers_active_downloads_compact({ count: worker.active_download_count })}</span>
+            <span class="text-primary">
+              {m.workers_active_downloads_compact({ count: worker.active_download_count })}
+            </span>
           {/if}
         </div>
       {/if}
@@ -413,7 +420,9 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
   {#if worker.installed_model_count === 0}
     <span class="font-technical text-muted-foreground tabular-nums">0</span>
   {:else}
-    <a class="font-technical tabular-nums hover:underline" href={resolve(`workers/${encodeURIComponent(worker.id)}?view=models`)}>
+    <a
+      class="font-technical tabular-nums hover:underline"
+      href={resolve(`workers/${encodeURIComponent(worker.id)}?view=models`)}>
       {worker.installed_model_count}
     </a>
   {/if}
@@ -424,7 +433,9 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
   {#if worker.route_count === 0}
     <span class="font-technical text-muted-foreground tabular-nums">0</span>
   {:else}
-    <a class="font-technical tabular-nums hover:underline" href={resolve(`workers/${encodeURIComponent(worker.id)}?view=routes`)}>
+    <a
+      class="font-technical tabular-nums hover:underline"
+      href={resolve(`workers/${encodeURIComponent(worker.id)}?view=routes`)}>
       {worker.route_count}
     </a>
   {/if}
@@ -598,18 +609,18 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
   onRetry={conflictTarget ? () => executeDelete(conflictTarget!, true) : undefined} />
 
 <style>
-  @media (min-width: 768px) {
-    .workers-page {
-      min-height: 0;
-      height: calc(100svh - 4.75rem);
-      overflow: hidden;
-    }
-
-    .workers-workspace {
-      display: flex;
-      min-height: 0;
-      flex: 1;
-      flex-direction: column;
-    }
+@media (min-width: 768px) {
+  .workers-page {
+    min-height: 0;
+    height: calc(100svh - 4.75rem);
+    overflow: hidden;
   }
+
+  .workers-workspace {
+    display: flex;
+    min-height: 0;
+    flex: 1;
+    flex-direction: column;
+  }
+}
 </style>

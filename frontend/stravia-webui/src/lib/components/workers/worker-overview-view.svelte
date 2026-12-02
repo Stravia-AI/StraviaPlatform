@@ -19,6 +19,7 @@ import type {
   OutboundProxyPolicy,
   WorkerDetailView,
   WorkerEnrollmentTokenStatus,
+  WorkerEnrollmentTokenView,
 } from '#lib/types/worker.js'
 import {
   bytesPerSecToMibInput,
@@ -60,13 +61,7 @@ interface Props {
   rotateSignal?: number
 }
 
-let {
-  worker,
-  onUpdated,
-  componentsSection,
-  issueTokenSignal = 0,
-  rotateSignal = 0,
-}: Props = $props()
+let { worker, onUpdated, componentsSection, issueTokenSignal = 0, rotateSignal = 0 }: Props = $props()
 
 const queryClient = useQueryClient()
 const isRemote = $derived(worker.deployment_mode === 'remote')
@@ -127,11 +122,7 @@ const hardwareMetrics = $derived.by((): MetricItem[] => {
       detail: m.workers_cpu_summary({ model: hw.cpu_model, cores: hw.cpu_cores }),
     })
   } else {
-    items.push({
-      label: m.workers_metric_compute(),
-      value: '—',
-      detail: m.workers_metric_awaiting_handshake(),
-    })
+    items.push({ label: m.workers_metric_compute(), value: '—', detail: m.workers_metric_awaiting_handshake() })
   }
 
   const totalSlots = worker.capability_slots.reduce((sum, s) => sum + s.total_slots, 0)
@@ -156,10 +147,7 @@ const hardwareMetrics = $derived.by((): MetricItem[] => {
       detail: m.workers_metric_disk_total({ total: formatBytes(hw.storage.runtime_root_total_bytes) }),
     })
   } else {
-    items.push({
-      label: m.workers_metric_disk_free(),
-      value: '—',
-    })
+    items.push({ label: m.workers_metric_disk_free(), value: '—' })
   }
 
   const activeTasks = Math.max(worker.active_task_ids.length, tel?.active_tasks ?? 0)
@@ -195,6 +183,8 @@ let issuingToken = $state(false)
 let issuedToken = $state<IssuedEnrollmentTokenView | null>(null)
 let issueError = $state('')
 let revokingTokenId = $state<string>()
+let revokeTokenTarget = $state<WorkerEnrollmentTokenView | null>(null)
+let revokeTokenConfirmOpen = $state(false)
 let lastIssueSignal = untrack(() => issueTokenSignal)
 
 $effect(() => {
@@ -226,9 +216,7 @@ async function handleIssueToken(): Promise<void> {
   issuingToken = true
   issueError = ''
   try {
-    issuedToken = await admin.workers.enrollmentTokens.create(worker.id, {
-      revoke_existing: revokeExistingTokens,
-    })
+    issuedToken = await admin.workers.enrollmentTokens.create(worker.id, { revoke_existing: revokeExistingTokens })
     await queryClient.invalidateQueries({ queryKey: ['worker-enrollment-tokens', worker.id] })
     toast.success(m.workers_enrollment_token_issued())
   } catch (error) {
@@ -238,12 +226,21 @@ async function handleIssueToken(): Promise<void> {
   }
 }
 
-async function handleRevokeToken(tokenId: string): Promise<void> {
+function askRevokeToken(token: WorkerEnrollmentTokenView): void {
   if (revokingTokenId) return
-  revokingTokenId = tokenId
+  revokeTokenTarget = token
+  revokeTokenConfirmOpen = true
+}
+
+async function handleRevokeToken(): Promise<void> {
+  const target = revokeTokenTarget
+  if (!target || revokingTokenId) return
+  revokingTokenId = target.id
   try {
-    await admin.workers.enrollmentTokens.revoke(worker.id, tokenId)
+    await admin.workers.enrollmentTokens.revoke(worker.id, target.id)
     await queryClient.invalidateQueries({ queryKey: ['worker-enrollment-tokens', worker.id] })
+    revokeTokenConfirmOpen = false
+    revokeTokenTarget = null
     toast.success(m.workers_enrollment_token_revoked())
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
@@ -435,11 +432,7 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
         .split(',')
         .map((item) => item.trim())
         .filter(Boolean)
-      proxyOverride = {
-        mode: 'explicit',
-        url: form.proxyUrl.trim(),
-        no_proxy: noProxy,
-      }
+      proxyOverride = { mode: 'explicit', url: form.proxyUrl.trim(), no_proxy: noProxy }
     }
 
     const existingPolicy = worker.node_policy ?? {}
@@ -572,12 +565,7 @@ onDestroy(() => {
     {#if isRemote}
       <SettingsSection id="worker-enrollment-tokens" title={m.workers_enrollment_tokens_section()}>
         {#snippet action()}
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={isRevoked}
-            onclick={openIssueDialog}>
+          <Button type="button" variant="outline" size="sm" disabled={isRevoked} onclick={openIssueDialog}>
             <PlusIcon data-icon="inline-start" />{m.workers_issue_enrollment_token()}
           </Button>
         {/snippet}
@@ -617,7 +605,7 @@ onDestroy(() => {
                     size="sm"
                     class="text-destructive hover:text-destructive"
                     disabled={revokingTokenId === token.id}
-                    onclick={() => void handleRevokeToken(token.id)}>
+                    onclick={() => askRevokeToken(token)}>
                     {#if revokingTokenId === token.id}
                       <Spinner data-icon="inline-start" />
                     {:else}
@@ -653,7 +641,9 @@ onDestroy(() => {
 
       {#if !isOnline || isRevoked}
         <div class="border-b border-border/60 px-4 py-2.5 text-xs text-muted-foreground">
-          {isRevoked ? m.workers_credentials_rotate_disabled_revoked() : m.workers_credentials_rotate_disabled_offline()}
+          {isRevoked
+            ? m.workers_credentials_rotate_disabled_revoked()
+            : m.workers_credentials_rotate_disabled_offline()}
         </div>
       {/if}
 
@@ -664,13 +654,16 @@ onDestroy(() => {
           {@const graceRemaining = cred.status === 'retiring' ? formatGraceRemaining(cred.expires_at, nowMs) : null}
           <SettingRow title={cred.key_id} layout="inline">
             {#snippet note()}
-              <div class="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-technical text-xs text-muted-foreground">
+              <div
+                class="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-technical text-xs text-muted-foreground">
                 <span>{m.workers_credential_created({ time: formatLogTime(cred.created_at) })}</span>
                 {#if cred.last_used_at}
                   <span>{m.workers_credential_last_used({ time: formatLogTime(cred.last_used_at) })}</span>
                 {/if}
                 {#if graceRemaining}
-                  <span class="text-warning">{m.workers_credential_grace_remaining({ remaining: graceRemaining })}</span>
+                  <span class="text-warning tabular-nums">
+                    {m.workers_credential_grace_remaining({ remaining: graceRemaining })}
+                  </span>
                 {/if}
               </div>
             {/snippet}
@@ -785,10 +778,7 @@ onDestroy(() => {
             </InputGroup.Root>
           </SettingRow>
 
-          <SettingRow
-            title={m.workers_policy_keep_warm()}
-            hint={m.workers_policy_keep_warm_hint()}
-            layout="inline">
+          <SettingRow title={m.workers_policy_keep_warm()} hint={m.workers_policy_keep_warm_hint()} layout="inline">
             {#snippet children({ titleId })}
               <Switch id="worker-policy-keep-warm" aria-labelledby={titleId} bind:checked={form.keepWarm} />
             {/snippet}
@@ -913,7 +903,11 @@ onDestroy(() => {
         {/if}
       </div>
       <Dialog.Footer class="flex-row! flex-wrap justify-end gap-2">
-        <Button type="button" variant="outline" disabled={issuingToken} onclick={() => handleIssueDialogOpenChange(false)}>
+        <Button
+          type="button"
+          variant="outline"
+          disabled={issuingToken}
+          onclick={() => handleIssueDialogOpenChange(false)}>
           {m.common_cancel()}
         </Button>
         <Button type="button" disabled={issuingToken} onclick={() => void handleIssueToken()}>
@@ -928,6 +922,35 @@ onDestroy(() => {
     {/if}
   </Dialog.Content>
 </Dialog.Root>
+
+<!-- Revoke Active Enrollment Token Confirmation -->
+<AlertDialog.Root
+  open={revokeTokenConfirmOpen}
+  onOpenChange={(nextOpen: boolean) => {
+    if (!revokingTokenId) {
+      revokeTokenConfirmOpen = nextOpen
+      if (!nextOpen) revokeTokenTarget = null
+    }
+  }}>
+  <AlertDialog.Content>
+    <AlertDialog.Header>
+      <AlertDialog.Title>{m.workers_token_revoke_confirm_title()}</AlertDialog.Title>
+      <AlertDialog.Description>
+        {m.workers_token_revoke_confirm_description({ token: revokeTokenTarget?.id.slice(0, 12) ?? '' })}
+      </AlertDialog.Description>
+    </AlertDialog.Header>
+    <AlertDialog.Footer>
+      <AlertDialog.Cancel disabled={Boolean(revokingTokenId)}>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Action
+        variant="destructive"
+        disabled={Boolean(revokingTokenId) || !revokeTokenTarget}
+        onclick={() => void handleRevokeToken()}>
+        {#if revokingTokenId}<Spinner data-icon="inline-start" />{/if}
+        {m.workers_token_revoke()}
+      </AlertDialog.Action>
+    </AlertDialog.Footer>
+  </AlertDialog.Content>
+</AlertDialog.Root>
 
 <!-- 5-Minute Dual-Key Credential Rotation Confirmation -->
 <AlertDialog.Root

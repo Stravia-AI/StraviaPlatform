@@ -196,7 +196,11 @@ export function observationEventSummary(event: ObservationEvent): EventSummary {
         for (const [key, label] of usageFields) {
           if (count(usage[key])) add(label(), formatNumber(usage[key]))
         }
-        const imageCount = count(usage.image_count) ? usage.image_count : count(payload.image_count) ? payload.image_count : null
+        const imageCount = count(usage.image_count)
+          ? usage.image_count
+          : count(payload.image_count)
+            ? payload.image_count
+            : null
         const inputChars = count(usage.input_characters)
           ? usage.input_characters
           : count(payload.input_characters)

@@ -46,7 +46,9 @@ const totalBlockedImages = $derived(Math.max(0, blockedExternalImages) + parsed.
   {/each}
 {/snippet}
 
-<div class={['safe-markdown flex min-w-0 flex-col gap-3 text-[13px] leading-relaxed text-foreground', className]} data-slot="safe-markdown">
+<div
+  class={['safe-markdown flex min-w-0 flex-col gap-3 text-[13px] leading-relaxed text-foreground', className]}
+  data-slot="safe-markdown">
   {#if totalBlockedImages > 0}
     <div class="flex items-center gap-2">
       <Badge variant="secondary" class="gap-1.5 text-[11px] font-normal text-muted-foreground">
@@ -109,7 +111,8 @@ const totalBlockedImages = $derived(Math.max(0, blockedExternalImages) + parsed.
               {block.language}
             </div>
           {/if}
-          <pre class="overflow-x-auto p-3 font-technical text-xs leading-5 text-foreground"><code>{block.code}</code></pre>
+          <pre class="overflow-x-auto p-3 font-technical text-xs leading-5 text-foreground"><code
+              >{block.code}</code></pre>
         </div>
       {:else if block.type === 'hr'}
         <hr class="my-1 border-border" />
