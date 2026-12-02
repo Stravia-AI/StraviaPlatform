@@ -1519,3 +1519,126 @@ async fn write_stage_rejects_unprojected_post_text_thinking() {
         Err(PersistError::NotStaged)
     ));
 }
+
+#[tokio::test]
+async fn responses_thinking_marker_roundtrip_persists_append_instead_of_replace() {
+    let pool = crate::test_support::migrated_sqlite_pool()
+        .await
+        .expect("SQLite database");
+    let sql_store = Arc::new(crate::turn_chain::SqlTurnChainStore::sqlite(
+        pool.clone(),
+        crate::history_retention::HistoryRetention::for_tests(),
+    ));
+    let marker_store: Arc<dyn crate::history_marker::HistoryMarkerStore> =
+        Arc::new(crate::history_marker::SqlHistoryMarkerStore::sqlite(pool));
+    let chain = GenerationChain::from_sql_turn_chain(
+        Arc::clone(&sql_store),
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::history_retention::HistoryRetention::for_tests(),
+    )
+    .with_history_markers(Arc::clone(&marker_store));
+    let owner = principal("responses-thinking-roundtrip-owner");
+    let source = GenerationSource::Target(crate::history_marker::ThinkingSource {
+        namespace: "antigravity:gemini-4-neon".into(),
+        protocol: Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.into()),
+        actual_model: "gemini-4-neon".into(),
+        target_id: "antigravity:gemini-4-neon".into(),
+        authority: Some("antigravity:gemini-4-neon".into()),
+        issued: Vec::new(),
+    });
+
+    let mut history = vec![user_message("turn 0")];
+    let mut last_id = String::new();
+    for turn in 0..4 {
+        let mut write = chain
+            .begin(owner.clone(), responses_request(history.clone()))
+            .await
+            .expect("begin turn");
+        if turn > 0 {
+            assert_eq!(write.parent_id(), Some(last_id.as_str()));
+        }
+        let mut exec_req = write.request().clone();
+        if crate::history_marker::request_needs_marker_resolution(&exec_req) {
+            crate::history_marker::resolve_request_markers(
+                marker_store.as_ref(),
+                &owner,
+                &mut exec_req,
+            )
+            .await
+            .expect("resolve thinking markers");
+        }
+        let client_view =
+            crate::history_marker::client_shaped_request(Arc::new(exec_req), write.request());
+        write.observe_effective(client_view);
+
+        let marker = marker_store
+            .create_thinking(
+                &owner,
+                crate::history_marker::ThinkingMarkerInput {
+                    source: source.thinking_source(),
+                    block: ContentBlock::Thinking {
+                        thinking: format!("protected reasoning {turn}"),
+                        signature: Some(format!("sig-{turn}")),
+                    },
+                    activity: "Preserving reasoning".into(),
+                },
+            )
+            .await
+            .expect("create thinking marker");
+        marker_store
+            .publish(&owner, std::slice::from_ref(&marker.reference))
+            .await
+            .expect("publish thinking marker");
+
+        let id = write.id().to_owned();
+        let mut reasoning = AiItem::reasoning(
+            Vec::new(),
+            vec![crate::history_marker::render_preview_projection_span(
+                &marker.reference,
+                0,
+                &format!("protected reasoning {turn}"),
+            )],
+            Some(crate::history_marker::render_history_marker_token(
+                &marker.reference,
+            )),
+        );
+        reasoning.set_graph_metadata(
+            Some(format!("rs_{id}_0")),
+            Some(AiItemStatus::Completed),
+            AiItemProvenance::Provider,
+            AiItemAudience::Client,
+        );
+        let mut answer = AiItem::output_text(format!("answer {turn}"));
+        answer.set_graph_metadata(
+            Some(format!("msg_{id}_1")),
+            Some(AiItemStatus::Completed),
+            AiItemProvenance::Provider,
+            AiItemAudience::Client,
+        );
+        let mut response = AiResponse::new(format!("up-{turn}"), "gemini-4-neon");
+        response.items = vec![reasoning, answer];
+        assert!(write.stage(&mut response, &source, None));
+        write.persist().await.expect("persist turn");
+
+        history.extend(response.items.clone());
+        history.push(user_message(&format!("turn {}", turn + 1)));
+        last_id = id;
+    }
+
+    let nodes = sql_store
+        .materialize(&owner, TurnNodeKind::Response, &TurnNodeId::new(&last_id))
+        .await
+        .expect("materialize chain");
+    assert_eq!(nodes.len(), 4);
+    for child in nodes.into_iter().skip(1) {
+        let (_, persisted) = super::materialize::decode_response_node(child).expect("decode node");
+        assert!(
+            matches!(
+                persisted.effective_history_mutation,
+                Some(EffectiveHistoryMutation::Append { .. })
+            ),
+            "cross-protocol Responses thinking marker must persist Append delta, not full Replace"
+        );
+    }
+}

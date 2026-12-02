@@ -55,7 +55,7 @@ fn client_output_fallback(response: &FrozenResponse) -> Vec<FrozenItem> {
 }
 
 // Owned and borrowed folds select the same persisted client input and output.
-fn client_history_parts<'a>(
+pub(super) fn client_history_parts<'a>(
     persisted: &mut Cow<'a, PersistedResponseNode<'static>>,
 ) -> (bool, Cow<'a, [FrozenItem]>, Cow<'a, [FrozenItem]>) {
     let (mutation, fallback, output) = match persisted {
@@ -360,6 +360,7 @@ fn materialize_generation_replay<'a>(
     let mut processed_input_items = 0;
     let mut client_items = Vec::new();
     let mut media_turn_messages = Vec::new();
+    let mut node_client_lens: Vec<(String, usize)> = Vec::new();
     let mut last = None;
     for node in nodes {
         let (id, mut persisted) = node?;
@@ -398,6 +399,7 @@ fn materialize_generation_replay<'a>(
             }
         }
         fold_client_history_view(&mut client_items, &mut persisted);
+        node_client_lens.push((id.to_string(), client_items.len()));
         let output_start = effective_items.len();
         // 预热只保存输入；首次真实生成仍须执行这些输入的 Request Hook。
         if persisted.effective_state.target_namespace == RESPONSES_WARMUP_NAMESPACE {
@@ -428,6 +430,13 @@ fn materialize_generation_replay<'a>(
     }
     let root_id = root_id.ok_or_else(|| "generation chain was empty".to_string())?;
     let last = last.expect("a nonempty chain has a final node");
+    let head_client_len = client_items.len();
+    let ancestor_count = node_client_lens.len().saturating_sub(1);
+    let shorter_ancestor_ids = node_client_lens
+        .into_iter()
+        .take(ancestor_count)
+        .filter_map(|(id, len)| (len < head_client_len).then_some(id))
+        .collect();
     // 客户端投影可能已将 developer 提取为指令，但执行历史仍保留该消息。
     // 执行指令缺省不代表缺失；回退到客户端指令会把同一提示恢复两次。
     let (
@@ -471,6 +480,417 @@ fn materialize_generation_replay<'a>(
         processed_input_items,
         client_items,
         client_item_units,
+        shorter_ancestor_ids,
+        effective_request,
+        effective_system,
+        upstream_response_id,
+        effective_state,
+        media_turn_messages,
+        client_history,
+        payload_version: RESPONSE_PAYLOAD_VERSION,
+        expires_at,
+        retention_days,
+    })
+}
+
+fn replay_prune_boundaries(descriptors: &[&serde_json::Value]) -> (usize, usize) {
+    let has_trusted_media = descriptors.iter().any(|data| {
+        data.get("trusted_media_turn_ids")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    });
+    let eff_keep_from = if has_trusted_media {
+        0
+    } else {
+        descriptors
+            .iter()
+            .rposition(|data| {
+                data.pointer("/effective_history_mutation/type")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("replace")
+            })
+            .unwrap_or(0)
+    };
+    let client_keep_from = descriptors
+        .iter()
+        .rposition(|data| {
+            data.pointer("/client_history_mutation/type")
+                .and_then(serde_json::Value::as_str)
+                == Some("replace")
+        })
+        .unwrap_or(0);
+    (eff_keep_from, client_keep_from)
+}
+
+#[derive(Clone, Copy)]
+struct ReplayNodeSlotMask {
+    keep_eff_mutation: bool,
+    keep_eff_output: bool,
+    keep_client_mutation: bool,
+    keep_client_output: bool,
+    keep_client_delta_messages: bool,
+    keep_head_config: bool,
+}
+
+/// 完整物化的链级槽位裁剪计划：
+/// - 跳过最后一次 `effective_history_mutation = replace` 之前所有会被清空的 `effective_*` 正文槽
+///   （若链中存在 `trusted_media_turn_ids` 则保守不裁剪，保证媒体消息偏移精确）；
+/// - 跳过最后一次 `client_history_mutation = replace` 之前所有会被清空的 `client_*` 正文槽；
+/// - 跳过所有非头节点的 `effective_request` / `effective_system`，以及全链从未被物化读取的
+///   `client_delta/tools|instructions|system`。
+pub(super) fn generation_replay_slot_plan(
+    descriptors: &[&serde_json::Value],
+) -> Box<dyn Fn(usize, &crate::content_store::Slot) -> bool> {
+    let (eff_keep_from, client_keep_from) = replay_prune_boundaries(descriptors);
+    let last_idx = descriptors.len().saturating_sub(1);
+    let masks: Vec<ReplayNodeSlotMask> = descriptors
+        .iter()
+        .enumerate()
+        .map(|(index, data)| {
+            let keep_eff = index >= eff_keep_from;
+            let keep_client = index >= client_keep_from;
+            let has_eff_mutation = data
+                .get("effective_history_mutation")
+                .is_some_and(|value| !value.is_null());
+            let has_client_mutation = data
+                .get("client_history_mutation")
+                .is_some_and(|value| !value.is_null());
+            let has_client_output = data
+                .get("client_output")
+                .is_some_and(|value| !value.is_null());
+            ReplayNodeSlotMask {
+                keep_eff_mutation: keep_eff && has_eff_mutation,
+                keep_eff_output: keep_eff || (keep_client && !has_client_output),
+                keep_client_mutation: keep_client && has_client_mutation,
+                keep_client_output: keep_client && has_client_output,
+                keep_client_delta_messages: (keep_eff && !has_eff_mutation)
+                    || (keep_client && !has_client_mutation),
+                keep_head_config: index == last_idx,
+            }
+        })
+        .collect();
+    Box::new(move |index, slot| {
+        let Some(mask) = masks.get(index) else {
+            return true;
+        };
+        let path = slot.pointer.as_str();
+        if mask.keep_eff_mutation
+            && (path == "/effective_history_mutation"
+                || path.starts_with("/effective_history_mutation/"))
+        {
+            return true;
+        }
+        if mask.keep_eff_output
+            && (path == "/effective_output" || path.starts_with("/effective_output/"))
+        {
+            return true;
+        }
+        if mask.keep_client_mutation
+            && (path == "/client_history_mutation" || path.starts_with("/client_history_mutation/"))
+        {
+            return true;
+        }
+        if mask.keep_client_output
+            && (path == "/client_output" || path.starts_with("/client_output/"))
+        {
+            return true;
+        }
+        if mask.keep_client_delta_messages
+            && (path == "/client_delta/messages" || path.starts_with("/client_delta/messages/"))
+        {
+            return true;
+        }
+        if mask.keep_head_config
+            && (path == "/effective_request"
+                || path.starts_with("/effective_request/")
+                || path == "/effective_system"
+                || path.starts_with("/effective_system/"))
+        {
+            return true;
+        }
+        false
+    })
+}
+
+fn take_delta_messages(delta: Option<serde_json::Value>) -> Result<Vec<FrozenItem>, String> {
+    let messages = delta
+        .and_then(|mut value| value.get_mut("messages").map(serde_json::Value::take))
+        .ok_or_else(|| "invalid generation payload".to_string())?;
+    serde_json::from_value::<Vec<FrozenItem>>(messages)
+        .map_err(|_| "invalid generation payload".to_string())
+}
+
+fn take_non_null(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<serde_json::Value> {
+    obj.remove(key).filter(|value| !value.is_null())
+}
+
+/// 对经 `generation_replay_slot_plan` 裁剪恢复的祖先链执行等价物化：
+/// 直接从 `Value::Object` 零拷贝移出最后一次 `Replace` 之后实际参与状态折叠的字段，
+/// 避免反序列化或重建已被覆盖的祖先大载荷。
+pub(super) fn materialize_replay_nodes(
+    nodes: Vec<stravia_runtime_contract::turn_chain::TurnNode>,
+    expires_at: std::time::Instant,
+    retention_days: u32,
+) -> Result<MaterializedGeneration, String> {
+    if nodes.is_empty() {
+        return Err("generation chain was empty".to_string());
+    }
+    let payload_refs: Vec<&serde_json::Value> = nodes.iter().map(|node| &node.payload).collect();
+    let (eff_keep_from, client_keep_from) = replay_prune_boundaries(&payload_refs);
+    let last_idx = nodes.len() - 1;
+
+    let mut root_id: Option<String> = None;
+    let mut compaction_record_ids = Vec::new();
+    let mut effective_items = Vec::new();
+    let mut processed_input_items = 0;
+    let mut client_items = Vec::new();
+    let mut media_turn_messages = Vec::new();
+    let mut node_client_lens: Vec<(String, usize)> = Vec::new();
+    let mut last_head: Option<(
+        Option<ClientHistoryState>,
+        Option<EffectiveRequestConfig>,
+        Option<String>,
+        Option<String>,
+        GenerationChainState,
+    )> = None;
+
+    for (index, node) in nodes.into_iter().enumerate() {
+        if node.payload_version != RESPONSE_PAYLOAD_VERSION {
+            return Err("unsupported generation payload version".into());
+        }
+        let id = node.id;
+        if root_id.is_none() {
+            root_id = Some(id.to_string());
+        }
+        let serde_json::Value::Object(mut obj) = node.payload else {
+            return Err("invalid generation payload".to_string());
+        };
+
+        if let Some(records) = take_non_null(&mut obj, "compaction_record_ids") {
+            let mut records = serde_json::from_value::<Vec<String>>(records)
+                .map_err(|_| "invalid generation payload".to_string())?;
+            compaction_record_ids.append(&mut records);
+        }
+
+        let keep_eff = index >= eff_keep_from;
+        let keep_client = index >= client_keep_from;
+
+        let mut eff_mutation_raw = if keep_eff {
+            take_non_null(&mut obj, "effective_history_mutation")
+        } else {
+            None
+        };
+        let mut client_mutation_raw = if keep_client {
+            take_non_null(&mut obj, "client_history_mutation")
+        } else {
+            None
+        };
+        let mut client_output_raw = if keep_client {
+            take_non_null(&mut obj, "client_output")
+        } else {
+            None
+        };
+
+        let mut delta_messages_cache: Option<Vec<FrozenItem>> = None;
+        let need_eff_delta = keep_eff && eff_mutation_raw.is_none();
+        let need_client_delta = keep_client && client_mutation_raw.is_none();
+        if need_eff_delta || need_client_delta {
+            delta_messages_cache = Some(take_delta_messages(take_non_null(
+                &mut obj,
+                "client_delta",
+            ))?);
+        }
+
+        let mut effective_output_cache: Option<FrozenResponse> = None;
+        let need_client_output_fallback = keep_client && client_output_raw.is_none();
+        if keep_eff || need_client_output_fallback {
+            let raw = take_non_null(&mut obj, "effective_output")
+                .ok_or_else(|| "invalid generation payload".to_string())?;
+            effective_output_cache = Some(
+                serde_json::from_value::<FrozenResponse>(raw)
+                    .map_err(|_| "invalid generation payload".to_string())?,
+            );
+        }
+
+        let effective_state_raw = obj
+            .remove("effective_state")
+            .ok_or_else(|| "invalid generation payload".to_string())?;
+        let effective_state = if keep_eff || index == last_idx {
+            Some(
+                serde_json::from_value::<GenerationChainState>(effective_state_raw)
+                    .map_err(|_| "invalid generation payload".to_string())?,
+            )
+        } else {
+            None
+        };
+
+        if keep_eff {
+            let (replace, input) = match eff_mutation_raw.take() {
+                Some(raw) => {
+                    let mutation = serde_json::from_value::<EffectiveHistoryMutation<'static>>(raw)
+                        .map_err(|_| "invalid generation payload".to_string())?;
+                    owned_mutation(Some(mutation)).expect("some mutation")
+                }
+                None => {
+                    let messages = if need_client_delta {
+                        Cow::Borrowed(delta_messages_cache.as_deref().expect("cached delta"))
+                    } else {
+                        Cow::Owned(delta_messages_cache.take().expect("cached delta"))
+                    };
+                    (false, messages)
+                }
+            };
+            apply_history_input(&mut effective_items, replace, input);
+            if let Some(raw_media) = take_non_null(&mut obj, "trusted_media_turn_ids") {
+                let media_ids = serde_json::from_value::<Vec<String>>(raw_media)
+                    .map_err(|_| "invalid generation payload".to_string())?;
+                if !media_ids.is_empty() {
+                    media_turn_messages.push((effective_items.len(), media_ids));
+                }
+            }
+            let output_start = effective_items.len();
+            if effective_state
+                .as_ref()
+                .expect("effective state")
+                .target_namespace
+                == RESPONSES_WARMUP_NAMESPACE
+            {
+                if replace {
+                    processed_input_items = 0;
+                }
+            } else {
+                processed_input_items = output_start;
+            }
+            if need_client_output_fallback {
+                let output = effective_output_cache.as_ref().expect("effective output");
+                effective_items.extend(output.items().iter().cloned());
+                crate::model_turn::support::restore_response_history(
+                    &mut effective_items,
+                    output_start,
+                    &id.to_string(),
+                    output.vendor().ingress.get(
+                        stravia_runtime_contract::protocol::ir::vendor_ext::CHAT_REASONING_FIELD_META,
+                    ),
+                );
+            } else {
+                let mut output = effective_output_cache.take().expect("effective output");
+                let reasoning_field = output
+                    .vendor()
+                    .ingress
+                    .get(
+                        stravia_runtime_contract::protocol::ir::vendor_ext::CHAT_REASONING_FIELD_META,
+                    )
+                    .cloned();
+                effective_items.extend(output.take_items());
+                crate::model_turn::support::restore_response_history(
+                    &mut effective_items,
+                    output_start,
+                    &id.to_string(),
+                    reasoning_field.as_ref(),
+                );
+            }
+        }
+
+        if keep_client {
+            let (replace, input) = match client_mutation_raw.take() {
+                Some(raw) => {
+                    let mutation = serde_json::from_value::<EffectiveHistoryMutation<'static>>(raw)
+                        .map_err(|_| "invalid generation payload".to_string())?;
+                    owned_mutation(Some(mutation)).expect("some mutation")
+                }
+                None => (
+                    false,
+                    Cow::Owned(delta_messages_cache.take().expect("cached delta")),
+                ),
+            };
+            let output = match client_output_raw.take() {
+                Some(raw) => serde_json::from_value::<Vec<FrozenItem>>(raw)
+                    .map_err(|_| "invalid generation payload".to_string())?,
+                None => {
+                    let effective = effective_output_cache.as_ref().expect("effective output");
+                    client_output_fallback(effective)
+                }
+            };
+            apply_history_input(&mut client_items, replace, input);
+            apply_history_input(&mut client_items, false, Cow::Owned(output));
+            node_client_lens.push((id.to_string(), client_items.len()));
+        }
+
+        if index == last_idx {
+            let client_history = match take_non_null(&mut obj, "client_history") {
+                Some(raw) => Some(
+                    serde_json::from_value::<ClientHistoryState>(raw)
+                        .map_err(|_| "invalid generation payload".to_string())?,
+                ),
+                None => None,
+            };
+            let effective_request = match take_non_null(&mut obj, "effective_request") {
+                Some(raw) => Some(
+                    serde_json::from_value::<EffectiveRequestConfig>(raw)
+                        .map_err(|_| "invalid generation payload".to_string())?,
+                ),
+                None => None,
+            };
+            let effective_system = match take_non_null(&mut obj, "effective_system") {
+                Some(raw) => Some(
+                    serde_json::from_value::<String>(raw)
+                        .map_err(|_| "invalid generation payload".to_string())?,
+                ),
+                None => None,
+            };
+            let upstream_response_id = match take_non_null(&mut obj, "upstream_response_id") {
+                Some(raw) => Some(
+                    serde_json::from_value::<String>(raw)
+                        .map_err(|_| "invalid generation payload".to_string())?,
+                ),
+                None => None,
+            };
+            last_head = Some((
+                client_history,
+                effective_request,
+                effective_system,
+                upstream_response_id,
+                effective_state.expect("head effective state"),
+            ));
+        }
+    }
+
+    let root_id = root_id.ok_or_else(|| "generation chain was empty".to_string())?;
+    let (
+        mut client_history,
+        effective_request,
+        effective_system,
+        upstream_response_id,
+        effective_state,
+    ) = last_head.expect("a nonempty chain has a final node");
+    let head_client_len = client_items.len();
+    let ancestor_count = node_client_lens.len().saturating_sub(1);
+    let shorter_ancestor_ids = node_client_lens
+        .into_iter()
+        .take(ancestor_count)
+        .filter_map(|(id, len)| (len < head_client_len).then_some(id))
+        .collect();
+    compaction_record_ids.sort();
+    compaction_record_ids.dedup();
+    let mut client_item_units = 0usize;
+    if let Some(history) = client_history.as_mut() {
+        let (context, units) = history_context_hash_with_count(&client_items);
+        client_item_units = units;
+        history.context_fingerprint =
+            stravia_runtime_contract::protocol::ir::canonical::hash_hex(&context);
+        history.context_messages = client_items.len();
+    }
+    Ok(MaterializedGeneration {
+        root_id,
+        compaction_record_ids,
+        effective_items,
+        processed_input_items,
+        client_items,
+        client_item_units,
+        shorter_ancestor_ids,
         effective_request,
         effective_system,
         upstream_response_id,
@@ -1226,6 +1646,75 @@ pub(super) fn request_parameters_retained_bytes(parameters: &RequestParameters) 
         .saturating_add(option_string_bytes(parent_turn_id))
         .saturating_add(option_string_bytes(root_turn_id))
         .saturating_add(std::mem::size_of_val(parameters.resets.as_slice()))
+}
+
+pub(super) struct DecodedClientNode {
+    pub(super) id: TurnNodeId,
+    pub(super) replace: bool,
+    pub(super) input: Vec<FrozenItem>,
+    pub(super) output: Vec<FrozenItem>,
+}
+
+pub(super) fn decode_client_node(
+    node: stravia_runtime_contract::turn_chain::TurnNode,
+) -> Result<DecodedClientNode, String> {
+    if node.payload_version != RESPONSE_PAYLOAD_VERSION {
+        return Err("unsupported generation payload version".into());
+    }
+    let id = node.id;
+    let mut persisted = serde_json::from_value::<PrefixRebuildPayload>(node.payload)
+        .map_err(|_| "invalid generation payload".to_string())?;
+    let (replace, input) = match owned_mutation(persisted.client_history_mutation.take()) {
+        Some(mutation) => mutation,
+        None => {
+            let messages = persisted
+                .client_delta
+                .and_then(|mut delta| delta.get_mut("messages").map(serde_json::Value::take))
+                .ok_or_else(|| "invalid generation payload".to_string())?;
+            let messages = serde_json::from_value::<Vec<FrozenItem>>(messages)
+                .map_err(|_| "invalid generation payload".to_string())?;
+            (false, Cow::Owned(messages))
+        }
+    };
+    let output = match persisted.client_output.take() {
+        Some(items) => items,
+        None => {
+            let effective = persisted
+                .effective_output
+                .ok_or_else(|| "invalid generation payload".to_string())?;
+            let effective = serde_json::from_value::<FrozenResponse>(effective)
+                .map_err(|_| "invalid generation payload".to_string())?;
+            client_output_fallback(&effective)
+        }
+    };
+    Ok(DecodedClientNode {
+        id,
+        replace,
+        input: input.into_owned(),
+        output,
+    })
+}
+
+pub(super) fn client_node_retained_bytes(node: &DecodedClientNode) -> usize {
+    shared_window_bytes(&[&node.input, &node.output])
+        .saturating_add(node.id.as_str().len())
+        .saturating_add(64)
+}
+
+pub(super) fn visit_client_items_from_client_nodes(
+    nodes: &[Arc<DecodedClientNode>],
+    mut visit: impl FnMut(&str, &[Cow<'_, AiItem>], usize),
+) {
+    let mut client_items = Vec::new();
+    for node in nodes {
+        if node.replace {
+            client_items.clear();
+        }
+        client_items.extend(node.input.iter().map(|item| Cow::Borrowed(item.as_ref())));
+        let input_end = client_items.len();
+        client_items.extend(node.output.iter().map(|item| Cow::Borrowed(item.as_ref())));
+        visit(node.id.as_str(), &client_items, input_end);
+    }
 }
 
 pub(super) fn visit_client_items_from_nodes(

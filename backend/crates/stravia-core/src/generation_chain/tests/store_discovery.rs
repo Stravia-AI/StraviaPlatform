@@ -2905,6 +2905,7 @@ async fn materialization_cache_does_not_outlive_the_retention_window() {
         media_turn_messages: materialized.media_turn_messages.clone(),
         client_history: materialized.client_history.clone(),
         client_item_units: materialized.client_item_units,
+        shorter_ancestor_ids: materialized.shorter_ancestor_ids.clone(),
         payload_version: materialized.payload_version,
         expires_at: std::time::Instant::now(),
         retention_days: materialized.retention_days,
@@ -5416,4 +5417,497 @@ async fn ancestor_client_item_visitor_rejects_invalid_tail_before_yielding_root(
             .is_err()
     );
     assert!(visited.is_empty());
+}
+
+#[tokio::test]
+async fn compaction_source_evaluates_linear_ancestry_once_including_edited_tail() {
+    let sql_store = Arc::new(crate::turn_chain::test_store().await);
+    let seed_chain = GenerationChain::from_sql_turn_chain(
+        Arc::clone(&sql_store),
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let owner = principal("compaction-single-pass-owner");
+
+    let mut history = vec![user_message("q0")];
+    let mut ids: Vec<String> = Vec::new();
+    for turn in 0..5 {
+        let mut write = seed_chain
+            .begin(owner.clone(), responses_request(history.clone()))
+            .await
+            .expect("begin turn");
+        if turn > 0 {
+            assert_eq!(write.parent_id(), Some(ids[turn - 1].as_str()));
+        }
+        let id = write.id().to_owned();
+        let mut answer = AiItem::output_text(format!("a{turn}"));
+        answer.set_graph_metadata(
+            Some(format!("msg_{id}_0")),
+            Some(AiItemStatus::Completed),
+            AiItemProvenance::Provider,
+            AiItemAudience::Client,
+        );
+        let mut response = AiResponse::new(format!("up-{turn}"), "model");
+        response.items = vec![answer];
+        assert!(write.stage(&mut response, &generation_source(), None));
+        write.persist().await.expect("persist turn");
+        history.extend(response.items.clone());
+        history.push(user_message(&format!("q{}", turn + 1)));
+        ids.push(id);
+    }
+
+    let backend = Arc::new(CountingParentTurnChainStore {
+        inner: (*sql_store).clone(),
+        materializations: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    // 1. Complete prefix: cold chain must read ancestry only once (not once per turn).
+    let cold = GenerationChain::from_turn_chain(
+        Arc::clone(&backend) as Arc<dyn TurnChainStore>,
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let before = backend.reads();
+    let matched = cold
+        .compaction_source(&owner, &responses_request(history.clone()), None)
+        .await
+        .expect("compaction source");
+    assert_eq!(matched.as_deref(), Some(ids[4].as_str()));
+    assert_eq!(
+        backend.reads() - before,
+        1,
+        "linear ancestry must be materialized once, not O(K) times"
+    );
+
+    // 2. Edited turn 3 output: head fails match, yet turn 2 matches in the SAME single read.
+    let mut edited_history = history.clone();
+    // Items: [q0, a0, q1, a1, q2, a2, q3, a3, q4, a4, q5] -> index 7 is a3
+    edited_history[7] = AiItem::output_text("edited a3");
+    let cold_edited = GenerationChain::from_turn_chain(
+        Arc::clone(&backend) as Arc<dyn TurnChainStore>,
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let before_edited = backend.reads();
+    let matched_edited = cold_edited
+        .compaction_source(&owner, &responses_request(edited_history), None)
+        .await
+        .expect("compaction source with edited tail");
+    assert_eq!(matched_edited.as_deref(), Some(ids[2].as_str()));
+    assert_eq!(
+        backend.reads() - before_edited,
+        1,
+        "edited tail must still resolve matching ancestor in one chain read"
+    );
+}
+
+#[tokio::test]
+async fn sql_compaction_source_and_client_visitor_skip_effective_history_slots() {
+    let sql_store = Arc::new(crate::turn_chain::test_store().await);
+    let chain = GenerationChain::from_sql_turn_chain(
+        Arc::clone(&sql_store),
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let owner = principal("sql-slot-filter-owner");
+
+    let mut history = vec![user_message("root")];
+    let mut ids = Vec::new();
+    for turn in 0..4 {
+        let mut write = chain
+            .begin(owner.clone(), responses_request(history.clone()))
+            .await
+            .expect("begin");
+        if turn > 0 {
+            let mut mutated = write.request().clone();
+            mutated.items[0] = user_message(&format!("forced-replace-effective-{turn}"));
+            write.observe_effective(Arc::new(mutated));
+        }
+        let id = write.id().to_owned();
+        let mut answer = AiItem::output_text(format!("reply-{turn}"));
+        answer.set_graph_metadata(
+            Some(format!("msg_{id}_0")),
+            Some(AiItemStatus::Completed),
+            AiItemProvenance::Provider,
+            AiItemAudience::Client,
+        );
+        let mut response = AiResponse::new(format!("up-{turn}"), "model");
+        response.items = vec![answer];
+        assert!(write.stage(&mut response, &generation_source(), None));
+        write.persist().await.expect("persist");
+        history.extend(response.items.clone());
+        history.push(user_message(&format!("next-{turn}")));
+        ids.push(id);
+    }
+
+    let cold = GenerationChain::from_sql_turn_chain(
+        Arc::clone(&sql_store),
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let source = cold
+        .compaction_source(&owner, &responses_request(history), None)
+        .await
+        .expect("sql compaction source");
+    assert_eq!(source.as_deref(), Some(ids[3].as_str()));
+
+    let mut visited = Vec::new();
+    let available = cold
+        .visit_ancestor_client_items(&owner, &ids[3], &mut None, |node, items, _| {
+            visited.push((node.to_owned(), items.len()));
+        })
+        .await
+        .expect("sql visit client items");
+    assert!(available);
+    assert_eq!(
+        visited,
+        vec![
+            (ids[0].clone(), 2),
+            (ids[1].clone(), 4),
+            (ids[2].clone(), 6),
+            (ids[3].clone(), 8),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn pruned_sql_materialization_matches_full_replay_and_skips_obsolete_replace_slots() {
+    let sql_store = Arc::new(crate::turn_chain::test_store().await);
+    let writer = GenerationChain::from_sql_turn_chain(
+        Arc::clone(&sql_store),
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let owner = principal("pruned-replay-owner");
+
+    let mut history = vec![user_message("root-prompt")];
+    let mut ids = Vec::new();
+    for turn in 0..5 {
+        let mut req = responses_request(history.clone());
+        req.instructions = Some("sys-constant".into());
+        let mut write = writer.begin(owner.clone(), req).await.expect("begin");
+        if turn > 0 {
+            let mut mutated = write.request().clone();
+            mutated.items[0] = user_message(&format!(
+                "forced-replace-effective-{turn}-{}",
+                "X".repeat(256)
+            ));
+            write.observe_effective(Arc::new(mutated));
+        }
+        let id = write.id().to_owned();
+        let mut answer = AiItem::output_text(format!("reply-{turn}"));
+        answer.set_graph_metadata(
+            Some(format!("msg_{id}_0")),
+            Some(AiItemStatus::Completed),
+            AiItemProvenance::Provider,
+            AiItemAudience::Client,
+        );
+        let mut response = AiResponse::new(format!("up-{turn}"), "model");
+        response.items = vec![answer];
+        assert!(write.stage(&mut response, &generation_source(), None));
+        write.persist().await.expect("persist");
+        history.extend(response.items.clone());
+        history.push(user_message(&format!("follow-{turn}")));
+        ids.push(id);
+    }
+
+    let head = TurnNodeId::new(&ids[4]);
+    // 直接核验链级过滤确实跳过了最后一次 Replace (turn 4) 之前祖先的 effective_history_mutation 槽位。
+    let pruned_raw = sql_store
+        .materialize_with_expiry_chain_filtered(
+            &owner,
+            TurnNodeKind::Response,
+            &head,
+            generation_replay_slot_plan,
+        )
+        .await
+        .expect("pruned raw chain");
+    assert_eq!(pruned_raw.nodes.len(), 5);
+    for ancestor in &pruned_raw.nodes[1..4] {
+        let items = ancestor
+            .payload
+            .pointer("/effective_history_mutation/items")
+            .and_then(serde_json::Value::as_array)
+            .expect("replace items skeleton");
+        assert!(
+            items.iter().all(serde_json::Value::is_null),
+            "obsolete pre-replace effective_history_mutation slots must remain unmaterialized nulls"
+        );
+    }
+    let head_items = pruned_raw.nodes[4]
+        .payload
+        .pointer("/effective_history_mutation/items")
+        .and_then(serde_json::Value::as_array)
+        .expect("head replace items");
+    assert!(
+        head_items.iter().all(|value| !value.is_null()),
+        "last replace node effective_history_mutation must be fully restored"
+    );
+
+    // 核验裁剪物化与全量未裁剪物化结果逐字段等价。
+    let pruned_chain = GenerationChain::from_sql_turn_chain(
+        Arc::clone(&sql_store),
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let full_chain = GenerationChain::from_turn_chain(
+        Arc::clone(&sql_store) as Arc<dyn TurnChainStore>,
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let pruned = pruned_chain
+        .store
+        .materialize_generation(&owner, &head)
+        .await
+        .expect("pruned materialize");
+    let full = full_chain
+        .store
+        .materialize_generation(&owner, &head)
+        .await
+        .expect("full materialize");
+
+    assert_eq!(pruned.root_id, full.root_id);
+    assert_eq!(pruned.processed_input_items, full.processed_input_items);
+    assert_eq!(pruned.effective_items.len(), full.effective_items.len());
+    assert!(
+        stravia_runtime_contract::protocol::ir::canonical::history_item_refs_equal(
+            pruned.effective_items.iter().map(AsRef::as_ref),
+            full.effective_items.iter().map(AsRef::as_ref),
+        )
+    );
+    assert_eq!(pruned.client_items.len(), full.client_items.len());
+    assert!(
+        stravia_runtime_contract::protocol::ir::canonical::history_item_refs_equal(
+            pruned.client_items.iter().map(AsRef::as_ref),
+            full.client_items.iter().map(AsRef::as_ref),
+        )
+    );
+    assert_eq!(pruned.client_item_units, full.client_item_units);
+    assert_eq!(pruned.shorter_ancestor_ids, full.shorter_ancestor_ids);
+    assert_eq!(pruned.shorter_ancestor_ids, ids[..4]);
+    assert_eq!(pruned.effective_system, full.effective_system);
+    assert_eq!(pruned.upstream_response_id, full.upstream_response_id);
+    assert_eq!(pruned.compaction_record_ids, full.compaction_record_ids);
+    assert_eq!(
+        pruned
+            .client_history
+            .as_ref()
+            .map(|h| (&h.context_fingerprint, h.context_messages)),
+        full.client_history
+            .as_ref()
+            .map(|h| (&h.context_fingerprint, h.context_messages))
+    );
+}
+
+#[tokio::test]
+async fn warm_runtime_cache_resolves_compaction_source_with_zero_backend_reads() {
+    let backend = Arc::new(ControlledDiscoveryTurnChainStore::new(
+        crate::turn_chain::test_store().await,
+    ));
+    let chain = GenerationChain::from_turn_chain(
+        backend.clone(),
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let owner = principal("warm-cache-compaction-owner");
+
+    let mut history = vec![user_message("turn-0")];
+    let mut ids = Vec::new();
+    for turn in 0..4 {
+        let mut write = chain
+            .begin(owner.clone(), responses_request(history.clone()))
+            .await
+            .expect("begin");
+        let id = write.id().to_owned();
+        let mut answer = AiItem::output_text(format!("answer-{turn}"));
+        answer.set_graph_metadata(
+            Some(format!("msg_{id}_0")),
+            Some(AiItemStatus::Completed),
+            AiItemProvenance::Provider,
+            AiItemAudience::Client,
+        );
+        let mut response = AiResponse::new(format!("up-{turn}"), "model");
+        response.items = vec![answer];
+        assert!(write.stage(&mut response, &generation_source(), None));
+        write.persist().await.expect("persist");
+        history.extend(response.items.clone());
+        history.push(user_message(&format!("turn-{}", turn + 1)));
+        ids.push(id);
+    }
+
+    // 预热头节点（以及倒数第二个节点）到 RuntimeCache。
+    chain
+        .store
+        .materialize_generation(&owner, &TurnNodeId::new(&ids[2]))
+        .await
+        .expect("warm turn 2");
+    chain
+        .store
+        .materialize_generation(&owner, &TurnNodeId::new(&ids[3]))
+        .await
+        .expect("warm turn 3");
+
+    // 阻断全部后端读取，验证热缓存零 SQL 读命中头节点并跳过全部严格更短祖先。
+    for id in &ids {
+        backend.block(id);
+    }
+
+    let mut changed_tools_req = responses_request(history.clone());
+    changed_tools_req.tools = Some(vec![stravia_runtime_contract::protocol::ir::ToolSpec {
+        name: "extra_tool".into(),
+        description: Some("added tool".into()),
+        parameters: serde_json::json!({"type": "object", "properties": {}}),
+        strict: None,
+        defer_loading: None,
+    }]);
+    let source = chain
+        .compaction_source_after_begin(&owner, &Arc::new(changed_tools_req), None)
+        .await
+        .expect("warm cache compaction source");
+    assert_eq!(source.as_deref(), Some(ids[3].as_str()));
+
+    // 客户端编辑了最后一轮输出：头节点缓存失配，自动回退命中 turn 2 缓存，仍零后端读。
+    let mut edited = history;
+    edited[7] = AiItem::output_text("edited-answer-3");
+    let edited_req = Arc::new(responses_request(edited));
+    let fallback = chain
+        .compaction_source_after_begin(&owner, &edited_req, None)
+        .await
+        .expect("edited tail warm fallback");
+    assert_eq!(fallback.as_deref(), Some(ids[2].as_str()));
+}
+
+#[tokio::test]
+async fn compaction_source_after_begin_reuses_hash_cache_and_detects_branch_conflict() {
+    let sql_store = Arc::new(crate::turn_chain::test_store().await);
+    let chain = GenerationChain::from_sql_turn_chain(
+        Arc::clone(&sql_store),
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(1),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let owner = principal("after-begin-owner");
+
+    // 构造一条 3 轮线性链。
+    let mut history = vec![user_message("q0")];
+    let mut ids = Vec::new();
+    for turn in 0..3 {
+        let mut write = chain
+            .begin(owner.clone(), responses_request(history.clone()))
+            .await
+            .expect("begin");
+        let id = write.id().to_owned();
+        let mut answer = AiItem::output_text(format!("a{turn}"));
+        answer.set_graph_metadata(
+            Some(format!("msg_{id}_0")),
+            Some(AiItemStatus::Completed),
+            AiItemProvenance::Provider,
+            AiItemAudience::Client,
+        );
+        let mut response = AiResponse::new(format!("up-{turn}"), "model");
+        response.items = vec![answer];
+        assert!(write.stage(&mut response, &generation_source(), None));
+        write.persist().await.expect("persist");
+        history.extend(response.items.clone());
+        history.push(user_message(&format!("q{}", turn + 1)));
+        ids.push(id);
+    }
+
+    // 工具变化导致 begin() 严格前缀未命中，但保留 DiscoveryHashCache 供 compaction_source_after_begin 复用。
+    let mut next_req = responses_request(history.clone());
+    next_req.tools = Some(vec![stravia_runtime_contract::protocol::ir::ToolSpec {
+        name: "tool_delta".into(),
+        description: None,
+        parameters: serde_json::json!({"type": "object"}),
+        strict: None,
+        defer_loading: None,
+    }]);
+    let mut write = chain
+        .begin(owner.clone(), next_req.clone())
+        .await
+        .expect("begin changed tools");
+    assert_eq!(write.parent_id(), None);
+    let mut workspace = write.take_discovery_workspace();
+    assert!(
+        workspace.is_some(),
+        "begin() miss should retain DiscoveryHashCache inside workspace"
+    );
+    let found = chain
+        .compaction_source_after_begin(&owner, write.admission_input(), workspace.as_mut())
+        .await
+        .expect("after_begin source");
+    assert_eq!(found.as_deref(), Some(ids[2].as_str()));
+
+    // 等长分叉冲突：两条分支输出相同内容 [x, y]，请求分别携带分支 A 的第 1 项 ID 与分支 B 的第 2 项 ID。
+    let mut branch_ids = Vec::new();
+    for b in 0..2 {
+        let mut bw = chain
+            .begin(owner.clone(), responses_request(vec![user_message("fork-q")]))
+            .await
+            .expect("fork begin");
+        let bid = bw.id().to_owned();
+        let mut item0 = AiItem::output_text("same-0");
+        item0.set_graph_metadata(
+            Some(format!("msg_{bid}_0")),
+            Some(AiItemStatus::Completed),
+            AiItemProvenance::Provider,
+            AiItemAudience::Client,
+        );
+        let mut item1 = AiItem::output_text("same-1");
+        item1.set_graph_metadata(
+            Some(format!("msg_{bid}_1")),
+            Some(AiItemStatus::Completed),
+            AiItemProvenance::Provider,
+            AiItemAudience::Client,
+        );
+        let mut resp = AiResponse::new(format!("up-fork-{b}"), "model");
+        resp.items = vec![item0, item1];
+        assert!(bw.stage(&mut resp, &generation_source(), None));
+        bw.persist().await.expect("fork persist");
+        branch_ids.push(bid);
+    }
+    let mut conflict_0 = AiItem::output_text("same-0");
+    conflict_0.set_graph_metadata(
+        Some(format!("msg_{}_0", branch_ids[0])),
+        Some(AiItemStatus::Completed),
+        AiItemProvenance::Provider,
+        AiItemAudience::Client,
+    );
+    let mut conflict_1 = AiItem::output_text("same-1");
+    conflict_1.set_graph_metadata(
+        Some(format!("msg_{}_1", branch_ids[1])),
+        Some(AiItemStatus::Completed),
+        AiItemProvenance::Provider,
+        AiItemAudience::Client,
+    );
+    let conflict_req = Arc::new(responses_request(vec![
+        user_message("fork-q"),
+        conflict_0,
+        conflict_1,
+        user_message("after-fork"),
+    ]));
+    assert_eq!(
+        chain
+            .compaction_source_after_begin(&owner, &conflict_req, None)
+            .await,
+        Err(BeginError::CompactionConflict)
+    );
+
+    // 尾部编辑后应匹配 ids[1]（长度 4），而非 ids[2]（长度 6）。
+    let mut edited = history;
+    edited[5] = AiItem::output_text("edited-a2");
+    let edited_source = chain
+        .compaction_source_after_begin(&owner, &Arc::new(responses_request(edited)), None)
+        .await
+        .expect("edited tail");
+    assert_eq!(edited_source.as_deref(), Some(ids[1].as_str()));
 }

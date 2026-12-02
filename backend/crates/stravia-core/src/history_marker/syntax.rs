@@ -1080,6 +1080,42 @@ pub(crate) fn client_shaped_request_with_boundary(
     Some((request, gap?))
 }
 
+fn pure_marker_carrier(item: &AiItem, reference: &str, resolved: bool) -> Option<AiItem> {
+    let has_tools = item
+        .tool_calls
+        .as_ref()
+        .is_some_and(|calls| !calls.is_empty())
+        || item.tool_call_id.is_some();
+    if has_tools {
+        return None;
+    }
+    let ParsedItem::Parsed { atoms, .. } = parse_item(item.clone()) else {
+        return None;
+    };
+    let mut saw_marker = false;
+    let mut saw_preview = false;
+    for atom in atoms {
+        match atom {
+            CarrierAtom::Marker(found) if found == reference => {
+                saw_marker = true;
+            }
+            CarrierAtom::Projection {
+                reference: found,
+                mode: ProjectionMode::Preview,
+                ..
+            } if found == reference => {
+                saw_preview = true;
+            }
+            _ => return None,
+        }
+    }
+    // 仅当标记已解析时，预览投影片段才会从执行视图中移除；未解析时片段仍在 model.items 中，不重复还原。
+    if !saw_marker || (saw_preview && !resolved) {
+        return None;
+    }
+    Some(item.clone())
+}
+
 fn project_client_shaped_request(
     mut model: std::sync::Arc<AiRequest>,
     client: &AiRequest,
@@ -1160,7 +1196,12 @@ fn project_client_shaped_request(
             if item_gap.is_some() && before_gap.is_none() {
                 gap = None;
             }
-            (index, ordinal, reference, before_gap)
+            let carrier =
+                pure_marker_carrier(&client.items[source_index], &reference, anchor.is_some())
+                    .unwrap_or_else(|| {
+                        AiItem::thinking(render_history_marker_reference(&reference), None)
+                    });
+            (index, ordinal, carrier, before_gap)
         })
         .collect::<Vec<_>>();
     if let Some(gap) = &mut gap {
@@ -1174,15 +1215,12 @@ fn project_client_shaped_request(
         .items
         .retain(|item| !restored(item) && !projected(item));
     insertions.sort_by_key(|(index, ordinal, _, _)| (*index, *ordinal));
-    for (offset, (index, _, reference, before_gap)) in insertions.into_iter().enumerate() {
+    for (offset, (index, _, carrier, before_gap)) in insertions.into_iter().enumerate() {
         let index = index.saturating_add(offset).min(request.items.len());
         if gap.is_some_and(|gap| Some(index < gap) != before_gap) {
             gap = None;
         }
-        request.items.insert(
-            index,
-            AiItem::thinking(render_history_marker_reference(&reference), None),
-        );
+        request.items.insert(index, carrier);
     }
     (model, gap)
 }

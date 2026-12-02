@@ -694,11 +694,50 @@ pub(super) async fn orchestrate(
                     || item.is_compaction()
             }))
     {
-        match gw
-            .generation_chains
-            .compaction_source(&principal, &client_request, discovery_workspace.as_mut())
-            .await
-        {
+        let after_begin_input = if !compact {
+            generation_chain_write
+                .as_ref()
+                .map(|write| Arc::clone(write.admission_input()))
+        } else {
+            None
+        };
+        let prepared_source = tokio::select! {
+            source = async {
+                if let Some(request) = after_begin_input.as_ref() {
+                    gw.generation_chains
+                        .compaction_source_after_begin(
+                            &principal,
+                            request,
+                            discovery_workspace.as_mut(),
+                        )
+                        .await
+                } else {
+                    gw.generation_chains
+                        .compaction_source(
+                            &principal,
+                            &client_request,
+                            discovery_workspace.as_mut(),
+                        )
+                        .await
+                }
+            } => source,
+            _ = ctx.cancellation.cancelled() => {
+                let deadline = ctx.deadline.is_exceeded();
+                let code = if deadline { "deadline_exceeded" } else { "cancelled" };
+                let response = if deadline {
+                    error_response(504, "request deadline exceeded")
+                } else {
+                    error_response(499, "request cancelled")
+                };
+                return reject_before_admission(
+                    &mut Some(ingress_observer),
+                    "generation_chain",
+                    code,
+                    response,
+                );
+            }
+        };
+        match prepared_source {
             Ok(source) => source,
             Err(error) => {
                 let code = error.to_string();

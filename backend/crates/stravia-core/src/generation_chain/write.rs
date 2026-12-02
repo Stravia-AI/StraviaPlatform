@@ -45,6 +45,11 @@ impl GenerationChainWrite {
         Arc::clone(&self.request)
     }
 
+    /// 不可变客户端入参快照：与 `begin()` 期间写入 `DiscoveryHashCache` 的 `Arc` 指针一致。
+    pub(crate) fn admission_input(&self) -> &Arc<AiRequest> {
+        &self.admission_input
+    }
+
     pub(crate) fn request_delta(&self) -> &AiRequest {
         &self.request_delta
     }

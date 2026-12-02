@@ -261,6 +261,20 @@ impl SqlTurnChainStore {
         rows: Vec<StoredAncestorRow>,
         completed_at: std::time::Instant,
     ) -> Result<SharedMaterializedTurnChain, TurnUnavailable> {
+        self.finish_context_read_filtered(principal, kind, context, rows, completed_at, None)
+            .await
+    }
+
+    pub(super) async fn finish_context_read_filtered(
+        &self,
+        principal: &Principal,
+        kind: TurnNodeKind,
+        context: &mut TurnReadContext,
+        rows: Vec<StoredAncestorRow>,
+        completed_at: std::time::Instant,
+        filter: Option<content::SlotFilter>,
+    ) -> Result<SharedMaterializedTurnChain, TurnUnavailable> {
+        let restore_filter = filter.map(content::RestoreFilter::Slot);
         let now = chrono::Utc::now().timestamp_millis();
         if rows.is_empty() {
             return Err(TurnUnavailable::Unavailable);
@@ -276,7 +290,14 @@ impl SqlTurnChainStore {
                     context.begin_read();
                     let head = TurnNodeId::new(&rows.last().expect("nonempty SQL suffix").id);
                     drop(rows);
-                    let chain = self.materialize_with_expiry(principal, kind, &head).await?;
+                    let chain = self
+                        .materialize_with_expiry_restore_filter(
+                            principal,
+                            kind,
+                            &head,
+                            restore_filter,
+                        )
+                        .await?;
                     return Ok(SharedMaterializedTurnChain {
                         expires_at: chain.expires_at,
                         nodes: chain
@@ -304,19 +325,21 @@ impl SqlTurnChainStore {
         };
         let restored = match &self.backend {
             Backend::Sqlite(pool) => {
-                content::restore_sqlite_context(
+                content::restore_sqlite_context_filtered(
                     &mut *pool.acquire().await.map_err(storage)?,
                     nodes,
                     Some(context),
+                    restore_filter,
                     finish,
                 )
                 .await
             }
             Backend::Postgres(pool) => {
-                content::restore_postgres_context(
+                content::restore_postgres_context_filtered(
                     &mut *pool.acquire().await.map_err(storage)?,
                     nodes,
                     Some(context),
+                    restore_filter,
                     finish,
                 )
                 .await
@@ -332,6 +355,122 @@ impl SqlTurnChainStore {
             prefix.nodes.push(node);
         }
         Ok(prefix)
+    }
+
+    pub(crate) async fn materialize_with_expiry_filtered(
+        &self,
+        principal: &Principal,
+        kind: TurnNodeKind,
+        id: &TurnNodeId,
+        filter: Option<content::SlotFilter>,
+    ) -> Result<MaterializedTurnChain, TurnUnavailable> {
+        self.materialize_with_expiry_restore_filter(
+            principal,
+            kind,
+            id,
+            filter.map(content::RestoreFilter::Slot),
+        )
+        .await
+    }
+
+    pub(crate) async fn materialize_with_expiry_chain_filtered(
+        &self,
+        principal: &Principal,
+        kind: TurnNodeKind,
+        id: &TurnNodeId,
+        plan: content::ChainSlotPlan,
+    ) -> Result<MaterializedTurnChain, TurnUnavailable> {
+        self.materialize_with_expiry_restore_filter(
+            principal,
+            kind,
+            id,
+            Some(content::RestoreFilter::Chain(plan)),
+        )
+        .await
+    }
+
+    async fn materialize_with_expiry_restore_filter(
+        &self,
+        principal: &Principal,
+        kind: TurnNodeKind,
+        id: &TurnNodeId,
+        filter: Option<content::RestoreFilter>,
+    ) -> Result<MaterializedTurnChain, TurnUnavailable> {
+        let rows = self.select_ancestors(principal, kind, id, None).await?;
+        if rows.first().is_none_or(|row| row.parent_pk.is_some()) {
+            return Err(TurnUnavailable::Unavailable);
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let expires_at = deadline_from_unix_millis(
+            self.retention
+                .deadline(rows.last().expect("nonempty history rows").created_at),
+            now,
+        );
+        let nodes = rows
+            .into_iter()
+            .map(|row| row.into_stored(kind))
+            .collect::<Result<Vec<_>, _>>()?;
+        let nodes = match &self.backend {
+            Backend::Sqlite(pool) => {
+                content::restore_sqlite_context_filtered(
+                    &mut *pool.acquire().await.map_err(storage)?,
+                    nodes,
+                    None,
+                    filter,
+                    |node, _| Ok(node),
+                )
+                .await
+            }
+            Backend::Postgres(pool) => {
+                content::restore_postgres_context_filtered(
+                    &mut *pool.acquire().await.map_err(storage)?,
+                    nodes,
+                    None,
+                    filter,
+                    |node, _| Ok(node),
+                )
+                .await
+            }
+        }
+        .map_err(storage)?;
+        Ok(MaterializedTurnChain { nodes, expires_at })
+    }
+
+    #[tracing::instrument(
+        target = "stravia::perf",
+        name = "turn_chain.materialize.filtered",
+        skip_all,
+        fields(node_count = 0_u64)
+    )]
+    pub(crate) async fn materialize_in_context_filtered(
+        &self,
+        principal: &Principal,
+        kind: TurnNodeKind,
+        id: &TurnNodeId,
+        context: &mut TurnReadContext,
+        filter: content::SlotFilter,
+    ) -> Result<SharedMaterializedTurnChain, TurnUnavailable> {
+        context.begin_read();
+        if !context.matches(principal, kind) {
+            return Err(TurnUnavailable::Unavailable);
+        }
+        if let Some(chain) = context.get(id) {
+            return Ok(chain);
+        }
+        let known = serde_json::to_string(&context.validated_ids()).map_err(storage)?;
+        let rows = self
+            .select_ancestors(principal, kind, id, Some(&known))
+            .await?;
+        tracing::Span::current().record("node_count", rows.len() as u64);
+        self.finish_context_read_filtered(
+            principal,
+            kind,
+            context,
+            rows,
+            std::time::Instant::now(),
+            Some(filter),
+        )
+        .await
     }
 }
 
