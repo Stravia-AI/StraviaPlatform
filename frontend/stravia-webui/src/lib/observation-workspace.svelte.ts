@@ -50,6 +50,7 @@ export class ObservationWorkspace {
   liveWindow = $state(true)
   activeTab = $state('interactions')
   providerFilter = $state('all')
+  workerFilter = $state('all')
   modelFilter = $state('all')
   apiKeyFilter = $state('all')
   statusFilter = $state('all')
@@ -133,6 +134,7 @@ export class ObservationWorkspace {
   applyFilters = (): Promise<void> => this.#controller.applyFilters()
   clearFilters = (): void => this.#controller.clearFilters()
   setProviderFilter = (value: string): void => this.#controller.setProviderFilter(value)
+  setWorkerFilter = (value: string): void => this.#controller.setWorkerFilter(value)
   setModelFilter = (value: string): void => this.#controller.setModelFilter(value)
   setApiKeyFilter = (value: string): void => this.#controller.setApiKeyFilter(value)
   setStatusFilter = (value: string): void => this.#controller.setStatusFilter(value)
@@ -169,6 +171,7 @@ export class ObservationWorkspace {
     this.liveWindow = snapshot.liveWindow
     this.activeTab = snapshot.activeTab
     this.providerFilter = snapshot.providerFilter
+    this.workerFilter = snapshot.workerFilter
     this.modelFilter = snapshot.modelFilter
     this.apiKeyFilter = snapshot.apiKeyFilter
     this.statusFilter = snapshot.statusFilter

@@ -2,6 +2,7 @@ import { computeTps, formatDuration, formatList, formatTime } from '#lib/format.
 import { observationEventSummary } from '#lib/observation-event-summary.js'
 import { clientErrorTitle } from '#lib/observation-labels.js'
 import { payloadCount, payloadRecord, payloadString } from '#lib/observation-payload.js'
+import { resolveExecutionBackend } from '#lib/observation-worker.js'
 import * as m from '#lib/paraglide/messages.js'
 import type { ClientErrorDetail, InteractionDetail, ObservationEvent, RunDetail } from '#lib/types/observation.js'
 
@@ -146,6 +147,7 @@ export function processGroup(events: readonly ObservationEvent[]): { label: stri
 export interface RunUpstream {
   model: string
   provider: string | null
+  isWorker?: true
 }
 
 export interface RunMetrics {
@@ -171,7 +173,21 @@ export function runMetrics(run: RunDetail): RunMetrics {
     if (!id) continue
     if (event.kind === 'target_attempt_started') {
       const model = payloadString(payload.upstream_model)?.trim()
-      if (model) started.set(id, { model, provider: payloadString(payload.provider_name)?.trim() || null })
+      if (model) {
+        const backend = resolveExecutionBackend({
+          backend_kind: payloadString(payload.backend_kind),
+          provider_id: payloadString(payload.provider_id),
+          provider_name: payloadString(payload.provider_name),
+          worker_id: payloadString(payload.worker_id),
+          worker_name: payloadString(payload.worker_name),
+          engine_id: payloadString(payload.engine_id),
+        })
+        if (backend.isWorker) {
+          started.set(id, { model, provider: backend.label === '—' ? null : backend.label, isWorker: true })
+        } else {
+          started.set(id, { model, provider: payloadString(payload.provider_name)?.trim() || null })
+        }
+      }
       lastStarted = id
     } else if (event.kind === 'target_attempt_finished') {
       finished.set(id, payload)

@@ -36,6 +36,7 @@ let {
   onolder,
   credentialHits,
   onjumprun,
+  workerNames,
 }: {
   detail: InteractionDetail
   liveBlocks?: LiveContentBlock[]
@@ -47,6 +48,7 @@ let {
   credentialHits?: CredentialHitHighlight
   /** 跳到诊断标签里的 Run；提示条据此给出解析不到块的命中的去处。 */
   onjumprun?: (runId: string) => void
+  workerNames?: ReadonlyMap<string, string>
 } = $props()
 let previousMessages: ObservationChatMessage[] = []
 const messages = $derived.by(() => {
@@ -152,6 +154,7 @@ const activityKey = $derived(
             activity={row.block}
             {liveActive}
             {liveContentEpoch}
+            {workerNames}
             revealed={marks.some((mark) => mark !== undefined)} />
         </CredentialHitMark>
       </div>

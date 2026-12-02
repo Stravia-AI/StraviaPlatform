@@ -31,6 +31,7 @@ interface Props {
   onbundle: () => void
   onlatest?: () => void
   portalTarget?: HTMLElement
+  workerNames?: ReadonlyMap<string, string>
 }
 
 let {
@@ -56,6 +57,7 @@ let {
   onbundle,
   onlatest,
   portalTarget,
+  workerNames,
 }: Props = $props()
 /** Inspector bounds in rem. The canvas keeps CANVAS_MIN_REM; when that leaves less than MIN_REM the panel stacks as a Sheet. */
 const MIN_REM = 28
@@ -161,7 +163,8 @@ function resizeWithKeyboard(event: KeyboardEvent): void {
     bind:activeTab
     {onclose}
     {onbundle}
-    {onlatest} />
+    {onlatest}
+    {workerNames} />
 {/snippet}
 
 {#if stacked}
