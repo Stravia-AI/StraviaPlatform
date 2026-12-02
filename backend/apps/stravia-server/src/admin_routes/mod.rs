@@ -4,7 +4,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::IntoResponse;
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 
 #[cfg(test)]
@@ -134,6 +134,62 @@ fn create_router_inner(
         .route(
             "/providers/image-capability-drifts",
             get(|| async { Json(serde_json::json!({ "data": [] })) }),
+        )
+        .route(
+            "/workers",
+            get(workers::list_workers_handler).post(workers::create_worker_handler),
+        )
+        .route("/workers/events", get(workers::worker_events_handler))
+        .route(
+            "/workers/download-settings",
+            get(workers::get_worker_download_settings_handler)
+                .put(workers::update_worker_download_settings_handler),
+        )
+        .route(
+            "/workers/hub-credentials",
+            get(workers::get_worker_hub_credentials_handler)
+                .put(workers::put_worker_hub_credential_handler),
+        )
+        .route(
+            "/workers/hub-credentials/{hub}",
+            delete(workers::delete_worker_hub_credential_handler),
+        )
+        .route(
+            "/workers/{id}",
+            get(workers::get_worker_handler)
+                .put(workers::update_worker_handler)
+                .delete(workers::delete_worker_handler),
+        )
+        .route("/workers/{id}/drain", post(workers::drain_worker_handler))
+        .route(
+            "/workers/{id}/activate",
+            post(workers::activate_worker_handler),
+        )
+        .route(
+            "/workers/{id}/disable",
+            post(workers::disable_worker_handler),
+        )
+        .route("/workers/{id}/revoke", post(workers::revoke_worker_handler))
+        .route(
+            "/workers/{id}/enrollment-tokens",
+            get(workers::list_enrollment_tokens_handler)
+                .post(workers::issue_enrollment_token_handler),
+        )
+        .route(
+            "/workers/{id}/enrollment-tokens/{token_id}",
+            delete(workers::revoke_enrollment_token_handler),
+        )
+        .route(
+            "/workers/{id}/credentials/rotate",
+            post(workers::rotate_worker_credentials_handler),
+        )
+        .route(
+            "/workers/{id}/models",
+            get(workers::list_worker_models_handler),
+        )
+        .route(
+            "/workers/{id}/tasks",
+            get(workers::list_worker_tasks_handler),
         )
         .route(
             "/providers",
@@ -506,6 +562,7 @@ mod status;
 mod updates;
 mod vendor_plugins;
 mod web;
+mod workers;
 
 use api_keys::*;
 use credential_protection::*;

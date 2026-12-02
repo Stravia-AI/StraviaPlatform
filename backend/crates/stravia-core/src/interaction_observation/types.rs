@@ -409,6 +409,25 @@ pub struct UpstreamAttemptTiming {
     pub error_source: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct WorkerTargetAttemptRecord {
+    pub id: String,
+    pub interaction_id: Option<String>,
+    pub run_id: String,
+    pub worker_id: Option<String>,
+    pub engine_id: Option<String>,
+    pub upstream_model: Option<String>,
+    pub route_purpose: Option<String>,
+    pub status: String,
+    pub started_at: i64,
+    pub duration_ms: Option<i64>,
+    pub image_count: Option<i64>,
+    pub input_characters: Option<i64>,
+    pub audio_duration_ms: Option<i64>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpstreamErrorDetail {
     pub error: UpstreamErrorSummary,

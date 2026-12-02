@@ -39,6 +39,7 @@ pub mod settings;
 pub mod updates;
 mod web_access;
 mod web_search;
+pub mod workers;
 
 pub use crate::interaction_observation::CredentialVisibility;
 pub use crate::interaction_observation::{

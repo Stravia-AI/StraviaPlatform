@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use stravia_worker_contract::{
     CREDENTIAL_ROTATION_GRACE_SECS, CapabilitySlot, ComponentId, ComponentInstall,
     ComponentOutcome, ComponentPreflight, ComponentPreflightResult, ComponentProgress,
@@ -26,7 +27,8 @@ use crate::worker::seams::{
 };
 use crate::worker::types::{IssuedWorkerCredential, WorkerRecord};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WorkerRuntimeConnectionState {
     Offline,
     Online,

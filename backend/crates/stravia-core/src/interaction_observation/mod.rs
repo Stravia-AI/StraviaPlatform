@@ -333,6 +333,16 @@ impl InteractionObservation {
     pub(crate) async fn get_rejection(&self, id: &str) -> anyhow::Result<Option<RejectionDetail>> {
         self.inner.store.get_rejection(id).await
     }
+    pub(crate) async fn list_worker_target_attempts(
+        &self,
+        worker_id: &str,
+        limit: i64,
+    ) -> anyhow::Result<Vec<WorkerTargetAttemptRecord>> {
+        self.inner
+            .store
+            .list_worker_target_attempts(worker_id, limit)
+            .await
+    }
     pub(crate) fn debug_enabled(&self) -> bool {
         self.inner.debug.load(Ordering::Acquire)
     }
