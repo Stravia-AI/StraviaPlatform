@@ -36,6 +36,14 @@ pub enum WorkerAdminError {
     },
     #[error("{message}")]
     Conflict { code: &'static str, message: String },
+    #[error("{message}")]
+    PreconditionRequired {
+        code: &'static str,
+        message: String,
+        params: serde_json::Value,
+    },
+    #[error("{message}")]
+    UpstreamUnavailable { code: &'static str, message: String },
     #[error("{0}")]
     InvalidInput(String),
 }
@@ -46,6 +54,8 @@ impl WorkerAdminError {
             Self::NotFound { code, .. } => code,
             Self::QuotaExceeded { .. } => "worker_quota_exceeded",
             Self::Conflict { code, .. } => code,
+            Self::PreconditionRequired { code, .. } => code,
+            Self::UpstreamUnavailable { code, .. } => code,
             Self::InvalidInput(_) => "invalid_input",
         }
     }
@@ -552,7 +562,7 @@ fn summarize_components(runtime: Option<&RuntimeSnapshot>) -> Vec<InstalledCompo
         .collect()
 }
 
-fn map_dispatch_error(err: WorkerDispatchError) -> anyhow::Error {
+pub(super) fn map_dispatch_error(err: WorkerDispatchError) -> anyhow::Error {
     match err {
         WorkerDispatchError::WorkerNotFound { worker_id } => WorkerAdminError::NotFound {
             code: "worker_not_found",
@@ -592,7 +602,7 @@ fn is_download_active(status: WorkerDownloadJobStatus) -> bool {
 }
 
 impl AdminService {
-    async fn require_worker(&self, worker_id: &str) -> anyhow::Result<WorkerRecord> {
+    pub(super) async fn require_worker(&self, worker_id: &str) -> anyhow::Result<WorkerRecord> {
         self.gw
             .storage
             .workers()

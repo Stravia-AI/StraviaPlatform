@@ -17,6 +17,7 @@ pub struct GatewayBuilder {
     worker_entitlement_provider: Option<Arc<dyn crate::worker::WorkerEntitlementProvider>>,
     worker_admission_policy: Option<Arc<dyn crate::worker::WorkerAdmissionPolicy>>,
     worker_extension_handlers: Vec<Arc<dyn crate::worker::WorkerExtensionHandler>>,
+    worker_engine_upstream_source: Option<Arc<dyn crate::worker::WorkerEngineUpstreamSource>>,
     worker_control_plane_config: Option<crate::worker::WorkerControlPlaneConfig>,
 }
 
@@ -40,6 +41,7 @@ impl GatewayBuilder {
             worker_entitlement_provider: None,
             worker_admission_policy: None,
             worker_extension_handlers: Vec::new(),
+            worker_engine_upstream_source: None,
             worker_control_plane_config: None,
         }
     }
@@ -146,6 +148,14 @@ impl GatewayBuilder {
         self
     }
 
+    pub fn worker_engine_upstream_source(
+        mut self,
+        source: Arc<dyn crate::worker::WorkerEngineUpstreamSource>,
+    ) -> Self {
+        self.worker_engine_upstream_source = Some(source);
+        self
+    }
+
     pub fn worker_control_plane_config(
         mut self,
         config: crate::worker::WorkerControlPlaneConfig,
@@ -172,6 +182,7 @@ impl GatewayBuilder {
             mut worker_entitlement_provider,
             mut worker_admission_policy,
             mut worker_extension_handlers,
+            mut worker_engine_upstream_source,
             worker_control_plane_config,
         } = self;
         let mut registry = stravia_web_access::WebProviderRegistry::new();
@@ -209,6 +220,9 @@ impl GatewayBuilder {
                 worker_admission_policy = ext.worker_admission_policy;
             }
             worker_extension_handlers.extend(ext.worker_extension_handlers);
+            if worker_engine_upstream_source.is_none() {
+                worker_engine_upstream_source = ext.worker_engine_upstream_source;
+            }
         }
         if let Some(resolver) = policy_resolver {
             gateway.policy_resolver = resolver;
@@ -232,6 +246,9 @@ impl GatewayBuilder {
             *gateway.worker_extension_registry.write() =
                 crate::worker::WorkerExtensionRegistry::new(worker_extension_handlers)?;
         }
+        if let Some(source) = worker_engine_upstream_source {
+            *gateway.worker_engine_upstream_source.write() = source;
+        }
         if let Some(control_config) = worker_control_plane_config {
             gateway.worker_connection_registry =
                 Arc::new(crate::worker::InMemoryWorkerConnectionRegistry::new(
@@ -244,6 +261,15 @@ impl GatewayBuilder {
                     },
                     control_config,
                 ));
+            let scheduler = Arc::new(crate::worker::WorkerDownloadScheduler::new(
+                Arc::clone(&gateway.storage),
+                Arc::clone(&gateway.worker_connection_registry),
+            ));
+            gateway.worker_download_scheduler = Arc::clone(&scheduler);
+            let cancel = gateway.lifecycle.cancellation.clone();
+            gateway.lifecycle.spawn(async move {
+                scheduler.run_event_loop(cancel).await;
+            });
         }
         gateway.generation_chains = generation_chain::GenerationChain::from_turn_chain(
             Arc::clone(&gateway.turn_chains),

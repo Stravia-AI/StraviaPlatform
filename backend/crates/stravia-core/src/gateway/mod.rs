@@ -32,6 +32,7 @@ pub struct GatewayExtensions {
     pub worker_entitlement_provider: Option<Arc<dyn crate::worker::WorkerEntitlementProvider>>,
     pub worker_admission_policy: Option<Arc<dyn crate::worker::WorkerAdmissionPolicy>>,
     pub worker_extension_handlers: Vec<Arc<dyn crate::worker::WorkerExtensionHandler>>,
+    pub worker_engine_upstream_source: Option<Arc<dyn crate::worker::WorkerEngineUpstreamSource>>,
 }
 
 /// Factory invoked with a background-owned [`Gateway`] clone after storage and pools are
@@ -157,11 +158,14 @@ pub struct Gateway {
         Arc<parking_lot::RwLock<Arc<dyn crate::worker::WorkerAdmissionPolicy>>>,
     pub(crate) worker_extension_registry:
         Arc<parking_lot::RwLock<crate::worker::WorkerExtensionRegistry>>,
+    pub(crate) worker_engine_upstream_source:
+        Arc<parking_lot::RwLock<Arc<dyn crate::worker::WorkerEngineUpstreamSource>>>,
     pub(crate) orphan_ephemeral_cleaner:
         Arc<parking_lot::RwLock<Arc<dyn crate::worker::OrphanEphemeralFileCleaner>>>,
     pub(crate) sidecar_bootstrap: crate::worker::SidecarBootstrapManager,
     pub(crate) worker_auth: crate::worker::WorkerAuthService,
     pub(crate) worker_connection_registry: Arc<dyn crate::worker::WorkerConnectionRegistry>,
+    pub(crate) worker_download_scheduler: Arc<crate::worker::WorkerDownloadScheduler>,
     pub(crate) worker_stream_broker: crate::worker::WorkerStreamBroker,
     pub(crate) ephemeral_transfer_store: crate::worker::EphemeralTransferStore,
     pub(crate) worker_transfer_service: crate::worker::WorkerTransferService,
@@ -234,10 +238,12 @@ impl Gateway {
             worker_entitlement_provider: Arc::clone(&self.worker_entitlement_provider),
             worker_admission_policy: Arc::clone(&self.worker_admission_policy),
             worker_extension_registry: Arc::clone(&self.worker_extension_registry),
+            worker_engine_upstream_source: Arc::clone(&self.worker_engine_upstream_source),
             orphan_ephemeral_cleaner: Arc::clone(&self.orphan_ephemeral_cleaner),
             sidecar_bootstrap: self.sidecar_bootstrap.clone(),
             worker_auth: self.worker_auth.clone(),
             worker_connection_registry: Arc::clone(&self.worker_connection_registry),
+            worker_download_scheduler: Arc::clone(&self.worker_download_scheduler),
             worker_stream_broker: self.worker_stream_broker.clone(),
             ephemeral_transfer_store: self.ephemeral_transfer_store.clone(),
             worker_transfer_service: self.worker_transfer_service.clone(),
@@ -271,6 +277,16 @@ impl Gateway {
 
     pub fn worker_extension_registry(&self) -> crate::worker::WorkerExtensionRegistry {
         self.worker_extension_registry.read().clone()
+    }
+
+    pub fn worker_engine_upstream_source(
+        &self,
+    ) -> Arc<dyn crate::worker::WorkerEngineUpstreamSource> {
+        Arc::clone(&self.worker_engine_upstream_source.read())
+    }
+
+    pub fn worker_download_scheduler(&self) -> &Arc<crate::worker::WorkerDownloadScheduler> {
+        &self.worker_download_scheduler
     }
 
     pub fn orphan_ephemeral_cleaner(&self) -> Arc<dyn crate::worker::OrphanEphemeralFileCleaner> {

@@ -3,8 +3,10 @@ pub mod bootstrap;
 #[cfg(test)]
 mod control_plane_tests;
 pub mod crypto;
+pub mod download_scheduler;
 pub mod ephemeral_store;
 pub mod in_memory;
+pub mod model_card_sanitizer;
 pub mod registry;
 pub mod seams;
 pub mod settings;
@@ -13,17 +15,25 @@ pub mod streams;
 mod tests;
 pub mod transfers;
 pub mod types;
+pub mod upstream_source;
 
 pub use auth::{
     AuthenticatedWorker, WorkerAuthError, WorkerAuthKind, WorkerAuthService, parse_bearer_header,
     query_contains_forbidden_credential,
 };
 pub use bootstrap::SidecarBootstrapManager;
+pub use download_scheduler::{
+    MAX_DOWNLOAD_RETRY_ATTEMPTS, PersistedDownloadRequestSpec, WorkerDownloadScheduler,
+    official_hosts_for_hub,
+};
 pub use ephemeral_store::{
     EphemeralFileMetadata, EphemeralStagingGuard, EphemeralStoreError, EphemeralTransferStore,
     StoredEphemeralFile,
 };
 pub use in_memory::InMemoryWorkerConnectionRegistry;
+pub use model_card_sanitizer::{
+    SanitizedModelCard, is_safe_markdown_link_url, sanitize_model_card_markdown,
+};
 pub use registry::{
     ControlCloseFrame, ControlFrame, ControlFrameSink, ControlFrameSource, ControlTransportError,
     WorkerCapacityChanged, WorkerComponentJobHandle, WorkerConnectionRegistry,
@@ -70,4 +80,10 @@ pub use types::{
     WorkerListFilter, WorkerModelDownloadJobRecord, WorkerModelLicenseAcceptanceRecord,
     WorkerModelRecord, WorkerModelSelectionPolicy, WorkerRecord, WorkerTransferGrantRecord,
     token_hash_for_raw,
+};
+pub use upstream_source::{
+    DEFAULT_UPSTREAM_CACHE_TTL, GitHubAudioCppSource, ParsedAudioCppAsset, UpstreamEngineRelease,
+    UpstreamEngineSpecsBundle, UpstreamReleaseAsset, WorkerEngineUpstreamSource, normalize_arch,
+    normalize_os, parse_audio_cpp_asset_name, parse_hub_url_or_repo_id,
+    parse_model_licenses_markdown,
 };
