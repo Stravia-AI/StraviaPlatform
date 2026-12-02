@@ -470,6 +470,32 @@ async fn responses_bearer_scheme_is_case_insensitive() {
 }
 
 #[tokio::test]
+async fn responses_accepts_matching_api_key_header_with_bearer() {
+    let upstream = serve_responses_upstream().await;
+    let (fixture, token) =
+        protected_responses_router_with_base_url(true, None, &upstream.base_url).await;
+    for alt_header in ["x-api-key", "x-goog-api-key"] {
+        let response = fixture
+            .router
+            .clone()
+            .oneshot(
+                Request::post("/v1/responses")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header(alt_header, format!(" {token} "))
+                    .body(Body::from(r#"{"model":"auth-model","input":"hello"}"#))
+                    .expect("Responses request"),
+            )
+            .await
+            .expect("Responses response");
+
+        assert_eq!(response.status(), StatusCode::OK, "header={alt_header}");
+    }
+    fixture.close().await;
+    upstream.close().await;
+}
+
+#[tokio::test]
 async fn responses_rejects_ambiguous_credentials() {
     let cases = [
         vec![
@@ -479,6 +505,23 @@ async fn responses_rejects_ambiguous_credentials() {
         vec![("authorization", "Bearer   ")],
         vec![("x-api-key", "alternate")],
         vec![("x-goog-api-key", "alternate")],
+        vec![
+            ("authorization", "Bearer primary"),
+            ("x-api-key", "different"),
+        ],
+        vec![
+            ("authorization", "Bearer primary"),
+            ("x-api-key", ""),
+        ],
+        vec![
+            ("authorization", "Bearer primary"),
+            ("x-api-key", "primary"),
+            ("x-api-key", "different"),
+        ],
+        vec![
+            ("authorization", "Bearer primary"),
+            ("x-goog-api-key", "different"),
+        ],
     ];
 
     for headers in cases {

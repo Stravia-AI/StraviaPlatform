@@ -725,7 +725,7 @@ def main() -> int:
               "debug_observation": True, "ordinary_observation": True,
               "credential_protection": {"enabled": True, "new_synthetic_secrets_per_request": 2,
                                         "repeated_and_echoed": True,
-                                        "wire_policy": "Authorization header only; ADR-0063"},
+                                        "wire_policy": "Authorization, X-API-Key, and X-Goog-API-Key headers only; ADR-0063"},
               "cpu_units": "core-percent; 100 = one CPU core",
               "memory_units": "bytes; decimal MB = bytes/1000000; MiB = bytes/1048576",
               "cases": [], "samples": [], "fatal_error": None}

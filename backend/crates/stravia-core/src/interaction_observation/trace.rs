@@ -56,7 +56,7 @@ impl TraceRecord {
     fn redact_before_queue(&mut self) {
         self.schema_version = TRACE_SCHEMA_VERSION;
         let mut kinds: BTreeSet<_> = self.redactions.drain(..).collect();
-        if redact_authorization_headers(&mut self.headers) {
+        if redact_credential_headers(&mut self.headers) {
             kinds.insert(RedactionKind::CredentialHeader);
         }
         if self.transport.as_deref() == Some("websocket")
@@ -76,12 +76,18 @@ impl TraceRecord {
     }
 }
 
-pub(super) fn redact_authorization_headers(headers: &mut Value) -> bool {
+fn is_redacted_credential_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case("x-goog-api-key")
+}
+
+pub(super) fn redact_credential_headers(headers: &mut Value) -> bool {
     let mut redacted = false;
     match headers {
         Value::Object(headers) => {
             for (name, value) in headers {
-                if name.eq_ignore_ascii_case("authorization") {
+                if is_redacted_credential_header(name) {
                     redact_header_value(value);
                     redacted = true;
                 }
@@ -95,7 +101,7 @@ pub(super) fn redact_authorization_headers(headers: &mut Value) -> bool {
                 if field
                     .get("name")
                     .and_then(Value::as_str)
-                    .is_some_and(|name| name.eq_ignore_ascii_case("authorization"))
+                    .is_some_and(is_redacted_credential_header)
                 {
                     field.insert("bytes".into(), serde_json::json!([42, 42, 42]));
                     redacted = true;

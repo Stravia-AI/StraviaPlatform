@@ -1964,7 +1964,7 @@
   "observation_debug_status_running": "正在捕获",
   "observation_debug_status_unknown": "未知",
   "observation_debug_status_writing": "正在保存",
-  "observation_debug_warning": "开启 Debug 后，系统会记录性能数据并保存完整的原始通信报文，增加运行开销。无论是普通观测还是 Debug，都只会隐藏 HTTP 请求头中 Authorization（不区分大小写）的值，不会隐藏正文或工具参数里的同名字段。即使关闭 Debug，实时视图、已保存的观测记录和导出文件中仍可能保留临时下载链接及其他原始凭据。普通观测仅记录有限摘要，开启 Debug 还会完整保存原始通信报文和内嵌媒体文件（不外置存储）。请将观测记录和 Debug 诊断包按敏感数据妥善保管。开启不会补录已有旧记录；访问权限、常规保留期、进程日志与客户端错误脱敏规则及模型侧凭据保护均保持不变，也不会自动续期下载链接。Debug 通信记录保留 {retention_days} 天；关闭 Debug 时会自动清空性能数据。服务重启后 Debug 自动关闭，每次开启都需再次确认。",
+  "observation_debug_warning": "开启 Debug 后，系统会记录性能数据并保存完整的原始通信报文，增加运行开销。无论是普通观测还是 Debug，都只会隐藏 HTTP 请求头中 Authorization、X-API-Key 和 X-Goog-API-Key（均不区分大小写）的值，不会隐藏正文或工具参数里的同名字段。即使关闭 Debug，实时视图、已保存的观测记录和导出文件中仍可能保留临时下载链接及其他原始凭据。普通观测仅记录有限摘要，开启 Debug 还会完整保存原始通信报文和内嵌媒体文件（不外置存储）。请将观测记录和 Debug 诊断包按敏感数据妥善保管。开启不会补录已有旧记录；访问权限、常规保留期、进程日志与客户端错误脱敏规则及模型侧凭据保护均保持不变，也不会自动续期下载链接。Debug 通信记录保留 {retention_days} 天；关闭 Debug 时会自动清空性能数据。服务重启后 Debug 自动关闭，每次开启都需再次确认。",
   "observation_delivery": "交付",
   "observation_details": "观测详情",
   "observation_details_unavailable": "详情不可用",

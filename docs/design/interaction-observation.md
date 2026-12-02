@@ -219,8 +219,8 @@ Trace 按方向和实际关联保留上下游、Run、Model Turn、attempt、顺
 捕获可包括已实际读取的非成功响应、二进制正文、原始 SSE 分隔符及 WebSocket 握手与应用消息。不能读取的正文不回填推测内容。
 可提供浏览器网络证据的扩展只记录可归属的实际观测，不以 DOM、错误字符串或重新编码内容充当原始字节；浏览器协议限制如实标 `partial`。
 
-**Authorization-only 捕获过滤**在进入队列、易失通道或落盘前，只替换实际 HTTP `Authorization` header 的值，头名不分大小写。普通 Observation 和 Wire Debug 对同一字段执行同一规则，**开关开或关都不改变普通 Observation 的过滤**。
-普通 JSON、工具参数中同名字段并不是 HTTP header，不遮；Cookie、API Key 头、URL 与 query、body、媒体、思考、工具输出、上传／下载授权或其他原始凭据可能留在各自捕获范围内。
+**凭据头捕获过滤**在进入队列、易失通道或落盘前，只替换实际 HTTP `Authorization`、`X-API-Key` 与 `X-Goog-API-Key` header 的值，头名不分大小写。普通 Observation 和 Wire Debug 对同一字段执行同一规则，**开关开或关都不改变普通 Observation 的过滤**。
+普通 JSON、工具参数中同名字段并不是 HTTP header，不遮；Cookie、URL 与 query、body、媒体、思考、工具输出、上传／下载授权或其他原始凭据可能留在各自捕获范围内。
 
 这不是[凭据保护的管理响应遮罩](credential-protection.md)：普通详情、正文、错误列表和实时流在响应边界按有效映射遮罩，但不会改写已捕获或已存储事实。诊断包是原始取证路径，不应用管理响应遮罩；进程日志和普通面向客户端错误继续独立强脱敏。导出及共享前按敏感数据处理，记录下载授权不表示可续签。
 
