@@ -4,6 +4,8 @@ import { renderSnippet } from '@tanstack/svelte-table'
 import { formatDuration, formatLogTime } from '#lib/format.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { failureOriginLabel, upstreamErrorOutcomeLabel, upstreamErrorOutcomeTone } from '#lib/observation-labels.js'
+import { resolveExecutionBackend } from '#lib/observation-worker.js'
+import { formatPhysicalMetricsSummary } from '#lib/physical-metrics.js'
 import type { UpstreamErrorSummary } from '#lib/types.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import {
@@ -39,11 +41,12 @@ const columns = helper.columns([
     enableSorting: false,
     meta: { width: 'compact', cellClass: 'font-technical text-xs tabular-nums' },
   }),
-  helper.accessor('provider_name', {
-    header: () => m.observation_upstream_provider(),
-    size: 76,
+  helper.accessor((row) => resolveExecutionBackend(row).label, {
+    id: 'execution-backend',
+    header: () => m.observation_execution_backend(),
+    size: 176,
     enableSorting: false,
-    cell: ({ row }) => renderSnippet(clippedCell, row.original.provider_name),
+    cell: ({ row }) => renderSnippet(backendCell, row.original),
     meta: { width: 'compact', cellClass: 'max-w-0' },
   }),
   helper.accessor(upstreamModelLabel, {
@@ -106,6 +109,18 @@ const columns = helper.columns([
   <span class="block truncate" title={value}>{value}</span>
 {/snippet}
 
+{#snippet backendCell(error: UpstreamErrorSummary)}
+  {@const backend = resolveExecutionBackend(error)}
+  <div class="flex min-w-0 items-center gap-1.5" data-backend-kind={backend.kind}>
+    <span class="min-w-0 truncate" title={backend.label}>{backend.label}</span>
+    {#if backend.isWorker}
+      <Badge variant="secondary" class="h-4 shrink-0 rounded-sm px-1.5 text-[10px] font-medium">
+        {m.observation_backend_worker_badge()}
+      </Badge>
+    {/if}
+  </div>
+{/snippet}
+
 {#snippet requestTime(error: UpstreamErrorSummary)}
   <button
     class="text-start underline-offset-4 hover:underline"
@@ -157,6 +172,7 @@ const columns = helper.columns([
   <!-- 窄工作区：先上游模型、结果、实际错误与时间，再列出供应商、路由模型、客户端、状态和耗时。 -->
   <ul class="mobile-list" aria-label={m.observation_upstream_errors()} aria-busy={loading || undefined}>
     {#each items as error (error.id)}
+      {@const physicalSummary = formatPhysicalMetricsSummary(error)}
       <!-- 行本身只响应指针；键盘用户通过行内时间按钮打开详情，避免在按钮内嵌套按钮。 -->
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
       <li class="failure-row" onclick={() => onselect(error)}>
@@ -174,14 +190,18 @@ const columns = helper.columns([
             .join(' · ')}
         </p>
         <dl class="failure-facts">
-          <dt>{m.observation_upstream_provider()}</dt>
-          <dd>{error.provider_name}</dd>
+          <dt>{m.observation_execution_backend()}</dt>
+          <dd>{@render backendCell(error)}</dd>
           <dt>{m.observation_upstream_route_model()}</dt>
           <dd>{routeModelLabel(error)}</dd>
           <dt>{m.failed_request_client()}</dt>
           <dd>{clientLabel(error)}</dd>
           <dt>{m.failed_request_duration()}</dt>
           <dd class="font-technical tabular-nums">{durationLabel(error)}</dd>
+          {#if physicalSummary}
+            <dt>{m.observation_physical_usage()}</dt>
+            <dd class="font-technical tabular-nums">{physicalSummary}</dd>
+          {/if}
         </dl>
       </li>
     {/each}

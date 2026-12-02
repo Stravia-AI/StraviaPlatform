@@ -1,5 +1,6 @@
 import { payloadRecord, payloadString } from './observation-payload'
-import type { InteractionDetail, LiveContentBlock, RunDetail } from './types/observation'
+import { parsePlatformToolDiagnostics } from './observation-worker'
+import type { InteractionDetail, LiveContentBlock, PlatformToolDiagnostics, RunDetail } from './types/observation'
 
 export interface ThinkingActivity {
   kind: 'thinking'
@@ -31,6 +32,7 @@ export interface ToolActivity {
   status: 'running' | 'waiting' | 'returned' | 'error' | 'missing-result'
   reason?: string
   input?: unknown
+  diagnostics?: PlatformToolDiagnostics
   results: ActivityToolResult[]
   receiveOrder?: number
   sequence?: number
@@ -154,6 +156,8 @@ function durableActivities(detail: InteractionDetail): Map<string, ObservationAc
       } else if (event.kind === 'platform_tool_finished' && entry?.source === 'platform') {
         entry.activity.live = false
         entry.activity.status = payload.status === 'failed' ? 'error' : 'returned'
+        const diagnostics = parsePlatformToolDiagnostics(payload)
+        if (diagnostics) entry.activity.diagnostics = diagnostics
         if (Object.hasOwn(payload, 'content')) {
           entry.activity.results.push({
             id: identity(...prefix, 'platform-result', event.sequence),

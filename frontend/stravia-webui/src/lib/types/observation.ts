@@ -46,6 +46,8 @@ export interface ClientErrorDetail {
   snapshot_sequence: number
 }
 
+export type ExecutionBackendKind = 'provider' | 'worker'
+
 export type UpstreamErrorOutcome = 'recovered' | 'caused_failure' | 'in_progress' | 'interrupted'
 
 export type UpstreamErrorQuery = Omit<ForestQuery, 'status'> & { outcome?: UpstreamErrorOutcome }
@@ -59,10 +61,17 @@ export interface UpstreamErrorSummary {
   request_id: string
   started_at: number
   duration_ms: number | null
+  backend_kind?: ExecutionBackendKind
   provider_id: string | null
-  provider_name: string
+  provider_name: string | null
+  worker_id?: string | null
+  worker_name?: string | null
+  engine_id?: string | null
   /** 实际发往上游的模型。 */
   upstream_model: string | null
+  image_count?: number | null
+  input_characters?: number | null
+  audio_duration_ms?: number | null
   /** 客户端请求的路由模型。 */
   model: string | null
   model_display_name: string | null
@@ -87,9 +96,16 @@ export interface UpstreamAttemptTiming {
   started_at: number
   duration_ms: number | null
   status: string
+  backend_kind?: ExecutionBackendKind
   provider_id: string | null
-  provider_name: string
+  provider_name: string | null
+  worker_id?: string | null
+  worker_name?: string | null
+  engine_id?: string | null
   upstream_model: string | null
+  image_count?: number | null
+  input_characters?: number | null
+  audio_duration_ms?: number | null
   status_code: number | null
   error_code: string | null
   error_source: FailureDiagnostic['source']
@@ -111,6 +127,9 @@ export interface ConfirmedUsage {
   cache_read_tokens: number | null
   cache_write_tokens: number | null
   reasoning_tokens: number | null
+  image_count?: number | null
+  input_characters?: number | null
+  audio_duration_ms?: number | null
   coverage?: UsageCoverage
 }
 
@@ -142,6 +161,7 @@ export interface ForestQuery {
   cursor?: string
   limit?: number
   provider?: string
+  worker?: string
   model?: string
   api_key?: string
   status?: string
@@ -269,13 +289,19 @@ export interface ObservationChange {
   error_source?: FailureDiagnostic['source']
 }
 
-export type ToolExecutionLocation = 'platform_local' | 'worker_offloaded' | 'fallback_to_platform'
+export type ToolExecutionLocation =
+  | 'platform_local'
+  | 'local'
+  | 'worker_offloaded'
+  | 'remote_worker'
+  | 'fallback_to_platform'
 
-export type WebFetchStage = 'stage1_builtin_http' | 'stage2_web_provider'
+export type WebFetchStage = 'stage1_builtin_http' | 'stage2_web_provider' | 'audio_stt_bridge'
 
 export interface PlatformToolDiagnostics {
   execution_location?: ToolExecutionLocation | (string & {}) | null
   worker_id?: string | null
+  worker_name?: string | null
   web_provider_id?: string | null
   fetch_stage?: WebFetchStage | (string & {}) | null
   fallback_reason?: string | null

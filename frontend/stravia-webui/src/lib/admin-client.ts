@@ -84,6 +84,7 @@ import type {
   ProviderStats,
   StatsOverview,
   StatsSeries,
+  WorkerStats,
   TargetGroupThinkingRegenerateInput,
   TargetGroupThinkingResetInput,
   TargetRuntimeStatus,
@@ -202,6 +203,7 @@ function statsPath(path: string, window?: StatsWindow, bucket?: number, filter?:
   const ids = {
     provider_ids: filter && 'provider_ids' in filter ? filter.provider_ids.join(',') : undefined,
     api_key_ids: filter && 'api_key_ids' in filter ? filter.api_key_ids.join(',') : undefined,
+    worker_ids: filter && 'worker_ids' in filter ? filter.worker_ids.join(',') : undefined,
   }
   return `${path}${queryString({ ...window, bucket, ...ids })}`
 }
@@ -580,6 +582,7 @@ export const admin = {
         'GET',
         `/observations/interactions/${encodeURIComponent(id)}${queryString({
           provider: query.provider,
+          worker: query.worker,
           model: query.model,
           api_key: query.api_key,
           status: query.status,
@@ -633,6 +636,7 @@ export const admin = {
       request<StatsSeries[]>('GET', statsPath('/stats/series', window, bucket, filter)),
     models: (window?: StatsWindow) => request<ModelStats[]>('GET', statsPath('/stats/models', window)),
     providers: (window?: StatsWindow) => request<ProviderStats[]>('GET', statsPath('/stats/providers', window)),
+    workers: (window?: StatsWindow) => request<WorkerStats[]>('GET', statsPath('/stats/workers', window)),
     apiKeys: (window?: StatsWindow) => request<ApiKeyStats[]>('GET', statsPath('/stats/api-keys', window)),
   },
   allowances: {
