@@ -753,6 +753,15 @@ impl Gateway {
                 },
                 crate::worker::WorkerControlPlaneConfig::default(),
             ));
+        let worker_engine_upstream_source: Arc<
+            parking_lot::RwLock<Arc<dyn crate::worker::WorkerEngineUpstreamSource>>,
+        > = Arc::new(parking_lot::RwLock::new(Arc::new(
+            crate::worker::GitHubAudioCppSource::new(http_client.clone()),
+        )));
+        let worker_download_scheduler = Arc::new(crate::worker::WorkerDownloadScheduler::new(
+            Arc::clone(&storage),
+            Arc::clone(&worker_connection_registry),
+        ));
         let mut gw = Self {
             config,
             storage,
@@ -828,10 +837,12 @@ impl Gateway {
             worker_entitlement_provider,
             worker_admission_policy,
             worker_extension_registry,
+            worker_engine_upstream_source,
             orphan_ephemeral_cleaner,
             sidecar_bootstrap,
             worker_auth,
             worker_connection_registry,
+            worker_download_scheduler,
             worker_stream_broker,
             ephemeral_transfer_store,
             worker_transfer_service,
@@ -887,6 +898,16 @@ impl Gateway {
         if !ext.worker_extension_handlers.is_empty() {
             *gw.worker_extension_registry.write() =
                 crate::worker::WorkerExtensionRegistry::new(ext.worker_extension_handlers)?;
+        }
+        if let Some(source) = ext.worker_engine_upstream_source.take() {
+            *gw.worker_engine_upstream_source.write() = source;
+        }
+        {
+            let scheduler = Arc::clone(&gw.worker_download_scheduler);
+            let cancel = gw.lifecycle.cancellation.clone();
+            gw.lifecycle.spawn(async move {
+                scheduler.run_event_loop(cancel).await;
+            });
         }
         configure_gateway_extensions(
             &mut gw,

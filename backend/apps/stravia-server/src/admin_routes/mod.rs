@@ -184,8 +184,81 @@ fn create_router_inner(
             post(workers::rotate_worker_credentials_handler),
         )
         .route(
+            "/workers/{id}/components",
+            get(workers::list_worker_components_handler),
+        )
+        .route(
+            "/workers/{id}/components/{component_id}",
+            delete(workers::uninstall_worker_component_handler),
+        )
+        .route(
+            "/workers/{id}/components/{component_id}/preflight",
+            post(workers::preflight_worker_component_handler),
+        )
+        .route(
+            "/workers/{id}/components/{component_id}/install",
+            post(workers::install_worker_component_handler),
+        )
+        .route(
             "/workers/{id}/models",
             get(workers::list_worker_models_handler),
+        )
+        .route(
+            "/workers/{id}/models/discover",
+            get(workers::discover_worker_models_handler),
+        )
+        .route(
+            "/workers/{id}/models/hub-resolve",
+            post(workers::hub_resolve_worker_models_handler),
+        )
+        .route(
+            "/workers/{id}/models/card",
+            post(workers::fetch_worker_model_card_handler),
+        )
+        .route(
+            "/workers/{id}/models/license-acceptances",
+            post(workers::record_worker_model_license_acceptance_handler),
+        )
+        .route(
+            "/workers/{id}/models/probe-local",
+            post(workers::probe_local_worker_models_handler),
+        )
+        .route(
+            "/workers/{id}/models/import-local",
+            post(workers::import_local_worker_models_handler),
+        )
+        .route(
+            "/workers/{id}/models/{engine_id}/{model_id}",
+            put(workers::update_worker_model_handler).delete(workers::delete_worker_model_handler),
+        )
+        .route(
+            "/workers/{id}/models/{engine_id}/{model_id}/check-update",
+            post(workers::check_worker_model_update_handler),
+        )
+        .route(
+            "/workers/{id}/model-downloads",
+            get(workers::list_worker_model_downloads_handler)
+                .post(workers::enqueue_worker_model_download_handler),
+        )
+        .route(
+            "/workers/{id}/model-downloads/{job_id}/pause",
+            post(workers::pause_worker_model_download_handler),
+        )
+        .route(
+            "/workers/{id}/model-downloads/{job_id}/resume",
+            post(workers::resume_worker_model_download_handler),
+        )
+        .route(
+            "/workers/{id}/model-downloads/{job_id}/retry",
+            post(workers::retry_worker_model_download_handler),
+        )
+        .route(
+            "/workers/{id}/model-downloads/{job_id}/cancel",
+            post(workers::cancel_worker_model_download_handler),
+        )
+        .route(
+            "/workers/{id}/storage/gc",
+            post(workers::gc_worker_storage_handler),
         )
         .route(
             "/workers/{id}/tasks",
