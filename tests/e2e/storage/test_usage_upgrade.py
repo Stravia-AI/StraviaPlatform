@@ -101,6 +101,7 @@ def assert_retained_contract(env, actual):
         **historical_money("models"),
         "model_id": "deleted-model", "deleted": True, "model": "Old Model",
         "request_count": 2, "total_input_tokens": 8, "total_output_tokens": 0,
+        "total_cache_read_tokens": 2, "total_cache_write_tokens": None,
         "total_reasoning_tokens": None, "avg_duration_ms": 200,
     }]
     assert actual["providers"] == [{
@@ -338,6 +339,7 @@ def assert_classification_contract(env, actual):
         **historical_money("models"),
         "model_id": "route-x", "deleted": True, "model": "Model X",
         "request_count": 3, "total_input_tokens": 8, "total_output_tokens": 4,
+        "total_cache_read_tokens": 2, "total_cache_write_tokens": 1,
         "total_reasoning_tokens": 0, "avg_duration_ms": 100,
     }]
     assert actual["providers"] == [{
@@ -364,6 +366,7 @@ def assert_classification_contract(env, actual):
         **historical_money("models"),
         "model_id": "route-x", "deleted": True, "model": "Model X",
         "request_count": 1, "total_input_tokens": 6, "total_output_tokens": 3,
+        "total_cache_read_tokens": 1, "total_cache_write_tokens": None,
         "total_reasoning_tokens": None, "avg_duration_ms": 300,
     }]
     assert stats(env, "providers", start_at=4500000, end_at=5400000) == [{

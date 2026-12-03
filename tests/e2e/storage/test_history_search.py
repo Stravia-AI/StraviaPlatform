@@ -347,14 +347,15 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
     0065 幂等升级 PostgreSQL 释放触发器为语句级，SQLite 为空操作；
     0066 为 api_keys 增加 allow_all_models 列并刷新 SQLite 布尔触发器；
     0067 为 media_derivatives 增加 profile_key 列并将主键扩展为 (principal, source_artifact_id, profile_key)；
-    0068 刷新统计源视图、回填 api_key 统计检查点并新增独立模型分布窄桶表、视图与触发器。
+    0068 刷新统计源视图、回填 api_key 统计检查点并新增独立模型分布窄桶表、视图与触发器；
+    0069 为模型分布窄桶表与检查点表增加 Token 汇总列并刷新源视图、函数与触发器。
     """
     if server.dsn is not None:
         import psycopg
 
         with psycopg.connect(server.dsn) as connection:
             versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, 69)], versions
+            assert versions == [(v,) for v in range(51, 70)], versions
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
@@ -437,7 +438,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 "ALTER TABLE vendor_plugins ADD CONSTRAINT vendor_plugins_source_check"
                 " CHECK (source IN ('builtin', 'local'))"
             )
-            connection.execute("DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 68")
+            connection.execute("DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 69")
             [(latest,)] = connection.execute("SELECT MAX(version) FROM _sqlx_migrations").fetchall()
     else:
         # 0012 定义的 Target 表正是 0054 之前的形态；复用其建表、复制和约束。
@@ -445,7 +446,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
         target_schema = migration[migration.index("CREATE TABLE model_backends_new"):migration.index("-- RPM")]
         with closing(sqlite3.connect(server.data_dir / "db" / "gateway.db")) as connection, connection:
             versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, 69)], versions
+            assert versions == [(v,) for v in range(51, 70)], versions
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
@@ -554,7 +555,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 " INSERT INTO vendor_plugins_old SELECT vendor_id, version, source, descriptor, digest,"
                 " revision, data_epoch, installed_at FROM vendor_plugins;"
                 " DROP TABLE vendor_plugins; ALTER TABLE vendor_plugins_old RENAME TO vendor_plugins;"
-                " DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 68;"
+                " DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 69;"
             )
             [(latest,)] = connection.execute("SELECT MAX(version) FROM _sqlx_migrations").fetchall()
     assert latest == 50, latest
