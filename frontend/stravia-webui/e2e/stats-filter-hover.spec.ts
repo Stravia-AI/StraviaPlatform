@@ -257,15 +257,15 @@ test('mobile rows select by tap or Enter and expose the pressed state', async ({
   await expect(metric(page, 'Input Tokens')).toContainText('600')
 })
 
-test('hovering a Token activity cell shows that period in composition and models, and a range ending there in the trends', async ({
+test('hovering a Token activity bar shows that period in composition and models, and a range ending there in the trends', async ({
   page,
 }) => {
   const requests = await openUsage(page)
   const legend = region(page, 'Token breakdown').getByRole('listitem')
   await expect(legend).toHaveCount(4)
 
-  await page.locator(`.token-activity-cell[data-start="${SPECIAL}"]`).hover()
-  // 构成只含该格上报的分类；图例名不带 “Token” 后缀。
+  await page.locator(`[data-bucket-start="${SPECIAL}"]`).hover()
+  // 构成只含该柱上报的分类；图例名不带 “Token” 后缀。
   await expect(legend).toHaveCount(2)
   await expect(legend.filter({ hasText: 'Input' })).toContainText('80%')
   await expect(legend.filter({ hasText: 'Output' })).toContainText('20%')
@@ -281,7 +281,7 @@ test('hovering a Token activity cell shows that period in composition and models
         Number(url.searchParams.get('end_at')) === SPECIAL + QUARTER,
     ),
   ).toBe(true)
-  // 延迟与成功率看与所选窗口等长、止于该格结束的区间。
+  // 延迟与成功率看与所选窗口等长、止于该柱结束的区间。
   const viewEnd = SPECIAL + QUARTER
   const viewStart = viewEnd - 6 * HOUR
   expect(
@@ -388,10 +388,12 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
               model_id: 'openai/gpt-4o',
               canonical_id: 'openai/gpt-4o',
               deleted: false,
-              model: 'GPT-4o',
+              model: 'Gemini 4.0 Pro',
               request_count: 50,
-              total_input_tokens: null,
-              total_output_tokens: null,
+              total_input_tokens: 100,
+              total_output_tokens: 100,
+              total_cache_read_tokens: 800,
+              total_cache_write_tokens: 0,
               total_reasoning_tokens: null,
               avg_duration_ms: null,
               currency: CURRENCY,
@@ -406,10 +408,12 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
               model_id: 'anthropic/claude-sonnet-4-5',
               canonical_id: 'anthropic/claude-sonnet-4-5',
               deleted: false,
-              model: 'Claude Sonnet 4.5',
+              model: 'Gemini 4.0 Flash',
               request_count: 30,
-              total_input_tokens: null,
-              total_output_tokens: null,
+              total_input_tokens: 300,
+              total_output_tokens: 100,
+              total_cache_read_tokens: null,
+              total_cache_write_tokens: null,
               total_reasoning_tokens: null,
               avg_duration_ms: null,
               currency: CURRENCY,
@@ -430,8 +434,10 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
               deleted: false,
               model: 'Gemini 2.5 Pro',
               request_count: 10,
-              total_input_tokens: null,
-              total_output_tokens: null,
+              total_input_tokens: 50,
+              total_output_tokens: 50,
+              total_cache_read_tokens: null,
+              total_cache_write_tokens: null,
               total_reasoning_tokens: null,
               avg_duration_ms: null,
               currency: CURRENCY,
@@ -444,8 +450,10 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
               deleted: false,
               model: 'DeepSeek V3',
               request_count: 5,
-              total_input_tokens: null,
-              total_output_tokens: null,
+              total_input_tokens: 40,
+              total_output_tokens: 10,
+              total_cache_read_tokens: null,
+              total_cache_write_tokens: null,
               total_reasoning_tokens: null,
               avg_duration_ms: null,
               currency: CURRENCY,
@@ -458,8 +466,10 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
               deleted: false,
               model: 'Qwen 3',
               request_count: 3,
-              total_input_tokens: null,
-              total_output_tokens: null,
+              total_input_tokens: 15,
+              total_output_tokens: 5,
+              total_cache_read_tokens: 20,
+              total_cache_write_tokens: null,
               total_reasoning_tokens: null,
               avg_duration_ms: null,
               currency: CURRENCY,
@@ -472,8 +482,10 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
               deleted: false,
               model: 'Custom Local',
               request_count: 2,
-              total_input_tokens: null,
-              total_output_tokens: null,
+              total_input_tokens: 5,
+              total_output_tokens: 15,
+              total_cache_read_tokens: 40,
+              total_cache_write_tokens: null,
               total_reasoning_tokens: null,
               avg_duration_ms: null,
               currency: CURRENCY,
@@ -489,6 +501,8 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
               request_count: 100,
               total_input_tokens: 600,
               total_output_tokens: 100,
+              total_cache_read_tokens: 200,
+              total_cache_write_tokens: 10,
               total_reasoning_tokens: null,
               avg_duration_ms: 100,
               currency: CURRENCY,
@@ -504,26 +518,55 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
 
   await page.setViewportSize({ width: 1600, height: 1000 })
   await page.goto('/stats')
+  const breakdownRegion = region(page, 'Token breakdown')
   const modelsRegion = region(page, 'Models')
   await expect(modelsRegion.getByText('Route Main')).toBeVisible()
 
   await modelsRegion.getByRole('radio', { name: 'Upstream', exact: true }).click()
-  await expect(modelsRegion.getByText('GPT-4o')).toBeVisible()
+  const proLabel = modelsRegion.getByText('Gemini 4.0 Pro', { exact: true })
+  const flashLabel = modelsRegion.getByText('Gemini 4.0 Flash', { exact: true })
+  await expect(proLabel).toBeVisible()
+  await expect(flashLabel).toBeVisible()
+  // 长模型名在默认桌面宽度下完整可见，不再被截断成相同前缀。
+  expect(await proLabel.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+  expect(await flashLabel.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
   expect(
     requests.some((url) => url.pathname.endsWith('/models') && url.searchParams.get('group_by') === 'upstream'),
   ).toBe(true)
 
-  // 合并了多个供应商变体的模型悬停展示变体明细。
-  await modelsRegion.getByText('GPT-4o').hover()
+  // 合并了多个供应商变体的模型悬停展示变体明细，并同步更新左侧 Token 构成。
+  await proLabel.hover()
   const tooltip = page.locator('[data-slot="tooltip-content"][data-state$="open"]')
   await expect(tooltip).toContainText('OpenAI')
   await expect(tooltip).toContainText('gpt-4o')
   await expect(tooltip).toContainText('OpenRouter')
   await expect(tooltip).toContainText('openai/gpt-4o')
+  await expect(breakdownRegion.getByText('Gemini 4.0 Pro', { exact: true })).toBeVisible()
+  await expect(breakdownRegion.getByText('1K', { exact: true })).toBeVisible()
+  await expect(breakdownRegion.getByRole('listitem').filter({ hasText: 'Cache read' })).toContainText('80%')
+
+  // 点击锁定模型后移开指针，左侧 Token 构成保持该模型占比；点清除按钮恢复窗口总览。
+  await flashLabel.click()
+  await page.mouse.move(5, 5)
+  await expect(breakdownRegion.getByText('Gemini 4.0 Flash', { exact: true })).toBeVisible()
+  await expect(breakdownRegion.getByText('400', { exact: true })).toBeVisible()
+  await expect(breakdownRegion.getByRole('listitem').filter({ hasText: 'Input' })).toContainText('75%')
+  await expect(breakdownRegion.getByRole('listitem').filter({ hasText: 'Output' })).toContainText('25%')
+
+  // 悬停“Other”可临时预览其余长尾模型合并后的 Token 占比，移开后回到已锁定模型。
+  const otherButton = modelsRegion.getByRole('button', { name: 'Show 2 other models' })
+  await otherButton.hover()
+  await expect(breakdownRegion.getByText('100', { exact: true })).toBeVisible()
+  await expect(breakdownRegion.getByRole('listitem').filter({ hasText: 'Cache read' })).toContainText('60%')
 
   // 点击“Other”展开长尾模型 Popover。
-  await modelsRegion.getByRole('button', { name: 'Show 2 other models' }).click()
+  await otherButton.click()
   const popover = page.locator('[data-slot="popover-content"]')
   await expect(popover).toContainText('Qwen 3')
   await expect(popover).toContainText('Custom Local')
+  await page.keyboard.press('Escape')
+
+  await breakdownRegion.getByRole('button', { name: 'Clear model selection', exact: true }).click()
+  await expect(breakdownRegion.getByText('Gemini 4.0 Flash', { exact: true })).toHaveCount(0)
+  await expect(breakdownRegion.getByText('910', { exact: true })).toBeVisible()
 })

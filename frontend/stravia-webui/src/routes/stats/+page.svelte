@@ -1,5 +1,6 @@
 <script lang="ts">
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
+import XIcon from '@lucide/svelte/icons/x'
 import { onMount, type Snippet } from 'svelte'
 import {
   liveStatsWindow,
@@ -42,12 +43,13 @@ import {
   formatTps,
 } from '#lib/format.js'
 import {
-  buildActivityGrid,
   buildAvailabilityChart,
   buildAvailabilitySummary,
   buildLatencyChart,
+  buildTokenActivityChart,
   hoverWindows,
-  planActivityGrid,
+  sumTokenBreakdown,
+  tokenActivityBucketSeconds,
   tokenBreakdown,
   type AvailabilityMode,
   type DonutSlice,
@@ -69,7 +71,7 @@ import AvailabilitySummary from '#lib/components/availability-summary.svelte'
 import LatencySpeedChart from '#lib/components/latency-speed-chart.svelte'
 import LatencySpeedSummary from '#lib/components/latency-speed-summary.svelte'
 import StatsDonut from '#lib/components/stats-donut.svelte'
-import TokenActivityGrid from '#lib/components/token-activity-grid.svelte'
+import TokenActivityChart from '#lib/components/token-activity-chart.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -192,6 +194,9 @@ let live = $state(storedView?.live ?? true)
 let window = $state.raw<StatsWindow>(storedView?.window ?? liveStatsWindow(24 * HOUR_MS))
 let modelGroupBy = $state<StatsModelGroupBy>(storedView?.modelGroupBy ?? 'route')
 let openModelTooltipKey = $state<string | null>(null)
+let hoveredModelKey = $state<string | null>(null)
+let selectedModelKey = $state<string | null>(null)
+let otherModelsOpen = $state(false)
 let rangeOpen = $state(false)
 let draftStart = $state('')
 let draftEnd = $state('')
@@ -208,23 +213,7 @@ const endIssue = $derived.by(() => {
 const validDraftRange = $derived(startIssue == null && endIssue == null)
 const hoursNumber = $derived(spanMs / HOUR_MS)
 const seriesBucketSeconds = $derived(statsPresentationBucket(spanMs, 3_600))
-const activityBucketSeconds = $derived(
-  statsPresentationBucket(
-    spanMs,
-    hoursNumber <= 6 ? 900 : hoursNumber <= 24 ? 3_600 : hoursNumber <= 72 ? 21_600 : 86_400,
-  ),
-)
-let activityWidth = $state(0)
-let activityHeight = $state(0)
-const activityPlan = $derived(
-  planActivityGrid({
-    startMs: window.start_at,
-    endMs: window.end_at,
-    bucketMs: activityBucketSeconds * 1_000,
-    widthPx: activityWidth,
-    heightPx: activityHeight,
-  }),
-)
+const activityBucketSeconds = $derived(tokenActivityBucketSeconds(spanMs))
 
 // 供应商与 API 密钥互斥：长期汇总桶只按单一维度累计，二者无法组合筛选。
 // 选择以行 id 记录；供应商只有 provider_id 非空的行可选。
@@ -291,26 +280,29 @@ function keepWithinWindow<T>(
 
 // Token 活动图固定跟随所选窗口，是悬停的来源，不随悬停区间移动。
 const activityQuery = createQuery(() => {
-  const plan = activityPlan
+  const view = window
   const filter = statsFilter
-  const range = { start_at: plan.startMs, end_at: plan.endMs }
+  const bucketSeconds = activityBucketSeconds
   return {
-    queryKey: statsKey('stats-series', range, filter, plan.bucketMs / 1_000),
-    queryFn: () => admin.stats.series(range, plan.bucketMs / 1_000, filter),
+    queryKey: statsKey('stats-series', view, filter, bucketSeconds),
+    queryFn: () => admin.stats.series(view, bucketSeconds, filter),
     placeholderData: keepWithinWindow<StatsSeries[]>,
-    enabled: activityWidth > 0 && activityHeight > 0,
     refetchInterval: 30_000,
   }
 })
-const activityGrid = $derived(
-  buildActivityGrid(activityQuery.data ?? [], {
-    startMs: activityPlan.startMs,
-    endMs: activityPlan.endMs,
-    bucketMs: activityQuery.data?.[0]?.bucket_ms ?? activityPlan.bucketMs,
+const activityBucketMs = $derived(activityQuery.data?.[0]?.bucket_ms ?? activityBucketSeconds * 1_000)
+const tokenActivityChart = $derived(
+  buildTokenActivityChart(activityQuery.data ?? [], {
+    startMs: window.start_at,
+    endMs: window.end_at,
+    bucketMs: activityBucketMs,
   }),
 )
+const hasTokenActivity = $derived(
+  (activityQuery.data ?? []).some((row) => row.total_input_tokens != null || row.total_output_tokens != null),
+)
 
-// 悬停格：落稳后才驱动其余面板，避免指针划过时逐格发请求，也避免在方格间隙里来回闪烁。
+// 悬停柱：落稳后才驱动其余面板，避免指针划过时逐桶发请求，也避免在柱间来回闪烁。
 const HOVER_ENTER_MS = 120
 const HOVER_LEAVE_MS = 240
 let hoverAt = $state.raw<{ start: number; windowStart: number; windowEnd: number } | null>(null)
@@ -322,13 +314,13 @@ function previewCell(start: number | null): void {
     start == null ? HOVER_LEAVE_MS : HOVER_ENTER_MS,
   )
 }
-// 方格随窗口重建后不会收到 pointerleave，所以悬停记录绑定落稳时的窗口，窗口变化即失效。
-const hoverCell = $derived.by(() => {
+// 柱子随窗口重建后可能不触发 pointerleave，所以悬停记录绑定落稳时的窗口，窗口变化即失效。
+const hoverPoint = $derived.by(() => {
   if (hoverAt == null || hoverAt.windowStart !== window.start_at || hoverAt.windowEnd !== window.end_at) return null
   const start = hoverAt.start
-  return activityGrid.cells.find((cell) => cell.start === start) ?? null
+  return tokenActivityChart.find((point) => point.start === start) ?? null
 })
-const hover = $derived(hoverCell ? hoverWindows(window, hoverCell.start, activityGrid.bucketMs) : null)
+const hover = $derived(hoverPoint ? hoverWindows(window, hoverPoint.start, activityBucketMs) : null)
 // 延迟与成功率看与所选窗口等长、止于悬停格的区间；构成与模型只看悬停格自身的时段。
 const viewWindow = $derived(hover?.view ?? window)
 const periodWindow = $derived(hover?.period ?? window)
@@ -668,6 +660,42 @@ function modelForSlice(key: string): ModelStats | undefined {
   return topModelEntries.find((entry) => entry.key === key)?.item
 }
 
+// 窗口或筛选变化后，旧选中的模型若不在当前分项中自动失效，无需用 effect 同步。
+const validSelectedModelKey = $derived(
+  selectedModelKey != null &&
+    selectedModelKey !== '__other__' &&
+    modelSlices.some((slice) => slice.key === selectedModelKey)
+    ? selectedModelKey
+    : null,
+)
+const activeModelKey = $derived(hoveredModelKey ?? validSelectedModelKey)
+const activeModelInfo = $derived.by(() => {
+  if (activeModelKey == null) return null
+  if (activeModelKey === '__other__') {
+    return otherModelStats.length > 0 ? { label: m.stats_other(), tokens: sumTokenBreakdown(otherModelStats) } : null
+  }
+  const item = modelForSlice(activeModelKey)
+  return item ? { label: modelDisplayLabel(item), tokens: sumTokenBreakdown([item]) } : null
+})
+const tokenBreakdownNote = $derived.by(() => {
+  if (activeModelInfo && periodNote) return `${activeModelInfo.label} · ${periodNote}`
+  if (activeModelInfo) return activeModelInfo.label
+  return periodNote
+})
+
+function toggleModelSelection(key: string): void {
+  if (key === '__other__') return
+  selectedModelKey = validSelectedModelKey === key ? null : key
+}
+
+function handleModelSliceSelect(slice: DonutSlice): void {
+  if (slice.key === '__other__') {
+    if (otherModelStats.length > 0) otherModelsOpen = true
+    return
+  }
+  toggleModelSelection(slice.key)
+}
+
 const TOKEN_ORDER: readonly TokenCategoryKey[] = ['input', 'output', 'cache-read', 'cache-write']
 const TOKEN_PALETTE = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--chart-4)']
 // 图例只写分项名；“Token”是这块面板的共同单位，不在每一项后重复。
@@ -689,9 +717,13 @@ const EMPTY_TOKENS = {
   total_cache_read_tokens: 0,
   total_cache_write_tokens: 0,
 }
-// 悬停时的构成来自活动图同一时间桶的那一行，无需再请求；该时段没有记录就是零用量。
+// 悬停/选中模型时优先展示该模型的 Token 构成；其次展示活动图悬停时段；默认展示整窗总览。
 const tokenSource = $derived(
-  hoverCell ? (activityQuery.data?.find((row) => row.bucket_start === hoverCell.start) ?? EMPTY_TOKENS) : overview,
+  activeModelInfo != null
+    ? activeModelInfo.tokens
+    : hoverPoint != null
+      ? (activityQuery.data?.find((row) => row.bucket_start === hoverPoint.start) ?? EMPTY_TOKENS)
+      : overview,
 )
 // 未上报的类别不计入占比，避免把"未报告"显示成 0%。
 const tokenPie = $derived.by((): { slices: DonutSlice[]; total: number } | null => {
@@ -853,15 +885,17 @@ const selectedPresetLabel = $derived(
   {/if}
 {/snippet}
 
-<!-- 悬停说明只在标题行内截断，绝不换行：它出现与消失不能改变标题行高度，否则指针下的方格会被挤到别处。 -->
-{#snippet sectionTitle(id: string, title: string, hint?: string, note?: string | null)}
+<!-- 悬停说明只在标题行内截断，绝不换行：它出现与消失不能改变标题行高度，否则指针下的图形会被挤到别处。 -->
+{#snippet sectionTitle(id: string, title: string, hint?: string, note?: string | null, technicalNote = true)}
   <div class="flex min-w-0 items-center gap-x-2">
     <div class="flex shrink-0 items-center gap-1.5">
       <h2 {id} class="route-section-title">{title}</h2>
       {#if hint}<Field.Help {hint} />{/if}
     </div>
     {#if note}
-      <span class="min-w-0 truncate font-technical text-xs text-muted-foreground tabular-nums" title={note}>
+      <span
+        class={['min-w-0 truncate text-xs text-muted-foreground tabular-nums', technicalNote && 'font-technical']}
+        title={note}>
         {note}
       </span>
     {/if}
@@ -924,24 +958,40 @@ const selectedPresetLabel = $derived(
       <section
         class="route-section flex flex-col @min-[80rem]/route-page:col-span-7 @min-[80rem]/route-page:row-span-2 @min-[80rem]/route-page:grid @min-[80rem]/route-page:grid-rows-subgrid"
         aria-labelledby="token-activity-title">
-        <div class="route-section-header">
+        <div class="route-section-header items-center">
           {@render sectionTitle('token-activity-title', m.stats_token_activity(), m.stats_token_activity_help())}
+          <ul class="font-technical flex shrink-0 items-center gap-3 text-xs text-muted-foreground" aria-hidden="true">
+            <li class="flex items-center gap-1.5">
+              <span class="size-2.5 shrink-0 rounded-[2px] bg-chart-1"></span>
+              {m.stats_input()}
+            </li>
+            <li class="flex items-center gap-1.5">
+              <span class="size-2.5 shrink-0 rounded-[2px] bg-chart-3"></span>
+              {m.stats_output()}
+            </li>
+          </ul>
         </div>
         <div
-          class={['h-40 min-w-0 flex flex-col justify-center py-2', BUSY]}
-          bind:clientWidth={activityWidth}
-          bind:clientHeight={activityHeight}
+          class={['min-w-0', BUSY]}
           data-busy={activityQuery.isPlaceholderData}
           aria-busy={activityQuery.isPlaceholderData}
-          data-activity-start={activityPlan.startMs}
-          data-activity-end={activityPlan.endMs}
-          data-activity-bucket={activityPlan.bucketMs}>
+          data-activity-start={window.start_at}
+          data-activity-end={window.end_at}
+          data-activity-bucket={activityBucketMs}>
           {#if activityQuery.error && activityQuery.data === undefined}
             {@render queryFailure(activityQuery.error, activityQuery.refetch, activityQuery.isFetching)}
-          {:else if activityWidth === 0 || activityHeight === 0 || activityQuery.isPending}
-            <Skeleton class="h-full w-full" />
+          {:else if activityQuery.isPending}
+            <Skeleton class="h-40" />
+          {:else if hasTokenActivity}
+            <div class="h-40 min-w-0">
+              <TokenActivityChart
+                data={tokenActivityChart}
+                bucketMs={activityBucketMs}
+                {formatBucket}
+                onhover={previewCell} />
+            </div>
           {:else}
-            <TokenActivityGrid model={activityGrid} cellPx={activityPlan.cellPx} onhover={previewCell} />
+            {@render stateLine(!hasTraffic ? m.stats_no_token_data() : m.stats_token_usage_unavailable())}
           {/if}
         </div>
       </section>
@@ -967,9 +1017,9 @@ const selectedPresetLabel = $derived(
       </section>
     </div>
 
-    <!-- 占比分区：环形图与图例保持 10–12rem 的有界尺寸，宽度交给请求成功率趋势。 -->
+    <!-- 占比分区：Token 构成保持紧凑，Models 留出完整模型名与变体徽章空间，其余宽度交给请求成功率趋势。 -->
     <div
-      class="grid gap-8 @min-[36rem]/route-page:grid-cols-2 @min-[80rem]/route-page:grid-cols-[minmax(0,1fr)_minmax(15rem,22rem)_minmax(15rem,22rem)] @min-[80rem]/route-page:gap-x-6">
+      class="grid gap-8 @min-[36rem]/route-page:grid-cols-2 @min-[80rem]/route-page:grid-cols-[minmax(0,1fr)_minmax(15rem,20rem)_minmax(20rem,28rem)] @min-[80rem]/route-page:gap-x-6">
       <section
         class="route-section @min-[36rem]/route-page:col-span-2 @min-[80rem]/route-page:col-span-1"
         aria-labelledby="availability-title">
@@ -998,19 +1048,40 @@ const selectedPresetLabel = $derived(
       </section>
 
       <section class="route-section" aria-labelledby="token-breakdown-title">
-        <div class="route-section-header min-h-7 items-center">
-          {@render sectionTitle(
-            'token-breakdown-title',
-            m.stats_token_breakdown(),
-            m.stats_token_breakdown_share(),
-            periodNote,
-          )}
+        <div class="route-section-header min-h-7 flex-nowrap items-center gap-x-2">
+          <div class="min-w-0 flex-1">
+            {@render sectionTitle(
+              'token-breakdown-title',
+              m.stats_token_breakdown(),
+              m.stats_token_breakdown_share(),
+              tokenBreakdownNote,
+              activeModelInfo == null,
+            )}
+          </div>
+          {#if validSelectedModelKey != null}
+            <button
+              type="button"
+              class="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-[background-color,color,transform] duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] hover:bg-accent hover:text-foreground active:scale-[0.96]"
+              aria-label={m.stats_clear_model_selection()}
+              title={m.stats_clear_model_selection()}
+              onclick={() => (selectedModelKey = null)}>
+              <XIcon class="size-3.5" aria-hidden="true" />
+            </button>
+          {/if}
         </div>
         <div
           class={['min-h-40', BUSY]}
-          data-busy={hoverCell ? activityQuery.isPlaceholderData : overviewQuery.isPlaceholderData}
-          aria-busy={hoverCell ? activityQuery.isPlaceholderData : overviewQuery.isPlaceholderData}>
-          {#if overviewQuery.error && overview === undefined}
+          data-busy={activeModelInfo
+            ? modelsQuery.isPlaceholderData
+            : hoverPoint
+              ? activityQuery.isPlaceholderData
+              : overviewQuery.isPlaceholderData}
+          aria-busy={activeModelInfo
+            ? modelsQuery.isPlaceholderData
+            : hoverPoint
+              ? activityQuery.isPlaceholderData
+              : overviewQuery.isPlaceholderData}>
+          {#if overviewQuery.error && overview === undefined && !activeModelInfo}
             {@render queryFailure(overviewQuery.error, overviewQuery.refetch, overviewQuery.isFetching)}
           {:else if tokenPie && tokenPie.total > 0}
             <StatsDonut slices={tokenPie.slices} palette={TOKEN_PALETTE} ariaLabel={m.stats_token_breakdown()}>
@@ -1021,11 +1092,15 @@ const selectedPresetLabel = $derived(
               {/snippet}
             </StatsDonut>
           {:else}{@render stateLine(
-              !hasTraffic
-                ? m.stats_no_token_data()
-                : tokenPie && tokenPie.slices.length > 0
+              activeModelInfo
+                ? tokenPie && tokenPie.slices.length > 0
                   ? m.stats_zero_tokens()
-                  : m.stats_token_usage_unavailable(),
+                  : m.stats_token_usage_unavailable()
+                : !hasTraffic
+                  ? m.stats_no_token_data()
+                  : tokenPie && tokenPie.slices.length > 0
+                    ? m.stats_zero_tokens()
+                    : m.stats_token_usage_unavailable(),
             )}{/if}
         </div>
       </section>
@@ -1041,6 +1116,9 @@ const selectedPresetLabel = $derived(
             onValueChange={(value: StatsModelGroupBy) => {
               modelGroupBy = value
               openModelTooltipKey = null
+              hoveredModelKey = null
+              selectedModelKey = null
+              otherModelsOpen = false
             }}
             ariaLabel={m.stats_model_group_by_label()}
             class="min-h-7 shrink-0 **:data-[slot=segmented-control-item]:min-h-5.5 **:data-[slot=segmented-control-item]:px-2 **:data-[slot=segmented-control-item]:text-xs" />
@@ -1056,7 +1134,10 @@ const selectedPresetLabel = $derived(
               slices={modelSlices}
               palette={MODEL_PALETTE}
               ariaLabel={modelShareHint}
-              labelClass="font-technical">
+              wrapLabel
+              selectedKey={validSelectedModelKey}
+              onactivechange={(slice: DonutSlice | null) => (hoveredModelKey = slice?.key ?? null)}
+              onselect={handleModelSliceSelect}>
               {#snippet center(active: DonutSlice | null)}
                 <span class="font-technical text-xl font-medium tabular-nums">
                   {formatCompactCount(active ? active.value : modelTotal)}
@@ -1065,7 +1146,7 @@ const selectedPresetLabel = $derived(
               {#snippet legendExtra(slice: DonutSlice)}
                 {#if slice.key === '__other__' && otherModelStats.length > 0}
                   <span
-                    class="font-technical inline-flex shrink-0 items-center gap-0.5 rounded-sm border border-border/70 bg-background/70 px-1 text-[11px] leading-4 text-muted-foreground tabular-nums dark:bg-background/50">
+                    class="font-technical mt-px inline-flex shrink-0 items-center gap-0.5 rounded-sm border border-border/70 bg-background/70 px-1 text-[11px] leading-4 whitespace-nowrap text-muted-foreground tabular-nums dark:bg-background/50">
                     +{otherModelStats.length}
                     <ChevronRightIcon class="size-3" aria-hidden="true" />
                   </span>
@@ -1073,7 +1154,7 @@ const selectedPresetLabel = $derived(
                   {@const variants = modelForSlice(slice.key)?.variants ?? []}
                   {#if variants.length > 1}
                     <span
-                      class="font-technical shrink-0 rounded-sm border border-border/70 bg-background/70 px-1 text-[11px] leading-4 text-muted-foreground tabular-nums dark:bg-background/50"
+                      class="font-technical mt-px shrink-0 rounded-sm border border-border/70 bg-background/70 px-1 text-[11px] leading-4 whitespace-nowrap text-muted-foreground tabular-nums dark:bg-background/50"
                       aria-label={m.stats_model_merged_variants_count({ count: variants.length })}>
                       ×{variants.length}
                     </span>
@@ -1084,10 +1165,10 @@ const selectedPresetLabel = $derived(
                 {@const item = slice.key === '__other__' ? undefined : modelForSlice(slice.key)}
                 {@const variants = modelGroupBy === 'upstream' ? (item?.variants ?? []) : []}
                 {#if slice.key === '__other__' && otherModelStats.length > 0}
-                  <Popover.Root>
+                  <Popover.Root bind:open={otherModelsOpen}>
                     <Popover.Trigger
                       type="button"
-                      class="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-sm px-1.5 py-0.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                      class="flex w-full min-w-0 cursor-pointer items-start gap-2 rounded-sm px-1.5 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                       aria-label={m.stats_other_models_trigger({ count: otherModelStats.length })}>
                       {@render renderRow(false)}
                     </Popover.Trigger>
@@ -1116,7 +1197,7 @@ const selectedPresetLabel = $derived(
                           <li class="py-2">
                             <div class="flex items-baseline gap-2">
                               <span
-                                class="font-technical min-w-0 flex-1 truncate text-xs font-medium text-foreground"
+                                class="min-w-0 flex-1 break-words text-xs font-medium leading-snug text-foreground"
                                 title={modelDisplayLabel(otherItem)}>
                                 {modelDisplayLabel(otherItem)}
                               </span>
@@ -1174,14 +1255,15 @@ const selectedPresetLabel = $derived(
                     disableCloseOnTriggerClick>
                     <Tooltip.Trigger
                       type="button"
-                      class="flex w-full min-w-0 items-center gap-2 rounded-sm px-1.5 py-0.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-                      onclick={() => (openModelTooltipKey = openModelTooltipKey === slice.key ? null : slice.key)}>
+                      aria-pressed={validSelectedModelKey === slice.key}
+                      class="flex w-full min-w-0 cursor-pointer items-start gap-2 rounded-sm px-1.5 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                      onclick={() => toggleModelSelection(slice.key)}>
                       {@render renderRow(false)}
                     </Tooltip.Trigger>
                     <Tooltip.Content class="block max-w-[min(24rem,calc(100vw-2rem))] px-3 py-2 text-left">
                       <div class="flex min-w-0 flex-col gap-1.5">
                         <div class="flex items-baseline justify-between gap-3">
-                          <span class="font-technical min-w-0 font-medium break-all">{modelDisplayLabel(item)}</span>
+                          <span class="min-w-0 font-medium break-words">{modelDisplayLabel(item)}</span>
                           <span class="font-technical shrink-0 text-background/75 tabular-nums whitespace-nowrap">
                             {formatCompactCount(item.request_count)} · {formatPercent(
                               modelTotal > 0 ? item.request_count / modelTotal : 0,
@@ -1209,9 +1291,13 @@ const selectedPresetLabel = $derived(
                     </Tooltip.Content>
                   </Tooltip.Root>
                 {:else}
-                  <div class="flex min-w-0 items-center gap-2 px-1.5 py-0.5">
+                  <button
+                    type="button"
+                    aria-pressed={validSelectedModelKey === slice.key}
+                    class="flex w-full min-w-0 cursor-pointer items-start gap-2 rounded-sm px-1.5 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                    onclick={() => toggleModelSelection(slice.key)}>
                     {@render renderRow(true)}
-                  </div>
+                  </button>
                 {/if}
               {/snippet}
             </StatsDonut>
