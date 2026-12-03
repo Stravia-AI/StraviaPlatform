@@ -1,15 +1,11 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { resolve } from '$app/paths'
 import { useQueryClient } from '@tanstack/svelte-query'
 import ArrowRightIcon from '@lucide/svelte/icons/arrow-right'
-import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
 import DownloadIcon from '@lucide/svelte/icons/download'
 import FileTextIcon from '@lucide/svelte/icons/file-text'
 import FolderOpenIcon from '@lucide/svelte/icons/folder-open'
 import PackagePlusIcon from '@lucide/svelte/icons/package-plus'
-import PlayIcon from '@lucide/svelte/icons/play'
-import PowerIcon from '@lucide/svelte/icons/power'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 import RotateCwIcon from '@lucide/svelte/icons/rotate-cw'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
@@ -19,10 +15,6 @@ import { toast } from 'svelte-sonner'
 import {
   DESKTOP_WORKER_STATE_QUERY_KEY,
   checkDesktopWorkerCoreUpdate,
-  desktopWorkerProgressPercent,
-  detectLastExitKind,
-  disableDesktopWorker,
-  enableDesktopWorker,
   importDesktopWorkerOfflinePackage,
   installDesktopWorkerCoreUpdate,
   isDesktopSidecarOperationActive,
@@ -37,7 +29,6 @@ import {
   type OfflinePackageKind,
 } from '#lib/desktop-worker.js'
 import {
-  desktopOperationStageLabel,
   formatDesktopWorkerError,
   localizeDesktopWorkerError,
   resolveDesktopProcessStatus,
@@ -50,13 +41,13 @@ import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
+import WorkerDesktopHostAlerts from './worker-desktop-host-alerts.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Dialog from '#lib/components/ui/dialog/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
-import { Progress } from '#lib/components/ui/progress/index.js'
 import { SegmentedControl, type SegmentedControlOption } from '#lib/components/ui/segmented-control/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
@@ -69,8 +60,6 @@ interface Props {
   error?: unknown
   onRetry?: () => void
   onStateChange?: (next: DesktopWorkerState) => void
-  /** Optional CE-quota-aware enable handler from parent route. */
-  onRequestEnable?: () => Promise<void>
   /** True only when EE / browser capability signals exist (strictly false in CE). */
   hasBrowserCapability?: boolean
   /** Incrementing signal from detail page header to open the core update install dialog. */
@@ -86,7 +75,6 @@ let {
   error = null,
   onRetry,
   onStateChange,
-  onRequestEnable,
   hasBrowserCapability = false,
   updateSignal = 0,
   busyExternal = false,
@@ -97,36 +85,18 @@ const desktopAvailable = isDesktopWorkerAvailable()
 const shouldRender = $derived(desktopAvailable && worker.deployment_mode === 'managed_sidecar')
 
 const processStatus = $derived(desktopState ? resolveDesktopProcessStatus(desktopState.process_state) : null)
-const operationProgress = $derived(
-  desktopState && isDesktopSidecarOperationActive(desktopState.operation_progress)
-    ? desktopState.operation_progress
-    : null,
+const operationActive = $derived(
+  Boolean(desktopState && isDesktopSidecarOperationActive(desktopState.operation_progress)),
 )
-const operationActive = $derived(Boolean(operationProgress))
-const operationPercent = $derived(desktopWorkerProgressPercent(operationProgress))
-const operationStageText = $derived(
-  operationProgress ? desktopOperationStageLabel(operationProgress.stage, undefined, operationProgress.kind) : '',
-)
-
-const lastExitKind = $derived(detectLastExitKind(desktopState?.last_exit_error))
 const showUpgradeRequiredAlert = $derived(desktopState?.process_state === 'upgrade_required')
-const showExitAlert = $derived(
-  Boolean(
-    desktopState &&
-    !showUpgradeRequiredAlert &&
-    (desktopState.process_state === 'crashed_backoff_stopped' || Boolean(desktopState.last_exit_error)),
-  ),
-)
 
 const activeTaskCount = $derived(Math.max(worker.active_task_ids.length, worker.telemetry?.active_tasks ?? 0))
 const activeDownloadCount = $derived(Math.max(worker.active_downloads.length, worker.telemetry?.active_downloads ?? 0))
 const totalActiveWork = $derived(activeTaskCount + activeDownloadCount)
 
-const runtimeSettingsHref = `${resolve('/settings')}?view=data#worker-runtime`
-
 // ── Host Lifecycle Actions ──
 
-let hostAction = $state<'enable' | 'disable' | 'restart' | null>(null)
+let restarting = $state(false)
 let openingLogs = $state(false)
 
 async function applyDesktopState(next: DesktopWorkerState): Promise<void> {
@@ -138,41 +108,9 @@ async function applyDesktopState(next: DesktopWorkerState): Promise<void> {
   ])
 }
 
-async function handleEnable(): Promise<void> {
-  if (hostAction || busyExternal || operationActive) return
-  if (onRequestEnable) {
-    await onRequestEnable()
-    return
-  }
-  hostAction = 'enable'
-  try {
-    const next = await enableDesktopWorker()
-    await applyDesktopState(next)
-    toast.success(m.workers_desktop_enabled_toast())
-  } catch (err) {
-    toast.error(localizeDesktopWorkerError(err))
-  } finally {
-    hostAction = null
-  }
-}
-
-async function handleDisable(): Promise<void> {
-  if (hostAction || busyExternal || operationActive) return
-  hostAction = 'disable'
-  try {
-    const next = await disableDesktopWorker()
-    await applyDesktopState(next)
-    toast.success(m.workers_desktop_disabled_toast())
-  } catch (err) {
-    toast.error(localizeDesktopWorkerError(err))
-  } finally {
-    hostAction = null
-  }
-}
-
 async function handleRestart(): Promise<void> {
-  if (hostAction || busyExternal || operationActive) return
-  hostAction = 'restart'
+  if (restarting || busyExternal || operationActive) return
+  restarting = true
   try {
     const next = await restartDesktopWorker()
     await applyDesktopState(next)
@@ -180,7 +118,7 @@ async function handleRestart(): Promise<void> {
   } catch (err) {
     toast.error(localizeDesktopWorkerError(err))
   } finally {
-    hostAction = null
+    restarting = false
   }
 }
 
@@ -208,7 +146,7 @@ let installingCore = $state(false)
 let installError = $state<DesktopWorkerErrorPresentation | null>(null)
 let lastRollback = $state<DesktopWorkerCoreInstallResult | null>(null)
 
-let lastUpdateSignal = 0
+let lastUpdateSignal = untrack(() => updateSignal)
 
 $effect(() => {
   if (shouldRender && updateSignal > lastUpdateSignal) {
@@ -429,7 +367,10 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
 </script>
 
 {#if shouldRender}
-  <SettingsSection id="worker-desktop-host" title={m.workers_desktop_host_section()}>
+  <SettingsSection
+    id="worker-desktop-host"
+    data-slot="desktop-worker-host-section"
+    title={m.workers_desktop_host_section()}>
     {#snippet action()}
       <Button type="button" variant="outline" size="sm" disabled={openingLogs} onclick={() => void handleOpenLogs()}>
         {#if openingLogs}
@@ -455,156 +396,28 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
           retry={onRetry} />
       </div>
     {:else if desktopState}
-      {@const isRunningOrActive = desktopState.enabled && desktopState.process_state !== 'stopped'}
-      {@const controlsDisabled = Boolean(hostAction) || busyExternal || operationActive || installingCore}
+      {@const canRestartFromRow =
+        desktopState.enabled &&
+        (desktopState.process_state === 'running' ||
+          desktopState.process_state === 'starting' ||
+          desktopState.process_state === 'draining')}
+      {@const controlsDisabled = restarting || busyExternal || operationActive || installingCore}
 
       <!-- Actionable State Alerts & Active Operation Progress -->
-      {#if showUpgradeRequiredAlert || showExitAlert || lastRollback || operationProgress}
-        <div class="flex flex-col gap-3 border-b border-border/60 p-4">
-          {#if showUpgradeRequiredAlert}
-            <Alert.Root variant="warning" data-slot="desktop-worker-upgrade-required">
-              <TriangleAlertIcon />
-              <Alert.Title>{m.workers_desktop_upgrade_required_title()}</Alert.Title>
-              <Alert.Description class="flex flex-col items-start gap-2.5">
-                <span>{m.workers_desktop_upgrade_required_desc()}</span>
-                {#if desktopState.last_exit_error}
-                  <span class="font-technical text-xs text-muted-foreground [overflow-wrap:anywhere]">
-                    {desktopState.last_exit_error}
-                  </span>
-                {/if}
-                <div class="flex flex-wrap items-center gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={installingCore || operationActive}
-                    onclick={openInstallDialog}>
-                    <DownloadIcon data-icon="inline-start" />
-                    {m.workers_desktop_update_core_action()}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={openingLogs}
-                    onclick={() => void handleOpenLogs()}>
-                    <FileTextIcon data-icon="inline-start" />
-                    {m.workers_desktop_open_logs()}
-                  </Button>
-                </div>
-              </Alert.Description>
-            </Alert.Root>
-          {/if}
+      <WorkerDesktopHostAlerts
+        {desktopState}
+        layout="embedded"
+        {controlsDisabled}
+        updateDisabled={installingCore || operationActive}
+        {restarting}
+        {openingLogs}
+        {lastRollback}
+        onDismissRollback={() => (lastRollback = null)}
+        onUpdateCore={openInstallDialog}
+        onRestart={() => void handleRestart()}
+        onOpenLogs={() => void handleOpenLogs()} />
 
-          {#if showExitAlert}
-            {@const isBackoffStopped = desktopState.process_state === 'crashed_backoff_stopped'}
-            <Alert.Root variant="destructive" data-slot="desktop-worker-exit-alert">
-              <TriangleAlertIcon />
-              <Alert.Title>
-                {#if isBackoffStopped}
-                  {m.workers_desktop_crashed_backoff_title({
-                    count: Math.max(desktopState.consecutive_crash_count, 5),
-                  })}
-                {:else if lastExitKind === 'revoked'}
-                  {m.workers_desktop_exit_revoked_title()}
-                {:else if lastExitKind === 'config_error'}
-                  {m.workers_desktop_exit_config_title()}
-                {:else}
-                  {m.workers_desktop_exit_generic_title()}
-                {/if}
-              </Alert.Title>
-              <Alert.Description class="flex flex-col items-start gap-2.5">
-                {#if isBackoffStopped}
-                  <span>{m.workers_desktop_crashed_backoff_desc()}</span>
-                {:else if lastExitKind === 'revoked'}
-                  <span>{m.workers_desktop_exit_revoked_desc()}</span>
-                {:else if lastExitKind === 'config_error'}
-                  <span>{m.workers_desktop_exit_config_desc()}</span>
-                {/if}
-                {#if desktopState.last_exit_error}
-                  <span class="font-technical text-xs [overflow-wrap:anywhere]">{desktopState.last_exit_error}</span>
-                {/if}
-                <div class="flex flex-wrap items-center gap-2">
-                  <Button type="button" size="sm" disabled={controlsDisabled} onclick={() => void handleRestart()}>
-                    {#if hostAction === 'restart'}
-                      <Spinner data-icon="inline-start" />
-                    {:else}
-                      <RotateCwIcon data-icon="inline-start" />
-                    {/if}
-                    {m.workers_desktop_restart_local()}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={openingLogs}
-                    onclick={() => void handleOpenLogs()}>
-                    <FileTextIcon data-icon="inline-start" />
-                    {m.workers_desktop_open_logs()}
-                  </Button>
-                </div>
-              </Alert.Description>
-            </Alert.Root>
-          {/if}
-
-          {#if lastRollback}
-            {@const rollbackTarget = lastRollback.previous_version ?? desktopState.installed_core_version ?? '—'}
-            <Alert.Root variant="warning" data-slot="desktop-worker-rollback-alert">
-              <TriangleAlertIcon />
-              <Alert.Title>{m.workers_desktop_rollback_title({ version: rollbackTarget })}</Alert.Title>
-              <Alert.Description class="flex flex-col items-start gap-2">
-                <span>
-                  {m.workers_desktop_rollback_desc({
-                    target: lastRollback.installed_version,
-                    previous: rollbackTarget,
-                  })}
-                </span>
-                {#if lastRollback.rollback_reason}
-                  <span class="font-technical text-xs text-muted-foreground [overflow-wrap:anywhere]">
-                    {lastRollback.rollback_reason}
-                  </span>
-                {/if}
-                <div class="flex flex-wrap items-center gap-2">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={openingLogs}
-                    onclick={() => void handleOpenLogs()}>
-                    <FileTextIcon data-icon="inline-start" />
-                    {m.workers_desktop_open_logs()}
-                  </Button>
-                  <Button type="button" variant="ghost" size="sm" onclick={() => (lastRollback = null)}>
-                    {m.common_close()}
-                  </Button>
-                </div>
-              </Alert.Description>
-            </Alert.Root>
-          {/if}
-
-          {#if operationProgress}
-            <div class="flex flex-col gap-2" data-slot="desktop-worker-operation-progress" aria-live="polite">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <StatusIndicator compact tone="warning" label={operationStageText} />
-                {#if operationProgress.total_bytes != null && operationProgress.total_bytes > 0}
-                  <span class="font-technical text-xs text-muted-foreground tabular-nums">
-                    {formatBytes(operationProgress.completed_bytes)} / {formatBytes(operationProgress.total_bytes)}
-                    {#if operationPercent != null}
-                      ({operationPercent}%)
-                    {/if}
-                  </span>
-                {:else if operationProgress.completed_bytes > 0}
-                  <span class="font-technical text-xs text-muted-foreground tabular-nums">
-                    {formatBytes(operationProgress.completed_bytes)}
-                  </span>
-                {/if}
-              </div>
-              <Progress value={operationPercent} max={100} aria-label={operationStageText} />
-            </div>
-          {/if}
-        </div>
-      {/if}
-
-      <!-- Row 1: Sidecar Process State & Quick Controls -->
+      <!-- Row 1: Sidecar Process State & Quick Controls (Enable / Disable live in PageHeader to avoid duplicates) -->
       <SettingRow
         title={m.workers_desktop_process_state_label()}
         description={!desktopState.enabled
@@ -612,46 +425,24 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
           : desktopState.process_state === 'draining'
             ? m.workers_desktop_draining_note()
             : undefined}
-        layout="auto">
+        layout={canRestartFromRow ? 'auto' : 'inline'}>
         <div class="flex flex-wrap items-center gap-2 @min-[32rem]/setting-row:justify-end">
           {#if processStatus}
             <StatusIndicator compact tone={processStatus.tone} label={processStatus.label} />
           {/if}
-          {#if !isRunningOrActive}
-            <Button type="button" size="sm" disabled={controlsDisabled} onclick={() => void handleEnable()}>
-              {#if hostAction === 'enable'}
-                <Spinner data-icon="inline-start" />
-              {:else}
-                <PlayIcon data-icon="inline-start" />
-              {/if}
-              {m.workers_desktop_enable_local()}
-            </Button>
-          {:else}
+          {#if canRestartFromRow}
             <Button
               type="button"
               variant="outline"
               size="sm"
               disabled={controlsDisabled}
               onclick={() => void handleRestart()}>
-              {#if hostAction === 'restart'}
+              {#if restarting}
                 <Spinner data-icon="inline-start" />
               {:else}
                 <RotateCwIcon data-icon="inline-start" />
               {/if}
               {m.workers_desktop_restart_local()}
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={controlsDisabled}
-              onclick={() => void handleDisable()}>
-              {#if hostAction === 'disable'}
-                <Spinner data-icon="inline-start" />
-              {:else}
-                <PowerIcon data-icon="inline-start" />
-              {/if}
-              {m.workers_desktop_disable_local()}
             </Button>
           {/if}
         </div>
@@ -760,22 +551,6 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
           onclick={openOfflineDialog}>
           <PackagePlusIcon data-icon="inline-start" />
           {m.workers_desktop_offline_import_action()}
-        </Button>
-      </SettingRow>
-
-      <!-- Row 4: Runtime Storage Root & Cross-Page Link to Settings -->
-      <SettingRow title={m.workers_desktop_runtime_root_label()} layout="auto">
-        {#snippet note()}
-          <div class="mt-0.5 min-w-0">
-            <TechnicalValue
-              value={desktopState.runtime_root || '—'}
-              copyable
-              class="max-w-full text-muted-foreground" />
-          </div>
-        {/snippet}
-        <Button variant="outline" size="sm" href={runtimeSettingsHref}>
-          {m.workers_desktop_runtime_root_manage()}
-          <ArrowUpRightIcon data-icon="inline-end" />
         </Button>
       </SettingRow>
     {/if}

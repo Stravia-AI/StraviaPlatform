@@ -13,7 +13,7 @@ import PlayIcon from '@lucide/svelte/icons/play'
 import PowerIcon from '@lucide/svelte/icons/power'
 import RotateCwIcon from '@lucide/svelte/icons/rotate-cw'
 import type { Component } from 'svelte'
-import { untrack } from 'svelte'
+import { tick, untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
 
 import {
@@ -60,6 +60,7 @@ import {
   workerDeploymentModeLabel,
   workerDisplayName,
 } from '#lib/workers.js'
+import DesktopWorkerRuntimeSettings from '#lib/components/settings/desktop-worker-runtime-settings.svelte'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -72,6 +73,7 @@ import WorkerModelsView from '#lib/components/workers/worker-models-view.svelte'
 import WorkerOverviewView from '#lib/components/workers/worker-overview-view.svelte'
 import WorkerQuotaSwitchDialog from '#lib/components/workers/worker-quota-switch-dialog.svelte'
 import WorkerRoutesView from '#lib/components/workers/worker-routes-view.svelte'
+import WorkerSettingsView from '#lib/components/workers/worker-settings-view.svelte'
 import WorkerTasksView from '#lib/components/workers/worker-tasks-view.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
@@ -81,7 +83,7 @@ import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { tabsListVariants, tabsTriggerVariants } from '#lib/components/ui/tabs/index.js'
 
-const BUILTIN_VIEWS = ['overview', 'models', 'routes', 'tasks'] as const
+const BUILTIN_VIEWS = ['overview', 'models', 'routes', 'tasks', 'settings'] as const
 type BuiltinView = (typeof BUILTIN_VIEWS)[number]
 
 const workerId = $derived(page.params.id ?? '')
@@ -147,7 +149,7 @@ const activeView = $derived<string>(
 const componentsQuery = createQuery(() => ({
   queryKey: ['worker-components', workerId],
   queryFn: () => admin.workers.components.list(workerId),
-  enabled: Boolean(workerId) && activeView === 'overview',
+  enabled: Boolean(workerId) && (activeView === 'overview' || activeView === 'settings'),
 }))
 
 const hasBrowserCapability = $derived(
@@ -281,6 +283,30 @@ $effect(() => {
   return () => unsubscribe()
 })
 
+// 跨页入口附带分区锚点（如 `?view=settings#worker-runtime`）：目标分区渲染后滚动到位。
+let scrolledAnchorKey = ''
+$effect(() => {
+  const hash = page.url.hash.slice(1)
+  const currentWorker = worker
+  const currentView = activeView
+  const desktopHostMounted = isDesktopManagedSidecar
+  if (!hash) {
+    scrolledAnchorKey = ''
+    return
+  }
+  if (!currentWorker) return
+  const key = `${currentWorker.id}:${currentView}:${hash}`
+  if (scrolledAnchorKey === key) return
+  void desktopHostMounted
+  void tick().then(() => {
+    const section = document.getElementById(hash)
+    const container = section?.closest<HTMLElement>('.shell-scrollbar')
+    if (!section || !container) return
+    scrolledAnchorKey = key
+    container.scrollTop += section.getBoundingClientRect().top - container.getBoundingClientRect().top - 16
+  })
+})
+
 const hardwareSummaryText = $derived.by(() => {
   if (!worker) return null
   const parts: string[] = []
@@ -305,7 +331,7 @@ const activeWorkCount = $derived.by(() => {
   return Math.max(worker.active_task_ids.length, worker.telemetry?.active_tasks ?? 0) + worker.active_downloads.length
 })
 
-const builtinTabs: Array<{ id: BuiltinView; label: () => string; count?: number }> = $derived([
+const primaryTabs: Array<{ id: BuiltinView; label: () => string; count?: number }> = $derived([
   { id: 'overview', label: m.workers_tab_overview },
   { id: 'models', label: m.workers_tab_models, count: worker?.installed_model_count || undefined },
   { id: 'routes', label: m.workers_tab_routes, count: routeReferenceCount || undefined },
@@ -316,6 +342,7 @@ const builtinTabs: Array<{ id: BuiltinView; label: () => string; count?: number 
 
 let acting = $state(false)
 let desktopHeaderAction = $state<'enable' | 'disable' | 'restart' | null>(null)
+let openingDesktopLogs = $state(false)
 let issueTokenSignal = $state(0)
 let rotateSignal = $state(0)
 let updateCoreSignal = $state(0)
@@ -370,23 +397,31 @@ function resolveOnlineWorkerMode(id: string): WorkerDeploymentMode | undefined {
 }
 
 async function triggerIssueToken(): Promise<void> {
-  if (activeView !== 'overview') {
-    await goto(resolve(`workers/${encodeURIComponent(workerId)}?view=overview`), { replaceState: false })
+  if (!isRemote || isRevoked) return
+  if (activeView !== 'settings') {
+    await goto(resolve(`workers/${encodeURIComponent(workerId)}?view=settings`), { replaceState: false })
+    await tick()
+    if (activeView !== 'settings') return
   }
   issueTokenSignal += 1
 }
 
 async function triggerRotateCredentials(): Promise<void> {
-  if (activeView !== 'overview') {
-    await goto(resolve(`workers/${encodeURIComponent(workerId)}?view=overview`), { replaceState: false })
+  if (!isRemote || !isOnline || isRevoked) return
+  if (activeView !== 'settings') {
+    await goto(resolve(`workers/${encodeURIComponent(workerId)}?view=settings`), { replaceState: false })
+    await tick()
+    if (activeView !== 'settings') return
   }
   rotateSignal += 1
 }
 
 async function triggerDesktopCoreUpdate(): Promise<void> {
   if (!isDesktopManagedSidecar) return
-  if (activeView !== 'overview') {
-    await goto(resolve(`workers/${encodeURIComponent(workerId)}?view=overview`), { replaceState: false })
+  if (activeView !== 'settings') {
+    await goto(resolve(`workers/${encodeURIComponent(workerId)}?view=settings`), { replaceState: false })
+    await tick()
+    if (activeView !== 'settings') return
   }
   updateCoreSignal += 1
 }
@@ -466,11 +501,14 @@ async function handleDesktopRestart(): Promise<void> {
 }
 
 async function handleOpenDesktopLogs(): Promise<void> {
-  if (!isDesktopManagedSidecar) return
+  if (!isDesktopManagedSidecar || openingDesktopLogs) return
+  openingDesktopLogs = true
   try {
     await openDesktopWorkerLogs()
   } catch (error) {
     toast.error(localizeDesktopWorkerError(error))
+  } finally {
+    openingDesktopLogs = false
   }
 }
 
@@ -589,10 +627,10 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
     loading={desktopWorkerQuery.isPending}
     error={desktopWorkerQuery.error}
     onRetry={() => void desktopWorkerQuery.refetch()}
-    onRequestEnable={handleDesktopEnable}
     {hasBrowserCapability}
     updateSignal={updateCoreSignal}
     busyExternal={desktopHeaderAction !== null} />
+  <DesktopWorkerRuntimeSettings context="worker-detail" {hasBrowserCapability} />
 {/snippet}
 
 {#if workerQuery.isPending}
@@ -734,11 +772,6 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
                     {m.workers_action_drain()}
                   </DropdownMenu.Item>
                 {/if}
-                {#if isOnline && !isRevoked}
-                  <DropdownMenu.Item onSelect={() => void triggerRotateCredentials()}>
-                    {m.workers_rotate_credentials()}
-                  </DropdownMenu.Item>
-                {/if}
                 {#if desktopState?.enabled && desktopPrimaryAction !== 'disable'}
                   <DropdownMenu.Item
                     disabled={desktopHeaderAction !== null || desktopOperationActive}
@@ -752,7 +785,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
                     {m.workers_action_issue_enrollment()}
                   </DropdownMenu.Item>
                 {/if}
-                {#if isOnline && !isRevoked}
+                {#if isRemote && isOnline && !isRevoked}
                   <DropdownMenu.Item onSelect={() => void triggerRotateCredentials()}>
                     {m.workers_rotate_credentials()}
                   </DropdownMenu.Item>
@@ -788,7 +821,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
 
     <div class="flex flex-wrap items-center gap-3">
       <nav class={tabsListVariants()} data-variant="default" aria-label={m.workers_detail_title()}>
-        {#each builtinTabs as item (item.id)}
+        {#each primaryTabs as item (item.id)}
           <a
             class={tabsTriggerVariants()}
             data-state={activeView === item.id ? 'active' : 'inactive'}
@@ -811,6 +844,13 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
             {/if}
           </a>
         {/each}
+        <a
+          class={tabsTriggerVariants()}
+          data-state={activeView === 'settings' ? 'active' : 'inactive'}
+          aria-current={activeView === 'settings' ? 'page' : undefined}
+          href={resolve(`workers/${encodeURIComponent(workerId)}?view=settings`)}>
+          {m.workers_tab_settings()}
+        </a>
       </nav>
       <ExtensionSlot slot="worker-detail:tabs" {capabilities} props={{ worker, capabilities }} />
     </div>
@@ -819,10 +859,13 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
       {#if activeView === 'overview'}
         <WorkerOverviewView
           {worker}
-          {issueTokenSignal}
-          {rotateSignal}
-          hostSection={isDesktopManagedSidecar ? desktopHostSection : undefined}
-          onUpdated={(saved: WorkerDetailView) => queryClient.setQueryData(['worker', saved.id], saved)}>
+          desktopState={isDesktopManagedSidecar ? desktopState : null}
+          desktopActionBusy={desktopHeaderAction !== null}
+          restarting={desktopHeaderAction === 'restart'}
+          openingLogs={openingDesktopLogs}
+          onDesktopUpdateCore={() => void triggerDesktopCoreUpdate()}
+          onDesktopRestart={() => void handleDesktopRestart()}
+          onDesktopOpenLogs={() => void handleOpenDesktopLogs()}>
           {#snippet componentsSection(w)}
             <WorkerComponentsSection
               worker={w}
@@ -837,6 +880,13 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
         <WorkerRoutesView {worker} />
       {:else if activeView === 'tasks'}
         <WorkerTasksView {worker} refreshSignal={tasksRefreshSignal} />
+      {:else if activeView === 'settings'}
+        <WorkerSettingsView
+          {worker}
+          {issueTokenSignal}
+          {rotateSignal}
+          hostSection={isDesktopManagedSidecar ? desktopHostSection : undefined}
+          onUpdated={(saved: WorkerDetailView) => queryClient.setQueryData(['worker', saved.id], saved)} />
       {:else if activeExtensionTab}
         {#if extensionTabError}
           <RequestFailure
