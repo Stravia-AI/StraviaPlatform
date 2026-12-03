@@ -11,6 +11,7 @@ use super::{
         CoreUpdateDrainMode, DesktopWorkerCoreInstallResult, DesktopWorkerCoreUpdateCheck,
         OfflinePackageImportRequest, OfflinePackageImportResult,
     },
+    storage::WorkerStoragePurgeScope,
     supervisor::DesktopWorkerSupervisor,
 };
 
@@ -201,6 +202,29 @@ pub(crate) async fn import_desktop_worker_offline_package(
     supervisor.import_offline_package(request).await
 }
 
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn migrate_desktop_worker_runtime_root(
+    webview: tauri::WebviewWindow,
+    supervisor: State<'_, Arc<DesktopWorkerSupervisor>>,
+    target_path: String,
+) -> Result<DesktopWorkerState, DesktopWorkerError> {
+    ensure_main(&webview)?;
+    supervisor.migrate_runtime_root(&target_path).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn purge_desktop_worker_storage(
+    webview: tauri::WebviewWindow,
+    supervisor: State<'_, Arc<DesktopWorkerSupervisor>>,
+    scopes: Vec<WorkerStoragePurgeScope>,
+    force_with_references: Option<bool>,
+) -> Result<DesktopWorkerState, DesktopWorkerError> {
+    ensure_main(&webview)?;
+    supervisor
+        .purge_storage(scopes, force_with_references.unwrap_or(false))
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +252,8 @@ mod tests {
             "check_desktop_worker_core_update",
             "install_desktop_worker_core_update",
             "import_desktop_worker_offline_package",
+            "migrate_desktop_worker_runtime_root",
+            "purge_desktop_worker_storage",
         ];
 
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

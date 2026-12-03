@@ -262,6 +262,8 @@ pub fn run() {
             worker_sidecar::commands::check_desktop_worker_core_update,
             worker_sidecar::commands::install_desktop_worker_core_update,
             worker_sidecar::commands::import_desktop_worker_offline_package,
+            worker_sidecar::commands::migrate_desktop_worker_runtime_root,
+            worker_sidecar::commands::purge_desktop_worker_storage,
         ])
         .build(desktop_context());
 

@@ -1,6 +1,7 @@
 pub(crate) mod commands;
 pub(crate) mod distribution;
 pub(crate) mod process_tree;
+pub(crate) mod storage;
 pub(crate) mod supervisor;
 
 use std::{
@@ -13,6 +14,7 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use stravia_core::error::ResourceBlocker;
 use tauri::Manager;
 
 pub(crate) const DESKTOP_WORKER_STATE_CHANGED_EVENT: &str = "desktop-worker-state-changed";
@@ -22,6 +24,9 @@ pub(crate) const WORKER_LOGS_DIR_NAME: &str = "logs";
 pub(crate) const WORKER_LOG_FILENAME: &str = "worker.log";
 pub(crate) const WORKER_BIN_DIR_NAME: &str = "worker-bin";
 pub(crate) const WORKER_COMPONENTS_DIR_NAME: &str = "components";
+pub(crate) const ENGINE_AUDIO_DIR_NAME: &str = "engine-audio";
+pub(crate) const IRIS_BUNDLE_DIR_NAME: &str = "iris-bundle";
+pub(crate) const WORKER_MODELS_DIR_NAME: &str = "models";
 pub(crate) const ACTIVE_POINTER_FILENAME: &str = "active.json";
 pub(crate) const STAGING_DIR_PREFIX: &str = ".staging-";
 
@@ -89,6 +94,8 @@ pub struct DesktopWorkerState {
 pub struct DesktopWorkerError {
     pub code: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blockers: Vec<ResourceBlocker>,
 }
 
 impl fmt::Display for DesktopWorkerError {
@@ -104,6 +111,7 @@ impl DesktopWorkerError {
         Self {
             code: code.into(),
             message: message.into(),
+            blockers: Vec::new(),
         }
     }
 
@@ -182,6 +190,53 @@ impl DesktopWorkerError {
     pub(crate) fn core_health_check_failed(detail: impl Into<String>) -> Self {
         Self::new("CORE_HEALTH_CHECK_FAILED", detail)
     }
+
+    pub(crate) fn invalid_migration_target(detail: impl Into<String>) -> Self {
+        Self::new("INVALID_MIGRATION_TARGET", detail)
+    }
+
+    pub(crate) fn migration_in_progress() -> Self {
+        Self::new(
+            "MIGRATION_IN_PROGRESS",
+            "A runtime root migration or storage operation is already in progress.",
+        )
+    }
+
+    pub(crate) fn insufficient_disk_space(required_bytes: u64, available_bytes: u64) -> Self {
+        Self::new(
+            "INSUFFICIENT_DISK_SPACE",
+            format!(
+                "Target filesystem does not have enough free space: requires {required_bytes} bytes, but only {available_bytes} bytes available."
+            ),
+        )
+    }
+
+    pub(crate) fn migration_failed(detail: impl Into<String>) -> Self {
+        Self::new("MIGRATION_FAILED", detail)
+    }
+
+    pub(crate) fn worker_must_be_stopped(detail: impl Into<String>) -> Self {
+        Self::new("WORKER_MUST_BE_STOPPED", detail)
+    }
+
+    pub(crate) fn invalid_purge_scope(detail: impl Into<String>) -> Self {
+        Self::new("INVALID_PURGE_SCOPE", detail)
+    }
+
+    pub(crate) fn resource_in_use(
+        message: impl Into<String>,
+        blockers: Vec<ResourceBlocker>,
+    ) -> Self {
+        Self {
+            code: "RESOURCE_IN_USE".to_string(),
+            message: message.into(),
+            blockers,
+        }
+    }
+
+    pub(crate) fn purge_failed(detail: impl Into<String>) -> Self {
+        Self::new("PURGE_FAILED", detail)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +314,18 @@ impl WorkerLayout {
 
     pub(crate) fn active_pointer_path(&self) -> PathBuf {
         self.worker_bin_dir().join(ACTIVE_POINTER_FILENAME)
+    }
+
+    pub(crate) fn engine_audio_dir(&self) -> PathBuf {
+        self.components_dir().join(ENGINE_AUDIO_DIR_NAME)
+    }
+
+    pub(crate) fn iris_bundle_dir(&self) -> PathBuf {
+        self.components_dir().join(IRIS_BUNDLE_DIR_NAME)
+    }
+
+    pub(crate) fn models_dir(&self) -> PathBuf {
+        self.runtime_root.join(WORKER_MODELS_DIR_NAME)
     }
 
     pub(crate) fn logs_dir(&self) -> PathBuf {

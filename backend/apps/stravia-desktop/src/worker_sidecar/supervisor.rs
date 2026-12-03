@@ -3,7 +3,10 @@ use std::{
     path::PathBuf,
     pin::Pin,
     process::ExitStatus,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -14,10 +17,13 @@ use stravia_core::{
     Gateway,
     admin::updates::UpdateChannel,
     config::SystemProxySource,
+    error::ResourceBlocker,
     outbound_proxy::{ResolvedOutboundProxy, update_proxy_mode},
-    worker::{CreateManagedSidecarWorker, WorkerEvent, WorkerRuntimeConnectionState},
+    worker::{
+        CreateManagedSidecarWorker, WorkerEvent, WorkerListFilter, WorkerRuntimeConnectionState,
+    },
 };
-use stravia_worker_contract::RedactedSecret;
+use stravia_worker_contract::{DeploymentMode, RedactedSecret};
 use tauri::Emitter;
 use tokio::{
     process::Command,
@@ -29,7 +35,7 @@ use crate::desktop_gateway_runtime::{DesktopGatewayRuntime, DesktopPreferenceSto
 use super::{
     DEFAULT_BACKOFF_SCHEDULE, DEFAULT_MAX_CONSECUTIVE_CRASHES, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
     DESKTOP_WORKER_STATE_CHANGED_EVENT, DesktopWorkerError, DesktopWorkerOperationProgress,
-    DesktopWorkerProcessState, DesktopWorkerState, DiskUsageBreakdown,
+    DesktopWorkerProcessState, DesktopWorkerState,
     SIDECAR_EXIT_CONFIG_OR_PERMISSION, SIDECAR_EXIT_CREDENTIAL_REVOKED, SIDECAR_EXIT_OK,
     SIDECAR_EXIT_PROTOCOL_INCOMPATIBLE, SIDECAR_EXIT_RECOVERABLE, WorkerCoreProvider, WorkerLayout,
     distribution::{
@@ -39,6 +45,12 @@ use super::{
         WorkerDistributionService,
     },
     process_tree::ManagedProcessTree,
+    storage::{
+        DiskSpaceChecker, MigrationTransferOptions, SystemDiskSpaceChecker, TransferOutcome,
+        WorkerStoragePurgeScope, compute_disk_usage_breakdown, directory_size_bytes,
+        execute_scoped_purge, remove_migration_source, rollback_migration_target,
+        transfer_runtime_root, validate_migration_target,
+    },
 };
 
 #[async_trait]
@@ -53,6 +65,9 @@ pub(crate) trait SidecarHostBridge: Send + Sync {
     async fn active_task_count(&self, worker_id: &str) -> usize;
     async fn current_update_channel(&self) -> UpdateChannel;
     async fn resolve_outbound_proxy(&self) -> Result<ResolvedOutboundProxy, String>;
+    async fn find_storage_purge_blockers(&self) -> anyhow::Result<Vec<ResourceBlocker>> {
+        Ok(Vec::new())
+    }
 }
 
 pub(crate) struct GatewaySidecarHostBridge {
@@ -148,6 +163,39 @@ impl SidecarHostBridge for GatewaySidecarHostBridge {
         .await
         .map_err(|error| error.to_string())
     }
+    async fn find_storage_purge_blockers(&self) -> anyhow::Result<Vec<ResourceBlocker>> {
+        find_gateway_managed_sidecar_blockers(&self.gateway).await
+    }
+}
+
+/// Queries `model_backends` route references and `Gateway::worker_delete_guard()` for
+/// the local `managed_sidecar` worker, matching `admin/workers.rs::delete_worker`.
+pub(crate) async fn find_gateway_managed_sidecar_blockers(
+    gateway: &Gateway,
+) -> anyhow::Result<Vec<ResourceBlocker>> {
+    let workers = gateway
+        .storage
+        .workers()
+        .list_workers(WorkerListFilter {
+            deployment_mode: Some(DeploymentMode::ManagedSidecar),
+            ..Default::default()
+        })
+        .await?;
+    let Some(worker) = workers.into_iter().next() else {
+        return Ok(Vec::new());
+    };
+    let mut blockers = gateway
+        .storage
+        .workers()
+        .find_worker_delete_blockers(&worker.id)
+        .await?;
+    blockers.extend(
+        gateway
+            .worker_delete_guard()
+            .check_delete(&worker.id)
+            .await?,
+    );
+    Ok(blockers)
 }
 
 pub(crate) trait StateEventSink: Send + Sync {
@@ -215,6 +263,11 @@ struct SidecarShutdownFrame<'a> {
     reason: &'a str,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MigrationSuspendState {
+    was_enabled: bool,
+}
+
 enum SupervisorCommand {
     Enable {
         reply: oneshot::Sender<Result<DesktopWorkerState, DesktopWorkerError>>,
@@ -233,12 +286,45 @@ enum SupervisorCommand {
         drain_mode: CoreUpdateDrainMode,
         reply: oneshot::Sender<Result<DesktopWorkerCoreInstallResult, DesktopWorkerError>>,
     },
+    PauseForMigration {
+        reply: oneshot::Sender<MigrationSuspendState>,
+    },
+    FinishMigration {
+        restart_if_enabled: bool,
+        reply: oneshot::Sender<Result<DesktopWorkerState, DesktopWorkerError>>,
+    },
+    VerifyStoppedForPurge {
+        reply: oneshot::Sender<Result<WorkerLayout, DesktopWorkerError>>,
+    },
+    RefreshAfterPurge {
+        reply: oneshot::Sender<DesktopWorkerState>,
+    },
     PortSwitched {
         port: u16,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
+}
+
+struct StorageOpGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl StorageOpGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self {
+                flag: Arc::clone(flag),
+            })
+    }
+}
+
+impl Drop for StorageOpGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
 }
 
 pub(crate) struct DesktopWorkerSupervisor {
@@ -248,6 +334,8 @@ pub(crate) struct DesktopWorkerSupervisor {
     host_bridge: Arc<dyn SidecarHostBridge>,
     event_sink: Arc<dyn StateEventSink>,
     distribution: WorkerDistributionService,
+    disk_space_checker: Arc<dyn DiskSpaceChecker>,
+    storage_op_in_progress: Arc<AtomicBool>,
     default_runtime_root: PathBuf,
     state_dir: PathBuf,
 }
@@ -287,7 +375,7 @@ impl DesktopWorkerSupervisor {
             host_bridge,
             core_provider,
             event_sink,
-            distribution,
+            Arc::new(SystemDiskSpaceChecker),
             state,
         )
     }
@@ -300,15 +388,32 @@ impl DesktopWorkerSupervisor {
         core_provider: Arc<dyn WorkerCoreProvider>,
         event_sink: Arc<dyn StateEventSink>,
     ) -> Arc<Self> {
+        Self::new_with_storage_components(
+            config,
+            preferences,
+            host_bridge,
+            core_provider,
+            event_sink,
+            Arc::new(SystemDiskSpaceChecker),
+        )
+    }
+
+    pub(crate) fn new_with_storage_components(
+        config: SupervisorConfig,
+        preferences: Arc<dyn DesktopPreferenceStore>,
+        host_bridge: Arc<dyn SidecarHostBridge>,
+        core_provider: Arc<dyn WorkerCoreProvider>,
+        event_sink: Arc<dyn StateEventSink>,
+        disk_space_checker: Arc<dyn DiskSpaceChecker>,
+    ) -> Arc<Self> {
         let state = Self::build_initial_state(&config, preferences.as_ref());
-        let distribution = WorkerDistributionService::new(config.distribution.clone());
         Self::spawn_with_state(
             config,
             preferences,
             host_bridge,
             core_provider,
             event_sink,
-            distribution,
+            disk_space_checker,
             state,
         )
     }
@@ -327,6 +432,7 @@ impl DesktopWorkerSupervisor {
             .ok()
             .flatten()
             .map(|binary| binary.version);
+        let disk_usage_breakdown = compute_disk_usage_breakdown(&layout);
 
         Arc::new(RwLock::new(DesktopWorkerState {
             enabled: prefs.worker_enabled,
@@ -334,7 +440,7 @@ impl DesktopWorkerSupervisor {
             worker_id: None,
             installed_core_version,
             runtime_root: layout.runtime_root().to_string_lossy().into_owned(),
-            disk_usage_breakdown: DiskUsageBreakdown::default(),
+            disk_usage_breakdown,
             last_exit_error: None,
             log_path: layout.log_file_path().to_string_lossy().into_owned(),
             consecutive_crash_count: 0,
@@ -348,9 +454,10 @@ impl DesktopWorkerSupervisor {
         host_bridge: Arc<dyn SidecarHostBridge>,
         core_provider: Arc<dyn WorkerCoreProvider>,
         event_sink: Arc<dyn StateEventSink>,
-        distribution: WorkerDistributionService,
+        disk_space_checker: Arc<dyn DiskSpaceChecker>,
         state: Arc<RwLock<DesktopWorkerState>>,
     ) -> Arc<Self> {
+        let distribution = WorkerDistributionService::new(config.distribution.clone());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let initial_port = host_bridge.current_platform_port();
 
@@ -376,13 +483,18 @@ impl DesktopWorkerSupervisor {
             host_bridge,
             event_sink,
             distribution,
+            disk_space_checker,
+            storage_op_in_progress: Arc::new(AtomicBool::new(false)),
             default_runtime_root: config.default_runtime_root,
             state_dir: config.state_dir,
         })
     }
 
     pub(crate) fn state(&self) -> DesktopWorkerState {
-        self.state.read().clone()
+        let breakdown = compute_disk_usage_breakdown(&self.layout());
+        let mut guard = self.state.write();
+        guard.disk_usage_breakdown = breakdown;
+        guard.clone()
     }
 
     pub(crate) fn layout(&self) -> WorkerLayout {
@@ -535,6 +647,208 @@ impl DesktopWorkerSupervisor {
             .map_err(|_| DesktopWorkerError::supervisor_unavailable())?
     }
 
+    pub(crate) async fn migrate_runtime_root(
+        &self,
+        target_path: &str,
+    ) -> Result<DesktopWorkerState, DesktopWorkerError> {
+        self.migrate_runtime_root_with_options(target_path, MigrationTransferOptions::default())
+            .await
+    }
+
+    pub(crate) async fn migrate_runtime_root_with_options(
+        &self,
+        target_path: &str,
+        options: MigrationTransferOptions,
+    ) -> Result<DesktopWorkerState, DesktopWorkerError> {
+        let _guard = StorageOpGuard::try_acquire(&self.storage_op_in_progress)
+            .ok_or_else(DesktopWorkerError::migration_in_progress)?;
+
+        let source = self.layout().runtime_root().to_path_buf();
+        let validated = validate_migration_target(&source, target_path)?;
+
+        // Pre-check target disk space BEFORE stopping the sidecar.
+        let required_bytes = {
+            let src = source.clone();
+            tokio::task::spawn_blocking(move || directory_size_bytes(&src))
+                .await
+                .map_err(|err| DesktopWorkerError::migration_failed(err.to_string()))?
+        };
+        let available_bytes = self
+            .disk_space_checker
+            .available_bytes(&validated.probe_dir)
+            .map_err(|err| {
+                DesktopWorkerError::migration_failed(format!(
+                    "Failed to inspect free disk space for {}: {err}",
+                    validated.probe_dir.display()
+                ))
+            })?;
+        if available_bytes < required_bytes {
+            return Err(DesktopWorkerError::insufficient_disk_space(
+                required_bytes,
+                available_bytes,
+            ));
+        }
+
+        // Gracefully stop sidecar (remembering whether it was enabled).
+        let (pause_tx, pause_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SupervisorCommand::PauseForMigration { reply: pause_tx })
+            .map_err(|_| DesktopWorkerError::supervisor_unavailable())?;
+        let suspend = pause_rx
+            .await
+            .map_err(|_| DesktopWorkerError::supervisor_unavailable())?;
+
+        // Run transfer on blocking thread pool while emitting progress events.
+        let state_arc = Arc::clone(&self.state);
+        let event_sink = Arc::clone(&self.event_sink);
+        let source_for_transfer = source.clone();
+        let validated_for_transfer = validated.clone();
+        let transfer_result = tokio::task::spawn_blocking(move || {
+            transfer_runtime_root(
+                &source_for_transfer,
+                &validated_for_transfer,
+                &options,
+                |progress| {
+                    let snapshot = {
+                        let mut guard = state_arc.write();
+                        guard.operation_progress = Some(progress);
+                        guard.clone()
+                    };
+                    event_sink.emit_state_changed(&snapshot);
+                },
+            )
+        })
+        .await
+        .map_err(|err| DesktopWorkerError::migration_failed(err.to_string()))
+        .and_then(|res| res);
+
+        let outcome = match transfer_result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let rollback_validated = validated.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    rollback_migration_target(&rollback_validated);
+                })
+                .await;
+                let _ = self.finish_migration(suspend.was_enabled).await;
+                return Err(err);
+            }
+        };
+
+        // Persist new runtime_root preference before removing source on cross-FS copy.
+        if let Err(pref_err) = self
+            .preferences
+            .save_worker_runtime_root(Some(&validated.target_path))
+        {
+            let rollback_source = source.clone();
+            let rollback_validated = validated.clone();
+            let _ = tokio::task::spawn_blocking(move || match outcome {
+                TransferOutcome::Renamed => {
+                    let _ = std::fs::rename(&rollback_validated.target_path, &rollback_source);
+                    if rollback_validated.target_existed_empty {
+                        let _ = std::fs::create_dir_all(&rollback_validated.target_path);
+                    }
+                }
+                TransferOutcome::CopiedAndVerified | TransferOutcome::EmptySourceCreated => {
+                    rollback_migration_target(&rollback_validated);
+                }
+            })
+            .await;
+            let _ = self.finish_migration(suspend.was_enabled).await;
+            return Err(DesktopWorkerError::preference_save_failed(pref_err));
+        }
+
+        if outcome == TransferOutcome::CopiedAndVerified {
+            let source_to_remove = source.clone();
+            let remove_result = tokio::task::spawn_blocking(move || {
+                remove_migration_source(&source_to_remove)
+            })
+            .await
+            .map_err(|err| DesktopWorkerError::migration_failed(err.to_string()))
+            .and_then(|res| res);
+            if let Err(err) = remove_result {
+                let _ = self.finish_migration(suspend.was_enabled).await;
+                return Err(err);
+            }
+        }
+
+        self.finish_migration(suspend.was_enabled).await
+    }
+
+    async fn finish_migration(
+        &self,
+        restart_if_enabled: bool,
+    ) -> Result<DesktopWorkerState, DesktopWorkerError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SupervisorCommand::FinishMigration {
+                restart_if_enabled,
+                reply: reply_tx,
+            })
+            .map_err(|_| DesktopWorkerError::supervisor_unavailable())?;
+        reply_rx
+            .await
+            .map_err(|_| DesktopWorkerError::supervisor_unavailable())?
+    }
+
+    pub(crate) async fn purge_storage(
+        &self,
+        scopes: Vec<WorkerStoragePurgeScope>,
+        force_with_references: bool,
+    ) -> Result<DesktopWorkerState, DesktopWorkerError> {
+        let _guard = StorageOpGuard::try_acquire(&self.storage_op_in_progress).ok_or_else(|| {
+            DesktopWorkerError::worker_must_be_stopped(
+                "Cannot purge worker storage while a runtime root migration or storage operation is in progress.",
+            )
+        })?;
+
+        if scopes.is_empty() {
+            return Err(DesktopWorkerError::invalid_purge_scope(
+                "At least one storage scope must be selected for purge.",
+            ));
+        }
+
+        // Hard gate: MUST require process_state == Stopped && !enabled.
+        let (check_tx, check_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SupervisorCommand::VerifyStoppedForPurge { reply: check_tx })
+            .map_err(|_| DesktopWorkerError::supervisor_unavailable())?;
+        let layout = check_rx
+            .await
+            .map_err(|_| DesktopWorkerError::supervisor_unavailable())??;
+
+        // Reference protection: query model_backends + WorkerDeleteGuard unless explicitly forced.
+        if !force_with_references {
+            let blockers = self
+                .host_bridge
+                .find_storage_purge_blockers()
+                .await
+                .map_err(|err| {
+                    DesktopWorkerError::purge_failed(format!(
+                        "Failed to evaluate worker storage references: {err}"
+                    ))
+                })?;
+            if !blockers.is_empty() {
+                return Err(DesktopWorkerError::resource_in_use(
+                    "Cannot purge desktop worker storage while this local worker is still referenced by routes or extensions.",
+                    blockers,
+                ));
+            }
+        }
+
+        tokio::task::spawn_blocking(move || execute_scoped_purge(&layout, &scopes))
+            .await
+            .map_err(|err| DesktopWorkerError::purge_failed(err.to_string()))??;
+
+        let (refresh_tx, refresh_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SupervisorCommand::RefreshAfterPurge { reply: refresh_tx })
+            .map_err(|_| DesktopWorkerError::supervisor_unavailable())?;
+        refresh_rx
+            .await
+            .map_err(|_| DesktopWorkerError::supervisor_unavailable())
+    }
+
     pub(crate) fn notify_port_switched(&self, port: u16) {
         let _ = self.cmd_tx.send(SupervisorCommand::PortSwitched { port });
     }
@@ -673,6 +987,82 @@ impl SupervisorActor {
                 self.pending_backoff = None;
                 let result = self.handle_install_staged_core(staged, drain_mode).await;
                 let _ = reply.send(result);
+                false
+            }
+            SupervisorCommand::PauseForMigration { reply } => {
+                self.pending_backoff = None;
+                let was_enabled = self.state.read().enabled;
+                self.stop_active_child(false, "runtime_root_migration").await;
+                self.clear_active_bootstrap_token();
+                self.update_state(|state| {
+                    state.process_state = DesktopWorkerProcessState::Stopped;
+                    state.operation_progress = Some(DesktopWorkerOperationProgress {
+                        kind: "migration".to_string(),
+                        stage: "preparing".to_string(),
+                        completed_bytes: 0,
+                        total_bytes: None,
+                        message: Some("Preparing runtime root migration...".to_string()),
+                    });
+                });
+                let _ = reply.send(MigrationSuspendState { was_enabled });
+                false
+            }
+            SupervisorCommand::FinishMigration {
+                restart_if_enabled,
+                reply,
+            } => {
+                let layout = self.current_layout();
+                let installed_core_version = layout
+                    .read_active_binary()
+                    .ok()
+                    .flatten()
+                    .map(|binary| binary.version);
+                let disk_usage_breakdown = compute_disk_usage_breakdown(&layout);
+                let snapshot = self.update_state(|state| {
+                    state.runtime_root = layout.runtime_root().to_string_lossy().into_owned();
+                    state.installed_core_version = installed_core_version;
+                    state.disk_usage_breakdown = disk_usage_breakdown;
+                    state.operation_progress = None;
+                });
+                let result = if restart_if_enabled {
+                    self.start_sidecar(false).await
+                } else {
+                    Ok(snapshot)
+                };
+                let _ = reply.send(result);
+                false
+            }
+            SupervisorCommand::VerifyStoppedForPurge { reply } => {
+                let state = self.snapshot();
+                let result = if state.enabled
+                    || state.process_state != DesktopWorkerProcessState::Stopped
+                    || self.active_child.is_some()
+                    || self.pending_backoff.is_some()
+                {
+                    Err(DesktopWorkerError::worker_must_be_stopped(
+                        "Desktop worker must be disabled and stopped before purging storage.",
+                    ))
+                } else {
+                    Ok(self.current_layout())
+                };
+                let _ = reply.send(result);
+                false
+            }
+            SupervisorCommand::RefreshAfterPurge { reply } => {
+                let layout = self.current_layout();
+                let installed_core_version = layout
+                    .read_active_binary()
+                    .ok()
+                    .flatten()
+                    .map(|binary| binary.version);
+                let disk_usage_breakdown = compute_disk_usage_breakdown(&layout);
+                let snapshot = self.update_state(|state| {
+                    state.installed_core_version = installed_core_version;
+                    state.disk_usage_breakdown = disk_usage_breakdown;
+                    state.last_exit_error = None;
+                    state.operation_progress = None;
+                });
+                let _ = reply.send(snapshot);
                 false
             }
             SupervisorCommand::PortSwitched { port } => {
@@ -1532,6 +1922,10 @@ mod tests {
         async fn resolve_outbound_proxy(&self) -> Result<ResolvedOutboundProxy, String> {
             Ok(ResolvedOutboundProxy::Direct)
         }
+
+        async fn find_storage_purge_blockers(&self) -> anyhow::Result<Vec<ResourceBlocker>> {
+            Ok(Vec::new())
+        }
     }
 
     struct RecordingEventSink {
@@ -2359,6 +2753,213 @@ sleep 60
         supervisor.shutdown().await;
     }
 
+    struct FixedDiskSpaceChecker {
+        available: u64,
+    }
+
+    impl DiskSpaceChecker for FixedDiskSpaceChecker {
+        fn available_bytes(&self, _path: &Path) -> io::Result<u64> {
+            Ok(self.available)
+        }
+    }
+
+    struct GatewayBackedTestHostBridge {
+        gateway: Gateway,
+        port: u16,
+    }
+
+    #[async_trait]
+    impl SidecarHostBridge for GatewayBackedTestHostBridge {
+        async fn ensure_managed_sidecar_worker_id(&self) -> anyhow::Result<String> {
+            let record = self
+                .gateway
+                .storage
+                .workers()
+                .get_or_create_managed_sidecar(CreateManagedSidecarWorker::default())
+                .await?;
+            Ok(record.id)
+        }
+
+        fn issue_bootstrap_token(&self, worker_id: &str) -> anyhow::Result<RedactedSecret> {
+            self.gateway.sidecar_bootstrap().issue_for_worker(worker_id)
+        }
+
+        fn clear_bootstrap_token(&self, worker_id: &str) {
+            let _ = self
+                .gateway
+                .sidecar_bootstrap()
+                .clear_for_worker(worker_id);
+        }
+
+        fn current_platform_port(&self) -> u16 {
+            self.port
+        }
+
+        async fn notify_worker_draining(&self, _worker_id: &str, _reason: &str) {}
+
+        async fn notify_server_going_away(&self, _worker_id: &str, _reason: &str) {}
+
+        fn subscribe_worker_events(&self) -> broadcast::Receiver<WorkerEvent> {
+            self.gateway.worker_connection_registry().subscribe_events()
+        }
+
+        async fn active_task_count(&self, worker_id: &str) -> usize {
+            self.gateway
+                .worker_connection_registry()
+                .active_task_ids(worker_id)
+                .await
+                .len()
+        }
+
+        async fn current_update_channel(&self) -> UpdateChannel {
+            UpdateChannel::Release
+        }
+
+        async fn resolve_outbound_proxy(&self) -> Result<ResolvedOutboundProxy, String> {
+            Ok(ResolvedOutboundProxy::Direct)
+        }
+
+        async fn find_storage_purge_blockers(&self) -> anyhow::Result<Vec<ResourceBlocker>> {
+            find_gateway_managed_sidecar_blockers(&self.gateway).await
+        }
+    }
+
+    struct StaticTestDeleteGuard {
+        blockers: Vec<ResourceBlocker>,
+    }
+
+    #[async_trait]
+    impl stravia_core::worker::WorkerDeleteGuard for StaticTestDeleteGuard {
+        async fn check_delete(&self, _worker_id: &str) -> anyhow::Result<Vec<ResourceBlocker>> {
+            Ok(self.blockers.clone())
+        }
+    }
+
+    fn healthy_sidecar_script() -> &'static str {
+        "#!/bin/sh\nwhile IFS= read -r line; do :; done\nexit 0\n"
+    }
+
+    #[tokio::test]
+    async fn migrate_same_fs_stops_renames_persists_and_restarts_running_sidecar() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source_root = dir.path().join("worker-runtime");
+        let state_dir = dir.path().join("worker-state");
+        let layout = WorkerLayout::new(source_root.clone(), state_dir.clone());
+        install_fake_worker_script(&layout, "0.2.0", healthy_sidecar_script());
+        fs::create_dir_all(layout.models_dir()).expect("models dir");
+        fs::write(layout.models_dir().join("weights.bin"), vec![9u8; 512]).expect("write model");
+
+        let prefs = Arc::new(InMemoryPrefs::new(false, None));
+        let host = Arc::new(MockHostBridge::new(23471));
+        let events = Arc::new(RecordingEventSink::new());
+        let supervisor = DesktopWorkerSupervisor::new_with_components(
+            SupervisorConfig::new(source_root.clone(), state_dir),
+            prefs.clone(),
+            host.clone(),
+            Arc::new(LocalActiveCoreProvider),
+            events.clone(),
+        );
+
+        let enabled_state = supervisor.enable().await.expect("enable");
+        assert_eq!(enabled_state.process_state, DesktopWorkerProcessState::Running);
+        assert_eq!(enabled_state.disk_usage_breakdown.models, 512);
+
+        let target_root = dir.path().join("migrated-runtime");
+        let migrated = supervisor
+            .migrate_runtime_root(target_root.to_str().unwrap())
+            .await
+            .expect("same-FS migration must succeed");
+
+        assert_eq!(migrated.process_state, DesktopWorkerProcessState::Running);
+        assert!(migrated.enabled);
+        assert_eq!(migrated.runtime_root, target_root.to_string_lossy());
+        assert_eq!(migrated.installed_core_version.as_deref(), Some("0.2.0"));
+        assert_eq!(migrated.disk_usage_breakdown.models, 512);
+        assert!(migrated.operation_progress.is_none());
+        assert!(!source_root.exists(), "source must be moved atomically");
+        assert_eq!(
+            fs::read(target_root.join("models/weights.bin")).expect("read migrated model"),
+            vec![9u8; 512]
+        );
+        assert_eq!(
+            prefs.load().expect("prefs").worker_runtime_root,
+            Some(target_root)
+        );
+        assert!(host.draining_notified.load(Ordering::Relaxed));
+
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn migrate_cross_fs_copies_verifies_sha256_emits_progress_and_deletes_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source_root = dir.path().join("worker-runtime");
+        let state_dir = dir.path().join("worker-state");
+        let layout = WorkerLayout::new(source_root.clone(), state_dir.clone());
+        install_fake_worker_script(&layout, "0.3.0", healthy_sidecar_script());
+        fs::create_dir_all(layout.models_dir()).expect("models dir");
+        fs::write(layout.models_dir().join("a.bin"), vec![42u8; 4096]).expect("write a");
+        fs::write(layout.models_dir().join("b.bin"), vec![77u8; 2048]).expect("write b");
+
+        let prefs = Arc::new(InMemoryPrefs::new(false, None));
+        let events = Arc::new(RecordingEventSink::new());
+        let supervisor = DesktopWorkerSupervisor::new_with_components(
+            SupervisorConfig::new(source_root.clone(), state_dir),
+            prefs.clone(),
+            Arc::new(MockHostBridge::new(23471)),
+            Arc::new(LocalActiveCoreProvider),
+            events.clone(),
+        );
+
+        let _ = supervisor.enable().await.expect("enable");
+        let target_root = dir.path().join("cross-fs-runtime");
+        let migrated = supervisor
+            .migrate_runtime_root_with_options(
+                target_root.to_str().unwrap(),
+                MigrationTransferOptions {
+                    force_cross_fs_copy: true,
+                    fail_copy_after_files: None,
+                    corrupt_target_after_copy: false,
+                },
+            )
+            .await
+            .expect("cross-FS migration must succeed");
+
+        assert_eq!(migrated.process_state, DesktopWorkerProcessState::Running);
+        assert_eq!(migrated.runtime_root, target_root.to_string_lossy());
+        assert!(!source_root.exists(), "source must be deleted after SHA-256 verification");
+        assert_eq!(
+            fs::read(target_root.join("models/a.bin")).expect("read a"),
+            vec![42u8; 4096]
+        );
+        assert_eq!(
+            fs::read(target_root.join("models/b.bin")).expect("read b"),
+            vec![77u8; 2048]
+        );
+
+        {
+            let recorded = events.events.lock().expect("events lock");
+            assert!(
+                recorded.iter().any(|s| {
+                    s.operation_progress
+                        .as_ref()
+                        .is_some_and(|p| p.kind == "migration" && p.stage == "copying")
+                }),
+                "migration must emit copying progress via desktop-worker-state-changed"
+            );
+            assert!(
+                recorded.iter().any(|s| {
+                    s.operation_progress
+                        .as_ref()
+                        .is_some_and(|p| p.kind == "migration" && p.stage == "verifying")
+                }),
+                "migration must emit verifying progress via desktop-worker-state-changed"
+            );
+        }
+
+        supervisor.shutdown().await;
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn force_core_update_interrupts_without_draining_and_gcs_old_version() {
@@ -2436,6 +3037,47 @@ sleep 60
         assert_eq!(result.installed_version, "0.2.0");
         assert!(result.old_version_cleaned);
         assert!(!layout.version_dir("0.1.0").expect("v1 dir").exists());
+
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn migrate_insufficient_disk_space_fails_without_stopping_running_sidecar() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source_root = dir.path().join("worker-runtime");
+        let state_dir = dir.path().join("worker-state");
+        let layout = WorkerLayout::new(source_root.clone(), state_dir.clone());
+        install_fake_worker_script(&layout, "0.1.0", healthy_sidecar_script());
+        fs::create_dir_all(layout.models_dir()).expect("models dir");
+        fs::write(layout.models_dir().join("big.bin"), vec![1u8; 4096]).expect("write big");
+
+        let host = Arc::new(MockHostBridge::new(23471));
+        let supervisor = DesktopWorkerSupervisor::new_with_storage_components(
+            SupervisorConfig::new(source_root.clone(), state_dir),
+            Arc::new(InMemoryPrefs::new(false, None)),
+            host.clone(),
+            Arc::new(LocalActiveCoreProvider),
+            Arc::new(RecordingEventSink::new()),
+            Arc::new(FixedDiskSpaceChecker { available: 128 }),
+        );
+
+        let _ = supervisor.enable().await.expect("enable");
+        let target_root = dir.path().join("small-disk-target");
+        let err = supervisor
+            .migrate_runtime_root(target_root.to_str().unwrap())
+            .await
+            .expect_err("insufficient space must fail");
+
+        assert_eq!(err.code, "INSUFFICIENT_DISK_SPACE");
+        assert!(
+            !host.draining_notified.load(Ordering::Relaxed),
+            "sidecar must NEVER be stopped when target disk space is insufficient"
+        );
+        assert_eq!(
+            supervisor.state().process_state,
+            DesktopWorkerProcessState::Running
+        );
+        assert!(!target_root.exists());
 
         supervisor.shutdown().await;
     }
@@ -2683,6 +3325,312 @@ sleep 60
         assert_eq!(core_install.installed_version, "0.3.0");
         assert!(core_install.old_version_cleaned);
         assert!(!layout.version_dir("0.1.0").expect("v1 dir").exists());
+
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn migrate_copy_and_sha256_failures_rollback_target_and_restore_sidecar() {
+        for (fail_copy_after_files, corrupt_target_after_copy) in
+            [(Some(1), false), (None, true)]
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let source_root = dir.path().join("worker-runtime");
+            let state_dir = dir.path().join("worker-state");
+            let layout = WorkerLayout::new(source_root.clone(), state_dir.clone());
+            install_fake_worker_script(&layout, "0.1.0", healthy_sidecar_script());
+            fs::create_dir_all(layout.models_dir()).expect("models dir");
+            fs::write(layout.models_dir().join("one.bin"), b"original-one").expect("one");
+            fs::write(layout.models_dir().join("two.bin"), b"original-two").expect("two");
+
+            let prefs = Arc::new(InMemoryPrefs::new(false, None));
+            let supervisor = DesktopWorkerSupervisor::new_with_components(
+                SupervisorConfig::new(source_root.clone(), state_dir),
+                prefs.clone(),
+                Arc::new(MockHostBridge::new(23471)),
+                Arc::new(LocalActiveCoreProvider),
+                Arc::new(RecordingEventSink::new()),
+            );
+
+            let _ = supervisor.enable().await.expect("enable");
+            let target_root = dir.path().join("failed-target");
+            let err = supervisor
+                .migrate_runtime_root_with_options(
+                    target_root.to_str().unwrap(),
+                    MigrationTransferOptions {
+                        force_cross_fs_copy: true,
+                        fail_copy_after_files,
+                        corrupt_target_after_copy,
+                    },
+                )
+                .await
+                .expect_err("simulated failure must fail migration");
+
+            assert_eq!(err.code, "MIGRATION_FAILED");
+            assert!(!target_root.exists(), "partial target must be cleaned on rollback");
+            assert_eq!(
+                fs::read(source_root.join("models/one.bin")).expect("source intact"),
+                b"original-one"
+            );
+            assert_eq!(
+                fs::read(source_root.join("models/two.bin")).expect("source intact"),
+                b"original-two"
+            );
+            assert_eq!(prefs.load().expect("prefs").worker_runtime_root, None);
+            assert_eq!(
+                supervisor.state().process_state,
+                DesktopWorkerProcessState::Running,
+                "sidecar must be restored to Running after migration rollback"
+            );
+
+            supervisor.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn migrate_rejects_self_descendant_and_concurrent_reentrancy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source_root = dir.path().join("worker-runtime");
+        let state_dir = dir.path().join("worker-state");
+        fs::create_dir_all(&source_root).expect("create source");
+
+        let supervisor = DesktopWorkerSupervisor::new_with_components(
+            SupervisorConfig::new(source_root.clone(), state_dir),
+            Arc::new(InMemoryPrefs::new(false, None)),
+            Arc::new(MockHostBridge::new(23471)),
+            Arc::new(LocalActiveCoreProvider),
+            Arc::new(RecordingEventSink::new()),
+        );
+
+        let self_err = supervisor
+            .migrate_runtime_root(source_root.to_str().unwrap())
+            .await
+            .expect_err("self migration rejected");
+        assert_eq!(self_err.code, "INVALID_MIGRATION_TARGET");
+
+        let child_err = supervisor
+            .migrate_runtime_root(source_root.join("sub/dir").to_str().unwrap())
+            .await
+            .expect_err("descendant migration rejected");
+        assert_eq!(child_err.code, "INVALID_MIGRATION_TARGET");
+
+        let _active_guard = StorageOpGuard::try_acquire(&supervisor.storage_op_in_progress)
+            .expect("acquire guard");
+        let target_root = dir.path().join("another-target");
+        let reentrant_err = supervisor
+            .migrate_runtime_root(target_root.to_str().unwrap())
+            .await
+            .expect_err("concurrent migration rejected");
+        assert_eq!(reentrant_err.code, "MIGRATION_IN_PROGRESS");
+
+        let purge_err = supervisor
+            .purge_storage(vec![WorkerStoragePurgeScope::Models], true)
+            .await
+            .expect_err("purge during migration rejected");
+        assert_eq!(purge_err.code, "WORKER_MUST_BE_STOPPED");
+
+        drop(_active_guard);
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn purge_rejects_running_or_enabled_sidecar() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime_root = dir.path().join("worker-runtime");
+        let state_dir = dir.path().join("worker-state");
+        let layout = WorkerLayout::new(runtime_root.clone(), state_dir.clone());
+        install_fake_worker_script(&layout, "0.1.0", healthy_sidecar_script());
+
+        let supervisor = DesktopWorkerSupervisor::new_with_components(
+            SupervisorConfig::new(runtime_root, state_dir),
+            Arc::new(InMemoryPrefs::new(false, None)),
+            Arc::new(MockHostBridge::new(23471)),
+            Arc::new(LocalActiveCoreProvider),
+            Arc::new(RecordingEventSink::new()),
+        );
+
+        let _ = supervisor.enable().await.expect("enable");
+        let err = supervisor
+            .purge_storage(vec![WorkerStoragePurgeScope::Models], true)
+            .await
+            .expect_err("running sidecar must reject purge");
+        assert_eq!(err.code, "WORKER_MUST_BE_STOPPED");
+
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn purge_returns_route_and_delete_guard_blockers_and_succeeds_when_forced() {
+        use stravia_core::{
+            config::GatewayConfig,
+            db::{
+                identity::RouteId,
+                models::{CreateTarget, PutRoute, RoutePurpose, TargetConfigMode},
+            },
+            storage::MemoryStorage,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime_root = dir.path().join("worker-runtime");
+        let state_dir = dir.path().join("worker-state");
+        let layout = WorkerLayout::new(runtime_root.clone(), state_dir.clone());
+
+        // Populate all 5 storage tiers.
+        install_fake_worker_script(&layout, "0.4.0", healthy_sidecar_script());
+        fs::create_dir_all(layout.engine_audio_dir().join("v1-cpu")).expect("engine-audio");
+        fs::write(layout.engine_audio_dir().join("v1-cpu/lib.so"), vec![1u8; 300]).expect("audio");
+        fs::create_dir_all(layout.iris_bundle_dir().join("v1")).expect("iris-bundle");
+        fs::write(layout.iris_bundle_dir().join("v1/libcef.so"), vec![2u8; 400]).expect("iris");
+        fs::write(
+            layout.components_active_pointer_path(),
+            serde_json::to_vec(&serde_json::json!({
+                "engine-audio": { "version": "v1-cpu" },
+                "iris-bundle": { "version": "v1" }
+            }))
+            .expect("json"),
+        )
+        .expect("components active.json");
+        fs::create_dir_all(layout.models_dir().join("blobs")).expect("models");
+        fs::write(layout.models_dir().join("blobs/m.gguf"), vec![3u8; 600]).expect("model");
+        fs::create_dir_all(layout.logs_dir()).expect("logs");
+        fs::write(layout.log_file_path(), vec![4u8; 100]).expect("log");
+
+        // Build real Gateway with MemoryStorage + custom WorkerDeleteGuard (simulating EE profile blocker).
+        let guard = Arc::new(StaticTestDeleteGuard {
+            blockers: vec![ResourceBlocker::new(
+                "ee_browser_profile",
+                "prof-local-1",
+                "work-browser",
+                Some("Named profile bound to local worker".to_string()),
+            )],
+        });
+        let storage = Arc::new(MemoryStorage::new(Vec::new(), Vec::new(), Vec::new()));
+        let gateway = Gateway::builder(GatewayConfig {
+            data_dir: dir.path().join("gateway-data"),
+            ..Default::default()
+        })
+        .storage(storage)
+        .worker_delete_guard(guard)
+        .build()
+        .await
+        .expect("build gateway");
+
+        // Create managed_sidecar worker and bind a route target in model_backends.
+        let worker = gateway
+            .storage
+            .workers()
+            .get_or_create_managed_sidecar(CreateManagedSidecarWorker::default())
+            .await
+            .expect("create managed sidecar");
+
+        gateway
+            .storage
+            .routes()
+            .put(PutRoute {
+                id: None,
+                model_id: RouteId::from("local-tts-route"),
+                display_name: None,
+                purpose: Some(RoutePurpose::AudioSpeech),
+                default_thinking_level: None,
+                billing: None,
+                selection_strategy: "priority".to_string(),
+                is_enabled: true,
+                targets: Some(vec![CreateTarget {
+                    provider_id: String::new(),
+                    worker_id: Some(worker.id.clone()),
+                    worker_engine_id: Some("audio.cpp".to_string()),
+                    model: "kokoro-82m".to_string(),
+                    enabled: true,
+                    priority: Some(1),
+                    first_token_timeout_ms: Some(30_000),
+                    target_retry_budget: Some(0),
+                    target_cooldown_ms: Some(0),
+                    max_queue_wait_ms: None,
+                    config_mode: Some(TargetConfigMode::Shared),
+                    thinking_level_map: vec![],
+                }]),
+            })
+            .await
+            .expect("put route");
+
+        let events = Arc::new(RecordingEventSink::new());
+        let supervisor = DesktopWorkerSupervisor::new_with_components(
+            SupervisorConfig::new(runtime_root.clone(), state_dir.clone()),
+            Arc::new(InMemoryPrefs::new(false, None)),
+            Arc::new(GatewayBackedTestHostBridge {
+                gateway: gateway.clone(),
+                port: 23471,
+            }),
+            Arc::new(LocalActiveCoreProvider),
+            events.clone(),
+        );
+
+        // 1. Unforced purge must fail with RESOURCE_IN_USE containing both blockers.
+        let err = supervisor
+            .purge_storage(
+                vec![
+                    WorkerStoragePurgeScope::WorkerCore,
+                    WorkerStoragePurgeScope::EngineAudio,
+                    WorkerStoragePurgeScope::Models,
+                ],
+                false,
+            )
+            .await
+            .expect_err("referenced worker purge without force must fail");
+        assert_eq!(err.code, "RESOURCE_IN_USE");
+        assert_eq!(err.blockers.len(), 2);
+        assert!(
+            err.blockers
+                .iter()
+                .any(|b| b.kind == "route" && b.label == "local-tts-route")
+        );
+        assert!(
+            err.blockers
+                .iter()
+                .any(|b| b.kind == "ee_browser_profile" && b.id == "prof-local-1")
+        );
+        // Nothing deleted yet.
+        assert!(layout.models_dir().join("blobs/m.gguf").is_file());
+
+        // 2. Confirmed purge (force_with_references = true) deletes ONLY selected scopes,
+        // reconciles active.json, updates disk_usage_breakdown, and emits state-changed event.
+        let events_before = events.events.lock().expect("events lock").len();
+        let after = supervisor
+            .purge_storage(
+                vec![
+                    WorkerStoragePurgeScope::WorkerCore,
+                    WorkerStoragePurgeScope::EngineAudio,
+                    WorkerStoragePurgeScope::Models,
+                ],
+                true,
+            )
+            .await
+            .expect("confirmed purge must succeed");
+
+        assert!(after.installed_core_version.is_none());
+        assert_eq!(after.disk_usage_breakdown.worker_core, 0);
+        assert_eq!(after.disk_usage_breakdown.engine_audio, 0);
+        assert_eq!(after.disk_usage_breakdown.models, 0);
+        assert_eq!(after.disk_usage_breakdown.iris_bundle, 400);
+        assert_eq!(after.disk_usage_breakdown.worker_state, 100);
+        assert!(!layout.worker_bin_dir().exists());
+        assert!(!layout.engine_audio_dir().exists());
+        assert!(!layout.models_dir().exists());
+        assert!(layout.iris_bundle_dir().join("v1/libcef.so").is_file());
+        assert!(layout.log_file_path().is_file());
+
+        // components/active.json kept iris-bundle and removed engine-audio.
+        let active: serde_json::Value = serde_json::from_slice(
+            &fs::read(layout.components_active_pointer_path()).expect("active.json"),
+        )
+        .expect("parse active.json");
+        assert!(active.get("engine-audio").is_none());
+        assert!(active.get("iris-bundle").is_some());
+
+        assert!(
+            events.events.lock().expect("events lock").len() > events_before,
+            "purge must emit desktop-worker-state-changed"
+        );
 
         supervisor.shutdown().await;
     }

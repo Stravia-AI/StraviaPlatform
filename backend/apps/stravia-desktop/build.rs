@@ -29,6 +29,8 @@ fn main() {
             "check_desktop_worker_core_update",
             "install_desktop_worker_core_update",
             "import_desktop_worker_offline_package",
+            "migrate_desktop_worker_runtime_root",
+            "purge_desktop_worker_storage",
         ]),
     ))
     .expect("failed to build the Tauri application");
