@@ -55,13 +55,15 @@ interface Props {
   onUpdated?: (worker: WorkerDetailView) => void
   /** Extension mount point below hardware/telemetry for runtime components management. */
   componentsSection?: Snippet<[WorkerDetailView]>
+  /** Optional Desktop Sidecar host section rendered at the top of the settings column (Tauri + managed_sidecar only). */
+  hostSection?: Snippet<[WorkerDetailView]>
   /** Incrementing signal from header primary action to open the Issue Enrollment Token dialog. */
   issueTokenSignal?: number
   /** Incrementing signal from header overflow menu to open the Rotate Credentials confirmation dialog. */
   rotateSignal?: number
 }
 
-let { worker, onUpdated, componentsSection, issueTokenSignal = 0, rotateSignal = 0 }: Props = $props()
+let { worker, onUpdated, componentsSection, hostSection, issueTokenSignal = 0, rotateSignal = 0 }: Props = $props()
 
 const queryClient = useQueryClient()
 const isRemote = $derived(worker.deployment_mode === 'remote')
@@ -560,8 +562,12 @@ onDestroy(() => {
     {@render componentsSection(worker)}
   {/if}
 
-  <!-- Centered Settings Column: Enrollment Tokens, Credential Rotation, Identity & Node Policy -->
+  <!-- Centered Settings Column: Desktop Host (if Tauri Sidecar), Enrollment Tokens, Credential Rotation, Identity & Node Policy -->
   <div class="content-column flex min-w-0 flex-col gap-8">
+    {#if hostSection}
+      {@render hostSection(worker)}
+    {/if}
+
     {#if isRemote}
       <SettingsSection id="worker-enrollment-tokens" title={m.workers_enrollment_tokens_section()}>
         {#snippet action()}

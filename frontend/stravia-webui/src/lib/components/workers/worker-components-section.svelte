@@ -1,8 +1,11 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
+import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
 import DownloadIcon from '@lucide/svelte/icons/download'
+import InfoIcon from '@lucide/svelte/icons/info'
+import PlusIcon from '@lucide/svelte/icons/plus'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 import StethoscopeIcon from '@lucide/svelte/icons/stethoscope'
 import Trash2Icon from '@lucide/svelte/icons/trash-2'
@@ -11,6 +14,7 @@ import { toast } from 'svelte-sonner'
 
 import { admin, isResourceConflictError } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { hasBrowserCapabilitySignal, isMacOsManagedSidecar } from '#lib/desktop-worker.js'
 import { formatBytes } from '#lib/format.js'
 import { isSafeHttpUrl } from '#lib/safe-markdown.js'
 import type {
@@ -45,9 +49,14 @@ interface Props {
   /** Live SSE `component_job` state keyed by `component_id`. */
   liveJobs?: Readonly<Record<string, LiveComponentJobState>>
   onDismissLiveJob?: (componentId: string) => void
+  /**
+   * Optional pre-computed EE browser capability signal (derived from capabilities, components,
+   * and extension tabs). Strictly `false` in CE so zero commercial guidance ever renders.
+   */
+  hasBrowserCapability?: boolean
 }
 
-let { worker, liveJobs = {}, onDismissLiveJob }: Props = $props()
+let { worker, liveJobs = {}, onDismissLiveJob, hasBrowserCapability }: Props = $props()
 
 const queryClient = useQueryClient()
 const isOnline = $derived(worker.connection_state === 'online')
@@ -61,6 +70,10 @@ const componentsQuery = createQuery(() => ({
 
 const componentsView = $derived(componentsQuery.data)
 const components = $derived(componentsView?.components ?? [])
+const showMacOsMixedUseGuidance = $derived(
+  isMacOsManagedSidecar(worker) && (hasBrowserCapability ?? hasBrowserCapabilitySignal({ components })),
+)
+const addRemoteWorkerHref = `${resolve('/workers')}?create=remote`
 
 // Per-component UI state (variant selection, preflight report, pending flags)
 let selectedVariants = $state<Record<string, string>>({})
@@ -560,6 +573,24 @@ async function executeUninstall(
             {/if}
           </article>
         {/each}
+      </div>
+    {/if}
+
+    {#if showMacOsMixedUseGuidance}
+      <div
+        data-slot="macos-mixed-use-guidance"
+        class="mt-4 flex flex-col gap-3 rounded-lg border border-border bg-card/70 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+        <div class="flex min-w-0 items-start gap-2.5">
+          <InfoIcon class="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <div class="min-w-0 space-y-0.5">
+            <p class="text-sm font-medium text-foreground">{m.workers_macos_mixed_use_title()}</p>
+            <p class="text-xs leading-relaxed text-muted-foreground">{m.workers_macos_mixed_use_desc()}</p>
+          </div>
+        </div>
+        <Button variant="outline" size="sm" href={addRemoteWorkerHref} class="shrink-0 self-start sm:self-center">
+          <PlusIcon data-icon="inline-start" />
+          {m.workers_add_remote()}
+        </Button>
       </div>
     {/if}
   {/if}

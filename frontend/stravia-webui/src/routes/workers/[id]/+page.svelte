@@ -5,10 +5,13 @@ import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import ArrowLeftIcon from '@lucide/svelte/icons/arrow-left'
+import DownloadIcon from '@lucide/svelte/icons/download'
 import KeyRoundIcon from '@lucide/svelte/icons/key-round'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import PauseIcon from '@lucide/svelte/icons/pause'
 import PlayIcon from '@lucide/svelte/icons/play'
+import PowerIcon from '@lucide/svelte/icons/power'
+import RotateCwIcon from '@lucide/svelte/icons/rotate-cw'
 import type { Component } from 'svelte'
 import { untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
@@ -20,9 +23,34 @@ import {
   isWorkerQuotaExceededError,
 } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import {
+  DESKTOP_WORKER_STATE_QUERY_KEY,
+  desktopWorkerStateQueryOptions,
+  disableDesktopWorker,
+  enableDesktopWorker,
+  hasBrowserCapabilitySignal,
+  isDesktopSidecarOperationActive,
+  isDesktopWorkerAvailable,
+  openDesktopWorkerLogs,
+  restartDesktopWorker,
+  subscribeDesktopWorkerState,
+  type DesktopWorkerProcessState,
+  type DesktopWorkerState,
+} from '#lib/desktop-worker.js'
+import {
+  localizeDesktopWorkerError,
+  resolveWorkerStatusWithHost,
+  type QuotaOnlineWorkerRef,
+} from '#lib/desktop-worker-presentation.js'
 import { ensureBuildExtensionsRegistered, type WorkerDetailTabContribution } from '#lib/extensions/index.js'
 import { formatBytes } from '#lib/format.js'
-import type { OnlineWorkerRef, ResourceBlocker, WorkerDetailView, WorkerSseEvent } from '#lib/types/worker.js'
+import type {
+  OnlineWorkerRef,
+  ResourceBlocker,
+  WorkerDeploymentMode,
+  WorkerDetailView,
+  WorkerSseEvent,
+} from '#lib/types/worker.js'
 import { patchComponentJobsFromSse, type LiveComponentJobState } from '#lib/worker-models-workspace.js'
 import { subscribeWorkerEvents } from '#lib/workers-sse.js'
 import {
@@ -39,6 +67,7 @@ import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelt
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import WorkerComponentsSection from '#lib/components/workers/worker-components-section.svelte'
+import WorkerDesktopHostSection from '#lib/components/workers/worker-desktop-host-section.svelte'
 import WorkerModelsView from '#lib/components/workers/worker-models-view.svelte'
 import WorkerOverviewView from '#lib/components/workers/worker-overview-view.svelte'
 import WorkerQuotaSwitchDialog from '#lib/components/workers/worker-quota-switch-dialog.svelte'
@@ -58,9 +87,11 @@ type BuiltinView = (typeof BUILTIN_VIEWS)[number]
 const workerId = $derived(page.params.id ?? '')
 const queryClient = useQueryClient()
 const extensions = ensureBuildExtensionsRegistered()
+const desktopAvailable = isDesktopWorkerAvailable()
 
 const capabilitiesQuery = createQuery(() => capabilitiesQueryOptions())
 const capabilities = $derived(capabilitiesQuery.data?.capabilities ?? [])
+const isCeEdition = $derived((capabilitiesQuery.data?.edition ?? 'ce') === 'ce')
 
 const workerQuery = createQuery(() => ({
   queryKey: ['worker', workerId],
@@ -69,9 +100,25 @@ const workerQuery = createQuery(() => ({
 }))
 
 const routesQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
+const desktopWorkerQuery = createQuery(() => desktopWorkerStateQueryOptions())
+const workersListQuery = createQuery(() => ({
+  queryKey: ['workers'],
+  queryFn: admin.workers.list,
+  enabled: desktopAvailable,
+}))
 
 const worker = $derived(workerQuery.data)
-const status = $derived(worker ? resolveWorkerStatus(worker) : null)
+const desktopState = $derived<DesktopWorkerState | null>(desktopAvailable ? (desktopWorkerQuery.data ?? null) : null)
+const isDesktopManagedSidecar = $derived(
+  Boolean(desktopAvailable && worker && worker.deployment_mode === 'managed_sidecar'),
+)
+const status = $derived(
+  worker
+    ? isDesktopManagedSidecar
+      ? resolveWorkerStatusWithHost(worker, desktopState)
+      : resolveWorkerStatus(worker)
+    : null,
+)
 
 const routeReferenceCount = $derived.by(() => {
   if (!worker) return 0
@@ -93,6 +140,22 @@ const activeView = $derived<string>(
     : activeExtensionTab
       ? activeExtensionTab.view
       : 'overview',
+)
+
+// Shares query cache with `WorkerComponentsSection` (deduplicated by TanStack Query) so EE browser signals
+// from `GET /api/v1/workers/{id}/components` also propagate to host offline-import & macOS guidance gating.
+const componentsQuery = createQuery(() => ({
+  queryKey: ['worker-components', workerId],
+  queryFn: () => admin.workers.components.list(workerId),
+  enabled: Boolean(workerId) && activeView === 'overview',
+}))
+
+const hasBrowserCapability = $derived(
+  hasBrowserCapabilitySignal({
+    capabilities,
+    components: componentsQuery.data?.components ?? worker?.runtime_snapshot?.installed_components,
+    extensionTabCount: extensionTabs.length,
+  }),
 )
 
 // Dynamic component loader for any `worker-detail:tabs` extension tab.
@@ -196,6 +259,28 @@ $effect(() => {
   }
 })
 
+// Live Tauri event subscription for Desktop Sidecar host process transitions.
+$effect(() => {
+  if (!desktopAvailable) return
+  const id = workerId
+  const cached = queryClient.getQueryData<DesktopWorkerState>(DESKTOP_WORKER_STATE_QUERY_KEY)
+  let lastProcessState: DesktopWorkerProcessState | null = cached?.process_state ?? null
+
+  const unsubscribe = subscribeDesktopWorkerState((nextState) => {
+    queryClient.setQueryData(DESKTOP_WORKER_STATE_QUERY_KEY, nextState)
+    const transitionedToSteadyState =
+      nextState.process_state !== lastProcessState &&
+      (nextState.process_state === 'running' || nextState.process_state === 'stopped')
+    lastProcessState = nextState.process_state
+    if (transitionedToSteadyState) {
+      if (id) void queryClient.invalidateQueries({ queryKey: ['worker', id] })
+      void queryClient.invalidateQueries({ queryKey: ['workers'] })
+    }
+  })
+
+  return () => unsubscribe()
+})
+
 const hardwareSummaryText = $derived.by(() => {
   if (!worker) return null
   const parts: string[] = []
@@ -230,8 +315,10 @@ const builtinTabs: Array<{ id: BuiltinView; label: () => string; count?: number 
 // ── Header Lifecycle Actions ──
 
 let acting = $state(false)
+let desktopHeaderAction = $state<'enable' | 'disable' | 'restart' | null>(null)
 let issueTokenSignal = $state(0)
 let rotateSignal = $state(0)
+let updateCoreSignal = $state(0)
 
 let revokeConfirmOpen = $state(false)
 let revoking = $state(false)
@@ -245,14 +332,17 @@ let conflictRetrying = $state(false)
 
 let quotaSwitchOpen = $state(false)
 let quotaTargetWorker = $state<OnlineWorkerRef | null>(null)
-let quotaCurrentOnlineWorker = $state<OnlineWorkerRef | null>(null)
+let quotaCurrentOnlineWorker = $state<QuotaOnlineWorkerRef | null>(null)
+let quotaTargetKind = $state<'remote' | 'local_sidecar'>('remote')
 let quotaMaxOnlineWorkers = $state(1)
 
 const isRemote = $derived(worker?.deployment_mode === 'remote')
 const isOnline = $derived(worker?.connection_state === 'online')
 const isRevoked = $derived(worker?.admin_state === 'revoked')
+const desktopOperationActive = $derived(isDesktopSidecarOperationActive(desktopState?.operation_progress))
+
 const primaryActionKind = $derived.by((): 'enroll' | 'drain' | 'activate' | null => {
-  if (!worker || worker.admin_state === 'revoked') return null
+  if (!worker || worker.admin_state === 'revoked' || isDesktopManagedSidecar) return null
   if (worker.admin_state === 'draining' || worker.admin_state === 'disabled') return 'activate'
   if (
     worker.admin_state === 'pending' ||
@@ -263,6 +353,21 @@ const primaryActionKind = $derived.by((): 'enroll' | 'drain' | 'activate' | null
   if (worker.admin_state === 'active' && worker.connection_state === 'online') return 'drain'
   return null
 })
+
+const desktopPrimaryAction = $derived.by((): 'update_core' | 'enable' | 'restart' | 'disable' | null => {
+  if (!isDesktopManagedSidecar || !worker || isRevoked) return null
+  if (desktopState?.process_state === 'upgrade_required') return 'update_core'
+  if (desktopState?.process_state === 'crashed_backoff_stopped') return 'restart'
+  if (!desktopState?.enabled || desktopState.process_state === 'stopped') return 'enable'
+  return 'disable'
+})
+
+function resolveOnlineWorkerMode(id: string): WorkerDeploymentMode | undefined {
+  const matched = workersListQuery.data?.find((item) => item.id === id)
+  if (matched) return matched.deployment_mode
+  if (desktopAvailable && desktopState?.worker_id === id) return 'managed_sidecar'
+  return undefined
+}
 
 async function triggerIssueToken(): Promise<void> {
   if (activeView !== 'overview') {
@@ -276,6 +381,97 @@ async function triggerRotateCredentials(): Promise<void> {
     await goto(resolve(`workers/${encodeURIComponent(workerId)}?view=overview`), { replaceState: false })
   }
   rotateSignal += 1
+}
+
+async function triggerDesktopCoreUpdate(): Promise<void> {
+  if (!isDesktopManagedSidecar) return
+  if (activeView !== 'overview') {
+    await goto(resolve(`workers/${encodeURIComponent(workerId)}?view=overview`), { replaceState: false })
+  }
+  updateCoreSignal += 1
+}
+
+async function handleDesktopEnable(): Promise<void> {
+  if (!isDesktopManagedSidecar || !worker || desktopHeaderAction || desktopOperationActive) return
+  const onlineRemote = (workersListQuery.data ?? []).find(
+    (item) =>
+      item.deployment_mode === 'remote' &&
+      item.connection_state === 'online' &&
+      item.admin_state !== 'disabled' &&
+      item.admin_state !== 'revoked',
+  )
+  if (isCeEdition && onlineRemote) {
+    quotaTargetKind = 'local_sidecar'
+    quotaTargetWorker = { id: worker.id, name: workerDisplayName(worker) }
+    quotaCurrentOnlineWorker = {
+      id: onlineRemote.id,
+      name: workerDisplayName(onlineRemote),
+      deployment_mode: onlineRemote.deployment_mode,
+    }
+    quotaMaxOnlineWorkers = 1
+    quotaSwitchOpen = true
+    return
+  }
+
+  desktopHeaderAction = 'enable'
+  try {
+    const nextState = await enableDesktopWorker()
+    queryClient.setQueryData(DESKTOP_WORKER_STATE_QUERY_KEY, nextState)
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['worker', worker.id] }),
+      queryClient.invalidateQueries({ queryKey: ['workers'] }),
+    ])
+    toast.success(m.workers_desktop_enabled_toast())
+  } catch (error) {
+    toast.error(localizeDesktopWorkerError(error))
+  } finally {
+    desktopHeaderAction = null
+  }
+}
+
+async function handleDesktopDisable(): Promise<void> {
+  if (!isDesktopManagedSidecar || !worker || desktopHeaderAction || desktopOperationActive) return
+  desktopHeaderAction = 'disable'
+  try {
+    const nextState = await disableDesktopWorker()
+    queryClient.setQueryData(DESKTOP_WORKER_STATE_QUERY_KEY, nextState)
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['worker', worker.id] }),
+      queryClient.invalidateQueries({ queryKey: ['workers'] }),
+    ])
+    toast.success(m.workers_desktop_disabled_toast())
+  } catch (error) {
+    toast.error(localizeDesktopWorkerError(error))
+  } finally {
+    desktopHeaderAction = null
+  }
+}
+
+async function handleDesktopRestart(): Promise<void> {
+  if (!isDesktopManagedSidecar || !worker || desktopHeaderAction || desktopOperationActive) return
+  desktopHeaderAction = 'restart'
+  try {
+    const nextState = await restartDesktopWorker()
+    queryClient.setQueryData(DESKTOP_WORKER_STATE_QUERY_KEY, nextState)
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['worker', worker.id] }),
+      queryClient.invalidateQueries({ queryKey: ['workers'] }),
+    ])
+    toast.success(m.workers_desktop_restarted_toast())
+  } catch (error) {
+    toast.error(localizeDesktopWorkerError(error))
+  } finally {
+    desktopHeaderAction = null
+  }
+}
+
+async function handleOpenDesktopLogs(): Promise<void> {
+  if (!isDesktopManagedSidecar) return
+  try {
+    await openDesktopWorkerLogs()
+  } catch (error) {
+    toast.error(localizeDesktopWorkerError(error))
+  }
 }
 
 async function handleDrain(): Promise<void> {
@@ -303,8 +499,12 @@ async function handleActivate(): Promise<void> {
     toast.success(m.workers_action_activated({ name: workerDisplayName(worker) }))
   } catch (error) {
     if (isWorkerQuotaExceededError(error)) {
+      quotaTargetKind = 'remote'
       quotaTargetWorker = { id: worker.id, name: workerDisplayName(worker) }
-      quotaCurrentOnlineWorker = error.currentOnlineWorker
+      quotaCurrentOnlineWorker = {
+        ...error.currentOnlineWorker,
+        deployment_mode: resolveOnlineWorkerMode(error.currentOnlineWorker.id),
+      }
       quotaMaxOnlineWorkers = error.maxOnlineWorkers
       quotaSwitchOpen = true
     } else {
@@ -382,6 +582,19 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
   <title>{worker ? workerDisplayName(worker) : m.workers_detail_title()} · Stravia</title>
 </svelte:head>
 
+{#snippet desktopHostSection(w: WorkerDetailView)}
+  <WorkerDesktopHostSection
+    worker={w}
+    {desktopState}
+    loading={desktopWorkerQuery.isPending}
+    error={desktopWorkerQuery.error}
+    onRetry={() => void desktopWorkerQuery.refetch()}
+    onRequestEnable={handleDesktopEnable}
+    {hasBrowserCapability}
+    updateSignal={updateCoreSignal}
+    busyExternal={desktopHeaderAction !== null} />
+{/snippet}
+
 {#if workerQuery.isPending}
   <div class="grid min-h-72 place-items-center"><Spinner /></div>
 {:else if workerQuery.isError && !worker}
@@ -427,7 +640,47 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
       {/snippet}
 
       {#snippet actions()}
-        {#if primaryActionKind === 'enroll'}
+        {#if isDesktopManagedSidecar}
+          {#if desktopPrimaryAction === 'update_core'}
+            <Button disabled={desktopOperationActive} onclick={() => void triggerDesktopCoreUpdate()}>
+              <DownloadIcon data-icon="inline-start" />{m.workers_desktop_update_core_action()}
+            </Button>
+          {:else if desktopPrimaryAction === 'enable'}
+            <Button
+              disabled={desktopHeaderAction !== null || desktopOperationActive}
+              onclick={() => void handleDesktopEnable()}>
+              {#if desktopHeaderAction === 'enable'}
+                <Spinner data-icon="inline-start" />
+              {:else}
+                <PlayIcon data-icon="inline-start" />
+              {/if}
+              {m.workers_desktop_enable_local()}
+            </Button>
+          {:else if desktopPrimaryAction === 'restart'}
+            <Button
+              disabled={desktopHeaderAction !== null || desktopOperationActive}
+              onclick={() => void handleDesktopRestart()}>
+              {#if desktopHeaderAction === 'restart'}
+                <Spinner data-icon="inline-start" />
+              {:else}
+                <RotateCwIcon data-icon="inline-start" />
+              {/if}
+              {m.workers_desktop_restart_local()}
+            </Button>
+          {:else if desktopPrimaryAction === 'disable'}
+            <Button
+              variant="outline"
+              disabled={desktopHeaderAction !== null || desktopOperationActive}
+              onclick={() => void handleDesktopDisable()}>
+              {#if desktopHeaderAction === 'disable'}
+                <Spinner data-icon="inline-start" />
+              {:else}
+                <PowerIcon data-icon="inline-start" />
+              {/if}
+              {m.workers_desktop_disable_local()}
+            </Button>
+          {/if}
+        {:else if primaryActionKind === 'enroll'}
           <Button onclick={() => void triggerIssueToken()}>
             <KeyRoundIcon data-icon="inline-start" />{m.workers_action_issue_enrollment()}
           </Button>
@@ -465,20 +718,50 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
           </DropdownMenu.Trigger>
           <DropdownMenu.Content class="w-52" align="end">
             <DropdownMenu.Group>
-              {#if isRemote && !isRevoked && primaryActionKind !== 'enroll'}
-                <DropdownMenu.Item onSelect={() => void triggerIssueToken()}>
-                  {m.workers_action_issue_enrollment()}
+              {#if isDesktopManagedSidecar}
+                {#if desktopState?.enabled && desktopState.process_state !== 'stopped' && desktopPrimaryAction !== 'restart'}
+                  <DropdownMenu.Item
+                    disabled={desktopHeaderAction !== null || desktopOperationActive}
+                    onSelect={() => void handleDesktopRestart()}>
+                    {m.workers_desktop_restart_local()}
+                  </DropdownMenu.Item>
+                {/if}
+                <DropdownMenu.Item onSelect={() => void handleOpenDesktopLogs()}>
+                  {m.workers_desktop_open_logs()}
                 </DropdownMenu.Item>
-              {/if}
-              {#if isOnline && !isRevoked}
-                <DropdownMenu.Item onSelect={() => void triggerRotateCredentials()}>
-                  {m.workers_rotate_credentials()}
-                </DropdownMenu.Item>
-              {/if}
-              {#if worker.admin_state !== 'disabled' && !isRevoked}
-                <DropdownMenu.Item disabled={acting} onSelect={() => void handleDisable()}>
-                  {m.workers_action_disable()}
-                </DropdownMenu.Item>
+                {#if worker.admin_state === 'active' && isOnline}
+                  <DropdownMenu.Item disabled={acting} onSelect={() => void handleDrain()}>
+                    {m.workers_action_drain()}
+                  </DropdownMenu.Item>
+                {/if}
+                {#if isOnline && !isRevoked}
+                  <DropdownMenu.Item onSelect={() => void triggerRotateCredentials()}>
+                    {m.workers_rotate_credentials()}
+                  </DropdownMenu.Item>
+                {/if}
+                {#if desktopState?.enabled && desktopPrimaryAction !== 'disable'}
+                  <DropdownMenu.Item
+                    disabled={desktopHeaderAction !== null || desktopOperationActive}
+                    onSelect={() => void handleDesktopDisable()}>
+                    {m.workers_desktop_disable_local()}
+                  </DropdownMenu.Item>
+                {/if}
+              {:else}
+                {#if isRemote && !isRevoked && primaryActionKind !== 'enroll'}
+                  <DropdownMenu.Item onSelect={() => void triggerIssueToken()}>
+                    {m.workers_action_issue_enrollment()}
+                  </DropdownMenu.Item>
+                {/if}
+                {#if isOnline && !isRevoked}
+                  <DropdownMenu.Item onSelect={() => void triggerRotateCredentials()}>
+                    {m.workers_rotate_credentials()}
+                  </DropdownMenu.Item>
+                {/if}
+                {#if worker.admin_state !== 'disabled' && !isRevoked}
+                  <DropdownMenu.Item disabled={acting} onSelect={() => void handleDisable()}>
+                    {m.workers_action_disable()}
+                  </DropdownMenu.Item>
+                {/if}
               {/if}
             </DropdownMenu.Group>
             <DropdownMenu.Separator />
@@ -538,12 +821,14 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
           {worker}
           {issueTokenSignal}
           {rotateSignal}
+          hostSection={isDesktopManagedSidecar ? desktopHostSection : undefined}
           onUpdated={(saved: WorkerDetailView) => queryClient.setQueryData(['worker', saved.id], saved)}>
           {#snippet componentsSection(w)}
             <WorkerComponentsSection
               worker={w}
               liveJobs={liveComponentJobs}
-              onDismissLiveJob={dismissLiveComponentJob} />
+              onDismissLiveJob={dismissLiveComponentJob}
+              {hasBrowserCapability} />
           {/snippet}
         </WorkerOverviewView>
       {:else if activeView === 'models'}
@@ -574,6 +859,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
     bind:open={quotaSwitchOpen}
     targetWorker={quotaTargetWorker}
     currentOnlineWorker={quotaCurrentOnlineWorker}
+    targetKind={quotaTargetKind}
     maxOnlineWorkers={quotaMaxOnlineWorkers} />
 
   <!-- Revoke Worker AlertDialog -->
@@ -622,7 +908,6 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
     </AlertDialog.Content>
   </AlertDialog.Root>
 
-  <!-- Shared Ticket 14 ResourceConflictDialog on 409 resource_in_use -->
   <ResourceConflictDialog
     bind:open={conflictOpen}
     title={m.workers_delete_conflict_title({ name: workerDisplayName(worker) })}
