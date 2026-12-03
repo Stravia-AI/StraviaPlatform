@@ -1381,6 +1381,10 @@ pub struct UpstreamModelBreakdownRow {
     pub provider_id: String,
     pub upstream_model: String,
     pub request_count: i64,
+    pub total_input_tokens: Option<i64>,
+    pub total_output_tokens: Option<i64>,
+    pub total_cache_read_tokens: Option<i64>,
+    pub total_cache_write_tokens: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -1392,6 +1396,8 @@ pub struct ModelStats {
     /// 已完成 attempt 的已知净输入合计；任一操作数未知则跳过，全未知为 None。
     pub total_input_tokens: Option<i64>,
     pub total_output_tokens: Option<i64>,
+    pub total_cache_read_tokens: Option<i64>,
+    pub total_cache_write_tokens: Option<i64>,
     pub total_reasoning_tokens: Option<i64>,
     pub avg_duration_ms: Option<f64>,
     #[sqlx(flatten)]

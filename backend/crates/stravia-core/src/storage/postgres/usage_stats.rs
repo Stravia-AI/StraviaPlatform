@@ -258,8 +258,10 @@ impl UsageStatsStore for PostgresUsageStatsStore {
        MAX(b.label) AS model,
        NOT EXISTS (SELECT 1 FROM models live WHERE live.id = b.model_key) AS deleted,
        (COALESCE(SUM(b.request_count), 0))::BIGINT AS request_count,
-       NULL::BIGINT AS total_input_tokens,
-       NULL::BIGINT AS total_output_tokens,
+       CASE WHEN SUM(b.input_tokens_known) > 0 THEN (SUM(b.input_tokens_sum))::BIGINT END AS total_input_tokens,
+       CASE WHEN SUM(b.output_tokens_known) > 0 THEN (SUM(b.output_tokens_sum))::BIGINT END AS total_output_tokens,
+       CASE WHEN SUM(b.cache_read_tokens_known) > 0 THEN (SUM(b.cache_read_tokens_sum))::BIGINT END AS total_cache_read_tokens,
+       CASE WHEN SUM(b.cache_write_tokens_known) > 0 THEN (SUM(b.cache_write_tokens_sum))::BIGINT END AS total_cache_write_tokens,
        NULL::BIGINT AS total_reasoning_tokens,
        NULL::FLOAT8 AS avg_duration_ms,
        0::BIGINT AS cost_custom_nanos,
@@ -293,6 +295,8 @@ ORDER BY request_count DESC, b.model_key"
             "SELECT entity_id AS model_id, MAX(label) AS model, NOT EXISTS (SELECT 1 FROM models live WHERE live.id = b.entity_id) AS deleted, (COALESCE(SUM(request_count), 0))::BIGINT AS request_count,
        CASE WHEN SUM(input_tokens_known) > 0 THEN (SUM(input_tokens_sum))::BIGINT END AS total_input_tokens,
        CASE WHEN SUM(output_tokens_known) > 0 THEN (SUM(output_tokens_sum))::BIGINT END AS total_output_tokens,
+       CASE WHEN SUM(cache_read_tokens_known) > 0 THEN (SUM(cache_read_tokens_sum))::BIGINT END AS total_cache_read_tokens,
+       CASE WHEN SUM(cache_write_tokens_known) > 0 THEN (SUM(cache_write_tokens_sum))::BIGINT END AS total_cache_write_tokens,
        CASE WHEN SUM(reasoning_tokens_known) > 0 THEN (SUM(reasoning_tokens_sum))::BIGINT END AS total_reasoning_tokens,
        SUM(duration_ms_sum)::FLOAT8 / NULLIF(SUM(duration_ms_count), 0) AS avg_duration_ms,
        {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets b WHERE scope = 'model' AND bucket_start >= COALESCE($1::BIGINT, -9223372036854775808) AND bucket_start < COALESCE($2::BIGINT, 9223372036854775807) GROUP BY identity, entity_id ORDER BY request_count DESC, identity")),
@@ -317,7 +321,11 @@ ORDER BY request_count DESC, b.model_key"
                     sqlx::AssertSqlSafe(format!(
                         "SELECT provider_id,
        model_key AS upstream_model,
-       (COALESCE(SUM(request_count), 0))::BIGINT AS request_count
+       (COALESCE(SUM(request_count), 0))::BIGINT AS request_count,
+       CASE WHEN SUM(input_tokens_known) > 0 THEN (SUM(input_tokens_sum))::BIGINT END AS total_input_tokens,
+       CASE WHEN SUM(output_tokens_known) > 0 THEN (SUM(output_tokens_sum))::BIGINT END AS total_output_tokens,
+       CASE WHEN SUM(cache_read_tokens_known) > 0 THEN (SUM(cache_read_tokens_sum))::BIGINT END AS total_cache_read_tokens,
+       CASE WHEN SUM(cache_write_tokens_known) > 0 THEN (SUM(cache_write_tokens_sum))::BIGINT END AS total_cache_write_tokens
 FROM stats_model_breakdown_buckets
 WHERE filter_scope = '{scope}'
   AND filter_id = ANY($3::text[])
@@ -339,7 +347,11 @@ ORDER BY request_count DESC, provider_id, model_key"
             sqlx::query_as::<_, crate::db::models::UpstreamModelBreakdownRow>(
                 "SELECT provider_id,
        model_key AS upstream_model,
-       (COALESCE(SUM(request_count), 0))::BIGINT AS request_count
+       (COALESCE(SUM(request_count), 0))::BIGINT AS request_count,
+       CASE WHEN SUM(input_tokens_known) > 0 THEN (SUM(input_tokens_sum))::BIGINT END AS total_input_tokens,
+       CASE WHEN SUM(output_tokens_known) > 0 THEN (SUM(output_tokens_sum))::BIGINT END AS total_output_tokens,
+       CASE WHEN SUM(cache_read_tokens_known) > 0 THEN (SUM(cache_read_tokens_sum))::BIGINT END AS total_cache_read_tokens,
+       CASE WHEN SUM(cache_write_tokens_known) > 0 THEN (SUM(cache_write_tokens_sum))::BIGINT END AS total_cache_write_tokens
 FROM stats_model_breakdown_buckets
 WHERE filter_scope = 'provider'
   AND model_kind = 'upstream'

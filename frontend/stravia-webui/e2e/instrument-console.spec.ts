@@ -600,7 +600,7 @@ test('Usage analytics finishes its first load when breakdowns arrive before the 
     () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
   )
   releaseOverview()
-  await expect(page.getByRole('group', { name: 'Token activity' })).toBeVisible()
+  await expect(page.getByLabel('Token activity chart', { exact: true })).toBeVisible()
   await expect(page.getByLabel('Latency and speed chart', { exact: true })).toBeVisible()
   await expect(page.locator('[data-slot="skeleton"]')).toHaveCount(0)
 })
@@ -620,12 +620,12 @@ test('Usage analytics exposes an initial query failure and recovers on retry', a
   const retryAll = page.getByRole('button', { name: 'Retry all' })
   await expect(retryAll).toBeEnabled()
   await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Total requests' })).toContainText('12')
-  await expect(page.getByRole('group', { name: 'Token activity' })).toHaveCount(0)
+  await expect(page.getByLabel('Token activity chart', { exact: true })).toHaveCount(0)
   await expect(page.getByLabel('Latency and speed chart', { exact: true })).toHaveCount(0)
 
   seriesFails = false
   await retryAll.click()
-  await expect(page.getByRole('group', { name: 'Token activity' })).toBeVisible()
+  await expect(page.getByLabel('Token activity chart', { exact: true })).toBeVisible()
   await expect(page.getByLabel('Latency and speed chart', { exact: true })).toBeVisible()
   await expect(retryAll).toHaveCount(0)
 })
@@ -1129,7 +1129,7 @@ test('Usage analytics keeps optional explanations in help tooltips instead of pe
   await stubTraffic(page, { requests: 12, failed: 0, upstreamErrors: 0 })
   await page.setViewportSize({ width: 1600, height: 900 })
   await page.goto('/stats')
-  await expect(page.getByRole('group', { name: 'Token activity' })).toBeVisible()
+  await expect(page.getByLabel('Token activity chart', { exact: true })).toBeVisible()
   await expect(page.getByLabel('Latency and speed chart', { exact: true })).toBeVisible()
   await expect(page.getByRole('region', { name: 'Models', exact: true }).getByRole('listitem')).toHaveCount(1)
 
@@ -1148,7 +1148,7 @@ test('Usage analytics keeps optional explanations in help tooltips instead of pe
 
   const tooltip = page.locator('[data-slot="tooltip-content"][data-state$="open"]')
   for (const [region, text] of [
-    ['Token activity', 'Each cell'],
+    ['Token activity', 'Each bar'],
     ['Token breakdown', 'Share of reported input, output, cache-read, and cache-write tokens.'],
     ['Models', 'Share of all requests.'],
   ] as const) {

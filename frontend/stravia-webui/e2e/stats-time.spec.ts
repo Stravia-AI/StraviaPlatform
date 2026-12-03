@@ -138,19 +138,21 @@ test.describe('statistics absolute time windows', () => {
     expect(await trigger.locator('span').evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
   })
 
-  test('selected views retain each preset while activity independently queries earlier history', async ({ page }) => {
+  test('selected views retain each preset with matching activity bar buckets across the exact window', async ({
+    page,
+  }) => {
     await page.clock.setFixedTime(NOW)
     const requests = await fixture(page)
     await page.goto('/stats')
     const presets = [
       ['Last 6h', 6, '900', '3600'],
       ['Last 24h', 24, '3600', '3600'],
-      ['Last 3d', 72, '21600', '3600'],
-      ['Last 7d', 168, '86400', '3600'],
-      ['Last 15d', 360, '86400', '3600'],
-      ['Last 30d', 720, '86400', '7200'],
+      ['Last 3d', 72, '3600', '3600'],
+      ['Last 7d', 168, '10800', '3600'],
+      ['Last 15d', 360, '21600', '3600'],
+      ['Last 30d', 720, '43200', '7200'],
       ['Last 90d', 2160, '86400', '18000'],
-      ['Last 1y', 8760, '86400', '64800'],
+      ['Last 1y', 8760, '604800', '64800'],
     ] as const
     for (const [index, [label, hours, expectedActivityBucket, seriesBucket]] of presets.entries()) {
       await page.locator('[data-slot="select-trigger"]').click()
@@ -162,21 +164,13 @@ test.describe('statistics absolute time windows', () => {
       await expectWindow(requests, window)
       await expect
         .poll(() =>
-          requests.some((url) => {
-            if (
-              !url.pathname.endsWith('/series') ||
-              Number(url.searchParams.get('end_at')) !== window.end ||
-              Number(url.searchParams.get('start_at')) > window.start
-            ) {
-              return false
-            }
-            const bucket = url.searchParams.get('bucket')
-            if (hours === 8760) {
-              const seconds = Number(bucket)
-              return Number.isFinite(seconds) && seconds >= Number(expectedActivityBucket) && seconds % 900 === 0
-            }
-            return bucket === expectedActivityBucket
-          }),
+          requests.some(
+            (url) =>
+              url.pathname.endsWith('/series') &&
+              Number(url.searchParams.get('start_at')) === window.start &&
+              Number(url.searchParams.get('end_at')) === window.end &&
+              url.searchParams.get('bucket') === expectedActivityBucket,
+          ),
         )
         .toBe(true)
       await expect
@@ -353,8 +347,8 @@ test.describe('statistics absolute time windows', () => {
     await dialog.getByRole('button', { name: 'Apply range', exact: true }).click()
     await expectWindow(requests, { start, end })
     await expect(page.getByLabel('Latency and speed chart', { exact: true })).toBeVisible()
-    const cells = page.getByRole('group', { name: 'Token activity' }).locator('.token-activity-cell')
-    await expect(cells.first()).toBeVisible()
+    const bars = page.getByLabel('Token activity chart', { exact: true }).locator('[data-bucket-start]')
+    await expect(bars.first()).toBeVisible()
     await expect(async () => {
       const plan = await page
         .locator('[data-activity-start]')
@@ -364,21 +358,15 @@ test.describe('statistics absolute time windows', () => {
           bucket: Number(el.getAttribute('data-activity-bucket')),
           overflow: el.scrollWidth > el.clientWidth + 1,
         }))
-      expect(plan.start).toBeLessThanOrEqual(start)
+      expect(plan.start).toBe(start)
       expect(plan.end).toBe(end)
       expect(plan.bucket).toBeGreaterThan(2 * 24 * HOUR)
       expect(plan.bucket % 900_000).toBe(0)
       expect(plan.overflow).toBe(false)
-      const count = await cells.count()
+      const count = await bars.count()
       expect(count).toBeLessThanOrEqual(512)
-      expect(count * plan.bucket).toBe(end - plan.start)
-      const labels = await cells.evaluateAll((els) => els.map((el) => el.getAttribute('aria-label') ?? ''))
-      const total = labels.reduce((sum, label) => {
-        const match = label.match(/· ([\d,]+) tokens$/)
-        expect(match).not.toBeNull()
-        return sum + Number(match![1].replaceAll(',', ''))
-      }, 0)
-      expect(total).toBe(1462)
+      expect(count).toBe(Math.ceil((end - start) / plan.bucket))
+      expect(await page.locator('[data-bucket-start] [data-segment="input"]').count()).toBeGreaterThan(0)
     }).toPass()
     await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Total requests' })).toContainText('731')
     await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Input Tokens' })).toContainText('731')
@@ -451,7 +439,8 @@ test.describe('statistics absolute time windows', () => {
     await expect(deletedModel).toContainText('33.33%')
     await expect(liveModel).toContainText('66.67%')
     await expect(deletedModel.getByRole('link')).toHaveCount(0)
-    await expect(deletedModel.getByRole('button')).toHaveCount(0)
+    // 已删除历史模型支持在图例中选中查看历史 Token 构成，但仍不提供跳转链接。
+    await expect(deletedModel.getByRole('button')).toHaveAttribute('aria-pressed', 'false')
 
     for (const [tableName, resourceName] of [
       ['Providers', 'Reused service name'],
@@ -823,24 +812,17 @@ test.describe('statistics report without traffic', () => {
     return true
   }
 
-  test('says there is no traffic once while the activity grid stays a zero grid', async ({ page }) => {
+  test('says there is no traffic once while each chart keeps a short empty state line', async ({ page }) => {
     await page.clock.setFixedTime(NOW)
     await page.setViewportSize({ width: 1600, height: 1000 })
     await fixture(page, emptyReport)
     await page.goto('/stats')
     await expect(page.getByText('No usage recorded in this time range.', { exact: true })).toHaveCount(1)
+    await expect(page.getByLabel('Token activity chart', { exact: true })).toHaveCount(0)
 
-    const activity = page.getByRole('group', { name: 'Token activity' })
-    const cells = activity.locator('.token-activity-cell')
-    await expect(cells.first()).toBeVisible()
-    expect(await cells.count()).toBeGreaterThan(8)
-    expect(await cells.evaluateAll((els) => els.every((el) => !el.hasAttribute('data-intensity')))).toBe(true)
-    expect(
-      await cells.evaluateAll((els) => els.every((el) => /· 0 tokens$/.test(el.getAttribute('aria-label') ?? ''))),
-    ).toBe(true)
-
-    // Every other section keeps only a short state line: no repeated bordered empty cards.
+    // Every section keeps only a short state line: no repeated bordered empty cards.
     for (const [region, text] of [
+      ['Token activity', 'No token data.'],
       ['Latency and speed', 'No latency or speed data.'],
       ['Request success', 'No request outcomes.'],
       ['Token breakdown', 'No token data.'],
@@ -851,9 +833,7 @@ test.describe('statistics report without traffic', () => {
       const section = page.getByRole('region', { name: region, exact: true })
       await expect(section.getByText(text, { exact: true })).toBeVisible()
       await expect(section.locator('[data-slot="empty"]')).toHaveCount(0)
-      // Latency shares its grid rows with the always-present zero activity grid;
-      // donut sections keep a 28px header row + 12px gap + 160px min-height body (200px).
-      if (region !== 'Latency and speed') expect((await section.boundingBox())!.height).toBeLessThanOrEqual(220)
+      expect((await section.boundingBox())!.height).toBeLessThanOrEqual(220)
     }
     await expect(page.getByRole('alert')).toHaveCount(0)
   })
