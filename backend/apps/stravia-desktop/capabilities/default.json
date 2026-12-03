@@ -41,6 +41,9 @@
     "allow-restart-desktop-worker",
     "allow-pick-desktop-worker-path",
     "allow-open-desktop-worker-logs",
+    "allow-check-desktop-worker-core-update",
+    "allow-install-desktop-worker-core-update",
+    "allow-import-desktop-worker-offline-package",
     "allow-migrate-desktop-worker-runtime-root",
     "allow-purge-desktop-worker-storage"
   ]

@@ -6,7 +6,12 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 use super::{
-    DesktopWorkerError, DesktopWorkerState, storage::WorkerStoragePurgeScope,
+    DesktopWorkerError, DesktopWorkerState,
+    distribution::{
+        CoreUpdateDrainMode, DesktopWorkerCoreInstallResult, DesktopWorkerCoreUpdateCheck,
+        OfflinePackageImportRequest, OfflinePackageImportResult,
+    },
+    storage::WorkerStoragePurgeScope,
     supervisor::DesktopWorkerSupervisor,
 };
 
@@ -166,6 +171,37 @@ pub(crate) fn open_desktop_worker_logs(
         })
 }
 
+#[tauri::command]
+pub(crate) async fn check_desktop_worker_core_update(
+    webview: tauri::WebviewWindow,
+    supervisor: State<'_, Arc<DesktopWorkerSupervisor>>,
+) -> Result<DesktopWorkerCoreUpdateCheck, DesktopWorkerError> {
+    ensure_main(&webview)?;
+    supervisor.check_core_update().await
+}
+
+#[tauri::command]
+pub(crate) async fn install_desktop_worker_core_update(
+    webview: tauri::WebviewWindow,
+    supervisor: State<'_, Arc<DesktopWorkerSupervisor>>,
+    drain_mode: Option<CoreUpdateDrainMode>,
+) -> Result<DesktopWorkerCoreInstallResult, DesktopWorkerError> {
+    ensure_main(&webview)?;
+    supervisor
+        .install_core_update(drain_mode.unwrap_or_default())
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn import_desktop_worker_offline_package(
+    webview: tauri::WebviewWindow,
+    supervisor: State<'_, Arc<DesktopWorkerSupervisor>>,
+    request: OfflinePackageImportRequest,
+) -> Result<OfflinePackageImportResult, DesktopWorkerError> {
+    ensure_main(&webview)?;
+    supervisor.import_offline_package(request).await
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub(crate) async fn migrate_desktop_worker_runtime_root(
     webview: tauri::WebviewWindow,
@@ -213,6 +249,9 @@ mod tests {
             "restart_desktop_worker",
             "pick_desktop_worker_path",
             "open_desktop_worker_logs",
+            "check_desktop_worker_core_update",
+            "install_desktop_worker_core_update",
+            "import_desktop_worker_offline_package",
             "migrate_desktop_worker_runtime_root",
             "purge_desktop_worker_storage",
         ];
