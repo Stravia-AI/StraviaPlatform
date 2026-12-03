@@ -259,6 +259,9 @@ pub fn run() {
             worker_sidecar::commands::restart_desktop_worker,
             worker_sidecar::commands::pick_desktop_worker_path,
             worker_sidecar::commands::open_desktop_worker_logs,
+            worker_sidecar::commands::check_desktop_worker_core_update,
+            worker_sidecar::commands::install_desktop_worker_core_update,
+            worker_sidecar::commands::import_desktop_worker_offline_package,
         ])
         .build(desktop_context());
 
@@ -1295,6 +1298,24 @@ mod tests {
                     .lock()
                     .expect("lock")
                     .push("sidecar_server_going_away".to_string());
+            }
+            fn subscribe_worker_events(
+                &self,
+            ) -> tokio::sync::broadcast::Receiver<stravia_core::worker::WorkerEvent> {
+                let (tx, rx) = tokio::sync::broadcast::channel(8);
+                drop(tx);
+                rx
+            }
+            async fn active_task_count(&self, _: &str) -> usize {
+                0
+            }
+            async fn current_update_channel(&self) -> stravia_core::admin::updates::UpdateChannel {
+                stravia_core::admin::updates::UpdateChannel::Release
+            }
+            async fn resolve_outbound_proxy(
+                &self,
+            ) -> Result<stravia_core::outbound_proxy::ResolvedOutboundProxy, String> {
+                Ok(stravia_core::outbound_proxy::ResolvedOutboundProxy::Direct)
             }
         }
 

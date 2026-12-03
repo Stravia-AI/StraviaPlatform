@@ -1,4 +1,5 @@
 pub(crate) mod commands;
+pub(crate) mod distribution;
 pub(crate) mod process_tree;
 pub(crate) mod supervisor;
 
@@ -20,7 +21,9 @@ pub(crate) const WORKER_STATE_DIR_NAME: &str = "worker-state";
 pub(crate) const WORKER_LOGS_DIR_NAME: &str = "logs";
 pub(crate) const WORKER_LOG_FILENAME: &str = "worker.log";
 pub(crate) const WORKER_BIN_DIR_NAME: &str = "worker-bin";
+pub(crate) const WORKER_COMPONENTS_DIR_NAME: &str = "components";
 pub(crate) const ACTIVE_POINTER_FILENAME: &str = "active.json";
+pub(crate) const STAGING_DIR_PREFIX: &str = ".staging-";
 
 pub(crate) const SIDECAR_EXIT_OK: i32 = 0;
 pub(crate) const SIDECAR_EXIT_RECOVERABLE: i32 = 1;
@@ -147,6 +150,38 @@ impl DesktopWorkerError {
     pub(crate) fn path_picker_failed(detail: impl Into<String>) -> Self {
         Self::new("PATH_PICKER_FAILED", detail)
     }
+
+    pub(crate) fn signature_verification_failed(detail: impl Into<String>) -> Self {
+        Self::new("SIGNATURE_VERIFICATION_FAILED", detail)
+    }
+
+    pub(crate) fn offline_signature_required(detail: impl Into<String>) -> Self {
+        Self::new("OFFLINE_SIGNATURE_REQUIRED", detail)
+    }
+
+    pub(crate) fn sha256_mismatch(detail: impl Into<String>) -> Self {
+        Self::new("SHA256_MISMATCH", detail)
+    }
+
+    pub(crate) fn archive_path_traversal(detail: impl Into<String>) -> Self {
+        Self::new("ARCHIVE_PATH_TRAVERSAL", detail)
+    }
+
+    pub(crate) fn invalid_archive(detail: impl Into<String>) -> Self {
+        Self::new("INVALID_ARCHIVE", detail)
+    }
+
+    pub(crate) fn update_check_failed(detail: impl Into<String>) -> Self {
+        Self::new("UPDATE_CHECK_FAILED", detail)
+    }
+
+    pub(crate) fn download_failed(detail: impl Into<String>) -> Self {
+        Self::new("DOWNLOAD_FAILED", detail)
+    }
+
+    pub(crate) fn core_health_check_failed(detail: impl Into<String>) -> Self {
+        Self::new("CORE_HEALTH_CHECK_FAILED", detail)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +237,24 @@ impl WorkerLayout {
 
     pub(crate) fn worker_bin_dir(&self) -> PathBuf {
         self.runtime_root.join(WORKER_BIN_DIR_NAME)
+    }
+
+    pub(crate) fn components_dir(&self) -> PathBuf {
+        self.runtime_root.join(WORKER_COMPONENTS_DIR_NAME)
+    }
+
+    pub(crate) fn components_active_pointer_path(&self) -> PathBuf {
+        self.components_dir().join(ACTIVE_POINTER_FILENAME)
+    }
+
+    pub(crate) fn component_version_dir(
+        &self,
+        component_name: &str,
+        version_dir_name: &str,
+    ) -> Result<PathBuf, DesktopWorkerError> {
+        validate_single_segment(component_name, "component_name")?;
+        validate_single_segment(version_dir_name, "version_dir_name")?;
+        Ok(self.components_dir().join(component_name).join(version_dir_name))
     }
 
     pub(crate) fn active_pointer_path(&self) -> PathBuf {
@@ -264,7 +317,6 @@ impl WorkerLayout {
     }
 
     /// Atomically writes `<runtime-root>/worker-bin/active.json` using temp file + fsync + rename.
-    #[allow(dead_code)] // Used by Ticket 03 core installer and tests.
     pub(crate) fn write_active_pointer(&self, pointer: &ActiveBinaryPointer) -> anyhow::Result<()> {
         validate_active_pointer(pointer).map_err(|err| anyhow::anyhow!("{err}"))?;
         let bin_dir = self.worker_bin_dir();
@@ -284,7 +336,7 @@ impl WorkerLayout {
     }
 }
 
-fn validate_single_segment(value: &str, field: &str) -> Result<(), DesktopWorkerError> {
+pub(crate) fn validate_single_segment(value: &str, field: &str) -> Result<(), DesktopWorkerError> {
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed != value {
         return Err(DesktopWorkerError::invalid_active_pointer(format!(
@@ -300,7 +352,7 @@ fn validate_single_segment(value: &str, field: &str) -> Result<(), DesktopWorker
     }
 }
 
-fn validate_relative_subpath(value: &str, field: &str) -> Result<(), DesktopWorkerError> {
+pub(crate) fn validate_relative_subpath(value: &str, field: &str) -> Result<(), DesktopWorkerError> {
     if value.trim().is_empty() {
         return Err(DesktopWorkerError::invalid_active_pointer(format!(
             "active.json field `{field}` must not be empty"
@@ -344,6 +396,7 @@ pub(crate) trait WorkerCoreProvider: Send + Sync {
     ) -> Result<ResolvedActiveBinary, DesktopWorkerError>;
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Default)]
 pub(crate) struct LocalActiveCoreProvider;
 

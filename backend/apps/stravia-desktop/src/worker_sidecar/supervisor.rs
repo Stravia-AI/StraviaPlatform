@@ -1,5 +1,5 @@
 use std::{
-    io,
+    fs, io,
     path::PathBuf,
     pin::Pin,
     process::ExitStatus,
@@ -10,22 +10,34 @@ use std::{
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde::Serialize;
-use stravia_core::{Gateway, worker::CreateManagedSidecarWorker};
+use stravia_core::{
+    Gateway,
+    admin::updates::UpdateChannel,
+    config::SystemProxySource,
+    outbound_proxy::{ResolvedOutboundProxy, update_proxy_mode},
+    worker::{CreateManagedSidecarWorker, WorkerEvent, WorkerRuntimeConnectionState},
+};
 use stravia_worker_contract::RedactedSecret;
 use tauri::Emitter;
 use tokio::{
     process::Command,
-    sync::{mpsc, oneshot},
+    sync::{broadcast, mpsc, oneshot},
 };
 
 use crate::desktop_gateway_runtime::{DesktopGatewayRuntime, DesktopPreferenceStore};
 
 use super::{
     DEFAULT_BACKOFF_SCHEDULE, DEFAULT_MAX_CONSECUTIVE_CRASHES, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-    DESKTOP_WORKER_STATE_CHANGED_EVENT, DesktopWorkerError, DesktopWorkerProcessState,
-    DesktopWorkerState, DiskUsageBreakdown, LocalActiveCoreProvider,
+    DESKTOP_WORKER_STATE_CHANGED_EVENT, DesktopWorkerError, DesktopWorkerOperationProgress,
+    DesktopWorkerProcessState, DesktopWorkerState, DiskUsageBreakdown,
     SIDECAR_EXIT_CONFIG_OR_PERMISSION, SIDECAR_EXIT_CREDENTIAL_REVOKED, SIDECAR_EXIT_OK,
     SIDECAR_EXIT_PROTOCOL_INCOMPATIBLE, SIDECAR_EXIT_RECOVERABLE, WorkerCoreProvider, WorkerLayout,
+    distribution::{
+        CoreUpdateDrainMode, DesktopWorkerCoreInstallResult, DesktopWorkerCoreUpdateCheck,
+        LazyDownloadCoreProvider, OfflinePackageImportRequest, OfflinePackageImportResult,
+        OfflinePackageKind, ProgressEmitter, StagedCoreRelease, WorkerDistributionConfig,
+        WorkerDistributionService,
+    },
     process_tree::ManagedProcessTree,
 };
 
@@ -37,6 +49,10 @@ pub(crate) trait SidecarHostBridge: Send + Sync {
     fn current_platform_port(&self) -> u16;
     async fn notify_worker_draining(&self, worker_id: &str, reason: &str);
     async fn notify_server_going_away(&self, worker_id: &str, reason: &str);
+    fn subscribe_worker_events(&self) -> broadcast::Receiver<WorkerEvent>;
+    async fn active_task_count(&self, worker_id: &str) -> usize;
+    async fn current_update_channel(&self) -> UpdateChannel;
+    async fn resolve_outbound_proxy(&self) -> Result<ResolvedOutboundProxy, String>;
 }
 
 pub(crate) struct GatewaySidecarHostBridge {
@@ -94,6 +110,44 @@ impl SidecarHostBridge for GatewaySidecarHostBridge {
             .send_drain_notice(worker_id, true, Some(reason.to_string()))
             .await;
     }
+
+    fn subscribe_worker_events(&self) -> broadcast::Receiver<WorkerEvent> {
+        self.gateway.worker_connection_registry().subscribe_events()
+    }
+
+    async fn active_task_count(&self, worker_id: &str) -> usize {
+        let registry = self.gateway.worker_connection_registry();
+        if let Some(snapshot) = registry.worker_runtime_state(worker_id).await {
+            snapshot.active_task_ids.len()
+                + snapshot.active_component_job_ids.len()
+                + snapshot.active_download_job_ids.len()
+        } else {
+            registry.active_task_ids(worker_id).await.len()
+        }
+    }
+
+    async fn current_update_channel(&self) -> UpdateChannel {
+        self.gateway
+            .admin()
+            .get_update_status()
+            .await
+            .map(|status| status.channel)
+            .unwrap_or(UpdateChannel::Release)
+    }
+
+    async fn resolve_outbound_proxy(&self) -> Result<ResolvedOutboundProxy, String> {
+        let settings = self.gateway.storage.settings();
+        let selection = update_proxy_mode(settings)
+            .await
+            .map_err(|error| error.to_string())?;
+        ResolvedOutboundProxy::resolve_from_store(
+            &selection,
+            settings,
+            SystemProxySource::OperatingSystem,
+        )
+        .await
+        .map_err(|error| error.to_string())
+    }
 }
 
 pub(crate) trait StateEventSink: Send + Sync {
@@ -125,6 +179,7 @@ pub(crate) struct SupervisorConfig {
     pub backoff_schedule: Vec<Duration>,
     pub max_consecutive_crashes: u32,
     pub shutdown_drain_timeout: Duration,
+    pub distribution: WorkerDistributionConfig,
 }
 
 impl SupervisorConfig {
@@ -135,6 +190,7 @@ impl SupervisorConfig {
             backoff_schedule: DEFAULT_BACKOFF_SCHEDULE.to_vec(),
             max_consecutive_crashes: DEFAULT_MAX_CONSECUTIVE_CRASHES,
             shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
+            distribution: WorkerDistributionConfig::from_env(),
         }
     }
 }
@@ -172,6 +228,11 @@ enum SupervisorCommand {
     AutoStartIfEnabled {
         reply: oneshot::Sender<Result<DesktopWorkerState, DesktopWorkerError>>,
     },
+    InstallStagedCore {
+        staged: StagedCoreRelease,
+        drain_mode: CoreUpdateDrainMode,
+        reply: oneshot::Sender<Result<DesktopWorkerCoreInstallResult, DesktopWorkerError>>,
+    },
     PortSwitched {
         port: u16,
     },
@@ -184,6 +245,9 @@ pub(crate) struct DesktopWorkerSupervisor {
     cmd_tx: mpsc::UnboundedSender<SupervisorCommand>,
     state: Arc<RwLock<DesktopWorkerState>>,
     preferences: Arc<dyn DesktopPreferenceStore>,
+    host_bridge: Arc<dyn SidecarHostBridge>,
+    event_sink: Arc<dyn StateEventSink>,
+    distribution: WorkerDistributionService,
     default_runtime_root: PathBuf,
     state_dir: PathBuf,
 }
@@ -199,11 +263,36 @@ impl DesktopWorkerSupervisor {
     ) -> Arc<Self> {
         let config = SupervisorConfig::new(default_runtime_root, state_dir);
         let host_bridge = Arc::new(GatewaySidecarHostBridge::new(gateway, runtime));
-        let core_provider = Arc::new(LocalActiveCoreProvider);
         let event_sink = Arc::new(TauriWorkerEventSink::new(app));
-        Self::new_with_components(config, preferences, host_bridge, core_provider, event_sink)
+        Self::new_with_lazy_distribution(config, preferences, host_bridge, event_sink)
     }
 
+    pub(crate) fn new_with_lazy_distribution(
+        config: SupervisorConfig,
+        preferences: Arc<dyn DesktopPreferenceStore>,
+        host_bridge: Arc<dyn SidecarHostBridge>,
+        event_sink: Arc<dyn StateEventSink>,
+    ) -> Arc<Self> {
+        let state = Self::build_initial_state(&config, preferences.as_ref());
+        let distribution = WorkerDistributionService::new(config.distribution.clone());
+        let core_provider: Arc<dyn WorkerCoreProvider> = Arc::new(LazyDownloadCoreProvider::new(
+            distribution.clone(),
+            Arc::clone(&host_bridge),
+            Arc::clone(&state),
+            Arc::clone(&event_sink),
+        ));
+        Self::spawn_with_state(
+            config,
+            preferences,
+            host_bridge,
+            core_provider,
+            event_sink,
+            distribution,
+            state,
+        )
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new_with_components(
         config: SupervisorConfig,
         preferences: Arc<dyn DesktopPreferenceStore>,
@@ -211,6 +300,23 @@ impl DesktopWorkerSupervisor {
         core_provider: Arc<dyn WorkerCoreProvider>,
         event_sink: Arc<dyn StateEventSink>,
     ) -> Arc<Self> {
+        let state = Self::build_initial_state(&config, preferences.as_ref());
+        let distribution = WorkerDistributionService::new(config.distribution.clone());
+        Self::spawn_with_state(
+            config,
+            preferences,
+            host_bridge,
+            core_provider,
+            event_sink,
+            distribution,
+            state,
+        )
+    }
+
+    fn build_initial_state(
+        config: &SupervisorConfig,
+        preferences: &dyn DesktopPreferenceStore,
+    ) -> Arc<RwLock<DesktopWorkerState>> {
         let prefs = preferences.load().unwrap_or_default();
         let runtime_root = prefs
             .worker_runtime_root
@@ -222,7 +328,7 @@ impl DesktopWorkerSupervisor {
             .flatten()
             .map(|binary| binary.version);
 
-        let initial_state = DesktopWorkerState {
+        Arc::new(RwLock::new(DesktopWorkerState {
             enabled: prefs.worker_enabled,
             process_state: DesktopWorkerProcessState::Stopped,
             worker_id: None,
@@ -233,18 +339,27 @@ impl DesktopWorkerSupervisor {
             log_path: layout.log_file_path().to_string_lossy().into_owned(),
             consecutive_crash_count: 0,
             operation_progress: None,
-        };
+        }))
+    }
 
-        let state = Arc::new(RwLock::new(initial_state));
+    fn spawn_with_state(
+        config: SupervisorConfig,
+        preferences: Arc<dyn DesktopPreferenceStore>,
+        host_bridge: Arc<dyn SidecarHostBridge>,
+        core_provider: Arc<dyn WorkerCoreProvider>,
+        event_sink: Arc<dyn StateEventSink>,
+        distribution: WorkerDistributionService,
+        state: Arc<RwLock<DesktopWorkerState>>,
+    ) -> Arc<Self> {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let initial_port = host_bridge.current_platform_port();
 
         let actor = SupervisorActor {
             config: config.clone(),
             preferences: Arc::clone(&preferences),
-            host_bridge,
+            host_bridge: Arc::clone(&host_bridge),
             core_provider,
-            event_sink,
+            event_sink: Arc::clone(&event_sink),
             state: Arc::clone(&state),
             cmd_rx,
             active_child: None,
@@ -258,6 +373,9 @@ impl DesktopWorkerSupervisor {
             cmd_tx,
             state,
             preferences,
+            host_bridge,
+            event_sink,
+            distribution,
             default_runtime_root: config.default_runtime_root,
             state_dir: config.state_dir,
         })
@@ -313,6 +431,104 @@ impl DesktopWorkerSupervisor {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(SupervisorCommand::Restart { reply: reply_tx })
+            .map_err(|_| DesktopWorkerError::supervisor_unavailable())?;
+        reply_rx
+            .await
+            .map_err(|_| DesktopWorkerError::supervisor_unavailable())?
+    }
+
+    pub(crate) async fn check_core_update(
+        &self,
+    ) -> Result<DesktopWorkerCoreUpdateCheck, DesktopWorkerError> {
+        let layout = self.layout();
+        let channel = self.host_bridge.current_update_channel().await;
+        let proxy = self
+            .host_bridge
+            .resolve_outbound_proxy()
+            .await
+            .map_err(DesktopWorkerError::update_check_failed)?;
+        self.distribution
+            .check_core_update(&layout, channel, &proxy)
+            .await
+    }
+
+    pub(crate) async fn install_core_update(
+        &self,
+        drain_mode: CoreUpdateDrainMode,
+    ) -> Result<DesktopWorkerCoreInstallResult, DesktopWorkerError> {
+        let layout = self.layout();
+        let channel = self.host_bridge.current_update_channel().await;
+        let proxy = self
+            .host_bridge
+            .resolve_outbound_proxy()
+            .await
+            .map_err(DesktopWorkerError::download_failed)?;
+        let progress = ProgressEmitter::new(Arc::clone(&self.state), Arc::clone(&self.event_sink));
+        let staged = self
+            .distribution
+            .download_and_stage_core(&layout, channel, &proxy, &progress)
+            .await?;
+
+        self.apply_staged_core(staged, drain_mode).await
+    }
+
+    pub(crate) async fn import_offline_package(
+        &self,
+        request: OfflinePackageImportRequest,
+    ) -> Result<OfflinePackageImportResult, DesktopWorkerError> {
+        let layout = self.layout();
+        let progress = ProgressEmitter::new(Arc::clone(&self.state), Arc::clone(&self.event_sink));
+
+        match request.package_kind {
+            OfflinePackageKind::WorkerCore => {
+                let distribution = self.distribution.clone();
+                let req_clone = request.clone();
+                let layout_clone = layout.clone();
+                let state_clone = Arc::clone(&self.state);
+                let sink_clone = Arc::clone(&self.event_sink);
+                let (staged, provenance) = tokio::task::spawn_blocking(move || {
+                    let progress = ProgressEmitter::new(state_clone, sink_clone);
+                    distribution.stage_offline_core_package(&layout_clone, &req_clone, &progress)
+                })
+                .await
+                .map_err(|err| DesktopWorkerError::invalid_archive(err.to_string()))??;
+
+                let install_dir = staged.version_dir.to_string_lossy().into_owned();
+                let version = staged.pointer.version.clone();
+                let core_install = self.apply_staged_core(staged, request.drain_mode).await?;
+
+                Ok(OfflinePackageImportResult {
+                    package_kind: OfflinePackageKind::WorkerCore,
+                    version,
+                    variant: None,
+                    install_dir,
+                    provenance,
+                    core_install: Some(core_install),
+                })
+            }
+            OfflinePackageKind::IrisBundle | OfflinePackageKind::EngineAudio => {
+                let distribution = self.distribution.clone();
+                tokio::task::spawn_blocking(move || {
+                    distribution.import_offline_component(&layout, &request, &progress)
+                })
+                .await
+                .map_err(|err| DesktopWorkerError::invalid_archive(err.to_string()))?
+            }
+        }
+    }
+
+    async fn apply_staged_core(
+        &self,
+        staged: StagedCoreRelease,
+        drain_mode: CoreUpdateDrainMode,
+    ) -> Result<DesktopWorkerCoreInstallResult, DesktopWorkerError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SupervisorCommand::InstallStagedCore {
+                staged,
+                drain_mode,
+                reply: reply_tx,
+            })
             .map_err(|_| DesktopWorkerError::supervisor_unavailable())?;
         reply_rx
             .await
@@ -449,6 +665,16 @@ impl SupervisorActor {
                 let _ = reply.send(result);
                 false
             }
+            SupervisorCommand::InstallStagedCore {
+                staged,
+                drain_mode,
+                reply,
+            } => {
+                self.pending_backoff = None;
+                let result = self.handle_install_staged_core(staged, drain_mode).await;
+                let _ = reply.send(result);
+                false
+            }
             SupervisorCommand::PortSwitched { port } => {
                 self.handle_port_switched(port).await;
                 false
@@ -513,6 +739,298 @@ impl SupervisorActor {
             .map_err(DesktopWorkerError::preference_save_failed)?;
 
         self.start_sidecar(true).await
+    }
+
+    async fn handle_install_staged_core(
+        &mut self,
+        staged: StagedCoreRelease,
+        drain_mode: CoreUpdateDrainMode,
+    ) -> Result<DesktopWorkerCoreInstallResult, DesktopWorkerError> {
+        let layout = self.current_layout();
+        let previous_pointer = layout.read_active_pointer().ok().flatten();
+        let previous_version = previous_pointer.as_ref().map(|p| p.version.clone());
+        let new_version = staged.pointer.version.clone();
+
+        let was_running = self.active_child.is_some();
+        let was_enabled = self.state.read().enabled;
+
+        if was_running {
+            match drain_mode {
+                CoreUpdateDrainMode::Graceful => {
+                    self.drain_active_tasks_before_switch().await;
+                    self.stop_active_child(false, "core_update").await;
+                }
+                CoreUpdateDrainMode::Force => {
+                    self.force_stop_active_child().await;
+                }
+            }
+            self.clear_active_bootstrap_token();
+        }
+
+        // Atomically replace <runtime-root>/worker-bin/active.json.
+        layout
+            .write_active_pointer(&staged.pointer)
+            .map_err(|err| DesktopWorkerError::download_failed(err.to_string()))?;
+
+        // If sidecar was neither running nor enabled, just update installed version & GC old dir.
+        if !was_running && !was_enabled {
+            let old_version_cleaned =
+                cleanup_old_core_version_dir(&layout, previous_version.as_deref(), &new_version);
+            let snapshot = self.update_state(|state| {
+                state.installed_core_version = Some(new_version.clone());
+                state.operation_progress = None;
+            });
+            return Ok(DesktopWorkerCoreInstallResult {
+                state: snapshot,
+                installed_version: new_version,
+                previous_version,
+                rolled_back: false,
+                rollback_reason: None,
+                old_version_cleaned,
+            });
+        }
+
+        // Start new version and verify HelloAck liveness via WorkerConnectionRegistry events.
+        match self.start_and_verify_hello_ack(&new_version).await {
+            Ok(()) => {
+                let old_version_cleaned = cleanup_old_core_version_dir(
+                    &layout,
+                    previous_version.as_deref(),
+                    &new_version,
+                );
+                let snapshot = self.update_state(|state| {
+                    state.installed_core_version = Some(new_version.clone());
+                    state.last_exit_error = None;
+                    state.consecutive_crash_count = 0;
+                    state.operation_progress = None;
+                });
+                Ok(DesktopWorkerCoreInstallResult {
+                    state: snapshot,
+                    installed_version: new_version,
+                    previous_version,
+                    rolled_back: false,
+                    rollback_reason: None,
+                    old_version_cleaned,
+                })
+            }
+            Err(failure_reason) => {
+                // Ensure failed new child is completely terminated before rollback.
+                self.force_stop_active_child().await;
+                self.clear_active_bootstrap_token();
+
+                let Some(prev) = previous_pointer else {
+                    self.update_state(|state| {
+                        state.process_state = DesktopWorkerProcessState::Stopped;
+                        state.operation_progress = None;
+                        state.last_exit_error = Some(failure_reason.clone());
+                    });
+                    return Err(DesktopWorkerError::core_health_check_failed(failure_reason));
+                };
+
+                // Roll back active.json to previous working version.
+                layout
+                    .write_active_pointer(&prev)
+                    .map_err(|err| DesktopWorkerError::core_health_check_failed(err.to_string()))?;
+
+                // Clean up the failed new version directory if distinct from the previous version.
+                if prev.version != new_version
+                    && let Ok(bad_dir) = layout.version_dir(&new_version)
+                {
+                    let _ = fs::remove_dir_all(bad_dir);
+                }
+
+                // Restart the previous working version.
+                let restart_res = self.start_sidecar(true).await;
+                let alert = match restart_res {
+                    Ok(_) => format!(
+                        "Worker core update to {new_version} failed before HelloAck ({failure_reason}); automatically rolled back to {}.",
+                        prev.version
+                    ),
+                    Err(restart_err) => format!(
+                        "Worker core update to {new_version} failed before HelloAck ({failure_reason}); rolled back active.json to {}, but restarting previous version failed: {}.",
+                        prev.version, restart_err.message
+                    ),
+                };
+
+                let snapshot = self.update_state(|state| {
+                    state.installed_core_version = Some(prev.version.clone());
+                    state.operation_progress = None;
+                    state.last_exit_error = Some(alert.clone());
+                });
+
+                Ok(DesktopWorkerCoreInstallResult {
+                    state: snapshot,
+                    installed_version: prev.version.clone(),
+                    previous_version: Some(prev.version),
+                    rolled_back: true,
+                    rollback_reason: Some(failure_reason),
+                    old_version_cleaned: false,
+                })
+            }
+        }
+    }
+
+    async fn drain_active_tasks_before_switch(&mut self) {
+        let Some(worker_id) = self.active_worker_id.clone() else {
+            return;
+        };
+
+        self.update_state(|state| {
+            state.process_state = DesktopWorkerProcessState::Draining;
+            state.operation_progress = Some(DesktopWorkerOperationProgress {
+                kind: "core_update".to_string(),
+                stage: "draining".to_string(),
+                completed_bytes: 0,
+                total_bytes: None,
+                message: Some("Draining in-flight worker tasks before core switch...".to_string()),
+            });
+        });
+
+        self.host_bridge
+            .notify_worker_draining(&worker_id, "core_update")
+            .await;
+
+        let mut events_rx = self.host_bridge.subscribe_worker_events();
+        let deadline = tokio::time::Instant::now() + self.config.distribution.drain_timeout;
+
+        loop {
+            if self.host_bridge.active_task_count(&worker_id).await == 0 {
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                tracing::warn!(
+                    worker_id = %worker_id,
+                    "graceful drain before core update timed out; proceeding with switch"
+                );
+                break;
+            }
+            let wait_for = (deadline - now).min(Duration::from_millis(50));
+            tokio::select! {
+                evt = events_rx.recv() => {
+                    if let Ok(WorkerEvent::WorkerTasksChanged {
+                        worker_id: evt_wid,
+                        active_task_ids,
+                        ..
+                    }) = evt
+                        && evt_wid == worker_id
+                        && active_task_ids.is_empty()
+                    {
+                        break;
+                    }
+                }
+                () = tokio::time::sleep(wait_for) => {}
+            }
+        }
+    }
+
+    async fn force_stop_active_child(&mut self) {
+        if let Some(mut child) = self.active_child.take() {
+            child.close_stdin();
+            let _ = child.force_kill_tree().await;
+        }
+    }
+
+    async fn start_and_verify_hello_ack(&mut self, new_version: &str) -> Result<(), String> {
+        let max_attempts = self.config.distribution.upgrade_max_start_attempts.max(1);
+        let timeout = self.config.distribution.hello_ack_timeout;
+        let retry_delay = self.config.distribution.upgrade_retry_delay;
+        let mut last_reason = "HelloAck handshake timed out".to_string();
+
+        self.update_state(|state| {
+            state.operation_progress = Some(DesktopWorkerOperationProgress {
+                kind: "core_update".to_string(),
+                stage: "verifying_health".to_string(),
+                completed_bytes: 0,
+                total_bytes: None,
+                message: Some(format!(
+                    "Verifying StraviaWorker {new_version} HelloAck handshake..."
+                )),
+            });
+        });
+
+        for attempt in 1..=max_attempts {
+            // Subscribe BEFORE spawning so a fast Online event cannot be missed.
+            let mut events_rx = self.host_bridge.subscribe_worker_events();
+
+            if let Err(err) = self.start_sidecar(true).await {
+                last_reason = err.message;
+                if attempt < max_attempts {
+                    tokio::time::sleep(retry_delay).await;
+                    continue;
+                }
+                return Err(last_reason);
+            }
+
+            let target_worker_id = self.active_worker_id.clone().unwrap_or_default();
+            let deadline = tokio::time::sleep(timeout);
+            tokio::pin!(deadline);
+
+            let attempt_result = loop {
+                tokio::select! {
+                    evt = events_rx.recv() => {
+                        match evt {
+                            Ok(WorkerEvent::WorkerState {
+                                worker_id,
+                                connection_state: WorkerRuntimeConnectionState::Online,
+                                ..
+                            }) if worker_id == target_worker_id => {
+                                break Ok(());
+                            }
+                            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => {
+                                break Err((false, "worker event stream closed before HelloAck".to_string()));
+                            }
+                        }
+                    }
+                    status = async {
+                        match self.active_child.as_mut() {
+                            Some(child) => child.wait().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        self.active_child = None;
+                        self.clear_active_bootstrap_token();
+                        let code = status.ok().and_then(|s| s.code());
+                        let fatal = matches!(
+                            code,
+                            Some(
+                                SIDECAR_EXIT_CONFIG_OR_PERMISSION
+                                    | SIDECAR_EXIT_PROTOCOL_INCOMPATIBLE
+                                    | SIDECAR_EXIT_CREDENTIAL_REVOKED
+                            )
+                        );
+                        let reason = match code {
+                            Some(c) => format!("sidecar exited with code {c} before HelloAck"),
+                            None => "sidecar terminated by signal before HelloAck".to_string(),
+                        };
+                        break Err((fatal, reason));
+                    }
+                    () = &mut deadline => {
+                        break Err((
+                            true,
+                            format!(
+                                "HelloAck handshake timed out after {}ms",
+                                timeout.as_millis()
+                            ),
+                        ));
+                    }
+                }
+            };
+
+            match attempt_result {
+                Ok(()) => return Ok(()),
+                Err((fatal, reason)) => {
+                    last_reason = reason;
+                    if fatal || attempt >= max_attempts {
+                        return Err(last_reason);
+                    }
+                    tokio::time::sleep(retry_delay).await;
+                }
+            }
+        }
+
+        Err(last_reason)
     }
 
     async fn handle_port_switched(&mut self, port: u16) {
@@ -814,6 +1332,37 @@ impl SupervisorActor {
     }
 }
 
+fn cleanup_old_core_version_dir(
+    layout: &WorkerLayout,
+    previous_version: Option<&str>,
+    new_version: &str,
+) -> bool {
+    let Some(old_version) = previous_version else {
+        return false;
+    };
+    if old_version == new_version {
+        return false;
+    }
+    let Ok(old_dir) = layout.version_dir(old_version) else {
+        return false;
+    };
+    if !old_dir.exists() {
+        return false;
+    }
+    match fs::remove_dir_all(&old_dir) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                old_version,
+                path = %old_dir.display(),
+                %error,
+                "failed to garbage-collect previous worker core directory"
+            );
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -831,7 +1380,7 @@ mod tests {
     use super::*;
     use crate::{
         desktop_gateway_runtime::DesktopPreferences,
-        worker_sidecar::ActiveBinaryPointer,
+        worker_sidecar::{ActiveBinaryPointer, LocalActiveCoreProvider},
     };
 
     struct InMemoryPrefs {
@@ -884,18 +1433,47 @@ mod tests {
         going_away_notified: AtomicBool,
         draining_notified: AtomicBool,
         token_counter: AtomicU16,
+        active_tasks: std::sync::atomic::AtomicUsize,
+        channel: Mutex<UpdateChannel>,
+        events_tx: broadcast::Sender<WorkerEvent>,
         events_log: Arc<Mutex<Vec<String>>>,
     }
 
     impl MockHostBridge {
         fn new(port: u16) -> Self {
+            let (events_tx, _) = broadcast::channel(64);
             Self {
                 port: AtomicU16::new(port),
                 going_away_notified: AtomicBool::new(false),
                 draining_notified: AtomicBool::new(false),
                 token_counter: AtomicU16::new(0),
+                active_tasks: std::sync::atomic::AtomicUsize::new(0),
+                channel: Mutex::new(UpdateChannel::Release),
+                events_tx,
                 events_log: Arc::new(Mutex::new(Vec::new())),
             }
+        }
+
+        fn emit_worker_online(&self, worker_id: &str) {
+            let _ = self.events_tx.send(WorkerEvent::WorkerState {
+                worker_id: worker_id.to_string(),
+                connection_state: WorkerRuntimeConnectionState::Online,
+                admin_state: Some(stravia_worker_contract::WorkerAdminState::Active),
+                runtime_id: Some("rt-test".to_string().into()),
+                timestamp_ms: 1_700_000_000_000,
+            });
+        }
+
+        fn set_active_tasks(&self, count: usize) {
+            self.active_tasks.store(count, Ordering::SeqCst);
+            let active_task_ids = (0..count)
+                .map(|i| stravia_worker_contract::TaskId::new(format!("task-{i}")))
+                .collect();
+            let _ = self.events_tx.send(WorkerEvent::WorkerTasksChanged {
+                worker_id: "worker-managed-sidecar-test".to_string(),
+                active_task_ids,
+                timestamp_ms: 1_700_000_000_000,
+            });
         }
     }
 
@@ -937,6 +1515,22 @@ mod tests {
                 .lock()
                 .expect("log lock")
                 .push(format!("server_going_away:{reason}"));
+        }
+
+        fn subscribe_worker_events(&self) -> broadcast::Receiver<WorkerEvent> {
+            self.events_tx.subscribe()
+        }
+
+        async fn active_task_count(&self, _worker_id: &str) -> usize {
+            self.active_tasks.load(Ordering::SeqCst)
+        }
+
+        async fn current_update_channel(&self) -> UpdateChannel {
+            *self.channel.lock().expect("channel lock")
+        }
+
+        async fn resolve_outbound_proxy(&self) -> Result<ResolvedOutboundProxy, String> {
+            Ok(ResolvedOutboundProxy::Direct)
         }
     }
 
@@ -1333,5 +1927,763 @@ sleep 60
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!alive, "grandchild {grandchild_pid} must be killed on shutdown timeout");
+    }
+
+    struct MockUpdaterRelease {
+        version: String,
+        archive_bytes: Vec<u8>,
+        archive_sig: String,
+        manifest_sha256: String,
+        manifest_sig_override: Option<String>,
+    }
+
+    struct MockUpdaterServer {
+        base_url: String,
+        request_count: Arc<std::sync::atomic::AtomicUsize>,
+        release: Arc<RwLock<MockUpdaterRelease>>,
+        _task: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockUpdaterServer {
+        async fn start(
+            keypair: Arc<crate::worker_sidecar::distribution::test_support::TestMinisignKeypair>,
+            initial_release: MockUpdaterRelease,
+        ) -> Self {
+            use axum::{Router, extract::State, http::StatusCode, routing::get};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock updater");
+            let addr = listener.local_addr().expect("local addr");
+            let base_url = format!("http://{addr}");
+            let request_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let release = Arc::new(RwLock::new(initial_release));
+
+            #[derive(Clone)]
+            struct AppState {
+                base_url: String,
+                keypair: Arc<
+                    crate::worker_sidecar::distribution::test_support::TestMinisignKeypair,
+                >,
+                request_count: Arc<std::sync::atomic::AtomicUsize>,
+                release: Arc<RwLock<MockUpdaterRelease>>,
+            }
+
+            let state = AppState {
+                base_url: base_url.clone(),
+                keypair,
+                request_count: Arc::clone(&request_count),
+                release: Arc::clone(&release),
+            };
+
+            fn build_manifest_bytes(state: &AppState) -> Vec<u8> {
+                let rel = state.release.read();
+                let mut platforms = std::collections::BTreeMap::new();
+                platforms.insert(
+                    crate::worker_sidecar::distribution::current_target_platform().to_string(),
+                    crate::worker_sidecar::distribution::WorkerCorePlatformArtifact {
+                        url: format!("{}/artifacts/worker.tar.gz", state.base_url),
+                        signature_url: format!("{}/artifacts/worker.tar.gz.minisig", state.base_url),
+                        sha256: rel.manifest_sha256.clone(),
+                        size: Some(rel.archive_bytes.len() as u64),
+                        format: "tar.gz".to_string(),
+                        binary_rel_path: "stravia-worker".to_string(),
+                    },
+                );
+                let manifest = crate::worker_sidecar::distribution::WorkerCoreReleaseManifest {
+                    schema_version: 1,
+                    version: rel.version.clone(),
+                    channel: Some("release".to_string()),
+                    published_at: Some("2026-12-03T00:00:00Z".to_string()),
+                    notes: Some(format!("Release {}", rel.version)),
+                    protocol_major: Some(1),
+                    platforms,
+                };
+                serde_json::to_vec(&manifest).expect("serialize manifest")
+            }
+
+            let app = Router::new()
+                .route(
+                    "/worker-core/release/manifest.json",
+                    get(|State(s): State<AppState>| async move {
+                        s.request_count.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, build_manifest_bytes(&s))
+                    }),
+                )
+                .route(
+                    "/worker-core/release/manifest.json.minisig",
+                    get(|State(s): State<AppState>| async move {
+                        s.request_count.fetch_add(1, Ordering::SeqCst);
+                        let bytes = build_manifest_bytes(&s);
+                        let sig = s
+                            .release
+                            .read()
+                            .manifest_sig_override
+                            .clone()
+                            .unwrap_or_else(|| s.keypair.sign(&bytes));
+                        (StatusCode::OK, sig)
+                    }),
+                )
+                .route(
+                    "/artifacts/worker.tar.gz",
+                    get(|State(s): State<AppState>| async move {
+                        s.request_count.fetch_add(1, Ordering::SeqCst);
+                        let bytes = s.release.read().archive_bytes.clone();
+                        (StatusCode::OK, bytes)
+                    }),
+                )
+                .route(
+                    "/artifacts/worker.tar.gz.minisig",
+                    get(|State(s): State<AppState>| async move {
+                        s.request_count.fetch_add(1, Ordering::SeqCst);
+                        let sig = s.release.read().archive_sig.clone();
+                        (StatusCode::OK, sig)
+                    }),
+                )
+                .with_state(state);
+
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            Self {
+                base_url,
+                request_count,
+                release,
+                _task: task,
+            }
+        }
+
+        fn set_release(&self, next: MockUpdaterRelease) {
+            *self.release.write() = next;
+        }
+    }
+
+    fn signed_script_release(
+        keypair: &crate::worker_sidecar::distribution::test_support::TestMinisignKeypair,
+        version: &str,
+        script_body: &str,
+    ) -> MockUpdaterRelease {
+        use sha2::{Digest, Sha256};
+        let archive_bytes =
+            crate::worker_sidecar::distribution::test_support::build_tar_gz_bytes(&[(
+                "stravia-worker",
+                script_body.as_bytes(),
+            )]);
+        let sha256 = hex::encode(Sha256::digest(&archive_bytes));
+        let archive_sig = keypair.sign(&archive_bytes);
+        MockUpdaterRelease {
+            version: version.to_string(),
+            archive_bytes,
+            archive_sig,
+            manifest_sha256: sha256,
+            manifest_sig_override: None,
+        }
+    }
+
+    fn has_any_staging_dir(runtime_root: &Path) -> bool {
+        fs::read_dir(runtime_root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(crate::worker_sidecar::STAGING_DIR_PREFIX))
+            })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn enable_lazily_downloads_verifies_activates_and_starts_without_redownloading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime_root = dir.path().join("worker-runtime");
+        let state_dir = dir.path().join("worker-state");
+        let kp = Arc::new(
+            crate::worker_sidecar::distribution::test_support::TestMinisignKeypair::from_seed(
+                [21u8; 32],
+                *b"LAZYDL01",
+            ),
+        );
+        let healthy_script = "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in *shutdown*) exit 0 ;; esac\ndone\nexit 0\n";
+        let server = MockUpdaterServer::start(
+            Arc::clone(&kp),
+            signed_script_release(&kp, "0.1.0", healthy_script),
+        )
+        .await;
+
+        let mut cfg = SupervisorConfig::new(runtime_root.clone(), state_dir.clone());
+        cfg.distribution.updater_base_url = server.base_url.clone();
+        cfg.distribution.minisign_public_key = kp.public_key().to_string();
+        cfg.shutdown_drain_timeout = Duration::from_secs(2);
+
+        let host = Arc::new(MockHostBridge::new(19081));
+        let sink = Arc::new(RecordingEventSink::new());
+        let supervisor = DesktopWorkerSupervisor::new_with_lazy_distribution(
+            cfg,
+            Arc::new(InMemoryPrefs::new(false, None)),
+            host,
+            sink.clone(),
+        );
+
+        let state = supervisor.enable().await.expect("lazy enable should succeed");
+        assert!(state.enabled);
+        assert_eq!(state.process_state, DesktopWorkerProcessState::Running);
+        assert_eq!(state.installed_core_version.as_deref(), Some("0.1.0"));
+        assert!(!has_any_staging_dir(&runtime_root));
+
+        let layout = WorkerLayout::new(runtime_root.clone(), state_dir);
+        let active = layout
+            .read_active_binary()
+            .expect("read active")
+            .expect("active binary installed");
+        assert_eq!(active.version, "0.1.0");
+        let mode = fs::metadata(&active.binary_path)
+            .expect("binary metadata")
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "installed core binary must be executable");
+
+        // Progress events must have been emitted via desktop-worker-state-changed.
+        let stages: Vec<String> = sink
+            .events
+            .lock()
+            .expect("events")
+            .iter()
+            .filter_map(|s| s.operation_progress.as_ref().map(|p| p.stage.clone()))
+            .collect();
+        assert!(
+            stages.iter().any(|s| s == "downloading"),
+            "expected downloading progress event, got {stages:?}"
+        );
+        assert!(
+            stages.iter().any(|s| s == "verifying"),
+            "expected verifying progress event, got {stages:?}"
+        );
+
+        let requests_after_first_enable = server.request_count.load(Ordering::SeqCst);
+        assert!(requests_after_first_enable >= 4);
+
+        // Disable and re-enable: core is already installed, so zero updater requests are made.
+        supervisor.disable().await.expect("disable");
+        let state2 = supervisor.enable().await.expect("second enable");
+        assert_eq!(state2.process_state, DesktopWorkerProcessState::Running);
+        assert_eq!(
+            server.request_count.load(Ordering::SeqCst),
+            requests_after_first_enable,
+            "already-installed core must start directly without re-downloading"
+        );
+
+        supervisor.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn core_update_rejects_tampered_signature_and_sha256_mismatch_without_touching_active_pointer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime_root = dir.path().join("worker-runtime");
+        let state_dir = dir.path().join("worker-state");
+        let layout = WorkerLayout::new(runtime_root.clone(), state_dir.clone());
+        let kp = Arc::new(
+            crate::worker_sidecar::distribution::test_support::TestMinisignKeypair::from_seed(
+                [22u8; 32],
+                *b"TAMPER01",
+            ),
+        );
+        let healthy_script = "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in *shutdown*) exit 0 ;; esac\ndone\nexit 0\n";
+        install_fake_worker_script(&layout, "0.1.0", healthy_script);
+
+        // 1. Tampered artifact signature.
+        let mut tampered_sig_release = signed_script_release(&kp, "0.2.0", healthy_script);
+        let other_kp =
+            crate::worker_sidecar::distribution::test_support::TestMinisignKeypair::from_seed(
+                [99u8; 32],
+                *b"EVILKEY1",
+            );
+        tampered_sig_release.archive_sig = other_kp.sign(&tampered_sig_release.archive_bytes);
+
+        let server = MockUpdaterServer::start(Arc::clone(&kp), tampered_sig_release).await;
+
+        let mut cfg = SupervisorConfig::new(runtime_root.clone(), state_dir.clone());
+        cfg.distribution.updater_base_url = server.base_url.clone();
+        cfg.distribution.minisign_public_key = kp.public_key().to_string();
+
+        let supervisor = DesktopWorkerSupervisor::new_with_lazy_distribution(
+            cfg,
+            Arc::new(InMemoryPrefs::new(false, None)),
+            Arc::new(MockHostBridge::new(19082)),
+            Arc::new(RecordingEventSink::new()),
+        );
+
+        let check = supervisor.check_core_update().await.expect("check update");
+        assert!(check.update_available);
+        assert_eq!(check.current_version.as_deref(), Some("0.1.0"));
+        assert_eq!(check.latest_version, "0.2.0");
+
+        let err = supervisor
+            .install_core_update(CoreUpdateDrainMode::Graceful)
+            .await
+            .expect_err("tampered artifact signature must be rejected");
+        assert_eq!(err.code, "SIGNATURE_VERIFICATION_FAILED");
+        assert_eq!(
+            layout
+                .read_active_pointer()
+                .expect("read pointer")
+                .expect("pointer exists")
+                .version,
+            "0.1.0",
+            "active.json must remain untouched on signature failure"
+        );
+        assert!(!has_any_staging_dir(&runtime_root));
+
+        // 2. Valid Minisign signature on artifact bytes, but SHA-256 mismatch in manifest.
+        let mut bad_sha_release = signed_script_release(&kp, "0.2.0", healthy_script);
+        bad_sha_release.manifest_sha256 = "0".repeat(64);
+        server.set_release(bad_sha_release);
+
+        let err = supervisor
+            .install_core_update(CoreUpdateDrainMode::Graceful)
+            .await
+            .expect_err("SHA-256 mismatch must be rejected");
+        assert_eq!(err.code, "SHA256_MISMATCH");
+        assert_eq!(
+            layout
+                .read_active_pointer()
+                .expect("read pointer")
+                .expect("pointer exists")
+                .version,
+            "0.1.0",
+            "active.json must remain untouched on SHA-256 failure"
+        );
+        assert!(!has_any_staging_dir(&runtime_root));
+
+        supervisor.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn graceful_core_update_drains_tasks_verifies_hello_ack_and_gcs_old_version_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime_root = dir.path().join("worker-runtime");
+        let state_dir = dir.path().join("worker-state");
+        let layout = WorkerLayout::new(runtime_root.clone(), state_dir.clone());
+        let kp = Arc::new(
+            crate::worker_sidecar::distribution::test_support::TestMinisignKeypair::from_seed(
+                [23u8; 32],
+                *b"GRACE001",
+            ),
+        );
+        let healthy_script = "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in *shutdown*) exit 0 ;; esac\ndone\nexit 0\n";
+        install_fake_worker_script(&layout, "0.1.0", healthy_script);
+
+        let v2_marker = dir.path().join("v2-started");
+        let v2_script = format!(
+            "#!/bin/sh\necho started > '{}'\nwhile IFS= read -r line; do\n  case \"$line\" in *shutdown*) exit 0 ;; esac\ndone\nexit 0\n",
+            v2_marker.display()
+        );
+        let server = MockUpdaterServer::start(
+            Arc::clone(&kp),
+            signed_script_release(&kp, "0.2.0", &v2_script),
+        )
+        .await;
+
+        let mut cfg = SupervisorConfig::new(runtime_root.clone(), state_dir.clone());
+        cfg.distribution.updater_base_url = server.base_url.clone();
+        cfg.distribution.minisign_public_key = kp.public_key().to_string();
+        cfg.distribution.hello_ack_timeout = Duration::from_secs(3);
+        cfg.distribution.drain_timeout = Duration::from_secs(3);
+        cfg.shutdown_drain_timeout = Duration::from_secs(2);
+
+        let host = Arc::new(MockHostBridge::new(19083));
+        let supervisor = DesktopWorkerSupervisor::new_with_lazy_distribution(
+            cfg,
+            Arc::new(InMemoryPrefs::new(false, None)),
+            host.clone(),
+            Arc::new(RecordingEventSink::new()),
+        );
+
+        supervisor.enable().await.expect("enable v0.1.0");
+        host.set_active_tasks(2);
+
+        // Spawn helper that waits for draining notification, clears tasks, then emits Online once v2 starts.
+        let host_bg = Arc::clone(&host);
+        let marker_bg = v2_marker.clone();
+        let driver = tokio::spawn(async move {
+            for _ in 0..100 {
+                if host_bg.draining_notified.load(Ordering::Relaxed) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                host_bg.draining_notified.load(Ordering::Relaxed),
+                "graceful update must notify worker draining"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            host_bg.set_active_tasks(0);
+
+            for _ in 0..150 {
+                if marker_bg.is_file() {
+                    host_bg.emit_worker_online("worker-managed-sidecar-test");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let result = supervisor
+            .install_core_update(CoreUpdateDrainMode::Graceful)
+            .await
+            .expect("graceful core update should succeed");
+        driver.await.expect("driver task");
+
+        assert!(!result.rolled_back);
+        assert_eq!(result.installed_version, "0.2.0");
+        assert_eq!(result.previous_version.as_deref(), Some("0.1.0"));
+        assert!(result.old_version_cleaned);
+        assert!(
+            !layout.version_dir("0.1.0").expect("v1 dir").exists(),
+            "old version directory must be deleted after HelloAck success"
+        );
+        assert!(layout.version_dir("0.2.0").expect("v2 dir").is_dir());
+        assert_eq!(
+            layout
+                .read_active_pointer()
+                .expect("read active")
+                .expect("active pointer")
+                .version,
+            "0.2.0"
+        );
+
+        supervisor.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn force_core_update_interrupts_without_draining_and_gcs_old_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime_root = dir.path().join("worker-runtime");
+        let state_dir = dir.path().join("worker-state");
+        let layout = WorkerLayout::new(runtime_root.clone(), state_dir.clone());
+        let kp = Arc::new(
+            crate::worker_sidecar::distribution::test_support::TestMinisignKeypair::from_seed(
+                [24u8; 32],
+                *b"FORCE001",
+            ),
+        );
+        let healthy_script = "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in *shutdown*) exit 0 ;; esac\ndone\nexit 0\n";
+        install_fake_worker_script(&layout, "0.1.0", healthy_script);
+
+        let v2_marker = dir.path().join("v2-force-started");
+        let v2_script = format!(
+            "#!/bin/sh\necho started > '{}'\nwhile IFS= read -r line; do\n  case \"$line\" in *shutdown*) exit 0 ;; esac\ndone\nexit 0\n",
+            v2_marker.display()
+        );
+        let server = MockUpdaterServer::start(
+            Arc::clone(&kp),
+            signed_script_release(&kp, "0.2.0", &v2_script),
+        )
+        .await;
+
+        let mut cfg = SupervisorConfig::new(runtime_root.clone(), state_dir.clone());
+        cfg.distribution.updater_base_url = server.base_url.clone();
+        cfg.distribution.minisign_public_key = kp.public_key().to_string();
+        cfg.distribution.hello_ack_timeout = Duration::from_secs(3);
+        cfg.distribution.drain_timeout = Duration::from_secs(10);
+
+        let host = Arc::new(MockHostBridge::new(19084));
+        let supervisor = DesktopWorkerSupervisor::new_with_lazy_distribution(
+            cfg,
+            Arc::new(InMemoryPrefs::new(false, None)),
+            host.clone(),
+            Arc::new(RecordingEventSink::new()),
+        );
+
+        supervisor.enable().await.expect("enable v0.1.0");
+        // Leave 3 active tasks that are never cleared; Force mode must NOT wait for drain.
+        host.set_active_tasks(3);
+
+        let host_bg = Arc::clone(&host);
+        let marker_bg = v2_marker.clone();
+        let driver = tokio::spawn(async move {
+            for _ in 0..150 {
+                if marker_bg.is_file() {
+                    host_bg.emit_worker_online("worker-managed-sidecar-test");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        let result = supervisor
+            .install_core_update(CoreUpdateDrainMode::Force)
+            .await
+            .expect("force core update should succeed");
+        let elapsed = started.elapsed();
+        driver.await.expect("driver task");
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "force update should bypass drain timeout (elapsed={elapsed:?})"
+        );
+        assert!(
+            !host.draining_notified.load(Ordering::Relaxed),
+            "force update should not enter draining wait"
+        );
+        assert!(!result.rolled_back);
+        assert_eq!(result.installed_version, "0.2.0");
+        assert!(result.old_version_cleaned);
+        assert!(!layout.version_dir("0.1.0").expect("v1 dir").exists());
+
+        supervisor.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn core_update_startup_exit_failure_rolls_back_active_pointer_and_restarts_old_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime_root = dir.path().join("worker-runtime");
+        let state_dir = dir.path().join("worker-state");
+        let layout = WorkerLayout::new(runtime_root.clone(), state_dir.clone());
+        let kp = Arc::new(
+            crate::worker_sidecar::distribution::test_support::TestMinisignKeypair::from_seed(
+                [25u8; 32],
+                *b"ROLLBK01",
+            ),
+        );
+        let v1_starts = dir.path().join("v1-starts.log");
+        let v1_script = format!(
+            "#!/bin/sh\necho up >> '{}'\nwhile IFS= read -r line; do\n  case \"$line\" in *shutdown*) exit 0 ;; esac\ndone\nexit 0\n",
+            v1_starts.display()
+        );
+        install_fake_worker_script(&layout, "0.1.0", &v1_script);
+
+        // Broken v0.2.0 exits with code 10 (protocol incompatible) before HelloAck.
+        let broken_v2_script = "#!/bin/sh\nexit 10\n";
+        let server = MockUpdaterServer::start(
+            Arc::clone(&kp),
+            signed_script_release(&kp, "0.2.0", broken_v2_script),
+        )
+        .await;
+
+        let mut cfg = SupervisorConfig::new(runtime_root.clone(), state_dir.clone());
+        cfg.distribution.updater_base_url = server.base_url.clone();
+        cfg.distribution.minisign_public_key = kp.public_key().to_string();
+        cfg.distribution.hello_ack_timeout = Duration::from_secs(2);
+
+        let host = Arc::new(MockHostBridge::new(19085));
+        let sink = Arc::new(RecordingEventSink::new());
+        let supervisor = DesktopWorkerSupervisor::new_with_lazy_distribution(
+            cfg,
+            Arc::new(InMemoryPrefs::new(false, None)),
+            host,
+            sink.clone(),
+        );
+
+        supervisor.enable().await.expect("enable v0.1.0");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let result = supervisor
+            .install_core_update(CoreUpdateDrainMode::Force)
+            .await
+            .expect("rollback should return structured result");
+
+        assert!(result.rolled_back);
+        assert_eq!(result.installed_version, "0.1.0");
+        assert!(!result.old_version_cleaned);
+        assert!(
+            result
+                .rollback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("exit") && r.contains("10")),
+            "expected exit code 10 rollback reason, got {:?}",
+            result.rollback_reason
+        );
+        assert_eq!(
+            layout
+                .read_active_pointer()
+                .expect("read active")
+                .expect("active pointer")
+                .version,
+            "0.1.0",
+            "active.json must be rolled back to 0.1.0"
+        );
+        assert!(layout.version_dir("0.1.0").expect("v1 dir").is_dir());
+        assert_eq!(result.state.process_state, DesktopWorkerProcessState::Running);
+        assert_eq!(result.state.installed_core_version.as_deref(), Some("0.1.0"));
+        assert!(
+            result
+                .state
+                .last_exit_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("rolled back to 0.1.0")),
+            "state must surface rollback alert: {:?}",
+            result.state.last_exit_error
+        );
+
+        // Verify v0.1.0 was actually started twice (initial + post-rollback restart).
+        let mut start_lines = 0usize;
+        for _ in 0..50 {
+            if let Ok(content) = fs::read_to_string(&v1_starts) {
+                start_lines = content.lines().count();
+                if start_lines >= 2 {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            start_lines >= 2,
+            "old version 0.1.0 must be restarted after rollback (starts={start_lines})"
+        );
+
+        supervisor.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn core_update_hello_ack_timeout_rolls_back_and_brings_old_version_back_online() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime_root = dir.path().join("worker-runtime");
+        let state_dir = dir.path().join("worker-state");
+        let layout = WorkerLayout::new(runtime_root.clone(), state_dir.clone());
+        let kp = Arc::new(
+            crate::worker_sidecar::distribution::test_support::TestMinisignKeypair::from_seed(
+                [26u8; 32],
+                *b"ROLLBK02",
+            ),
+        );
+        let healthy_script = "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in *shutdown*) exit 0 ;; esac\ndone\nexit 0\n";
+        install_fake_worker_script(&layout, "0.1.0", healthy_script);
+
+        // Hanging v0.2.0 stays alive but never emits HelloAck Online.
+        let server = MockUpdaterServer::start(
+            Arc::clone(&kp),
+            signed_script_release(&kp, "0.2.0", healthy_script),
+        )
+        .await;
+
+        let mut cfg = SupervisorConfig::new(runtime_root.clone(), state_dir.clone());
+        cfg.distribution.updater_base_url = server.base_url.clone();
+        cfg.distribution.minisign_public_key = kp.public_key().to_string();
+        cfg.distribution.hello_ack_timeout = Duration::from_millis(250);
+        cfg.distribution.upgrade_max_start_attempts = 1;
+
+        let supervisor = DesktopWorkerSupervisor::new_with_lazy_distribution(
+            cfg,
+            Arc::new(InMemoryPrefs::new(false, None)),
+            Arc::new(MockHostBridge::new(19086)),
+            Arc::new(RecordingEventSink::new()),
+        );
+
+        supervisor.enable().await.expect("enable v0.1.0");
+        let result = supervisor
+            .install_core_update(CoreUpdateDrainMode::Force)
+            .await
+            .expect("timeout rollback should succeed");
+
+        assert!(result.rolled_back);
+        assert_eq!(result.installed_version, "0.1.0");
+        assert!(
+            result
+                .rollback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("timed out")),
+            "expected timeout rollback reason, got {:?}",
+            result.rollback_reason
+        );
+        assert_eq!(
+            layout
+                .read_active_pointer()
+                .expect("read active")
+                .expect("pointer")
+                .version,
+            "0.1.0"
+        );
+        assert_eq!(result.state.process_state, DesktopWorkerProcessState::Running);
+
+        supervisor.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn offline_core_package_import_verifies_minisign_hello_ack_and_gcs_old_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime_root = dir.path().join("worker-runtime");
+        let state_dir = dir.path().join("worker-state");
+        let layout = WorkerLayout::new(runtime_root.clone(), state_dir.clone());
+        let kp = Arc::new(
+            crate::worker_sidecar::distribution::test_support::TestMinisignKeypair::from_seed(
+                [27u8; 32],
+                *b"OFFCR001",
+            ),
+        );
+        let healthy_script = "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in *shutdown*) exit 0 ;; esac\ndone\nexit 0\n";
+        install_fake_worker_script(&layout, "0.1.0", healthy_script);
+
+        let v2_marker = dir.path().join("offline-v2-started");
+        let v2_script = format!(
+            "#!/bin/sh\necho offline-v2 > '{}'\nwhile IFS= read -r line; do\n  case \"$line\" in *shutdown*) exit 0 ;; esac\ndone\nexit 0\n",
+            v2_marker.display()
+        );
+        let archive_bytes =
+            crate::worker_sidecar::distribution::test_support::build_tar_gz_bytes(&[(
+                "stravia-worker",
+                v2_script.as_bytes(),
+            )]);
+        let archive_path = dir.path().join("stravia-worker-0.3.0.tar.gz");
+        let sig_path = dir.path().join("stravia-worker-0.3.0.tar.gz.minisig");
+        fs::write(&archive_path, &archive_bytes).expect("write archive");
+        fs::write(&sig_path, kp.sign(&archive_bytes)).expect("write sig");
+
+        let mut cfg = SupervisorConfig::new(runtime_root.clone(), state_dir.clone());
+        cfg.distribution.minisign_public_key = kp.public_key().to_string();
+        cfg.distribution.hello_ack_timeout = Duration::from_secs(3);
+
+        let host = Arc::new(MockHostBridge::new(19087));
+        let supervisor = DesktopWorkerSupervisor::new_with_lazy_distribution(
+            cfg,
+            Arc::new(InMemoryPrefs::new(false, None)),
+            host.clone(),
+            Arc::new(RecordingEventSink::new()),
+        );
+
+        supervisor.enable().await.expect("enable v0.1.0");
+
+        let host_bg = Arc::clone(&host);
+        let marker_bg = v2_marker.clone();
+        let driver = tokio::spawn(async move {
+            for _ in 0..150 {
+                if marker_bg.is_file() {
+                    host_bg.emit_worker_online("worker-managed-sidecar-test");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        let import_res = supervisor
+            .import_offline_package(OfflinePackageImportRequest {
+                package_kind: OfflinePackageKind::WorkerCore,
+                archive_path: archive_path.to_string_lossy().into_owned(),
+                signature_path: None,
+                version: Some("0.3.0".to_string()),
+                variant: None,
+                drain_mode: CoreUpdateDrainMode::Force,
+            })
+            .await
+            .expect("signed offline core import should succeed");
+        driver.await.expect("driver");
+
+        assert!(import_res.provenance.trusted_by_stravia_minisign);
+        let core_install = import_res.core_install.expect("core_install present");
+        assert!(!core_install.rolled_back);
+        assert_eq!(core_install.installed_version, "0.3.0");
+        assert!(core_install.old_version_cleaned);
+        assert!(!layout.version_dir("0.1.0").expect("v1 dir").exists());
+
+        supervisor.shutdown().await;
     }
 }

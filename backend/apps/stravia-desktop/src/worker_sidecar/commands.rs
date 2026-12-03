@@ -5,7 +5,14 @@ use tauri::State;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
-use super::{DesktopWorkerError, DesktopWorkerState, supervisor::DesktopWorkerSupervisor};
+use super::{
+    DesktopWorkerError, DesktopWorkerState,
+    distribution::{
+        CoreUpdateDrainMode, DesktopWorkerCoreInstallResult, DesktopWorkerCoreUpdateCheck,
+        OfflinePackageImportRequest, OfflinePackageImportResult,
+    },
+    supervisor::DesktopWorkerSupervisor,
+};
 
 pub(crate) fn ensure_main_webview_label(label: &str) -> Result<(), DesktopWorkerError> {
     if label == "main" {
@@ -163,6 +170,37 @@ pub(crate) fn open_desktop_worker_logs(
         })
 }
 
+#[tauri::command]
+pub(crate) async fn check_desktop_worker_core_update(
+    webview: tauri::WebviewWindow,
+    supervisor: State<'_, Arc<DesktopWorkerSupervisor>>,
+) -> Result<DesktopWorkerCoreUpdateCheck, DesktopWorkerError> {
+    ensure_main(&webview)?;
+    supervisor.check_core_update().await
+}
+
+#[tauri::command]
+pub(crate) async fn install_desktop_worker_core_update(
+    webview: tauri::WebviewWindow,
+    supervisor: State<'_, Arc<DesktopWorkerSupervisor>>,
+    drain_mode: Option<CoreUpdateDrainMode>,
+) -> Result<DesktopWorkerCoreInstallResult, DesktopWorkerError> {
+    ensure_main(&webview)?;
+    supervisor
+        .install_core_update(drain_mode.unwrap_or_default())
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn import_desktop_worker_offline_package(
+    webview: tauri::WebviewWindow,
+    supervisor: State<'_, Arc<DesktopWorkerSupervisor>>,
+    request: OfflinePackageImportRequest,
+) -> Result<OfflinePackageImportResult, DesktopWorkerError> {
+    ensure_main(&webview)?;
+    supervisor.import_offline_package(request).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +225,9 @@ mod tests {
             "restart_desktop_worker",
             "pick_desktop_worker_path",
             "open_desktop_worker_logs",
+            "check_desktop_worker_core_update",
+            "install_desktop_worker_core_update",
+            "import_desktop_worker_offline_package",
         ];
 
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
