@@ -26,6 +26,8 @@ fn main() {
             "restart_desktop_worker",
             "pick_desktop_worker_path",
             "open_desktop_worker_logs",
+            "migrate_desktop_worker_runtime_root",
+            "purge_desktop_worker_storage",
         ]),
     ))
     .expect("failed to build the Tauri application");
