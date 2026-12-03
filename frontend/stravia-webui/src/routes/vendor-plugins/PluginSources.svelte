@@ -23,6 +23,7 @@ const sourcesQuery = createQuery(() => ({
   queryKey: ['plugin-sources'],
   queryFn: api.pluginSources.list,
   enabled: open,
+  refetchInterval: (query) => (open && query.state.data?.some((source) => source.refreshing) ? 2_000 : false),
 }))
 let adding = $state(false)
 let url = $state('')
@@ -31,6 +32,7 @@ let preview = $state<SourcePreview>()
 let trustSource = $state<PluginSourceSummary>()
 let deleteSource = $state<PluginSourceSummary>()
 let busy = $state(false)
+let refreshingSourceId = $state<string>()
 let error = $state<unknown>()
 
 function errorCode(value: unknown): string | undefined {
@@ -121,9 +123,15 @@ function update(source: PluginSourceSummary, patch: { enabled?: boolean; include
   })
 }
 function refresh(source: PluginSourceSummary) {
+  if (busy || source.refreshing) return
+  refreshingSourceId = source.id
   void run(async () => {
-    await api.pluginMarketplace.refresh({ source_id: source.id })
-    await changed()
+    try {
+      await api.pluginMarketplace.refresh({ source_id: source.id })
+      await changed()
+    } finally {
+      if (refreshingSourceId === source.id) refreshingSourceId = undefined
+    }
   })
 }
 function remove(source: PluginSourceSummary) {
@@ -263,6 +271,7 @@ function dateLabel(timestamp: number): string {
         {:else}
           <div class="divide-y rounded-lg border">
             {#each sourcesQuery.data as source (source.id)}
+              {@const sourceRefreshing = Boolean(source.refreshing) || refreshingSourceId === source.id}
               <section class="space-y-3 p-4">
                 <div class="flex flex-wrap items-center gap-2">
                   <button
@@ -318,9 +327,10 @@ function dateLabel(timestamp: number): string {
                   <Button
                     variant="outline"
                     size="sm"
-                    disabled={busy || !source.enabled}
+                    disabled={busy || !source.enabled || sourceRefreshing}
+                    aria-busy={sourceRefreshing}
                     onclick={() => refresh(source)}>
-                    {m.plugin_sources_refresh()}
+                    {#if sourceRefreshing}<Spinner data-icon="inline-start" />{/if}{m.plugin_sources_refresh()}
                   </Button>
                   {#if source.error?.code === 'key_changed' && !source.official}<Button
                       variant="outline"

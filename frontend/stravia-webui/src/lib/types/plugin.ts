@@ -34,6 +34,7 @@ export interface PluginSourceSummary {
   checked_at: number | null
   succeeded_at: number | null
   error: MarketplaceError | null
+  refreshing?: boolean
 }
 
 export interface CatalogRelease {
@@ -87,6 +88,7 @@ export interface MarketplaceView {
   sources: PluginSourceSummary[]
   entries: MarketplaceEntry[]
   update_count: number
+  refreshing?: boolean
 }
 
 export interface MarketplaceInstallInput {

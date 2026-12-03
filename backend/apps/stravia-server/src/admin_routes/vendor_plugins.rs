@@ -115,22 +115,33 @@ async fn confirm_source(
     Extension(session): Extension<AdminSession>,
     Json(input): Json<PreviewIdInput>,
 ) -> Response {
-    market_result(
-        gw.marketplace
-            .source_confirm(&session.session_id, &input.preview_id)
-            .await,
-    )
+    let result = gw
+        .marketplace
+        .source_confirm(&session.session_id, &input.preview_id)
+        .await;
+    if let Ok(source) = &result
+        && source.enabled
+    {
+        gw.marketplace.spawn_source_refresh(&gw, source.id.clone());
+    }
+    market_result(result)
 }
 async fn patch_source(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
     Json(input): Json<SourcePatchInput>,
 ) -> Response {
-    market_result(
-        gw.marketplace
-            .patch_source(&id, input.enabled, input.include_prerelease)
-            .await,
-    )
+    let result = gw
+        .marketplace
+        .patch_source(&id, input.enabled, input.include_prerelease)
+        .await;
+    if let Ok(source) = &result
+        && source.enabled
+        && (source.succeeded_at.is_none() || input.include_prerelease.is_some())
+    {
+        gw.marketplace.spawn_source_refresh(&gw, source.id.clone());
+    }
+    market_result(result)
 }
 async fn delete_source(State(gw): State<Gateway>, Path(id): Path<String>) -> Response {
     market_result(gw.marketplace.delete_source(&id).await)

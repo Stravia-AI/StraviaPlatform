@@ -317,6 +317,8 @@ fn base_gateway_config(args: &Args, data_dir: PathBuf) -> GatewayConfig {
         test_plugin_marketplace_url: args.test_plugin_marketplace_url.clone(),
         config_poll_interval: Duration::from_secs(args.config_poll_interval),
         catalog_background_refresh: catalog_base_url.is_some(),
+        marketplace_background_refresh: true,
+        allowance_background_refresh: true,
         catalog_base_url,
         #[cfg(feature = "test-harness")]
         test_handoff_barrier: args.test_handoff_barrier,

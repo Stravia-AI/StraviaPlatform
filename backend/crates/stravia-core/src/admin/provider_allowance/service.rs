@@ -19,11 +19,12 @@ use super::{
     Allowance, AllowanceAmount, AllowanceCondition, AllowanceKind, ExhaustionForecast,
     ExhaustionForecastStatus, ModelAllowance, ProviderAllowanceBilling,
     ProviderAllowanceBillingKind, ProviderAllowanceBillingPeriod, ProviderAllowanceBillingPrice,
-    ProviderAllowanceError, ProviderAllowanceErrorCategory, ProviderAllowanceSnapshot,
-    ProviderAllowanceStatus, ProviderAllowanceTarget,
+    ProviderAllowanceError, ProviderAllowanceErrorCategory, ProviderAllowanceLookup,
+    ProviderAllowanceSnapshot, ProviderAllowanceStatus, ProviderAllowanceTarget,
 };
 
-const SUCCESS_TTL: Duration = Duration::from_secs(180);
+// 后台周期采样时跳过近 5 分钟内刚成功采样过的 Provider，避免与手动刷新或刚完成的事件刷新重复打上游。
+const BACKGROUND_RESAMPLE_DEDUP_AGE: Duration = Duration::from_secs(5 * 60);
 const SNAPSHOT_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const CACHE_DOMAIN: &str = "provider_allowance";
 pub(crate) const SAMPLE_INTERVAL: Duration = Duration::from_secs(30 * 60);
@@ -87,11 +88,11 @@ impl ProviderAllowanceState {
         u64::try_from(self.inner.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn is_fresh(&self, entry: &CacheEntry) -> bool {
+    fn is_recently_sampled(&self, entry: &CacheEntry) -> bool {
         entry.successful_at_millis.is_some_and(|successful_at| {
             self.elapsed_millis()
                 .checked_sub(successful_at)
-                .is_some_and(|elapsed| elapsed < SUCCESS_TTL.as_millis() as u64)
+                .is_some_and(|elapsed| elapsed < BACKGROUND_RESAMPLE_DEDUP_AGE.as_millis() as u64)
         })
     }
 
@@ -568,8 +569,14 @@ impl AdminService {
         list_provider_allowances(self, false).await
     }
 
-    /// Non-blocking list: returns each eligible provider's identity plus its
-    /// cached snapshot and starts a coalesced Wasm allowance read when stale.
+    /// 供后台定时采样器使用：对尚未缓存或上次成功采样超过 5 分钟的有效 Provider 并发拉取额度。
+    pub async fn sample_provider_allowances_due(&self) -> anyhow::Result<()> {
+        let _ = list_provider_allowances(self, false).await?;
+        Ok(())
+    }
+
+    /// 非阻塞纯读列表：返回每个支持额度的已启用 Provider 的缓存快照及当前是否有后台刷新在进行，
+    /// 绝不因列表读取主动发起上游请求。
     pub async fn list_provider_allowance_targets(
         &self,
     ) -> anyhow::Result<Vec<ProviderAllowanceTarget>> {
@@ -590,7 +597,6 @@ impl AdminService {
             }
             let state = &self.gw.provider_allowance_state;
             let previous = state.cached(&identity).await;
-            let fresh = previous.as_ref().is_some_and(|entry| state.is_fresh(entry));
             let mut snapshot = previous.as_ref().map(|entry| entry.snapshot.clone());
             if let Some(snapshot) = snapshot.as_mut() {
                 super::suspension::decorate(self, snapshot).await?;
@@ -606,25 +612,101 @@ impl AdminService {
                 .lock()
                 .await
                 .contains_key(&inflight_key);
-            if fresh || pending {
-                targets.push(allowance_target(self, &provider, snapshot, pending).await?);
-            } else {
-                let fetch =
-                    register_allowance_fetch(self, &provider, identity, previous, false).await;
-                spawn_registered_allowance_fetch(self, &provider.id, fetch);
-                targets.push(allowance_target(self, &provider, snapshot, true).await?);
-            }
+            targets.push(allowance_target(self, &provider, snapshot, pending).await?);
         }
         Ok(targets)
     }
 
-    /// Waits for a registered refresh, including a guard-save refresh, before
-    /// considering the TTL cache. A completed refresh is reused without a new read.
+    /// 纯读查询单个 Provider 额度：
+    /// - 若已有进行中的刷新（如启动检测、后台采样、护栏保存或手动刷新），复用并等待该次结果；
+    /// - 否则若缓存中有快照（7 天保留期内），直接返回并附带最新护栏/暂停状态；
+    /// - 若无缓存且无进行中刷新，返回 `Uncached`，绝不主动发起新的上游请求。
+    pub async fn lookup_provider_allowance(
+        &self,
+        provider_id: &str,
+    ) -> anyhow::Result<ProviderAllowanceLookup> {
+        let Some(provider) = self.gw.storage.providers().get(provider_id).await? else {
+            return Ok(ProviderAllowanceLookup::Unavailable);
+        };
+        if !eligible_allowance_provider(self, &provider) {
+            return Ok(ProviderAllowanceLookup::Unavailable);
+        }
+        let identity = provider_identity(self, &provider).await?;
+        if !provider.is_enabled {
+            let mut snapshot = self
+                .gw
+                .provider_allowance_state
+                .cached(&identity)
+                .await
+                .map(|entry| {
+                    let mut snapshot = entry.snapshot.clone();
+                    snapshot.status = ProviderAllowanceStatus::Stale;
+                    snapshot
+                })
+                .unwrap_or_else(|| {
+                    error_snapshot(
+                        &provider,
+                        ProviderAllowanceError {
+                            category: ProviderAllowanceErrorCategory::UpstreamUnavailable,
+                            message: "Provider disabled; allowance fetching is paused.".into(),
+                        },
+                    )
+                });
+            super::suspension::decorate(self, &mut snapshot).await?;
+            return Ok(ProviderAllowanceLookup::Snapshot(snapshot));
+        }
+        if provider.credential_invalid() {
+            return Ok(ProviderAllowanceLookup::Snapshot(
+                invalid_credential_snapshot(self, &provider, &identity).await,
+            ));
+        }
+        let state = &self.gw.provider_allowance_state;
+        let inflight_key = format!("{}:{identity}", provider.id);
+        let pending = state
+            .inner
+            .inflight
+            .lock()
+            .await
+            .get(&inflight_key)
+            .map(|entry| entry.fetch.clone());
+        if let Some(shared_fetch) = pending {
+            let result = shared_fetch.await.map_err(|error| {
+                anyhow::anyhow!("provider allowance revalidation failed: {error:#}")
+            })?;
+            if let Some(current) = self.gw.storage.providers().get(&provider.id).await?
+                && eligible_allowance_provider(self, &current)
+                && current.credential_invalid()
+            {
+                let identity = provider_identity(self, &current).await?;
+                return Ok(ProviderAllowanceLookup::Snapshot(
+                    invalid_credential_snapshot(self, &current, &identity).await,
+                ));
+            }
+            return match result {
+                Some(mut snapshot) => {
+                    super::suspension::decorate(self, &mut snapshot).await?;
+                    Ok(ProviderAllowanceLookup::Snapshot(snapshot))
+                }
+                None => Ok(ProviderAllowanceLookup::Unavailable),
+            };
+        }
+        let Some(entry) = state.cached(&identity).await else {
+            return Ok(ProviderAllowanceLookup::Uncached);
+        };
+        let mut snapshot = entry.snapshot.clone();
+        super::suspension::decorate(self, &mut snapshot).await?;
+        Ok(ProviderAllowanceLookup::Snapshot(snapshot))
+    }
+
+    /// 便捷封装：等待进行中的刷新或返回缓存快照；不支持额度或尚未缓存时返回 `Ok(None)`。
     pub async fn get_provider_allowance(
         &self,
         provider_id: &str,
     ) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
-        provider_allowance(self, provider_id, false).await
+        match self.lookup_provider_allowance(provider_id).await? {
+            ProviderAllowanceLookup::Snapshot(snapshot) => Ok(Some(snapshot)),
+            ProviderAllowanceLookup::Unavailable | ProviderAllowanceLookup::Uncached => Ok(None),
+        }
     }
 
     pub async fn refresh_provider_allowance(
@@ -632,6 +714,55 @@ impl AdminService {
         provider_id: &str,
     ) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
         provider_allowance(self, provider_id, true).await
+    }
+
+    /// 在开启 `allowance_background_refresh` 时，为单个支持额度的已启用 Provider 异步触发一次后台采样。
+    pub(crate) async fn trigger_provider_allowance_refresh_background(&self, provider_id: &str) {
+        if !self.gw.config.allowance_background_refresh {
+            return;
+        }
+        let Ok(Some(provider)) = self.gw.storage.providers().get(provider_id).await else {
+            return;
+        };
+        if !provider.is_enabled
+            || provider.credential_invalid()
+            || !eligible_allowance_provider(self, &provider)
+        {
+            return;
+        }
+        let Ok(identity) = provider_identity(self, &provider).await else {
+            return;
+        };
+        let state = &self.gw.provider_allowance_state;
+        let inflight_key = format!("{}:{identity}", provider.id);
+        if state
+            .inner
+            .inflight
+            .lock()
+            .await
+            .contains_key(&inflight_key)
+        {
+            return;
+        }
+        let previous = state.cached(&identity).await;
+        let fetch = register_allowance_fetch(self, &provider, identity, previous, false).await;
+        spawn_registered_allowance_fetch(self, &provider.id, fetch);
+    }
+
+    /// 插件安装或升级后，为该 Vendor 下支持额度的已启用 Provider 异步触发后台采样。
+    pub(crate) async fn trigger_vendor_allowance_refreshes_background(&self, vendor_id: &str) {
+        if !self.gw.config.allowance_background_refresh {
+            return;
+        }
+        let Ok(providers) = eligible_allowance_providers(self).await else {
+            return;
+        };
+        for provider in providers {
+            if provider.vendor.as_deref().map(str::trim) == Some(vendor_id) {
+                self.trigger_provider_allowance_refresh_background(&provider.id)
+                    .await;
+            }
+        }
     }
 }
 
@@ -801,7 +932,7 @@ async fn fetch_provider_allowance(
         let previous = state.cached(&identity).await;
         if !force
             && let Some(entry) = previous.as_ref()
-            && state.is_fresh(entry)
+            && state.is_recently_sampled(entry)
         {
             let mut snapshot = entry.snapshot.clone();
             super::suspension::decorate(admin, &mut snapshot).await?;
@@ -1904,7 +2035,7 @@ mod tests {
             .await
             .expect("shared snapshot");
         assert_eq!(cached.snapshot, snapshot);
-        assert!(clone.is_fresh(&cached));
+        assert!(clone.is_recently_sampled(&cached));
         assert!(clone.cached("new-credential-identity-hash").await.is_none());
         assert!(clone.cached("new-channel-identity-hash").await.is_none());
     }
@@ -1966,11 +2097,11 @@ mod tests {
         state.cache_snapshot("identity-hash", fresh.clone()).await;
         let recovered = state.cached("identity-hash").await.expect("new success");
         assert_eq!(recovered.snapshot, fresh);
-        assert!(state.is_fresh(&recovered));
+        assert!(state.is_recently_sampled(&recovered));
     }
 
     #[tokio::test]
-    async fn failed_refresh_keeps_last_good_values_but_is_not_fresh() {
+    async fn failed_refresh_keeps_last_good_values_but_is_not_recently_sampled() {
         let state = ProviderAllowanceState::new(RuntimeCache::tinyufo(1024 * 1024));
         let fresh = cached_snapshot(ProviderAllowanceStatus::Fresh);
         state.cache_snapshot("identity-hash", fresh.clone()).await;
@@ -1988,11 +2119,11 @@ mod tests {
         assert_eq!(cached.snapshot, stale);
         assert_eq!(cached.snapshot.allowances, fresh.allowances);
         assert_eq!(cached.snapshot.fetched_at, fresh.fetched_at);
-        assert!(!state.is_fresh(&cached));
+        assert!(!state.is_recently_sampled(&cached));
         let encoded = serde_json::to_vec(cached.as_ref()).expect("cache wire value");
         let decoded: CacheEntry = serde_json::from_slice(&encoded).expect("cache wire round trip");
         assert_eq!(decoded.snapshot, stale);
-        assert!(!state.is_fresh(&decoded));
+        assert!(!state.is_recently_sampled(&decoded));
     }
 
     fn sdk_amount(value: &str, currency: Option<&str>) -> stravia_vendor_sdk::AllowanceAmount {

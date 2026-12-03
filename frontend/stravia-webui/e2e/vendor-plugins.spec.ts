@@ -197,7 +197,9 @@ test('bundled plugins share the official catalog row without merging other sourc
   await expect(mobileRows.getByRole('button', { name: 'Reinstall from source' })).toBeEnabled()
 })
 
-test('automatically refreshes and keeps cached plugins on refresh failure', async ({ page }) => {
+test('reads cached marketplace on load without auto-refresh and keeps cached plugins on manual refresh failure', async ({
+  page,
+}) => {
   await mockMarketplace(page, [installed])
   let checks = 0
   let reads = 0
@@ -212,8 +214,10 @@ test('automatically refreshes and keeps cached plugins on refresh failure', asyn
     return route.fulfill({ status: 500, json: { message: 'Refresh failed' } })
   })
   await page.goto('/vendor-plugins')
-  await expect.poll(() => checks).toBe(1)
   await expect(page.getByText('WorkBuddy').first()).toBeVisible()
+  expect(checks).toBe(0)
+  await page.getByRole('button', { name: 'Check updates' }).click()
+  await expect.poll(() => checks).toBe(1)
   finishRefresh()
   await expect.poll(() => reads).toBeGreaterThanOrEqual(2)
   await expect(page.getByText('WorkBuddy').first()).toBeVisible()
@@ -390,4 +394,36 @@ test('marketplace remains usable at 320px with keyboard navigation', async ({ pa
   await page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).focus()
   await page.keyboard.press('Enter')
   await expect(page.getByRole('dialog')).not.toBeVisible()
+})
+
+test('polls marketplace while background refresh is in flight and shows last-checked time once settled', async ({
+  page,
+}) => {
+  await page.clock.install()
+  await mockMarketplace(page, [installed])
+  let refreshing = true
+  let reads = 0
+  await page.route('**/api/v1/plugin-marketplace', (route) => {
+    reads++
+    return route.fulfill({
+      json: {
+        data: {
+          ...view(),
+          refreshing,
+          sources: [{ ...source, refreshing, succeeded_at: refreshing ? null : 1_788_350_400 }],
+        },
+      },
+    })
+  })
+  await page.goto('/vendor-plugins')
+  const checkButton = page.getByRole('button', { name: 'Check updates' })
+  await expect(checkButton).toBeDisabled()
+  await expect(checkButton).toHaveAttribute('aria-busy', 'true')
+  await expect(page.getByText('Not checked yet')).toBeVisible()
+
+  refreshing = false
+  await page.clock.fastForward(2_100)
+  await expect.poll(() => reads).toBeGreaterThanOrEqual(2)
+  await expect(checkButton).toBeEnabled()
+  await expect(page.getByText(/^Checked /)).toBeVisible()
 })

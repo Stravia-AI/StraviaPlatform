@@ -159,7 +159,23 @@ function requestGate() {
 test('keeps confirmed guards and open details when an older account read finishes after saving', async ({ page }) => {
   await page.clock.install()
   const snapshots = structuredClone([freshSnapshot])
-  await mockAllowances(page, snapshots)
+  let targetRefreshing = false
+  await page.route('**/api/v1/provider-allowances', async (route) => {
+    await route.fulfill({
+      json: {
+        data: snapshots.map((snapshot) => ({
+          provider_id: snapshot.provider_id,
+          guard_supported: snapshot.guard_supported,
+          suspension: snapshot.suspension,
+          provider_name: snapshot.provider_name,
+          catalog_provider_id: snapshot.catalog_provider_id,
+          channel: snapshot.channel,
+          snapshot,
+          refreshing: targetRefreshing,
+        })),
+      },
+    })
+  })
   const readStarted = requestGate()
   const releaseRead = requestGate()
   const readFinished = requestGate()
@@ -193,7 +209,9 @@ test('keeps confirmed guards and open details when an older account read finishe
         json: { data: { keys, target: { ...snapshots[0], snapshot: snapshots[0], refreshing: true } } },
       })
     })
-    await page.clock.fastForward(180_001)
+    // 后台刷新进行中时，被动 60s 列表同步发现 refreshing: true 并挂起 GET /{id} 汇合。
+    targetRefreshing = true
+    await page.clock.fastForward(60_001)
     await readStarted.promise
     await weekly.click()
     await expect(weekly).toBeChecked()
@@ -533,15 +551,15 @@ test('pauses invalid credentials without blocking healthy providers and resumes 
   await page.getByRole('button', { name: 'Refresh all' }).click()
   await expect.poll(() => requests.filter((request) => request === `POST ${staleSnapshot.provider_id}`).length).toBe(2)
   const readsBeforePoll = { providers: providerReads, targets: targetReads }
-  await page.clock.fastForward(180_001)
+  await page.clock.fastForward(60_001)
   await expect.poll(() => providerReads).toBeGreaterThan(readsBeforePoll.providers)
   await expect.poll(() => targetReads).toBeGreaterThan(readsBeforePoll.targets)
   expect(requests.filter((request) => request.endsWith(freshSnapshot.provider_id))).toEqual([])
 
   credentialStatus = 'ok'
-  await page.clock.fastForward(180_001)
+  await page.clock.fastForward(60_001)
   await expect(invalidRefresh).toBeEnabled()
-  await expect.poll(() => requests).toContain(`GET ${freshSnapshot.provider_id}`)
+  expect(requests.filter((request) => request === `GET ${freshSnapshot.provider_id}`)).toEqual([])
   await invalidRefresh.click()
   await expect.poll(() => requests).toContain(`POST ${freshSnapshot.provider_id}`)
   await expect(invalid.getByTestId(`allowance-credential-invalid-${freshSnapshot.provider_id}`)).toHaveCount(0)
@@ -585,7 +603,7 @@ test('pauses immediately when a snapshot reports persisted credential invalidati
   expect(posts.filter((path) => path.includes(freshSnapshot.provider_id))).toHaveLength(1)
   snapshots[0] = freshSnapshot
   credentialStatus = 'ok'
-  await page.clock.fastForward(180_001)
+  await page.clock.fastForward(60_001)
   await expect(refresh).toBeEnabled()
   await refresh.click()
   await expect.poll(() => posts.filter((path) => path.includes(freshSnapshot.provider_id)).length).toBe(2)
@@ -1357,4 +1375,44 @@ test('keeps the matrix and side panels usable on a narrow Chinese viewport', asy
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   )
   expect(overflow).toBeLessThanOrEqual(0)
+})
+
+test('renders unchecked idle providers without firing GET /{id} and populates on manual refresh', async ({ page }) => {
+  await mockAllowances(page, [freshSnapshot])
+  const gets: string[] = []
+  let refreshed = false
+  await page.route('**/api/v1/provider-allowances', async (route) => {
+    await route.fulfill({
+      json: {
+        data: [
+          {
+            provider_id: freshSnapshot.provider_id,
+            guard_supported: freshSnapshot.guard_supported,
+            suspension: freshSnapshot.suspension,
+            provider_name: freshSnapshot.provider_name,
+            catalog_provider_id: freshSnapshot.catalog_provider_id,
+            channel: freshSnapshot.channel,
+            snapshot: refreshed ? freshSnapshot : undefined,
+            refreshing: false,
+          },
+        ],
+      },
+    })
+  })
+  await page.route('**/api/v1/provider-allowances/provider-alpha', async (route) => {
+    gets.push(route.request().url())
+    await route.fulfill({ json: { data: refreshed ? freshSnapshot : null } })
+  })
+  await page.route('**/api/v1/provider-allowances/provider-alpha/refresh', async (route) => {
+    refreshed = true
+    await route.fulfill({ json: { data: freshSnapshot } })
+  })
+
+  await page.goto('/allowances')
+  const provider = page.getByTestId('allowance-provider-provider-alpha')
+  await expect(provider.getByTestId('allowance-unchecked-provider-alpha')).toHaveText('Not checked yet')
+  expect(gets).toEqual([])
+  await provider.getByRole('button', { name: 'Refresh Alpha account' }).click()
+  await expect(provider.getByText('Weekly window', { exact: true })).toBeVisible()
+  await expect(provider.getByTestId('allowance-unchecked-provider-alpha')).toHaveCount(0)
 })

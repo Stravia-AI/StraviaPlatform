@@ -53,7 +53,10 @@ impl AdminService {
         &self,
         input: crate::plugin::ConfirmPluginUpdate,
     ) -> anyhow::Result<crate::plugin::PluginSummary> {
-        self.gw.vendor_plugins.confirm(&self.gw, input).await
+        let summary = self.gw.vendor_plugins.confirm(&self.gw, input).await?;
+        self.trigger_vendor_allowance_refreshes_background(&summary.vendor_id)
+            .await;
+        Ok(summary)
     }
 
     pub async fn preview_builtin_vendor_plugin(

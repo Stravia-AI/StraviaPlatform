@@ -508,6 +508,10 @@ impl AdminService {
         );
         let _permit = operation.write_permit().await?;
         let provider = self.gw.storage.providers().create(record).await?;
+        drop(_permit);
+        drop(_configuration);
+        self.trigger_provider_allowance_refresh_background(&provider.id)
+            .await;
         Ok(provider)
     }
 
