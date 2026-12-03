@@ -8071,7 +8071,9 @@ name = "stravia-desktop"
 version = "0.7.11-beta.1"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
+ "libc",
  "listeners",
  "local-ip-address",
  "parking_lot 0.13.0",
@@ -8084,6 +8086,7 @@ dependencies = [
  "stravia-runtime-contract",
  "stravia-server",
  "stravia-web-search",
+ "stravia-worker-contract",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
