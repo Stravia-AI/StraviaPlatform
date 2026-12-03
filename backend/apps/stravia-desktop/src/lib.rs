@@ -259,6 +259,8 @@ pub fn run() {
             worker_sidecar::commands::restart_desktop_worker,
             worker_sidecar::commands::pick_desktop_worker_path,
             worker_sidecar::commands::open_desktop_worker_logs,
+            worker_sidecar::commands::migrate_desktop_worker_runtime_root,
+            worker_sidecar::commands::purge_desktop_worker_storage,
         ])
         .build(desktop_context());
 
