@@ -655,7 +655,7 @@ export const admin = {
   allowances: {
     list: () => request<ProviderAllowanceTarget[]>('GET', '/provider-allowances'),
     get: (providerId: string) =>
-      request<ProviderAllowanceSnapshot>('GET', `/provider-allowances/${encodeURIComponent(providerId)}`),
+      request<ProviderAllowanceSnapshot | null>('GET', `/provider-allowances/${encodeURIComponent(providerId)}`),
     refresh: (providerId: string) =>
       request<ProviderAllowanceSnapshot>('POST', `/provider-allowances/${encodeURIComponent(providerId)}/refresh`),
     reset: (providerId: string, input: ProviderAllowanceResetRequest) =>

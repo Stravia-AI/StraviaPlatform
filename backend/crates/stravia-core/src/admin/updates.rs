@@ -23,11 +23,10 @@ pub const UPDATE_CHANNEL_KEY: &str = "product_update_channel";
 const UPDATE_SOURCE_ENV: &str = "STRAVIA_UPDATER_URL";
 const DEFAULT_UPDATE_SOURCE_URL: &str = "https://updater.stravia.cn";
 const MANIFEST_ASSET_NAME: &str = "stravia-updater.json";
-const SUCCESS_CACHE_TTL: chrono::Duration = chrono::Duration::hours(24);
-// 待安装的候选版本会被后续发布取代；缓存过久会一直提示（并让桌面端下载）已过时的版本。
-// 无更新时 24 小时已足够，且能限制每次约 1 MB 的 Release 列表请求。
-const AVAILABLE_UPDATE_CACHE_TTL: chrono::Duration = chrono::Duration::hours(1);
-const FAILURE_RETRY_DELAY: chrono::Duration = chrono::Duration::hours(1);
+const SUCCESS_CACHE_TTL: chrono::Duration = chrono::Duration::hours(1);
+// 待安装的候选版本会被后续发布取代；更短的候选缓存可及时感知新发布版本。
+const AVAILABLE_UPDATE_CACHE_TTL: chrono::Duration = chrono::Duration::minutes(30);
+const FAILURE_RETRY_DELAY: chrono::Duration = chrono::Duration::minutes(15);
 const MAX_RELEASE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MANIFEST_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_NOTES_RESPONSE_BYTES: usize = 512 * 1024;
@@ -1137,6 +1136,10 @@ impl AdminService {
             .sync_official_prerelease(channel == UpdateChannel::Beta)
             .await
             .map_err(|error| anyhow::anyhow!("failed to sync official plugin source: {error}"))?;
+        self.gw.marketplace.spawn_source_refresh(
+            &self.gw,
+            crate::plugin::marketplace::OFFICIAL_SOURCE_ID.to_owned(),
+        );
         Ok(status)
     }
 
@@ -2311,7 +2314,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn automatic_check_caches_up_to_date_for_twenty_four_hours_and_manual_bypasses_it() {
+    async fn automatic_check_caches_up_to_date_for_one_hour_and_manual_bypasses_it() {
         let source = Arc::new(FakeSource::new([
             ReleaseReply::Releases(vec![release("1.2.0", false)]),
             ReleaseReply::Releases(vec![release("1.2.0", false)]),
@@ -2322,20 +2325,21 @@ mod tests {
 
         let first = service.check(UpdateCheckMode::Automatic).await.unwrap();
         assert_eq!(first.check_status, UpdateCheckStatus::UpToDate);
-        clock.advance(chrono::Duration::hours(23));
+        clock.advance(chrono::Duration::minutes(59));
         service.check(UpdateCheckMode::Automatic).await.unwrap();
         assert_eq!(source.calls.load(Ordering::SeqCst), 1);
 
         service.check(UpdateCheckMode::Manual).await.unwrap();
         assert_eq!(source.calls.load(Ordering::SeqCst), 2);
 
-        clock.advance(chrono::Duration::hours(24));
+        clock.advance(chrono::Duration::hours(1));
         service.check(UpdateCheckMode::Automatic).await.unwrap();
         assert_eq!(source.calls.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
-    async fn automatic_check_replaces_a_cached_candidate_with_a_newer_release_after_one_hour() {
+    async fn automatic_check_replaces_a_cached_candidate_with_a_newer_release_after_thirty_minutes()
+    {
         let source = Arc::new(FakeSource::new([
             ReleaseReply::Releases(vec![release("1.2.0", false)]),
             ReleaseReply::Releases(vec![release("1.2.0", false), release("1.3.0", false)]),
@@ -2349,7 +2353,7 @@ mod tests {
             Version::parse("1.2.0").unwrap()
         );
 
-        clock.advance(chrono::Duration::minutes(59));
+        clock.advance(chrono::Duration::minutes(29));
         let cached = service.check(UpdateCheckMode::Automatic).await.unwrap();
         assert_eq!(
             cached.available_update.unwrap().version,
@@ -2367,7 +2371,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn automatic_failure_is_limited_for_one_hour_and_preserves_cached_success() {
+    async fn automatic_failure_is_limited_for_fifteen_minutes_and_preserves_cached_success() {
         let source = Arc::new(FakeSource::new([
             ReleaseReply::Releases(vec![release("1.2.0", false)]),
             ReleaseReply::Error("offline"),
@@ -2377,7 +2381,7 @@ mod tests {
         let service = service(Arc::clone(&source), Arc::clone(&clock), "1.0.0");
 
         service.check(UpdateCheckMode::Automatic).await.unwrap();
-        clock.advance(chrono::Duration::hours(25));
+        clock.advance(chrono::Duration::hours(2));
         let failed = service.check(UpdateCheckMode::Automatic).await.unwrap();
         assert_eq!(failed.check_status, UpdateCheckStatus::Error);
         assert_eq!(
@@ -2385,7 +2389,7 @@ mod tests {
             Version::parse("1.2.0").unwrap()
         );
 
-        clock.advance(chrono::Duration::minutes(59));
+        clock.advance(chrono::Duration::minutes(14));
         service.check(UpdateCheckMode::Automatic).await.unwrap();
         assert_eq!(source.calls.load(Ordering::SeqCst), 2);
         clock.advance(chrono::Duration::minutes(1));

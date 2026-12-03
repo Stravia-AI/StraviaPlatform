@@ -216,8 +216,8 @@ const visibleProviders = $derived.by((): VisibleProvider[] => {
       if (!haystack.includes(query)) return []
     }
     if (catalogFilter !== 'all' && catalogValue(entry.target) !== catalogFilter) return []
-    // Pending providers have no status yet; keep them visible under any filter
-    // since their freshness/condition cannot be evaluated yet.
+    // Providers without a cached snapshot yet (pending, unchecked, or failed) have no status;
+    // keep them visible under freshness/condition filters until data is available.
     if (freshnessFilter !== 'all' && entry.snapshot != null && entry.snapshot.status !== freshnessFilter) return []
     const allowances =
       entry.snapshot == null
@@ -229,9 +229,7 @@ const visibleProviders = $derived.by((): VisibleProvider[] => {
     return [{ ...entry, allowances }]
   })
 })
-const allResolved = $derived(
-  visibleProviders.every((entry) => entry.snapshot != null || entry.failed || entry.credentialInvalid),
-)
+const allResolved = $derived(visibleProviders.every((entry) => !entry.pending))
 const visibleAllowances = $derived(
   visibleProviders.flatMap(({ snapshot, allowances }) =>
     snapshot == null ? [] : allowances.map((allowance) => ({ snapshot, allowance })),
@@ -648,11 +646,15 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
         <span class="size-1.5 shrink-0 rotate-45 rounded-[1px] bg-destructive" aria-hidden="true"></span>
         {m.allowances_load_failed()}
       </span>
-      {#if provider.canRetry}
-        <Button variant="outline" size="sm" onclick={() => reading.retryProvider(providerId)}>
+      {#if provider.canRefresh || provider.canRetry}
+        <Button variant="outline" size="sm" onclick={() => void refreshProvider(provider)}>
           {m.common_retry()}
         </Button>
       {/if}
+    </div>
+  {:else if provider.unchecked}
+    <div class="flex min-h-10 items-center" data-testid={`allowance-unchecked-${providerId}`}>
+      <span class="text-sm text-muted-foreground">{m.allowances_not_checked_yet()}</span>
     </div>
   {:else if provider.allowances.length > 0}
     <!-- 每个额度一格：标签与数值同行，细进度条在下。轨道宽度固定且有界（auto-fill 按轨道最大值计列，不用 minmax 区间）：新增宽度容纳更多额度项，不拉长单个进度条 -->

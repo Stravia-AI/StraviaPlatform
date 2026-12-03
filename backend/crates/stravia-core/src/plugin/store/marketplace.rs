@@ -103,11 +103,18 @@ impl PluginStore {
                 || old.fingerprint != source.fingerprint
         });
         let mut stored = source.clone();
+        stored.refreshing = false;
         if invalidate {
             stored.succeeded_at = None;
         }
         let json = serde_json::to_string(&stored)?;
-        let expected_json = expected.map(serde_json::to_string).transpose()?;
+        let expected_json = expected
+            .map(|old| {
+                let mut normalized = old.clone();
+                normalized.refreshing = false;
+                serde_json::to_string(&normalized)
+            })
+            .transpose()?;
         macro_rules! put { ($pool:expr) => {{
             let mut tx = $pool.begin_write().await?;
             let result = if let Some(old) = &expected_json {
@@ -161,7 +168,9 @@ impl PluginStore {
             id == expected.id && !expected.official,
             "cannot delete plugin source"
         );
-        let json = serde_json::to_string(expected)?;
+        let mut normalized = expected.clone();
+        normalized.refreshing = false;
+        let json = serde_json::to_string(&normalized)?;
         macro_rules! delete {
             ($pool:expr) => {{
                 let mut tx = $pool.begin_write().await?;
@@ -505,6 +514,57 @@ impl PluginStore {
         }
     }
 
+    pub async fn record_seen_digests(
+        &self,
+        source_id: &str,
+        entries: &[(String, String, String)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        macro_rules! record { ($pool:expr, $lock:literal) => {{
+            let mut tx = $pool.begin_write().await?;
+            let source: Option<String> = sqlx::query_scalar($lock).bind(source_id).fetch_optional(&mut *tx).await?;
+            source.ok_or(PluginStorageError::Changed)?;
+            for (vendor_id, version, digest) in entries {
+                sqlx::query("INSERT INTO vendor_plugin_seen_digests (source_id,vendor_id,version,digest) VALUES ($1,$2,$3,$4) ON CONFLICT(source_id,vendor_id,version) DO UPDATE SET conflict = vendor_plugin_seen_digests.conflict OR vendor_plugin_seen_digests.digest <> excluded.digest")
+                    .bind(source_id)
+                    .bind(vendor_id)
+                    .bind(version)
+                    .bind(digest)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+            Ok(())
+        }} }
+        match &self.backend {
+            PluginStoreBackend::Memory(store) => {
+                let mut data = store.data.write().await;
+                anyhow::ensure!(
+                    data.marketplace.sources.contains_key(source_id),
+                    "plugin source not found"
+                );
+                for (vendor_id, version, digest) in entries {
+                    let existing = data
+                        .marketplace
+                        .seen
+                        .entry((source_id.to_owned(), vendor_id.clone(), version.clone()))
+                        .or_insert_with(|| (digest.clone(), false));
+                    existing.1 |= existing.0 != *digest;
+                }
+                Ok(())
+            }
+            PluginStoreBackend::Sqlite(pool) => {
+                record!(pool, "SELECT id FROM vendor_plugin_sources WHERE id=$1")
+            }
+            PluginStoreBackend::Postgres(pool) => record!(
+                pool,
+                "SELECT id FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE"
+            ),
+        }
+    }
+
     pub async fn record_seen_digest(
         &self,
         source_id: &str,
@@ -629,6 +689,7 @@ mod tests {
             checked_at: None,
             succeeded_at: None,
             error: None,
+            refreshing: false,
         }
     }
 
@@ -664,6 +725,13 @@ mod tests {
             prerelease: false,
             catalog: vec![1],
             signature: "sig".into(),
+            catalog_asset_id: None,
+            signature_asset_id: None,
+            public_key_asset_id: None,
+            public_key_size: None,
+            catalog_updated_at: None,
+            signature_updated_at: None,
+            public_key_updated_at: None,
         };
         store
             .replace_catalogs("source", &old, generation, 10, &[catalog], true, false)

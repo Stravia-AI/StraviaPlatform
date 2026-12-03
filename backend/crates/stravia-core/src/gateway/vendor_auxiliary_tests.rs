@@ -2288,6 +2288,7 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
     let gateway = Gateway::from_storage(
         GatewayConfig {
             data_dir: directory.path().to_path_buf(),
+            allowance_background_refresh: true,
             ..Default::default()
         },
         Arc::new(crate::storage::MemoryStorage::new(
@@ -2393,27 +2394,16 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
                 .await?
                 .context("scheduled loopback request observer closed")
         }
-        settle().await;
-        tokio::time::advance(Duration::from_secs(29 * 60)).await;
-        settle().await;
-        assert!(
-            requests.try_recv().is_err(),
-            "no sampling before 30 minutes"
-        );
-        tokio::time::advance(Duration::from_secs(60)).await;
-        settle().await;
-        assert!(
-            requests.try_recv().is_err(),
-            "allowance sampling must wait until the 35-minute phase"
-        );
-        tokio::time::advance(Duration::from_secs(5 * 60)).await;
+        // 创建支持额度的 Provider 与启动采样（t+2s）会在进行中合并为同一次请求。
         assert_eq!(
             next_request(&mut requests)
                 .await
-                .context("35-minute allowance phase must issue its first request")?
+                .context("initial provider allowance refresh must issue its first request")?
                 .path,
             "/allowance"
         );
+        // 推进 2 秒让启动采样 tick 命中正在进行的首次采样并去重，避免释放 503 后重复打上游。
+        tokio::time::advance(Duration::from_secs(2)).await;
         let admin = gateway.admin();
         let pending = admin.get_provider_allowance(&provider.id);
         tokio::pin!(pending);
@@ -2431,14 +2421,60 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
         assert_eq!(failed.status, ProviderAllowanceStatus::Error);
         assert!(failed.error.is_some());
         assert!(failed.allowances.is_empty());
-        tokio::time::advance(Duration::from_secs(25 * 60)).await;
+        // 30 分钟后应触发第二次定期额度采样，同时不触发 60 分钟模型发现。
+        tokio::time::advance(Duration::from_secs(30 * 60)).await;
         assert_eq!(
             next_request(&mut requests)
                 .await
-                .context("60-minute model phase must discover inventory")?
+                .context("30-minute allowance phase must issue its second request")?
                 .path,
-            "/models"
+            "/allowance"
         );
+        let admin = gateway.admin();
+        let snapshot = with_real_time_limit(async {
+            loop {
+                if let Some(snapshot) = admin.get_provider_allowance(&provider.id).await?
+                    && snapshot.status == ProviderAllowanceStatus::Fresh
+                {
+                    return Ok::<_, anyhow::Error>(snapshot);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("scheduled allowance result was not published")??;
+        assert_eq!(snapshot.status, ProviderAllowanceStatus::Fresh);
+        let remaining = snapshot.allowances[0]
+            .remaining
+            .as_ref()
+            .expect("sampled balance");
+        assert_eq!(remaining.value, 7.25);
+        assert_eq!(remaining.unit, "requests");
+        assert_eq!(remaining.currency, None);
+        settle().await;
+        assert!(
+            requests.try_recv().is_err(),
+            "30-minute allowance sampling must not trigger 60-minute model discovery"
+        );
+        // 再推进 30 分钟（累计 60m02s）：60 分钟模型发现独立触发。
+        tokio::time::advance(Duration::from_secs(30 * 60)).await;
+        let mut saw_models = false;
+        let mut extra_allowance = false;
+        while let Ok(req) = with_real_time_limit(requests.recv()).await {
+            let Some(req) = req else { break };
+            match req.path.as_str() {
+                "/models" => {
+                    saw_models = true;
+                    break;
+                }
+                "/allowance" => {
+                    extra_allowance = true;
+                }
+                other => panic!("unexpected scheduled path: {other}"),
+            }
+        }
+        assert!(saw_models, "60-minute model phase must discover inventory");
+        let _ = extra_allowance;
         with_real_time_limit(async {
             loop {
                 let inventory = gateway.admin().list_provider_models(&provider.id).await?;
@@ -2454,32 +2490,6 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
         })
         .await
         .context("scheduled discovery result was not published")??;
-        settle().await;
-        assert!(
-            requests.try_recv().is_err(),
-            "60-minute model discovery must not trigger allowance sampling"
-        );
-        tokio::time::advance(Duration::from_secs(5 * 60)).await;
-        assert_eq!(
-            next_request(&mut requests)
-                .await
-                .context("65-minute allowance phase must issue its second request")?
-                .path,
-            "/allowance"
-        );
-        let admin = gateway.admin();
-        let snapshot = with_real_time_limit(admin.get_provider_allowance(&provider.id))
-            .await
-            .context("scheduled allowance result was not published")??
-            .expect("scheduled allowance result");
-        assert_eq!(snapshot.status, ProviderAllowanceStatus::Fresh);
-        let remaining = snapshot.allowances[0]
-            .remaining
-            .as_ref()
-            .expect("sampled balance");
-        assert_eq!(remaining.value, 7.25);
-        assert_eq!(remaining.unit, "requests");
-        assert_eq!(remaining.currency, None);
         settle().await;
         gateway.shutdown().await;
         tokio::time::advance(Duration::from_secs(2 * 60 * 60)).await;

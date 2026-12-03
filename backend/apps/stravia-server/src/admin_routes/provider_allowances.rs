@@ -5,7 +5,8 @@ use axum::response::IntoResponse;
 use serde::Deserialize;
 use stravia_core::Gateway;
 use stravia_core::admin::provider_allowance::{
-    ProviderAllowanceGuardError, ProviderAllowanceResetError, ProviderAllowanceResetRequest,
+    ProviderAllowanceGuardError, ProviderAllowanceLookup, ProviderAllowanceResetError,
+    ProviderAllowanceResetRequest,
 };
 
 #[derive(Deserialize)]
@@ -73,9 +74,18 @@ pub(super) async fn get_provider_allowance(
     State(gateway): State<Gateway>,
     Path(provider_id): Path<String>,
 ) -> impl IntoResponse {
-    match gateway.admin().get_provider_allowance(&provider_id).await {
-        Ok(Some(snapshot)) => Json(serde_json::json!({ "data": snapshot })).into_response(),
-        Ok(None) => (
+    match gateway
+        .admin()
+        .lookup_provider_allowance(&provider_id)
+        .await
+    {
+        Ok(ProviderAllowanceLookup::Snapshot(snapshot)) => {
+            Json(serde_json::json!({ "data": snapshot })).into_response()
+        }
+        Ok(ProviderAllowanceLookup::Uncached) => {
+            Json(serde_json::json!({ "data": serde_json::Value::Null })).into_response()
+        }
+        Ok(ProviderAllowanceLookup::Unavailable) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({
                 "error": "provider allowance is unavailable",

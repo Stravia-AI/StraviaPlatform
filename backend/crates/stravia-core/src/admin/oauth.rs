@@ -896,6 +896,8 @@ impl AdminService {
         };
         drop(write_fence);
         drop(publication);
+        self.trigger_provider_allowance_refresh_background(&provider.id)
+            .await;
         Ok(provider)
     }
 

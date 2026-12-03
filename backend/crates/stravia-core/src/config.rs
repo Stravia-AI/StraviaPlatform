@@ -117,6 +117,14 @@ pub struct GatewayConfig {
     /// default so tests never reach the network; production deployments opt
     /// in explicitly.
     pub catalog_background_refresh: bool,
+    /// Periodically refresh due plugin marketplace sources in the background
+    /// (and immediately on startup / source configuration changes). Disabled
+    /// by default so tests never reach external origins unexpectedly.
+    pub marketplace_background_refresh: bool,
+    /// Sample provider allowances after startup and periodically in the
+    /// background. Disabled by default so tests do not issue background
+    /// upstream quota requests unless explicitly opted in.
+    pub allowance_background_refresh: bool,
     /// How `"system"` proxy selections resolve system proxies (`Environment` for Server, `OperatingSystem` for Desktop).
     pub system_proxy_source: SystemProxySource,
     /// 仅测试构建：在持久 handoff 提交前与 loopback 控制器同步，不改变产品超时。
@@ -137,6 +145,8 @@ impl Default for GatewayConfig {
             config_poll_interval: Duration::ZERO,
             catalog_base_url: None,
             catalog_background_refresh: false,
+            marketplace_background_refresh: false,
+            allowance_background_refresh: false,
             system_proxy_source: SystemProxySource::Environment,
             #[cfg(feature = "test-support")]
             test_handoff_barrier: None,

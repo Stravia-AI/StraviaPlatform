@@ -178,8 +178,8 @@ impl PluginMarketplace {
                 "this version was previously observed with different content",
             ));
         }
-        let repository = self
-            .client
+        let http = self.client.open_session().await?;
+        let repository = http
             .resolve_existing_repository(&source.url, source.repository_id)
             .await?;
         if repository.id != source.repository_id {
@@ -191,7 +191,7 @@ impl PluginMarketplace {
         let mut selected_release = None;
         let mut key_release = None;
         for page in 1..=10 {
-            let releases = self.client.releases(&repository, page).await?;
+            let releases = http.releases(&repository, page).await?;
             let count = releases.len();
             for item in releases {
                 if !item.draft
@@ -214,8 +214,7 @@ impl PluginMarketplace {
         let key_release = key_release.ok_or_else(|| {
             MarketError::new("not_cataloged", "source signing key is unavailable")
         })?;
-        let key = self
-            .client
+        let key = http
             .asset(&repository, &key_release, super::PUBLIC_KEY, 4096, None)
             .await?;
         let key = std::str::from_utf8(&key)
@@ -253,8 +252,7 @@ impl PluginMarketplace {
                 })
             }) as Arc<dyn Fn(u64, Option<u64>) + Send + Sync>
         });
-        let artifact = self
-            .client
+        let artifact = http
             .asset(
                 &repository,
                 &remote_release,

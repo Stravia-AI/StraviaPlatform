@@ -28,7 +28,9 @@ async fn load_client_installation_id(
     Ok(Arc::from(stored))
 }
 
-const FIRST_ALLOWANCE_SAMPLE_DELAY: Duration = Duration::from_secs(35 * 60);
+const FIRST_ALLOWANCE_SAMPLE_DELAY: Duration = Duration::from_secs(2);
+const BACKGROUND_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const BACKGROUND_MARKETPLACE_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 struct SuspendedAllowanceProviders {
     ids: std::collections::HashSet<String>,
@@ -853,7 +855,7 @@ impl Gateway {
             let gw_refresh = gw.background_clone();
             let cancellation = gw.lifecycle.cancellation.clone();
             gw.lifecycle.spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(60 * 60));
+                let mut interval = tokio::time::interval(BACKGROUND_UPDATE_CHECK_INTERVAL);
                 loop {
                     tokio::select! {
                         _ = cancellation.cancelled() => return,
@@ -865,6 +867,20 @@ impl Gateway {
                     };
                     if let Err(error) = check {
                         tracing::warn!(error = ?error, "background product update check failed");
+                    }
+                }
+            });
+        }
+
+        if gw.config.marketplace_background_refresh {
+            let gw_refresh = gw.background_clone();
+            let cancellation = gw.lifecycle.cancellation.clone();
+            gw.lifecycle.spawn(async move {
+                let mut interval = tokio::time::interval(BACKGROUND_MARKETPLACE_REFRESH_INTERVAL);
+                loop {
+                    tokio::select! {
+                        _ = cancellation.cancelled() => return,
+                        _ = interval.tick() => {}
                     }
                     let refresh = tokio::select! {
                         _ = cancellation.cancelled() => return,
@@ -911,7 +927,7 @@ impl Gateway {
             });
         }
 
-        {
+        if gw.config.allowance_background_refresh {
             let gw_sample = gw.background_clone();
             let cancellation = gw.lifecycle.cancellation.clone();
             gw.lifecycle.spawn(async move {
@@ -923,8 +939,7 @@ impl Gateway {
                         let admin = gw_sample.admin();
                         let samples = gw_sample.allowance_samples.clone();
                         async move {
-                            let refresh =
-                                admin.list_provider_allowances().await.map(|_snapshots| ());
+                            let refresh = admin.sample_provider_allowances_due().await;
                             samples
                                 .cleanup_at(chrono::Utc::now().timestamp_millis())
                                 .await?;

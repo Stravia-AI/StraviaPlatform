@@ -40,6 +40,8 @@ pub struct ReleaseAsset {
     pub id: u64,
     pub name: String,
     pub size: u64,
+    #[serde(default)]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -412,67 +414,18 @@ impl MarketClient {
         })
     }
 
-    pub async fn resolve_repository(&self, url: &str) -> Result<Repository, MarketError> {
-        self.resolve_repository_if_present(url)
-            .await?
-            .ok_or_else(|| {
-                error(
-                    "source_identity_changed",
-                    "GitHub repository was not found or is private",
-                )
-            })
-    }
-
-    async fn resolve_repository_if_present(
-        &self,
-        url: &str,
-    ) -> Result<Option<Repository>, MarketError> {
-        let name = parse_repository_url(url)?;
+    pub async fn open_session(&self) -> Result<MarketSession<'_>, MarketError> {
         let base = self.updater()?;
         let client = self.client(&base).await?;
-        let (owner, repo) = name.split_once('/').expect("validated name");
-        let route = Self::updater_path(&base, &[owner, repo])?;
-        let (status, bytes) = self.get(&client, route, PAGE_LIMIT, None).await?;
-        if status.is_success() {
-            let response: RepositoryResponse = serde_json::from_slice(&bytes).map_err(|e| {
-                error(
-                    "network",
-                    format!("Invalid updater repository response: {e}"),
-                )
-            })?;
-            match response.mirrored {
-                Some(true) => return Self::repository(response, true).map(Some),
-                Some(false) => {}
-                None => return Err(error("network", "Updater did not report mirror capability")),
-            }
-        } else {
-            let body: serde_json::Value = serde_json::from_slice(&bytes)
-                .map_err(|_| error("network", format!("Updater returned HTTP {status}")))?;
-            let code = body
-                .get("code")
-                .and_then(|v| v.as_str())
-                .or_else(|| body.get("error").and_then(|v| v.as_str()))
-                .or_else(|| body.pointer("/error/code").and_then(|v| v.as_str()));
-            if code != Some("not_mirrored") {
-                return Err(error("network", format!("Updater returned HTTP {status}")));
-            }
-        }
-        let (status, bytes) = self
-            .get(&client, self.github_repo_url(&name)?, PAGE_LIMIT, None)
-            .await?;
-        if status == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !status.is_success() {
-            return Err(error("network", format!("GitHub returned HTTP {status}")));
-        }
-        let response = serde_json::from_slice(&bytes).map_err(|e| {
-            error(
-                "network",
-                format!("Invalid GitHub repository response: {e}"),
-            )
-        })?;
-        Self::repository(response, false).map(Some)
+        Ok(MarketSession {
+            market: self,
+            base,
+            client,
+        })
+    }
+
+    pub async fn resolve_repository(&self, url: &str) -> Result<Repository, MarketError> {
+        self.open_session().await?.resolve_repository(url).await
     }
 
     /// Resolve through updater first, checking its identity against the pinned GitHub ID.
@@ -481,37 +434,10 @@ impl MarketClient {
         source_url: &str,
         repository_id: u64,
     ) -> Result<Repository, MarketError> {
-        parse_repository_url(source_url)?;
-        if repository_id == 0 {
-            return Err(error(
-                "source_identity_changed",
-                "Invalid repository identity",
-            ));
-        }
-        if let Some(resolved) = self.resolve_repository_if_present(source_url).await?
-            && resolved.id == repository_id
-        {
-            return Ok(resolved);
-        }
-        // An old name may have been reused. Recover the pinned repository by ID,
-        // then resolve its new name; never accept the repository occupying the old name.
-        let base = self.updater()?;
-        let client = self.client(&base).await?;
-        let pinned = Repository {
-            id: repository_id,
-            name: String::new(),
-            url: String::new(),
-            mirrored: false,
-        };
-        let current = self.current_repository(&client, &pinned).await?;
-        let resolved = self.resolve_repository(&current.url).await?;
-        if resolved.id != repository_id {
-            return Err(error(
-                "source_identity_changed",
-                "Repository name now identifies a different repository",
-            ));
-        }
-        Ok(resolved)
+        self.open_session()
+            .await?
+            .resolve_existing_repository(source_url, repository_id)
+            .await
     }
 
     async fn current_repository(
@@ -540,18 +466,158 @@ impl MarketClient {
         repository: &Repository,
         page: usize,
     ) -> Result<Vec<Release>, MarketError> {
+        self.open_session().await?.releases(repository, page).await
+    }
+
+    pub async fn asset(
+        &self,
+        repository: &Repository,
+        release: &Release,
+        filename: &str,
+        limit: usize,
+        progress: Option<DownloadProgress>,
+    ) -> Result<Vec<u8>, MarketError> {
+        self.open_session()
+            .await?
+            .asset(repository, release, filename, limit, progress)
+            .await
+    }
+}
+
+/// Reusable HTTP session for one marketplace operation (preview, refresh, or install),
+/// avoiding repeated proxy resolution, TLS verifier construction, and connection teardown.
+pub struct MarketSession<'a> {
+    market: &'a MarketClient,
+    base: Url,
+    client: reqwest::Client,
+}
+
+impl MarketSession<'_> {
+    pub async fn resolve_repository(&self, url: &str) -> Result<Repository, MarketError> {
+        self.resolve_repository_if_present(url)
+            .await?
+            .ok_or_else(|| {
+                error(
+                    "source_identity_changed",
+                    "GitHub repository was not found or is private",
+                )
+            })
+    }
+
+    async fn resolve_repository_if_present(
+        &self,
+        url: &str,
+    ) -> Result<Option<Repository>, MarketError> {
+        let name = parse_repository_url(url)?;
+        let (owner, repo) = name.split_once('/').expect("validated name");
+        let route = MarketClient::updater_path(&self.base, &[owner, repo])?;
+        let (status, bytes) = self
+            .market
+            .get(&self.client, route, PAGE_LIMIT, None)
+            .await?;
+        if status.is_success() {
+            let response: RepositoryResponse = serde_json::from_slice(&bytes).map_err(|e| {
+                error(
+                    "network",
+                    format!("Invalid updater repository response: {e}"),
+                )
+            })?;
+            match response.mirrored {
+                Some(true) => return MarketClient::repository(response, true).map(Some),
+                Some(false) => {}
+                None => return Err(error("network", "Updater did not report mirror capability")),
+            }
+        } else {
+            let body: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| error("network", format!("Updater returned HTTP {status}")))?;
+            let code = body
+                .get("code")
+                .and_then(|v| v.as_str())
+                .or_else(|| body.get("error").and_then(|v| v.as_str()))
+                .or_else(|| body.pointer("/error/code").and_then(|v| v.as_str()));
+            if code != Some("not_mirrored") {
+                return Err(error("network", format!("Updater returned HTTP {status}")));
+            }
+        }
+        let (status, bytes) = self
+            .market
+            .get(
+                &self.client,
+                self.market.github_repo_url(&name)?,
+                PAGE_LIMIT,
+                None,
+            )
+            .await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(error("network", format!("GitHub returned HTTP {status}")));
+        }
+        let response = serde_json::from_slice(&bytes).map_err(|e| {
+            error(
+                "network",
+                format!("Invalid GitHub repository response: {e}"),
+            )
+        })?;
+        MarketClient::repository(response, false).map(Some)
+    }
+
+    /// Resolve through updater first, checking its identity against the pinned GitHub ID.
+    pub async fn resolve_existing_repository(
+        &self,
+        source_url: &str,
+        repository_id: u64,
+    ) -> Result<Repository, MarketError> {
+        parse_repository_url(source_url)?;
+        if repository_id == 0 {
+            return Err(error(
+                "source_identity_changed",
+                "Invalid repository identity",
+            ));
+        }
+        if let Some(resolved) = self.resolve_repository_if_present(source_url).await?
+            && resolved.id == repository_id
+        {
+            return Ok(resolved);
+        }
+        // An old name may have been reused. Recover the pinned repository by ID,
+        // then resolve its new name; never accept the repository occupying the old name.
+        let pinned = Repository {
+            id: repository_id,
+            name: String::new(),
+            url: String::new(),
+            mirrored: false,
+        };
+        let current = self
+            .market
+            .current_repository(&self.client, &pinned)
+            .await?;
+        let resolved = self.resolve_repository(&current.url).await?;
+        if resolved.id != repository_id {
+            return Err(error(
+                "source_identity_changed",
+                "Repository name now identifies a different repository",
+            ));
+        }
+        Ok(resolved)
+    }
+
+    pub async fn releases(
+        &self,
+        repository: &Repository,
+        page: usize,
+    ) -> Result<Vec<Release>, MarketError> {
         if !(1..=10).contains(&page) {
             return Err(error("resource_limit", "Release page outside scan limit"));
         }
-        let base = self.updater()?;
-        let client = self.client(&base).await?;
         // The caller resolves and pins identity once for the entire operation.
         let current = repository;
         let mut url = if repository.mirrored {
             let (owner, repo) = current.name.split_once('/').expect("validated name");
-            Self::updater_path(&base, &[owner, repo, "releases"])?
+            MarketClient::updater_path(&self.base, &[owner, repo, "releases"])?
         } else {
-            let mut url = self.api_base();
+            let mut url = self.market.api_base();
             url.path_segments_mut()
                 .map_err(|_| error("network", "Invalid GitHub API URL"))?
                 .pop_if_empty()
@@ -561,7 +627,7 @@ impl MarketClient {
         url.query_pairs_mut()
             .append_pair("per_page", "100")
             .append_pair("page", &page.to_string());
-        let mut releases: Vec<Release> = self.json(&client, url).await?;
+        let mut releases: Vec<Release> = self.market.json(&self.client, url).await?;
         if releases.len() > 100 {
             return Err(error(
                 "resource_limit",
@@ -618,25 +684,26 @@ impl MarketClient {
                 "Release asset exceeds its size limit",
             ));
         }
-        let base = self.updater()?;
-        let client = self.client(&base).await?;
         // The caller resolves and pins identity once for the entire operation.
         let current = repository;
         let (owner, repo) = current.name.split_once('/').expect("validated name");
         let url = if repository.mirrored {
-            Self::updater_path(
-                &base,
+            MarketClient::updater_path(
+                &self.base,
                 &[owner, repo, "releases", &release.tag, "assets", filename],
             )?
         } else {
-            let mut url = self.web_base();
+            let mut url = self.market.web_base();
             url.path_segments_mut()
                 .expect("hierarchical URL")
                 .pop_if_empty()
                 .extend([owner, repo, "releases", "download", &release.tag, filename]);
             url
         };
-        let (status, bytes) = self.get(&client, url, limit, progress.as_ref()).await?;
+        let (status, bytes) = self
+            .market
+            .get(&self.client, url, limit, progress.as_ref())
+            .await?;
         if !status.is_success() {
             return Err(error(
                 "network",
@@ -1071,6 +1138,7 @@ mod tests {
                 id: 2,
                 name: "a.zst".into(),
                 size: 3,
+                updated_at: None,
             }],
         };
         let seen = Arc::new(Mutex::new(Vec::new()));

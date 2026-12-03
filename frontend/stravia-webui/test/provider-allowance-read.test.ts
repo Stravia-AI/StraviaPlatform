@@ -14,7 +14,7 @@ interface Deferred<T> {
   reject(reason?: unknown): void
 }
 
-function target(id: string): ProviderAllowanceTarget {
+function target(id: string, refreshing = true): ProviderAllowanceTarget {
   return {
     provider_id: id,
     provider_name: id,
@@ -22,7 +22,7 @@ function target(id: string): ProviderAllowanceTarget {
     channel: 'default',
     guard_supported: true,
     suspension: null,
-    refreshing: false,
+    refreshing,
   }
 }
 
@@ -86,7 +86,7 @@ function harness(
     now: () => 4_000_000_000_000,
     api: {
       providers: overrides.providers ?? (() => Promise.resolve(providers)),
-      list: overrides.list ?? (() => Promise.resolve(ids.map(target))),
+      list: overrides.list ?? (() => Promise.resolve(ids.map((id) => target(id)))),
       get: (id) => {
         calls.reads.push(id)
         return overrides.get?.(id) ?? Promise.resolve(allowance(id))
@@ -732,6 +732,91 @@ describe('provider allowance reads', () => {
       initialization.resolve([target('a')])
       await init.cleanup()
       await active.cleanup()
+    }
+  })
+
+  test('pure read: cached or uncached idle targets never trigger GET /{id}', async () => {
+    const cached = allowance('cached', 'from-cache')
+    const h = harness(['cached', 'unchecked'], {
+      list: () =>
+        Promise.resolve([
+          { ...target('cached', false), snapshot: cached },
+          { ...target('unchecked', false), snapshot: undefined },
+        ]),
+    })
+    try {
+      h.controller.start()
+      await h.waitFor((snapshot) => snapshot.entries.length === 2 && !snapshot.loading)
+      await Promise.resolve()
+      expect(h.calls.reads).toEqual([])
+      expect(h.entry('cached').snapshot?.plan_label).toBe('from-cache')
+      expect(h.entry('cached').pending).toBe(false)
+      expect(h.entry('cached').unchecked).toBe(false)
+      expect(h.entry('unchecked').snapshot).toBeUndefined()
+      expect(h.entry('unchecked').pending).toBe(false)
+      expect(h.entry('unchecked').unchecked).toBe(true)
+      expect(h.entry('unchecked').refreshing).toBe(false)
+      expect(h.entry('unchecked').canRefresh).toBe(true)
+    } finally {
+      await h.cleanup()
+    }
+  })
+
+  test('refreshing target joins GET /{id} and settles to unchecked if backend returns null', async () => {
+    const inFlight = Promise.withResolvers<ProviderAllowanceSnapshot | null>()
+    const h = harness(['a'], { list: () => Promise.resolve([target('a', true)]), get: () => inFlight.promise })
+    try {
+      h.controller.start()
+      await h.waitFor((snapshot) => snapshot.entries.length === 1 && h.entry('a').pending)
+      expect(h.calls.reads).toEqual(['a'])
+      expect(h.entry('a').refreshing).toBe(true)
+      expect(h.entry('a').unchecked).toBe(false)
+      inFlight.resolve(null)
+      await h.waitFor(() => !h.entry('a').pending && !h.entry('a').refreshing)
+      expect(h.entry('a').unchecked).toBe(true)
+      expect(h.entry('a').snapshot).toBeUndefined()
+    } finally {
+      inFlight.resolve(null)
+      await h.cleanup()
+    }
+  })
+
+  test('manual refresh survives stale list metadata refetch and yields to strictly newer background sample', async () => {
+    const initial: ProviderAllowanceSnapshot = {
+      ...allowance('a', 'initial'),
+      status: 'stale',
+      fetched_at: '2026-09-02T11:30:00Z',
+    }
+    const refreshed: ProviderAllowanceSnapshot = {
+      ...allowance('a', 'refreshed'),
+      status: 'fresh',
+      fetched_at: '2026-09-02T11:30:00Z',
+    }
+    const newerBackground: ProviderAllowanceSnapshot = {
+      ...allowance('a', 'background'),
+      status: 'fresh',
+      fetched_at: '2026-09-02T12:00:00Z',
+    }
+    let listSnapshot = initial
+    const h = harness(['a'], {
+      list: () => Promise.resolve([{ ...target('a', false), snapshot: listSnapshot }]),
+      refresh: () => Promise.resolve(refreshed),
+    })
+    try {
+      h.controller.start()
+      await h.waitFor((snapshot) => snapshot.entries.length === 1 && !snapshot.loading)
+      expect(h.entry('a').snapshot?.plan_label).toBe('initial')
+
+      expect(await h.controller.refreshProvider('a')).toEqual({ status: 'refreshed' })
+      // 即使 list 元数据刷新仍返回旧时间戳快照，也不应回退刚发布的手动刷新结果。
+      expect(h.entry('a').snapshot?.plan_label).toBe('refreshed')
+
+      // 后台 30m 采样产出更新的 fetched_at 后，被动列表刷新应自动接管。
+      listSnapshot = newerBackground
+      await h.controller.retryTargets()
+      await h.waitFor(() => h.entry('a').snapshot?.plan_label === 'background')
+    } finally {
+      await h.cleanup()
     }
   })
 })

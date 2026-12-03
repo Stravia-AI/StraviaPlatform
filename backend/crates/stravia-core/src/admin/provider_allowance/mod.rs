@@ -17,6 +17,17 @@ pub enum ProviderAllowanceGuardError {
 pub(crate) use samples::AllowanceSampleStore;
 pub(crate) use service::{ProviderAllowanceState, SAMPLE_INTERVAL};
 
+/// Result of a non-initiating read for one provider's allowance:
+/// - `Unavailable`: provider does not exist or does not support allowances (HTTP 404).
+/// - `Uncached`: eligible provider has no cached snapshot and no in-flight fetch (HTTP 200 `{ data: null }`).
+/// - `Snapshot`: cached, joined in-flight, disabled, or credential-invalid snapshot (HTTP 200 `{ data: snapshot }`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProviderAllowanceLookup {
+    Unavailable,
+    Uncached,
+    Snapshot(ProviderAllowanceSnapshot),
+}
+
 /// One eligible provider's entry in the non-blocking allowance list: identity
 /// is always present, `snapshot` carries the cached state when one exists, and
 /// `refreshing` marks that an upstream fetch is in flight for this provider.
