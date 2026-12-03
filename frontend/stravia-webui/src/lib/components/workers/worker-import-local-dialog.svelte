@@ -1,6 +1,8 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { useQueryClient } from '@tanstack/svelte-query'
+import FileIcon from '@lucide/svelte/icons/file'
+import FolderOpenIcon from '@lucide/svelte/icons/folder-open'
 import FolderSearchIcon from '@lucide/svelte/icons/folder-search'
 import ImportIcon from '@lucide/svelte/icons/import'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
@@ -8,6 +10,8 @@ import { toast } from 'svelte-sonner'
 
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { isDesktopWorkerAvailable, pickDesktopWorkerPath } from '#lib/desktop-worker.js'
+import { localizeDesktopWorkerError } from '#lib/desktop-worker-presentation.js'
 import { formatBytes } from '#lib/format.js'
 import type { LocalModelCandidate, WorkerDetailView } from '#lib/types/worker.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
@@ -28,6 +32,7 @@ let { open = $bindable(false), worker, onImported }: Props = $props()
 
 const queryClient = useQueryClient()
 const isOnline = $derived(worker.connection_state === 'online' && worker.admin_state !== 'revoked')
+const canPickLocalPath = $derived(isDesktopWorkerAvailable() && worker.deployment_mode === 'managed_sidecar')
 
 interface CandidateDraft {
   candidate: LocalModelCandidate
@@ -38,6 +43,7 @@ interface CandidateDraft {
 let pathInput = $state('')
 let engineIdInput = $state('audio.cpp')
 let copyIntoPool = $state(true)
+let pickingMode = $state<'directory' | 'file' | null>(null)
 let probing = $state(false)
 let importing = $state(false)
 let probeError = $state('')
@@ -58,9 +64,28 @@ function resetState(): void {
 }
 
 function handleOpenChange(nextOpen: boolean): void {
-  if (probing || importing) return
+  if (probing || importing || pickingMode) return
   open = nextOpen
   if (!nextOpen) resetState()
+}
+
+async function handlePickPath(mode: 'directory' | 'file'): Promise<void> {
+  if (!canPickLocalPath || pickingMode || probing || importing) return
+  pickingMode = mode
+  probeError = ''
+  try {
+    const picked = await pickDesktopWorkerPath({
+      mode,
+      title: mode === 'directory' ? m.workers_import_pick_folder_title() : m.workers_import_pick_file_title(),
+    })
+    if (picked) {
+      pathInput = picked
+    }
+  } catch (error) {
+    probeError = localizeDesktopWorkerError(error)
+  } finally {
+    pickingMode = null
+  }
 }
 
 async function handleProbe(event: SubmitEvent): Promise<void> {
@@ -157,12 +182,50 @@ async function handleImport(): Promise<void> {
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_9rem]">
         <Field.Field>
           <Field.Label for="worker-import-path">{m.workers_import_path_label()}</Field.Label>
-          <Input
-            id="worker-import-path"
-            class="font-technical text-xs"
-            disabled={!isOnline || probing || importing}
-            bind:value={pathInput}
-            placeholder="/models/kokoro-v1.0.gguf" />
+          {#if canPickLocalPath}
+            <div class="flex items-center gap-1.5" data-slot="worker-import-path-picker">
+              <Input
+                id="worker-import-path"
+                class="min-w-0 flex-1 font-technical text-xs"
+                disabled={!isOnline || probing || importing || pickingMode !== null}
+                bind:value={pathInput}
+                placeholder="/models/kokoro-v1.0.gguf" />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={!isOnline || probing || importing || pickingMode !== null}
+                onclick={() => void handlePickPath('directory')}>
+                {#if pickingMode === 'directory'}
+                  <Spinner data-icon="inline-start" />
+                {:else}
+                  <FolderOpenIcon data-icon="inline-start" />
+                {/if}
+                {m.workers_import_browse_folder()}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="icon-sm"
+                title={m.workers_import_pick_file_label()}
+                aria-label={m.workers_import_pick_file_label()}
+                disabled={!isOnline || probing || importing || pickingMode !== null}
+                onclick={() => void handlePickPath('file')}>
+                {#if pickingMode === 'file'}
+                  <Spinner />
+                {:else}
+                  <FileIcon />
+                {/if}
+              </Button>
+            </div>
+          {:else}
+            <Input
+              id="worker-import-path"
+              class="font-technical text-xs"
+              disabled={!isOnline || probing || importing}
+              bind:value={pathInput}
+              placeholder="/models/kokoro-v1.0.gguf" />
+          {/if}
         </Field.Field>
         <Field.Field>
           <Field.Label for="worker-import-engine">{m.workers_import_engine_label()}</Field.Label>

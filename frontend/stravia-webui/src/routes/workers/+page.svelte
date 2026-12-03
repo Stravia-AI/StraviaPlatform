@@ -2,19 +2,53 @@
 import * as m from '#lib/paraglide/messages.js'
 import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
+import { page } from '$app/state'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { renderSnippet } from '@tanstack/svelte-table'
+import CpuIcon from '@lucide/svelte/icons/cpu'
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import PlusIcon from '@lucide/svelte/icons/plus'
 import SearchIcon from '@lucide/svelte/icons/search'
 import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import { toast } from 'svelte-sonner'
 
-import { admin, isResourceConflictError, isWorkerQuotaExceededError } from '#lib/admin-client.js'
+import {
+  admin,
+  capabilitiesQueryOptions,
+  isResourceConflictError,
+  isWorkerQuotaExceededError,
+} from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
+import {
+  DESKTOP_WORKER_STATE_QUERY_KEY,
+  desktopWorkerProgressPercent,
+  desktopWorkerStateQueryOptions,
+  disableDesktopWorker,
+  enableDesktopWorker,
+  isDesktopSidecarOperationActive,
+  isDesktopWorkerAvailable,
+  restartDesktopWorker,
+  subscribeDesktopWorkerState,
+  type DesktopWorkerProcessState,
+  type DesktopWorkerState,
+} from '#lib/desktop-worker.js'
+import {
+  desktopOperationStageLabel,
+  localizeDesktopWorkerError,
+  resolveWorkerStatusWithHost,
+  workerStatusSortOrderWithHost,
+  type QuotaOnlineWorkerRef,
+} from '#lib/desktop-worker-presentation.js'
 import { formatBytes } from '#lib/format.js'
-import type { OnlineWorkerRef, ResourceBlocker, WorkerSummaryView } from '#lib/types/worker.js'
+import type {
+  OnlineWorkerRef,
+  ResourceBlocker,
+  WorkerDeploymentMode,
+  WorkerDetailView,
+  WorkerQuotaWarning,
+  WorkerSummaryView,
+} from '#lib/types/worker.js'
 import { subscribeWorkerEvents } from '#lib/workers-sse.js'
 import {
   applyWorkerSseToList,
@@ -45,16 +79,23 @@ import {
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
 import * as InputGroup from '#lib/components/ui/input-group/index.js'
+import { Progress } from '#lib/components/ui/progress/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 
 const queryClient = useQueryClient()
+const desktopAvailable = isDesktopWorkerAvailable()
+
+const capabilitiesQuery = createQuery(() => capabilitiesQueryOptions())
 const workersQuery = createQuery(() => ({ queryKey: ['workers'], queryFn: admin.workers.list }))
+const desktopWorkerQuery = createQuery(() => desktopWorkerStateQueryOptions())
 
 let createOpen = $state(false)
+let createQuotaWarningCleared = $state(false)
 let downloadSettingsOpen = $state(false)
 let query = $state('')
 let actingWorkerId = $state<string>()
+let desktopHostAction = $state<'enable' | 'disable' | 'restart' | null>(null)
 let sseEverConnected = $state(false)
 let sseConnected = $state(false)
 
@@ -69,16 +110,76 @@ let conflictRetrying = $state(false)
 
 let quotaSwitchOpen = $state(false)
 let quotaTargetWorker = $state<OnlineWorkerRef | null>(null)
-let quotaCurrentOnlineWorker = $state<OnlineWorkerRef | null>(null)
+let quotaCurrentOnlineWorker = $state<QuotaOnlineWorkerRef | null>(null)
+let quotaTargetKind = $state<'remote' | 'local_sidecar'>('remote')
+let quotaActivateTarget = $state(true)
 let quotaMaxOnlineWorkers = $state(1)
+let quotaSwitchedContext = $state<'activate' | 'create' | 'enable_local'>('activate')
 
 const workers = $derived(workersQuery.data ?? [])
+const desktopState = $derived<DesktopWorkerState | null>(desktopAvailable ? (desktopWorkerQuery.data ?? null) : null)
+const isCeEdition = $derived((capabilitiesQuery.data?.edition ?? 'ce') === 'ce')
 const workersEmpty = $derived(!workersQuery.isPending && !workersQuery.isError && workers.length === 0)
 const normalizedQuery = $derived(query.trim().toLocaleLowerCase())
-const visibleWorkers = $derived(
-  normalizedQuery ? workers.filter((worker) => workerSearchText(worker).includes(normalizedQuery)) : workers,
+
+const onlineRemoteWorker = $derived(
+  workers.find(
+    (worker) =>
+      worker.deployment_mode === 'remote' &&
+      worker.connection_state === 'online' &&
+      worker.admin_state !== 'disabled' &&
+      worker.admin_state !== 'revoked',
+  ) ?? null,
+)
+const localSidecarWorker = $derived(workers.find((worker) => worker.deployment_mode === 'managed_sidecar') ?? null)
+const showDesktopEnableCta = $derived(desktopAvailable && desktopState != null && !desktopState.enabled)
+const desktopOperationProgress = $derived(
+  desktopState && isDesktopSidecarOperationActive(desktopState.operation_progress)
+    ? desktopState.operation_progress
+    : null,
+)
+const desktopOperationPercent = $derived(desktopWorkerProgressPercent(desktopOperationProgress))
+const showDesktopInlineProgress = $derived(
+  desktopAvailable &&
+    (Boolean(desktopOperationProgress) || desktopState?.process_state === 'starting' || desktopHostAction === 'enable'),
+)
+const desktopInlineProgressLabel = $derived(
+  desktopOperationProgress
+    ? desktopOperationStageLabel(desktopOperationProgress.stage)
+    : m.workers_desktop_stage_starting(),
 )
 
+const createQuotaSwitchLabel = $derived(
+  desktopAvailable &&
+    localSidecarWorker != null &&
+    (localSidecarWorker.connection_state === 'online' || desktopState?.process_state === 'running')
+    ? m.workers_quota_warning_switch_local_action()
+    : m.workers_quota_warning_switch_action(),
+)
+
+function resolveRowStatus(worker: WorkerSummaryView) {
+  return desktopAvailable ? resolveWorkerStatusWithHost(worker, desktopState) : resolveWorkerStatus(worker)
+}
+
+function rowSearchText(worker: WorkerSummaryView): string {
+  const base = workerSearchText(worker)
+  if (!desktopAvailable || worker.deployment_mode !== 'managed_sidecar') return base
+  return `${base} ${resolveRowStatus(worker).label.toLocaleLowerCase()}`
+}
+
+const visibleWorkers = $derived(
+  normalizedQuery ? workers.filter((worker) => rowSearchText(worker).includes(normalizedQuery)) : workers,
+)
+
+// Support deep-linking from macOS mixed-use guidance (`/workers?create=remote`).
+$effect(() => {
+  if (page.url.searchParams.get('create') !== 'remote') return
+  createQuotaWarningCleared = false
+  createOpen = true
+  void goto(resolve('/workers'), { replace: true, reset: false })
+})
+
+// Live SSE subscription for Platform worker state & telemetry.
 $effect(() => {
   const subscription = subscribeWorkerEvents({
     onEvent: (event) => {
@@ -104,6 +205,29 @@ $effect(() => {
   return () => subscription.close()
 })
 
+// Live Tauri event subscription for Desktop Sidecar host process state & core download progress.
+$effect(() => {
+  if (!desktopAvailable) return
+  const cached = queryClient.getQueryData<DesktopWorkerState>(DESKTOP_WORKER_STATE_QUERY_KEY)
+  let lastProcessState: DesktopWorkerProcessState | null = cached?.process_state ?? null
+  let lastWorkerId: string | null = cached?.worker_id ?? null
+
+  const unsubscribe = subscribeDesktopWorkerState((nextState) => {
+    queryClient.setQueryData(DESKTOP_WORKER_STATE_QUERY_KEY, nextState)
+    const transitionedToSteadyState =
+      nextState.process_state !== lastProcessState &&
+      (nextState.process_state === 'running' || nextState.process_state === 'stopped')
+    const boundNewWorker = Boolean(nextState.worker_id && nextState.worker_id !== lastWorkerId)
+    lastProcessState = nextState.process_state
+    lastWorkerId = nextState.worker_id
+    if (transitionedToSteadyState || boundNewWorker) {
+      void queryClient.invalidateQueries({ queryKey: ['workers'] })
+    }
+  })
+
+  return () => unsubscribe()
+})
+
 const columnHelper = createDataTableColumnHelper<WorkerSummaryView>()
 const workerColumns = columnHelper.columns([
   columnHelper.accessor((row) => workerDisplayName(row), {
@@ -113,13 +237,16 @@ const workerColumns = columnHelper.columns([
     meta: { label: () => m.workers_column_node(), width: 'fill' },
     size: 260,
   }),
-  columnHelper.accessor((row) => workerStatusSortOrder(row), {
-    id: 'status',
-    header: () => m.common_status(),
-    cell: (context) => renderSnippet(workerStatusCell, context),
-    meta: { label: () => m.common_status(), width: 'compact' },
-    size: 140,
-  }),
+  columnHelper.accessor(
+    (row) => (desktopAvailable ? workerStatusSortOrderWithHost(row, desktopState) : workerStatusSortOrder(row)),
+    {
+      id: 'status',
+      header: () => m.common_status(),
+      cell: (context) => renderSnippet(workerStatusCell, context),
+      meta: { label: () => m.common_status(), width: 'compact' },
+      size: 160,
+    },
+  ),
   columnHelper.accessor((row) => row.gpu_summary?.total_vram_bytes ?? -1, {
     id: 'compute',
     header: () => m.workers_column_compute(),
@@ -162,9 +289,102 @@ function getWorkerRowId(row: WorkerSummaryView): string {
   return row.id
 }
 
+function openCreateDialog(): void {
+  createQuotaWarningCleared = false
+  createOpen = true
+}
+
 function handleRowClick({ event, original }: DataTableRowPointerEvent<WorkerSummaryView>): void {
   if (event.target instanceof Element && event.target.closest('a, button, [role="button"]')) return
   void goto(resolve('/workers/[id]', { id: original.id }))
+}
+
+function resolveOnlineWorkerMode(workerId: string): WorkerDeploymentMode | undefined {
+  const matched = workers.find((item) => item.id === workerId)
+  if (matched) return matched.deployment_mode
+  if (desktopAvailable && desktopState?.worker_id === workerId) return 'managed_sidecar'
+  return undefined
+}
+
+async function handleEnableLocalWorker(): Promise<void> {
+  if (!desktopAvailable || desktopHostAction || desktopOperationProgress) return
+  if (isCeEdition && onlineRemoteWorker) {
+    quotaTargetKind = 'local_sidecar'
+    quotaActivateTarget = true
+    quotaTargetWorker = localSidecarWorker
+      ? { id: localSidecarWorker.id, name: workerDisplayName(localSidecarWorker) }
+      : { id: desktopState?.worker_id ?? 'local-sidecar', name: m.workers_source_local_sidecar() }
+    quotaCurrentOnlineWorker = {
+      id: onlineRemoteWorker.id,
+      name: workerDisplayName(onlineRemoteWorker),
+      deployment_mode: onlineRemoteWorker.deployment_mode,
+    }
+    quotaMaxOnlineWorkers = 1
+    quotaSwitchedContext = 'enable_local'
+    quotaSwitchOpen = true
+    return
+  }
+
+  desktopHostAction = 'enable'
+  try {
+    const nextState = await enableDesktopWorker()
+    queryClient.setQueryData(DESKTOP_WORKER_STATE_QUERY_KEY, nextState)
+    await queryClient.invalidateQueries({ queryKey: ['workers'] })
+    toast.success(m.workers_desktop_enabled_toast())
+  } catch (error) {
+    toast.error(localizeDesktopWorkerError(error))
+  } finally {
+    desktopHostAction = null
+  }
+}
+
+async function handleDisableLocalWorker(): Promise<void> {
+  if (!desktopAvailable || desktopHostAction || desktopOperationProgress) return
+  desktopHostAction = 'disable'
+  try {
+    const nextState = await disableDesktopWorker()
+    queryClient.setQueryData(DESKTOP_WORKER_STATE_QUERY_KEY, nextState)
+    await queryClient.invalidateQueries({ queryKey: ['workers'] })
+    toast.success(m.workers_desktop_disabled_toast())
+  } catch (error) {
+    toast.error(localizeDesktopWorkerError(error))
+  } finally {
+    desktopHostAction = null
+  }
+}
+
+async function handleRestartLocalWorker(): Promise<void> {
+  if (!desktopAvailable || desktopHostAction || desktopOperationProgress) return
+  desktopHostAction = 'restart'
+  try {
+    const nextState = await restartDesktopWorker()
+    queryClient.setQueryData(DESKTOP_WORKER_STATE_QUERY_KEY, nextState)
+    await queryClient.invalidateQueries({ queryKey: ['workers'] })
+    toast.success(m.workers_desktop_restarted_toast())
+  } catch (error) {
+    toast.error(localizeDesktopWorkerError(error))
+  } finally {
+    desktopHostAction = null
+  }
+}
+
+function handleCreateQuotaSwitchRequest(warning: WorkerQuotaWarning, createdWorker: WorkerDetailView): void {
+  quotaTargetKind = 'remote'
+  quotaActivateTarget = false
+  quotaTargetWorker = { id: createdWorker.id, name: workerDisplayName(createdWorker) }
+  quotaCurrentOnlineWorker = {
+    ...warning.active_online_worker,
+    deployment_mode: resolveOnlineWorkerMode(warning.active_online_worker.id),
+  }
+  quotaMaxOnlineWorkers = warning.max_online_workers
+  quotaSwitchedContext = 'create'
+  quotaSwitchOpen = true
+}
+
+function handleQuotaSwitched(): void {
+  if (quotaSwitchedContext === 'create') {
+    createQuotaWarningCleared = true
+  }
 }
 
 async function handleDrain(worker: WorkerSummaryView): Promise<void> {
@@ -190,9 +410,15 @@ async function handleActivate(worker: WorkerSummaryView): Promise<void> {
     toast.success(m.workers_action_activated({ name: workerDisplayName(worker) }))
   } catch (error) {
     if (isWorkerQuotaExceededError(error)) {
+      quotaTargetKind = 'remote'
+      quotaActivateTarget = true
       quotaTargetWorker = { id: worker.id, name: workerDisplayName(worker) }
-      quotaCurrentOnlineWorker = error.currentOnlineWorker
+      quotaCurrentOnlineWorker = {
+        ...error.currentOnlineWorker,
+        deployment_mode: resolveOnlineWorkerMode(error.currentOnlineWorker.id),
+      }
       quotaMaxOnlineWorkers = error.maxOnlineWorkers
+      quotaSwitchedContext = 'activate'
       quotaSwitchOpen = true
     } else {
       toast.error(localizeBackendErrorMessage(error))
@@ -268,11 +494,54 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
   <Button variant="outline" onclick={() => (downloadSettingsOpen = true)}>
     <SlidersHorizontalIcon data-icon="inline-start" />{m.workers_download_settings_action()}
   </Button>
-  {#if workers.length > 0}
-    <Button onclick={() => (createOpen = true)}>
+  {#if showDesktopEnableCta}
+    <Button
+      disabled={desktopHostAction !== null || Boolean(desktopOperationProgress)}
+      onclick={() => void handleEnableLocalWorker()}>
+      {#if desktopHostAction === 'enable'}
+        <Spinner data-icon="inline-start" />
+      {:else}
+        <CpuIcon data-icon="inline-start" />
+      {/if}
+      {m.workers_desktop_enable_local()}
+    </Button>
+    <Button variant="outline" onclick={openCreateDialog}>
+      <PlusIcon data-icon="inline-start" />{m.workers_add_remote()}
+    </Button>
+  {:else if workers.length > 0}
+    <Button onclick={openCreateDialog}>
       <PlusIcon data-icon="inline-start" />{m.workers_add_remote()}
     </Button>
   {/if}
+{/snippet}
+
+{#snippet desktopInlineProgressBar()}
+  <div
+    data-slot="desktop-worker-enable-progress"
+    aria-live="polite"
+    class="flex w-full flex-col gap-2 rounded-lg border border-border bg-card px-4 py-3 text-left">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex min-w-0 flex-wrap items-center gap-2">
+        <StatusIndicator compact tone="warning" label={desktopInlineProgressLabel} />
+        {#if desktopOperationProgress?.message}
+          <span class="truncate text-xs text-muted-foreground">{desktopOperationProgress.message}</span>
+        {/if}
+      </div>
+      {#if desktopOperationProgress?.total_bytes != null && desktopOperationProgress.total_bytes > 0}
+        <span class="font-technical text-xs text-muted-foreground tabular-nums">
+          {formatBytes(desktopOperationProgress.completed_bytes)} / {formatBytes(desktopOperationProgress.total_bytes)}
+          {#if desktopOperationPercent != null}
+            ({desktopOperationPercent}%)
+          {/if}
+        </span>
+      {:else if desktopOperationProgress && desktopOperationProgress.completed_bytes > 0}
+        <span class="font-technical text-xs text-muted-foreground tabular-nums">
+          {formatBytes(desktopOperationProgress.completed_bytes)}
+        </span>
+      {/if}
+    </div>
+    <Progress value={desktopOperationPercent} max={100} aria-label={desktopInlineProgressLabel} />
+  </div>
 {/snippet}
 
 {#snippet workerComputeReadout(worker: WorkerSummaryView)}
@@ -341,6 +610,9 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
 
 {#snippet workerActions(worker: WorkerSummaryView)}
   {@const isBusy = actingWorkerId === worker.id}
+  {@const isDesktopSidecarRow = desktopAvailable && worker.deployment_mode === 'managed_sidecar'}
+  {@const desktopSidecarRunning = Boolean(desktopState?.enabled && desktopState.process_state !== 'stopped')}
+  {@const desktopSidecarBusy = desktopHostAction !== null || Boolean(desktopOperationProgress)}
   {@const canDrain = worker.admin_state === 'active' && worker.connection_state === 'online'}
   {@const canActivate = worker.admin_state === 'draining' || worker.admin_state === 'disabled'}
   {@const canDisable = worker.admin_state !== 'disabled' && worker.admin_state !== 'revoked'}
@@ -356,25 +628,45 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
         </Button>
       {/snippet}
     </DropdownMenu.Trigger>
-    <DropdownMenu.Content class="w-48" align="end">
+    <DropdownMenu.Content class="w-52" align="end">
       <DropdownMenu.Group>
         <DropdownMenu.Item onSelect={() => void goto(resolve('/workers/[id]', { id: worker.id }))}>
           {m.workers_open_details()}
         </DropdownMenu.Item>
-        {#if canDrain}
-          <DropdownMenu.Item disabled={isBusy} onSelect={() => void handleDrain(worker)}>
-            {m.workers_action_drain()}
-          </DropdownMenu.Item>
-        {/if}
-        {#if canActivate}
-          <DropdownMenu.Item disabled={isBusy} onSelect={() => void handleActivate(worker)}>
-            {m.workers_action_activate()}
-          </DropdownMenu.Item>
-        {/if}
-        {#if canDisable}
-          <DropdownMenu.Item disabled={isBusy} onSelect={() => void handleDisable(worker)}>
-            {m.workers_action_disable()}
-          </DropdownMenu.Item>
+        {#if isDesktopSidecarRow}
+          {#if !desktopSidecarRunning}
+            <DropdownMenu.Item disabled={desktopSidecarBusy} onSelect={() => void handleEnableLocalWorker()}>
+              {m.workers_desktop_enable_local()}
+            </DropdownMenu.Item>
+          {:else}
+            {#if canDrain}
+              <DropdownMenu.Item disabled={isBusy} onSelect={() => void handleDrain(worker)}>
+                {m.workers_action_drain()}
+              </DropdownMenu.Item>
+            {/if}
+            <DropdownMenu.Item disabled={desktopSidecarBusy} onSelect={() => void handleRestartLocalWorker()}>
+              {m.workers_desktop_restart_local()}
+            </DropdownMenu.Item>
+            <DropdownMenu.Item disabled={desktopSidecarBusy} onSelect={() => void handleDisableLocalWorker()}>
+              {m.workers_desktop_disable_local()}
+            </DropdownMenu.Item>
+          {/if}
+        {:else}
+          {#if canDrain}
+            <DropdownMenu.Item disabled={isBusy} onSelect={() => void handleDrain(worker)}>
+              {m.workers_action_drain()}
+            </DropdownMenu.Item>
+          {/if}
+          {#if canActivate}
+            <DropdownMenu.Item disabled={isBusy} onSelect={() => void handleActivate(worker)}>
+              {m.workers_action_activate()}
+            </DropdownMenu.Item>
+          {/if}
+          {#if canDisable}
+            <DropdownMenu.Item disabled={isBusy} onSelect={() => void handleDisable(worker)}>
+              {m.workers_action_disable()}
+            </DropdownMenu.Item>
+          {/if}
         {/if}
       </DropdownMenu.Group>
       <DropdownMenu.Separator />
@@ -407,7 +699,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
 {/snippet}
 
 {#snippet workerStatusCell(context: DataTableCellContext<WorkerSummaryView>)}
-  {@const status = resolveWorkerStatus(context.row.original)}
+  {@const status = resolveRowStatus(context.row.original)}
   <StatusIndicator compact tone={status.tone} label={status.label} />
 {/snippet}
 
@@ -471,15 +763,44 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
       <Empty.Root class="mx-auto my-auto w-full max-w-xl border-0 py-10">
         <Empty.Header>
           <Empty.Title>{m.workers_empty_title()}</Empty.Title>
-          <Empty.Description>{m.workers_empty_description()}</Empty.Description>
+          <Empty.Description>
+            {desktopAvailable ? m.workers_desktop_empty_description() : m.workers_empty_description()}
+          </Empty.Description>
         </Empty.Header>
-        <Empty.Content>
-          <Button onclick={() => (createOpen = true)}>
-            <PlusIcon data-icon="inline-start" />{m.workers_add_remote()}
-          </Button>
+        <Empty.Content class="w-full max-w-md gap-4">
+          {#if showDesktopInlineProgress}
+            {@render desktopInlineProgressBar()}
+          {/if}
+          <div class="flex flex-wrap items-center justify-center gap-2">
+            {#if showDesktopEnableCta}
+              <Button
+                disabled={desktopHostAction !== null || Boolean(desktopOperationProgress)}
+                onclick={() => void handleEnableLocalWorker()}>
+                {#if desktopHostAction === 'enable'}
+                  <Spinner data-icon="inline-start" />
+                {:else}
+                  <CpuIcon data-icon="inline-start" />
+                {/if}
+                {m.workers_desktop_enable_local()}
+              </Button>
+              <Button variant="outline" onclick={openCreateDialog}>
+                <PlusIcon data-icon="inline-start" />{m.workers_add_remote()}
+              </Button>
+            {:else}
+              <Button onclick={openCreateDialog}>
+                <PlusIcon data-icon="inline-start" />{m.workers_add_remote()}
+              </Button>
+            {/if}
+          </div>
         </Empty.Content>
       </Empty.Root>
     {:else}
+      {#if showDesktopInlineProgress}
+        <div class="mb-3">
+          {@render desktopInlineProgressBar()}
+        </div>
+      {/if}
+
       <div class="route-desktop-table min-h-0 flex-1">
         <DataTable
           workbench
@@ -490,7 +811,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
           ariaLabel={m.workers_table_aria_label()}
           globalFilterEnabled
           bind:globalFilter={query}
-          globalFilterText={workerSearchText}
+          globalFilterText={rowSearchText}
           globalFilterPlaceholder={m.workers_table_search()}
           columnToggle
           stripedRows
@@ -518,7 +839,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
         {/if}
 
         {#each visibleWorkers as worker (worker.id)}
-          {@const status = resolveWorkerStatus(worker)}
+          {@const status = resolveRowStatus(worker)}
           {@const osArch = formatWorkerOsArch(worker.os, worker.arch)}
           <div class="route-mobile-row">
             <div class="min-w-0">
@@ -563,7 +884,11 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
   </section>
 </div>
 
-<WorkerCreateDialog bind:open={createOpen} />
+<WorkerCreateDialog
+  bind:open={createOpen}
+  quotaSwitchActionLabel={createQuotaSwitchLabel}
+  quotaWarningCleared={createQuotaWarningCleared}
+  onRequestQuotaSwitch={handleCreateQuotaSwitchRequest} />
 
 <WorkerDownloadSettingsSheet bind:open={downloadSettingsOpen} />
 
@@ -571,7 +896,10 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
   bind:open={quotaSwitchOpen}
   targetWorker={quotaTargetWorker}
   currentOnlineWorker={quotaCurrentOnlineWorker}
-  maxOnlineWorkers={quotaMaxOnlineWorkers} />
+  targetKind={quotaTargetKind}
+  activateTarget={quotaActivateTarget}
+  maxOnlineWorkers={quotaMaxOnlineWorkers}
+  onSwitched={handleQuotaSwitched} />
 
 <AlertDialog.Root
   open={deleteConfirmOpen}

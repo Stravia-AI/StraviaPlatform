@@ -20,9 +20,12 @@ import { Input } from '#lib/components/ui/input/index.js'
 interface Props {
   token: IssuedEnrollmentTokenView
   quotaWarning?: WorkerQuotaWarning | null
+  /** Optional action to open the CE quota switch dialog directly from a pre-registration warning. */
+  quotaSwitchActionLabel?: string
+  onRequestQuotaSwitch?: (warning: WorkerQuotaWarning) => void
 }
 
-let { token, quotaWarning = null }: Props = $props()
+let { token, quotaWarning = null, quotaSwitchActionLabel, onRequestQuotaSwitch }: Props = $props()
 
 let platformUrl = $state(defaultPlatformOrigin())
 let copiedCommand = $state(false)
@@ -66,14 +69,21 @@ async function copyCommand(trigger: HTMLElement): Promise<void> {
   </Alert.Root>
 
   {#if quotaWarning}
-    <Alert.Root>
-      <TriangleAlertIcon class="size-4 text-warning" />
+    <Alert.Root variant="warning" data-slot="worker-enrollment-quota-warning">
+      <TriangleAlertIcon class="size-4" />
       <Alert.Title>{m.workers_quota_warning_title()}</Alert.Title>
-      <Alert.Description>
-        {m.workers_quota_warning_description({
-          activeWorker: quotaWarning.active_online_worker.name,
-          max: quotaWarning.max_online_workers,
-        })}
+      <Alert.Description class="flex flex-col items-start gap-2">
+        <span>
+          {m.workers_quota_warning_description({
+            activeWorker: quotaWarning.active_online_worker.name,
+            max: quotaWarning.max_online_workers,
+          })}
+        </span>
+        {#if onRequestQuotaSwitch}
+          <Button type="button" variant="outline" size="sm" onclick={() => onRequestQuotaSwitch(quotaWarning)}>
+            {quotaSwitchActionLabel ?? m.workers_quota_warning_switch_action()}
+          </Button>
+        {/if}
       </Alert.Description>
     </Alert.Root>
   {/if}

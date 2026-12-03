@@ -7,7 +7,7 @@ import { toast } from 'svelte-sonner'
 
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import type { CreateWorkerResponse } from '#lib/types/worker.js'
+import type { CreateWorkerResponse, WorkerDetailView, WorkerQuotaWarning } from '#lib/types/worker.js'
 import WorkerEnrollmentCommand from './worker-enrollment-command.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Dialog from '#lib/components/ui/dialog/index.js'
@@ -19,9 +19,21 @@ import { Textarea } from '#lib/components/ui/textarea/index.js'
 interface Props {
   open?: boolean
   onCreated?: (response: CreateWorkerResponse) => void
+  /** Optional label override for the quota switch button (e.g. when the active online node is the local Sidecar). */
+  quotaSwitchActionLabel?: string
+  /** Whether the quota warning on the current created worker has been resolved via quota switch. */
+  quotaWarningCleared?: boolean
+  /** Callback invoked when the user requests to disable/drain the currently online node from the quota warning. */
+  onRequestQuotaSwitch?: (warning: WorkerQuotaWarning, createdWorker: WorkerDetailView) => void
 }
 
-let { open = $bindable(false), onCreated }: Props = $props()
+let {
+  open = $bindable(false),
+  onCreated,
+  quotaSwitchActionLabel,
+  quotaWarningCleared = false,
+  onRequestQuotaSwitch,
+}: Props = $props()
 
 const queryClient = useQueryClient()
 let name = $state('')
@@ -94,8 +106,15 @@ async function handleSubmit(event: SubmitEvent): Promise<void> {
     </Dialog.Header>
 
     {#if created}
+      {@const createdWorker = created.worker}
       <div class="min-w-0 py-1">
-        <WorkerEnrollmentCommand token={created.enrollment_token} quotaWarning={created.quota_warning} />
+        <WorkerEnrollmentCommand
+          token={created.enrollment_token}
+          quotaWarning={quotaWarningCleared ? null : created.quota_warning}
+          {quotaSwitchActionLabel}
+          onRequestQuotaSwitch={onRequestQuotaSwitch
+            ? (warning: WorkerQuotaWarning) => onRequestQuotaSwitch(warning, createdWorker)
+            : undefined} />
       </div>
       <Dialog.Footer class="flex-row! flex-wrap justify-end gap-2">
         <Button
