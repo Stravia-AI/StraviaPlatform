@@ -145,7 +145,7 @@ const showDesktopInlineProgress = $derived(
 )
 const desktopInlineProgressLabel = $derived(
   desktopOperationProgress
-    ? desktopOperationStageLabel(desktopOperationProgress.stage)
+    ? desktopOperationStageLabel(desktopOperationProgress.stage, undefined, desktopOperationProgress.kind)
     : m.workers_desktop_stage_starting(),
 )
 
@@ -521,12 +521,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
     aria-live="polite"
     class="flex w-full flex-col gap-2 rounded-lg border border-border bg-card px-4 py-3 text-left">
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="flex min-w-0 flex-wrap items-center gap-2">
-        <StatusIndicator compact tone="warning" label={desktopInlineProgressLabel} />
-        {#if desktopOperationProgress?.message}
-          <span class="truncate text-xs text-muted-foreground">{desktopOperationProgress.message}</span>
-        {/if}
-      </div>
+      <StatusIndicator compact tone="warning" label={desktopInlineProgressLabel} />
       {#if desktopOperationProgress?.total_bytes != null && desktopOperationProgress.total_bytes > 0}
         <span class="font-technical text-xs text-muted-foreground tabular-nums">
           {formatBytes(desktopOperationProgress.completed_bytes)} / {formatBytes(desktopOperationProgress.total_bytes)}

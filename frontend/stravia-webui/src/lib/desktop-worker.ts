@@ -176,9 +176,7 @@ export function openDesktopWorkerLogs(): Promise<void> {
 }
 
 export function migrateDesktopWorkerRuntimeRoot(targetPath: string): Promise<DesktopWorkerState> {
-  return invokeDesktopWorker<DesktopWorkerState>('migrate_desktop_worker_runtime_root', {
-    target_path: targetPath,
-  })
+  return invokeDesktopWorker<DesktopWorkerState>('migrate_desktop_worker_runtime_root', { target_path: targetPath })
 }
 
 export function purgeDesktopWorkerStorage(

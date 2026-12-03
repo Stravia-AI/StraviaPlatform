@@ -173,6 +173,10 @@ export function desktopOperationStageLabel(
       return m.workers_desktop_stage_extracting({}, options)
     case 'activating':
       return m.workers_desktop_stage_activating({}, options)
+    case 'draining':
+      return m.workers_desktop_stage_draining({}, options)
+    case 'verifying_health':
+      return m.workers_desktop_stage_verifying_health({}, options)
     case 'copying':
     case 'renamed':
       return m.workers_desktop_stage_copying({}, options)

@@ -27,7 +27,7 @@ const BACKGROUND_ARG: &str = "--background";
 const DEVELOPMENT_RUNTIME_DIR: &str = ".stravia-dev";
 const E2E_RUNTIME_DIR: &str = ".stravia-desktop-e2e";
 const MIN_FIXED_PORT: u16 = 1024;
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const REBIND_ATTEMPTS: u32 = 40;
 const REBIND_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -177,7 +177,6 @@ impl TauriDesktopPreferenceStore {
         Ok(())
     }
 
-    #[allow(dead_code)] // Used by save_worker_runtime_root(None).
     fn delete_and_save(&self, key: &str) -> Result<(), String> {
         let previous = self.store.get(key);
         self.store.delete(key);
@@ -1125,14 +1124,14 @@ impl DesktopGatewayRuntime {
             inner.state = fixed_state(current_port, port, inner.state.external_access);
             (old_server, inner.state.clone())
         };
-        if let Some(old_server) = old_server {
-            self.drain_server(old_server);
-        }
         let publisher = self.switch_publisher.read().clone();
         if let Some(publisher) = publisher
             && let Err(error) = publisher.publish(current_port)
         {
             tracing::warn!(%error, "failed to publish desktop port switch");
+        }
+        if let Some(old_server) = old_server {
+            self.drain_server(old_server);
         }
         state
     }

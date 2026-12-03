@@ -309,7 +309,10 @@ impl WorkerLayout {
     ) -> Result<PathBuf, DesktopWorkerError> {
         validate_single_segment(component_name, "component_name")?;
         validate_single_segment(version_dir_name, "version_dir_name")?;
-        Ok(self.components_dir().join(component_name).join(version_dir_name))
+        Ok(self
+            .components_dir()
+            .join(component_name)
+            .join(version_dir_name))
     }
 
     pub(crate) fn active_pointer_path(&self) -> PathBuf {
@@ -345,16 +348,19 @@ impl WorkerLayout {
         Ok(self.worker_bin_dir().join(version))
     }
 
-    pub(crate) fn read_active_pointer(&self) -> Result<Option<ActiveBinaryPointer>, DesktopWorkerError> {
+    pub(crate) fn read_active_pointer(
+        &self,
+    ) -> Result<Option<ActiveBinaryPointer>, DesktopWorkerError> {
         let path = self.active_pointer_path();
         match fs::read(&path) {
             Ok(bytes) => {
-                let pointer: ActiveBinaryPointer = serde_json::from_slice(&bytes).map_err(|err| {
-                    DesktopWorkerError::invalid_active_pointer(format!(
-                        "Failed to parse {}: {err}",
-                        path.display()
-                    ))
-                })?;
+                let pointer: ActiveBinaryPointer =
+                    serde_json::from_slice(&bytes).map_err(|err| {
+                        DesktopWorkerError::invalid_active_pointer(format!(
+                            "Failed to parse {}: {err}",
+                            path.display()
+                        ))
+                    })?;
                 validate_active_pointer(&pointer)?;
                 Ok(Some(pointer))
             }
@@ -366,7 +372,9 @@ impl WorkerLayout {
         }
     }
 
-    pub(crate) fn read_active_binary(&self) -> Result<Option<ResolvedActiveBinary>, DesktopWorkerError> {
+    pub(crate) fn read_active_binary(
+        &self,
+    ) -> Result<Option<ResolvedActiveBinary>, DesktopWorkerError> {
         let Some(pointer) = self.read_active_pointer()? else {
             return Ok(None);
         };
@@ -419,7 +427,10 @@ pub(crate) fn validate_single_segment(value: &str, field: &str) -> Result<(), De
     }
 }
 
-pub(crate) fn validate_relative_subpath(value: &str, field: &str) -> Result<(), DesktopWorkerError> {
+pub(crate) fn validate_relative_subpath(
+    value: &str,
+    field: &str,
+) -> Result<(), DesktopWorkerError> {
     if value.trim().is_empty() {
         return Err(DesktopWorkerError::invalid_active_pointer(format!(
             "active.json field `{field}` must not be empty"
@@ -490,7 +501,12 @@ mod tests {
         let state_dir = dir.path().join("worker-state");
         let layout = WorkerLayout::new(runtime_root.clone(), state_dir);
 
-        assert!(layout.read_active_binary().expect("no error when absent").is_none());
+        assert!(
+            layout
+                .read_active_binary()
+                .expect("no error when absent")
+                .is_none()
+        );
 
         let version_dir = layout.version_dir("0.1.0").expect("valid version");
         fs::create_dir_all(&version_dir).expect("create version dir");
@@ -503,7 +519,9 @@ mod tests {
             sha256: Some("abc123".to_string()),
             updated_at_ms: 1_700_000_000_000,
         };
-        layout.write_active_pointer(&pointer).expect("write active.json");
+        layout
+            .write_active_pointer(&pointer)
+            .expect("write active.json");
 
         let resolved = layout
             .read_active_binary()
@@ -515,7 +533,9 @@ mod tests {
 
         // Removing the binary causes structured WORKER_CORE_MISSING error.
         fs::remove_file(&binary_path).expect("remove binary");
-        let err = layout.read_active_binary().expect_err("missing binary should error");
+        let err = layout
+            .read_active_binary()
+            .expect_err("missing binary should error");
         assert_eq!(err.code, "WORKER_CORE_MISSING");
     }
 

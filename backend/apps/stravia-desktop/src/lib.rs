@@ -89,8 +89,9 @@ struct TauriPortSwitchPublisher {
 
 impl PortSwitchPublisher for TauriPortSwitchPublisher {
     fn publish(&self, port: u16) -> Result<(), String> {
-        if let Some(supervisor) =
-            self.app.try_state::<Arc<worker_sidecar::supervisor::DesktopWorkerSupervisor>>()
+        if let Some(supervisor) = self
+            .app
+            .try_state::<Arc<worker_sidecar::supervisor::DesktopWorkerSupervisor>>()
         {
             supervisor.notify_port_switched(port);
         }
@@ -1301,6 +1302,7 @@ mod tests {
                     .expect("lock")
                     .push("sidecar_server_going_away".to_string());
             }
+            async fn disconnect_managed_sidecar(&self, _: &str, _: &str) {}
             fn subscribe_worker_events(
                 &self,
             ) -> tokio::sync::broadcast::Receiver<stravia_core::worker::WorkerEvent> {

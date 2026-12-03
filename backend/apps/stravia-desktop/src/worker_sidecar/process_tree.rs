@@ -99,7 +99,6 @@ impl Drop for Win32JobHandle {
 pub(crate) struct ManagedProcessTree {
     child: Child,
     stdin: Option<ChildStdin>,
-    pid: Option<u32>,
     #[cfg(unix)]
     pgid: Option<i32>,
     #[cfg(windows)]
@@ -139,38 +138,31 @@ impl ManagedProcessTree {
         let job = Win32JobHandle::create_kill_on_close()?;
 
         let mut child = cmd.spawn()?;
-        let pid = child.id();
         let stdin = child.stdin.take();
 
         #[cfg(windows)]
         {
             if let Err(err) = job.assign_child(&child) {
-                let _ = child.start_kill();
+                if let Err(kill_err) = child.start_kill() {
+                    tracing::warn!(
+                        error = %kill_err,
+                        "failed to kill child process after Win32 Job assignment error"
+                    );
+                }
                 return Err(err);
             }
             return Ok(Self {
                 child,
                 stdin,
-                pid,
                 job: Some(job),
             });
         }
 
         #[cfg(unix)]
         {
-            let pgid = pid.and_then(|value| i32::try_from(value).ok());
-            Ok(Self {
-                child,
-                stdin,
-                pid,
-                pgid,
-            })
+            let pgid = child.id().and_then(|value| i32::try_from(value).ok());
+            Ok(Self { child, stdin, pgid })
         }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn pid(&self) -> Option<u32> {
-        self.pid
     }
 
     pub(crate) async fn write_stdin_line(&mut self, line: &str) -> io::Result<()> {
@@ -209,19 +201,29 @@ impl ManagedProcessTree {
                     }
                 }
             }
-            let _ = self.child.kill().await;
-            let _ = self.child.wait().await;
+            if let Err(error) = self.child.kill().await {
+                tracing::debug!(%error, "child.kill() returned error during force_kill_tree");
+            }
+            if let Err(error) = self.child.wait().await {
+                tracing::debug!(%error, "child.wait() returned error during force_kill_tree");
+            }
             Ok(())
         }
 
         #[cfg(windows)]
         {
             if let Some(job) = self.job.take() {
-                let _ = job.terminate();
+                if let Err(error) = job.terminate() {
+                    tracing::warn!(%error, "Win32 TerminateJobObject failed during force_kill_tree");
+                }
                 drop(job);
             }
-            let _ = self.child.kill().await;
-            let _ = self.child.wait().await;
+            if let Err(error) = self.child.kill().await {
+                tracing::debug!(%error, "child.kill() returned error during force_kill_tree");
+            }
+            if let Err(error) = self.child.wait().await {
+                tracing::debug!(%error, "child.wait() returned error during force_kill_tree");
+            }
             Ok(())
         }
     }
@@ -245,8 +247,12 @@ impl Drop for ManagedProcessTree {
         #[cfg(unix)]
         if let Some(pgid) = self.pgid.take() {
             // Best-effort cleanup if dropped before wait() or force_kill_tree().
-            unsafe {
-                let _ = libc::kill(-pgid, libc::SIGKILL);
+            let rc = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    tracing::debug!(pgid, %err, "kill(-pgid, SIGKILL) in Drop returned error");
+                }
             }
         }
         // On Windows, dropping `self.job` closes the Job Object handle which triggers
@@ -265,10 +271,7 @@ mod tests {
         if rc == 0 {
             return true;
         }
-        matches!(
-            io::Error::last_os_error().raw_os_error(),
-            Some(libc::EPERM)
-        )
+        matches!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM))
     }
 
     #[tokio::test]

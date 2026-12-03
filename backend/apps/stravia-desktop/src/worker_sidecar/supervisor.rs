@@ -20,10 +20,11 @@ use stravia_core::{
     error::ResourceBlocker,
     outbound_proxy::{ResolvedOutboundProxy, update_proxy_mode},
     worker::{
-        CreateManagedSidecarWorker, WorkerEvent, WorkerListFilter, WorkerRuntimeConnectionState,
+        CreateManagedSidecarWorker, UpdateWorker, WorkerEvent, WorkerListFilter,
+        WorkerRuntimeConnectionState,
     },
 };
-use stravia_worker_contract::{DeploymentMode, RedactedSecret};
+use stravia_worker_contract::{DeploymentMode, RedactedSecret, WorkerAdminState};
 use tauri::Emitter;
 use tokio::{
     process::Command,
@@ -35,9 +36,9 @@ use crate::desktop_gateway_runtime::{DesktopGatewayRuntime, DesktopPreferenceSto
 use super::{
     DEFAULT_BACKOFF_SCHEDULE, DEFAULT_MAX_CONSECUTIVE_CRASHES, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
     DESKTOP_WORKER_STATE_CHANGED_EVENT, DesktopWorkerError, DesktopWorkerOperationProgress,
-    DesktopWorkerProcessState, DesktopWorkerState,
-    SIDECAR_EXIT_CONFIG_OR_PERMISSION, SIDECAR_EXIT_CREDENTIAL_REVOKED, SIDECAR_EXIT_OK,
-    SIDECAR_EXIT_PROTOCOL_INCOMPATIBLE, SIDECAR_EXIT_RECOVERABLE, WorkerCoreProvider, WorkerLayout,
+    DesktopWorkerProcessState, DesktopWorkerState, SIDECAR_EXIT_CONFIG_OR_PERMISSION,
+    SIDECAR_EXIT_CREDENTIAL_REVOKED, SIDECAR_EXIT_OK, SIDECAR_EXIT_PROTOCOL_INCOMPATIBLE,
+    SIDECAR_EXIT_RECOVERABLE, WorkerCoreProvider, WorkerLayout,
     distribution::{
         CoreUpdateDrainMode, DesktopWorkerCoreInstallResult, DesktopWorkerCoreUpdateCheck,
         LazyDownloadCoreProvider, OfflinePackageImportRequest, OfflinePackageImportResult,
@@ -61,6 +62,7 @@ pub(crate) trait SidecarHostBridge: Send + Sync {
     fn current_platform_port(&self) -> u16;
     async fn notify_worker_draining(&self, worker_id: &str, reason: &str);
     async fn notify_server_going_away(&self, worker_id: &str, reason: &str);
+    async fn disconnect_managed_sidecar(&self, worker_id: &str, reason: &str);
     fn subscribe_worker_events(&self) -> broadcast::Receiver<WorkerEvent>;
     async fn active_task_count(&self, worker_id: &str) -> usize;
     async fn current_update_channel(&self) -> UpdateChannel;
@@ -90,6 +92,19 @@ impl SidecarHostBridge for GatewaySidecarHostBridge {
             .workers()
             .get_or_create_managed_sidecar(CreateManagedSidecarWorker::default())
             .await?;
+        if record.admin_state == WorkerAdminState::Disabled {
+            self.gateway
+                .storage
+                .workers()
+                .update_worker(
+                    &record.id,
+                    UpdateWorker {
+                        admin_state: Some(WorkerAdminState::Active),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
         Ok(record.id)
     }
 
@@ -98,10 +113,7 @@ impl SidecarHostBridge for GatewaySidecarHostBridge {
     }
 
     fn clear_bootstrap_token(&self, worker_id: &str) {
-        let _ = self
-            .gateway
-            .sidecar_bootstrap()
-            .clear_for_worker(worker_id);
+        let _ = self.gateway.sidecar_bootstrap().clear_for_worker(worker_id);
     }
 
     fn current_platform_port(&self) -> u16 {
@@ -109,11 +121,14 @@ impl SidecarHostBridge for GatewaySidecarHostBridge {
     }
 
     async fn notify_worker_draining(&self, worker_id: &str, reason: &str) {
-        let _ = self
+        if let Err(error) = self
             .gateway
             .worker_connection_registry()
             .send_drain_notice(worker_id, true, Some(reason.to_string()))
-            .await;
+            .await
+        {
+            tracing::debug!(%worker_id, %error, "failed to send worker drain notice");
+        }
     }
 
     async fn notify_server_going_away(&self, worker_id: &str, reason: &str) {
@@ -121,9 +136,42 @@ impl SidecarHostBridge for GatewaySidecarHostBridge {
         registry
             .broadcast_server_going_away(0, Some(reason.to_string()))
             .await;
-        let _ = registry
+        if let Err(error) = registry
             .send_drain_notice(worker_id, true, Some(reason.to_string()))
-            .await;
+            .await
+        {
+            tracing::debug!(%worker_id, %error, "failed to send worker drain notice during server going away");
+        }
+    }
+
+    async fn disconnect_managed_sidecar(&self, worker_id: &str, reason: &str) {
+        if let Err(error) = self
+            .gateway
+            .storage
+            .workers()
+            .update_worker(
+                worker_id,
+                UpdateWorker {
+                    admin_state: Some(WorkerAdminState::Disabled),
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            tracing::warn!(%worker_id, %error, "failed to mark managed sidecar worker disabled");
+        }
+        if let Err(error) = self
+            .gateway
+            .worker_connection_registry()
+            .disconnect_worker(worker_id, Some(reason.to_string()))
+            .await
+        {
+            tracing::warn!(
+                %worker_id,
+                %error,
+                "failed to disconnect managed sidecar worker from registry"
+            );
+        }
     }
 
     fn subscribe_worker_events(&self) -> broadcast::Receiver<WorkerEvent> {
@@ -220,6 +268,8 @@ impl StateEventSink for TauriWorkerEventSink {
     }
 }
 
+pub(crate) const DEFAULT_HEALTHY_STABILITY_WINDOW: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Debug)]
 pub(crate) struct SupervisorConfig {
     pub default_runtime_root: PathBuf,
@@ -227,6 +277,7 @@ pub(crate) struct SupervisorConfig {
     pub backoff_schedule: Vec<Duration>,
     pub max_consecutive_crashes: u32,
     pub shutdown_drain_timeout: Duration,
+    pub healthy_stability_window: Duration,
     pub distribution: WorkerDistributionConfig,
 }
 
@@ -238,6 +289,7 @@ impl SupervisorConfig {
             backoff_schedule: DEFAULT_BACKOFF_SCHEDULE.to_vec(),
             max_consecutive_crashes: DEFAULT_MAX_CONSECUTIVE_CRASHES,
             shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
+            healthy_stability_window: DEFAULT_HEALTHY_STABILITY_WINDOW,
             distribution: WorkerDistributionConfig::from_env(),
         }
     }
@@ -461,6 +513,7 @@ impl DesktopWorkerSupervisor {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let initial_port = host_bridge.current_platform_port();
 
+        let worker_events_rx = Some(host_bridge.subscribe_worker_events());
         let actor = SupervisorActor {
             config: config.clone(),
             preferences: Arc::clone(&preferences),
@@ -473,6 +526,8 @@ impl DesktopWorkerSupervisor {
             active_worker_id: None,
             current_port: initial_port,
             pending_backoff: None,
+            pending_stability_reset: None,
+            worker_events_rx,
         };
         tokio::spawn(actor.run());
 
@@ -568,6 +623,9 @@ impl DesktopWorkerSupervisor {
         &self,
         drain_mode: CoreUpdateDrainMode,
     ) -> Result<DesktopWorkerCoreInstallResult, DesktopWorkerError> {
+        let _guard = StorageOpGuard::try_acquire(&self.storage_op_in_progress)
+            .ok_or_else(DesktopWorkerError::migration_in_progress)?;
+
         let layout = self.layout();
         let channel = self.host_bridge.current_update_channel().await;
         let proxy = self
@@ -588,6 +646,9 @@ impl DesktopWorkerSupervisor {
         &self,
         request: OfflinePackageImportRequest,
     ) -> Result<OfflinePackageImportResult, DesktopWorkerError> {
+        let _guard = StorageOpGuard::try_acquire(&self.storage_op_in_progress)
+            .ok_or_else(DesktopWorkerError::migration_in_progress)?;
+
         let layout = self.layout();
         let progress = ProgressEmitter::new(Arc::clone(&self.state), Arc::clone(&self.event_sink));
 
@@ -726,11 +787,16 @@ impl DesktopWorkerSupervisor {
             Ok(outcome) => outcome,
             Err(err) => {
                 let rollback_validated = validated.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                if let Err(join_err) = tokio::task::spawn_blocking(move || {
                     rollback_migration_target(&rollback_validated);
                 })
-                .await;
-                let _ = self.finish_migration(suspend.was_enabled).await;
+                .await
+                {
+                    tracing::warn!(error = %join_err, "migration target rollback task failed");
+                }
+                if let Err(finish_err) = self.finish_migration(suspend.was_enabled).await {
+                    tracing::warn!(error = %finish_err, "failed to resume supervisor after migration error");
+                }
                 return Err(err);
             }
         };
@@ -742,32 +808,54 @@ impl DesktopWorkerSupervisor {
         {
             let rollback_source = source.clone();
             let rollback_validated = validated.clone();
-            let _ = tokio::task::spawn_blocking(move || match outcome {
+            if let Err(join_err) = tokio::task::spawn_blocking(move || match outcome {
                 TransferOutcome::Renamed => {
-                    let _ = std::fs::rename(&rollback_validated.target_path, &rollback_source);
-                    if rollback_validated.target_existed_empty {
-                        let _ = std::fs::create_dir_all(&rollback_validated.target_path);
+                    if let Err(rename_err) =
+                        std::fs::rename(&rollback_validated.target_path, &rollback_source)
+                    {
+                        tracing::warn!(
+                            target = %rollback_validated.target_path.display(),
+                            source = %rollback_source.display(),
+                            error = %rename_err,
+                            "failed to rename runtime root back after preference save error"
+                        );
+                    }
+                    if rollback_validated.target_existed_empty
+                        && let Err(create_err) =
+                            std::fs::create_dir_all(&rollback_validated.target_path)
+                    {
+                        tracing::warn!(
+                            target = %rollback_validated.target_path.display(),
+                            error = %create_err,
+                            "failed to recreate empty target directory after preference rollback"
+                        );
                     }
                 }
                 TransferOutcome::CopiedAndVerified | TransferOutcome::EmptySourceCreated => {
                     rollback_migration_target(&rollback_validated);
                 }
             })
-            .await;
-            let _ = self.finish_migration(suspend.was_enabled).await;
+            .await
+            {
+                tracing::warn!(error = %join_err, "preference rollback task failed");
+            }
+            if let Err(finish_err) = self.finish_migration(suspend.was_enabled).await {
+                tracing::warn!(error = %finish_err, "failed to resume supervisor after preference rollback");
+            }
             return Err(DesktopWorkerError::preference_save_failed(pref_err));
         }
 
         if outcome == TransferOutcome::CopiedAndVerified {
             let source_to_remove = source.clone();
-            let remove_result = tokio::task::spawn_blocking(move || {
-                remove_migration_source(&source_to_remove)
-            })
-            .await
-            .map_err(|err| DesktopWorkerError::migration_failed(err.to_string()))
-            .and_then(|res| res);
+            let remove_result =
+                tokio::task::spawn_blocking(move || remove_migration_source(&source_to_remove))
+                    .await
+                    .map_err(|err| DesktopWorkerError::migration_failed(err.to_string()))
+                    .and_then(|res| res);
             if let Err(err) = remove_result {
-                let _ = self.finish_migration(suspend.was_enabled).await;
+                if let Err(finish_err) = self.finish_migration(suspend.was_enabled).await {
+                    tracing::warn!(error = %finish_err, "failed to resume supervisor after source cleanup error");
+                }
                 return Err(err);
             }
         }
@@ -877,6 +965,8 @@ struct SupervisorActor {
     active_worker_id: Option<String>,
     current_port: u16,
     pending_backoff: Option<Pin<Box<tokio::time::Sleep>>>,
+    pending_stability_reset: Option<Pin<Box<tokio::time::Sleep>>>,
+    worker_events_rx: Option<broadcast::Receiver<WorkerEvent>>,
 }
 
 impl SupervisorActor {
@@ -899,6 +989,7 @@ impl SupervisorActor {
                     }
                 }, if self.active_child.is_some() => {
                     self.active_child = None;
+                    self.pending_stability_reset = None;
                     self.handle_child_exit(status).await;
                 }
                 () = async {
@@ -910,7 +1001,48 @@ impl SupervisorActor {
                     self.pending_backoff = None;
                     self.handle_backoff_elapsed().await;
                 }
+                () = async {
+                    match self.pending_stability_reset.as_mut() {
+                        Some(timer) => timer.await,
+                        None => std::future::pending().await,
+                    }
+                }, if self.pending_stability_reset.is_some() && self.active_child.is_some() => {
+                    self.pending_stability_reset = None;
+                    self.reset_crash_counter_on_healthy();
+                }
+                evt = async {
+                    match self.worker_events_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if self.worker_events_rx.is_some() => {
+                    match evt {
+                        Ok(WorkerEvent::WorkerState {
+                            worker_id,
+                            connection_state: WorkerRuntimeConnectionState::Online,
+                            ..
+                        }) if self.active_child.is_some()
+                            && self.active_worker_id.as_deref() == Some(worker_id.as_str()) =>
+                        {
+                            self.pending_stability_reset = None;
+                            self.reset_crash_counter_on_healthy();
+                        }
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => {
+                            self.worker_events_rx = None;
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    fn reset_crash_counter_on_healthy(&self) {
+        if self.state.read().consecutive_crash_count > 0 {
+            self.update_state(|state| {
+                state.consecutive_crash_count = 0;
+                state.last_exit_error = None;
+            });
         }
     }
 
@@ -992,7 +1124,8 @@ impl SupervisorActor {
             SupervisorCommand::PauseForMigration { reply } => {
                 self.pending_backoff = None;
                 let was_enabled = self.state.read().enabled;
-                self.stop_active_child(false, "runtime_root_migration").await;
+                self.stop_active_child(false, "runtime_root_migration")
+                    .await;
                 self.clear_active_bootstrap_token();
                 self.update_state(|state| {
                     state.process_state = DesktopWorkerProcessState::Stopped;
@@ -1106,7 +1239,17 @@ impl SupervisorActor {
             .save_worker_enabled(false)
             .map_err(DesktopWorkerError::preference_save_failed)?;
 
+        let worker_id = self
+            .active_worker_id
+            .clone()
+            .or_else(|| self.state.read().worker_id.clone());
+
         self.stop_active_child(false, "disabled_by_user").await;
+        if let Some(worker_id) = worker_id.as_deref() {
+            self.host_bridge
+                .disconnect_managed_sidecar(worker_id, "disabled_by_user")
+                .await;
+        }
         self.clear_active_bootstrap_token();
 
         Ok(self.update_state(|state| {
@@ -1158,12 +1301,14 @@ impl SupervisorActor {
         }
 
         // Atomically replace <runtime-root>/worker-bin/active.json.
-        layout
-            .write_active_pointer(&staged.pointer)
-            .map_err(|err| DesktopWorkerError::download_failed(err.to_string()))?;
+        if let Err(err) = layout.write_active_pointer(&staged.pointer) {
+            staged.restore_backup();
+            return Err(DesktopWorkerError::download_failed(err.to_string()));
+        }
 
         // If sidecar was neither running nor enabled, just update installed version & GC old dir.
         if !was_running && !was_enabled {
+            staged.cleanup_backup();
             let old_version_cleaned =
                 cleanup_old_core_version_dir(&layout, previous_version.as_deref(), &new_version);
             let snapshot = self.update_state(|state| {
@@ -1183,6 +1328,7 @@ impl SupervisorActor {
         // Start new version and verify HelloAck liveness via WorkerConnectionRegistry events.
         match self.start_and_verify_hello_ack(&new_version).await {
             Ok(()) => {
+                staged.cleanup_backup();
                 let old_version_cleaned = cleanup_old_core_version_dir(
                     &layout,
                     previous_version.as_deref(),
@@ -1208,6 +1354,9 @@ impl SupervisorActor {
                 self.force_stop_active_child().await;
                 self.clear_active_bootstrap_token();
 
+                // Restore any same-version directory that was moved aside before promotion.
+                staged.restore_backup();
+
                 let Some(prev) = previous_pointer else {
                     self.update_state(|state| {
                         state.process_state = DesktopWorkerProcessState::Stopped;
@@ -1222,11 +1371,18 @@ impl SupervisorActor {
                     .write_active_pointer(&prev)
                     .map_err(|err| DesktopWorkerError::core_health_check_failed(err.to_string()))?;
 
-                // Clean up the failed new version directory if distinct from the previous version.
+                // Clean up the failed new version directory if distinct from the previous version
+                // (and not restored from a pre-existing backup).
                 if prev.version != new_version
+                    && staged.replaced_backup_dir.is_none()
                     && let Ok(bad_dir) = layout.version_dir(&new_version)
+                    && let Err(error) = fs::remove_dir_all(&bad_dir)
                 {
-                    let _ = fs::remove_dir_all(bad_dir);
+                    tracing::warn!(
+                        path = %bad_dir.display(),
+                        %error,
+                        "failed to remove failed core version directory during rollback"
+                    );
                 }
 
                 // Restart the previous working version.
@@ -1315,9 +1471,12 @@ impl SupervisorActor {
     }
 
     async fn force_stop_active_child(&mut self) {
+        self.pending_stability_reset = None;
         if let Some(mut child) = self.active_child.take() {
             child.close_stdin();
-            let _ = child.force_kill_tree().await;
+            if let Err(error) = child.force_kill_tree().await {
+                tracing::warn!(%error, "failed to force-kill sidecar process tree");
+            }
         }
     }
 
@@ -1520,7 +1679,12 @@ impl SupervisorActor {
 
         if let Err(err) = tree.write_stdin_line(&frame_line).await {
             if err.kind() != io::ErrorKind::BrokenPipe {
-                let _ = tree.force_kill_tree().await;
+                if let Err(kill_err) = tree.force_kill_tree().await {
+                    tracing::warn!(
+                        error = %kill_err,
+                        "failed to force-kill sidecar after bootstrap stdin failure"
+                    );
+                }
                 self.host_bridge.clear_bootstrap_token(&worker_id);
                 let message = format!("Failed to write sidecar stdin bootstrap frame: {err}");
                 self.update_state(|state| {
@@ -1537,6 +1701,13 @@ impl SupervisorActor {
 
         self.active_worker_id = Some(worker_id);
         self.active_child = Some(tree);
+        if self.state.read().consecutive_crash_count > 0 {
+            self.pending_stability_reset = Some(Box::pin(tokio::time::sleep(
+                self.config.healthy_stability_window,
+            )));
+        } else {
+            self.pending_stability_reset = None;
+        }
 
         Ok(self.update_state(|state| {
             state.process_state = DesktopWorkerProcessState::Running;
@@ -1544,6 +1715,7 @@ impl SupervisorActor {
     }
 
     async fn stop_active_child(&mut self, server_going_away: bool, reason: &str) {
+        self.pending_stability_reset = None;
         let Some(mut child) = self.active_child.take() else {
             return;
         };
@@ -1568,8 +1740,10 @@ impl SupervisorActor {
             op: "shutdown",
             reason,
         };
-        if let Ok(line) = serde_json::to_string(&shutdown_frame) {
-            let _ = child.write_stdin_line(&line).await;
+        if let Ok(line) = serde_json::to_string(&shutdown_frame)
+            && let Err(error) = child.write_stdin_line(&line).await
+        {
+            tracing::debug!(%error, "failed to write shutdown frame to sidecar stdin");
         }
         child.close_stdin();
 
@@ -1578,14 +1752,18 @@ impl SupervisorActor {
             Ok(Ok(_status)) => {}
             Ok(Err(error)) => {
                 tracing::warn!(%error, "error waiting for sidecar graceful exit; force-killing process tree");
-                let _ = child.force_kill_tree().await;
+                if let Err(kill_err) = child.force_kill_tree().await {
+                    tracing::warn!(error = %kill_err, "failed to force-kill sidecar after wait error");
+                }
             }
             Err(_) => {
                 tracing::warn!(
                     timeout_ms = timeout.as_millis() as u64,
                     "sidecar graceful drain timed out; force-killing process tree"
                 );
-                let _ = child.force_kill_tree().await;
+                if let Err(kill_err) = child.force_kill_tree().await {
+                    tracing::warn!(error = %kill_err, "failed to force-kill sidecar after drain timeout");
+                }
             }
         }
     }
@@ -1648,15 +1826,17 @@ impl SupervisorActor {
                     None => "terminated by signal".to_string(),
                 };
                 let next_count = self.state.read().consecutive_crash_count.saturating_add(1);
-                let max_crashes = self.config.max_consecutive_crashes.max(1);
+                let max_retries = self.config.max_consecutive_crashes.max(1);
 
-                if next_count >= max_crashes {
+                // Exercise all `max_retries` backoff delays (e.g. 1s -> 2s -> 4s -> 8s -> 16s)
+                // before tripping the circuit breaker when the final backoff retry also fails.
+                if next_count > max_retries {
                     self.clear_active_bootstrap_token();
                     self.update_state(|state| {
                         state.consecutive_crash_count = next_count;
                         state.process_state = DesktopWorkerProcessState::CrashedBackoffStopped;
                         state.last_exit_error = Some(format!(
-                            "Sidecar crashed {next_count} consecutive times ({exit_label}); automatic restart paused. Check logs and restart manually."
+                            "Sidecar crashed {next_count} consecutive times ({exit_label}) after {max_retries} backoff retries; automatic restart paused. Check logs and restart manually."
                         ));
                     });
                 } else {
@@ -1673,7 +1853,7 @@ impl SupervisorActor {
                         state.consecutive_crash_count = next_count;
                         state.process_state = DesktopWorkerProcessState::Starting;
                         state.last_exit_error = Some(format!(
-                            "Sidecar exited unexpectedly ({exit_label}); retrying in {}ms ({next_count}/{max_crashes}).",
+                            "Sidecar exited unexpectedly ({exit_label}); retrying in {}ms ({next_count}/{max_retries}).",
                             delay.as_millis()
                         ));
                     });
@@ -1689,8 +1869,8 @@ impl SupervisorActor {
         }
         if let Err(err) = self.start_sidecar(false).await {
             let next_count = self.state.read().consecutive_crash_count.saturating_add(1);
-            let max_crashes = self.config.max_consecutive_crashes.max(1);
-            if next_count >= max_crashes {
+            let max_retries = self.config.max_consecutive_crashes.max(1);
+            if next_count > max_retries {
                 self.update_state(|state| {
                     state.consecutive_crash_count = next_count;
                     state.process_state = DesktopWorkerProcessState::CrashedBackoffStopped;
@@ -1905,6 +2085,13 @@ mod tests {
                 .lock()
                 .expect("log lock")
                 .push(format!("server_going_away:{reason}"));
+        }
+
+        async fn disconnect_managed_sidecar(&self, worker_id: &str, reason: &str) {
+            self.events_log
+                .lock()
+                .expect("log lock")
+                .push(format!("disconnect:{worker_id}:{reason}"));
         }
 
         fn subscribe_worker_events(&self) -> broadcast::Receiver<WorkerEvent> {
@@ -2148,20 +2335,21 @@ exit 0
 
         let mut cfg = SupervisorConfig::new(runtime_root, state_dir);
         cfg.backoff_schedule = vec![
-            Duration::from_millis(15),
-            Duration::from_millis(15),
-            Duration::from_millis(15),
-            Duration::from_millis(15),
+            Duration::from_millis(11),
+            Duration::from_millis(12),
+            Duration::from_millis(13),
+            Duration::from_millis(14),
             Duration::from_millis(15),
         ];
         cfg.max_consecutive_crashes = 5;
 
+        let events = Arc::new(RecordingEventSink::new());
         let supervisor = DesktopWorkerSupervisor::new_with_components(
             cfg,
             Arc::new(InMemoryPrefs::new(false, None)),
             Arc::new(MockHostBridge::new(23471)),
             Arc::new(LocalActiveCoreProvider),
-            Arc::new(RecordingEventSink::new()),
+            Arc::clone(&events) as Arc<dyn StateEventSink>,
         );
 
         let _ = supervisor.enable().await.expect("enable");
@@ -2171,14 +2359,35 @@ exit 0
             Duration::from_secs(5),
         )
         .await;
-        assert_eq!(tripped.consecutive_crash_count, 5);
+        assert_eq!(tripped.consecutive_crash_count, 6);
         assert!(tripped.last_exit_error.is_some());
+
+        // Verify all 5 distinct backoff delays in the schedule were actually scheduled.
+        let retry_messages: Vec<String> = events
+            .events
+            .lock()
+            .expect("events lock")
+            .iter()
+            .filter_map(|s| s.last_exit_error.clone())
+            .collect();
+        for (idx, delay_ms) in [11, 12, 13, 14, 15].iter().enumerate() {
+            let expected_fragment = format!("retrying in {delay_ms}ms ({}/5)", idx + 1);
+            assert!(
+                retry_messages
+                    .iter()
+                    .any(|msg| msg.contains(&expected_fragment)),
+                "expected backoff delay fragment `{expected_fragment}` in {retry_messages:?}"
+            );
+        }
 
         let launches = fs::read_to_string(&count_file)
             .expect("count file")
             .lines()
             .count();
-        assert_eq!(launches, 5, "should attempt exactly 5 times before circuit breaker trips");
+        assert_eq!(
+            launches, 6,
+            "should run initial attempt + all 5 backoff retries before circuit breaker trips"
+        );
 
         // Switch fake worker to healthy mode and manually restart -> resets counter & runs!
         fs::write(&mode_file, "healthy").expect("switch mode");
@@ -2320,7 +2529,10 @@ sleep 60
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(!alive, "grandchild {grandchild_pid} must be killed on shutdown timeout");
+        assert!(
+            !alive,
+            "grandchild {grandchild_pid} must be killed on shutdown timeout"
+        );
     }
 
     struct MockUpdaterRelease {
@@ -2356,9 +2568,8 @@ sleep 60
             #[derive(Clone)]
             struct AppState {
                 base_url: String,
-                keypair: Arc<
-                    crate::worker_sidecar::distribution::test_support::TestMinisignKeypair,
-                >,
+                keypair:
+                    Arc<crate::worker_sidecar::distribution::test_support::TestMinisignKeypair>,
                 request_count: Arc<std::sync::atomic::AtomicUsize>,
                 release: Arc<RwLock<MockUpdaterRelease>>,
             }
@@ -2377,7 +2588,10 @@ sleep 60
                     crate::worker_sidecar::distribution::current_target_platform().to_string(),
                     crate::worker_sidecar::distribution::WorkerCorePlatformArtifact {
                         url: format!("{}/artifacts/worker.tar.gz", state.base_url),
-                        signature_url: format!("{}/artifacts/worker.tar.gz.minisig", state.base_url),
+                        signature_url: format!(
+                            "{}/artifacts/worker.tar.gz.minisig",
+                            state.base_url
+                        ),
                         sha256: rel.manifest_sha256.clone(),
                         size: Some(rel.archive_bytes.len() as u64),
                         format: "tar.gz".to_string(),
@@ -2459,11 +2673,9 @@ sleep 60
         script_body: &str,
     ) -> MockUpdaterRelease {
         use sha2::{Digest, Sha256};
-        let archive_bytes =
-            crate::worker_sidecar::distribution::test_support::build_tar_gz_bytes(&[(
-                "stravia-worker",
-                script_body.as_bytes(),
-            )]);
+        let archive_bytes = crate::worker_sidecar::distribution::test_support::build_tar_gz_bytes(
+            &[("stravia-worker", script_body.as_bytes())],
+        );
         let sha256 = hex::encode(Sha256::digest(&archive_bytes));
         let archive_sig = keypair.sign(&archive_bytes);
         MockUpdaterRelease {
@@ -2521,7 +2733,10 @@ sleep 60
             sink.clone(),
         );
 
-        let state = supervisor.enable().await.expect("lazy enable should succeed");
+        let state = supervisor
+            .enable()
+            .await
+            .expect("lazy enable should succeed");
         assert!(state.enabled);
         assert_eq!(state.process_state, DesktopWorkerProcessState::Running);
         assert_eq!(state.installed_core_version.as_deref(), Some("0.1.0"));
@@ -2574,7 +2789,8 @@ sleep 60
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn core_update_rejects_tampered_signature_and_sha256_mismatch_without_touching_active_pointer() {
+    async fn core_update_rejects_tampered_signature_and_sha256_mismatch_without_touching_active_pointer()
+     {
         let dir = tempfile::tempdir().expect("tempdir");
         let runtime_root = dir.path().join("worker-runtime");
         let state_dir = dir.path().join("worker-state");
@@ -2785,10 +3001,7 @@ sleep 60
         }
 
         fn clear_bootstrap_token(&self, worker_id: &str) {
-            let _ = self
-                .gateway
-                .sidecar_bootstrap()
-                .clear_for_worker(worker_id);
+            let _ = self.gateway.sidecar_bootstrap().clear_for_worker(worker_id);
         }
 
         fn current_platform_port(&self) -> u16 {
@@ -2798,6 +3011,26 @@ sleep 60
         async fn notify_worker_draining(&self, _worker_id: &str, _reason: &str) {}
 
         async fn notify_server_going_away(&self, _worker_id: &str, _reason: &str) {}
+
+        async fn disconnect_managed_sidecar(&self, worker_id: &str, reason: &str) {
+            let _ = self
+                .gateway
+                .storage
+                .workers()
+                .update_worker(
+                    worker_id,
+                    UpdateWorker {
+                        admin_state: Some(WorkerAdminState::Disabled),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let _ = self
+                .gateway
+                .worker_connection_registry()
+                .disconnect_worker(worker_id, Some(reason.to_string()))
+                .await;
+        }
 
         fn subscribe_worker_events(&self) -> broadcast::Receiver<WorkerEvent> {
             self.gateway.worker_connection_registry().subscribe_events()
@@ -2861,7 +3094,10 @@ sleep 60
         );
 
         let enabled_state = supervisor.enable().await.expect("enable");
-        assert_eq!(enabled_state.process_state, DesktopWorkerProcessState::Running);
+        assert_eq!(
+            enabled_state.process_state,
+            DesktopWorkerProcessState::Running
+        );
         assert_eq!(enabled_state.disk_usage_breakdown.models, 512);
 
         let target_root = dir.path().join("migrated-runtime");
@@ -2927,7 +3163,10 @@ sleep 60
 
         assert_eq!(migrated.process_state, DesktopWorkerProcessState::Running);
         assert_eq!(migrated.runtime_root, target_root.to_string_lossy());
-        assert!(!source_root.exists(), "source must be deleted after SHA-256 verification");
+        assert!(
+            !source_root.exists(),
+            "source must be deleted after SHA-256 verification"
+        );
         assert_eq!(
             fs::read(target_root.join("models/a.bin")).expect("read a"),
             vec![42u8; 4096]
@@ -3153,8 +3392,14 @@ sleep 60
             "active.json must be rolled back to 0.1.0"
         );
         assert!(layout.version_dir("0.1.0").expect("v1 dir").is_dir());
-        assert_eq!(result.state.process_state, DesktopWorkerProcessState::Running);
-        assert_eq!(result.state.installed_core_version.as_deref(), Some("0.1.0"));
+        assert_eq!(
+            result.state.process_state,
+            DesktopWorkerProcessState::Running
+        );
+        assert_eq!(
+            result.state.installed_core_version.as_deref(),
+            Some("0.1.0")
+        );
         assert!(
             result
                 .state
@@ -3244,7 +3489,10 @@ sleep 60
                 .version,
             "0.1.0"
         );
-        assert_eq!(result.state.process_state, DesktopWorkerProcessState::Running);
+        assert_eq!(
+            result.state.process_state,
+            DesktopWorkerProcessState::Running
+        );
 
         supervisor.shutdown().await;
     }
@@ -3270,11 +3518,9 @@ sleep 60
             "#!/bin/sh\necho offline-v2 > '{}'\nwhile IFS= read -r line; do\n  case \"$line\" in *shutdown*) exit 0 ;; esac\ndone\nexit 0\n",
             v2_marker.display()
         );
-        let archive_bytes =
-            crate::worker_sidecar::distribution::test_support::build_tar_gz_bytes(&[(
-                "stravia-worker",
-                v2_script.as_bytes(),
-            )]);
+        let archive_bytes = crate::worker_sidecar::distribution::test_support::build_tar_gz_bytes(
+            &[("stravia-worker", v2_script.as_bytes())],
+        );
         let archive_path = dir.path().join("stravia-worker-0.3.0.tar.gz");
         let sig_path = dir.path().join("stravia-worker-0.3.0.tar.gz.minisig");
         fs::write(&archive_path, &archive_bytes).expect("write archive");
@@ -3331,9 +3577,7 @@ sleep 60
 
     #[tokio::test]
     async fn migrate_copy_and_sha256_failures_rollback_target_and_restore_sidecar() {
-        for (fail_copy_after_files, corrupt_target_after_copy) in
-            [(Some(1), false), (None, true)]
-        {
+        for (fail_copy_after_files, corrupt_target_after_copy) in [(Some(1), false), (None, true)] {
             let dir = tempfile::tempdir().expect("tempdir");
             let source_root = dir.path().join("worker-runtime");
             let state_dir = dir.path().join("worker-state");
@@ -3367,7 +3611,10 @@ sleep 60
                 .expect_err("simulated failure must fail migration");
 
             assert_eq!(err.code, "MIGRATION_FAILED");
-            assert!(!target_root.exists(), "partial target must be cleaned on rollback");
+            assert!(
+                !target_root.exists(),
+                "partial target must be cleaned on rollback"
+            );
             assert_eq!(
                 fs::read(source_root.join("models/one.bin")).expect("source intact"),
                 b"original-one"
@@ -3414,8 +3661,8 @@ sleep 60
             .expect_err("descendant migration rejected");
         assert_eq!(child_err.code, "INVALID_MIGRATION_TARGET");
 
-        let _active_guard = StorageOpGuard::try_acquire(&supervisor.storage_op_in_progress)
-            .expect("acquire guard");
+        let _active_guard =
+            StorageOpGuard::try_acquire(&supervisor.storage_op_in_progress).expect("acquire guard");
         let target_root = dir.path().join("another-target");
         let reentrant_err = supervisor
             .migrate_runtime_root(target_root.to_str().unwrap())
@@ -3478,9 +3725,17 @@ sleep 60
         // Populate all 5 storage tiers.
         install_fake_worker_script(&layout, "0.4.0", healthy_sidecar_script());
         fs::create_dir_all(layout.engine_audio_dir().join("v1-cpu")).expect("engine-audio");
-        fs::write(layout.engine_audio_dir().join("v1-cpu/lib.so"), vec![1u8; 300]).expect("audio");
+        fs::write(
+            layout.engine_audio_dir().join("v1-cpu/lib.so"),
+            vec![1u8; 300],
+        )
+        .expect("audio");
         fs::create_dir_all(layout.iris_bundle_dir().join("v1")).expect("iris-bundle");
-        fs::write(layout.iris_bundle_dir().join("v1/libcef.so"), vec![2u8; 400]).expect("iris");
+        fs::write(
+            layout.iris_bundle_dir().join("v1/libcef.so"),
+            vec![2u8; 400],
+        )
+        .expect("iris");
         fs::write(
             layout.components_active_pointer_path(),
             serde_json::to_vec(&serde_json::json!({
@@ -3633,5 +3888,321 @@ sleep 60
         );
 
         supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn disable_synchronously_releases_managed_sidecar_quota_via_host_bridge() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime_root = dir.path().join("worker-runtime");
+        let state_dir = dir.path().join("worker-state");
+        let layout = WorkerLayout::new(runtime_root.clone(), state_dir.clone());
+        install_fake_worker_script(&layout, "0.1.0", healthy_sidecar_script());
+
+        let bridge = Arc::new(MockHostBridge::new(23480));
+        let supervisor = DesktopWorkerSupervisor::new_with_components(
+            SupervisorConfig::new(runtime_root, state_dir),
+            Arc::new(InMemoryPrefs::new(false, None)),
+            Arc::clone(&bridge) as Arc<dyn SidecarHostBridge>,
+            Arc::new(LocalActiveCoreProvider),
+            Arc::new(RecordingEventSink::new()),
+        );
+
+        let enabled = supervisor.enable().await.expect("enable");
+        assert_eq!(enabled.process_state, DesktopWorkerProcessState::Running);
+
+        let disabled = supervisor.disable().await.expect("disable");
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.process_state, DesktopWorkerProcessState::Stopped);
+
+        let log = bridge.events_log.lock().expect("log lock").clone();
+        assert!(
+            log.iter()
+                .any(|entry| entry == "disconnect:worker-managed-sidecar-test:disabled_by_user"),
+            "handle_disable must synchronously invoke disconnect_managed_sidecar before returning, got {log:?}"
+        );
+
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn core_update_and_offline_import_reject_when_storage_op_in_progress() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime_root = dir.path().join("worker-runtime");
+        let state_dir = dir.path().join("worker-state");
+
+        let supervisor = DesktopWorkerSupervisor::new_with_components(
+            SupervisorConfig::new(runtime_root, state_dir),
+            Arc::new(InMemoryPrefs::new(false, None)),
+            Arc::new(MockHostBridge::new(23481)),
+            Arc::new(LocalActiveCoreProvider),
+            Arc::new(RecordingEventSink::new()),
+        );
+
+        // Hold the StorageOpGuard directly to simulate an active migration/purge.
+        let _held_guard = StorageOpGuard::try_acquire(&supervisor.storage_op_in_progress)
+            .expect("acquire storage_op_in_progress");
+
+        let update_err = supervisor
+            .install_core_update(CoreUpdateDrainMode::Graceful)
+            .await
+            .expect_err("install_core_update must reject while storage op is active");
+        assert_eq!(update_err.code, "MIGRATION_IN_PROGRESS");
+
+        let import_err = supervisor
+            .import_offline_package(OfflinePackageImportRequest {
+                package_kind: OfflinePackageKind::WorkerCore,
+                archive_path: dir
+                    .path()
+                    .join("missing.tar.gz")
+                    .to_string_lossy()
+                    .into_owned(),
+                signature_path: None,
+                version: Some("1.0.0".to_string()),
+                variant: None,
+                drain_mode: CoreUpdateDrainMode::Graceful,
+            })
+            .await
+            .expect_err("import_offline_package must reject while storage op is active");
+        assert_eq!(import_err.code, "MIGRATION_IN_PROGRESS");
+
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn same_version_core_update_hello_ack_failure_restores_previous_binary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime_root = dir.path().join("worker-runtime");
+        let state_dir = dir.path().join("worker-state");
+        let layout = WorkerLayout::new(runtime_root.clone(), state_dir.clone());
+        let marker_file = dir.path().join("active_marker.txt");
+
+        let good_script = format!(
+            r#"#!/bin/sh
+echo "good-v1" > "{marker}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"op":"shutdown"'*) exit 0 ;;
+  esac
+done
+exit 0
+"#,
+            marker = marker_file.display()
+        );
+        install_fake_worker_script(&layout, "1.0.0", &good_script);
+
+        // Same version "1.0.0" but broken binary that exits immediately with code 2 (fatal).
+        let bad_script = format!(
+            r#"#!/bin/sh
+echo "bad-v1" > "{marker}"
+exit 2
+"#,
+            marker = marker_file.display()
+        );
+        let keypair = Arc::new(
+            crate::worker_sidecar::distribution::test_support::TestMinisignKeypair::from_seed(
+                [0x42; 32],
+                *b"WRTSAME1",
+            ),
+        );
+        let bad_release = signed_script_release(&keypair, "1.0.0", &bad_script);
+        let server = MockUpdaterServer::start(Arc::clone(&keypair), bad_release).await;
+
+        let mut cfg = SupervisorConfig::new(runtime_root, state_dir);
+        cfg.distribution.updater_base_url = server.base_url.clone();
+        cfg.distribution.minisign_public_key = keypair.public_key().to_string();
+        cfg.distribution.hello_ack_timeout = Duration::from_millis(500);
+        cfg.distribution.upgrade_max_start_attempts = 1;
+
+        let bridge = Arc::new(MockHostBridge::new(23482));
+        let supervisor = DesktopWorkerSupervisor::new_with_components(
+            cfg,
+            Arc::new(InMemoryPrefs::new(false, None)),
+            Arc::clone(&bridge) as Arc<dyn SidecarHostBridge>,
+            Arc::new(LocalActiveCoreProvider),
+            Arc::new(RecordingEventSink::new()),
+        );
+
+        let started = supervisor.enable().await.expect("enable good v1.0.0");
+        assert_eq!(started.process_state, DesktopWorkerProcessState::Running);
+
+        // Attempt same-version update to broken 1.0.0 -> HelloAck fails -> must restore good 1.0.0!
+        let result = supervisor
+            .install_core_update(CoreUpdateDrainMode::Force)
+            .await
+            .expect("same-version rollback should return rolled_back=true");
+        assert!(result.rolled_back);
+        assert_eq!(result.installed_version, "1.0.0");
+        assert_eq!(
+            result.state.process_state,
+            DesktopWorkerProcessState::Running
+        );
+
+        // Verify the on-disk binary was restored to the original good script and no .backup-* remains.
+        let restored_binary = fs::read_to_string(
+            layout
+                .version_dir("1.0.0")
+                .expect("version dir")
+                .join("stravia-worker"),
+        )
+        .expect("read restored binary");
+        assert!(
+            restored_binary.contains("good-v1"),
+            "previous working binary must be restored intact, got: {restored_binary}"
+        );
+        let leftover_backups: Vec<_> = fs::read_dir(layout.worker_bin_dir())
+            .expect("read worker-bin")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".backup-"))
+            .collect();
+        assert!(
+            leftover_backups.is_empty(),
+            "no .backup-* directories should remain after rollback"
+        );
+
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn consecutive_crash_count_resets_after_healthy_stability_and_hello_ack() {
+        // Part A: resets after staying alive past `healthy_stability_window`.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let runtime_root = dir.path().join("worker-runtime");
+            let state_dir = dir.path().join("worker-state");
+            let layout = WorkerLayout::new(runtime_root.clone(), state_dir.clone());
+            let count_file = dir.path().join("count.txt");
+
+            // Crash on attempt 1, then stay healthy on attempt 2.
+            let script = format!(
+                r#"#!/bin/sh
+echo x >> "{count}"
+n=$(wc -l < "{count}")
+if [ "$n" -le 1 ]; then
+  exit 1
+fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"op":"shutdown"'*) exit 0 ;;
+  esac
+done
+exit 0
+"#,
+                count = count_file.display()
+            );
+            install_fake_worker_script(&layout, "0.1.0", &script);
+
+            let mut cfg = SupervisorConfig::new(runtime_root, state_dir);
+            cfg.backoff_schedule = vec![Duration::from_millis(20)];
+            cfg.healthy_stability_window = Duration::from_millis(80);
+
+            let supervisor = DesktopWorkerSupervisor::new_with_components(
+                cfg,
+                Arc::new(InMemoryPrefs::new(false, None)),
+                Arc::new(MockHostBridge::new(23483)),
+                Arc::new(LocalActiveCoreProvider),
+                Arc::new(RecordingEventSink::new()),
+            );
+
+            let _ = supervisor.enable().await.expect("enable");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let s = supervisor.state();
+                let launches = fs::read_to_string(&count_file)
+                    .map(|c| c.lines().count())
+                    .unwrap_or(0);
+                if launches >= 2
+                    && s.process_state == DesktopWorkerProcessState::Running
+                    && s.consecutive_crash_count == 0
+                {
+                    assert!(s.last_exit_error.is_none());
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for stability window crash-counter reset; state={s:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            supervisor.shutdown().await;
+        }
+
+        // Part B: resets immediately when WorkerRuntimeConnectionState::Online arrives.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let runtime_root = dir.path().join("worker-runtime");
+            let state_dir = dir.path().join("worker-state");
+            let layout = WorkerLayout::new(runtime_root.clone(), state_dir.clone());
+            let count_file = dir.path().join("count.txt");
+
+            let script = format!(
+                r#"#!/bin/sh
+echo x >> "{count}"
+n=$(wc -l < "{count}")
+if [ "$n" -le 1 ]; then
+  exit 1
+fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"op":"shutdown"'*) exit 0 ;;
+  esac
+done
+exit 0
+"#,
+                count = count_file.display()
+            );
+            install_fake_worker_script(&layout, "0.1.0", &script);
+
+            let mut cfg = SupervisorConfig::new(runtime_root, state_dir);
+            cfg.backoff_schedule = vec![Duration::from_millis(20)];
+            // Long stability window so only HelloAck Online event can trigger the reset.
+            cfg.healthy_stability_window = Duration::from_secs(60);
+
+            let bridge = Arc::new(MockHostBridge::new(23484));
+            let supervisor = DesktopWorkerSupervisor::new_with_components(
+                cfg,
+                Arc::new(InMemoryPrefs::new(false, None)),
+                Arc::clone(&bridge) as Arc<dyn SidecarHostBridge>,
+                Arc::new(LocalActiveCoreProvider),
+                Arc::new(RecordingEventSink::new()),
+            );
+
+            let _ = supervisor.enable().await.expect("enable");
+            // Wait until attempt 2 is Running with consecutive_crash_count == 1.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let s = supervisor.state();
+                let launches = fs::read_to_string(&count_file)
+                    .map(|c| c.lines().count())
+                    .unwrap_or(0);
+                if launches >= 2
+                    && s.process_state == DesktopWorkerProcessState::Running
+                    && s.consecutive_crash_count == 1
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for retry launch; state={s:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+
+            bridge.emit_worker_online("worker-managed-sidecar-test");
+
+            let reset_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let s = supervisor.state();
+                if s.consecutive_crash_count == 0 {
+                    assert!(s.last_exit_error.is_none());
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < reset_deadline,
+                    "timed out waiting for HelloAck Online crash-counter reset; state={s:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            supervisor.shutdown().await;
+        }
     }
 }

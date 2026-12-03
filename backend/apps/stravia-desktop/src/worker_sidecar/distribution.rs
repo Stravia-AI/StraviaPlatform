@@ -244,6 +244,48 @@ pub(crate) struct StagedCoreRelease {
     pub pointer: ActiveBinaryPointer,
     pub version_dir: PathBuf,
     pub binary_path: PathBuf,
+    pub replaced_backup_dir: Option<PathBuf>,
+}
+
+impl StagedCoreRelease {
+    pub(crate) fn cleanup_backup(&self) {
+        if let Some(backup_dir) = self.replaced_backup_dir.as_ref()
+            && backup_dir.exists()
+            && let Err(error) = fs::remove_dir_all(backup_dir)
+        {
+            tracing::warn!(
+                path = %backup_dir.display(),
+                %error,
+                "failed to clean up previous version backup directory after core activation"
+            );
+        }
+    }
+
+    pub(crate) fn restore_backup(&self) {
+        let Some(backup_dir) = self.replaced_backup_dir.as_ref() else {
+            return;
+        };
+        if !backup_dir.exists() {
+            return;
+        }
+        if self.version_dir.exists()
+            && let Err(error) = fs::remove_dir_all(&self.version_dir)
+        {
+            tracing::warn!(
+                path = %self.version_dir.display(),
+                %error,
+                "failed to remove failed version directory before restoring backup"
+            );
+        }
+        if let Err(error) = fs::rename(backup_dir, &self.version_dir) {
+            tracing::warn!(
+                backup = %backup_dir.display(),
+                target = %self.version_dir.display(),
+                %error,
+                "failed to restore previous version backup directory during rollback"
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,8 +357,14 @@ impl StagingDirGuard {
 
 impl Drop for StagingDirGuard {
     fn drop(&mut self) {
-        if self.path.exists() {
-            let _ = fs::remove_dir_all(&self.path);
+        if self.path.exists()
+            && let Err(error) = fs::remove_dir_all(&self.path)
+        {
+            tracing::warn!(
+                path = %self.path.display(),
+                %error,
+                "failed to clean up staging directory on drop"
+            );
         }
     }
 }
@@ -619,9 +667,7 @@ fn safe_extract_zip(
         let raw_name = entry
             .name()
             .map_err(|err| {
-                DesktopWorkerError::invalid_archive(format!(
-                    "Invalid zip entry name #{idx}: {err}"
-                ))
+                DesktopWorkerError::invalid_archive(format!("Invalid zip entry name #{idx}: {err}"))
             })?
             .into_owned();
         let rel_path = sanitize_archive_entry_path(Path::new(&raw_name))?;
@@ -723,36 +769,65 @@ fn set_executable_permissions(binary_path: &Path) -> Result<(), DesktopWorkerErr
     Ok(())
 }
 
-fn promote_directory_atomic(source_dir: &Path, target_dir: &Path) -> Result<(), DesktopWorkerError> {
-    if let Some(parent) = target_dir.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
-            DesktopWorkerError::download_failed(format!(
-                "Failed to create target parent {}: {err}",
-                parent.display()
-            ))
-        })?;
-    }
-    if target_dir.exists() {
-        fs::remove_dir_all(target_dir).map_err(|err| {
-            DesktopWorkerError::download_failed(format!(
-                "Failed to replace existing version directory {}: {err}",
-                target_dir.display()
-            ))
-        })?;
-    }
-    fs::rename(source_dir, target_dir).map_err(|err| {
+fn promote_directory_atomic(
+    source_dir: &Path,
+    target_dir: &Path,
+) -> Result<Option<PathBuf>, DesktopWorkerError> {
+    let parent = target_dir.parent().ok_or_else(|| {
         DesktopWorkerError::download_failed(format!(
-            "Failed to promote staged release into {}: {err}",
+            "Target directory {} has no parent.",
             target_dir.display()
         ))
-    })
+    })?;
+    fs::create_dir_all(parent).map_err(|err| {
+        DesktopWorkerError::download_failed(format!(
+            "Failed to create target parent {}: {err}",
+            parent.display()
+        ))
+    })?;
+
+    let backup_dir = if target_dir.exists() {
+        let backup = parent.join(format!(".backup-{}", Uuid::new_v4()));
+        fs::rename(target_dir, &backup).map_err(|err| {
+            DesktopWorkerError::download_failed(format!(
+                "Failed to move existing directory {} aside to {}: {err}",
+                target_dir.display(),
+                backup.display()
+            ))
+        })?;
+        Some(backup)
+    } else {
+        None
+    };
+
+    if let Err(err) = fs::rename(source_dir, target_dir) {
+        if let Some(backup) = backup_dir.as_ref()
+            && let Err(restore_err) = fs::rename(backup, target_dir)
+        {
+            tracing::warn!(
+                backup = %backup.display(),
+                target = %target_dir.display(),
+                error = %restore_err,
+                "failed to restore backup directory after promotion error"
+            );
+        }
+        return Err(DesktopWorkerError::download_failed(format!(
+            "Failed to promote staged release into {}: {err}",
+            target_dir.display()
+        )));
+    }
+
+    Ok(backup_dir)
 }
 
 pub(crate) fn is_newer_version(current: Option<&str>, latest: &str) -> bool {
     let Some(current) = current else {
         return true;
     };
-    match (Version::parse(current.trim()), Version::parse(latest.trim())) {
+    match (
+        Version::parse(current.trim()),
+        Version::parse(latest.trim()),
+    ) {
         (Ok(cur), Ok(lat)) => lat > cur,
         _ => current.trim() != latest.trim(),
     }
@@ -770,7 +845,9 @@ pub(crate) fn build_updater_http_client(
         ))
     })?;
     configure(builder).build().map_err(|err| {
-        DesktopWorkerError::download_failed(format!("Failed to construct updater HTTP client: {err}"))
+        DesktopWorkerError::download_failed(format!(
+            "Failed to construct updater HTTP client: {err}"
+        ))
     })
 }
 
@@ -965,12 +1042,14 @@ impl WorkerDistributionService {
             })?;
 
         let total_bytes = response.content_length().or(artifact.size);
-        let mut out_file = tokio::fs::File::create(&artifact_path).await.map_err(|err| {
-            DesktopWorkerError::download_failed(format!(
-                "Failed to create staged artifact file {}: {err}",
-                artifact_path.display()
-            ))
-        })?;
+        let mut out_file = tokio::fs::File::create(&artifact_path)
+            .await
+            .map_err(|err| {
+                DesktopWorkerError::download_failed(format!(
+                    "Failed to create staged artifact file {}: {err}",
+                    artifact_path.display()
+                ))
+            })?;
         let mut hasher = Sha256::new();
         let mut completed_bytes = 0u64;
 
@@ -1073,7 +1152,7 @@ impl WorkerDistributionService {
         }));
 
         let target_version_dir = layout.version_dir(&manifest.version)?;
-        promote_directory_atomic(&extracted_dir, &target_version_dir)?;
+        let replaced_backup_dir = promote_directory_atomic(&extracted_dir, &target_version_dir)?;
 
         let binary_path = target_version_dir.join(&artifact.binary_rel_path);
         let pointer = ActiveBinaryPointer {
@@ -1087,6 +1166,7 @@ impl WorkerDistributionService {
             pointer,
             version_dir: target_version_dir,
             binary_path,
+            replaced_backup_dir,
         })
     }
 
@@ -1113,7 +1193,8 @@ impl WorkerDistributionService {
             message: Some("Verifying offline StraviaWorker core Minisign signature...".to_string()),
         }));
 
-        let sig_text = read_required_offline_signature(&archive_path, request.signature_path.as_deref())?;
+        let sig_text =
+            read_required_offline_signature(&archive_path, request.signature_path.as_deref())?;
         verify_minisign_file(&archive_path, &sig_text, &self.config.minisign_public_key)?;
         let archive_sha256 = sha256_hex_file(&archive_path)?;
 
@@ -1149,7 +1230,7 @@ impl WorkerDistributionService {
         set_executable_permissions(&staged_binary)?;
 
         let target_version_dir = layout.version_dir(&version)?;
-        promote_directory_atomic(&extracted_dir, &target_version_dir)?;
+        let replaced_backup_dir = promote_directory_atomic(&extracted_dir, &target_version_dir)?;
 
         let now = now_timestamp_ms();
         let binary_path = target_version_dir.join(&binary_rel_path);
@@ -1172,6 +1253,7 @@ impl WorkerDistributionService {
                 pointer,
                 version_dir: target_version_dir,
                 binary_path,
+                replaced_backup_dir,
             },
             provenance,
         ))
@@ -1284,9 +1366,9 @@ impl WorkerDistributionService {
         })?;
 
         let target_dir = layout.component_version_dir(component_name, &dir_name)?;
-        promote_directory_atomic(&extracted_dir, &target_dir)?;
+        let replaced_backup_dir = promote_directory_atomic(&extracted_dir, &target_dir)?;
 
-        update_components_active_manifest(
+        if let Err(err) = update_components_active_manifest(
             layout,
             component_name,
             ComponentActiveEntry {
@@ -1295,7 +1377,41 @@ impl WorkerDistributionService {
                 dir_name,
                 provenance: provenance.clone(),
             },
-        )?;
+        ) {
+            if let Some(backup_dir) = replaced_backup_dir.as_ref()
+                && backup_dir.exists()
+            {
+                if target_dir.exists()
+                    && let Err(rm_err) = fs::remove_dir_all(&target_dir)
+                {
+                    tracing::warn!(
+                        path = %target_dir.display(),
+                        error = %rm_err,
+                        "failed to remove component directory before restoring backup"
+                    );
+                }
+                if let Err(restore_err) = fs::rename(backup_dir, &target_dir) {
+                    tracing::warn!(
+                        backup = %backup_dir.display(),
+                        target = %target_dir.display(),
+                        error = %restore_err,
+                        "failed to restore previous component directory backup"
+                    );
+                }
+            }
+            return Err(err);
+        }
+
+        if let Some(backup_dir) = replaced_backup_dir.as_ref()
+            && backup_dir.exists()
+            && let Err(error) = fs::remove_dir_all(backup_dir)
+        {
+            tracing::warn!(
+                path = %backup_dir.display(),
+                %error,
+                "failed to clean up replaced component backup directory"
+            );
+        }
 
         Ok(OfflinePackageImportResult {
             package_kind: request.package_kind,
@@ -1326,9 +1442,7 @@ fn read_optional_embedded_manifest(
         return Ok(None);
     }
     let bytes = fs::read(&manifest_path).map_err(|err| {
-        DesktopWorkerError::invalid_archive(format!(
-            "Failed to read embedded manifest.json: {err}"
-        ))
+        DesktopWorkerError::invalid_archive(format!("Failed to read embedded manifest.json: {err}"))
     })?;
     let parsed: EmbeddedPackageManifest = serde_json::from_slice(&bytes).map_err(|err| {
         DesktopWorkerError::invalid_archive(format!(
@@ -1474,7 +1588,17 @@ fn update_components_active_manifest(
     })?;
     let active_path = layout.components_active_pointer_path();
     let mut manifest: ComponentsActiveManifest = match fs::read(&active_path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                tracing::warn!(
+                    path = %active_path.display(),
+                    %error,
+                    "existing components active.json is invalid; resetting manifest"
+                );
+                ComponentsActiveManifest::default()
+            }
+        },
         Err(err) if err.kind() == io::ErrorKind::NotFound => ComponentsActiveManifest::default(),
         Err(err) => {
             return Err(DesktopWorkerError::invalid_active_pointer(format!(
@@ -1582,9 +1706,11 @@ impl WorkerCoreProvider for LazyDownloadCoreProvider {
             .download_and_stage_core(layout, channel, &proxy, &self.progress)
             .await?;
 
-        layout
-            .write_active_pointer(&staged.pointer)
-            .map_err(|err| DesktopWorkerError::download_failed(err.to_string()))?;
+        if let Err(err) = layout.write_active_pointer(&staged.pointer) {
+            staged.restore_backup();
+            return Err(DesktopWorkerError::download_failed(err.to_string()));
+        }
+        staged.cleanup_backup();
 
         Ok(ResolvedActiveBinary {
             version: staged.pointer.version,
@@ -1716,10 +1842,9 @@ mod tests {
             .expect("embedded worker runtime minisign public key must parse");
 
         // Must differ from ADR-0039 Desktop updater key in tauri.conf.json.
-        let tauri_conf = fs::read_to_string(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json"),
-        )
-        .expect("read tauri.conf.json");
+        let tauri_conf =
+            fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json"))
+                .expect("read tauri.conf.json");
         assert!(
             !tauri_conf.contains(OFFICIAL_WORKER_RUNTIME_MINISIGN_PUBLIC_KEY),
             "Worker runtime Minisign key must not reuse Desktop updater key"
@@ -1893,8 +2018,10 @@ mod tests {
         assert!(active.components.contains_key("iris-bundle"));
         assert!(active.components.contains_key("engine-audio"));
         assert_eq!(active.components["engine-audio"].dir_name, "0.5.0-cpu");
-        assert!(PathBuf::from(&audio_res.install_dir)
-            .join("provenance.json")
-            .is_file());
+        assert!(
+            PathBuf::from(&audio_res.install_dir)
+                .join("provenance.json")
+                .is_file()
+        );
     }
 }

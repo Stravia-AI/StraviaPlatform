@@ -44,7 +44,6 @@ import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Checkbox } from '#lib/components/ui/checkbox/index.js'
-import * as Dialog from '#lib/components/ui/dialog/index.js'
 import { Progress } from '#lib/components/ui/progress/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
@@ -231,16 +230,10 @@ const effectiveSelectedScopes = $derived(
   visibleStorageTiers.filter((tier) => selectedScopes.includes(tier.scope)).map((tier) => tier.scope),
 )
 const selectedReclaimableBytes = $derived(
-  visibleStorageTiers
-    .filter((tier) => selectedScopes.includes(tier.scope))
-    .reduce((sum, tier) => sum + tier.bytes, 0),
+  visibleStorageTiers.filter((tier) => selectedScopes.includes(tier.scope)).reduce((sum, tier) => sum + tier.bytes, 0),
 )
 const purgeSubmitDisabled = $derived(
-  purging ||
-    !isStoppedForPurge ||
-    effectiveSelectedScopes.length === 0 ||
-    migrating ||
-    Boolean(activeOperation),
+  purging || !isStoppedForPurge || effectiveSelectedScopes.length === 0 || migrating || Boolean(activeOperation),
 )
 
 function openPurgeDialog(): void {
@@ -314,6 +307,13 @@ async function executePurge(
   id="worker-runtime"
   data-slot="desktop-worker-runtime-settings"
   title={m.settings_worker_runtime_title()}>
+  {#snippet action()}
+    <Button variant="outline" size="sm" href={resolve(workerDetailPath)} data-slot="worker-runtime-manage-link">
+      {workerDetailId ? m.settings_worker_runtime_open_worker() : m.settings_worker_runtime_open_workers()}
+      <ArrowUpRightIcon data-icon="inline-end" />
+    </Button>
+  {/snippet}
+
   {#if workerStateQuery.isPending && !workerState}
     <div class="flex flex-col gap-2.5 p-4" aria-busy="true">
       <Skeleton class="h-9 w-full" />
@@ -329,26 +329,6 @@ async function executePurge(
         retrying={workerStateQuery.isFetching} />
     </div>
   {:else if workerState}
-    <!-- Header / Cross-Link Row -->
-    <div
-      data-slot="worker-runtime-header"
-      class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-border/60 px-4 py-3">
-      <p class="min-w-0 flex-1 text-xs leading-normal text-pretty text-muted-foreground">
-        {m.settings_worker_runtime_desc()}
-      </p>
-      <Button
-        variant="outline"
-        size="sm"
-        href={resolve(workerDetailPath)}
-        data-slot="worker-runtime-manage-link"
-        class="shrink-0">
-        {workerState.worker_id
-          ? m.settings_worker_runtime_open_worker()
-          : m.settings_worker_runtime_open_workers()}
-        <ArrowUpRightIcon data-icon="inline-end" />
-      </Button>
-    </div>
-
     <!-- Runtime Root Path Row -->
     <SettingRow title={m.settings_worker_runtime_root_label()} layout="auto">
       {#snippet note()}
@@ -383,17 +363,12 @@ async function executePurge(
         aria-live="polite"
         class="flex flex-col gap-2 border-t border-border/60 bg-muted/20 px-4 py-3">
         <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-          <div class="flex min-w-0 flex-wrap items-center gap-2">
-            <StatusIndicator compact tone="warning" label={migrationStageText} />
-            {#if activeMigrationProgress?.message}
-              <span class="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">
-                {activeMigrationProgress.message}
-              </span>
-            {/if}
-          </div>
+          <StatusIndicator compact tone="warning" label={migrationStageText} />
           {#if activeMigrationProgress && activeMigrationProgress.total_bytes != null && activeMigrationProgress.total_bytes > 0}
             <span class="font-technical shrink-0 text-xs text-muted-foreground tabular-nums">
-              {formatBytes(activeMigrationProgress.completed_bytes)} / {formatBytes(activeMigrationProgress.total_bytes)}
+              {formatBytes(activeMigrationProgress.completed_bytes)} / {formatBytes(
+                activeMigrationProgress.total_bytes,
+              )}
               {#if migrationPercent != null}
                 ({migrationPercent}%)
               {/if}
@@ -479,9 +454,7 @@ async function executePurge(
               </dd>
             </div>
           {/each}
-          <div
-            data-slot="disk-usage-total"
-            class="flex items-center justify-between gap-4 bg-muted/30 px-3 py-2">
+          <div data-slot="disk-usage-total" class="flex items-center justify-between gap-4 bg-muted/30 px-3 py-2">
             <dt class="text-xs font-medium text-foreground">{m.settings_worker_runtime_disk_total()}</dt>
             <dd class="font-technical shrink-0 text-right text-xs font-medium text-foreground tabular-nums">
               {formatBytes(totalBytes)}
@@ -572,18 +545,18 @@ async function executePurge(
   </AlertDialog.Content>
 </AlertDialog.Root>
 
-<!-- Tiered Storage Purge Dialog -->
-<Dialog.Root open={purgeDialogOpen} onOpenChange={handlePurgeDialogOpenChange}>
-  <Dialog.Content
+<!-- Tiered Storage Purge AlertDialog -->
+<AlertDialog.Root open={purgeDialogOpen} onOpenChange={handlePurgeDialogOpenChange}>
+  <AlertDialog.Content
     data-slot="worker-storage-purge-dialog"
     class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-lg"
-    showCloseButton={!purging}>
-    <Dialog.Header>
-      <Dialog.Title>{m.settings_worker_runtime_purge_dialog_title()}</Dialog.Title>
-      <Dialog.Description class="text-pretty">
+    onEscapeKeydown={(event: KeyboardEvent) => purging && event.preventDefault()}>
+    <AlertDialog.Header class="place-items-start! text-left!">
+      <AlertDialog.Title>{m.settings_worker_runtime_purge_dialog_title()}</AlertDialog.Title>
+      <AlertDialog.Description class="text-pretty">
         {m.settings_worker_runtime_purge_dialog_desc()}
-      </Dialog.Description>
-    </Dialog.Header>
+      </AlertDialog.Description>
+    </AlertDialog.Header>
 
     <div class="flex min-w-0 flex-col gap-3">
       {#if !isStoppedForPurge}
@@ -672,14 +645,8 @@ async function executePurge(
       {/if}
     </div>
 
-    <Dialog.Footer class="flex-row! flex-wrap justify-end gap-2">
-      <Button
-        type="button"
-        variant="outline"
-        disabled={purging}
-        onclick={() => handlePurgeDialogOpenChange(false)}>
-        {m.common_cancel()}
-      </Button>
+    <AlertDialog.Footer class="flex-row! flex-wrap justify-end gap-2">
+      <AlertDialog.Cancel disabled={purging}>{m.common_cancel()}</AlertDialog.Cancel>
       <Button
         type="button"
         variant="destructive"
@@ -694,9 +661,9 @@ async function executePurge(
         {/if}
         {m.settings_worker_runtime_purge_submit()}
       </Button>
-    </Dialog.Footer>
-  </Dialog.Content>
-</Dialog.Root>
+    </AlertDialog.Footer>
+  </AlertDialog.Content>
+</AlertDialog.Root>
 
 <!-- Shared ResourceConflictDialog on RESOURCE_IN_USE with Force Purge override -->
 <ResourceConflictDialog

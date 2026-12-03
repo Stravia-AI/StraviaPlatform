@@ -8,9 +8,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{
-    DesktopWorkerError, DesktopWorkerOperationProgress, DiskUsageBreakdown, WorkerLayout,
-};
+use super::{DesktopWorkerError, DesktopWorkerOperationProgress, DiskUsageBreakdown, WorkerLayout};
 
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -367,13 +365,21 @@ where
                     stage: "renamed".to_string(),
                     completed_bytes: total,
                     total_bytes: Some(total),
-                    message: Some("Moved runtime root atomically on the same filesystem.".to_string()),
+                    message: Some(
+                        "Moved runtime root atomically on the same filesystem.".to_string(),
+                    ),
                 });
                 return Ok(TransferOutcome::Renamed);
             }
             Err(err) if is_cross_device_error(&err) => {
-                if validated.target_existed_empty {
-                    let _ = fs::create_dir_all(target);
+                if validated.target_existed_empty
+                    && let Err(restore_err) = fs::create_dir_all(target)
+                {
+                    tracing::warn!(
+                        target = %target.display(),
+                        error = %restore_err,
+                        "failed to restore empty target directory after EXDEV"
+                    );
                 }
                 tracing::info!(
                     source = %source.display(),
@@ -382,8 +388,14 @@ where
                 );
             }
             Err(err) => {
-                if validated.target_existed_empty {
-                    let _ = fs::create_dir_all(target);
+                if validated.target_existed_empty
+                    && let Err(restore_err) = fs::create_dir_all(target)
+                {
+                    tracing::warn!(
+                        target = %target.display(),
+                        error = %restore_err,
+                        "failed to restore empty target directory after rename failure"
+                    );
                 }
                 return Err(DesktopWorkerError::migration_failed(format!(
                     "Failed to move runtime root from {} to {}: {err}",
@@ -667,14 +679,30 @@ pub(crate) fn rollback_migration_target(validated: &ValidatedMigrationTarget) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_dir() && !path.is_symlink() {
-                    let _ = fs::remove_dir_all(&path);
-                } else {
-                    let _ = fs::remove_file(&path);
+                    if let Err(error) = fs::remove_dir_all(&path) {
+                        tracing::warn!(
+                            path = %path.display(),
+                            %error,
+                            "failed to remove partial migration directory during rollback"
+                        );
+                    }
+                } else if let Err(error) = fs::remove_file(&path) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "failed to remove partial migration file during rollback"
+                    );
                 }
             }
         }
-    } else if target.exists() {
-        let _ = fs::remove_dir_all(target);
+    } else if target.exists()
+        && let Err(error) = fs::remove_dir_all(target)
+    {
+        tracing::warn!(
+            target = %target.display(),
+            %error,
+            "failed to remove partial migration target during rollback"
+        );
     }
 }
 
@@ -771,7 +799,13 @@ fn reconcile_components_active_json(
     };
 
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        let _ = fs::remove_file(pointer_path);
+        if let Err(error) = fs::remove_file(pointer_path) {
+            tracing::warn!(
+                path = %pointer_path.display(),
+                %error,
+                "failed to remove invalid components active.json during purge reconciliation"
+            );
+        }
         return Ok(());
     };
 
@@ -802,7 +836,13 @@ fn reconcile_components_active_json(
     }
 
     if is_empty {
-        let _ = fs::remove_file(pointer_path);
+        if let Err(error) = fs::remove_file(pointer_path) {
+            tracing::warn!(
+                path = %pointer_path.display(),
+                %error,
+                "failed to remove empty components active.json during purge reconciliation"
+            );
+        }
         return Ok(());
     }
 
@@ -860,8 +900,11 @@ mod tests {
 
         // Populate worker_core, engine_audio, models, worker_state (leave iris_bundle absent for CE).
         fs::create_dir_all(layout.worker_bin_dir().join("0.1.0")).expect("worker-bin");
-        fs::write(layout.worker_bin_dir().join("0.1.0/stravia-worker"), vec![1u8; 100])
-            .expect("write core");
+        fs::write(
+            layout.worker_bin_dir().join("0.1.0/stravia-worker"),
+            vec![1u8; 100],
+        )
+        .expect("write core");
         fs::write(layout.active_pointer_path(), vec![2u8; 25]).expect("write active");
 
         fs::create_dir_all(layout.engine_audio_dir().join("v1-cpu")).expect("engine-audio");
@@ -959,7 +1002,10 @@ mod tests {
         assert!(err.message.contains("SHA-256"));
         rollback_migration_target(&validated_bad);
         assert!(!bad_target.exists(), "rollback must remove partial target");
-        assert!(source.join("models/a.bin").is_file(), "source must remain intact");
+        assert!(
+            source.join("models/a.bin").is_file(),
+            "source must remain intact"
+        );
 
         // 2. Clean cross-FS copy -> passes SHA-256 verification and emits progress.
         let good_target = dir.path().join("dst-good");

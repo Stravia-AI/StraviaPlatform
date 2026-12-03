@@ -264,10 +264,7 @@ describe('desktop-worker IPC bridge', () => {
         return { ...SAMPLE_STATE, runtime_root: targetPath }
       }
       if (cmd === 'purge_desktop_worker_storage') {
-        return {
-          ...SAMPLE_STATE,
-          disk_usage_breakdown: { ...SAMPLE_STATE.disk_usage_breakdown, models: 0 },
-        }
+        return { ...SAMPLE_STATE, disk_usage_breakdown: { ...SAMPLE_STATE.disk_usage_breakdown, models: 0 } }
       }
       return SAMPLE_STATE
     })
@@ -289,13 +286,7 @@ describe('desktop-worker IPC bridge', () => {
 
   test('computes storage helpers, CE iris tier gating, purge stop guard, and reference conflict detection', () => {
     expect(
-      totalDiskUsageBytes({
-        worker_core: 100,
-        engine_audio: 200,
-        iris_bundle: 0,
-        models: 300,
-        worker_state: 50,
-      }),
+      totalDiskUsageBytes({ worker_core: 100, engine_audio: 200, iris_bundle: 0, models: 300, worker_state: 50 }),
     ).toBe(650)
 
     expect(
@@ -366,5 +357,27 @@ describe('desktop-worker IPC bridge', () => {
     expect(desktopOperationStageLabel('renamed', 'en-US', 'migration')).toContain('Switching')
     expect(desktopOperationStageLabel('verifying', 'zh-CN', 'migration')).toContain('SHA-256')
     expect(desktopOperationStageLabel('preparing', 'zh-CN', 'migration')).toContain('Sidecar')
+  })
+
+  test('resolves core update draining and verifying_health stage labels in en-US and zh-CN', () => {
+    const enFallback = desktopOperationStageLabel('unknown_stage', 'en-US', 'core_update')
+    const zhFallback = desktopOperationStageLabel('unknown_stage', 'zh-CN', 'core_update')
+
+    const enDraining = desktopOperationStageLabel('draining', 'en-US', 'core_update')
+    const zhDraining = desktopOperationStageLabel('draining', 'zh-CN', 'core_update')
+    const enHealth = desktopOperationStageLabel('verifying_health', 'en-US', 'core_update')
+    const zhHealth = desktopOperationStageLabel('verifying_health', 'zh-CN', 'core_update')
+
+    expect(enDraining).not.toBe(enFallback)
+    expect(zhDraining).not.toBe(zhFallback)
+    expect(enDraining).not.toBe(zhDraining)
+    expect(enDraining).toContain('Draining')
+    expect(zhDraining).toContain('排空')
+
+    expect(enHealth).not.toBe(enFallback)
+    expect(zhHealth).not.toBe(zhFallback)
+    expect(enHealth).not.toBe(zhHealth)
+    expect(enHealth).toContain('health')
+    expect(zhHealth).toContain('健康')
   })
 })

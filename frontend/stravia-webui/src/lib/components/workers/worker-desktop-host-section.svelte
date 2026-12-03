@@ -104,7 +104,9 @@ const operationProgress = $derived(
 )
 const operationActive = $derived(Boolean(operationProgress))
 const operationPercent = $derived(desktopWorkerProgressPercent(operationProgress))
-const operationStageText = $derived(operationProgress ? desktopOperationStageLabel(operationProgress.stage) : '')
+const operationStageText = $derived(
+  operationProgress ? desktopOperationStageLabel(operationProgress.stage, undefined, operationProgress.kind) : '',
+)
 
 const lastExitKind = $derived(detectLastExitKind(desktopState?.last_exit_error))
 const showUpgradeRequiredAlert = $derived(desktopState?.process_state === 'upgrade_required')
@@ -206,14 +208,12 @@ let installingCore = $state(false)
 let installError = $state<DesktopWorkerErrorPresentation | null>(null)
 let lastRollback = $state<DesktopWorkerCoreInstallResult | null>(null)
 
-let lastUpdateSignal = untrack(() => updateSignal)
+let lastUpdateSignal = 0
 
 $effect(() => {
-  if (updateSignal > lastUpdateSignal) {
+  if (shouldRender && updateSignal > lastUpdateSignal) {
     lastUpdateSignal = updateSignal
-    if (shouldRender) {
-      openInstallDialog()
-    }
+    untrack(() => openInstallDialog())
   }
 })
 
@@ -584,12 +584,7 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
           {#if operationProgress}
             <div class="flex flex-col gap-2" data-slot="desktop-worker-operation-progress" aria-live="polite">
               <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="flex min-w-0 flex-wrap items-center gap-2">
-                  <StatusIndicator compact tone="warning" label={operationStageText} />
-                  {#if operationProgress.message}
-                    <span class="truncate text-xs text-muted-foreground">{operationProgress.message}</span>
-                  {/if}
-                </div>
+                <StatusIndicator compact tone="warning" label={operationStageText} />
                 {#if operationProgress.total_bytes != null && operationProgress.total_bytes > 0}
                   <span class="font-technical text-xs text-muted-foreground tabular-nums">
                     {formatBytes(operationProgress.completed_bytes)} / {formatBytes(operationProgress.total_bytes)}
@@ -892,7 +887,7 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
         <Dialog.Description>{m.workers_desktop_offline_dialog_desc()}</Dialog.Description>
       </Dialog.Header>
 
-      <form class="flex min-w-0 flex-col gap-4" onsubmit={handleImportOfflinePackage}>
+      <form class="@container flex min-w-0 flex-col gap-4" onsubmit={handleImportOfflinePackage}>
         <fieldset class="m-0 flex min-w-0 flex-col gap-4 border-0 p-0" disabled={importingOffline}>
           <Field.Field>
             <Field.Label>{m.workers_desktop_offline_kind_label()}</Field.Label>
@@ -979,7 +974,10 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
               </Field.Description>
             </Field.Field>
           {:else}
-            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div
+              class={effectiveOfflineKind === 'engine_audio'
+                ? 'grid grid-cols-1 gap-3 @sm:grid-cols-2'
+                : 'grid grid-cols-1 gap-3'}>
               <Field.Field>
                 <Field.Label for="offline-import-version" hint={m.workers_desktop_offline_version_hint()}>
                   {m.workers_desktop_offline_version_label()}
