@@ -13,13 +13,20 @@ import {
   importDesktopWorkerOfflinePackage,
   installDesktopWorkerCoreUpdate,
   isDesktopWorkerAvailable,
+  isDesktopWorkerReferenceConflict,
+  isDesktopWorkerStoppedForPurge,
   isMacOsManagedSidecar,
+  migrateDesktopWorkerRuntimeRoot,
   openDesktopWorkerLogs,
   pickDesktopWorkerPath,
+  purgeDesktopWorkerStorage,
   restartDesktopWorker,
+  shouldShowIrisStorageTier,
   subscribeDesktopWorkerState,
+  totalDiskUsageBytes,
   type DesktopWorkerState,
 } from '../src/lib/desktop-worker.js'
+import { desktopOperationStageLabel, formatDesktopWorkerError } from '../src/lib/desktop-worker-presentation.js'
 
 const originalWindow = globalThis.window
 
@@ -246,5 +253,118 @@ describe('desktop-worker IPC bridge', () => {
     expect(isMacOsManagedSidecar({ deployment_mode: 'managed_sidecar', os: 'macos' })).toBe(true)
     expect(isMacOsManagedSidecar({ deployment_mode: 'managed_sidecar', os: 'linux' })).toBe(false)
     expect(isMacOsManagedSidecar({ deployment_mode: 'remote', os: 'darwin' })).toBe(false)
+  })
+
+  test('invokes runtime root migration and tiered storage purge with snake_case IPC args', async () => {
+    const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = []
+    installMockTauri((cmd, args) => {
+      calls.push({ cmd, args })
+      if (cmd === 'migrate_desktop_worker_runtime_root') {
+        const targetPath = typeof args?.target_path === 'string' ? args.target_path : SAMPLE_STATE.runtime_root
+        return { ...SAMPLE_STATE, runtime_root: targetPath }
+      }
+      if (cmd === 'purge_desktop_worker_storage') {
+        return {
+          ...SAMPLE_STATE,
+          disk_usage_breakdown: { ...SAMPLE_STATE.disk_usage_breakdown, models: 0 },
+        }
+      }
+      return SAMPLE_STATE
+    })
+
+    const migrated = await migrateDesktopWorkerRuntimeRoot('/mnt/nvme/stravia-worker')
+    expect(migrated.runtime_root).toBe('/mnt/nvme/stravia-worker')
+
+    const purged = await purgeDesktopWorkerStorage(['models', 'engine_audio'], true)
+    expect(purged.disk_usage_breakdown.models).toBe(0)
+
+    expect(calls).toEqual([
+      { cmd: 'migrate_desktop_worker_runtime_root', args: { target_path: '/mnt/nvme/stravia-worker' } },
+      {
+        cmd: 'purge_desktop_worker_storage',
+        args: { scopes: ['models', 'engine_audio'], force_with_references: true },
+      },
+    ])
+  })
+
+  test('computes storage helpers, CE iris tier gating, purge stop guard, and reference conflict detection', () => {
+    expect(
+      totalDiskUsageBytes({
+        worker_core: 100,
+        engine_audio: 200,
+        iris_bundle: 0,
+        models: 300,
+        worker_state: 50,
+      }),
+    ).toBe(650)
+
+    expect(
+      shouldShowIrisStorageTier({
+        hasBrowserCapability: false,
+        breakdown: { worker_core: 100, engine_audio: 0, iris_bundle: 0, models: 0, worker_state: 0 },
+      }),
+    ).toBe(false)
+    expect(
+      shouldShowIrisStorageTier({
+        hasBrowserCapability: true,
+        breakdown: { worker_core: 100, engine_audio: 0, iris_bundle: 0, models: 0, worker_state: 0 },
+      }),
+    ).toBe(true)
+    expect(
+      shouldShowIrisStorageTier({
+        hasBrowserCapability: false,
+        breakdown: { worker_core: 100, engine_audio: 0, iris_bundle: 128, models: 0, worker_state: 0 },
+      }),
+    ).toBe(true)
+
+    expect(isDesktopWorkerStoppedForPurge({ ...SAMPLE_STATE, enabled: false, process_state: 'stopped' })).toBe(true)
+    expect(isDesktopWorkerStoppedForPurge({ ...SAMPLE_STATE, enabled: true, process_state: 'running' })).toBe(false)
+    expect(isDesktopWorkerStoppedForPurge({ ...SAMPLE_STATE, enabled: true, process_state: 'stopped' })).toBe(false)
+    expect(isDesktopWorkerStoppedForPurge({ ...SAMPLE_STATE, enabled: false, process_state: 'draining' })).toBe(false)
+
+    const conflict = isDesktopWorkerReferenceConflict({
+      code: 'RESOURCE_IN_USE',
+      message: 'Referenced by enabled routes',
+      blockers: [{ kind: 'model_backend', id: 'mb_1', label: 'tts-route' }],
+    })
+    expect(conflict?.code).toBe('RESOURCE_IN_USE')
+    expect(conflict?.blockers).toHaveLength(1)
+    expect(
+      isDesktopWorkerReferenceConflict({ code: 'INSUFFICIENT_DISK_SPACE', message: 'not enough space' }),
+    ).toBeNull()
+  })
+
+  test('formats Ticket 04 migration and purge error codes in en-US and zh-CN with raw diagnostic detail', () => {
+    const codes = [
+      'INVALID_MIGRATION_TARGET',
+      'MIGRATION_IN_PROGRESS',
+      'INSUFFICIENT_DISK_SPACE',
+      'MIGRATION_FAILED',
+      'WORKER_MUST_BE_STOPPED',
+      'INVALID_PURGE_SCOPE',
+      'RESOURCE_IN_USE',
+      'PURGE_FAILED',
+    ] as const
+
+    for (const code of codes) {
+      const en = formatDesktopWorkerError({ code, message: `raw detail for ${code}` }, 'en-US')
+      const zh = formatDesktopWorkerError({ code, message: `raw detail for ${code}` }, 'zh-CN')
+      expect(en.code).toBe(code)
+      expect(en.message).not.toBe(`raw detail for ${code}`)
+      expect(en.rawDetail).toBe(`raw detail for ${code}`)
+      expect(zh.code).toBe(code)
+      expect(zh.message).not.toBe(`raw detail for ${code}`)
+      expect(zh.message).not.toBe(en.message)
+      expect(zh.rawDetail).toBe(`raw detail for ${code}`)
+    }
+  })
+
+  test('resolves migration-specific operation progress stage labels in en-US and zh-CN', () => {
+    expect(desktopOperationStageLabel('preparing', 'en-US', 'migration')).toContain('Stopping Sidecar')
+    expect(desktopOperationStageLabel('copying', 'en-US', 'migration')).toContain('Copying')
+    expect(desktopOperationStageLabel('verifying', 'en-US', 'migration')).toContain('SHA-256')
+    expect(desktopOperationStageLabel('renamed', 'en-US', 'migration')).toContain('Switching')
+    expect(desktopOperationStageLabel('verifying', 'zh-CN', 'migration')).toContain('SHA-256')
+    expect(desktopOperationStageLabel('preparing', 'zh-CN', 'migration')).toContain('Sidecar')
   })
 })

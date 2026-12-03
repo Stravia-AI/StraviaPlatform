@@ -161,8 +161,34 @@ export function pickDesktopWorkerPath(options?: PickWorkerPathOptions): Promise<
   return invokeDesktopWorker<string | null>('pick_desktop_worker_path', options ? { options } : undefined)
 }
 
+export type WorkerStoragePurgeScope = 'worker_core' | 'engine_audio' | 'iris_bundle' | 'models' | 'worker_state'
+
+export const WORKER_STORAGE_PURGE_SCOPES: readonly WorkerStoragePurgeScope[] = [
+  'worker_core',
+  'engine_audio',
+  'iris_bundle',
+  'models',
+  'worker_state',
+] as const
+
 export function openDesktopWorkerLogs(): Promise<void> {
   return invokeDesktopWorker<void>('open_desktop_worker_logs')
+}
+
+export function migrateDesktopWorkerRuntimeRoot(targetPath: string): Promise<DesktopWorkerState> {
+  return invokeDesktopWorker<DesktopWorkerState>('migrate_desktop_worker_runtime_root', {
+    target_path: targetPath,
+  })
+}
+
+export function purgeDesktopWorkerStorage(
+  scopes: readonly WorkerStoragePurgeScope[],
+  forceWithReferences = false,
+): Promise<DesktopWorkerState> {
+  return invokeDesktopWorker<DesktopWorkerState>('purge_desktop_worker_storage', {
+    scopes: [...scopes],
+    force_with_references: forceWithReferences,
+  })
 }
 
 export function desktopWorkerStateQueryOptions() {
@@ -297,6 +323,40 @@ export function detectLastExitKind(
     return 'config_error'
   }
   return 'generic'
+}
+
+export function totalDiskUsageBytes(breakdown: DiskUsageBreakdown | null | undefined): number {
+  if (!breakdown) return 0
+  return (
+    Math.max(0, breakdown.worker_core) +
+    Math.max(0, breakdown.engine_audio) +
+    Math.max(0, breakdown.iris_bundle) +
+    Math.max(0, breakdown.models) +
+    Math.max(0, breakdown.worker_state)
+  )
+}
+
+export function isDesktopWorkerStoppedForPurge(state: DesktopWorkerState | null | undefined): boolean {
+  return Boolean(state && !state.enabled && state.process_state === 'stopped')
+}
+
+/**
+ * CE zero-commercial-noise gate for `iris_bundle` storage tier:
+ * show ONLY when EE/browser capability signals exist OR local `iris_bundle` occupies > 0 bytes.
+ */
+export function shouldShowIrisStorageTier(params: {
+  hasBrowserCapability: boolean
+  breakdown: DiskUsageBreakdown | null | undefined
+}): boolean {
+  return params.hasBrowserCapability || (params.breakdown?.iris_bundle ?? 0) > 0
+}
+
+export function isDesktopWorkerReferenceConflict(error: unknown): DesktopWorkerError | null {
+  const parsed = asDesktopWorkerError(error)
+  if (!parsed || parsed.code !== 'RESOURCE_IN_USE' || !parsed.blockers || parsed.blockers.length === 0) {
+    return null
+  }
+  return parsed
 }
 
 export { isTauri }

@@ -134,9 +134,33 @@ export function workerStatusSortOrderWithHost(
   }
 }
 
-export function desktopOperationStageLabel(stage: string | null | undefined, locale: Locale = getLocale()): string {
+export function desktopOperationStageLabel(
+  stage: string | null | undefined,
+  locale: Locale = getLocale(),
+  kind?: string | null,
+): string {
   const options = { locale }
-  switch ((stage ?? '').trim().toLowerCase()) {
+  const normalizedStage = (stage ?? '').trim().toLowerCase()
+  const normalizedKind = (kind ?? '').trim().toLowerCase()
+
+  if (normalizedKind === 'migration') {
+    switch (normalizedStage) {
+      case 'preparing':
+        return m.workers_desktop_stage_migration_preparing({}, options)
+      case 'copying':
+        return m.workers_desktop_stage_migration_copying({}, options)
+      case 'verifying':
+        return m.workers_desktop_stage_migration_verifying({}, options)
+      case 'renamed':
+      case 'activating':
+      case 'starting':
+        return m.workers_desktop_stage_migration_switching({}, options)
+      default:
+        return m.workers_desktop_stage_migration_preparing({}, options)
+    }
+  }
+
+  switch (normalizedStage) {
     case 'preparing':
       return m.workers_desktop_stage_preparing({}, options)
     case 'fetching_manifest':
@@ -200,6 +224,30 @@ export function formatDesktopWorkerError(error: unknown, locale: Locale = getLoc
       break
     case 'PATH_PICKER_FAILED':
       localized = m.workers_desktop_err_picker_failed({}, options)
+      break
+    case 'INVALID_MIGRATION_TARGET':
+      localized = m.workers_desktop_err_invalid_migration_target({}, options)
+      break
+    case 'MIGRATION_IN_PROGRESS':
+      localized = m.workers_desktop_err_migration_in_progress({}, options)
+      break
+    case 'INSUFFICIENT_DISK_SPACE':
+      localized = m.workers_desktop_err_insufficient_disk_space({}, options)
+      break
+    case 'MIGRATION_FAILED':
+      localized = m.workers_desktop_err_migration_failed({}, options)
+      break
+    case 'WORKER_MUST_BE_STOPPED':
+      localized = m.workers_desktop_err_worker_must_be_stopped({}, options)
+      break
+    case 'INVALID_PURGE_SCOPE':
+      localized = m.workers_desktop_err_invalid_purge_scope({}, options)
+      break
+    case 'RESOURCE_IN_USE':
+      localized = m.workers_desktop_err_resource_in_use({}, options)
+      break
+    case 'PURGE_FAILED':
+      localized = m.workers_desktop_err_purge_failed({}, options)
       break
     default:
       localized = null
