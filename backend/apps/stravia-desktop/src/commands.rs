@@ -581,6 +581,14 @@ mod tests {
         fn save_silent_start(&self, _enabled: bool) -> Result<(), String> {
             Ok(())
         }
+
+        fn save_worker_enabled(&self, _enabled: bool) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn save_worker_runtime_root(&self, _root: Option<&std::path::Path>) -> Result<(), String> {
+            Ok(())
+        }
     }
 
     struct NoOwners;
