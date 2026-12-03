@@ -653,12 +653,12 @@ impl AdminService {
                     )
                 });
             super::suspension::decorate(self, &mut snapshot).await?;
-            return Ok(ProviderAllowanceLookup::Snapshot(snapshot));
+            return Ok(ProviderAllowanceLookup::Snapshot(Box::new(snapshot)));
         }
         if provider.credential_invalid() {
-            return Ok(ProviderAllowanceLookup::Snapshot(
+            return Ok(ProviderAllowanceLookup::Snapshot(Box::new(
                 invalid_credential_snapshot(self, &provider, &identity).await,
-            ));
+            )));
         }
         let state = &self.gw.provider_allowance_state;
         let inflight_key = format!("{}:{identity}", provider.id);
@@ -678,14 +678,14 @@ impl AdminService {
                 && current.credential_invalid()
             {
                 let identity = provider_identity(self, &current).await?;
-                return Ok(ProviderAllowanceLookup::Snapshot(
+                return Ok(ProviderAllowanceLookup::Snapshot(Box::new(
                     invalid_credential_snapshot(self, &current, &identity).await,
-                ));
+                )));
             }
             return match result {
                 Some(mut snapshot) => {
                     super::suspension::decorate(self, &mut snapshot).await?;
-                    Ok(ProviderAllowanceLookup::Snapshot(snapshot))
+                    Ok(ProviderAllowanceLookup::Snapshot(Box::new(snapshot)))
                 }
                 None => Ok(ProviderAllowanceLookup::Unavailable),
             };
@@ -695,7 +695,7 @@ impl AdminService {
         };
         let mut snapshot = entry.snapshot.clone();
         super::suspension::decorate(self, &mut snapshot).await?;
-        Ok(ProviderAllowanceLookup::Snapshot(snapshot))
+        Ok(ProviderAllowanceLookup::Snapshot(Box::new(snapshot)))
     }
 
     /// 便捷封装：等待进行中的刷新或返回缓存快照；不支持额度或尚未缓存时返回 `Ok(None)`。
@@ -704,7 +704,7 @@ impl AdminService {
         provider_id: &str,
     ) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
         match self.lookup_provider_allowance(provider_id).await? {
-            ProviderAllowanceLookup::Snapshot(snapshot) => Ok(Some(snapshot)),
+            ProviderAllowanceLookup::Snapshot(snapshot) => Ok(Some(*snapshot)),
             ProviderAllowanceLookup::Unavailable | ProviderAllowanceLookup::Uncached => Ok(None),
         }
     }

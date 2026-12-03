@@ -25,7 +25,7 @@ pub(crate) use service::{ProviderAllowanceState, SAMPLE_INTERVAL};
 pub enum ProviderAllowanceLookup {
     Unavailable,
     Uncached,
-    Snapshot(ProviderAllowanceSnapshot),
+    Snapshot(Box<ProviderAllowanceSnapshot>),
 }
 
 /// One eligible provider's entry in the non-blocking allowance list: identity

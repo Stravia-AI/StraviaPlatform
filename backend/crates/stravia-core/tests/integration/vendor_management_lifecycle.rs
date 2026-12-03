@@ -2283,9 +2283,9 @@ async fn invalid_credentials_pause_cached_and_inflight_allowances_until_repaired
     // 清除凭据异常标志后身份未变且尚未重新抓取，纯读 GET 不主动打上游，返回当前保留的缓存快照；显式刷新才重新获取额度。
     assert_eq!(
         admin.lookup_provider_allowance(&provider.id).await?,
-        stravia_core::admin::provider_allowance::ProviderAllowanceLookup::Snapshot(
+        stravia_core::admin::provider_allowance::ProviderAllowanceLookup::Snapshot(Box::new(
             paused.0.clone()
-        )
+        ))
     );
     upstream.assert_no_request();
 
@@ -3427,7 +3427,9 @@ async fn allowance_get_and_targets_are_pure_reads_without_upstream_side_effects(
     assert!(!targets_after[0].refreshing);
     assert_eq!(
         admin.lookup_provider_allowance(&provider.id).await?,
-        stravia_core::admin::provider_allowance::ProviderAllowanceLookup::Snapshot(refreshed)
+        stravia_core::admin::provider_allowance::ProviderAllowanceLookup::Snapshot(Box::new(
+            refreshed
+        ))
     );
     upstream.assert_no_request();
     Ok(())

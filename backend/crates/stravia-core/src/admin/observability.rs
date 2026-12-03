@@ -1475,12 +1475,60 @@ mod tests {
 
         // 直接写入窄桶：跨供应商 gpt-4o、Claude thinking 变体、以及无目录记录的自定义模型
         for (provider_id, model_key, count, input, output, cache_read, cache_write) in [
-            ("prov-openai", "gpt-4o", 5_i64, Some(100_i64), Some(40_i64), Some(200_i64), Some(10_i64)),
-            ("prov-or", "openai/gpt-4o", 3_i64, Some(50_i64), Some(20_i64), Some(100_i64), None),
-            ("prov-openai", "claude-sonnet-4-5", 4_i64, Some(300_i64), Some(80_i64), None, Some(25_i64)),
-            ("prov-or", "anthropic/claude-sonnet-4-5-thinking", 2_i64, None, Some(20_i64), None, None),
-            ("prov-openai", "lab-a/Custom-Model-X", 1_i64, None, None, None, None),
-            ("prov-or", "lab-b/custom-model-x", 2_i64, None, None, None, None),
+            (
+                "prov-openai",
+                "gpt-4o",
+                5_i64,
+                Some(100_i64),
+                Some(40_i64),
+                Some(200_i64),
+                Some(10_i64),
+            ),
+            (
+                "prov-or",
+                "openai/gpt-4o",
+                3_i64,
+                Some(50_i64),
+                Some(20_i64),
+                Some(100_i64),
+                None,
+            ),
+            (
+                "prov-openai",
+                "claude-sonnet-4-5",
+                4_i64,
+                Some(300_i64),
+                Some(80_i64),
+                None,
+                Some(25_i64),
+            ),
+            (
+                "prov-or",
+                "anthropic/claude-sonnet-4-5-thinking",
+                2_i64,
+                None,
+                Some(20_i64),
+                None,
+                None,
+            ),
+            (
+                "prov-openai",
+                "lab-a/Custom-Model-X",
+                1_i64,
+                None,
+                None,
+                None,
+                None,
+            ),
+            (
+                "prov-or",
+                "lab-b/custom-model-x",
+                2_i64,
+                None,
+                None,
+                None,
+                None,
+            ),
         ] {
             sqlx::query(
                 "INSERT INTO stats_model_breakdown_buckets

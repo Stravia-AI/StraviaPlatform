@@ -662,11 +662,11 @@ impl PluginMarketplace {
         if let Some(v) = enabled {
             source.enabled = v;
         }
-        if let Some(v) = include_prerelease {
-            if source.include_prerelease != v {
-                source.include_prerelease = v;
-                source.succeeded_at = None;
-            }
+        if let Some(v) = include_prerelease
+            && source.include_prerelease != v
+        {
+            source.include_prerelease = v;
+            source.succeeded_at = None;
         }
         self.store
             .put_source(&source, Some(&expected))
@@ -924,7 +924,7 @@ impl PluginMarketplace {
         }
 
         enum CandidateWork {
-            Reused(CachedCatalog, Vec<(String, String, String)>),
+            Reused(ResolvedCatalog),
             Fetch {
                 release: Release,
                 key_verified: bool,
@@ -935,10 +935,9 @@ impl PluginMarketplace {
             .into_iter()
             .enumerate()
             .map(|(index, release)| {
-                if let Some((cached, digests)) =
-                    try_reuse_cached_catalog(source, &release, &existing_by_id)
+                if let Some(resolved) = try_reuse_cached_catalog(source, &release, &existing_by_id)
                 {
-                    CandidateWork::Reused(cached, digests)
+                    CandidateWork::Reused(resolved)
                 } else {
                     CandidateWork::Fetch {
                         release,
@@ -953,7 +952,7 @@ impl PluginMarketplace {
         let mut results = stream::iter(work)
             .map(|item| async move {
                 match item {
-                    CandidateWork::Reused(cached, digests) => Ok(Some((cached, digests))),
+                    CandidateWork::Reused(resolved) => Ok(Some(resolved)),
                     CandidateWork::Fetch {
                         release,
                         key_verified,
@@ -975,7 +974,7 @@ impl PluginMarketplace {
                         seen_digests.push(tuple);
                     }
                 }
-                catalogs.push(cached);
+                catalogs.push(*cached);
             }
         }
         drop(results);
@@ -1023,11 +1022,14 @@ fn asset_within_limit(release: &Release, name: &str, limit: usize) -> bool {
     unique_asset(release, name).is_some_and(|asset| asset.size <= limit as u64)
 }
 
+type SeenDigest = (String, String, String);
+type ResolvedCatalog = (Box<CachedCatalog>, Vec<SeenDigest>);
+
 fn try_reuse_cached_catalog(
     source: &PluginSourceSummary,
     release: &Release,
     existing_by_id: &HashMap<u64, CachedCatalog>,
-) -> Option<(CachedCatalog, Vec<(String, String, String)>)> {
+) -> Option<ResolvedCatalog> {
     let cached = existing_by_id.get(&release.id)?;
     if cached.release_tag != release.tag || cached.prerelease != release.prerelease {
         return None;
@@ -1072,7 +1074,7 @@ fn try_reuse_cached_catalog(
         .collect();
     let mut reused = cached.clone();
     reused.release_url = release.url.clone();
-    Some((reused, digests))
+    Some((Box::new(reused), digests))
 }
 
 async fn fetch_catalog_release(
@@ -1081,7 +1083,7 @@ async fn fetch_catalog_release(
     source: &PluginSourceSummary,
     release: Release,
     key_verified: bool,
-) -> Result<Option<(CachedCatalog, Vec<(String, String, String)>)>, MarketError> {
+) -> Result<Option<ResolvedCatalog>, MarketError> {
     let (bytes, sig_bytes) = if key_verified {
         tokio::try_join!(
             session.asset(repo, &release, CATALOG, 256 * 1024, None),
@@ -1153,7 +1155,7 @@ async fn fetch_catalog_release(
         unique_asset(&release, PUBLIC_KEY).and_then(|a| a.updated_at.clone());
 
     Ok(Some((
-        CachedCatalog {
+        Box::new(CachedCatalog {
             source_id: source.id.clone(),
             release_id: release.id,
             release_tag: release.tag,
@@ -1168,7 +1170,7 @@ async fn fetch_catalog_release(
             catalog_updated_at,
             signature_updated_at,
             public_key_updated_at,
-        },
+        }),
         digests,
     )))
 }
