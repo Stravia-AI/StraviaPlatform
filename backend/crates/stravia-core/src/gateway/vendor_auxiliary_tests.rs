@@ -1567,6 +1567,194 @@ async fn codex_allowance_transient_refresh_failure_keeps_provider_valid() -> any
 }
 
 #[tokio::test]
+async fn codex_expired_allowance_refreshes_then_non_401_failure_returns_error_snapshot_and_caches_it()
+-> anyhow::Result<()> {
+    let server = local_tls_server(2, move |request| {
+        if request.path == "/oauth/token" {
+            return LocalResponse::json(json!({
+                "access_token": "synthetic-new-access",
+                "refresh_token": "synthetic-rotated-refresh",
+                "expires_in": 3600
+            }));
+        }
+        LocalResponse {
+            status: "403 Forbidden",
+            ..LocalResponse::json(json!({"error": {"message": "Verify your account to continue."}}))
+        }
+    })
+    .await?;
+    let (_directory, gateway) = gateway_for(&server, &["openai-codex"]).await?;
+    let provider = synthetic_oauth_provider(&gateway, "openai-codex", true).await?;
+
+    let snapshot = with_real_time_limit(gateway.admin().refresh_provider_allowance(&provider.id))
+        .await??
+        .context("OAuth refresh followed by non-401 error must return an error snapshot instead of None/404")?;
+    assert_eq!(snapshot.status, ProviderAllowanceStatus::Error);
+    assert_eq!(
+        snapshot.error.as_ref().map(|error| error.category),
+        Some(crate::admin::provider_allowance::ProviderAllowanceErrorCategory::Authentication)
+    );
+    assert!(
+        !gateway
+            .admin()
+            .get_provider(&provider.id)
+            .await?
+            .credential_invalid(),
+        "403 must not mark OAuth credentials invalid"
+    );
+    let cached = gateway
+        .admin()
+        .get_provider_allowance(&provider.id)
+        .await?
+        .context("failed snapshot should be cached under the refreshed token identity")?;
+    assert_eq!(cached.status, ProviderAllowanceStatus::Error);
+    assert_eq!(
+        cached.error.as_ref().map(|error| error.category),
+        Some(crate::admin::provider_allowance::ProviderAllowanceErrorCategory::Authentication)
+    );
+    let observed = with_real_time_limit(server.task).await???;
+    assert_eq!(observed.len(), 2);
+    assert_eq!(observed[0].path, "/oauth/token");
+    assert_eq!(observed[1].path, "/backend-api/wham/usage");
+    assert_eq!(
+        observed[1].headers.get("authorization").map(String::as_str),
+        Some("Bearer synthetic-new-access")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_provider_allowances_does_not_head_of_line_block_behind_a_slow_provider()
+-> anyhow::Result<()> {
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed([DEEPSEEK_HOST.to_string()])?;
+    let certificate_der = cert.der().to_vec();
+    let private_key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+    let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.der().clone()], private_key)?;
+    tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(tls_config));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+
+    let release_slow = Arc::new(Notify::new());
+    let release_slow_for_server = release_slow.clone();
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<String>();
+    let server_task = tokio::spawn(async move {
+        let mut handlers = Vec::new();
+        for _ in 0..5 {
+            let (socket, _) = listener.accept().await?;
+            let acceptor = acceptor.clone();
+            let release_slow = release_slow_for_server.clone();
+            let seen_tx = seen_tx.clone();
+            handlers.push(tokio::spawn(async move {
+                let mut socket = acceptor.accept(socket).await?;
+                let request = read_http_request(&mut socket).await?;
+                let auth = request
+                    .headers
+                    .get("authorization")
+                    .cloned()
+                    .unwrap_or_default();
+                let _ = seen_tx.send(auth.clone());
+                let reply = match auth.as_str() {
+                    "Bearer deepseek-key-1" => LocalResponse {
+                        release: Some(release_slow),
+                        ..LocalResponse::json(json!({
+                            "is_available": true,
+                            "balance_infos": [{"currency": "USD", "total_balance": "1.00"}]
+                        }))
+                    },
+                    "Bearer deepseek-key-2" => LocalResponse {
+                        status: "500 Internal Server Error",
+                        ..LocalResponse::json(json!({"error": "upstream boom"}))
+                    },
+                    _ => LocalResponse::json(json!({
+                        "is_available": true,
+                        "balance_infos": [{"currency": "USD", "total_balance": "5.00"}]
+                    })),
+                };
+                write_local_response(&mut socket, reply).await?;
+                Ok::<_, anyhow::Error>(())
+            }));
+        }
+        for handler in handlers {
+            handler.await??;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let server = LocalTlsServer {
+        address,
+        certificate_der,
+        requests: mpsc::unbounded_channel().1,
+        task: tokio::spawn(async { Ok(Vec::new()) }),
+    };
+    let (_directory, gateway) = gateway_for(&server, &[]).await?;
+    for index in 1..=5 {
+        create_vendor_provider(
+            &gateway,
+            &format!("DeepSeek Batch {index}"),
+            "deepseek",
+            "default",
+            "openai-compatible",
+            "https://api.deepseek.com",
+            ProviderCredentialInput::ApiKey {
+                value: format!("deepseek-key-{index}"),
+            },
+        )
+        .await?;
+    }
+
+    let admin = gateway.admin();
+    let batch = tokio::spawn(async move { admin.list_provider_allowances().await });
+
+    // Provider #5 must be dispatched while provider #1 is still blocked in slot 0.
+    let mut saw_fifth = false;
+    with_real_time_limit(async {
+        while let Some(auth) = seen_rx.recv().await {
+            if auth == "Bearer deepseek-key-5" {
+                saw_fifth = true;
+                break;
+            }
+        }
+    })
+    .await?;
+    assert!(
+        saw_fifth,
+        "5th provider must start without waiting for blocked 1st provider"
+    );
+
+    release_slow.notify_waiters();
+    let snapshots = with_real_time_limit(batch).await???;
+    with_real_time_limit(server_task).await???;
+
+    let names: Vec<_> = snapshots
+        .iter()
+        .map(|snapshot| snapshot.provider_name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "DeepSeek Batch 1",
+            "DeepSeek Batch 2",
+            "DeepSeek Batch 3",
+            "DeepSeek Batch 4",
+            "DeepSeek Batch 5",
+        ]
+    );
+    assert_eq!(snapshots[0].status, ProviderAllowanceStatus::Fresh);
+    assert_eq!(snapshots[1].status, ProviderAllowanceStatus::Error);
+    assert_eq!(snapshots[2].status, ProviderAllowanceStatus::Fresh);
+    assert_eq!(snapshots[3].status, ProviderAllowanceStatus::Fresh);
+    assert_eq!(snapshots[4].status, ProviderAllowanceStatus::Fresh);
+    Ok(())
+}
+
+#[tokio::test]
 async fn codex_discovery_transient_refresh_failure_keeps_provider_valid() -> anyhow::Result<()> {
     codex_auxiliary_refresh_case(true, false, "503 Service Unavailable", "200 OK").await
 }

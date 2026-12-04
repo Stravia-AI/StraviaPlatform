@@ -104,6 +104,16 @@ impl ProviderAllowanceState {
     async fn cache_snapshot(
         &self,
         identity: &str,
+        snapshot: ProviderAllowanceSnapshot,
+    ) -> ProviderAllowanceSnapshot {
+        self.cache_snapshot_with_previous_identity(identity, None, snapshot)
+            .await
+    }
+
+    async fn cache_snapshot_with_previous_identity(
+        &self,
+        identity: &str,
+        previous_identity: Option<&str>,
         mut snapshot: ProviderAllowanceSnapshot,
     ) -> ProviderAllowanceSnapshot {
         let now = self.elapsed_millis();
@@ -114,8 +124,16 @@ impl ProviderAllowanceState {
         } else if snapshot.status == ProviderAllowanceStatus::Stale {
             // Read the raw entry, not `cached`: a refresh may have held the
             // previous snapshot while its absolute retention deadline elapsed.
-            let previous: Option<Arc<CacheEntry>> =
+            // When an in-flight OAuth token refresh rotated `identity` on the
+            // same connection, fall back to `previous_identity` so last-good
+            // retention carries over without extending its deadline.
+            let mut previous: Option<Arc<CacheEntry>> =
                 self.inner.cache.get(CACHE_DOMAIN, identity).await;
+            if previous.is_none()
+                && let Some(prev_id) = previous_identity.filter(|prev| *prev != identity)
+            {
+                previous = self.inner.cache.get(CACHE_DOMAIN, prev_id).await;
+            }
             let expires_at = previous
                 .as_ref()
                 .and_then(|entry| entry.last_good_expires_at_millis);
@@ -885,7 +903,7 @@ async fn list_provider_allowances(
     force: bool,
 ) -> anyhow::Result<Vec<ProviderAllowanceSnapshot>> {
     let providers = eligible_allowance_providers(admin).await?;
-    let results = stream::iter(providers.into_iter().map(|provider| {
+    let mut results = stream::iter(providers.into_iter().map(|provider| {
         let admin = admin.clone();
         async move {
             let provider_for_error = provider.clone();
@@ -909,10 +927,18 @@ async fn list_provider_allowances(
             }
         }
     }))
-    .buffered(MAX_PARALLEL_REFRESHES)
+    .buffer_unordered(MAX_PARALLEL_REFRESHES)
     .collect::<Vec<_>>()
-    .await;
-    Ok(results.into_iter().flatten().collect())
+    .await
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    results.sort_by(|left, right| {
+        left.provider_name
+            .cmp(&right.provider_name)
+            .then_with(|| left.provider_id.cmp(&right.provider_id))
+    });
+    Ok(results)
 }
 
 async fn fetch_provider_allowance(
@@ -1058,17 +1084,35 @@ async fn register_allowance_fetch(
                             invalid_credential_snapshot(&admin, &current, &identity).await,
                         ));
                     }
+                    let current_oauth = if current.auth_mode.trim() == "oauth" {
+                        admin
+                            .gw
+                            .storage
+                            .oauth_credentials()
+                            .get(&provider_id)
+                            .await?
+                    } else {
+                        None
+                    };
+                    let configuration_digest = provider_configuration_digest(&admin, &current)?;
+                    let current_identity = provider_identity_with_oauth(
+                        configuration_digest.clone(),
+                        current_oauth.as_ref(),
+                    );
                     if !current.is_enabled
                         || !eligible_allowance_provider(&admin, &current)
-                        || provider_identity(&admin, &current).await? != identity_for_future
+                        || current_identity != identity_for_future
                     {
                         return Ok(None);
                     }
 
                     // Refresh may change OAuth secrets, but never the provider
                     // configuration or the admitted plugin descriptor.
-                    let configuration_fingerprint =
-                        provider_configuration_digest(&admin, &current)?.finalize();
+                    let configuration_fingerprint = configuration_digest.finalize();
+                    let initial_provider_revision = current.revision;
+                    let initial_oauth_connection_id = current_oauth
+                        .as_ref()
+                        .map(|credential| credential.connection_id.clone());
                     let context = VendorCallContext::new(
                         stravia_runtime_contract::CancellationToken::new(),
                         stravia_runtime_contract::Deadline::fixed(Instant::now() + REQUEST_TIMEOUT),
@@ -1170,6 +1214,7 @@ async fn register_allowance_fetch(
                                     provider_id = %provider_id,
                                     category = ?category,
                                     upstream_status = ?upstream_status,
+                                    error = %error,
                                     "provider allowance fetch failed"
                                 );
                                 let allowance_error = account_hold_signal
@@ -1215,10 +1260,18 @@ async fn register_allowance_fetch(
                         };
                         identity
                     } else {
-                        let identity = provider_identity(&admin, &latest).await?;
-                        if identity != identity_for_future {
+                        let Some(identity) = failed_execution_identity(
+                            &admin,
+                            &latest,
+                            configuration_fingerprint.as_slice(),
+                            initial_provider_revision,
+                            initial_oauth_connection_id.as_deref(),
+                            &identity_for_future,
+                        )
+                        .await?
+                        else {
                             return Ok(None);
-                        }
+                        };
                         identity
                     };
 
@@ -1248,7 +1301,15 @@ async fn register_allowance_fetch(
                         )
                         .await?
                     } else {
-                        Some(provider_identity(&admin, &latest).await?)
+                        failed_execution_identity(
+                            &admin,
+                            &latest,
+                            configuration_fingerprint.as_slice(),
+                            initial_provider_revision,
+                            initial_oauth_connection_id.as_deref(),
+                            &identity_for_future,
+                        )
+                        .await?
                     };
                     if fenced_identity.as_deref() != Some(publication_identity.as_str()) {
                         return Ok(None);
@@ -1337,7 +1398,13 @@ async fn register_allowance_fetch(
                             .await;
                     }
 
-                    snapshot = state.cache_snapshot(&publication_identity, snapshot).await;
+                    snapshot = state
+                        .cache_snapshot_with_previous_identity(
+                            &publication_identity,
+                            Some(&identity_for_future),
+                            snapshot,
+                        )
+                        .await;
                     Ok(Some(snapshot))
                 }
                 .await;
@@ -1582,6 +1649,49 @@ async fn successful_execution_identity(
             .as_ref()
             .filter(|_| provider.auth_mode.trim() == "oauth"),
     )))
+}
+
+/// 在额度请求失败时校验 Provider 配置、版本与 OAuth 连接身份是否仍一致：
+/// 允许同一连接在本次刷新期间完成 OAuth 令牌续期，避免因 access token 变化
+/// 误把失败结果丢弃为 `Ok(None)`（404）；但若连接被重新授权或配置已变更则仍丢弃。
+async fn failed_execution_identity(
+    admin: &AdminService,
+    provider: &Provider,
+    configuration_fingerprint: &[u8],
+    expected_revision: i64,
+    expected_oauth_connection_id: Option<&str>,
+    expected_identity: &str,
+) -> anyhow::Result<Option<String>> {
+    let digest = provider_configuration_digest(admin, provider)?;
+    if digest.clone().finalize().as_slice() != configuration_fingerprint
+        || provider.revision != expected_revision
+    {
+        return Ok(None);
+    }
+    if provider.auth_mode.trim() == "oauth" {
+        let credential = admin
+            .gw
+            .storage
+            .oauth_credentials()
+            .get(&provider.id)
+            .await?;
+        if credential
+            .as_ref()
+            .map(|credential| credential.connection_id.as_str())
+            != expected_oauth_connection_id
+        {
+            return Ok(None);
+        }
+        return Ok(Some(provider_identity_with_oauth(
+            digest,
+            credential.as_ref(),
+        )));
+    }
+    let identity = provider_identity_with_oauth(digest, None);
+    if identity != expected_identity {
+        return Ok(None);
+    }
+    Ok(Some(identity))
 }
 
 const MAX_VERIFICATION_URL_LEN: usize = 4096;
@@ -2360,6 +2470,47 @@ mod tests {
         let recovered = state.cached("identity-hash").await.expect("new success");
         assert_eq!(recovered.snapshot, fresh);
         assert!(state.is_recently_sampled(&recovered));
+    }
+
+    #[tokio::test]
+    async fn cache_snapshot_carries_stale_retention_across_rotated_identity_without_extending_deadline()
+     {
+        let mut state = ProviderAllowanceState::new(RuntimeCache::tinyufo(1024 * 1024));
+        let fresh = cached_snapshot(ProviderAllowanceStatus::Fresh);
+        state
+            .cache_snapshot("old-token-identity", fresh.clone())
+            .await;
+        Arc::get_mut(&mut state.inner)
+            .expect("sole state owner")
+            .started_at = Instant::now() - SNAPSHOT_RETENTION / 2;
+        let mut stale = fresh.clone();
+        stale.status = ProviderAllowanceStatus::Stale;
+        stale.error = Some(safe_error(
+            ProviderAllowanceErrorCategory::UpstreamUnavailable,
+        ));
+
+        let carried = state
+            .cache_snapshot_with_previous_identity(
+                "new-token-identity",
+                Some("old-token-identity"),
+                stale.clone(),
+            )
+            .await;
+        assert_eq!(carried, stale);
+        let cached = state
+            .cached("new-token-identity")
+            .await
+            .expect("stale snapshot carried across rotated token identity");
+        assert_eq!(cached.snapshot, stale);
+        assert!(!state.is_recently_sampled(&cached));
+
+        Arc::get_mut(&mut state.inner)
+            .expect("sole state owner")
+            .started_at = Instant::now() - SNAPSHOT_RETENTION - Duration::from_secs(1);
+        assert!(
+            state.cached("new-token-identity").await.is_none(),
+            "carried stale snapshot must not extend original last-good retention"
+        );
     }
 
     #[tokio::test]
