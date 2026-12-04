@@ -470,8 +470,8 @@ pub(super) fn catalog_channels(
             provider_id,
             "grok",
             "grok",
-            "open-responses",
-            "https://cli-chat-proxy.grok.com/v1",
+            "cursor-run-inference-v1",
+            "https://api2.cursor.sh",
             CatalogAuthMode::OAuth,
         ));
     }
@@ -525,8 +525,8 @@ mod tests {
             .find(|channel| channel.id == "grok")
             .expect("Grok OAuth channel should be available");
         assert_eq!(grok.label, "grok");
-        assert_eq!(grok.protocol, "open-responses");
-        assert_eq!(grok.base_url, "https://cli-chat-proxy.grok.com/v1");
+        assert_eq!(grok.protocol, "cursor-run-inference-v1");
+        assert_eq!(grok.base_url, "https://api2.cursor.sh");
         assert_eq!(grok.auth_mode, CatalogAuthMode::OAuth);
     }
 }

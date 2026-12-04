@@ -314,7 +314,128 @@ async fn opencode_native_identity_follows_prompt_and_conversation_across_gateway
 
 #[derive(Clone, Default)]
 struct GrokCapture {
-    ordinals: Arc<Mutex<Vec<String>>>,
+    conversations: Arc<Mutex<Vec<String>>>,
+    invocations: Arc<Mutex<std::collections::HashMap<String, Arc<tokio::sync::Notify>>>>,
+}
+
+fn proto_len(field: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut tag = ((field as u64) << 3) | 2;
+    loop {
+        let mut b = (tag & 0x7f) as u8;
+        tag >>= 7;
+        if tag != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if tag == 0 {
+            break;
+        }
+    }
+    let mut len = payload.len() as u64;
+    loop {
+        let mut b = (len & 0x7f) as u8;
+        len >>= 7;
+        if len != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if len == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+fn proto_varint(field: u32, mut val: u64) -> Vec<u8> {
+    let mut out = vec![((field as u8) << 3)];
+    loop {
+        let mut b = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if val == 0 {
+            break;
+        }
+    }
+    out
+}
+
+fn connect_envelope(flags: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.push(flags);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn read_proto_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut out = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let b = *data.get(*pos)?;
+        *pos += 1;
+        out |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Some(out);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn proto_field_bytes(data: &[u8], target: u32) -> Option<&[u8]> {
+    let mut pos = 0;
+    while pos < data.len() {
+        let tag = read_proto_varint(data, &mut pos)?;
+        let field = (tag >> 3) as u32;
+        let wt = (tag & 7) as u8;
+        match wt {
+            0 => {
+                let _ = read_proto_varint(data, &mut pos)?;
+            }
+            1 => pos += 8,
+            2 => {
+                let len = read_proto_varint(data, &mut pos)? as usize;
+                let slice = data.get(pos..pos + len)?;
+                pos += len;
+                if field == target {
+                    return Some(slice);
+                }
+            }
+            5 => pos += 4,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn proto_field_u64(data: &[u8], target: u32) -> Option<u64> {
+    let mut pos = 0;
+    while pos < data.len() {
+        let tag = read_proto_varint(data, &mut pos)?;
+        let field = (tag >> 3) as u32;
+        let wt = (tag & 7) as u8;
+        match wt {
+            0 => {
+                let v = read_proto_varint(data, &mut pos)?;
+                if field == target {
+                    return Some(v);
+                }
+            }
+            1 => pos += 8,
+            2 => {
+                let len = read_proto_varint(data, &mut pos)? as usize;
+                pos += len;
+            }
+            5 => pos += 4,
+            _ => return None,
+        }
+    }
+    None
 }
 
 async fn grok_upstream(
@@ -322,89 +443,99 @@ async fn grok_upstream(
     headers: HeaderMap,
     request: AxumRequest,
 ) -> Response {
-    let ordinal = headers
-        .get("x-grok-turn-idx")
+    let path = request.uri().path().to_owned();
+    let req_id = headers
+        .get("x-request-id")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("missing")
+        .unwrap_or("")
         .to_owned();
-    let _ = to_bytes(request.into_body(), 4 * 1024 * 1024)
+    let body = to_bytes(request.into_body(), 4 * 1024 * 1024)
         .await
         .unwrap();
-    let number = {
-        let mut values = capture.ordinals.lock();
-        values.push(ordinal);
-        values.len()
-    };
-    if number == 4 {
+
+    if path == "/aiserver.v1.BidiService/BidiAppend" {
+        let seqno = proto_field_u64(&body, 3).unwrap_or(0);
+        if seqno == 0 {
+            let conv_id = proto_field_bytes(&body, 4)
+                .and_then(|msg| proto_field_bytes(msg, 1))
+                .and_then(|rr| proto_field_bytes(rr, 1))
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or("missing")
+                .to_owned();
+            let number = {
+                let mut convs = capture.conversations.lock();
+                convs.push(conv_id);
+                convs.len()
+            };
+            if number == 4 {
+                return Response::builder()
+                    .status(400)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"code":"invalid_argument","message":"scripted failure"}"#,
+                    ))
+                    .unwrap();
+            }
+        } else if seqno == 1 {
+            let notify = {
+                let mut map = capture.invocations.lock();
+                map.entry(req_id)
+                    .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+                    .clone()
+            };
+            notify.notify_one();
+        }
         return Response::builder()
-            .status(400)
-            .header("content-type", "application/json")
-            .body(Body::from(
-                r#"{"error":{"type":"invalid_request_error","message":"scripted failure"}}"#,
-            ))
+            .status(200)
+            .header("content-type", "application/proto")
+            .body(Body::empty())
             .unwrap();
     }
-    let item = if number == 1 {
-        json!({"id":"fc_fixture","type":"function_call","status":"completed","call_id":"call_fixture","name":"lookup","arguments":"{}"})
-    } else {
-        json!({"id":format!("msg_{number}"),"type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"READY","annotations":[]}]})
-    };
-    let completed = json!({"id":format!("resp_{number}"),"object":"response","created_at":1,"completed_at":2,
-        "status":"completed","model":"grok-4.6","output":[item],
-        "usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2,"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}},
-        "incomplete_details":null,"previous_response_id":null,"instructions":null,"error":null,"tools":[],"tool_choice":"auto",
-        "truncation":"disabled","parallel_tool_calls":true,"text":{"format":{"type":"text"}},"top_p":null,"presence_penalty":null,
-        "frequency_penalty":null,"top_logprobs":null,"temperature":null,"reasoning":null,"max_output_tokens":null,"max_tool_calls":null,
-        "store":false,"background":false,"service_tier":"default","metadata":{},"safety_identifier":null,"prompt_cache_key":null});
-    let mut created = completed.clone();
-    created["status"] = json!("in_progress");
-    created["output"] = json!([]);
-    created["usage"] = Value::Null;
-    let mut added = item.clone();
-    added["status"] = json!("in_progress");
-    if number == 1 {
-        added["arguments"] = json!("");
-    } else {
-        added["content"] = json!([]);
+
+    if path == "/aiserver.v1.InferenceService/RunInferenceSSE" {
+        let number = capture.conversations.lock().len();
+        let notify = {
+            let mut map = capture.invocations.lock();
+            map.entry(req_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+                .clone()
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
+        tokio::spawn(async move {
+            let req_model = proto_len(1, b"grok-4.6");
+            let mut run_ready = proto_len(1, &req_model);
+            run_ready.extend(proto_len(17, b"fp-1"));
+            let ready_frame = connect_envelope(0x00, &proto_len(2, &run_ready));
+            let _ = tx.send(Ok(bytes::Bytes::from(ready_frame))).await;
+            notify.notified().await;
+
+            let stream_resp = if number == 1 {
+                let mut tc = proto_len(1, b"call_fixture");
+                tc.extend(proto_len(2, b"lookup"));
+                tc.extend(proto_len(3, b"{}"));
+                tc.extend(proto_varint(4, 1));
+                proto_len(2, &tc)
+            } else {
+                let txt = proto_len(1, b"READY");
+                proto_len(1, &txt)
+            };
+            let mut inv_resp = proto_len(1, b"inv-1");
+            inv_resp.extend(proto_len(2, &stream_resp));
+            let mut out = connect_envelope(0x00, &proto_len(3, &inv_resp));
+            let inv_end = proto_len(1, b"inv-1");
+            out.extend(connect_envelope(0x00, &proto_len(4, &inv_end)));
+            out.extend(connect_envelope(0x02, b"{}"));
+            let _ = tx.send(Ok(bytes::Bytes::from(out))).await;
+        });
+        let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+        return Response::builder()
+            .status(200)
+            .header("content-type", "application/connect+proto")
+            .body(Body::from_stream(stream))
+            .unwrap();
     }
-    let mut events = vec![
-        json!({"type":"response.created","response":created}),
-        json!({"type":"response.output_item.added","output_index":0,"item":added}),
-    ];
-    if number == 1 {
-        events.extend([
-            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":item["id"],"delta":"{}"}),
-            json!({"type":"response.function_call_arguments.done","output_index":0,"item_id":item["id"],"arguments":"{}"}),
-        ]);
-    } else {
-        let part = item["content"][0].clone();
-        let mut empty = part.clone();
-        empty["text"] = json!("");
-        events.extend([
-            json!({"type":"response.content_part.added","output_index":0,"content_index":0,"item_id":item["id"],"part":empty}),
-            json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":item["id"],"delta":"READY"}),
-            json!({"type":"response.output_text.done","output_index":0,"content_index":0,"item_id":item["id"],"text":"READY"}),
-            json!({"type":"response.content_part.done","output_index":0,"content_index":0,"item_id":item["id"],"part":part}),
-        ]);
-    }
-    events.push(json!({"type":"response.output_item.done","output_index":0,"item":item}));
-    events.push(json!({"type":"response.completed","response":completed}));
-    let stream = events
-        .into_iter()
-        .enumerate()
-        .map(|(i, mut event)| {
-            event["sequence_number"] = json!(i);
-            format!(
-                "event: {}\ndata: {event}\n\n",
-                event["type"].as_str().unwrap()
-            )
-        })
-        .collect::<String>();
-    Response::builder()
-        .status(200)
-        .header("content-type", "text/event-stream")
-        .body(Body::from(stream))
-        .unwrap()
+
+    Response::builder().status(404).body(Body::empty()).unwrap()
 }
 
 async fn configure_grok(gateway: &Gateway, url: String) -> anyhow::Result<(String, String)> {
@@ -413,9 +544,9 @@ async fn configure_grok(gateway: &Gateway, url: String) -> anyhow::Result<(Strin
         .storage
         .providers()
         .create(CreateProviderRecord {
-            name: "Grok ordinal fixture".into(),
+            name: "Grok conversation fixture".into(),
             vendor: Some("xai-grok".into()),
-            protocol: "open-responses".into(),
+            protocol: "cursor-run-inference-v1".into(),
             base_url: url,
             preset_key: None,
             channel: Some("grok".into()),
@@ -469,7 +600,6 @@ async fn send_grok(
             Request::post("/v1/responses")
                 .header("content-type", "application/json")
                 .header("authorization", format!("Bearer {token}"))
-                .header("x-grok-turn-idx", "999")
                 .body(Body::from(body.to_string()))?,
         )
         .await?;
@@ -561,11 +691,26 @@ async fn grok_ordinal_tracks_user_prompts_not_tool_legs_and_survives_restart() -
         assert_eq!(result.0, StatusCode::OK, "{}", result.1);
     }
     {
-        let ordinals = capture.ordinals.lock();
-        assert_eq!(&ordinals[..6], &["1", "1", "2", "3", "4", "5"]);
-        let mut concurrent = ordinals[6..].to_vec();
-        concurrent.sort_unstable();
-        assert_eq!(concurrent, ["1", "6", "6"]);
+        let conversations = capture.conversations.lock();
+        assert_eq!(conversations.len(), 9);
+        let root = &conversations[0];
+        uuid::Uuid::parse_str(root)?;
+        for conv in &conversations[..6] {
+            assert_eq!(
+                conv, root,
+                "conversation_id must stay stable across tool legs, replay, and restart"
+            );
+        }
+        let matching = conversations[6..].iter().filter(|c| *c == root).count();
+        let distinct = conversations[6..].iter().filter(|c| *c != root).count();
+        assert_eq!(
+            matching, 2,
+            "concurrent owner branches share conversation_id"
+        );
+        assert_eq!(
+            distinct, 1,
+            "separate principal gets isolated conversation_id"
+        );
     }
     gateway.shutdown().await;
     server.abort();
