@@ -105,7 +105,7 @@ for (const routePath of ['/stats']) {
     await expect(page.getByRole('button', { name: /Retry/ })).toHaveCount(0)
   })
 
-  test(`${routePath} binds seconds and TPS to independent zero-based linear axes`, async ({ page }) => {
+  test(`${routePath} binds seconds and TPS to independent adaptive linear axes`, async ({ page }) => {
     await stubTraffic(page, { requests: 12, failed: 0, upstreamErrors: 0 })
     const start = new Date(2026, 8, 26, 12).getTime()
     await page.clock.setFixedTime(start + 4 * 3_600_000 + 5 * 60_000)
@@ -135,18 +135,18 @@ for (const routePath of ['/stats']) {
     expect(await tps.evaluate((el) => getComputedStyle(el).strokeDasharray)).not.toBe('none')
     await waitForSettledLatencyCurves(chart)
     const baseline = await axisGeometry(chart)
-    expect(baseline.leftTicks[0]).toBe(0)
-    expect(baseline.rightTicks[0]).toBe(0)
-    expect(baseline.leftTicks.at(-1)!).toBeGreaterThan(0.5)
-    expect(baseline.rightTicks.at(-1)!).toBeGreaterThan(10_000)
+    expect(baseline.leftTicks[0]).toBeLessThanOrEqual(0.2)
+    expect(baseline.rightTicks[0]).toBeLessThanOrEqual(10_000)
+    expect(baseline.leftTicks.at(-1)!).toBeGreaterThanOrEqual(1)
+    expect(baseline.rightTicks.at(-1)!).toBeGreaterThanOrEqual(50_000)
     for (const [axis, value, curveY] of [
       [baseline.leftPositions, 0.2, baseline.firstTokenY],
       [baseline.rightPositions, 10_000, baseline.tpsY],
     ] as const) {
-      const zero = axis[0]
+      const lower = axis[0]
       const upper = axis.at(-1)!
       // 真实数值按轴的线性刻度定位；不能仅配上独立标签却绘制归一化伪坐标。
-      const expectedY = zero.y + ((upper.y - zero.y) * value) / upper.value
+      const expectedY = lower.y + ((upper.y - lower.y) * (value - lower.value)) / (upper.value - lower.value)
       expect(Math.abs(curveY - expectedY)).toBeLessThan(8)
     }
     const firstPoints = await curvePoints(firstToken)
@@ -154,7 +154,7 @@ for (const routePath of ['/stats']) {
     // 相同比例的原始数值应覆盖相同高度，而非让秒值被 TPS 的量级压扁。
     expect(Math.abs(firstPoints[0].y - tpsPoints[0].y)).toBeLessThan(1)
     expect(Math.abs(firstPoints.at(-1)!.y - tpsPoints.at(-1)!.y)).toBeLessThan(1)
-    expect(Math.abs(firstPoints[0].y - firstPoints.at(-1)!.y)).toBeGreaterThan(80)
+    expect(Math.abs(firstPoints[0].y - firstPoints.at(-1)!.y)).toBeGreaterThan(40)
     await chart.focus()
     await chart.press('Home')
     await expect(page.getByRole('tooltip')).toContainText('0.2 s')
@@ -224,32 +224,44 @@ for (const routePath of ['/stats']) {
       expect((d.match(/M/g) ?? []).length).toBe(1)
       expect(d).toContain('C')
     }
-    const first = await seriesDotPoints(chart, 'var(--chart-2)')
-    const speed = await seriesDotPoints(chart, 'var(--chart-1)')
-    expect(first).toHaveLength(7)
-    expect(speed).toHaveLength(7)
-    const pitch = (first.at(-1)!.x - first[0].x) / 9
-    const nearHour = (points: Array<{ x: number; y: number }>, hour: number) =>
-      points.filter(({ x }) => Math.abs(x - first[0].x - pitch * hour) < pitch * 0.2)
-    for (const hour of [1, 2, 7]) expect(nearHour(first, hour)).toHaveLength(0)
-    for (const hour of [4, 5, 7]) expect(nearHour(speed, hour)).toHaveLength(0)
-    expect(nearHour(speed, 1)).toHaveLength(1)
-    expect(nearHour(first, 4)).toHaveLength(1)
-    const zero = nearHour(speed, 9)
-    expect(zero).toHaveLength(1)
-    expect(Math.max(...speed.map(({ y }) => y)) - zero[0].y).toBeLessThan(1)
+    // 静止状态下不画常驻节点圆点噪点；聚焦或悬停时仅对当前桶非 null 指标展示贴线高亮圆点。
+    await expect(chart.locator('circle')).toHaveCount(0)
     await chart.focus()
     await chart.press('Home')
+    await expect(chart.locator('[data-slot="active-guide"]')).toHaveCount(1)
+    await expect(chart.locator('[data-slot="active-dot"]')).toHaveCount(2)
+
+    // 第 1 小时只有 TPS（TTFT 为 null）：只画 1 个高亮圆点且 tooltip 不捏造 TTFT。
     await chart.press('ArrowRight')
+    await expect(chart.locator('[data-slot="active-dot"]')).toHaveCount(1)
+    await expect(chart.locator('[data-slot="active-dot"]')).toHaveAttribute('fill', 'var(--chart-1)')
     await expect(page.getByRole('tooltip')).toContainText('—')
     await expect(page.getByRole('tooltip')).toContainText('20,000 tok/s')
+
+    // 第 4 小时只有 TTFT（TPS 为 null）：只画 1 个高亮圆点。
     for (let hour = 1; hour < 4; hour++) await chart.press('ArrowRight')
+    await expect(chart.locator('[data-slot="active-dot"]')).toHaveCount(1)
+    await expect(chart.locator('[data-slot="active-dot"]')).toHaveAttribute('fill', 'var(--chart-2)')
     await expect(page.getByRole('tooltip')).toContainText('1 s')
     await expect(page.getByRole('tooltip')).toContainText('—')
+
+    // 第 6 小时 TTFT 1.4 s、TPS 0 tok/s：两者均有圆点且 0 tok/s 保留真实零值。
     await chart.press('ArrowRight')
     await chart.press('ArrowRight')
+    await expect(chart.locator('[data-slot="active-dot"]')).toHaveCount(2)
     await expect(page.getByRole('tooltip')).toContainText('1.4 s')
     await expect(page.getByRole('tooltip')).toContainText('0 tok/s')
+
+    // 第 7 小时缺桶：无任何高亮圆点，但仍有准线与空读数。
+    await chart.press('ArrowRight')
+    await expect(chart.locator('[data-slot="active-dot"]')).toHaveCount(0)
+
+    // 第 9 小时末端（TPS = 0）：TPS 高亮圆点精确落在 0 基线上。
+    await chart.press('End')
+    await expect(chart.locator('[data-slot="active-dot"]')).toHaveCount(2)
+    const zeroDotY = Number(await chart.locator('[data-slot="active-dot"][fill="var(--chart-1)"]').getAttribute('cy'))
+    const tpsCurveYMax = Math.max(...(await curvePoints(chart.getByLabel('TPS', { exact: true }))).map(({ y }) => y))
+    expect(Math.abs(tpsCurveYMax - zeroDotY)).toBeLessThan(1)
     overviewFirstToken = 400
     overviewTps = null
     await page.reload()
@@ -291,10 +303,8 @@ for (const routePath of ['/stats']) {
 
     const chart = page.getByLabel('Latency and speed chart', { exact: true })
     await expect(chart).toBeVisible()
-    for (const [metric, fill] of [
-      ['Time to first token', 'var(--chart-2)'],
-      ['TPS', 'var(--chart-1)'],
-    ] as const) {
+    await expect(chart.locator('circle')).toHaveCount(0)
+    for (const metric of ['Time to first token', 'TPS'] as const) {
       const curve = chart.getByLabel(metric, { exact: true })
       await expect
         .poll(async () =>
@@ -312,14 +322,12 @@ for (const routePath of ['/stats']) {
           }),
         )
         .toBe(true)
-      const dots = await seriesDotPoints(chart, fill)
-      expect(dots).toHaveLength(22)
-      const pitch = (dots.at(-1)!.x - dots[0].x) / 24
-      expect(pitch).toBeGreaterThan(0)
-      for (const missingHour of [7, 13, 14]) {
-        expect(dots.some(({ x }) => Math.abs(x - dots[0].x - pitch * missingHour) < pitch * 0.3)).toBe(false)
-      }
     }
+    // 缺桶小时不捏造高亮圆点。
+    await chart.focus()
+    await chart.press('Home')
+    for (let hour = 0; hour < 7; hour++) await chart.press('ArrowRight')
+    await expect(chart.locator('[data-slot="active-dot"]')).toHaveCount(0)
   })
 }
 
@@ -371,29 +379,35 @@ test.describe('touch metric explanations', () => {
   }
 })
 
-test('Usage analytics preserves range choices and hourly latency buckets', async ({ page }) => {
+test('Usage analytics preserves range choices and adaptive latency buckets', async ({ page }) => {
   await stubTraffic(page, { requests: 12, failed: 0, upstreamErrors: 0 })
   const queries: URL[] = []
+  const expectedBuckets = new Map<number, string>([
+    [6, '3600'],
+    [24, '3600'],
+    [72, '10800'],
+    [168, '21600'],
+  ])
   await page.route('**/api/v1/stats/series**', async (route) => {
     const query = new URL(route.request().url())
-    // Token 活动图有独立且随窗口变化的粒度；这里只检查双轴折线的小时桶。
-    if (query.searchParams.get('bucket') !== '3600') {
+    const hours = (Number(query.searchParams.get('end_at')) - Number(query.searchParams.get('start_at'))) / 3_600_000
+    // Token 活动图按容器宽度向左扩展并独立分桶；这里只拦截双轴折线的自适应趋势查询。
+    if (query.searchParams.get('bucket') !== expectedBuckets.get(hours)) {
       await route.fallback()
       return
     }
     queries.push(query)
-    const hours = (Number(query.searchParams.get('end_at')) - Number(query.searchParams.get('start_at'))) / 3_600_000
     await route.fulfill({
       json: { data: [latencyBucket(Math.floor(Date.now() / 3_600_000) * 3_600_000, 0, hours * 1000, hours * 10)] },
     })
   })
   await page.goto('/stats')
   const selector = page.locator('[data-slot="select-trigger"]')
-  for (const [label, hours] of [
-    ['Last 6h', 6],
-    ['Last 24h', 24],
-    ['Last 3d', 72],
-    ['Last 7d', 168],
+  for (const [label, hours, expectedBucket] of [
+    ['Last 6h', 6, '3600'],
+    ['Last 24h', 24, '3600'],
+    ['Last 3d', 72, '10800'],
+    ['Last 7d', 168, '21600'],
   ] as const) {
     await selector.click()
     await page.getByRole('option', { name: label, exact: true }).click()
@@ -412,6 +426,7 @@ test('Usage analytics preserves range choices and hourly latency buckets', async
         const end = Number(query.searchParams.get('end_at'))
         return (
           end - start === hours * 3_600_000 &&
+          query.searchParams.get('bucket') === expectedBucket &&
           start % 900_000 === 0 &&
           end % 900_000 === 0 &&
           !query.searchParams.has('hours') &&
@@ -600,7 +615,7 @@ test('Usage analytics finishes its first load when breakdowns arrive before the 
     () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
   )
   releaseOverview()
-  await expect(page.getByLabel('Token activity chart', { exact: true })).toBeVisible()
+  await expect(page.getByRole('group', { name: 'Token activity' })).toBeVisible()
   await expect(page.getByLabel('Latency and speed chart', { exact: true })).toBeVisible()
   await expect(page.locator('[data-slot="skeleton"]')).toHaveCount(0)
 })
@@ -620,12 +635,12 @@ test('Usage analytics exposes an initial query failure and recovers on retry', a
   const retryAll = page.getByRole('button', { name: 'Retry all' })
   await expect(retryAll).toBeEnabled()
   await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Total requests' })).toContainText('12')
-  await expect(page.getByLabel('Token activity chart', { exact: true })).toHaveCount(0)
+  await expect(page.getByRole('group', { name: 'Token activity' })).toHaveCount(0)
   await expect(page.getByLabel('Latency and speed chart', { exact: true })).toHaveCount(0)
 
   seriesFails = false
   await retryAll.click()
-  await expect(page.getByLabel('Token activity chart', { exact: true })).toBeVisible()
+  await expect(page.getByRole('group', { name: 'Token activity' })).toBeVisible()
   await expect(page.getByLabel('Latency and speed chart', { exact: true })).toBeVisible()
   await expect(retryAll).toHaveCount(0)
 })
@@ -870,14 +885,6 @@ async function curvePoints(curve: Locator): Promise<Array<{ x: number; y: number
       return { x: point.x, y: point.y }
     })
   })
-}
-
-async function seriesDotPoints(chart: Locator, fill: string): Promise<Array<{ x: number; y: number }>> {
-  return chart.evaluate((element, color) => {
-    return Array.from(element.querySelectorAll<SVGCircleElement>(`circle[fill="${color}"]`))
-      .map((circle) => ({ x: Number(circle.getAttribute('cx')), y: Number(circle.getAttribute('cy')) }))
-      .sort((a, b) => a.x - b.x)
-  }, fill)
 }
 
 async function waitForSettledLatencyCurves(chart: Locator) {
@@ -1129,7 +1136,7 @@ test('Usage analytics keeps optional explanations in help tooltips instead of pe
   await stubTraffic(page, { requests: 12, failed: 0, upstreamErrors: 0 })
   await page.setViewportSize({ width: 1600, height: 900 })
   await page.goto('/stats')
-  await expect(page.getByLabel('Token activity chart', { exact: true })).toBeVisible()
+  await expect(page.getByRole('group', { name: 'Token activity' })).toBeVisible()
   await expect(page.getByLabel('Latency and speed chart', { exact: true })).toBeVisible()
   await expect(page.getByRole('region', { name: 'Models', exact: true }).getByRole('listitem')).toHaveCount(1)
 
@@ -1148,7 +1155,7 @@ test('Usage analytics keeps optional explanations in help tooltips instead of pe
 
   const tooltip = page.locator('[data-slot="tooltip-content"][data-state$="open"]')
   for (const [region, text] of [
-    ['Token activity', 'Each bar'],
+    ['Token activity', 'Each cell'],
     ['Token breakdown', 'Share of reported input, output, cache-read, and cache-write tokens.'],
     ['Models', 'Share of all requests.'],
   ] as const) {

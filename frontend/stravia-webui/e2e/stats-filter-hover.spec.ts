@@ -257,22 +257,25 @@ test('mobile rows select by tap or Enter and expose the pressed state', async ({
   await expect(metric(page, 'Input Tokens')).toContainText('600')
 })
 
-test('hovering a Token activity bar shows that period in composition and models, and a range ending there in the trends', async ({
+test('hovering a Token activity cell shows its tooltip without altering other panels or fetching extra queries', async ({
   page,
 }) => {
   const requests = await openUsage(page)
   const legend = region(page, 'Token breakdown').getByRole('listitem')
   await expect(legend).toHaveCount(4)
+  const cell = page.locator(`.token-activity-cell[data-start="${SPECIAL}"]`)
+  await expect(cell).toBeVisible()
+  const requestCountBeforeHover = requests.length
 
-  await page.locator(`[data-bucket-start="${SPECIAL}"]`).hover()
-  // 构成只含该柱上报的分类；图例名不带 “Token” 后缀。
-  await expect(legend).toHaveCount(2)
-  await expect(legend.filter({ hasText: 'Input' })).toContainText('80%')
-  await expect(legend.filter({ hasText: 'Output' })).toContainText('20%')
-  await expect(region(page, 'Token breakdown').getByText('50', { exact: true })).toBeVisible()
-  await expect(region(page, 'Token breakdown').getByText('Sep 17 07:15 – 07:30')).toBeVisible()
-  await expect(region(page, 'Models').getByText('Hovered model')).toBeVisible()
-  await expect(region(page, 'Models').getByText('Sep 17 07:15 – 07:30')).toBeVisible()
+  await cell.hover()
+  await expect(page.locator('[data-slot="tooltip-content"][data-state$="open"]')).toContainText('50 tokens')
+
+  // 不触发跨面板联动：构成、模型、汇总条均保持所选窗口数据，且不额外发起查询。
+  await expect(legend).toHaveCount(4)
+  await expect(region(page, 'Models').getByText('Everyday model')).toBeVisible()
+  await expect(region(page, 'Models').getByText('Hovered model')).toHaveCount(0)
+  await expect(metric(page, 'Input Tokens')).toContainText('600')
+  expect(requests.length).toBe(requestCountBeforeHover)
   expect(
     requests.some(
       (url) =>
@@ -280,26 +283,7 @@ test('hovering a Token activity bar shows that period in composition and models,
         Number(url.searchParams.get('start_at')) === SPECIAL &&
         Number(url.searchParams.get('end_at')) === SPECIAL + QUARTER,
     ),
-  ).toBe(true)
-  // 延迟与成功率看与所选窗口等长、止于该柱结束的区间。
-  const viewEnd = SPECIAL + QUARTER
-  const viewStart = viewEnd - 6 * HOUR
-  expect(
-    requests.some(
-      (url) =>
-        url.pathname.endsWith('/series') &&
-        url.searchParams.get('bucket') === '3600' &&
-        Number(url.searchParams.get('start_at')) === viewStart &&
-        Number(url.searchParams.get('end_at')) === viewEnd,
-    ),
-  ).toBe(true)
-  // 汇总条和 Token 活动图始终是所选窗口，不跟悬停漂移。
-  await expect(metric(page, 'Input Tokens')).toContainText('600')
-
-  await page.mouse.move(5, 5)
-  await expect(legend).toHaveCount(4)
-  await expect(region(page, 'Models').getByText('Everyday model')).toBeVisible()
-  await expect(region(page, 'Token breakdown').getByText('Sep 17 07:15 – 07:30')).toHaveCount(0)
+  ).toBe(false)
 })
 
 test('hovering a legend item enlarges its slice, dims the others and shows its value in the centre', async ({

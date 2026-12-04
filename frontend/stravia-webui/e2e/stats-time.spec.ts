@@ -138,23 +138,24 @@ test.describe('statistics absolute time windows', () => {
     expect(await trigger.locator('span').evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
   })
 
-  test('selected views retain each preset with matching activity bar buckets across the exact window', async ({
+  test('selected views retain each preset with matching activity and trend buckets across the exact window', async ({
     page,
   }) => {
     await page.clock.setFixedTime(NOW)
     const requests = await fixture(page)
     await page.goto('/stats')
     const presets = [
-      ['Last 6h', 6, '900', '3600'],
-      ['Last 24h', 24, '3600', '3600'],
-      ['Last 3d', 72, '3600', '3600'],
-      ['Last 7d', 168, '10800', '3600'],
-      ['Last 15d', 360, '21600', '3600'],
-      ['Last 30d', 720, '43200', '7200'],
-      ['Last 90d', 2160, '86400', '18000'],
-      ['Last 1y', 8760, '604800', '64800'],
+      ['Last 6h', 6, '3600'],
+      ['Last 24h', 24, '3600'],
+      ['Last 3d', 72, '10800'],
+      ['Last 7d', 168, '21600'],
+      ['Last 15d', 360, '43200'],
+      ['Last 30d', 720, '86400'],
+      ['Last 90d', 2160, '259200'],
+      ['Last 1y', 8760, '604800'],
     ] as const
-    for (const [index, [label, hours, expectedActivityBucket, seriesBucket]] of presets.entries()) {
+    const activityWrapper = page.locator('[data-activity-start]')
+    for (const [index, [label, hours, seriesBucket]] of presets.entries()) {
       await page.locator('[data-slot="select-trigger"]').click()
       if (index === 0) {
         await expect(page.getByRole('option')).toHaveText(presets.map(([optionLabel]) => optionLabel))
@@ -162,6 +163,14 @@ test.describe('statistics absolute time windows', () => {
       await page.getByRole('option', { name: label, exact: true }).click()
       const window = { start: LIVE_END - hours * HOUR, end: LIVE_END }
       await expectWindow(requests, window)
+      await expect(activityWrapper).toHaveAttribute('data-activity-start', String(window.start))
+      await expect(activityWrapper).toHaveAttribute('data-activity-end', String(window.end))
+      const activityBucketSec = Number(await activityWrapper.getAttribute('data-activity-bucket')) / 1000
+      expect(activityBucketSec % 900).toBe(0)
+      expect(Math.ceil((window.end - window.start) / (activityBucketSec * 1000))).toBeLessThanOrEqual(512)
+      if (hours <= 24) {
+        expect(activityBucketSec).toBe(900)
+      }
       await expect
         .poll(() =>
           requests.some(
@@ -169,7 +178,7 @@ test.describe('statistics absolute time windows', () => {
               url.pathname.endsWith('/series') &&
               Number(url.searchParams.get('start_at')) === window.start &&
               Number(url.searchParams.get('end_at')) === window.end &&
-              url.searchParams.get('bucket') === expectedActivityBucket,
+              url.searchParams.get('bucket') === String(activityBucketSec),
           ),
         )
         .toBe(true)
@@ -347,8 +356,8 @@ test.describe('statistics absolute time windows', () => {
     await dialog.getByRole('button', { name: 'Apply range', exact: true }).click()
     await expectWindow(requests, { start, end })
     await expect(page.getByLabel('Latency and speed chart', { exact: true })).toBeVisible()
-    const bars = page.getByLabel('Token activity chart', { exact: true }).locator('[data-bucket-start]')
-    await expect(bars.first()).toBeVisible()
+    const cells = page.getByRole('group', { name: 'Token activity' }).locator('.token-activity-cell')
+    await expect(cells.first()).toBeVisible()
     await expect(async () => {
       const plan = await page
         .locator('[data-activity-start]')
@@ -360,13 +369,19 @@ test.describe('statistics absolute time windows', () => {
         }))
       expect(plan.start).toBe(start)
       expect(plan.end).toBe(end)
-      expect(plan.bucket).toBeGreaterThan(2 * 24 * HOUR)
+      expect(plan.bucket).toBeGreaterThanOrEqual(2 * 24 * HOUR)
       expect(plan.bucket % 900_000).toBe(0)
       expect(plan.overflow).toBe(false)
-      const count = await bars.count()
+      const count = await cells.count()
       expect(count).toBeLessThanOrEqual(512)
       expect(count).toBe(Math.ceil((end - start) / plan.bucket))
-      expect(await page.locator('[data-bucket-start] [data-segment="input"]').count()).toBeGreaterThan(0)
+      const labels = await cells.evaluateAll((els) => els.map((el) => el.getAttribute('aria-label') ?? ''))
+      const total = labels.reduce((sum, label) => {
+        const match = label.match(/· ([\d,]+) tokens$/)
+        expect(match).not.toBeNull()
+        return sum + Number(match![1].replaceAll(',', ''))
+      }, 0)
+      expect(total).toBe(1462)
     }).toPass()
     await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Total requests' })).toContainText('731')
     await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Input Tokens' })).toContainText('731')
@@ -812,17 +827,24 @@ test.describe('statistics report without traffic', () => {
     return true
   }
 
-  test('says there is no traffic once while each chart keeps a short empty state line', async ({ page }) => {
+  test('says there is no traffic once while the activity grid stays a zero grid', async ({ page }) => {
     await page.clock.setFixedTime(NOW)
     await page.setViewportSize({ width: 1600, height: 1000 })
     await fixture(page, emptyReport)
     await page.goto('/stats')
     await expect(page.getByText('No usage recorded in this time range.', { exact: true })).toHaveCount(1)
-    await expect(page.getByLabel('Token activity chart', { exact: true })).toHaveCount(0)
 
-    // Every section keeps only a short state line: no repeated bordered empty cards.
+    const activity = page.getByRole('group', { name: 'Token activity' })
+    const cells = activity.locator('.token-activity-cell')
+    await expect(cells.first()).toBeVisible()
+    expect(await cells.count()).toBeGreaterThan(8)
+    expect(await cells.evaluateAll((els) => els.every((el) => !el.hasAttribute('data-intensity')))).toBe(true)
+    expect(
+      await cells.evaluateAll((els) => els.every((el) => /· 0 tokens$/.test(el.getAttribute('aria-label') ?? ''))),
+    ).toBe(true)
+
+    // Every other section keeps only a short state line: no repeated bordered empty cards.
     for (const [region, text] of [
-      ['Token activity', 'No token data.'],
       ['Latency and speed', 'No latency or speed data.'],
       ['Request success', 'No request outcomes.'],
       ['Token breakdown', 'No token data.'],
@@ -833,7 +855,7 @@ test.describe('statistics report without traffic', () => {
       const section = page.getByRole('region', { name: region, exact: true })
       await expect(section.getByText(text, { exact: true })).toBeVisible()
       await expect(section.locator('[data-slot="empty"]')).toHaveCount(0)
-      expect((await section.boundingBox())!.height).toBeLessThanOrEqual(220)
+      if (region !== 'Latency and speed') expect((await section.boundingBox())!.height).toBeLessThanOrEqual(220)
     }
     await expect(page.getByRole('alert')).toHaveCount(0)
   })

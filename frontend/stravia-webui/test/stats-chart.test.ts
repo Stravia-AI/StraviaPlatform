@@ -1,15 +1,19 @@
 import { describe, expect, test } from 'bun:test'
 
 import {
+  buildActivityGrid,
   buildAvailabilityChart,
   buildAvailabilitySummary,
   buildLatencyChart,
-  buildTokenActivityChart,
-  hoverWindows,
-  monotoneCubicBandPath,
-  monotoneCubicPath,
+  computeAvailabilityAxis,
+  computeMetricAxis,
+  planActivityGrid,
+  sampleSmoothCubicY,
+  seriesBucketSeconds,
+  smoothCubicAreaPath,
+  smoothCubicBandPath,
+  smoothCubicPath,
   sumTokenBreakdown,
-  tokenActivityBucketSeconds,
   tokenBreakdown,
 } from '../src/lib/stats-chart'
 
@@ -247,35 +251,42 @@ describe('availability chart', () => {
   })
 })
 
-describe('monotone cubic spline paths', () => {
+describe('smooth cubic spline paths', () => {
   test('returns empty string for 0 or 1 points and straight segment for 2 points', () => {
-    expect(monotoneCubicPath([])).toBe('')
-    expect(monotoneCubicPath([{ x: 10, y: 20 }])).toBe('')
+    expect(smoothCubicPath([])).toBe('')
+    expect(smoothCubicPath([{ x: 10, y: 20 }])).toBe('')
     expect(
-      monotoneCubicPath([
+      smoothCubicPath([
         { x: 0, y: 100 },
         { x: 50, y: 20 },
       ]),
     ).toBe('M0,100L50,20')
   })
 
-  test('never overshoots flat boundaries (e.g. 0% / 100% rate plateaus) and emits one continuous subpath', () => {
-    const path = monotoneCubicPath([
+  test('never overshoots flat boundaries, passes exact endpoints and emits one continuous monotonic subpath', () => {
+    const points = [
       { x: 0, y: 0 },
       { x: 20, y: 0 },
       { x: 40, y: 100 },
       { x: 80, y: 100 },
       { x: 100, y: 50 },
-    ])
-    // 单一连续子路径（仅首部一个 M，无断线）
+    ]
+    const path = smoothCubicPath(points)
     expect(path.match(/M/g)?.length).toBe(1)
-    expect(path.match(/C/g)?.length).toBe(4)
+    expect(path.startsWith('M0,0C')).toBe(true)
+    expect(path.endsWith(',100,50')).toBe(true)
 
-    // 所有贝塞尔控制点 y 均落在 [0, 100] 内，无过冲
+    // 所有贝塞尔控制点与端点 y 均落在 [0, 100] 内，无过冲，且 x 非递减。
     const segments = path.slice(1).split('C').slice(1)
+    expect(segments.length).toBe(points.length + 1)
+    let prevX = 0
     for (const seg of segments) {
       const nums = seg.split(',').map(Number)
       expect(nums).toHaveLength(6)
+      for (const x of [nums[0], nums[2], nums[4]]) {
+        expect(x).toBeGreaterThanOrEqual(prevX - 1e-6)
+        prevX = Math.max(prevX, x)
+      }
       for (const y of [nums[1], nums[3], nums[5]]) {
         expect(y).toBeGreaterThanOrEqual(0)
         expect(y).toBeLessThanOrEqual(100)
@@ -283,48 +294,120 @@ describe('monotone cubic spline paths', () => {
     }
   })
 
-  test('band path closes smoothly with matching cubic control points for upper and lower edges', () => {
-    const band = monotoneCubicBandPath([
-      { x: 0, yUpper: 0, yLower: 20 },
-      { x: 30, yUpper: 0, yLower: 40 },
-      { x: 60, yUpper: 10, yLower: 50 },
-    ])
+  test('preserves collinear straight lines without bowing', () => {
+    const line = [
+      { x: 0, y: 10 },
+      { x: 25, y: 35 },
+      { x: 50, y: 60 },
+      { x: 100, y: 110 },
+    ]
+    for (const x of [0, 12.5, 25, 37.5, 50, 75, 100]) {
+      expect(sampleSmoothCubicY(line, x)).toBeCloseTo(x + 10, 5)
+    }
+  })
+
+  test('area path closes smoothly down to the baseline', () => {
+    expect(smoothCubicAreaPath([{ x: 0, y: 10 }], 100)).toBe('')
+    const area = smoothCubicAreaPath(
+      [
+        { x: 0, y: 40 },
+        { x: 50, y: 20 },
+        { x: 100, y: 60 },
+      ],
+      120,
+    )
+    expect(area.startsWith('M0,40C')).toBe(true)
+    expect(area.endsWith('L100,120L0,120Z')).toBe(true)
+  })
+
+  test('band path closes smoothly without crossing upper and lower envelopes', () => {
+    const upper = [
+      { x: 0, y: 0 },
+      { x: 30, y: 0 },
+      { x: 60, y: 10 },
+      { x: 90, y: 5 },
+    ]
+    const lower = [
+      { x: 0, y: 20 },
+      { x: 30, y: 40 },
+      { x: 60, y: 50 },
+      { x: 90, y: 25 },
+    ]
+    const band = smoothCubicBandPath(
+      upper.map((point, index) => ({ x: point.x, yUpper: point.y, yLower: lower[index].y })),
+    )
     expect(band.startsWith('M0,0C')).toBe(true)
     expect(band.endsWith('Z')).toBe(true)
-    expect(band.match(/C/g)?.length).toBe(4)
+    expect(band.match(/M/g)?.length).toBe(1)
+    expect(band.match(/C/g)?.length).toBe((upper.length + 1) * 2)
+    for (let x = 0; x <= 90; x += 5) {
+      expect(sampleSmoothCubicY(upper, x)!).toBeLessThanOrEqual(sampleSmoothCubicY(lower, x)! + 1e-6)
+    }
+  })
+
+  test('sampleSmoothCubicY handles 0/1/2/3+ points, exact endpoints and bounded interior sampling', () => {
+    expect(sampleSmoothCubicY([], 10)).toBeNull()
+    expect(sampleSmoothCubicY([{ x: 15, y: 42 }], 99)).toBe(42)
+    expect(
+      sampleSmoothCubicY(
+        [
+          { x: 0, y: 10 },
+          { x: 100, y: 50 },
+        ],
+        25,
+      ),
+    ).toBeCloseTo(20, 6)
+
+    const wave = [
+      { x: 0, y: 100 },
+      { x: 30, y: 10 },
+      { x: 60, y: 90 },
+      { x: 90, y: 20 },
+    ]
+    expect(sampleSmoothCubicY(wave, -10)).toBe(100)
+    expect(sampleSmoothCubicY(wave, 0)).toBe(100)
+    expect(sampleSmoothCubicY(wave, 90)).toBe(20)
+    expect(sampleSmoothCubicY(wave, 120)).toBe(20)
+    for (let x = 0; x <= 90; x += 3) {
+      const y = sampleSmoothCubicY(wave, x)!
+      expect(y).toBeGreaterThanOrEqual(10 - 1e-6)
+      expect(y).toBeLessThanOrEqual(100 + 1e-6)
+    }
   })
 })
 
-describe('tokenActivityBucketSeconds', () => {
+describe('seriesBucketSeconds', () => {
   test.each([
-    [6 * HOUR_MS, 900],
+    [6 * HOUR_MS, 3_600],
     [24 * HOUR_MS, 3_600],
-    [72 * HOUR_MS, 3_600],
-    [168 * HOUR_MS, 10_800],
-    [360 * HOUR_MS, 21_600],
-    [720 * HOUR_MS, 43_200],
-    [2_160 * HOUR_MS, 86_400],
-    [4_320 * HOUR_MS, 172_800],
+    [72 * HOUR_MS, 10_800],
+    [168 * HOUR_MS, 21_600],
+    [360 * HOUR_MS, 43_200],
+    [720 * HOUR_MS, 86_400],
+    [2_160 * HOUR_MS, 259_200],
+    [4_320 * HOUR_MS, 432_000],
     [8_760 * HOUR_MS, 604_800],
-  ])('selects readable bar counts for preset span %i ms → %i s', (spanMs, expectedSeconds) => {
-    const seconds = tokenActivityBucketSeconds(spanMs)
+  ])('selects readable trend buckets for preset span %i ms → %i s', (spanMs, expectedSeconds) => {
+    const seconds = seriesBucketSeconds(spanMs)
     expect(seconds).toBe(expectedSeconds)
     expect(seconds % 900).toBe(0)
     expect(Math.ceil(spanMs / (seconds * 1_000))).toBeLessThanOrEqual(MAX_BUCKETS)
   })
 
-  test('never exceeds the 512 presentation bucket limit on multi-year custom windows', () => {
+  test('guards invalid spans and caps multi-year custom windows at 512 buckets', () => {
+    expect(seriesBucketSeconds(0)).toBe(3_600)
+    expect(seriesBucketSeconds(Number.NaN)).toBe(3_600)
     const spanMs = 20 * 365 * DAY_MS
-    const seconds = tokenActivityBucketSeconds(spanMs)
+    const seconds = seriesBucketSeconds(spanMs)
     expect(seconds % 900).toBe(0)
     expect(Math.ceil(spanMs / (seconds * 1_000))).toBeLessThanOrEqual(MAX_BUCKETS)
   })
 })
 
-describe('buildTokenActivityChart', () => {
-  test('strictly covers [startMs, endMs), excluding outside rows and distinguishing zero vs unknown', () => {
+describe('token activity grid', () => {
+  test('covers only the requested window, keeping missing buckets zero and unreported buckets unknown', () => {
     const start = Date.UTC(2026, 8, 17, 8, 15)
-    const points = buildTokenActivityChart(
+    const grid = buildActivityGrid(
       [
         {
           bucket_start: start - QUARTER_MS,
@@ -347,100 +430,232 @@ describe('buildTokenActivityChart', () => {
           total_cache_read_tokens: null,
           total_cache_write_tokens: null,
         },
-        {
-          bucket_start: start + 3 * QUARTER_MS,
-          total_input_tokens: 500,
-          total_output_tokens: 0,
-          total_cache_read_tokens: null,
-          total_cache_write_tokens: null,
-        },
       ],
       { startMs: start, endMs: start + 3 * QUARTER_MS, bucketMs: QUARTER_MS },
     )
 
-    expect(points).toEqual([
-      { start, bucket: new Date(start), input: 10, output: 2, total: 12, cacheRead: 80, cacheWrite: 5 },
-      {
-        start: start + QUARTER_MS,
-        bucket: new Date(start + QUARTER_MS),
-        input: null,
-        output: null,
-        total: null,
-        cacheRead: null,
-        cacheWrite: null,
-      },
-      {
-        start: start + 2 * QUARTER_MS,
-        bucket: new Date(start + 2 * QUARTER_MS),
-        input: 0,
-        output: 0,
-        total: 0,
-        cacheRead: null,
-        cacheWrite: null,
-      },
+    expect(grid.cells.map((cell) => ({ start: cell.start, tokens: cell.tokens, intensity: cell.intensity }))).toEqual([
+      { start, tokens: 12, intensity: 1 },
+      { start: start + QUARTER_MS, tokens: null, intensity: null },
+      { start: start + 2 * QUARTER_MS, tokens: 0, intensity: null },
     ])
   })
 
-  test.each([
-    [100, 20, null, null, 120],
-    [100, 20, 80, 10, 120],
-    [100, null, null, null, 100],
-    [null, 20, 80, 10, 20],
-    [null, null, 80, 10, null],
-    [null, null, null, null, null],
-    [0, 0, 80, 10, 0],
-  ])(
-    'counts reported input/output without adding cache subsets into total (%s/%s/%s/%s)',
-    (input, output, read, write, expectedTotal) => {
-      const start = Date.UTC(2026, 8, 17)
-      const [point] = buildTokenActivityChart(
-        [
-          {
-            bucket_start: start,
-            total_input_tokens: input,
-            total_output_tokens: output,
-            total_cache_read_tokens: read,
-            total_cache_write_tokens: write,
-          },
-        ],
-        { startMs: start, endMs: start + DAY_MS, bucketMs: DAY_MS },
-      )
-      expect(point.total).toBe(expectedTotal)
-      expect(point.cacheRead).toBe(read)
-      expect(point.cacheWrite).toBe(write)
-    },
-  )
-
-  test('preserves separate points for DST-repeated local hours and partial tail buckets', () => {
-    const start = Date.UTC(2026, 10, 1, 5)
-    const repeated = start + HOUR_MS
-    const points = buildTokenActivityChart(
-      [
-        {
-          bucket_start: start,
-          total_input_tokens: 3,
-          total_output_tokens: 0,
+  describe('rank-based intensities', () => {
+    const start = Date.UTC(2026, 8, 17)
+    const intensities = (usage: (number | null)[]) =>
+      buildActivityGrid(
+        usage.map((tokens, index) => ({
+          bucket_start: start + index * HOUR_MS,
+          total_input_tokens: tokens,
+          total_output_tokens: tokens == null ? null : 0,
           total_cache_read_tokens: null,
           total_cache_write_tokens: null,
-        },
-        {
-          bucket_start: repeated,
-          total_input_tokens: 7,
-          total_output_tokens: 1,
-          total_cache_read_tokens: null,
-          total_cache_write_tokens: null,
-        },
-      ],
-      { startMs: start, endMs: start + 2 * HOUR_MS, bucketMs: QUARTER_MS },
-    )
-    expect(points).toHaveLength(8)
-    expect(points.filter((p) => (p.total ?? 0) > 0).map((p) => [p.start, p.total])).toEqual([
-      [start, 3],
-      [repeated, 8],
-    ])
+        })),
+        { startMs: start, endMs: start + usage.length * HOUR_MS, bucketMs: HOUR_MS },
+      ).cells.map((cell) => cell.intensity)
 
-    const partial = buildTokenActivityChart([], { startMs: start, endMs: start + HOUR_MS, bucketMs: 2_700_000 })
-    expect(partial.map((p) => p.start)).toEqual([start, start + 2_700_000])
+    test('is rank-based so one outlier peak cannot flatten the rest of the grid', () => {
+      expect(intensities([1, 2, 3, 4, 5, 6, 7, 1_000_000])).toEqual([0, 1 / 7, 2 / 7, 3 / 7, 4 / 7, 5 / 7, 6 / 7, 1])
+    })
+
+    test('equal usage shares one intensity and the peak is always 1', () => {
+      expect(intensities([100, 100, 100, 100, 100, 100, 100, 100, 1_000_000])).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 1])
+      expect(intensities([0, 7, null, 0])).toEqual([null, 1, null, null])
+      expect(intensities([5, 5, 5])).toEqual([1, 1, 1])
+      expect(intensities([10, 30, 30])).toEqual([0, 1, 1])
+      expect(intensities([10, 20])).toEqual([0, 1])
+    })
+
+    test('zero and unknown usage have no intensity and do not take a rank', () => {
+      expect(intensities([0, 0, null, 10, 20, 30, 40])).toEqual([null, null, null, 0, 1 / 3, 2 / 3, 1])
+    })
+  })
+
+  test('sub-day buckets group into parent-period columns', () => {
+    const end = Date.UTC(2026, 8, 17, 12)
+    const grid = buildActivityGrid([], { startMs: end - 6 * HOUR_MS, endMs: end, bucketMs: 900_000 })
+    expect(grid.cells).toHaveLength(24)
+    expect(grid.cells[0].start).toBe(end - 6 * HOUR_MS)
+    expect(grid.cells[23].start).toBe(end - 900_000)
+    expect(grid.rowCount).toBe(4)
+    expect(grid.colCount).toBe(6)
+    const positions = new Set(grid.cells.map((cell) => `${cell.col}:${cell.row}`))
+    expect(positions.size).toBe(grid.cells.length)
+  })
+})
+
+describe('planActivityGrid', () => {
+  const DESKTOP_6_COL = { widthPx: 628, heightPx: 160 }
+  const WIDE_6_COL = { widthPx: 948, heightPx: 160 }
+
+  test('switches short windows with too few buckets to bar mode and keeps 24h as a strict heatmap', () => {
+    const end = Date.UTC(2026, 8, 17, 12)
+    const plan6h = planActivityGrid({ startMs: end - 6 * HOUR_MS, endMs: end, ...DESKTOP_6_COL })
+    const model6h = buildActivityGrid([], plan6h)
+    expect(plan6h).toEqual({
+      mode: 'bar',
+      startMs: end - 6 * HOUR_MS,
+      endMs: end,
+      bucketMs: QUARTER_MS,
+      cellPx: 10,
+      colCount: 24,
+      rowCount: 1,
+    })
+    expect(model6h.cells).toHaveLength(24)
+    expect(model6h.rowCount).toBe(1)
+    expect(model6h.colCount).toBe(24)
+    expect(model6h.cells[0].start).toBe(end - 6 * HOUR_MS)
+    expect(model6h.cells.at(-1)!.start + plan6h.bucketMs).toBe(end)
+
+    const plan24h = planActivityGrid({ startMs: end - 24 * HOUR_MS, endMs: end, ...DESKTOP_6_COL })
+    const model24h = buildActivityGrid([], plan24h)
+    expect(plan24h).toEqual({
+      mode: 'grid',
+      startMs: end - 24 * HOUR_MS,
+      endMs: end,
+      bucketMs: QUARTER_MS,
+      cellPx: 22,
+      colCount: 24,
+      rowCount: 4,
+    })
+    expect(model24h.cells).toHaveLength(96)
+    expect(model24h.cells[0].start).toBe(end - 24 * HOUR_MS)
+    expect(model24h.cells.at(-1)!.start + plan24h.bucketMs).toBe(end)
+  })
+
+  test('fills multi-day ranges including 3d and 90d cleanly and refines grains on wider viewports', () => {
+    const end = Date.UTC(2026, 8, 17)
+    const cases = [
+      [3 * DAY_MS, 2 * QUARTER_MS, QUARTER_MS],
+      [7 * DAY_MS, HOUR_MS, 2 * QUARTER_MS],
+      [30 * DAY_MS, 3 * HOUR_MS, 2 * HOUR_MS],
+      [90 * DAY_MS, 8 * HOUR_MS, 6 * HOUR_MS],
+      [365 * DAY_MS, 2 * DAY_MS, DAY_MS],
+    ] as const
+    for (const [spanMs, desktopBucket, wideBucket] of cases) {
+      const desktop = planActivityGrid({ startMs: end - spanMs, endMs: end, ...DESKTOP_6_COL })
+      const wide = planActivityGrid({ startMs: end - spanMs, endMs: end, ...WIDE_6_COL })
+      expect(desktop.mode).toBe('grid')
+      expect(wide.mode).toBe('grid')
+      expect(desktop.startMs).toBe(end - spanMs)
+      expect(wide.startMs).toBe(end - spanMs)
+      expect(desktop.bucketMs).toBe(desktopBucket)
+      expect(wide.bucketMs).toBe(wideBucket)
+      expect(wide.bucketMs).toBeLessThan(desktop.bucketMs)
+      const wideGridW = wide.colCount * wide.cellPx + (wide.colCount - 1) * 4
+      expect(wideGridW / WIDE_6_COL.widthPx).toBeGreaterThanOrEqual(0.9)
+    }
+  })
+
+  test('coarsens along the calendar ladder on narrow widths without truncating the selected window', () => {
+    const end = Date.UTC(2026, 8, 17, 12)
+    const plan = planActivityGrid({ startMs: end - 24 * HOUR_MS, endMs: end, widthPx: 90, heightPx: 160 })
+    const model = buildActivityGrid([], plan)
+    expect(plan.startMs).toBe(end - 24 * HOUR_MS)
+    expect(plan.endMs).toBe(end)
+    expect(plan.bucketMs % QUARTER_MS).toBe(0)
+    expect(plan.bucketMs).toBeGreaterThan(QUARTER_MS)
+    expect(model.cells[0].start).toBe(plan.startMs)
+    expect(model.cells.at(-1)!.start + plan.bucketMs).toBeGreaterThanOrEqual(end)
+  })
+
+  test('keeps grid and bar modes within height, width and 512-bucket limits across all spans', () => {
+    const end = Date.UTC(2026, 8, 17)
+    for (const spanHours of [6, 12, 24, 72, 168, 360, 720, 2_160, 8_760, 17_520]) {
+      const spanMs = spanHours * HOUR_MS
+      for (const widthPx of [288, 358, 628, 800, 948]) {
+        const plan = planActivityGrid({ startMs: end - spanMs, endMs: end, widthPx, heightPx: 160 })
+        expect(plan.startMs).toBe(end - spanMs)
+        expect(plan.endMs).toBe(end)
+        expect(plan.bucketMs % QUARTER_MS).toBe(0)
+        const model = buildActivityGrid([], plan)
+        expect(model.cells.length).toBeLessThanOrEqual(MAX_BUCKETS)
+        expect(model.colCount).toBe(plan.colCount)
+        expect(model.rowCount).toBe(plan.rowCount)
+        if (plan.mode === 'bar') {
+          expect(plan.rowCount).toBe(1)
+          expect(model.cells.length).toBeLessThanOrEqual(48)
+        } else {
+          expect(plan.cellPx).toBeGreaterThanOrEqual(10)
+          expect(plan.cellPx).toBeLessThanOrEqual(22)
+          expect(plan.rowCount).toBeGreaterThanOrEqual(4)
+          expect(plan.rowCount).toBeLessThanOrEqual(7)
+          const gridHeight = plan.rowCount * plan.cellPx + (plan.rowCount - 1) * 4
+          expect(gridHeight + 36).toBeLessThanOrEqual(160)
+          const gridWidth = plan.colCount * plan.cellPx + (plan.colCount - 1) * 4
+          expect(gridWidth).toBeLessThanOrEqual(widthPx)
+        }
+      }
+    }
+  })
+
+  test('honors an explicit minimum bucket floor and stays queryable near the epoch boundary', () => {
+    const end = Date.UTC(2026, 8, 17, 12)
+    const floored = planActivityGrid({ startMs: end - 24 * HOUR_MS, endMs: end, bucketMs: HOUR_MS, ...DESKTOP_6_COL })
+    expect(floored.bucketMs).toBe(HOUR_MS)
+
+    const epochPlan = planActivityGrid({ startMs: QUARTER_MS, endMs: 3 * QUARTER_MS, widthPx: 640, heightPx: 160 })
+    expect(epochPlan.mode).toBe('bar')
+    expect(epochPlan.startMs).toBe(QUARTER_MS)
+    expect(epochPlan.endMs).toBe(3 * QUARTER_MS)
+    expect(epochPlan.bucketMs).toBe(QUARTER_MS)
+  })
+})
+
+describe('adaptive chart Y-axes', () => {
+  test('computeMetricAxis tightens around narrow fluctuations with clean ticks and supports zero anchor', () => {
+    expect(computeMetricAxis([0.82, 0.85])).toEqual({ domain: [0.8, 0.9], ticks: [0.8, 0.85, 0.9] })
+    expect(computeMetricAxis([48, 52])).toEqual({ domain: [45, 55], ticks: [45, 50, 55] })
+    expect(computeMetricAxis([0.15])).toEqual({ domain: [0.1, 0.2], ticks: [0.1, 0.15, 0.2] })
+    expect(computeMetricAxis([null, 0, 120, 686], { anchorZero: true })).toEqual({
+      domain: [0, 1000],
+      ticks: [0, 500, 1000],
+    })
+    expect(computeMetricAxis([null, undefined])).toEqual({ domain: [0, 1], ticks: [0, 0.5, 1] })
+  })
+
+  test('computeAvailabilityAxis anchors top at 100% and tightens bottom along clean percentage steps', () => {
+    const makePoint = (final: number | null, firstPass: number | null, upstream: number | null = final) => ({
+      bucket: new Date(0),
+      terminalRequests: 100,
+      failedRequests: 0,
+      recoveredRequests: 0,
+      recoveryKnownRequests: 100,
+      upstreamRequests: 100,
+      upstreamErrors: 0,
+      final,
+      firstPass,
+      recoveryGainPoints: 0,
+      upstreamAttemptSuccess: upstream,
+    })
+
+    expect(computeAvailabilityAxis([], 'request')).toEqual({ domain: [0, 1], ticks: [0, 0.5, 1] })
+    expect(computeAvailabilityAxis([makePoint(0.995, 0.989)], 'request')).toEqual({
+      domain: [0.98, 1],
+      ticks: [0.98, 0.99, 1],
+    })
+    expect(computeAvailabilityAxis([makePoint(0.99, 0.97)], 'request')).toEqual({
+      domain: [0.96, 1],
+      ticks: [0.96, 0.98, 1],
+    })
+    expect(computeAvailabilityAxis([makePoint(0.98, 0.93)], 'request')).toEqual({
+      domain: [0.9, 1],
+      ticks: [0.9, 0.95, 1],
+    })
+    expect(computeAvailabilityAxis([makePoint(0.95, 0.85)], 'request')).toEqual({
+      domain: [0.8, 1],
+      ticks: [0.8, 0.9, 1],
+    })
+    expect(computeAvailabilityAxis([makePoint(0.95, 0.8)], 'request')).toEqual({
+      domain: [0.6, 1],
+      ticks: [0.6, 0.8, 1],
+    })
+    expect(computeAvailabilityAxis([makePoint(0.99, 0.99, 0.5)], 'upstream')).toEqual({
+      domain: [0.4, 1],
+      ticks: [0.4, 0.7, 1],
+    })
+    expect(computeAvailabilityAxis([makePoint(0.2, 0.2)], 'request')).toEqual({ domain: [0, 1], ticks: [0, 0.5, 1] })
   })
 })
 
@@ -491,33 +706,5 @@ describe('tokenBreakdown', () => {
       { key: 'cache-read', value: 0 },
       { key: 'cache-write', value: 4 },
     ])
-  })
-})
-
-describe('hoverWindows', () => {
-  const base = { start_at: Date.UTC(2026, 8, 17, 0), end_at: Date.UTC(2026, 8, 18, 0) }
-
-  test('the period is the hovered bucket and the view is a window of the selected length ending at it', () => {
-    const cell = Date.UTC(2026, 8, 17, 6)
-    expect(hoverWindows(base, cell, HOUR_MS)).toEqual({
-      period: { start_at: cell, end_at: cell + HOUR_MS },
-      view: { start_at: cell + HOUR_MS - DAY_MS, end_at: cell + HOUR_MS },
-    })
-  })
-
-  test('the last coarse bucket is clipped to the selected window end', () => {
-    const cell = base.end_at - HOUR_MS
-    const windows = hoverWindows(base, cell, 6 * HOUR_MS)
-    expect(windows?.period).toEqual({ start_at: cell, end_at: base.end_at })
-    expect(windows?.view).toEqual(base)
-  })
-
-  test('a view that would start at or before the epoch is not offered', () => {
-    const early = { start_at: QUARTER_MS, end_at: QUARTER_MS + DAY_MS }
-    expect(hoverWindows(early, QUARTER_MS, QUARTER_MS)).toBeNull()
-  })
-
-  test('a bucket that starts at or after the window end has no period', () => {
-    expect(hoverWindows(base, base.end_at, HOUR_MS)).toBeNull()
   })
 })
