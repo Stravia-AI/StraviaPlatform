@@ -159,6 +159,7 @@ impl VendorGuest for CapabilityContractVendor {
                     vec![ConfigGroup {
                         id: "authentication".into(),
                         label: crate::messages::authentication(),
+                        generator: None,
                     }]
                 } else {
                     Vec::new()

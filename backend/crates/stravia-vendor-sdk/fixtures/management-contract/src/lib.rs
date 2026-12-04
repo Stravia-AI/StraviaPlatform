@@ -170,6 +170,7 @@ impl VendorGuest for ManagementContractVendor {
                 config_groups: vec![ConfigGroup {
                     id: "connection".into(),
                     label: crate::messages::connection(),
+                    generator: None,
                 }],
                 config_fields: vec![ConfigField {
                     key: "workspace".into(),

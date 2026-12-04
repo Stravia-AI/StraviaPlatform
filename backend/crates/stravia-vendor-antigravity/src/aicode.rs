@@ -621,7 +621,7 @@ pub(crate) fn infer(
     body: &Value,
     labels: &Value,
     forced: bool,
-    restore_tool_names: bool,
+    tool_name_map: Option<&crate::acp::ToolNameMap>,
     state: &mut RouteState,
 ) -> Result<InferOutcome, PluginError> {
     let experience = resolve_experience(state, model).to_owned();
@@ -673,7 +673,7 @@ pub(crate) fn infer(
             return Err(client::upstream_error(status, &resp_headers, &err_bytes));
         }
         let (decoded, terminal_deltas) =
-            crate::wire::read_inference_response(host, response, restore_tool_names)?;
+            crate::wire::read_inference_response(host, response, tool_name_map)?;
         return Ok(InferOutcome::Completed(Box::new(decoded), terminal_deltas));
     }
     unreachable!("bounded AICode inference loop always returns within two attempts")
@@ -896,20 +896,32 @@ fn experience_metadata(exp: &serde_json::Map<String, Value>) -> BTreeMap<String,
         "modalities".into(),
         json!({"input": input, "output": ["text"]}),
     );
+    let output_limit = model
+        .and_then(|m| m.get("outputTokenLimit"))
+        .and_then(Value::as_i64)
+        .and_then(|n| i32::try_from(n).ok())
+        .filter(|&n| n > 0);
+    if let Some(output_limit) = output_limit {
+        metadata.insert("maxOutputTokens".into(), json!(output_limit));
+    }
     if let Some(limit) = model
         .and_then(|m| m.get("inputTokenLimit"))
         .and_then(Value::as_i64)
         .filter(|&n| n > 0)
     {
-        metadata.insert("limit".into(), json!({"context": limit}));
-    }
-    if let Some(output_limit) = model
-        .and_then(|m| m.get("outputTokenLimit"))
-        .and_then(Value::as_i64)
-        .and_then(|n| i32::try_from(n).ok())
-        .filter(|&n| n > 0)
-    {
-        metadata.insert("maxOutputTokens".into(), json!(output_limit));
+        let experiments: BTreeMap<&str, &Value> = exp
+            .get("surfaceConfig")
+            .and_then(|sc| sc.get("modelExperiments"))
+            .and_then(Value::as_object)
+            .map(|map| map.iter().map(|(k, v)| (k.as_str(), v)).collect())
+            .unwrap_or_default();
+        let compaction_context = crate::catalog::resolve_compaction_context_limit(
+            limit,
+            output_limit.map(i64::from),
+            metadata.get("apiProvider"),
+            &experiments,
+        );
+        metadata.insert("limit".into(), json!({"context": compaction_context}));
     }
     if let Some(supports) = model
         .and_then(|m| m.get("supportsThinking"))
@@ -1061,6 +1073,8 @@ mod tests {
             model.metadata["reasoning_efforts"],
             json!(["medium", "high"])
         );
+        // 1_048_576 - max(65_536, 40_000) = 983_040 → capped at agy's 256_000 compaction threshold.
+        assert_eq!(model.metadata["limit"], json!({"context": 256_000}));
     }
 
     #[test]
@@ -1141,5 +1155,66 @@ mod tests {
             Some("g1-ultra-tier")
         );
         assert!(!is_insufficient_scope(403, tier_body));
+    }
+
+    #[test]
+    fn discover_from_config_lifts_limit_context_from_surface_model_experiments() {
+        let cfg = json!({
+            "availableExperiences": [
+                {
+                    "name": "claude-opus-5-5-high",
+                    "model": {
+                        "modelId": "claude-opus-5-5",
+                        "displayName": "Claude Opus 5.5 (High)",
+                        "inputTokenLimit": 1000000,
+                        "outputTokenLimit": 128000
+                    },
+                    "surfaceConfig": {
+                        "modelExperiments": {
+                            "CASCADE_USE_EXPERIMENT_CHECKPOINTER": {
+                                "stringValue": "{\"enabled\":true,\"max_token_limit\":\"256000\"}"
+                            },
+                            "CASCADE_USE_EXPERIMENT_CHECKPOINTER/claude-1m_840k": {
+                                "stringValue": "{\"enabled\":true,\"max_token_limit\":\"840000\"}"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "gemini-3-flash",
+                    "model": {
+                        "modelId": "gemini-3-flash",
+                        "displayName": "Gemini 3 Flash",
+                        "inputTokenLimit": 1048576,
+                        "outputTokenLimit": 65536
+                    },
+                    "surfaceConfig": {
+                        "modelExperiments": {
+                            "CASCADE_USE_EXPERIMENT_CHECKPOINTER": {
+                                "stringValue": "{\"enabled\":true,\"max_token_limit\":\"128000\"}"
+                            }
+                        }
+                    }
+                }
+            ],
+            "agySurfaceConfig": {
+                "agentExperiences": {
+                    "experienceNames": ["claude-opus-5-5-high", "gemini-3-flash"]
+                }
+            }
+        });
+        let discovered = discover_from_config(&cfg).unwrap();
+        let opus = discovered
+            .models
+            .iter()
+            .find(|m| m.id == "claude-opus-5-5")
+            .unwrap();
+        assert_eq!(opus.metadata["limit"], json!({"context": 840_000}));
+        let flash = discovered
+            .models
+            .iter()
+            .find(|m| m.id == "gemini-3-flash")
+            .unwrap();
+        assert_eq!(flash.metadata["limit"], json!({"context": 128_000}));
     }
 }

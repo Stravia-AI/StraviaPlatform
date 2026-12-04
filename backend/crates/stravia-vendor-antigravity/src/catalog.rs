@@ -78,6 +78,9 @@ fn parse(payload: &Value) -> Option<DiscoverResponse> {
         Some(value) => Some(value.as_object()?),
         None => None,
     };
+    let shared_experiments = payload
+        .get("sharedModelExperiments")
+        .and_then(Value::as_object);
     let default = match payload.get("defaultAgentModelId") {
         Some(value) => Some(resolve_reroute(value.as_str()?, reroutes)?),
         None => None,
@@ -101,7 +104,7 @@ fn parse(payload: &Value) -> Option<DiscoverResponse> {
                 if details.get("disabled").and_then(Value::as_bool) == Some(true) {
                     continue;
                 }
-                let metadata = model_metadata(details)?;
+                let metadata = model_metadata(details, shared_experiments)?;
                 let slug = selector::user_facing_slug(id);
                 let (family, effort) = selector::family_and_effort(slug);
                 families.entry(family.into()).or_default().push(Variant {
@@ -226,7 +229,7 @@ fn parse(payload: &Value) -> Option<DiscoverResponse> {
             continue;
         }
         let mut metadata = match details {
-            Some(details) => model_metadata(details)?,
+            Some(details) => model_metadata(details, shared_experiments)?,
             None => BTreeMap::from([(
                 "modalities".into(),
                 json!({"input": ["text"], "output": ["text"]}),
@@ -275,7 +278,7 @@ fn parse(payload: &Value) -> Option<DiscoverResponse> {
             continue;
         }
         let mut metadata = match details {
-            Some(details) => model_metadata(details)?,
+            Some(details) => model_metadata(details, shared_experiments)?,
             None => BTreeMap::new(),
         };
         let mut search_metadata = serde_json::Map::new();
@@ -327,7 +330,257 @@ fn resolve_reroute<'a>(
     Some(id)
 }
 
-fn model_metadata(details: &serde_json::Map<String, Value>) -> Option<BTreeMap<String, Value>> {
+/// Minimum output/overhead reserve subtracted from `maxTokens` when computing `agy 1.5.24`'s
+/// compaction threshold (`cortex/utils/utils.GetCheckpointConfig`, `0x90be57c`).
+pub(crate) const AGY_COMPACTION_MIN_RESERVE: i64 = 40_000;
+
+/// Upper bound on `CheckpointConfig.MaxTokenLimit` for Google Vertex (`3`), Google Gemini (`24`),
+/// and Anthropic Vertex (`26`) providers (`cortex/utils/utils.GetCheckpointConfig`, `0x90be642`).
+pub(crate) const AGY_COMPACTION_MAX_TOKENS: i64 = 256_000;
+
+/// Computes `agy 1.5.24`'s compaction threshold (`CheckpointConfig.MaxTokenLimit`) for a model:
+/// - `reserve = max(max_output_tokens.unwrap_or(0), 40_000)`
+/// - `budget = max_tokens - reserve`
+/// - For Vertex/Gemini/Anthropic providers (`apiProvider` in `{3, 24, 26}` or omitted on
+///   Antigravity's Vertex/Gemini/Claude fleet): `min(budget, 256_000)`.
+/// - For other explicit `apiProvider` values: `budget` (`GetDefaultCheckpointConfigForModel`).
+/// - When `max_tokens <= reserve` (e.g. small image models like `8192`), falls back to
+///   `max_tokens` so we never advertise a zero context window.
+pub(crate) fn agy_compaction_threshold(
+    max_tokens: i64,
+    max_output_tokens: Option<i64>,
+    api_provider: Option<&Value>,
+) -> i64 {
+    let reserve = max_output_tokens
+        .unwrap_or(0)
+        .max(AGY_COMPACTION_MIN_RESERVE);
+    if max_tokens <= reserve {
+        return max_tokens;
+    }
+    let budget = max_tokens - reserve;
+    if is_capped_compaction_provider(api_provider) {
+        budget.min(AGY_COMPACTION_MAX_TOKENS)
+    } else {
+        budget
+    }
+}
+
+fn is_capped_compaction_provider(api_provider: Option<&Value>) -> bool {
+    match api_provider {
+        None => true,
+        Some(Value::Number(n)) => matches!(n.as_i64(), Some(3 | 24 | 26)),
+        Some(Value::String(s)) => matches!(
+            s.as_str(),
+            "API_PROVIDER_GOOGLE_VERTEX"
+                | "API_PROVIDER_GOOGLE_GEMINI"
+                | "API_PROVIDER_ANTHROPIC_VERTEX"
+        ),
+        _ => false,
+    }
+}
+
+/// Experiment key prefix for server-pushed `CheckpointConfig` overrides
+/// (`codeium_common_pb.ExperimentKey(0xf7)` = `CASCADE_USE_EXPERIMENT_CHECKPOINTER`).
+const CHECKPOINT_EXPERIMENT_KEY: &str = "CASCADE_USE_EXPERIMENT_CHECKPOINTER";
+const CHECKPOINT_EXPERIMENT_PREFIX: &str = "CASCADE_USE_EXPERIMENT_CHECKPOINTER/";
+const CONTEXT_WINDOW_EXPERIMENT_PREFIX: &str =
+    "CASCADE_USE_EXPERIMENT_CHECKPOINTER/context-window_";
+const CONTEXT_WINDOW_OPTIONS_KEY: &str = "context-window-options";
+
+/// Resolves the effective compaction/context limit for a model, lifting `limit.context` to the
+/// highest enabled server-granted checkpointer / context-window tier when present in the model's
+/// merged `modelExperiments` (`CASCADE_USE_EXPERIMENT_CHECKPOINTER` and
+/// `CASCADE_USE_EXPERIMENT_CHECKPOINTER/*`, plus `context-window-options` backed by a checkpointer
+/// entry), clamped to the model's safe ceiling (`ClampCheckpointConfigForModelInfo`).
+/// Falls back to [`agy_compaction_threshold`] when the server sends no checkpointer experiment.
+pub(crate) fn resolve_compaction_context_limit(
+    max_tokens: i64,
+    max_output_tokens: Option<i64>,
+    api_provider: Option<&Value>,
+    experiments: &BTreeMap<&str, &Value>,
+) -> i64 {
+    if let Some(server_max) = resolve_server_max_checkpoint_limit(experiments) {
+        let reserve = max_output_tokens
+            .unwrap_or(0)
+            .max(AGY_COMPACTION_MIN_RESERVE);
+        let ceiling = if max_tokens > reserve {
+            max_tokens - reserve
+        } else {
+            max_tokens
+        };
+        return server_max.min(ceiling);
+    }
+    agy_compaction_threshold(max_tokens, max_output_tokens, api_provider)
+}
+
+/// Merges `sharedModelExperiments` referenced by `details.modelExperimentIds`, overlays
+/// `details.modelExperiments.experiments`, and removes `details.ignoreExperimentNames`
+/// (exact mirror of `agy 1.5.24` `model_config.ModelExperiments`, `0x8b9a080`).
+fn merge_ccpa_model_experiments<'a>(
+    details: &'a serde_json::Map<String, Value>,
+    shared_experiments: Option<&'a serde_json::Map<String, Value>>,
+) -> BTreeMap<&'a str, &'a Value> {
+    let mut merged = BTreeMap::new();
+    if let Some(shared) = shared_experiments
+        && let Some(ids) = details.get("modelExperimentIds").and_then(Value::as_array)
+    {
+        for id in ids.iter().filter_map(Value::as_str) {
+            if let Some(exps) = shared
+                .get(id)
+                .and_then(|entry| entry.get("experiments"))
+                .and_then(Value::as_object)
+            {
+                for (key, value) in exps {
+                    merged.insert(key.as_str(), value);
+                }
+            }
+        }
+    }
+    if let Some(exps) = details
+        .get("modelExperiments")
+        .and_then(|entry| entry.get("experiments"))
+        .and_then(Value::as_object)
+    {
+        for (key, value) in exps {
+            merged.insert(key.as_str(), value);
+        }
+    }
+    if let Some(ignored) = details
+        .get("ignoreExperimentNames")
+        .and_then(Value::as_array)
+    {
+        for name in ignored.iter().filter_map(Value::as_str) {
+            merged.remove(name);
+        }
+    }
+    merged
+}
+
+fn experiment_string_value(value: &Value) -> Option<&str> {
+    value
+        .get("stringValue")
+        .and_then(Value::as_str)
+        .or_else(|| value.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+enum CheckpointLimitParse {
+    Enabled(i64),
+    EnabledNoLimit,
+    DisabledOrInvalid,
+}
+
+fn parse_checkpoint_override(raw: &str) -> CheckpointLimitParse {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) else {
+        return CheckpointLimitParse::DisabledOrInvalid;
+    };
+    if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return CheckpointLimitParse::DisabledOrInvalid;
+    }
+    let limit = obj
+        .get("max_token_limit")
+        .or_else(|| obj.get("maxTokenLimit"))
+        .and_then(|value| match value {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        })
+        .filter(|&n| n > 0);
+    match limit {
+        Some(n) => CheckpointLimitParse::Enabled(n),
+        None => CheckpointLimitParse::EnabledNoLimit,
+    }
+}
+
+/// Parses preset context-window option labels (`256K`, `512K`, `900K`, or raw token counts),
+/// mirroring `backend.ContextWindow.MaxTokenLimit` (`0xa6f2d20`).
+fn parse_context_window_name_tokens(name: &str) -> Option<i64> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    if let Some(digits) = trimmed.strip_suffix(['K', 'k']) {
+        return digits
+            .parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .and_then(|n| n.checked_mul(1_000));
+    }
+    if let Some(digits) = trimmed.strip_suffix(['M', 'm']) {
+        return digits
+            .parse::<i64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .and_then(|n| n.checked_mul(1_000_000));
+    }
+    trimmed.parse::<i64>().ok().filter(|&n| n > 0)
+}
+
+fn resolve_server_max_checkpoint_limit(experiments: &BTreeMap<&str, &Value>) -> Option<i64> {
+    let mut best: Option<i64> = None;
+    let mut record = |limit: i64| {
+        best = Some(best.map_or(limit, |prev| prev.max(limit)));
+    };
+    for (&key, &value) in experiments {
+        if key != CHECKPOINT_EXPERIMENT_KEY && !key.starts_with(CHECKPOINT_EXPERIMENT_PREFIX) {
+            continue;
+        }
+        let Some(raw) = experiment_string_value(value) else {
+            continue;
+        };
+        match parse_checkpoint_override(raw) {
+            CheckpointLimitParse::Enabled(limit) => record(limit),
+            CheckpointLimitParse::EnabledNoLimit => {
+                if let Some(window) = key.strip_prefix(CONTEXT_WINDOW_EXPERIMENT_PREFIX)
+                    && let Some(limit) = parse_context_window_name_tokens(window)
+                {
+                    record(limit);
+                }
+            }
+            CheckpointLimitParse::DisabledOrInvalid => {}
+        }
+    }
+    if let Some(raw_options) = experiments
+        .get(CONTEXT_WINDOW_OPTIONS_KEY)
+        .and_then(|value| experiment_string_value(value))
+        && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw_options)
+        && let Some(options) = obj.get("options").and_then(Value::as_array)
+    {
+        for option in options {
+            let Some(name) = option
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+            else {
+                continue;
+            };
+            let lookup = format!("{CONTEXT_WINDOW_EXPERIMENT_PREFIX}{name}");
+            let Some(raw_checkpoint) = experiments
+                .get(lookup.as_str())
+                .and_then(|value| experiment_string_value(value))
+            else {
+                continue;
+            };
+            match parse_checkpoint_override(raw_checkpoint) {
+                CheckpointLimitParse::Enabled(limit) => record(limit),
+                CheckpointLimitParse::EnabledNoLimit => {
+                    if let Some(limit) = parse_context_window_name_tokens(name) {
+                        record(limit);
+                    }
+                }
+                CheckpointLimitParse::DisabledOrInvalid => {}
+            }
+        }
+    }
+    best
+}
+
+fn model_metadata(
+    details: &serde_json::Map<String, Value>,
+    shared_experiments: Option<&serde_json::Map<String, Value>>,
+) -> Option<BTreeMap<String, Value>> {
     for field in [
         "disabled",
         "isInternal",
@@ -360,22 +613,31 @@ fn model_metadata(details: &serde_json::Map<String, Value>) -> Option<BTreeMap<S
         "modalities".into(),
         json!({"input": input, "output": ["text"]}),
     );
-    if let Some(value) = details.get("maxTokens") {
-        let number = value.as_i64()?;
-        if number < 0 {
-            return None;
-        }
-        if number > 0 {
-            metadata.insert("limit".into(), json!({"context": number}));
-        }
-    }
+    let mut max_output_tokens = None;
     if let Some(value) = details.get("maxOutputTokens") {
         let number = value.as_i64().and_then(|value| i32::try_from(value).ok())?;
         if number < 0 {
             return None;
         }
         if number > 0 {
+            max_output_tokens = Some(i64::from(number));
             metadata.insert("maxOutputTokens".into(), json!(number));
+        }
+    }
+    if let Some(value) = details.get("maxTokens") {
+        let number = value.as_i64()?;
+        if number < 0 {
+            return None;
+        }
+        if number > 0 {
+            let experiments = merge_ccpa_model_experiments(details, shared_experiments);
+            let compaction_context = resolve_compaction_context_limit(
+                number,
+                max_output_tokens,
+                details.get("apiProvider"),
+                &experiments,
+            );
+            metadata.insert("limit".into(), json!({"context": compaction_context}));
         }
     }
     // 标量预算不能证明 low/medium/high 等离散 effort，保持上游声明而不编造范围。
@@ -408,7 +670,7 @@ mod tests {
             model.metadata["modalities"],
             json!({"input": ["text", "image", "video", "pdf"], "output": ["text"]})
         );
-        assert_eq!(model.metadata["limit"], json!({"context": 131072}));
+        assert_eq!(model.metadata["limit"], json!({"context": 91072}));
         assert_eq!(model.metadata["supportsThinking"], true);
     }
 
@@ -500,13 +762,10 @@ mod tests {
         assert_eq!(flash.display_name, "Gemini 3.8 Flash");
         assert_eq!(flash.selector.as_deref(), Some("gemini-3.8-flash-low"));
         assert_eq!(flash.metadata["reasoning_efforts"], json!(["low", "high"]));
-        assert_eq!(flash.metadata["limit"]["context"], 131072);
+        assert_eq!(flash.metadata["limit"]["context"], 91072);
         assert_eq!(flash.metadata["modalities"]["input"], json!(["text"]));
         let table = &flash.metadata[selector::EXTENSION_KEY];
-        assert_eq!(
-            table["variants"][0]["metadata"]["limit"]["context"],
-            1048576
-        );
+        assert_eq!(table["variants"][0]["metadata"]["limit"]["context"], 256000);
         let low = selector::resolve(table, None).unwrap();
         assert_eq!(low.model_enum, Some("OPAQUE_B"));
         assert_eq!(
@@ -820,5 +1079,183 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["first", "second"]
         );
+    }
+
+    #[test]
+    fn agy_compaction_threshold_matches_checkpoint_config_formula() {
+        // Vertex/Gemini 1M with 64K output → 1_048_576 - 65_536 = 983_040 → capped at 256_000.
+        assert_eq!(
+            agy_compaction_threshold(1_048_576, Some(65_536), Some(&json!(24))),
+            256_000
+        );
+        assert_eq!(
+            agy_compaction_threshold(
+                1_048_576,
+                Some(65_536),
+                Some(&json!("API_PROVIDER_GOOGLE_VERTEX"))
+            ),
+            256_000
+        );
+        // Anthropic Vertex 200K with 64K output → 200_000 - 64_000 = 136_000 (< 256K cap).
+        assert_eq!(
+            agy_compaction_threshold(200_000, Some(64_000), Some(&json!(26))),
+            136_000
+        );
+        // Anthropic Vertex 200K with small output (<40K) → uses 40K min reserve → 160_000.
+        assert_eq!(
+            agy_compaction_threshold(
+                200_000,
+                Some(16_384),
+                Some(&json!("API_PROVIDER_ANTHROPIC_VERTEX"))
+            ),
+            160_000
+        );
+        // Anthropic Vertex 1M with 64K output → 936_000 → capped at 256_000.
+        assert_eq!(
+            agy_compaction_threshold(1_000_000, Some(64_000), Some(&json!(26))),
+            256_000
+        );
+        // Omitted apiProvider defaults to Vertex/Gemini/Anthropic cap (e.g. aicode fetchConfig).
+        assert_eq!(
+            agy_compaction_threshold(1_048_576, Some(65_536), None),
+            256_000
+        );
+        // Non-{3,24,26} explicit apiProvider uses uncapped budget (GetDefaultCheckpointConfigForModel).
+        assert_eq!(
+            agy_compaction_threshold(400_000, Some(32_000), Some(&json!(31))),
+            360_000
+        );
+        // Small context <= reserve preserves raw maxTokens instead of emitting 0.
+        assert_eq!(agy_compaction_threshold(8_192, None, None), 8_192);
+    }
+
+    #[test]
+    fn lifts_limit_context_to_highest_server_checkpointer_tier_and_clamps() {
+        let payload = json!({
+            "sharedModelExperiments": {
+                "big_ctx": {
+                    "experiments": {
+                        "context-window-options": {
+                            "stringValue": "{\"options\":[{\"name\":\"Default\"},{\"name\":\"256K\"},{\"name\":\"512K\"},{\"name\":\"900K\"},{\"name\":\"1M\"}]}"
+                        },
+                        "CASCADE_USE_EXPERIMENT_CHECKPOINTER/context-window_512K": {
+                            "stringValue": "{\"enabled\":true,\"max_token_limit\":\"512000\"}"
+                        },
+                        "CASCADE_USE_EXPERIMENT_CHECKPOINTER/context-window_900K": {
+                            "stringValue": "{\"enabled\":true}"
+                        }
+                    }
+                }
+            },
+            "agentModelSorts": [{
+                "groups": [{
+                    "modelIds": [
+                        "gemini-4-neon-high",
+                        "claude-opus-5-5-high",
+                        "gemini-3-flash",
+                        "gemini-shared-900k",
+                        "gemini-shared-ignored",
+                        "claude-200k-clamped"
+                    ]
+                }]
+            }],
+            "models": {
+                "gemini-4-neon-high": {
+                    "displayName": "Gemini 4 Neon (High)",
+                    "maxTokens": 1048576,
+                    "maxOutputTokens": 262144,
+                    "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
+                    "modelExperiments": {
+                        "experiments": {
+                            "CASCADE_USE_EXPERIMENT_CHECKPOINTER": {
+                                "stringValue": "{\"enabled\":true,\"max_token_limit\":\"512000\"}"
+                            }
+                        }
+                    }
+                },
+                "claude-opus-5-5-high": {
+                    "displayName": "Claude Opus 5.5 (High)",
+                    "maxTokens": 1000000,
+                    "maxOutputTokens": 128000,
+                    "apiProvider": "API_PROVIDER_ANTHROPIC_VERTEX",
+                    "modelExperiments": {
+                        "experiments": {
+                            "CASCADE_USE_EXPERIMENT_CHECKPOINTER": {
+                                "stringValue": "{\"enabled\":true,\"max_token_limit\":\"256000\"}"
+                            },
+                            "CASCADE_USE_EXPERIMENT_CHECKPOINTER/claude-1m_840k": {
+                                "stringValue": "{\"enabled\":true,\"max_token_limit\":\"840000\"}"
+                            },
+                            "CASCADE_USE_EXPERIMENT_CHECKPOINTER/disabled_tier": {
+                                "stringValue": "{\"enabled\":false,\"max_token_limit\":\"950000\"}"
+                            }
+                        }
+                    }
+                },
+                "gemini-3-flash": {
+                    "displayName": "Gemini 3 Flash",
+                    "maxTokens": 1048576,
+                    "maxOutputTokens": 65536,
+                    "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
+                    "modelExperiments": {
+                        "experiments": {
+                            "CASCADE_USE_EXPERIMENT_CHECKPOINTER": {
+                                "stringValue": "{\"enabled\":true,\"max_token_limit\":\"128000\"}"
+                            }
+                        }
+                    }
+                },
+                "gemini-shared-900k": {
+                    "displayName": "Gemini Shared 900K",
+                    "maxTokens": 1048576,
+                    "maxOutputTokens": 65536,
+                    "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
+                    "modelExperimentIds": ["big_ctx"]
+                },
+                "gemini-shared-ignored": {
+                    "displayName": "Gemini Shared Ignored",
+                    "maxTokens": 1048576,
+                    "maxOutputTokens": 65536,
+                    "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
+                    "modelExperimentIds": ["big_ctx"],
+                    "ignoreExperimentNames": [
+                        "CASCADE_USE_EXPERIMENT_CHECKPOINTER/context-window_900K"
+                    ]
+                },
+                "claude-200k-clamped": {
+                    "displayName": "Claude 200K Clamped",
+                    "maxTokens": 200000,
+                    "maxOutputTokens": 64000,
+                    "apiProvider": "API_PROVIDER_ANTHROPIC_VERTEX",
+                    "modelExperiments": {
+                        "experiments": {
+                            "CASCADE_USE_EXPERIMENT_CHECKPOINTER/context-window_512K": {
+                                "stringValue": "{\"enabled\":true,\"maxTokenLimit\":512000}"
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let discovered = parse(&payload).unwrap();
+        let limit_of = |id: &str| {
+            discovered
+                .models
+                .iter()
+                .find(|m| m.id == id)
+                .unwrap()
+                .metadata["limit"]["context"]
+                .as_i64()
+                .unwrap()
+        };
+        assert_eq!(limit_of("gemini-4-neon"), 512_000);
+        assert_eq!(limit_of("claude-opus-5-5"), 840_000);
+        assert_eq!(limit_of("gemini-3-flash"), 128_000);
+        // 1M option has no backing checkpointer entry so it is ignored; 900K wins and fits ceiling 983_040.
+        assert_eq!(limit_of("gemini-shared-900k"), 900_000);
+        // 900K ignored via ignoreExperimentNames → 512K wins.
+        assert_eq!(limit_of("gemini-shared-ignored"), 512_000);
+        // 512K exceeds 200_000 - 64_000 ceiling → clamped to 136_000.
+        assert_eq!(limit_of("claude-200k-clamped"), 136_000);
     }
 }

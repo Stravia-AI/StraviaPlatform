@@ -2718,5 +2718,14 @@
   "platform_llm_no_eligible_models_empty": "No eligible models.",
   "platform_llm_manage_models": "Manage models",
   "platform_llm_saved": "Platform task model saved.",
-  "platform_llm_cleared": "Platform task model cleared."
+  "platform_llm_cleared": "Platform task model cleared.",
+  "platform_llm_error_not_configured": "No platform task model is configured. Set one in Settings → Platform task model first.",
+  "platform_llm_error_route_unavailable": "The configured platform task model is currently unavailable. Update it in Settings → Platform task model.",
+  "platform_llm_error_input_invalid": "Invalid configuration generation request.",
+  "platform_llm_error_execution_failed": "The platform task model failed to generate a valid configuration. Try again or check the configured model.",
+  "provider_config_group_generating": "Generating…",
+  "provider_config_group_generated": "Configuration generated. Save to apply.",
+  "provider_config_group_generator_not_configured": "Configure a platform task model in Settings to use quick generation.",
+  "provider_config_group_generator_unavailable": "The configured platform task model is unavailable. Update it in Settings to use quick generation.",
+  "provider_config_group_open_platform_llm_settings": "Open settings"
 }

@@ -40,11 +40,11 @@ mod message_build_support;
 pub use crate::bindings::stravia::vendor::host::LogLevel;
 pub use descriptor::{
     AuthCallback, AuthCallbackPort, AuthDescriptor, AuthFlow, AuthManualInput, AuthManualInputType,
-    Capability, ChannelDescriptor, ConfigField, ConfigFieldKind, ConfigGroup, DataCompatibility,
-    DefaultModelsSource, EnumOption, FieldCondition, LocalizedText, MAX_EGRESS_SHAPES,
-    MAX_PROVIDER_ICON_BYTES, MODELS_SOURCE_CATALOG, NetworkDeclaration, OriginDeclaration,
-    OriginHost, ProviderDescriptor, StaticProtocol, VendorDescriptor, VendorKind,
-    valid_client_header_name,
+    Capability, ChannelDescriptor, ConfigField, ConfigFieldKind, ConfigGroup, ConfigGroupGenerator,
+    DataCompatibility, DefaultModelsSource, EnumOption, FieldCondition, LocalizedText,
+    MAX_EGRESS_SHAPES, MAX_PROVIDER_ICON_BYTES, MODELS_SOURCE_CATALOG, NetworkDeclaration,
+    OriginDeclaration, OriginHost, ProviderDescriptor, StaticProtocol, VendorDescriptor,
+    VendorKind, valid_client_header_name,
 };
 pub use envelope::{CANONICAL_FORMAT_VERSION, CanonicalEnvelope, decode_payload, encode_payload};
 pub use guest::{

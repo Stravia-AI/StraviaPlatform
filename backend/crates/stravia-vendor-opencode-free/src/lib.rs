@@ -446,6 +446,7 @@ pub fn descriptor() -> VendorDescriptor {
                 ConfigGroup {
                     id: "credentials".into(),
                     label: messages::credentials_group(),
+                    generator: None,
                 },
             ],
             config_fields: vec![

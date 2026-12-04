@@ -431,6 +431,12 @@ impl SendEligibility {
                     .authorize_principal_capability(&self.principal)
                     .await
             }
+            crate::model_turn::ModelTurnAuthorization::AdminInternal => {
+                Ok(crate::proxy::security::ModelAccessGrant {
+                    api_key_id: None,
+                    api_key_name: None,
+                })
+            }
         };
         access.map_err(|error| {
             AdmissionError::Rejected(ModelTurnError::new(error.stable_code(), error.message()))

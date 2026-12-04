@@ -135,6 +135,7 @@ pub(super) fn descriptor() -> VendorDescriptor {
             config_groups: vec![ConfigGroup {
                 id: "authentication".into(),
                 label: messages::authentication(),
+                generator: None,
             }],
             config_fields: vec![
                 ConfigField {

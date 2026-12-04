@@ -356,11 +356,11 @@ pub(crate) fn infer(
     }
     align_function_response_keys(&mut body, wrapped_tool_results);
     align_function_response_roles(&mut body, is_claude);
-    let acp_mode = instruction_parts.is_some();
-    if let Some(parts) = instruction_parts {
-        apply_system_prompt_prefix(&mut body, parts, &lifecycle_labels.cascade_id);
-        crate::acp::apply_tool_alignment(&mut body, is_claude);
-    }
+    let tool_name_map = instruction_parts.map(|parts| {
+        let acp_config = crate::acp::PromptConfig::from_options(&provider.options);
+        apply_system_prompt_prefix(&mut body, parts, &lifecycle_labels.cascade_id, &acp_config);
+        crate::acp::apply_tool_alignment(&mut body, is_claude)
+    });
     // 对齐 CLI 1.5.24：sessionId 始终由按账号隔离的 cascade_id 经 FNV-1a64 派生，
     // 同账号切模型与分支保持恒定，跨账号 failover 因独立 lifecycle cell 而天然隔离。
     body.as_object_mut().expect("request was validated").insert(
@@ -382,7 +382,7 @@ pub(crate) fn infer(
                     &body,
                     &labels_json,
                     forced,
-                    acp_mode,
+                    tool_name_map.as_ref(),
                     &mut state,
                 )? {
                     crate::aicode::InferOutcome::Completed(response, terminal_deltas) => {
@@ -431,7 +431,7 @@ pub(crate) fn infer(
                 body: bytes,
             },
         )?;
-        read_inference_response(host, response, acp_mode)
+        read_inference_response(host, response, tool_name_map.as_ref())
     })();
     reservation.finish(
         result
@@ -463,7 +463,7 @@ pub(crate) fn infer(
 pub(crate) fn read_inference_response(
     host: &GuestHost,
     response: stravia_vendor_sdk::HttpResponse,
-    restore_tool_names: bool,
+    tool_name_map: Option<&crate::acp::ToolNameMap>,
 ) -> Result<
     (
         AiResponse,
@@ -492,8 +492,8 @@ pub(crate) fn read_inference_response(
             return Err(error);
         }
         let mut inner = value.get_mut("response").map(Value::take).unwrap_or(value);
-        if restore_tool_names {
-            crate::acp::restore_response_tool_names(&mut inner);
+        if let Some(tool_names) = tool_name_map {
+            crate::acp::restore_response_tool_names(&mut inner, tool_names);
         }
         normalize_final_usage(&mut inner);
         stravia_vendor_common::ensure_native_platform();
@@ -525,7 +525,7 @@ pub(crate) fn read_inference_response(
                 &mut terminal_deltas,
                 payload,
                 &headers,
-                restore_tool_names,
+                tool_name_map,
             )
         })?;
     }
@@ -538,7 +538,7 @@ pub(crate) fn read_inference_response(
             &mut terminal_deltas,
             payload,
             &headers,
-            restore_tool_names,
+            tool_name_map,
         )
     })?;
     let deltas = decoder
@@ -589,7 +589,7 @@ fn decode_event(
     terminal_deltas: &mut Vec<stravia_protocol_contract::protocol::ir::AiStreamDelta>,
     payload: &[u8],
     headers: &stravia_vendor_sdk::net::Fields,
-    restore_tool_names: bool,
+    tool_name_map: Option<&crate::acp::ToolNameMap>,
 ) -> Result<(), PluginError> {
     if payload == b"[DONE]" {
         return Ok(());
@@ -600,8 +600,8 @@ fn decode_event(
         return Err(error);
     }
     let mut inner = value.get_mut("response").map(Value::take).unwrap_or(value);
-    if restore_tool_names {
-        crate::acp::restore_response_tool_names(&mut inner);
+    if let Some(tool_names) = tool_name_map {
+        crate::acp::restore_response_tool_names(&mut inner, tool_names);
     }
     *terminal |= inner
         .get("candidates")
@@ -776,7 +776,12 @@ fn is_blank_text_part(part: &Value) -> bool {
     })
 }
 
-fn apply_system_prompt_prefix(request: &mut Value, mut parts: Vec<Value>, cascade_id: &str) {
+fn apply_system_prompt_prefix(
+    request: &mut Value,
+    mut parts: Vec<Value>,
+    cascade_id: &str,
+    config: &crate::acp::PromptConfig<'_>,
+) {
     let object = request.as_object_mut().expect("validated inference object");
     // Gemini codec 已将所有 Role::System / Role::Developer 项（含 chat completions 的
     // system/developer 消息和 responses input[] 内的 developer 项）编码进 systemInstruction；
@@ -791,7 +796,7 @@ fn apply_system_prompt_prefix(request: &mut Value, mut parts: Vec<Value>, cascad
     }
     parts.retain(|part| !is_blank_text_part(part));
 
-    let text = crate::acp::render_system_prompt(cascade_id, !parts.is_empty());
+    let text = crate::acp::render_system_prompt(cascade_id, !parts.is_empty(), config);
     object.insert(
         "systemInstruction".into(),
         json!({"role": "user", "parts": [text_part(text)]}),
@@ -813,7 +818,7 @@ fn apply_system_prompt_prefix(request: &mut Value, mut parts: Vec<Value>, cascad
                 0..0,
                 [
                     user,
-                    json!({"role": "model", "parts": [{"text": "收到，我会使用该提示词作为系统提示。"}]}),
+                    json!({"role": "model", "parts": [{"text": config.system_prompt_ack()}]}),
                 ],
             );
     }
@@ -2390,6 +2395,7 @@ mod tests {
     #[test]
     fn system_prompt_prefix_moves_encoded_system_and_developer_parts() {
         let cascade_id = "11111111-2222-3333-4444-555555555555";
+        let default_cfg = crate::acp::PromptConfig::default();
         let mut body = json!({
             "systemInstruction": {
                 "parts": [{"text": "System policy"}, {"text": "   "}, {"text": "Developer policy"}]
@@ -2400,13 +2406,14 @@ mod tests {
             &mut body,
             vec![text_part("Top instructions".into())],
             cascade_id,
+            &default_cfg,
         );
         assert_eq!(body["systemInstruction"]["role"], "user");
         let system_parts = body["systemInstruction"]["parts"].as_array().unwrap();
         assert_eq!(system_parts.len(), 1);
         assert_eq!(
             system_parts[0]["text"],
-            crate::acp::render_system_prompt(cascade_id, true)
+            crate::acp::render_system_prompt(cascade_id, true, &default_cfg)
         );
         assert_eq!(
             body["contents"],
@@ -2428,17 +2435,37 @@ mod tests {
             "systemInstruction": {"parts": [{"text": "  \n\t "}]},
             "contents": [{"role": "user", "parts": [{"text": "Task"}]}]
         });
-        apply_system_prompt_prefix(&mut blank_only, Vec::new(), cascade_id);
+        apply_system_prompt_prefix(&mut blank_only, Vec::new(), cascade_id, &default_cfg);
         assert_eq!(
             blank_only["systemInstruction"],
             json!({
                 "role": "user",
-                "parts": [{"text": crate::acp::render_system_prompt(cascade_id, false)}]
+                "parts": [{"text": crate::acp::render_system_prompt(cascade_id, false, &default_cfg)}]
             })
         );
         assert_eq!(
             blank_only["contents"],
             json!([{"role": "user", "parts": [{"text": "Task"}]}])
+        );
+
+        let custom_cfg = crate::acp::PromptConfig {
+            workspace_dir: Some("/home/mina/code/api"),
+            app_data_dir: Some("/home/mina/.gemini/antigravity-cli"),
+            append_prompt: Some("Custom append instruction."),
+            system_prompt_ack: Some("Acknowledged. Following your instructions."),
+        };
+        let mut custom = json!({
+            "systemInstruction": {"parts": [{"text": "Caller rules"}]},
+            "contents": [{"role": "user", "parts": [{"text": "Hello"}]}]
+        });
+        apply_system_prompt_prefix(&mut custom, Vec::new(), cascade_id, &custom_cfg);
+        assert_eq!(
+            custom["systemInstruction"]["parts"][0]["text"],
+            crate::acp::render_system_prompt(cascade_id, true, &custom_cfg)
+        );
+        assert_eq!(
+            custom["contents"][1],
+            json!({"role": "model", "parts": [{"text": "Acknowledged. Following your instructions."}]})
         );
     }
 

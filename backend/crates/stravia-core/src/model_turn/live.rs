@@ -702,17 +702,21 @@ fn execute_inner(
             let cache = gateway.model_cache.read().await;
             match input.authorization {
                 ModelTurnAuthorization::RouteBinding => cache.resolve(&input.request.model),
-                ModelTurnAuthorization::CapabilityGrant => cache
-                    .models
-                    .iter()
-                    .find(|route| route.id.as_str() == input.request.model.as_str()),
+                ModelTurnAuthorization::CapabilityGrant | ModelTurnAuthorization::AdminInternal => {
+                    cache
+                        .models
+                        .iter()
+                        .find(|route| route.id.as_str() == input.request.model.as_str())
+                }
             }
             .cloned()
         }
         .ok_or_else(|| ModelTurnError::new("model_not_found", "Model is unavailable"))?;
 
-        if input.authorization == ModelTurnAuthorization::CapabilityGrant
-            && stravia_media::contains_images(&input.request)
+        if matches!(
+            input.authorization,
+            ModelTurnAuthorization::CapabilityGrant | ModelTurnAuthorization::AdminInternal
+        ) && stravia_media::contains_images(&input.request)
             && !stravia_protocol_codec::codec::open_responses::hosted_image_generation_requested(
                 &input.request,
             )
@@ -736,6 +740,10 @@ fn execute_inner(
                     .authorize_principal_capability(&input.principal)
                     .await
             }
+            ModelTurnAuthorization::AdminInternal => Ok(crate::proxy::security::ModelAccessGrant {
+                api_key_id: None,
+                api_key_name: None,
+            }),
         }
         .map_err(model_turn_gateway_error)?;
 
@@ -2214,7 +2222,8 @@ async fn drive_vendor_attempt(
                     pricing: prepared.pricing.clone(),
                     cost_basis: prepared.cost_basis,
                     billing: prepared.billing.clone(),
-                    api_key_id: Some(prepared.api_key_id.clone()),
+                    api_key_id: (prepared.authorization != ModelTurnAuthorization::AdminInternal)
+                        .then(|| prepared.api_key_id.clone()),
                     currency: gateway.custom_currency_snapshot(),
                 },
             )

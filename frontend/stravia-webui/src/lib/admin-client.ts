@@ -12,6 +12,8 @@ import type {
   ConversationTitleInput,
   ConversationTitleResult,
   CustomCurrency,
+  GenerateProviderConfigGroupInput,
+  GenerateProviderConfigGroupResult,
   PlatformLlmConfigView,
   UpdatePlatformLlmConfig,
   NewProviderCostPlan,
@@ -726,6 +728,8 @@ export const admin = {
     update: (data: UpdatePlatformLlmConfig) => request<PlatformLlmConfigView>('PUT', '/platform-llm', data),
     generateConversationTitle: (data: ConversationTitleInput) =>
       request<ConversationTitleResult>('POST', '/platform-llm/conversation-title', data),
+    generateProviderConfigGroup: (data: GenerateProviderConfigGroupInput) =>
+      request<GenerateProviderConfigGroupResult>('POST', '/platform-llm/provider-config-group', data),
   },
   capabilities: { get: () => request<CapabilitiesResponse>('GET', '/capabilities') },
 }

@@ -1,6 +1,7 @@
 use super::*;
 use stravia_core::platform_llm::{
-    ConversationTitleInput, PlatformLlmError, UpdatePlatformLlmConfig,
+    ConversationTitleInput, GenerateProviderConfigGroupInput, PlatformLlmError,
+    UpdatePlatformLlmConfig,
 };
 
 pub(super) async fn get_platform_llm_config(State(gw): State<Gateway>) -> impl IntoResponse {
@@ -25,6 +26,16 @@ pub(super) async fn generate_conversation_title(
     Json(input): Json<ConversationTitleInput>,
 ) -> impl IntoResponse {
     match gw.admin().generate_conversation_title(input).await {
+        Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
+        Err(error) => platform_llm_error(error),
+    }
+}
+
+pub(super) async fn generate_provider_config_group(
+    State(gw): State<Gateway>,
+    Json(input): Json<GenerateProviderConfigGroupInput>,
+) -> impl IntoResponse {
+    match gw.admin().generate_provider_config_group(input).await {
         Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
         Err(error) => platform_llm_error(error),
     }

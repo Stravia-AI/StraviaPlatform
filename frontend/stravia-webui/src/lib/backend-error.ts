@@ -106,6 +106,11 @@ export function isRouteBindingError(error: unknown): boolean {
   return code === 'ROUTE_IMAGE_GENERATION_BOUND' || code === 'ROUTE_WEB_SEARCH_BOUND'
 }
 
+export function isPlatformLlmSetupError(error: unknown): boolean {
+  const code = resolveErrorPayload(error).payload?.code
+  return code === 'platform_llm_not_configured' || code === 'platform_llm_route_unavailable'
+}
+
 export function unrepresentableThinkingTarget(error: unknown): { providerId: string; modelId: string } | null {
   const payload = resolveErrorPayload(error).payload
   if (payload?.code !== 'THINKING_CONTROL_UNREPRESENTABLE') return null
@@ -413,6 +418,14 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       return m.media_generation_provider_missing({}, options)
     case 'media_generation_target_incompatible':
       return m.media_generation_target_incompatible({}, options)
+    case 'platform_llm_not_configured':
+      return m.platform_llm_error_not_configured({}, options)
+    case 'platform_llm_route_unavailable':
+      return m.platform_llm_error_route_unavailable({}, options)
+    case 'platform_llm_input_invalid':
+      return m.platform_llm_error_input_invalid({}, options)
+    case 'platform_llm_execution_failed':
+      return m.platform_llm_error_execution_failed({}, options)
     default:
       return m.backend_error_unknown({ message: payload.message || raw }, options)
   }
