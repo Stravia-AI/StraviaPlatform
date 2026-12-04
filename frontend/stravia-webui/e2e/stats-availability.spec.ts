@@ -1,4 +1,4 @@
-import { expect, test, type Page, type Route } from '@playwright/test'
+import { expect, test, type Locator, type Page, type Route } from '@playwright/test'
 
 import { prepareApp } from './prepare-app'
 
@@ -143,7 +143,9 @@ async function availability(page: Page) {
 test.describe('statistics request success chart', () => {
   test.use({ timezoneId: 'UTC' })
 
-  test('draws final and first-pass lines with the fixed axis, recovery band and window aggregate', async ({ page }) => {
+  test('draws final and first-pass lines with an adaptive top-anchored axis, recovery band and window aggregate', async ({
+    page,
+  }) => {
     await page.clock.setFixedTime(NOW)
     await page.setViewportSize({ width: 1600, height: 1000 })
     await stubStats(page)
@@ -166,10 +168,11 @@ test.describe('statistics request success chart', () => {
     const help = page.locator('[data-slot="tooltip-content"][data-state$="open"]')
     await expect(help).toBeVisible()
 
-    // 固定 0–100% 轴，不随数据起伏缩放。
+    // 顶部锁定 100%，底部按最小实测比率（本夹具为 80%）自动收紧到 60%–100%，让波动与恢复带清晰可读。
     const axis = region.getByRole('group', { name: 'Success rate axis', exact: true })
     await expect(axis).toBeVisible()
-    await expect(axis.getByText('0%', { exact: true })).toBeVisible()
+    await expect(axis.getByText('60%', { exact: true })).toBeVisible()
+    await expect(axis.getByText('80%', { exact: true })).toBeVisible()
     await expect(axis.getByText('100%', { exact: true })).toBeVisible()
 
     const lines = region.locator('path[aria-label]')
@@ -342,12 +345,16 @@ test.describe('statistics request success chart', () => {
     const bandD = (await band.getAttribute('d'))!
     expect((bandD.match(/M/g) ?? []).length).toBe(1)
     expect(bandD).toContain('C')
-    await expect(slider.locator('circle')).toHaveCount(8)
+    // 静止状态不绘制常驻节点圆点；聚焦或悬停时仅对有数据的桶展示贴线高亮圆点。
+    await expect(slider.locator('circle')).toHaveCount(0)
 
     await slider.focus()
+    await expect(slider.locator('[data-slot="active-guide"]')).toHaveCount(1)
+    await expect(slider.locator('[data-slot="active-dot"]')).toHaveCount(2)
     await page.keyboard.press('ArrowRight')
     await page.keyboard.press('ArrowRight')
     await expect(slider).toHaveAttribute('aria-valuenow', '2')
+    await expect(slider.locator('[data-slot="active-dot"]')).toHaveCount(0)
     await expect(slider).toHaveAttribute('aria-valuetext', /Final success rate: —/)
     await expect(slider).not.toHaveAttribute('aria-valuetext', /incomplete/i)
   })
@@ -446,17 +453,20 @@ test.describe('statistics request success chart', () => {
   test.describe('touch readout', () => {
     test.use({ hasTouch: true, isMobile: true, deviceScaleFactor: 2, viewport: { width: 320, height: 568 } })
 
+    async function lastBucketPoint(slider: Locator) {
+      await slider.scrollIntoViewIfNeeded()
+      const box = (await slider.boundingBox())!
+      // AvailabilityChart padding right is 16px; 18px from right edge lands inside the last bucket's bisect-x zone.
+      return { x: box.x + box.width - 18, y: box.y + box.height / 2 }
+    }
+
     test('a touch click restores its bucket after native pointer-leave hiding', async ({ page }) => {
       await page.clock.setFixedTime(NOW)
       await stubStats(page)
       await page.goto('/stats')
       const { slider } = await availability(page)
-      const marker = (await slider.locator('circle').last().boundingBox())!
-      const pointer = {
-        pointerType: 'touch',
-        clientX: marker.x + marker.width / 2,
-        clientY: marker.y + marker.height / 2,
-      }
+      const target = await lastBucketPoint(slider)
+      const pointer = { pointerType: 'touch', clientX: target.x, clientY: target.y }
       const context = slider.locator('.lc-tooltip-context')
       await context.dispatchEvent('pointerenter', pointer)
       await context.dispatchEvent('pointerdown', pointer)
@@ -485,7 +495,9 @@ test.describe('statistics request success chart', () => {
           name: chinese ? '请求成功率图' : 'Request success chart',
           exact: true,
         })
-        await slider.locator('circle').last().tap()
+        await expect(slider).toBeVisible()
+        const target = await lastBucketPoint(slider)
+        await page.touchscreen.tap(target.x, target.y)
         await expect(page.locator('.lc-tooltip-root')).toContainText(
           chinese ? '40 个已结束请求中 40 个失败' : '40 failed of 40 finished requests',
         )
@@ -504,7 +516,8 @@ test.describe('statistics request success chart', () => {
         })
         await expect(slider).toBeVisible()
         const beforeTap = await page.evaluate(() => document.documentElement.scrollWidth)
-        await slider.locator('circle').last().tap()
+        const target = await lastBucketPoint(slider)
+        await page.touchscreen.tap(target.x, target.y)
         const tooltip = page.locator('.lc-tooltip-root')
         await expect(tooltip).toContainText('92.5%')
         await expect(tooltip).toContainText('80%')

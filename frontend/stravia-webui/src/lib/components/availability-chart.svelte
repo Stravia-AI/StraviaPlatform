@@ -5,8 +5,10 @@ import { chartMotion } from '#lib/chart-motion.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
 import { formatCompactCount, formatNumber, formatPercent, formatTime } from '#lib/format.js'
 import {
-  monotoneCubicBandPath,
-  monotoneCubicPath,
+  computeAvailabilityAxis,
+  sampleSmoothCubicY,
+  smoothCubicBandPath,
+  smoothCubicPath,
   type AvailabilityChartPoint,
   type AvailabilityMode,
   type ChartBandPoint,
@@ -22,34 +24,26 @@ let {
   formatBucket = formatTime,
 }: { points: AvailabilityChartPoint[]; mode?: AvailabilityMode; formatBucket?: (value: Date) => string } = $props()
 
-// 窗口、筛选或悬停区间切换时圆点缓动；曲线路径关闭补间避免三次贝塞尔变形扭曲。
+// 单点散点在窗口或筛选切换时缓动；平滑曲线关闭补间，避免三次贝塞尔变形扭曲。
 const motion = chartMotion()
 
 let context = $state<AvailabilityChartContext>()
 let keyboardIndex = $state(0)
 let touchPointer = false
-const selectedIndex = $derived(
-  Math.max(
-    0,
-    Math.min(
-      context?.tooltip.data ? points.indexOf(context.tooltip.data as AvailabilityChartPoint) : keyboardIndex,
-      points.length - 1,
-    ),
-  ),
-)
+const selectedIndex = $derived.by(() => {
+  const tooltipIndex = context?.tooltip.data ? points.indexOf(context.tooltip.data as AvailabilityChartPoint) : -1
+  return Math.max(0, Math.min(tooltipIndex >= 0 ? tooltipIndex : keyboardIndex, points.length - 1))
+})
 const selectedPoint = $derived(points[selectedIndex])
 const descriptionId = $props.id()
-const finalSingle = $derived(points.filter((point) => point.final != null).length === 1)
-const firstPassSingle = $derived(points.filter((point) => point.firstPass != null).length === 1)
-const upstreamSingle = $derived(points.filter((point) => point.upstreamAttemptSuccess != null).length === 1)
 
-// 共用固定的 0–100% 轴，跨窗口与时间桶保持同一刻度，不随数据起伏缩放。
-const yDomain: [number, number] = [0, 1]
+// 顶部锁定 100%，底部按整数百分比阶梯收紧并留出呼吸空间，让高位细微波动清晰可读。
+const axis = $derived(computeAvailabilityAxis(points, mode))
 
-// 仅收集有实测值的点并用单调三次曲线连续绘制，空桶不断线；单点返回空串由圆点呈现。
-function linePath(chart: AvailabilityChartContext, series: AvailabilitySeries): string {
+// 仅收集有实测值的点用于保界平滑曲线与贴线高亮采样，空桶不断线；单点由独立圆点呈现。
+function seriesCoords(chart: AvailabilityChartContext, series: AvailabilitySeries): ChartXYPoint[] {
   const scale = chart.yScale
-  if (!scale) return ''
+  if (!scale) return []
   const coords: ChartXYPoint[] = []
   for (const point of points) {
     const value = point[series]
@@ -58,7 +52,7 @@ function linePath(chart: AvailabilityChartContext, series: AvailabilitySeries): 
     const y = Number(scale(value))
     if (Number.isFinite(x) && Number.isFinite(y)) coords.push({ x, y })
   }
-  return monotoneCubicPath(coords)
+  return coords
 }
 
 /** 两线之间的自动恢复差值带，仅取最终成功率与一次通过率均已知的实测桶生成连续平滑填充。 */
@@ -75,7 +69,7 @@ function bandPath(chart: AvailabilityChartContext): string {
       bandPoints.push({ x, yUpper, yLower })
     }
   }
-  return monotoneCubicBandPath(bandPoints)
+  return smoothCubicBandPath(bandPoints)
 }
 
 function rateText(value: number | null): string {
@@ -149,7 +143,7 @@ function onkeydown(event: KeyboardEvent) {
 
 <!-- 指针已选中触点所在桶，不能在随后聚焦时重置为首桶。 -->
 <div
-  class="h-full min-w-0"
+  class="stats-trend-chart h-full min-w-0"
   role="slider"
   tabindex="0"
   aria-label={mode === 'upstream' ? m.stats_upstream_availability_chart() : m.stats_availability_chart()}
@@ -175,18 +169,37 @@ function onkeydown(event: KeyboardEvent) {
     data={points}
     x="bucket"
     y={mode === 'upstream' ? 'upstreamAttemptSuccess' : 'final'}
-    {yDomain}
+    yDomain={axis.domain}
     padding={{ top: 20, right: 16, bottom: 28, left: 44 }}
     tooltipContext={{ mode: 'bisect-x' }}
     bind:context>
     {#snippet children({ context: chart }: { context: AvailabilityChartContext })}
+      {@const upstreamCoords = mode === 'upstream' ? seriesCoords(chart, 'upstreamAttemptSuccess') : []}
+      {@const firstPassCoords = mode === 'request' ? seriesCoords(chart, 'firstPass') : []}
+      {@const finalCoords = mode === 'request' ? seriesCoords(chart, 'final') : []}
+      {@const baselineY = Math.max(0, chart.height)}
+      {@const activePoint = chart.tooltip.data as AvailabilityChartPoint | undefined}
+      {@const activeX = activePoint ? Number(chart.xScale(activePoint.bucket)) : Number.NaN}
+      {@const hasActiveX = Number.isFinite(activeX)}
+      {@const activeUpstreamY =
+        mode === 'upstream' && hasActiveX && activePoint?.upstreamAttemptSuccess != null
+          ? sampleSmoothCubicY(upstreamCoords, activeX)
+          : null}
+      {@const activeFirstPassY =
+        mode === 'request' && hasActiveX && activePoint?.firstPass != null
+          ? sampleSmoothCubicY(firstPassCoords, activeX)
+          : null}
+      {@const activeFinalY =
+        mode === 'request' && hasActiveX && activePoint?.final != null
+          ? sampleSmoothCubicY(finalCoords, activeX)
+          : null}
       <Svg>
         <Axis
           placement="left"
           role="group"
           aria-label={m.stats_availability_axis()}
           grid
-          ticks={3}
+          ticks={axis.ticks}
           format={(value: number) => formatPercent(value)}
           tickLabelProps={{ fontSize: 11 }} />
         <Axis
@@ -195,14 +208,50 @@ function onkeydown(event: KeyboardEvent) {
           format={formatBucket}
           tickOcclusion={{ priority: 'start-end', padding: 8 }}
           tickLabelProps={{ fontSize: 11 }} />
+        {#if hasActiveX}
+          <line
+            data-slot="active-guide"
+            x1={activeX}
+            x2={activeX}
+            y1={0}
+            y2={Math.max(0, baselineY)}
+            stroke="var(--border)"
+            stroke-width="1"
+            stroke-dasharray="2 3"
+            class="pointer-events-none"
+            aria-hidden="true" />
+        {/if}
         {#if mode === 'upstream'}
           <Path
-            pathData={linePath(chart, 'upstreamAttemptSuccess')}
+            pathData={smoothCubicPath(upstreamCoords)}
             aria-label={m.stats_upstream_success_rate()}
             fill="none"
             stroke="var(--chart-1)"
             strokeWidth={2}
+            stroke-linecap="round"
+            stroke-linejoin="round"
             motion="none" />
+          {#if upstreamCoords.length === 1}
+            <Circle
+              cx={upstreamCoords[0].x}
+              cy={upstreamCoords[0].y}
+              r={3}
+              fill="var(--chart-1)"
+              aria-hidden="true"
+              {motion} />
+          {/if}
+          {#if activeUpstreamY != null}
+            <circle
+              data-slot="active-dot"
+              cx={activeX}
+              cy={activeUpstreamY}
+              r={3.5}
+              fill="var(--chart-1)"
+              stroke="var(--background)"
+              stroke-width="1.75"
+              class="pointer-events-none"
+              aria-hidden="true" />
+          {/if}
         {:else}
           <!-- 差值带先铺底，随后一次通过虚线、最终成功实线；重叠时实线在上方。 -->
           <Path
@@ -214,54 +263,67 @@ function onkeydown(event: KeyboardEvent) {
             stroke="none"
             motion="none" />
           <Path
-            pathData={linePath(chart, 'firstPass')}
+            pathData={smoothCubicPath(firstPassCoords)}
             aria-label={m.stats_first_pass_success_rate()}
             fill="none"
             stroke="var(--chart-2)"
-            strokeWidth={2}
-            stroke-dasharray="6 4"
+            strokeWidth={1.85}
+            stroke-dasharray="5 4"
+            stroke-linecap="round"
+            stroke-linejoin="round"
             motion="none" />
           <Path
-            pathData={linePath(chart, 'final')}
+            pathData={smoothCubicPath(finalCoords)}
             aria-label={m.stats_final_success_rate()}
             fill="none"
             stroke="var(--chart-1)"
             strokeWidth={2}
+            stroke-linecap="round"
+            stroke-linejoin="round"
             motion="none" />
-        {/if}
-        <!-- 圆点仅落在有实测数据的桶上，按序号对位以便平滑跟随数据切换。 -->
-        {#each points as point, index (index)}
-          {#if mode === 'upstream'}
-            {#if point.upstreamAttemptSuccess != null && chart.yScale}
-              <Circle
-                cx={Number(chart.xScale(point.bucket))}
-                cy={Number(chart.yScale(point.upstreamAttemptSuccess))}
-                r={upstreamSingle ? 3 : 2}
-                fill="var(--chart-1)"
-                aria-hidden="true"
-                {motion} />
-            {/if}
-          {:else}
-            {#if point.firstPass != null && chart.yScale}
-              <Circle
-                cx={Number(chart.xScale(point.bucket))}
-                cy={Number(chart.yScale(point.firstPass))}
-                r={firstPassSingle ? 3 : 2}
-                fill="var(--chart-2)"
-                aria-hidden="true"
-                {motion} />
-            {/if}
-            {#if point.final != null && chart.yScale}
-              <Circle
-                cx={Number(chart.xScale(point.bucket))}
-                cy={Number(chart.yScale(point.final))}
-                r={finalSingle ? 3 : 2}
-                fill="var(--chart-1)"
-                aria-hidden="true"
-                {motion} />
-            {/if}
+          {#if firstPassCoords.length === 1}
+            <Circle
+              cx={firstPassCoords[0].x}
+              cy={firstPassCoords[0].y}
+              r={3}
+              fill="var(--chart-2)"
+              aria-hidden="true"
+              {motion} />
           {/if}
-        {/each}
+          {#if finalCoords.length === 1}
+            <Circle
+              cx={finalCoords[0].x}
+              cy={finalCoords[0].y}
+              r={3}
+              fill="var(--chart-1)"
+              aria-hidden="true"
+              {motion} />
+          {/if}
+          {#if activeFirstPassY != null}
+            <circle
+              data-slot="active-dot"
+              cx={activeX}
+              cy={activeFirstPassY}
+              r={3.5}
+              fill="var(--chart-2)"
+              stroke="var(--background)"
+              stroke-width="1.75"
+              class="pointer-events-none"
+              aria-hidden="true" />
+          {/if}
+          {#if activeFinalY != null}
+            <circle
+              data-slot="active-dot"
+              cx={activeX}
+              cy={activeFinalY}
+              r={3.5}
+              fill="var(--chart-1)"
+              stroke="var(--background)"
+              stroke-width="1.75"
+              class="pointer-events-none"
+              aria-hidden="true" />
+          {/if}
+        {/if}
       </Svg>
       <Tooltip.Root context={chart} motion="none" fadeDuration={0} props={{ root: { role: 'tooltip' } }}>
         {#snippet children({ data: point }: { data: AvailabilityChartPoint })}
@@ -337,3 +399,14 @@ function onkeydown(event: KeyboardEvent) {
     {/snippet}
   </Chart>
 </div>
+
+<style>
+.stats-trend-chart :global(.lc-grid-y-rule),
+.stats-trend-chart :global(.lc-grid-x-rule) {
+  stroke: color-mix(in oklch, var(--border) 62%, transparent);
+}
+
+.stats-trend-chart :global(.lc-axis-tick-label) {
+  font-variant-numeric: tabular-nums;
+}
+</style>

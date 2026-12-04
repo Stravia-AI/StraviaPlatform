@@ -4,36 +4,49 @@ import { Axis, Chart, Circle, Path, Svg, Tooltip, type ChartState } from 'layerc
 import { chartMotion } from '#lib/chart-motion.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
 import { formatNumber, formatTime } from '#lib/format.js'
-import { monotoneCubicPath, type ChartXYPoint, type LatencyChartPoint } from '#lib/stats-chart.js'
+import {
+  computeMetricAxis,
+  sampleSmoothCubicY,
+  smoothCubicAreaPath,
+  smoothCubicPath,
+  type ChartXYPoint,
+  type LatencyChartPoint,
+} from '#lib/stats-chart.js'
 
 type LatencyChartContext = ChartState<LatencyChartPoint>
 
 let { data, formatBucket = formatTime }: { data: LatencyChartPoint[]; formatBucket?: (value: Date) => string } =
   $props()
 
-// 窗口、筛选或悬停区间切换时圆点随数据缓动；曲线路径关闭补间避免三次贝塞尔变形扭曲。
+// 单点散点在窗口或筛选切换时缓动；平滑曲线关闭补间，避免三次贝塞尔变形扭曲。
 const motion = chartMotion()
+
+const chartId = $props.id()
+const descriptionId = `${chartId}-desc`
+const areaGradientId = `${chartId}-ttft-area`
 
 let context = $state<LatencyChartContext>()
 let keyboardIndex = $state(0)
-const selectedPoint = $derived(data[Math.min(keyboardIndex, data.length - 1)])
-const descriptionId = $props.id()
-const firstTokenSingle = $derived(data.filter((point) => point.firstToken != null).length === 1)
-const outputTpsSingle = $derived(data.filter((point) => point.outputTps != null).length === 1)
-const limits = $derived.by(() => {
-  let firstToken = 0
-  let outputTps = 0
-  for (const point of data) {
-    firstToken = Math.max(firstToken, point.firstToken ?? 0)
-    outputTps = Math.max(outputTps, point.outputTps ?? 0)
-  }
-  return { firstToken: firstToken > 0 ? firstToken * 1.1 : 1, outputTps: outputTps > 0 ? outputTps * 1.1 : 1 }
+const selectedIndex = $derived.by(() => {
+  const tooltipIndex = context?.tooltip.data ? data.indexOf(context.tooltip.data as LatencyChartPoint) : -1
+  return Math.max(0, Math.min(tooltipIndex >= 0 ? tooltipIndex : keyboardIndex, data.length - 1))
 })
+const selectedPoint = $derived(data[selectedIndex])
+const firstTokenAxis = $derived(computeMetricAxis(data.map((point) => point.firstToken)))
+const outputTpsAxis = $derived(computeMetricAxis(data.map((point) => point.outputTps)))
 
-// 仅收集有实测值的点并用单调三次曲线连续绘制，空桶不断线；单点返回空串由圆点呈现。
-function linePath(chart: LatencyChartContext, metric: 'firstToken' | 'outputTps'): string {
+function formatAxisTick(value: number, ticks: readonly number[]): string {
+  const step = ticks.length >= 2 ? Math.abs(ticks[1] - ticks[0]) : 1
+  if (step > 0 && Math.abs(step * 100 - Math.round(step * 100)) > 1e-6) {
+    return Number(value.toPrecision(12)).toString()
+  }
+  return formatNumber(value)
+}
+
+// 仅收集有实测值的点用于保界平滑曲线与贴线高亮采样，空桶不断线；单点由独立圆点呈现。
+function seriesCoords(chart: LatencyChartContext, metric: 'firstToken' | 'outputTps'): ChartXYPoint[] {
   const scale = metric === 'firstToken' ? chart.yScale : chart.y1Scale
-  if (!scale) return ''
+  if (!scale) return []
   const coords: ChartXYPoint[] = []
   for (const point of data) {
     const value = point[metric]
@@ -42,7 +55,7 @@ function linePath(chart: LatencyChartContext, metric: 'firstToken' | 'outputTps'
     const y = Number(scale(value))
     if (Number.isFinite(x) && Number.isFinite(y)) coords.push({ x, y })
   }
-  return monotoneCubicPath(coords)
+  return coords
 }
 
 function showBucket(index: number) {
@@ -64,9 +77,9 @@ function onkeydown(event: KeyboardEvent) {
       : event.key === 'End'
         ? data.length - 1
         : event.key === 'ArrowLeft'
-          ? keyboardIndex - 1
+          ? selectedIndex - 1
           : event.key === 'ArrowRight'
-            ? keyboardIndex + 1
+            ? selectedIndex + 1
             : undefined
   if (next != null) {
     event.preventDefault()
@@ -82,14 +95,14 @@ function metricValue(value: number | null, unit: string): string {
 </script>
 
 <div
-  class="h-full min-w-0"
+  class="stats-trend-chart h-full min-w-0"
   role="slider"
   tabindex="0"
   aria-label={m.stats_latency_speed_chart()}
   aria-describedby={descriptionId}
   aria-valuemin={0}
   aria-valuemax={Math.max(0, data.length - 1)}
-  aria-valuenow={Math.min(keyboardIndex, Math.max(0, data.length - 1))}
+  aria-valuenow={selectedIndex}
   aria-valuetext={selectedPoint
     ? `${formatBucket(selectedPoint.bucket)} · ${m.stats_first_token_latency()}: ${metricValue(selectedPoint.firstToken, 's')} · ${m.stats_tps()}: ${metricValue(selectedPoint.outputTps, 'tok/s')}`
     : undefined}
@@ -102,27 +115,46 @@ function metricValue(value: number | null, unit: string): string {
     x="bucket"
     y="firstToken"
     y1="outputTps"
-    yDomain={[0, limits.firstToken]}
-    y1Domain={[0, limits.outputTps]}
+    yDomain={firstTokenAxis.domain}
+    y1Domain={outputTpsAxis.domain}
     y1Range={({ height }) => [height, 0]}
-    padding={{ top: 20, right: 48, bottom: 28, left: 40 }}
+    padding={{ top: 20, right: 48, bottom: 28, left: 44 }}
     tooltipContext={{ mode: 'bisect-x' }}
     bind:context>
     {#snippet children({ context: chart }: { context: LatencyChartContext })}
+      {@const firstTokenCoords = seriesCoords(chart, 'firstToken')}
+      {@const outputTpsCoords = seriesCoords(chart, 'outputTps')}
+      {@const baselineY = Math.max(0, chart.height)}
+      {@const activePoint = chart.tooltip.data as LatencyChartPoint | undefined}
+      {@const activeX = activePoint ? Number(chart.xScale(activePoint.bucket)) : Number.NaN}
+      {@const hasActiveX = Number.isFinite(activeX)}
+      {@const activeFirstTokenY =
+        hasActiveX && activePoint?.firstToken != null ? sampleSmoothCubicY(firstTokenCoords, activeX) : null}
+      {@const activeOutputTpsY =
+        hasActiveX && activePoint?.outputTps != null ? sampleSmoothCubicY(outputTpsCoords, activeX) : null}
       <Svg>
+        <defs>
+          <linearGradient id={areaGradientId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="var(--chart-2)" stop-opacity="0.14" />
+            <stop offset="85%" stop-color="var(--chart-2)" stop-opacity="0.02" />
+            <stop offset="100%" stop-color="var(--chart-2)" stop-opacity="0" />
+          </linearGradient>
+        </defs>
         <Axis
           placement="left"
           role="group"
           aria-label={m.stats_first_token_axis()}
           grid
-          ticks={3}
+          ticks={firstTokenAxis.ticks}
+          format={(value: number) => formatAxisTick(value, firstTokenAxis.ticks)}
           tickLabelProps={{ fontSize: 11 }} />
         <Axis
           placement="right"
           role="group"
           aria-label={m.stats_tps_axis()}
           scale={chart.y1Scale}
-          ticks={3}
+          ticks={outputTpsAxis.ticks}
+          format={(value: number) => formatAxisTick(value, outputTpsAxis.ticks)}
           tickLabelProps={{ fontSize: 11 }} />
         <text x="-8" y="-8" text-anchor="end" class="fill-muted-foreground text-[11px]">s</text>
         <text x={chart.width + 8} y="-8" class="fill-muted-foreground text-[11px]">tok/s</text>
@@ -132,51 +164,101 @@ function metricValue(value: number | null, unit: string): string {
           format={formatBucket}
           tickOcclusion={{ priority: 'start-end', padding: 8 }}
           tickLabelProps={{ fontSize: 11 }} />
+        {#if hasActiveX}
+          <line
+            data-slot="active-guide"
+            x1={activeX}
+            x2={activeX}
+            y1={0}
+            y2={Math.max(0, baselineY)}
+            stroke="var(--border)"
+            stroke-width="1"
+            stroke-dasharray="2 3"
+            class="pointer-events-none"
+            aria-hidden="true" />
+        {/if}
         <Path
-          pathData={linePath(chart, 'firstToken')}
+          pathData={smoothCubicAreaPath(firstTokenCoords, baselineY)}
+          aria-hidden="true"
+          fill={`url(#${areaGradientId})`}
+          stroke="none"
+          motion="none" />
+        <Path
+          pathData={smoothCubicPath(firstTokenCoords)}
           aria-label={m.stats_first_token_latency()}
           fill="none"
           stroke="var(--chart-2)"
           strokeWidth={2}
+          stroke-linecap="round"
+          stroke-linejoin="round"
           motion="none" />
         <Path
-          pathData={linePath(chart, 'outputTps')}
+          pathData={smoothCubicPath(outputTpsCoords)}
           aria-label={m.stats_tps()}
           fill="none"
           stroke="var(--chart-1)"
-          strokeWidth={2}
-          stroke-dasharray="6 4"
+          strokeWidth={1.85}
+          stroke-dasharray="5 4"
+          stroke-linecap="round"
+          stroke-linejoin="round"
           motion="none" />
-        <!-- 圆点仅落在有实测数据的桶上，按序号对位以便平滑跟随数据切换。 -->
-        {#each data as point, index (index)}
-          {#if point.firstToken != null}
-            <Circle
-              cx={Number(chart.xScale(point.bucket))}
-              cy={Number(chart.yScale(point.firstToken))}
-              r={firstTokenSingle ? 3 : 2}
-              fill="var(--chart-2)"
-              aria-hidden="true"
-              {motion} />
-          {/if}
-          {#if point.outputTps != null && chart.y1Scale}
-            <Circle
-              cx={Number(chart.xScale(point.bucket))}
-              cy={Number(chart.y1Scale(point.outputTps))}
-              r={outputTpsSingle ? 3 : 2}
-              fill="var(--chart-1)"
-              aria-hidden="true"
-              {motion} />
-          {/if}
-        {/each}
+        {#if firstTokenCoords.length === 1}
+          <Circle
+            cx={firstTokenCoords[0].x}
+            cy={firstTokenCoords[0].y}
+            r={3}
+            fill="var(--chart-2)"
+            aria-hidden="true"
+            {motion} />
+        {/if}
+        {#if outputTpsCoords.length === 1}
+          <Circle
+            cx={outputTpsCoords[0].x}
+            cy={outputTpsCoords[0].y}
+            r={3}
+            fill="var(--chart-1)"
+            aria-hidden="true"
+            {motion} />
+        {/if}
+        {#if activeFirstTokenY != null}
+          <circle
+            data-slot="active-dot"
+            cx={activeX}
+            cy={activeFirstTokenY}
+            r={3.5}
+            fill="var(--chart-2)"
+            stroke="var(--background)"
+            stroke-width="1.75"
+            class="pointer-events-none"
+            aria-hidden="true" />
+        {/if}
+        {#if activeOutputTpsY != null}
+          <circle
+            data-slot="active-dot"
+            cx={activeX}
+            cy={activeOutputTpsY}
+            r={3.5}
+            fill="var(--chart-1)"
+            stroke="var(--background)"
+            stroke-width="1.75"
+            class="pointer-events-none"
+            aria-hidden="true" />
+        {/if}
       </Svg>
       <Tooltip.Root context={chart} motion="none" fadeDuration={0} props={{ root: { role: 'tooltip' } }}>
         {#snippet children({ data: point }: { data: LatencyChartPoint })}
           <div class="font-technical text-xs tabular-nums">
             <p class="mb-1">{formatBucket(point.bucket)}</p>
             <dl class="grid grid-cols-[auto_auto] gap-x-3 gap-y-1">
-              <dt>{m.stats_first_token_latency()}</dt>
+              <dt class="flex items-center gap-1.5">
+                <span class="w-3 shrink-0 border-t-2 border-chart-2" aria-hidden="true"></span>
+                {m.stats_first_token_latency()}
+              </dt>
               <dd class="text-right">{metricValue(point.firstToken, 's')}</dd>
-              <dt>{m.stats_tps()}</dt>
+              <dt class="flex items-center gap-1.5">
+                <span class="w-3 shrink-0 border-t-2 border-dashed border-chart-1" aria-hidden="true"></span>
+                {m.stats_tps()}
+              </dt>
               <dd class="text-right">{metricValue(point.outputTps, 'tok/s')}</dd>
             </dl>
           </div>
@@ -185,3 +267,14 @@ function metricValue(value: number | null, unit: string): string {
     {/snippet}
   </Chart>
 </div>
+
+<style>
+.stats-trend-chart :global(.lc-grid-y-rule),
+.stats-trend-chart :global(.lc-grid-x-rule) {
+  stroke: color-mix(in oklch, var(--border) 62%, transparent);
+}
+
+.stats-trend-chart :global(.lc-axis-tick-label) {
+  font-variant-numeric: tabular-nums;
+}
+</style>

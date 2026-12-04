@@ -2,12 +2,7 @@
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import XIcon from '@lucide/svelte/icons/x'
 import { onMount, type Snippet } from 'svelte'
-import {
-  liveStatsWindow,
-  localStatsDateTime,
-  parseLocalStatsDateTime,
-  statsPresentationBucket,
-} from '#lib/stats-window.js'
+import { liveStatsWindow, localStatsDateTime, parseLocalStatsDateTime } from '#lib/stats-window.js'
 import {
   isPlainObject,
   parseBoolean,
@@ -36,20 +31,18 @@ import {
   formatDuration,
   formatList,
   formatLogTime,
-  formatMinuteTime,
-  formatMonthDay,
   formatPercent,
   formatTime,
   formatTps,
 } from '#lib/format.js'
 import {
+  buildActivityGrid,
   buildAvailabilityChart,
   buildAvailabilitySummary,
   buildLatencyChart,
-  buildTokenActivityChart,
-  hoverWindows,
+  planActivityGrid,
+  seriesBucketSeconds,
   sumTokenBreakdown,
-  tokenActivityBucketSeconds,
   tokenBreakdown,
   type AvailabilityMode,
   type DonutSlice,
@@ -71,7 +64,9 @@ import AvailabilitySummary from '#lib/components/availability-summary.svelte'
 import LatencySpeedChart from '#lib/components/latency-speed-chart.svelte'
 import LatencySpeedSummary from '#lib/components/latency-speed-summary.svelte'
 import StatsDonut from '#lib/components/stats-donut.svelte'
-import TokenActivityChart from '#lib/components/token-activity-chart.svelte'
+import TokenActivityBars from '#lib/components/token-activity-bars.svelte'
+import TokenActivityGrid from '#lib/components/token-activity-grid.svelte'
+import TokenActivityLegend from '#lib/components/token-activity-legend.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -212,8 +207,17 @@ const endIssue = $derived.by(() => {
 })
 const validDraftRange = $derived(startIssue == null && endIssue == null)
 const hoursNumber = $derived(spanMs / HOUR_MS)
-const seriesBucketSeconds = $derived(statsPresentationBucket(spanMs, 3_600))
-const activityBucketSeconds = $derived(tokenActivityBucketSeconds(spanMs))
+const trendBucketSeconds = $derived(seriesBucketSeconds(spanMs))
+let activityWidth = $state(0)
+let activityHeight = $state(0)
+const activityPlan = $derived(
+  planActivityGrid({
+    startMs: window.start_at,
+    endMs: window.end_at,
+    widthPx: activityWidth,
+    heightPx: activityHeight,
+  }),
+)
 
 // 供应商与 API 密钥互斥：长期汇总桶只按单一维度累计，二者无法组合筛选。
 // 选择以行 id 记录；供应商只有 provider_id 非空的行可选。
@@ -265,7 +269,7 @@ const selectedCount = $derived(
       : statsFilter.api_key_ids.length,
 )
 
-// 查询键末尾固定附带所选窗口：悬停区间和筛选变化时，同一所选窗口内的旧数据可作占位继续显示并淡化；
+// 查询键末尾固定附带所选窗口：筛选变化时，同一所选窗口内的旧数据可作占位继续显示并淡化；
 // 所选窗口本身变化时不占位，避免把别的窗口的数据当成新窗口的结果。
 function statsKey(name: string, view: StatsWindow, filter: StatsFilter | undefined, ...extra: unknown[]): unknown[] {
   return [name, view, ...extra, filter ?? null, window.start_at, window.end_at]
@@ -278,60 +282,19 @@ function keepWithinWindow<T>(
   return key?.at(-2) === window.start_at && key.at(-1) === window.end_at ? previous : undefined
 }
 
-// Token 活动图固定跟随所选窗口，是悬停的来源，不随悬停区间移动。
 const activityQuery = createQuery(() => {
-  const view = window
+  const plan = activityPlan
   const filter = statsFilter
-  const bucketSeconds = activityBucketSeconds
+  const range = { start_at: plan.startMs, end_at: plan.endMs }
   return {
-    queryKey: statsKey('stats-series', view, filter, bucketSeconds),
-    queryFn: () => admin.stats.series(view, bucketSeconds, filter),
+    queryKey: statsKey('stats-series', range, filter, plan.bucketMs / 1_000),
+    queryFn: () => admin.stats.series(range, plan.bucketMs / 1_000, filter),
     placeholderData: keepWithinWindow<StatsSeries[]>,
+    enabled: activityWidth > 0 && activityHeight > 0,
     refetchInterval: 30_000,
   }
 })
-const activityBucketMs = $derived(activityQuery.data?.[0]?.bucket_ms ?? activityBucketSeconds * 1_000)
-const tokenActivityChart = $derived(
-  buildTokenActivityChart(activityQuery.data ?? [], {
-    startMs: window.start_at,
-    endMs: window.end_at,
-    bucketMs: activityBucketMs,
-  }),
-)
-const hasTokenActivity = $derived(
-  (activityQuery.data ?? []).some((row) => row.total_input_tokens != null || row.total_output_tokens != null),
-)
-
-// 悬停柱：落稳后才驱动其余面板，避免指针划过时逐桶发请求，也避免在柱间来回闪烁。
-const HOVER_ENTER_MS = 120
-const HOVER_LEAVE_MS = 240
-let hoverAt = $state.raw<{ start: number; windowStart: number; windowEnd: number } | null>(null)
-let hoverTimer: ReturnType<typeof setTimeout> | undefined
-function previewCell(start: number | null): void {
-  clearTimeout(hoverTimer)
-  hoverTimer = setTimeout(
-    () => (hoverAt = start == null ? null : { start, windowStart: window.start_at, windowEnd: window.end_at }),
-    start == null ? HOVER_LEAVE_MS : HOVER_ENTER_MS,
-  )
-}
-// 柱子随窗口重建后可能不触发 pointerleave，所以悬停记录绑定落稳时的窗口，窗口变化即失效。
-const hoverPoint = $derived.by(() => {
-  if (hoverAt == null || hoverAt.windowStart !== window.start_at || hoverAt.windowEnd !== window.end_at) return null
-  const start = hoverAt.start
-  return tokenActivityChart.find((point) => point.start === start) ?? null
-})
-const hover = $derived(hoverPoint ? hoverWindows(window, hoverPoint.start, activityBucketMs) : null)
-// 延迟与成功率看与所选窗口等长、止于悬停格的区间；构成与模型只看悬停格自身的时段。
-const viewWindow = $derived(hover?.view ?? window)
-const periodWindow = $derived(hover?.period ?? window)
-// 悬停时在构成与模型面板标题旁标明当前显示的时段，避免把悬停结果误读成所选窗口；
-// 延迟与成功率的横轴本身就标出所显示的区间，不另加说明。
-function formatPeriod({ start_at: start, end_at: end }: StatsWindow): string {
-  const startDay = formatMonthDay(start)
-  const endTime = formatMinuteTime(end)
-  return `${startDay} ${formatMinuteTime(start)} – ${formatMonthDay(end) === startDay ? '' : `${formatMonthDay(end)} `}${endTime}`
-}
-const periodNote = $derived(hover ? formatPeriod(hover.period) : null)
+const activityGrid = $derived(buildActivityGrid(activityQuery.data ?? [], activityPlan))
 
 const overviewQuery = createQuery(() => {
   const view = window
@@ -343,29 +306,18 @@ const overviewQuery = createQuery(() => {
     refetchInterval: 30_000,
   }
 })
-// 未悬停时与 overviewQuery 同键，共用同一份缓存。
-const viewOverviewQuery = createQuery(() => {
-  const view = viewWindow
-  const filter = statsFilter
-  return {
-    queryKey: statsKey('stats-overview', view, filter),
-    queryFn: () => admin.stats.overview(view, filter),
-    placeholderData: keepWithinWindow<StatsOverview>,
-    refetchInterval: 30_000,
-  }
-})
 const seriesQuery = createQuery(() => {
-  const view = viewWindow
+  const view = window
   const filter = statsFilter
   return {
-    queryKey: statsKey('stats-series', view, filter, seriesBucketSeconds),
-    queryFn: () => admin.stats.series(view, seriesBucketSeconds, filter),
+    queryKey: statsKey('stats-series', view, filter, trendBucketSeconds),
+    queryFn: () => admin.stats.series(view, trendBucketSeconds, filter),
     placeholderData: keepWithinWindow<StatsSeries[]>,
     refetchInterval: 30_000,
   }
 })
 const modelsQuery = createQuery(() => {
-  const view = periodWindow
+  const view = window
   const filter = statsFilter
   const groupBy = modelGroupBy
   return {
@@ -383,7 +335,6 @@ onMount(() => {
   }, 30_000)
   return () => {
     clearInterval(timer)
-    clearTimeout(hoverTimer)
   }
 })
 function selectPreset(value: string): void {
@@ -419,8 +370,6 @@ function applyRange(): void {
 }
 
 const overview = $derived(overviewQuery.data)
-// 延迟与成功率的汇总跟随悬停区间；其余汇总始终是所选窗口。
-const viewOverview = $derived(viewOverviewQuery.data)
 const hasTraffic = $derived((overview?.total_requests ?? 0) > 0)
 const modelStats = $derived(modelsQuery.data ?? [])
 const tableLabels = $derived(getDataTableLabels())
@@ -601,17 +550,15 @@ const apiKeyStatsColumns = apiKeyStatsColumnHelper.columns([
   }),
 ])
 const seriesStats = $derived(seriesQuery.data ?? [])
-const latencyChart = $derived(buildLatencyChart(seriesStats, seriesStats[0]?.bucket_ms ?? seriesBucketSeconds * 1_000))
+const latencyChart = $derived(buildLatencyChart(seriesStats, seriesStats[0]?.bucket_ms ?? trendBucketSeconds * 1_000))
 const hasLatencyMetrics = $derived(latencyChart.some((point) => point.firstToken != null || point.outputTps != null))
 // 未筛选与按 API 密钥筛选均展示请求级成功率；按供应商筛选时展示供应商维度的上游尝试成功率。
 const availabilityMode = $derived<AvailabilityMode>(filteredByProviders ? 'upstream' : 'request')
 const availabilityChart = $derived(
-  buildAvailabilityChart(seriesStats, seriesStats[0]?.bucket_ms ?? seriesBucketSeconds * 1_000),
+  buildAvailabilityChart(seriesStats, seriesStats[0]?.bucket_ms ?? trendBucketSeconds * 1_000),
 )
 const availabilitySummary = $derived(
-  viewOverview
-    ? buildAvailabilitySummary(viewOverview)
-    : { final: null, firstPass: null, upstreamAttemptSuccess: null },
+  overview ? buildAvailabilitySummary(overview) : { final: null, firstPass: null, upstreamAttemptSuccess: null },
 )
 const hasAvailability = $derived(
   availabilityChart.some((point) =>
@@ -677,11 +624,7 @@ const activeModelInfo = $derived.by(() => {
   const item = modelForSlice(activeModelKey)
   return item ? { label: modelDisplayLabel(item), tokens: sumTokenBreakdown([item]) } : null
 })
-const tokenBreakdownNote = $derived.by(() => {
-  if (activeModelInfo && periodNote) return `${activeModelInfo.label} · ${periodNote}`
-  if (activeModelInfo) return activeModelInfo.label
-  return periodNote
-})
+const tokenBreakdownNote = $derived(activeModelInfo?.label ?? null)
 
 function toggleModelSelection(key: string): void {
   if (key === '__other__') return
@@ -711,20 +654,8 @@ function tokenLabel(key: TokenCategoryKey): string {
       return m.stats_cache_write()
   }
 }
-const EMPTY_TOKENS = {
-  total_input_tokens: 0,
-  total_output_tokens: 0,
-  total_cache_read_tokens: 0,
-  total_cache_write_tokens: 0,
-}
-// 悬停/选中模型时优先展示该模型的 Token 构成；其次展示活动图悬停时段；默认展示整窗总览。
-const tokenSource = $derived(
-  activeModelInfo != null
-    ? activeModelInfo.tokens
-    : hoverPoint != null
-      ? (activityQuery.data?.find((row) => row.bucket_start === hoverPoint.start) ?? EMPTY_TOKENS)
-      : overview,
-)
+// 悬停或选中模型时展示该模型的 Token 构成；默认展示整窗总览。
+const tokenSource = $derived(activeModelInfo != null ? activeModelInfo.tokens : overview)
 // 未上报的类别不计入占比，避免把"未报告"显示成 0%。
 const tokenPie = $derived.by((): { slices: DonutSlice[]; total: number } | null => {
   const source = tokenSource
@@ -753,7 +684,6 @@ const metrics = $derived([
 ])
 const anyError = $derived(
   overviewQuery.error ??
-    viewOverviewQuery.error ??
     seriesQuery.error ??
     activityQuery.error ??
     providersQuery.error ??
@@ -761,7 +691,7 @@ const anyError = $derived(
     modelsQuery.error,
 )
 // 先读取每个查询状态，避免短路跳过 TanStack 属性订阅后错过先完成的查询。
-// 悬停区间与筛选变化时，旧数据作占位保留，只有首次加载或所选窗口变化才整页占位。
+// 筛选变化时，旧数据作占位保留，只有首次加载或所选窗口变化才整页占位。
 const analyticsPending = $derived.by(() => {
   const overview = overviewQuery.isPending
   const series = seriesQuery.isPending
@@ -772,17 +702,16 @@ const analyticsPending = $derived.by(() => {
 })
 const analyticsFetching = $derived.by(() => {
   const overview = overviewQuery.isFetching
-  const viewOverview = viewOverviewQuery.isFetching
   const series = seriesQuery.isFetching
   const activity = activityQuery.isFetching
   const providers = providersQuery.isFetching
   const apiKeys = apiKeysQuery.isFetching
   const models = modelsQuery.isFetching
-  return overview || viewOverview || series || activity || providers || apiKeys || models
+  return overview || series || activity || providers || apiKeys || models
 })
 const failedAnalyticsLabels = $derived.by(() => {
   const labels: string[] = []
-  if (overviewQuery.error || viewOverviewQuery.error) labels.push(m.stats_summary())
+  if (overviewQuery.error) labels.push(m.stats_summary())
   if (seriesQuery.error) labels.push(m.stats_time_series())
   if (activityQuery.error && activityQuery.error !== seriesQuery.error) labels.push(m.stats_token_activity())
   if (modelsQuery.error) labels.push(m.common_models())
@@ -806,7 +735,6 @@ function formatBucket(value: number | Date): string {
 function retryAll(): void {
   void Promise.all([
     overviewQuery.refetch(),
-    viewOverviewQuery.refetch(),
     seriesQuery.refetch(),
     activityQuery.refetch(),
     providersQuery.refetch(),
@@ -885,17 +813,15 @@ const selectedPresetLabel = $derived(
   {/if}
 {/snippet}
 
-<!-- 悬停说明只在标题行内截断，绝不换行：它出现与消失不能改变标题行高度，否则指针下的图形会被挤到别处。 -->
-{#snippet sectionTitle(id: string, title: string, hint?: string, note?: string | null, technicalNote = true)}
+<!-- 说明只在标题行内截断，绝不换行：它出现与消失不能改变标题行高度，否则指针下的图形会被挤到别处。 -->
+{#snippet sectionTitle(id: string, title: string, hint?: string, note?: string | null)}
   <div class="flex min-w-0 items-center gap-x-2">
     <div class="flex shrink-0 items-center gap-1.5">
       <h2 {id} class="route-section-title">{title}</h2>
       {#if hint}<Field.Help {hint} />{/if}
     </div>
     {#if note}
-      <span
-        class={['min-w-0 truncate text-xs text-muted-foreground tabular-nums', technicalNote && 'font-technical']}
-        title={note}>
+      <span class="min-w-0 truncate text-xs text-muted-foreground tabular-nums" title={note}>
         {note}
       </span>
     {/if}
@@ -922,8 +848,8 @@ const selectedPresetLabel = $derived(
   {#if analyticsPending}
     <MetricStrip loading loadingLabel={m.stats_loading_analytics_metrics()} placeholderCount={7} />
     <div class="grid gap-6 @min-[80rem]/route-page:grid-cols-12">
-      <Skeleton class="h-52 @min-[80rem]/route-page:col-span-7" />
-      <Skeleton class="h-52 @min-[80rem]/route-page:col-span-5" />
+      <Skeleton class="h-52 @min-[80rem]/route-page:col-span-6" />
+      <Skeleton class="h-52 @min-[80rem]/route-page:col-span-6" />
     </div>
   {:else}
     {#if anyError}
@@ -952,61 +878,51 @@ const selectedPresetLabel = $derived(
       {/if}
     {/if}
 
-    <!-- 12 列组合按工作区（route-page 容器）宽度切换，不看 viewport；活动与延迟共享标题行与 10rem 图面。 -->
+    <!-- 12 列组合按工作区（route-page 容器）宽度切换，不看 viewport；活动与延迟平分 6:6 并共享标题行与 10rem 图面。 -->
     <div
       class="grid gap-8 @min-[80rem]/route-page:grid-cols-12 @min-[80rem]/route-page:gap-x-6 @min-[80rem]/route-page:gap-y-0">
       <section
-        class="route-section flex flex-col @min-[80rem]/route-page:col-span-7 @min-[80rem]/route-page:row-span-2 @min-[80rem]/route-page:grid @min-[80rem]/route-page:grid-rows-subgrid"
+        class="route-section flex flex-col @min-[80rem]/route-page:col-span-6 @min-[80rem]/route-page:row-span-2 @min-[80rem]/route-page:grid @min-[80rem]/route-page:grid-rows-subgrid"
         aria-labelledby="token-activity-title">
-        <div class="route-section-header items-center">
+        <div class="route-section-header gap-x-3 gap-y-1.5">
           {@render sectionTitle('token-activity-title', m.stats_token_activity(), m.stats_token_activity_help())}
-          <ul class="font-technical flex shrink-0 items-center gap-3 text-xs text-muted-foreground" aria-hidden="true">
-            <li class="flex items-center gap-1.5">
-              <span class="size-2.5 shrink-0 rounded-[2px] bg-chart-1"></span>
-              {m.stats_input()}
-            </li>
-            <li class="flex items-center gap-1.5">
-              <span class="size-2.5 shrink-0 rounded-[2px] bg-chart-3"></span>
-              {m.stats_output()}
-            </li>
-          </ul>
+          {#if activityPlan.mode === 'grid'}
+            <TokenActivityLegend />
+          {/if}
         </div>
         <div
-          class={['min-w-0', BUSY]}
+          class={['h-40 min-w-0 flex flex-col', activityPlan.mode === 'grid' && 'justify-center py-2', BUSY]}
+          bind:clientWidth={activityWidth}
+          bind:clientHeight={activityHeight}
           data-busy={activityQuery.isPlaceholderData}
           aria-busy={activityQuery.isPlaceholderData}
-          data-activity-start={window.start_at}
-          data-activity-end={window.end_at}
-          data-activity-bucket={activityBucketMs}>
+          data-activity-start={activityPlan.startMs}
+          data-activity-end={activityPlan.endMs}
+          data-activity-bucket={activityPlan.bucketMs}
+          data-activity-mode={activityPlan.mode}>
           {#if activityQuery.error && activityQuery.data === undefined}
             {@render queryFailure(activityQuery.error, activityQuery.refetch, activityQuery.isFetching)}
-          {:else if activityQuery.isPending}
-            <Skeleton class="h-40" />
-          {:else if hasTokenActivity}
-            <div class="h-40 min-w-0">
-              <TokenActivityChart
-                data={tokenActivityChart}
-                bucketMs={activityBucketMs}
-                {formatBucket}
-                onhover={previewCell} />
-            </div>
+          {:else if activityWidth === 0 || activityHeight === 0 || activityQuery.isPending}
+            <Skeleton class="h-full w-full" />
+          {:else if activityPlan.mode === 'bar'}
+            <TokenActivityBars model={activityGrid} widthPx={activityWidth} />
           {:else}
-            {@render stateLine(!hasTraffic ? m.stats_no_token_data() : m.stats_token_usage_unavailable())}
+            <TokenActivityGrid model={activityGrid} cellPx={activityPlan.cellPx} />
           {/if}
         </div>
       </section>
 
       <section
-        class="route-section @min-[80rem]/route-page:col-span-5 @min-[80rem]/route-page:row-span-2 @min-[80rem]/route-page:grid @min-[80rem]/route-page:grid-rows-subgrid"
+        class="route-section @min-[80rem]/route-page:col-span-6 @min-[80rem]/route-page:row-span-2 @min-[80rem]/route-page:grid @min-[80rem]/route-page:grid-rows-subgrid"
         aria-labelledby="latency-trend-title">
         <div class="route-section-header">
           {@render sectionTitle('latency-trend-title', m.stats_latency_speed())}
-          <LatencySpeedSummary overview={viewOverview} />
+          <LatencySpeedSummary {overview} />
         </div>
         <div
           class={['min-w-0', BUSY]}
-          data-busy={seriesQuery.isPlaceholderData || viewOverviewQuery.isPlaceholderData}
-          aria-busy={seriesQuery.isPlaceholderData || viewOverviewQuery.isPlaceholderData}>
+          data-busy={seriesQuery.isPlaceholderData || overviewQuery.isPlaceholderData}
+          aria-busy={seriesQuery.isPlaceholderData || overviewQuery.isPlaceholderData}>
           {#if seriesQuery.error && seriesQuery.data === undefined}
             {@render queryFailure(seriesQuery.error, seriesQuery.refetch, seriesQuery.isFetching)}
           {:else if seriesQuery.isPending}<Skeleton class="h-40" />
@@ -1032,8 +948,8 @@ const selectedPresetLabel = $derived(
         </div>
         <div
           class={['min-w-0', BUSY]}
-          data-busy={seriesQuery.isPlaceholderData || viewOverviewQuery.isPlaceholderData}
-          aria-busy={seriesQuery.isPlaceholderData || viewOverviewQuery.isPlaceholderData}>
+          data-busy={seriesQuery.isPlaceholderData || overviewQuery.isPlaceholderData}
+          aria-busy={seriesQuery.isPlaceholderData || overviewQuery.isPlaceholderData}>
           {#if seriesQuery.error && seriesQuery.data === undefined}
             {@render queryFailure(seriesQuery.error, seriesQuery.refetch, seriesQuery.isFetching)}
           {:else if seriesQuery.isPending}<Skeleton class="h-40" />
@@ -1055,7 +971,6 @@ const selectedPresetLabel = $derived(
               m.stats_token_breakdown(),
               m.stats_token_breakdown_share(),
               tokenBreakdownNote,
-              activeModelInfo == null,
             )}
           </div>
           {#if validSelectedModelKey != null}
@@ -1071,16 +986,8 @@ const selectedPresetLabel = $derived(
         </div>
         <div
           class={['min-h-40', BUSY]}
-          data-busy={activeModelInfo
-            ? modelsQuery.isPlaceholderData
-            : hoverPoint
-              ? activityQuery.isPlaceholderData
-              : overviewQuery.isPlaceholderData}
-          aria-busy={activeModelInfo
-            ? modelsQuery.isPlaceholderData
-            : hoverPoint
-              ? activityQuery.isPlaceholderData
-              : overviewQuery.isPlaceholderData}>
+          data-busy={activeModelInfo ? modelsQuery.isPlaceholderData : overviewQuery.isPlaceholderData}
+          aria-busy={activeModelInfo ? modelsQuery.isPlaceholderData : overviewQuery.isPlaceholderData}>
           {#if overviewQuery.error && overview === undefined && !activeModelInfo}
             {@render queryFailure(overviewQuery.error, overviewQuery.refetch, overviewQuery.isFetching)}
           {:else if tokenPie && tokenPie.total > 0}
@@ -1108,7 +1015,7 @@ const selectedPresetLabel = $derived(
       <section class="route-section" aria-labelledby="analytics-model-title">
         <div class="route-section-header min-h-7 items-center gap-x-3 gap-y-2">
           <div class="min-w-20 flex-1">
-            {@render sectionTitle('analytics-model-title', m.common_models(), modelShareHint, periodNote)}
+            {@render sectionTitle('analytics-model-title', m.common_models(), modelShareHint)}
           </div>
           <SegmentedControl
             options={modelGroupByOptions}
