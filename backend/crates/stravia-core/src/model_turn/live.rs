@@ -1204,7 +1204,7 @@ impl AttemptAccountHoldContext {
         }
     }
 
-    fn into_evidence(
+    fn to_evidence(
         &self,
         signal: &stravia_vendor_sdk::AccountHoldSignal,
     ) -> crate::db::models::ProviderAccountHoldEvidence {
@@ -2670,7 +2670,7 @@ async fn finish_vendor_failure(
         gateway
             .record_provider_account_hold(
                 target.provider_id().as_str(),
-                context.into_evidence(signal),
+                context.to_evidence(signal),
             )
             .await;
     } else if failure.error.code == "provider_auth_error"
