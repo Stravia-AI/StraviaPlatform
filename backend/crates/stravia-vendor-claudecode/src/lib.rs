@@ -253,6 +253,7 @@ pub fn descriptor() -> VendorDescriptor {
             config_groups: vec![ConfigGroup {
                 id: "advanced".into(),
                 label: crate::messages::advanced_group(),
+                generator: None,
             }],
             config_fields: vec![ConfigField {
                 key: CLIENT_VERSION_FIELD.into(),

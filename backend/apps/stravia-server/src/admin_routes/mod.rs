@@ -116,6 +116,10 @@ fn create_router_inner(
             "/platform-llm/conversation-title",
             post(platform_llm::generate_conversation_title),
         )
+        .route(
+            "/platform-llm/provider-config-group",
+            post(platform_llm::generate_provider_config_group),
+        )
         .route("/catalog/providers", get(catalog_providers_handler))
         .route("/catalog/models", get(canonical_models_handler))
         .route(

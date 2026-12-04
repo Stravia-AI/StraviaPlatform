@@ -87,10 +87,12 @@ impl VendorGuest for LifecycleContractVendor {
                     ConfigGroup {
                         id: "execution".into(),
                         label: crate::messages::execution(),
+                        generator: None,
                     },
                     ConfigGroup {
                         id: "typed-settings".into(),
                         label: crate::messages::typed_settings(),
+                        generator: None,
                     },
                 ],
                 config_fields: vec![

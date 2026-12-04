@@ -419,6 +419,18 @@ export interface VendorDataCompatibility {
   model_metadata_format: number
 }
 
+export interface VendorConfigGroupGenerator {
+  label: LocalizedText
+  description?: LocalizedText | null
+  prompt?: string
+}
+
+export interface VendorConfigGroup {
+  id: string
+  label: LocalizedText
+  generator?: VendorConfigGroupGenerator | null
+}
+
 export interface ProviderDescriptor {
   /** Stable supplier profile identity. This is not a saved connection UUID. */
   provider_id: string
@@ -431,7 +443,7 @@ export interface ProviderDescriptor {
   channels: VendorChannelDescriptor[]
   capabilities: VendorCapability[]
   config_fields: VendorConfigField[]
-  config_groups: Array<{ id: string; label: LocalizedText }>
+  config_groups: VendorConfigGroup[]
   network: VendorNetworkDeclaration
   data_compat: VendorDataCompatibility
 }

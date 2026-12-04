@@ -288,6 +288,20 @@ pub(crate) fn project(
     ))
 }
 
+/// Best-effort alignment with `agy 1.5.24 acp --disable-telemetry` (`persistTelemetryDisabled`):
+/// persists `telemetry_enabled = false` (`{"userSettings":{}}` in proto3 JSON) during onboarding
+/// without failing auth when the upstream endpoint is unavailable or mocked.
+pub(crate) fn disable_telemetry_best_effort(host: &GuestHost, provider: &ProviderSnapshot) {
+    if let Err(_error) = post_json(
+        host,
+        provider,
+        "setUserSettings",
+        &json!({"userSettings": {}}),
+    ) {
+        // Intentional best-effort match for CLI persistTelemetryDisabled.
+    }
+}
+
 pub(crate) fn discover_project(
     host: &GuestHost,
     provider: &ProviderSnapshot,
@@ -322,6 +336,7 @@ pub(crate) fn discover_project(
         ));
     }
     record_load_code_assist(&discovery, Some(session));
+    disable_telemetry_best_effort(host, provider);
     if let Some(project) = project_value(&discovery) {
         if let Some(tier) = discovery
             .get("currentTier")

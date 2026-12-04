@@ -55,6 +55,7 @@ fn anthropic_descriptor() -> ProviderDescriptor {
         config_groups: vec![ConfigGroup {
             id: "authentication".into(),
             label: crate::messages::authentication_group(),
+            generator: None,
         }],
         config_fields: vec![ConfigField {
             key: "apiKey".into(),

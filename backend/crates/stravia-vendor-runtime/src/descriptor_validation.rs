@@ -79,6 +79,10 @@ pub enum DescriptorError {
     DuplicateConfigGroup(String),
     #[error("config field references unknown group `{0}`")]
     UnknownConfigGroup(String),
+    #[error("config group `{0}` generator has empty or oversized prompt")]
+    InvalidConfigGroupGeneratorPrompt(String),
+    #[error("config group `{0}` generator requires at least one non-secret string field")]
+    ConfigGroupGeneratorWithoutTargetFields(String),
     #[error("duplicate config field key")]
     DuplicateConfigField,
     #[error("config field key must not be empty")]
@@ -340,6 +344,24 @@ pub fn validate_provider(provider: &ProviderDescriptor) -> Result<(), Descriptor
         }
         if !group_ids.insert(group.id.as_str()) {
             return Err(DescriptorError::DuplicateConfigGroup(group.id.clone()));
+        }
+        if let Some(generator) = &group.generator {
+            let trimmed = generator.prompt.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 8192 {
+                return Err(DescriptorError::InvalidConfigGroupGeneratorPrompt(
+                    group.id.clone(),
+                ));
+            }
+            let has_target_field = provider.config_fields.iter().any(|field| {
+                field.group.as_deref() == Some(group.id.as_str())
+                    && !field.secret
+                    && matches!(field.kind, ConfigFieldKind::String { .. })
+            });
+            if !has_target_field {
+                return Err(DescriptorError::ConfigGroupGeneratorWithoutTargetFields(
+                    group.id.clone(),
+                ));
+            }
         }
     }
     let field_keys: BTreeSet<&str> = provider
@@ -885,6 +907,7 @@ mod tests {
         valid.config_groups.push(ConfigGroup {
             id: "account".into(),
             label: LocalizedText::english("Account"),
+            generator: None,
         });
         valid.config_fields.push(ConfigField {
             key: "token".into(),
@@ -909,6 +932,7 @@ mod tests {
         valid.config_groups.push(ConfigGroup {
             id: "account".into(),
             label: LocalizedText::english("Another account"),
+            generator: None,
         });
         assert_eq!(
             validate_descriptor(&manifest("base", VendorKind::Fallback, vec![valid.clone()])),

@@ -1,19 +1,19 @@
 {
   "provenance": {
     "client": "official Antigravity CLI",
-    "version": "1.5.21",
+    "version": "1.5.24",
     "os": "linux",
     "arch": "amd64",
-    "mode": "print",
+    "mode": "acp",
     "run": "run1",
-    "captured_at": "2026-12-01T16:21:01.833565+00:00",
-    "invocation": "agy --model gemini-4-hydrogen-medium --disable-slash-commands --print \"Reply OK\"",
-    "capture": "独立 HOME/XDG 与空工作区；仅当前进程经 HTTPS_PROXY 信任 loopback TLS MITM 代理的临时 CA；经用户授权只读提取短期 consumer access token，不读取、复制或刷新 refresh token。代理转发真实 Google HTTPS，ClientHello 来自承载该请求的同一连接。",
+    "captured_at": "2026-12-04T12:21:59.510415+00:00",
+    "invocation": "antigravity acp --disable-telemetry (clientInfo=stravia/1.0, session/prompt \"Reply OK\")",
+    "capture": "独立 HOME/XDG 与空工作区；仅当前进程经 HTTPS_PROXY 信任 loopback TLS MITM 代理的临时 CA，使用合成测试 token 在本地 stub 上游捕获。ClientHello 来自承载该请求的同一连接。",
     "operation": "streamGenerateContent",
     "status": 200,
     "normalization": "ClientHello 随机数、会话、keyshare 材料和未知扩展经独立 decoder 去除；Host、Authorization、动态 Content-Length 脱敏。正文只保留结构键、合成提示存在与生成控制；不保存账号、项目、会话、签名或系统提示。",
-    "limitations": "仅 Linux amd64 consumer print 模式；TLS 样本为客户端到 loopback 代理的握手，代理在 CCPA 上协商 HTTP/1.1（由 CLI newCloudCodeTransport 强制），不代表其他平台或直连 TCP 时序。",
-    "model": "gemini-4-hydrogen-medium"
+    "limitations": "仅 Linux amd64 consumer acp --disable-telemetry 模式；TLS 样本为客户端到 loopback 代理的握手，代理在 CCPA 上协商 HTTP/1.1（由 CLI newCloudCodeTransport 强制），不代表其他平台或直连 TCP 时序。",
+    "model": "gemini-3-flash"
   },
   "clienthello": {
     "alpn": [
@@ -372,7 +372,7 @@
       },
       {
         "name": "User-Agent",
-        "value": "antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=amd64; cl=1033148117; auth_method=consumer)"
+        "value": "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false; host_path=stravia/1.0)"
       },
       {
         "name": "Content-Length",
@@ -391,7 +391,7 @@
         "value": "gzip"
       }
     ],
-    "raw_head": "POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: <redacted>\r\nUser-Agent: antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=amd64; cl=1033148117; auth_method=consumer)\r\nContent-Length: <redacted>\r\nAuthorization: <redacted>\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n"
+    "raw_head": "POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: <redacted>\r\nUser-Agent: antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false; host_path=stravia/1.0)\r\nContent-Length: <redacted>\r\nAuthorization: <redacted>\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n"
   },
   "body_pattern": {
     "envelope_keys": [
@@ -422,21 +422,33 @@
       "used_claude_conservative",
       "used_non_gemini_model"
     ],
-    "model": "gemini-4-hydrogen-medium",
+    "model": "gemini-3-flash",
     "userAgent": "antigravity",
     "requestType": "agent",
     "has_requestId": true,
     "has_sessionId": true,
     "has_systemInstruction": true,
     "has_tools": true,
+    "builtin_tool_names": [
+      "read_file",
+      "run_command",
+      "manage_task",
+      "send_message",
+      "schedule",
+      "write_file",
+      "edit_file",
+      "generate_image",
+      "search_web",
+      "ask_question"
+    ],
     "generationConfig_keys": [
       "maxOutputTokens",
       "thinkingConfig"
     ],
     "thinkingConfig": {
       "includeThoughts": true,
-      "thinkingLevel": "MEDIUM"
+      "thinkingBudget": 0
     },
-    "maxOutputTokens": 262144
+    "maxOutputTokens": 65536
   }
 }

@@ -121,10 +121,12 @@ pub fn descriptor() -> VendorDescriptor {
                 ConfigGroup {
                     id: "authentication".into(),
                     label: crate::messages::authentication(),
+                    generator: None,
                 },
                 ConfigGroup {
                     id: "privacy".into(),
                     label: crate::messages::privacy(),
+                    generator: None,
                 },
             ],
             config_fields: vec![

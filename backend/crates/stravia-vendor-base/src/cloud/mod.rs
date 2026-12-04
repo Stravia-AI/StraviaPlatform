@@ -1918,10 +1918,12 @@ fn descriptor_base(
             ConfigGroup {
                 id: "credentials".into(),
                 label: crate::messages::credentials_group(),
+                generator: None,
             },
             ConfigGroup {
                 id: "connection".into(),
                 label: crate::messages::connection_group(),
+                generator: None,
             },
         ],
         config_fields,

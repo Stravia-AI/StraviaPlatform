@@ -2760,5 +2760,14 @@
   "account_hold_manual_reset_done": "已手动复位「{provider}」的账号挂起，路由已恢复。",
   "account_hold_already_cleared": "账号挂起状态已解除。",
   "account_hold_still_held": "账号仍处于挂起状态，请完成处理后再试。",
-  "account_hold_still_held_detail": "仍处于挂起状态：{message}"
+  "account_hold_still_held_detail": "仍处于挂起状态：{message}",
+  "platform_llm_error_not_configured": "尚未配置平台任务模型。请先前往「设置 → 平台任务模型」完成配置。",
+  "platform_llm_error_route_unavailable": "已配置的平台任务模型当前不可用。请前往「设置 → 平台任务模型」更换或修复模型。",
+  "platform_llm_error_input_invalid": "生成配置的请求参数无效。",
+  "platform_llm_error_execution_failed": "平台任务模型未能生成符合规则的配置，请重试或检查已配置的模型。",
+  "provider_config_group_generating": "生成中…",
+  "provider_config_group_generated": "已生成配置，保存后生效。",
+  "provider_config_group_generator_not_configured": "请先在「设置 → 平台任务模型」中配置模型后再使用快捷生成。",
+  "provider_config_group_generator_unavailable": "已配置的平台任务模型当前不可用，请前往「设置 → 平台任务模型」修复或更换模型。",
+  "provider_config_group_open_platform_llm_settings": "前往设置"
 }

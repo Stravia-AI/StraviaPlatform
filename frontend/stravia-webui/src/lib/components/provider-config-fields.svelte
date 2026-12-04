@@ -1,21 +1,43 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { SvelteMap } from 'svelte/reactivity'
+import { resolve } from '$app/paths'
+import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import SparklesIcon from '@lucide/svelte/icons/sparkles'
+import { onDestroy, untrack } from 'svelte'
+import { toast } from 'svelte-sonner'
+import { admin, platformLlmQueryKey, platformLlmQueryOptions } from '#lib/admin-client.js'
 import { localeState } from '#lib/localization.svelte.js'
 import { resolvePluginText, restatesLabel } from '#lib/plugin-text.js'
+import {
+  buildProviderConfigFieldGroups,
+  isPlatformLlmBlocked,
+  ProviderConfigGroupGeneratorController,
+  resolveGroupGeneratorNotice,
+  type ProviderConfigGroupGeneratorSnapshot,
+} from '#lib/provider-config-group-generator.js'
 import { visibleProviderConfigFields } from '#lib/provider-connection-draft.js'
-import type { ProviderValidationIssue, VendorConfigField, LocalizedText } from '#lib/types.js'
+import { settingsGroupHref } from '#lib/settings-groups.js'
+import type {
+  ProviderValidationIssue,
+  VendorConfigField,
+  VendorConfigGroup,
+  VendorConfigGroupGenerator,
+} from '#lib/types.js'
+import * as Alert from '#lib/components/ui/alert/index.js'
+import { Button, buttonVariants } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 import SecretInput from '#lib/components/secret-input.svelte'
 import SecretTextarea from '#lib/components/secret-textarea.svelte'
 import * as Select from '#lib/components/ui/select/index.js'
+import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 import { Textarea } from '#lib/components/ui/textarea/index.js'
 
 interface Props {
   fields: VendorConfigField[]
-  configGroups?: Array<{ id: string; label: LocalizedText }>
+  configGroups?: VendorConfigGroup[]
+  vendorId?: string
   values?: Record<string, unknown>
   protocol?: string
   configuredSecretFields?: string[]
@@ -31,6 +53,7 @@ interface Props {
 let {
   fields,
   configGroups = [],
+  vendorId = '',
   values = $bindable({}),
   protocol = '',
   configuredSecretFields = [],
@@ -42,28 +65,67 @@ let {
   onChanged,
 }: Props = $props()
 
+const queryClient = useQueryClient()
 const availableSecretFields = $derived(new Set([...configuredSecretFields, ...satisfiedSecretFields]))
-const groupLabels = $derived(new Map(configGroups.map((group) => [group.id, group.label])))
 const visibleFields = $derived(visibleProviderConfigFields(fields, values, protocol, availableSecretFields))
 const unmatchedIssues = $derived(
   issues.filter((issue) => issue.field && !visibleFields.some((field) => field.key === issue.field)),
 )
-const groups = $derived.by(() => {
-  const entries = new SvelteMap<string, VendorConfigField[]>()
-  for (const field of visibleFields) {
-    const group = field.group ?? ''
-    const current = entries.get(group)
-    if (current) current.push(field)
-    else entries.set(group, [field])
-  }
-  return [...entries]
+const groups = $derived(buildProviderConfigFieldGroups(visibleFields, configGroups, vendorId))
+const hasAnyGenerator = $derived(groups.some((group) => group.generator !== null))
+const platformLlmQuery = createQuery(() => ({ ...platformLlmQueryOptions(), enabled: hasAnyGenerator, retry: false }))
+const platformLlmStatus = $derived(platformLlmQuery.data?.status)
+const platformLlmBlocked = $derived(isPlatformLlmBlocked(platformLlmStatus))
+
+let generatorSnapshot = $state.raw<ProviderConfigGroupGeneratorSnapshot>({ generatingGroups: new Set(), errors: {} })
+
+const generatorController = new ProviderConfigGroupGeneratorController({
+  api: admin.platformLlm,
+  getVendorId: () => vendorId,
+  getLocale: () => localeState.current,
+  getValues: () => values,
+  getGroupFields: (groupId) => groups.find((group) => group.id === groupId)?.fields,
+  applyValues: (nextValues) => {
+    values = nextValues
+    onChanged?.()
+  },
+  onSuccess: () => {
+    toast.success(m.provider_config_group_generated())
+  },
+  onSetupError: () => {
+    void queryClient.invalidateQueries({ queryKey: platformLlmQueryKey })
+  },
+  onSnapshot: (snapshot) => {
+    generatorSnapshot = snapshot
+  },
 })
+
+$effect(() => {
+  void vendorId
+  void idPrefix
+  untrack(() => generatorController.reset())
+})
+
+$effect(() => {
+  const visibleGroupIds = new Set(groups.map((group) => group.id))
+  untrack(() => generatorController.syncVisibleGroups(visibleGroupIds))
+})
+
+onDestroy(() => generatorController.dispose())
 
 /** 可选说明只进问号；复述 label 的说明没有信息量，直接省略。 */
 function fieldHint(field: VendorConfigField): string | undefined {
   if (!field.description) return undefined
   const description = resolvePluginText(field.description, localeState.current)
   const label = resolvePluginText(field.label, localeState.current)
+  return restatesLabel(description, label, vendorName) ? undefined : description
+}
+
+function generatorHint(generator: VendorConfigGroupGenerator): string | undefined {
+  if (!generator.description) return undefined
+  const description = resolvePluginText(generator.description, localeState.current).trim()
+  if (!description) return undefined
+  const label = resolvePluginText(generator.label, localeState.current).trim()
   return restatesLabel(description, label, vendorName) ? undefined : description
 }
 
@@ -83,6 +145,7 @@ function stringValue(field: VendorConfigField): string {
 }
 
 function setValue(field: VendorConfigField, value: unknown): void {
+  if (field.group) generatorController.clearError(field.group)
   values = { ...values, [field.key]: value }
   onChanged?.()
 }
@@ -102,13 +165,89 @@ function setText(field: VendorConfigField, value: string): void {
 }
 </script>
 
-{#each groups as [group, groupFields] (group)}
-  <Field.Set class="col-span-full">
-    {#if group}<Field.Legend>{resolvePluginText(groupLabels.get(group)!, localeState.current)}</Field.Legend>{/if}
+{#snippet platformLlmSettingsLink()}
+  <a
+    href={resolve(settingsGroupHref('general', 'platform-llm'))}
+    class={buttonVariants({ variant: 'link', size: 'sm', class: 'h-auto p-0' })}>
+    {m.provider_config_group_open_platform_llm_settings()}
+  </a>
+{/snippet}
+
+{#each groups as group (group.id)}
+  {@const groupLabel = group.label ? resolvePluginText(group.label, localeState.current) : ''}
+  {@const isGenerating = generatorSnapshot.generatingGroups.has(group.id)}
+  {@const groupError = generatorSnapshot.errors[group.id]}
+  {@const notice = group.generator ? resolveGroupGeneratorNotice(platformLlmStatus, groupError) : null}
+  {@const groupTitleId = group.generator && groupLabel ? `${idPrefix}-group-${group.id}-title` : undefined}
+  {@const statusNoticeId = notice ? `${idPrefix}-group-${group.id}-generator-status` : undefined}
+  {@const fieldDisabled = disabled || isGenerating}
+  <Field.Set class={['col-span-full', group.generator && 'gap-3']} aria-labelledby={groupTitleId}>
+    {#if group.generator}
+      {@const generatorLabel = resolvePluginText(group.generator.label, localeState.current)}
+      {@const hint = generatorHint(group.generator)}
+      <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        {#if groupLabel}
+          <span id={groupTitleId} data-slot="field-legend" class="min-w-0 text-[0.875rem] font-semibold">
+            {groupLabel}
+          </span>
+        {/if}
+        <div class={['flex max-w-full shrink-0 items-center gap-1.5', !groupLabel && 'ms-auto']}>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-config-group-generator={group.id}
+            onclick={() => void generatorController.generate(group.id)}
+            disabled={disabled || isGenerating || platformLlmBlocked}
+            aria-busy={isGenerating}
+            aria-describedby={statusNoticeId}>
+            {#if isGenerating}
+              <Spinner data-icon="inline-start" />
+            {:else}
+              <SparklesIcon data-icon="inline-start" />
+            {/if}
+            <span class="grid">
+              <span class={['col-start-1 row-start-1', isGenerating && 'invisible']}>{generatorLabel}</span>
+              {#if isGenerating}
+                <span class="col-start-1 row-start-1">{m.provider_config_group_generating()}</span>
+              {/if}
+            </span>
+          </Button>
+          {#if hint}
+            <Field.Help {hint} />
+          {/if}
+        </div>
+      </div>
+
+      {#if notice?.kind === 'error'}
+        <Alert.Root id={statusNoticeId} variant="destructive">
+          <Alert.Description class="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+            <span>{notice.message}</span>
+            {#if notice.needsSettings}
+              {@render platformLlmSettingsLink()}
+            {/if}
+          </Alert.Description>
+        </Alert.Root>
+      {:else if notice?.kind === 'unavailable'}
+        <Alert.Root id={statusNoticeId} variant="warning" role="status">
+          <Alert.Description class="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+            <span>{m.provider_config_group_generator_unavailable()}</span>
+            {@render platformLlmSettingsLink()}
+          </Alert.Description>
+        </Alert.Root>
+      {:else if notice?.kind === 'unset'}
+        <div id={statusNoticeId} class="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm" role="status">
+          <span class="text-muted-foreground">{m.provider_config_group_generator_not_configured()}</span>
+          {@render platformLlmSettingsLink()}
+        </div>
+      {/if}
+    {:else if groupLabel}
+      <Field.Legend>{groupLabel}</Field.Legend>
+    {/if}
     <!-- 短控件最多两列并排，密钥、多行文本与开关卡片独占整行；不足两列的宽度时自然回到单列。 -->
     <Field.Group
       class="grid gap-x-6 gap-y-4 grid-cols-[repeat(auto-fill,minmax(max(min(100%,20rem),calc((100%-1.5rem)/2)),1fr))]">
-      {#each groupFields as field (field.key)}
+      {#each group.fields as field (field.key)}
         {@const controlId = `${idPrefix}-${field.key}`}
         {@const currentIssues = fieldIssues(field.key)}
         {@const invalid = currentIssues.length > 0}
@@ -126,7 +265,7 @@ function setText(field: VendorConfigField, value: string): void {
             <Switch
               id={controlId}
               checked={fieldValue(field) === true}
-              {disabled}
+              disabled={fieldDisabled}
               aria-invalid={invalid || undefined}
               onCheckedChange={(checked: boolean) => setValue(field, checked)} />
             {#each currentIssues as issue, index (`${issue.field}:${issue.code}:${index}`)}
@@ -144,7 +283,7 @@ function setText(field: VendorConfigField, value: string): void {
               <Select.Root
                 type="single"
                 value={typeof fieldValue(field) === 'boolean' ? String(fieldValue(field)) : ''}
-                {disabled}
+                disabled={fieldDisabled}
                 onValueChange={(value: string) => setValue(field, value === 'true')}>
                 <Select.Trigger id={controlId} class="w-full" aria-invalid={invalid || undefined}>
                   {typeof fieldValue(field) === 'boolean'
@@ -167,7 +306,7 @@ function setText(field: VendorConfigField, value: string): void {
               <Select.Root
                 type="single"
                 value={stringValue(field)}
-                {disabled}
+                disabled={fieldDisabled}
                 onValueChange={(value: string) => setValue(field, value)}>
                 <Select.Trigger id={controlId} class="w-full" aria-invalid={invalid || undefined}>
                   {field.secret && availableSecretFields.has(field.key) && !stringValue(field)
@@ -192,7 +331,7 @@ function setText(field: VendorConfigField, value: string): void {
                 value={stringValue(field)}
                 resetKey={`${idPrefix}:${field.key}`}
                 required={field.required && !availableSecretFields.has(field.key)}
-                {disabled}
+                disabled={fieldDisabled}
                 maxlength={field.max_length ?? undefined}
                 aria-invalid={invalid || undefined}
                 autocomplete="off"
@@ -207,7 +346,7 @@ function setText(field: VendorConfigField, value: string): void {
                 class="min-h-28 font-technical"
                 value={stringValue(field)}
                 required={field.required}
-                {disabled}
+                disabled={fieldDisabled}
                 maxlength={field.max_length ?? undefined}
                 aria-invalid={invalid || undefined}
                 oninput={(event: Event & { currentTarget: HTMLTextAreaElement }) =>
@@ -219,7 +358,7 @@ function setText(field: VendorConfigField, value: string): void {
                 value={stringValue(field)}
                 resetKey={`${idPrefix}:${field.key}`}
                 required={field.required && !availableSecretFields.has(field.key)}
-                {disabled}
+                disabled={fieldDisabled}
                 maxlength={field.max_length ?? undefined}
                 pattern={field.pattern ?? undefined}
                 aria-invalid={invalid || undefined}
@@ -236,7 +375,7 @@ function setText(field: VendorConfigField, value: string): void {
                 type={field.kind.type === 'int' || field.kind.type === 'decimal' ? 'number' : 'text'}
                 value={stringValue(field)}
                 required={field.required}
-                {disabled}
+                disabled={fieldDisabled}
                 min={field.min ?? undefined}
                 max={field.max ?? undefined}
                 step={field.kind.type === 'int' ? 1 : field.kind.type === 'decimal' ? 'any' : undefined}

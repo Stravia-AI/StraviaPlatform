@@ -60,10 +60,12 @@ fn openai_descriptor() -> ProviderDescriptor {
             ConfigGroup {
                 id: "authentication".into(),
                 label: crate::messages::authentication_group(),
+                generator: None,
             },
             ConfigGroup {
                 id: "advanced".into(),
                 label: crate::messages::advanced_group(),
+                generator: None,
             },
         ],
         config_fields: vec![

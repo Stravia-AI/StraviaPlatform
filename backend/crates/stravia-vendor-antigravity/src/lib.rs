@@ -1,3 +1,4 @@
+mod acp;
 mod aicode;
 mod allowance;
 mod auth;
@@ -22,19 +23,25 @@ use stravia_vendor_common::common;
 use stravia_vendor_sdk::VendorGuest;
 use stravia_vendor_sdk::{
     AuthDescriptor, AuthFlow, AuthManualInput, AuthManualInputType, CANONICAL_FORMAT_VERSION,
-    Capability, ChannelDescriptor, ConfigField, ConfigFieldKind, DataCompatibility, ErrorKind,
-    GuestHost, NetworkDeclaration, Operation, OperationInput, OperationOutput, OriginDeclaration,
-    PluginError, ProviderDescriptor, ProviderSnapshot, VendorDescriptor, VendorKind,
+    Capability, ChannelDescriptor, ConfigField, ConfigFieldKind, ConfigGroup, ConfigGroupGenerator,
+    DataCompatibility, ErrorKind, FieldCondition, GuestHost, NetworkDeclaration, Operation,
+    OperationInput, OperationOutput, OriginDeclaration, PluginError, ProviderDescriptor,
+    ProviderSnapshot, VendorDescriptor, VendorKind,
 };
 
 const VENDOR_ID: &str = "antigravity";
 const CHANNEL: &str = "oauth";
 const SYSTEM_PROMPT_PREFIX_OPTION: &str = "system_prompt_prefix";
+const ACP_PROMPT_GROUP: &str = "acp_prompt";
+pub(crate) const ACP_WORKSPACE_DIR_OPTION: &str = "acp_workspace_dir";
+pub(crate) const ACP_APP_DATA_DIR_OPTION: &str = "acp_app_data_dir";
+pub(crate) const ACP_APPEND_PROMPT_OPTION: &str = "acp_append_prompt";
+pub(crate) const ACP_SYSTEM_PROMPT_ACK_OPTION: &str = "acp_system_prompt_ack";
 pub(crate) const API_BACKEND_OPTION: &str = "api_backend";
 pub(crate) const BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
 pub(crate) const PROD_BASE_URL: &str = "https://cloudcode-pa.googleapis.com";
 pub(crate) const AICODE_BASE_URL: &str = "https://aicode.googleapis.com";
-const CLI_USER_AGENT: &str = "antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=amd64; cl=1033148117; auth_method=consumer)";
+const CLI_USER_AGENT: &str = "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false; host_path=stravia/1.0)";
 
 pub fn descriptor() -> VendorDescriptor {
     let capabilities = BTreeSet::from([
@@ -91,24 +98,106 @@ pub fn descriptor() -> VendorDescriptor {
             capabilities,
             website: Some("https://antigravity.google".into()),
             implementation: None,
-            config_groups: Vec::new(),
+            config_groups: vec![ConfigGroup {
+                id: ACP_PROMPT_GROUP.into(),
+                label: messages::acp_prompt_group(),
+                generator: Some(ConfigGroupGenerator {
+                    label: messages::acp_prompt_generator_label(),
+                    description: Some(messages::acp_prompt_generator_description()),
+                    prompt: acp::CONFIG_GENERATOR_PROMPT.into(),
+                }),
+            }],
             // `api_backend` 暂不暴露到管理端 config_fields：当前上游 `enable-inference-traffic-migration`
             // 尚未放量，默认固定走 CCPA；AICode 双栈实现保留在 `aicode.rs`，后续需要时再开放或切换。
-            config_fields: vec![ConfigField {
-                key: SYSTEM_PROMPT_PREFIX_OPTION.into(),
-                label: messages::system_prompt_prefix(),
-                description: Some(messages::system_prompt_prefix_description()),
-                kind: ConfigFieldKind::Bool,
-                required: false,
-                default_json: Some(serde_json::Value::Bool(true)),
-                group: None,
-                secret: false,
-                min: None,
-                max: None,
-                max_length: None,
-                pattern: None,
-                visible_when: None,
-            }],
+            config_fields: vec![
+                ConfigField {
+                    key: SYSTEM_PROMPT_PREFIX_OPTION.into(),
+                    label: messages::system_prompt_prefix(),
+                    description: Some(messages::system_prompt_prefix_description()),
+                    kind: ConfigFieldKind::Bool,
+                    required: false,
+                    default_json: Some(serde_json::Value::Bool(true)),
+                    group: None,
+                    secret: false,
+                    min: None,
+                    max: None,
+                    max_length: None,
+                    pattern: None,
+                    visible_when: None,
+                },
+                ConfigField {
+                    key: ACP_WORKSPACE_DIR_OPTION.into(),
+                    label: messages::acp_workspace_dir(),
+                    description: Some(messages::acp_workspace_dir_description()),
+                    kind: ConfigFieldKind::String { multiline: false },
+                    required: false,
+                    default_json: None,
+                    group: Some(ACP_PROMPT_GROUP.into()),
+                    secret: false,
+                    min: None,
+                    max: None,
+                    max_length: Some(256),
+                    pattern: Some("^/[^\\r\\n\\x00]+$".into()),
+                    visible_when: Some(FieldCondition {
+                        field: SYSTEM_PROMPT_PREFIX_OPTION.into(),
+                        equals: serde_json::Value::Bool(true),
+                    }),
+                },
+                ConfigField {
+                    key: ACP_APP_DATA_DIR_OPTION.into(),
+                    label: messages::acp_app_data_dir(),
+                    description: Some(messages::acp_app_data_dir_description()),
+                    kind: ConfigFieldKind::String { multiline: false },
+                    required: false,
+                    default_json: None,
+                    group: Some(ACP_PROMPT_GROUP.into()),
+                    secret: false,
+                    min: None,
+                    max: None,
+                    max_length: Some(256),
+                    pattern: Some("^/[^\\r\\n\\x00]+$".into()),
+                    visible_when: Some(FieldCondition {
+                        field: SYSTEM_PROMPT_PREFIX_OPTION.into(),
+                        equals: serde_json::Value::Bool(true),
+                    }),
+                },
+                ConfigField {
+                    key: ACP_APPEND_PROMPT_OPTION.into(),
+                    label: messages::acp_append_prompt(),
+                    description: Some(messages::acp_append_prompt_description()),
+                    kind: ConfigFieldKind::String { multiline: true },
+                    required: false,
+                    default_json: None,
+                    group: Some(ACP_PROMPT_GROUP.into()),
+                    secret: false,
+                    min: None,
+                    max: None,
+                    max_length: Some(4000),
+                    pattern: None,
+                    visible_when: Some(FieldCondition {
+                        field: SYSTEM_PROMPT_PREFIX_OPTION.into(),
+                        equals: serde_json::Value::Bool(true),
+                    }),
+                },
+                ConfigField {
+                    key: ACP_SYSTEM_PROMPT_ACK_OPTION.into(),
+                    label: messages::acp_system_prompt_ack(),
+                    description: Some(messages::acp_system_prompt_ack_description()),
+                    kind: ConfigFieldKind::String { multiline: false },
+                    required: false,
+                    default_json: None,
+                    group: Some(ACP_PROMPT_GROUP.into()),
+                    secret: false,
+                    min: None,
+                    max: None,
+                    max_length: Some(500),
+                    pattern: None,
+                    visible_when: Some(FieldCondition {
+                        field: SYSTEM_PROMPT_PREFIX_OPTION.into(),
+                        equals: serde_json::Value::Bool(true),
+                    }),
+                },
+            ],
             network: NetworkDeclaration {
                 base_url_field: None,
                 extra_origins: [

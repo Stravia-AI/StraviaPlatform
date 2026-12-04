@@ -136,6 +136,8 @@ pub enum ModelTurnAuthorization {
     RouteBinding,
     /// 平台能力绑定内部 RouteKey；request.model 不按公开模型名解析。
     CapabilityGrant,
+    /// 平台管理内部任务（已通过 Admin 边界鉴权）；绑定内部 RouteKey，不依赖用户 API Key。
+    AdminInternal,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -30,3 +30,15 @@ export interface ConversationTitleInput {
 export interface ConversationTitleResult {
   title: string | null
 }
+
+export interface GenerateProviderConfigGroupInput {
+  vendor_id: string
+  group_id: string
+  current_values?: Record<string, unknown>
+  locale?: string | null
+  thinking_level?: ThinkingLevel | null
+}
+
+export interface GenerateProviderConfigGroupResult {
+  values: Record<string, unknown>
+}

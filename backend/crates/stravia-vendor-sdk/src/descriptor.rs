@@ -449,11 +449,24 @@ impl ConfigField {
     }
 }
 
+/// Optional platform-LLM-assisted generator declared for a [`ConfigGroup`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigGroupGenerator {
+    pub label: LocalizedText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<LocalizedText>,
+    /// Prompt instructions executed by the host's configured Platform Task Model
+    /// to synthesize unique values for the group's non-secret string fields.
+    pub prompt: String,
+}
+
 /// Named form section; fields reference its stable `id` through `group`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigGroup {
     pub id: String,
     pub label: LocalizedText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator: Option<ConfigGroupGenerator>,
 }
 
 /// 固定声明的主机范围。精确主机保留 JSON 字符串形式，不支持通配符；

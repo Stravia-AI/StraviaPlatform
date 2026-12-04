@@ -459,6 +459,7 @@ pub(crate) fn compatible_catalog_descriptor(
         config_groups: vec![ConfigGroup {
             id: "credentials".into(),
             label: crate::messages::credentials_group(),
+            generator: None,
         }],
         config_fields: vec![optional_api_key()],
         network: NetworkDeclaration::default(),
@@ -709,6 +710,7 @@ fn config_groups(fields: &[ConfigField]) -> Vec<ConfigGroup> {
         groups.push(ConfigGroup {
             id: "credentials".into(),
             label: crate::messages::credentials_group(),
+            generator: None,
         });
     }
     if fields
@@ -718,6 +720,7 @@ fn config_groups(fields: &[ConfigField]) -> Vec<ConfigGroup> {
         groups.push(ConfigGroup {
             id: "connection".into(),
             label: crate::messages::connection_group(),
+            generator: None,
         });
     }
     if fields
@@ -727,6 +730,7 @@ fn config_groups(fields: &[ConfigField]) -> Vec<ConfigGroup> {
         groups.push(ConfigGroup {
             id: "advanced".into(),
             label: crate::messages::advanced_group(),
+            generator: None,
         });
     }
     groups
