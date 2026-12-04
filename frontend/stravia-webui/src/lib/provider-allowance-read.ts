@@ -88,10 +88,14 @@ function snapshotFetchedMs(snapshot?: ProviderAllowanceSnapshot): number | undef
 function preferTargetSnapshot(
   targetSnapshot: ProviderAllowanceSnapshot,
   observerSnapshot: ProviderAllowanceSnapshot,
+  targetUpdatedAt: number,
+  observerUpdatedAt: number,
 ): boolean {
   const targetMs = snapshotFetchedMs(targetSnapshot)
-  if (targetMs === undefined) return false
   const observerMs = snapshotFetchedMs(observerSnapshot)
+  if (targetMs === undefined) {
+    return observerMs === undefined && targetUpdatedAt > observerUpdatedAt
+  }
   return observerMs === undefined || targetMs > observerMs
 }
 
@@ -168,11 +172,21 @@ export class ProviderAllowanceReadController {
       const targetSnapshot = target.snapshot
       const cached =
         observerSnapshot && targetSnapshot
-          ? preferTargetSnapshot(targetSnapshot, observerSnapshot)
+          ? preferTargetSnapshot(targetSnapshot, observerSnapshot, targets.dataUpdatedAt, result?.dataUpdatedAt ?? 0)
             ? targetSnapshot
             : observerSnapshot
           : (observerSnapshot ?? targetSnapshot)
-      const snapshot = invalid && cached?.status === 'fresh' ? { ...cached, status: 'stale' as const } : cached
+      const baseSnapshot = invalid && cached?.status === 'fresh' ? { ...cached, status: 'stale' as const } : cached
+      const hasHoldField = 'account_hold' in target || (baseSnapshot != null && 'account_hold' in baseSnapshot)
+      const targetNewerThanObserver = targets.dataUpdatedAt > (result?.dataUpdatedAt ?? 0)
+      const effectiveAccountHold =
+        'account_hold' in target && (targetNewerThanObserver || !baseSnapshot || !('account_hold' in baseSnapshot))
+          ? (target.account_hold ?? null)
+          : (baseSnapshot?.account_hold ?? target.account_hold ?? null)
+      const snapshot =
+        baseSnapshot && hasHoldField && (baseSnapshot.account_hold ?? null) !== effectiveAccountHold
+          ? { ...baseSnapshot, account_hold: effectiveAccountHold }
+          : baseSnapshot
       const failed = snapshot == null && Boolean(result?.isError)
       const settledObserver =
         result != null &&
@@ -184,7 +198,13 @@ export class ProviderAllowanceReadController {
         (this.#refreshingProviders.has(id) || Boolean(result?.isFetching) || (target.refreshing && !settledObserver))
       return {
         target: snapshot
-          ? { ...target, snapshot, suspension: snapshot.suspension, refreshing }
+          ? {
+              ...target,
+              snapshot,
+              suspension: snapshot.suspension,
+              ...(hasHoldField ? { account_hold: effectiveAccountHold } : {}),
+              refreshing,
+            }
           : { ...target, refreshing },
         snapshot,
         pending: snapshot == null && refreshing && !failed && !invalid,

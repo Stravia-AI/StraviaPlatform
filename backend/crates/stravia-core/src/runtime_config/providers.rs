@@ -152,4 +152,46 @@ impl ProviderStore for RuntimeConfig {
         )
         .await
     }
+
+    async fn record_account_hold(
+        &self,
+        id: &str,
+        evidence: &crate::db::models::ProviderAccountHoldEvidence,
+    ) -> anyhow::Result<bool> {
+        let mutation = self.projection.begin();
+        let result = self
+            .source
+            .providers()
+            .record_account_hold(id, evidence)
+            .await;
+        mutation.finish();
+        result
+    }
+
+    async fn clear_account_hold(&self, id: &str, cleared_at_micros: i64) -> anyhow::Result<bool> {
+        let mutation = self.projection.begin();
+        let result = self
+            .source
+            .providers()
+            .clear_account_hold(id, cleared_at_micros)
+            .await;
+        mutation.finish();
+        result
+    }
+
+    async fn account_hold(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<crate::db::models::ProviderAccountHoldState>> {
+        self.source.providers().account_hold(id).await
+    }
+
+    async fn account_held_provider_ids(&self) -> anyhow::Result<HashSet<String>> {
+        self.read(
+            |values| values.account_held_providers.clone(),
+            |values, providers| values.account_held_providers = Some(providers),
+            || self.source.providers().account_held_provider_ids(),
+        )
+        .await
+    }
 }

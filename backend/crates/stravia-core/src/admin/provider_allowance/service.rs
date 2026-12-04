@@ -21,6 +21,7 @@ use super::{
     ProviderAllowanceBillingKind, ProviderAllowanceBillingPeriod, ProviderAllowanceBillingPrice,
     ProviderAllowanceError, ProviderAllowanceErrorCategory, ProviderAllowanceLookup,
     ProviderAllowanceSnapshot, ProviderAllowanceStatus, ProviderAllowanceTarget,
+    ProviderAllowanceVerification, ProviderAllowanceVerificationKind,
 };
 
 // 后台周期采样时跳过近 5 分钟内刚成功采样过的 Provider，避免与手动刷新或刚完成的事件刷新重复打上游。
@@ -71,6 +72,10 @@ impl ProviderAllowanceState {
             .entry(provider_id.to_owned())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    async fn evict(&self, identity: &str) {
+        self.inner.cache.remove(CACHE_DOMAIN, identity).await;
     }
 
     async fn cached(&self, identity: &str) -> Option<Arc<CacheEntry>> {
@@ -229,10 +234,13 @@ impl CacheEntry {
                     .sum::<usize>()
             })
             + snapshot.fetched_at.as_ref().map_or(0, String::len)
-            + snapshot
-                .error
-                .as_ref()
-                .map_or(0, |error| error.message.len())
+            + snapshot.error.as_ref().map_or(0, |error| {
+                error.message.len()
+                    + error.verification.as_ref().map_or(0, |verification| {
+                        verification.url.as_ref().map_or(0, String::len)
+                            + verification.learn_more_url.as_ref().map_or(0, String::len)
+                    })
+            })
             + snapshot
                 .allowances
                 .iter()
@@ -370,7 +378,11 @@ impl AdminService {
             _ => anyhow::bail!("vendor returned a non-allowance result"),
         };
         // Apply the same response validation as an ordinary fresh snapshot.
-        map_allowance_response(&latest, response.clone())?;
+        let snapshot = map_allowance_response(&latest, None, response.clone())?;
+        anyhow::ensure!(
+            snapshot.status == ProviderAllowanceStatus::Fresh,
+            "provider allowance is unavailable for reset"
+        );
         let resets = response
             .resets
             .ok_or_else(|| anyhow::anyhow!("provider does not support allowance resets"))?;
@@ -649,6 +661,7 @@ impl AdminService {
                         ProviderAllowanceError {
                             category: ProviderAllowanceErrorCategory::UpstreamUnavailable,
                             message: "Provider disabled; allowance fetching is paused.".into(),
+                            verification: None,
                         },
                     )
                 });
@@ -691,11 +704,30 @@ impl AdminService {
             };
         }
         let Some(entry) = state.cached(&identity).await else {
+            if let Some(hold) = self.get_provider_account_hold(&provider.id).await? {
+                return Ok(ProviderAllowanceLookup::Snapshot(Box::new(
+                    account_held_snapshot(self, &provider, &identity, hold).await,
+                )));
+            }
             return Ok(ProviderAllowanceLookup::Uncached);
         };
         let mut snapshot = entry.snapshot.clone();
         super::suspension::decorate(self, &mut snapshot).await?;
         Ok(ProviderAllowanceLookup::Snapshot(Box::new(snapshot)))
+    }
+
+    pub(crate) fn supports_provider_allowance(&self, provider: &Provider) -> bool {
+        eligible_allowance_provider(self, provider)
+    }
+
+    pub(crate) async fn clear_cached_provider_allowance(&self, provider_id: &str) {
+        let Ok(Some(provider)) = self.gw.storage.providers().get(provider_id).await else {
+            return;
+        };
+        let Ok(identity) = provider_identity(self, &provider).await else {
+            return;
+        };
+        self.gw.provider_allowance_state.evict(&identity).await;
     }
 
     /// 便捷封装：等待进行中的刷新或返回缓存快照；不支持额度或尚未缓存时返回 `Ok(None)`。
@@ -727,6 +759,12 @@ impl AdminService {
         if !provider.is_enabled
             || provider.credential_invalid()
             || !eligible_allowance_provider(self, &provider)
+            || self
+                .get_provider_account_hold(&provider.id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
         {
             return;
         }
@@ -828,9 +866,11 @@ async fn allowance_target(
     let suspension = admin
         .get_provider_allowance_suspension(&provider.id)
         .await?;
+    let account_hold = admin.get_provider_account_hold(&provider.id).await?;
     Ok(ProviderAllowanceTarget {
         guard_supported: true,
         suspension,
+        account_hold,
         provider_id: provider.id.clone(),
         provider_name: provider.name.clone(),
         catalog_provider_id: provider_type_id(provider),
@@ -906,6 +946,7 @@ async fn fetch_provider_allowance(
                     ProviderAllowanceError {
                         category: ProviderAllowanceErrorCategory::UpstreamUnavailable,
                         message: "Provider disabled; allowance fetching is paused.".into(),
+                        verification: None,
                     },
                 )
             });
@@ -915,6 +956,11 @@ async fn fetch_provider_allowance(
     if provider.credential_invalid() {
         return Ok(Some(
             invalid_credential_snapshot(admin, &provider, &identity).await,
+        ));
+    }
+    if !force && let Some(hold) = admin.get_provider_account_hold(&provider.id).await? {
+        return Ok(Some(
+            account_held_snapshot(admin, &provider, &identity, hold).await,
         ));
     }
     let state = &admin.gw.provider_allowance_state;
@@ -1027,6 +1073,7 @@ async fn register_allowance_fetch(
                         stravia_runtime_contract::CancellationToken::new(),
                         stravia_runtime_contract::Deadline::fixed(Instant::now() + REQUEST_TIMEOUT),
                     );
+                    let fetch_started_at = chrono::Utc::now().timestamp_micros();
                     let prepared = admin
                         .gw
                         .prepare_vendor_execution(
@@ -1078,21 +1125,23 @@ async fn register_allowance_fetch(
                                     }
                                     _ => anyhow::bail!("vendor returned a non-allowance result"),
                                 };
-                                let mapped = map_allowance_response(&current, response)
-                                    .unwrap_or_else(|error| {
-                                        tracing::warn!(
-                                            provider_id = %provider_id,
-                                            error = %error,
-                                            "vendor allowance result was invalid"
-                                        );
-                                        stale_or_error_snapshot(
-                                            &current,
-                                            previous.as_ref().map(|entry| &entry.snapshot),
-                                            safe_error(
-                                                ProviderAllowanceErrorCategory::InvalidResponse,
-                                            ),
-                                        )
-                                    });
+                                let mapped = map_allowance_response(
+                                    &current,
+                                    previous.as_ref().map(|entry| &entry.snapshot),
+                                    response,
+                                )
+                                .unwrap_or_else(|error| {
+                                    tracing::warn!(
+                                        provider_id = %provider_id,
+                                        error = %error,
+                                        "vendor allowance result was invalid"
+                                    );
+                                    stale_or_error_snapshot(
+                                        &current,
+                                        previous.as_ref().map(|entry| &entry.snapshot),
+                                        safe_error(ProviderAllowanceErrorCategory::InvalidResponse),
+                                    )
+                                });
                                 (
                                     mapped,
                                     Some(execution.publication),
@@ -1108,11 +1157,30 @@ async fn register_allowance_fetch(
                                 {
                                     return Err(error);
                                 }
+                                let category = error_category(&error);
+                                let account_hold_signal = error
+                                    .downcast_ref::<stravia_vendor_runtime::RuntimeError>()
+                                    .and_then(
+                                        stravia_vendor_runtime::RuntimeError::account_hold_signal,
+                                    );
+                                let upstream_status = error
+                                    .downcast_ref::<stravia_vendor_runtime::RuntimeError>()
+                                    .and_then(|runtime_error| runtime_error.upstream_status());
+                                tracing::warn!(
+                                    provider_id = %provider_id,
+                                    category = ?category,
+                                    upstream_status = ?upstream_status,
+                                    "provider allowance fetch failed"
+                                );
+                                let allowance_error = account_hold_signal
+                                    .as_ref()
+                                    .map(account_hold_allowance_error)
+                                    .unwrap_or_else(|| safe_error(category));
                                 (
                                     stale_or_error_snapshot(
                                         &current,
                                         previous.as_ref().map(|entry| &entry.snapshot),
-                                        safe_error(error_category(&error)),
+                                        allowance_error,
                                     ),
                                     None,
                                     None,
@@ -1186,6 +1254,14 @@ async fn register_allowance_fetch(
                         return Ok(None);
                     }
                     if snapshot.status == ProviderAllowanceStatus::Fresh {
+                        if let Err(error) = admin.gw.clear_provider_account_hold(&provider_id).await
+                        {
+                            tracing::warn!(
+                                provider_id = %provider_id,
+                                error = ?error,
+                                "failed to clear provider account hold after fresh allowance fetch"
+                            );
+                        }
                         if let Some(version) = evidence_version {
                             // Close admission before submit reads persisted keys.
                             // A later save must receive its own evidence, while
@@ -1226,6 +1302,39 @@ async fn register_allowance_fetch(
                                 "provider allowance forecast load failed"
                             );
                         }
+                    } else if let Some(verification) = snapshot
+                        .error
+                        .as_ref()
+                        .filter(|error| {
+                            error.category == ProviderAllowanceErrorCategory::VerificationRequired
+                        })
+                        .and_then(|error| error.verification.as_ref())
+                        && let Some(version) = evidence_version
+                    {
+                        let reason = match verification.kind {
+                            ProviderAllowanceVerificationKind::Verify => {
+                                stravia_vendor_sdk::AccountHoldReason::VerificationRequired
+                            }
+                            ProviderAllowanceVerificationKind::Appeal => {
+                                stravia_vendor_sdk::AccountHoldReason::AppealRequired
+                            }
+                        };
+                        admin
+                            .gw
+                            .record_provider_account_hold(
+                                &provider_id,
+                                crate::db::models::ProviderAccountHoldEvidence {
+                                    provider_revision: version.provider_revision,
+                                    oauth_connection_id: oauth_connection_id.clone(),
+                                    started_at_micros: fetch_started_at,
+                                    reason,
+                                    source_operation: "allowance".into(),
+                                    account_label: snapshot.account_label.clone(),
+                                    action_url: verification.url.clone(),
+                                    learn_more_url: verification.learn_more_url.clone(),
+                                },
+                            )
+                            .await;
                     }
 
                     snapshot = state.cache_snapshot(&publication_identity, snapshot).await;
@@ -1284,11 +1393,83 @@ async fn invalid_credential_snapshot(
             message:
                 "Credential invalid; allowance fetching is paused until the credential is updated."
                     .into(),
+            verification: None,
         },
     );
     snapshot = state.cache_snapshot(identity, snapshot).await;
     if let Err(error) = super::suspension::decorate(admin, &mut snapshot).await {
         tracing::warn!(provider_id = %provider.id, error = ?error, "provider allowance suspension decoration failed");
+    }
+    snapshot
+}
+
+fn account_hold_allowance_error(
+    signal: &stravia_vendor_sdk::AccountHoldSignal,
+) -> ProviderAllowanceError {
+    match signal.reason {
+        stravia_vendor_sdk::AccountHoldReason::VerificationRequired => ProviderAllowanceError {
+            category: ProviderAllowanceErrorCategory::VerificationRequired,
+            message: verification_error_message(ProviderAllowanceVerificationKind::Verify).into(),
+            verification: Some(ProviderAllowanceVerification {
+                kind: ProviderAllowanceVerificationKind::Verify,
+                url: signal
+                    .action_url
+                    .as_deref()
+                    .and_then(|url| validate_verification_url(url).ok()),
+                learn_more_url: signal
+                    .learn_more_url
+                    .as_deref()
+                    .and_then(|url| validate_verification_url(url).ok()),
+            }),
+        },
+        stravia_vendor_sdk::AccountHoldReason::AppealRequired => ProviderAllowanceError {
+            category: ProviderAllowanceErrorCategory::VerificationRequired,
+            message: verification_error_message(ProviderAllowanceVerificationKind::Appeal).into(),
+            verification: Some(ProviderAllowanceVerification {
+                kind: ProviderAllowanceVerificationKind::Appeal,
+                url: signal
+                    .action_url
+                    .as_deref()
+                    .and_then(|url| validate_verification_url(url).ok()),
+                learn_more_url: signal
+                    .learn_more_url
+                    .as_deref()
+                    .and_then(|url| validate_verification_url(url).ok()),
+            }),
+        },
+        stravia_vendor_sdk::AccountHoldReason::AccountSuspended => ProviderAllowanceError {
+            category: ProviderAllowanceErrorCategory::UpstreamUnavailable,
+            message:
+                "Account is suspended; routing and allowance polling are paused until resolved or manually reset."
+                    .into(),
+            verification: None,
+        },
+    }
+}
+
+async fn account_held_snapshot(
+    admin: &AdminService,
+    provider: &Provider,
+    identity: &str,
+    hold: crate::db::models::ProviderAccountHold,
+) -> ProviderAllowanceSnapshot {
+    let state = &admin.gw.provider_allowance_state;
+    let previous = state.cached(identity).await;
+    let signal = stravia_vendor_sdk::AccountHoldSignal::with_urls(
+        hold.reason,
+        hold.action_url.clone(),
+        hold.learn_more_url.clone(),
+    );
+    let mut snapshot = stale_or_error_snapshot(
+        provider,
+        previous.as_ref().map(|entry| &entry.snapshot),
+        account_hold_allowance_error(&signal),
+    );
+    if snapshot.account_label.is_none() {
+        snapshot.account_label = hold.account_label.clone();
+    }
+    if let Err(error) = super::suspension::decorate(admin, &mut snapshot).await {
+        tracing::warn!(provider_id = %provider.id, error = ?error, "provider allowance hold decoration failed");
     }
     snapshot
 }
@@ -1403,10 +1584,83 @@ async fn successful_execution_identity(
     )))
 }
 
+const MAX_VERIFICATION_URL_LEN: usize = 4096;
+
+fn validate_verification_url(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty() && trimmed.len() <= MAX_VERIFICATION_URL_LEN,
+        "vendor verification URL length is invalid"
+    );
+    let url = url::Url::parse(trimmed)
+        .map_err(|_| anyhow::anyhow!("vendor verification URL is invalid"))?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none(),
+        "vendor verification URL must be an absolute HTTP(S) URL without credentials"
+    );
+    Ok(url.into())
+}
+
+fn verification_error_message(kind: ProviderAllowanceVerificationKind) -> &'static str {
+    match kind {
+        ProviderAllowanceVerificationKind::Verify => {
+            "Account verification is required before allowances can be fetched."
+        }
+        ProviderAllowanceVerificationKind::Appeal => {
+            "Account review or appeal is required before allowances can be fetched."
+        }
+    }
+}
+
 fn map_allowance_response(
     provider: &Provider,
+    previous: Option<&ProviderAllowanceSnapshot>,
     response: stravia_vendor_sdk::AllowanceResponse,
 ) -> anyhow::Result<ProviderAllowanceSnapshot> {
+    if let Some(verification) = response.verification {
+        anyhow::ensure!(
+            response.allowances.is_empty() && response.models.is_empty(),
+            "verification allowance response cannot include allowance items"
+        );
+        let kind = match verification.kind {
+            stravia_vendor_sdk::AllowanceVerificationKind::Verify => {
+                ProviderAllowanceVerificationKind::Verify
+            }
+            stravia_vendor_sdk::AllowanceVerificationKind::Appeal => {
+                ProviderAllowanceVerificationKind::Appeal
+            }
+        };
+        let url = verification
+            .url
+            .as_deref()
+            .map(validate_verification_url)
+            .transpose()?;
+        let learn_more_url = verification
+            .learn_more_url
+            .as_deref()
+            .map(validate_verification_url)
+            .transpose()?;
+        let error = ProviderAllowanceError {
+            category: ProviderAllowanceErrorCategory::VerificationRequired,
+            message: verification_error_message(kind).into(),
+            verification: Some(ProviderAllowanceVerification {
+                kind,
+                url,
+                learn_more_url,
+            }),
+        };
+        let mut snapshot = stale_or_error_snapshot(provider, previous, error);
+        if snapshot.account_label.is_none() {
+            snapshot.account_label = trimmed_label(response.account_label);
+        }
+        if snapshot.plan_label.is_none() {
+            snapshot.plan_label = trimmed_label(response.plan_label);
+        }
+        return Ok(snapshot);
+    }
     let allowances = response
         .allowances
         .into_iter()
@@ -1470,6 +1724,7 @@ fn map_allowance_response(
         guard_supported: true,
         missing_guarded_keys: Vec::new(),
         suspension: None,
+        account_hold: None,
         provider_id: provider.id.clone(),
         provider_name: provider.name.clone(),
         catalog_provider_id: provider_type_id(provider),
@@ -1891,6 +2146,9 @@ fn safe_error(category: ProviderAllowanceErrorCategory) -> ProviderAllowanceErro
         ProviderAllowanceErrorCategory::Authentication => {
             "Authentication failed. Reconnect this provider or update its credential."
         }
+        ProviderAllowanceErrorCategory::VerificationRequired => {
+            "Account verification is required before allowances can be fetched."
+        }
         ProviderAllowanceErrorCategory::RateLimited => {
             "The allowance service is rate limited. Try again later."
         }
@@ -1907,6 +2165,7 @@ fn safe_error(category: ProviderAllowanceErrorCategory) -> ProviderAllowanceErro
     ProviderAllowanceError {
         category,
         message: message.into(),
+        verification: None,
     }
 }
 
@@ -1915,6 +2174,7 @@ fn error_snapshot(provider: &Provider, error: ProviderAllowanceError) -> Provide
         guard_supported: true,
         missing_guarded_keys: Vec::new(),
         suspension: None,
+        account_hold: None,
         provider_id: provider.id.clone(),
         provider_name: provider.name.clone(),
         catalog_provider_id: provider_type_id(provider),
@@ -1943,6 +2203,7 @@ fn stale_or_error_snapshot(
         guard_supported: true,
         missing_guarded_keys: Vec::new(),
         suspension: None,
+        account_hold: None,
         provider_id: provider.id.clone(),
         provider_name: provider.name.clone(),
         catalog_provider_id: provider_type_id(provider),
@@ -2018,6 +2279,7 @@ mod tests {
             guard_supported: true,
             missing_guarded_keys: Vec::new(),
             suspension: None,
+            account_hold: None,
         }
     }
 
@@ -2213,6 +2475,7 @@ mod tests {
             guard_supported: true,
             missing_guarded_keys: Vec::new(),
             suspension: None,
+            account_hold: None,
             provider_id: "provider".into(),
             provider_name: "Provider".into(),
             catalog_provider_id: "vendor".into(),
@@ -2368,5 +2631,132 @@ mod tests {
             map_billing(sdk_billing(AllowanceBillingKind::Usage, None, None)).expect("billing");
         assert_eq!(billing.kind, ProviderAllowanceBillingKind::Usage);
         assert!(billing.period.is_none() && billing.price.is_none());
+    }
+
+    #[test]
+    fn verification_allowance_response_maps_to_error_or_stale_with_validated_urls() {
+        use stravia_vendor_sdk::{
+            AllowanceResponse, AllowanceVerification, AllowanceVerificationKind,
+        };
+        let provider = provider_with(None, Some("antigravity"));
+        let response = AllowanceResponse {
+            resets: None,
+            reset_result: None,
+            allowances: Vec::new(),
+            models: Vec::new(),
+            plan_label: Some("  Google AI Pro ".into()),
+            account_label: Some(" user@example.test ".into()),
+            billing: None,
+            verification: Some(AllowanceVerification {
+                kind: AllowanceVerificationKind::Verify,
+                url: Some(" https://accounts.google.com/v3/signin/continue?plt=abc ".into()),
+                learn_more_url: Some("https://support.google.com/accounts?p=al_alert".into()),
+            }),
+        };
+
+        let snapshot = map_allowance_response(&provider, None, response.clone()).expect("mapped");
+        assert_eq!(snapshot.status, ProviderAllowanceStatus::Error);
+        assert_eq!(snapshot.account_label.as_deref(), Some("user@example.test"));
+        assert_eq!(snapshot.plan_label.as_deref(), Some("Google AI Pro"));
+        let error = snapshot.error.as_ref().expect("verification error");
+        assert_eq!(
+            error.category,
+            ProviderAllowanceErrorCategory::VerificationRequired
+        );
+        assert_eq!(
+            error.verification,
+            Some(ProviderAllowanceVerification {
+                kind: ProviderAllowanceVerificationKind::Verify,
+                url: Some("https://accounts.google.com/v3/signin/continue?plt=abc".into()),
+                learn_more_url: Some("https://support.google.com/accounts?p=al_alert".into()),
+            })
+        );
+
+        // When a previous fresh snapshot exists, keep stale allowances alongside the verification error.
+        let previous = cached_snapshot(ProviderAllowanceStatus::Fresh);
+        let stale = map_allowance_response(&provider, Some(&previous), response).expect("stale");
+        assert_eq!(stale.status, ProviderAllowanceStatus::Stale);
+        assert_eq!(stale.allowances, previous.allowances);
+        assert_eq!(stale.account_label.as_deref(), Some("user@example.test"));
+        assert_eq!(
+            stale.error.as_ref().map(|e| e.category),
+            Some(ProviderAllowanceErrorCategory::VerificationRequired)
+        );
+    }
+
+    #[test]
+    fn verification_allowance_response_allows_missing_url_and_rejects_unsafe_urls() {
+        use stravia_vendor_sdk::{
+            AllowanceResponse, AllowanceVerification, AllowanceVerificationKind,
+        };
+        let provider = provider_with(None, Some("antigravity"));
+
+        let missing_url = AllowanceResponse {
+            resets: None,
+            reset_result: None,
+            allowances: Vec::new(),
+            models: Vec::new(),
+            plan_label: None,
+            account_label: None,
+            billing: None,
+            verification: Some(AllowanceVerification {
+                kind: AllowanceVerificationKind::Appeal,
+                url: None,
+                learn_more_url: None,
+            }),
+        };
+        let mapped = map_allowance_response(&provider, None, missing_url).expect("appeal");
+        assert_eq!(
+            mapped
+                .error
+                .as_ref()
+                .and_then(|e| e.verification.as_ref())
+                .map(|v| (v.kind, v.url.as_deref())),
+            Some((ProviderAllowanceVerificationKind::Appeal, None))
+        );
+
+        for bad_url in [
+            "javascript:alert(1)",
+            "ftp://accounts.google.com/verify",
+            "https://user:pass@accounts.google.com/verify",
+            "   ",
+            "/relative/path",
+        ] {
+            let bad = AllowanceResponse {
+                resets: None,
+                reset_result: None,
+                allowances: Vec::new(),
+                models: Vec::new(),
+                plan_label: None,
+                account_label: None,
+                billing: None,
+                verification: Some(AllowanceVerification {
+                    kind: AllowanceVerificationKind::Verify,
+                    url: Some(bad_url.into()),
+                    learn_more_url: None,
+                }),
+            };
+            assert!(
+                map_allowance_response(&provider, None, bad).is_err(),
+                "expected rejection for {bad_url}"
+            );
+        }
+
+        // Reject verification responses that also try to smuggle allowance items.
+        let mixed = AllowanceResponse {
+            resets: None,
+            reset_result: None,
+            allowances: vec![sdk_item("USD")],
+            models: Vec::new(),
+            plan_label: None,
+            account_label: None,
+            billing: None,
+            verification: Some(AllowanceVerification {
+                kind: AllowanceVerificationKind::Verify,
+                url: Some("https://accounts.google.com/verify".into()),
+                learn_more_url: None,
+            }),
+        };
+        assert!(map_allowance_response(&provider, None, mixed).is_err());
     }
 }

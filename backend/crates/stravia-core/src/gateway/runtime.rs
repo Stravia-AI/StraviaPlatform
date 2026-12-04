@@ -32,6 +32,22 @@ const FIRST_ALLOWANCE_SAMPLE_DELAY: Duration = Duration::from_secs(2);
 const BACKGROUND_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const BACKGROUND_MARKETPLACE_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
+fn validate_account_hold_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    Some(parsed.into())
+}
+
 struct SuspendedAllowanceProviders {
     ids: std::collections::HashSet<String>,
     refreshable: Vec<(String, Option<i64>)>,
@@ -40,13 +56,15 @@ struct SuspendedAllowanceProviders {
 async fn suspended_allowance_providers(
     gw: &Gateway,
 ) -> anyhow::Result<SuspendedAllowanceProviders> {
-    let ids = gw
-        .storage
-        .providers()
-        .allowance_suspended_provider_ids()
-        .await?;
+    let (ids, account_held) = tokio::try_join!(
+        gw.storage.providers().allowance_suspended_provider_ids(),
+        gw.storage.providers().account_held_provider_ids(),
+    )?;
     let mut refreshable = Vec::with_capacity(ids.len());
     for id in &ids {
+        if account_held.contains(id) {
+            continue;
+        }
         let Some(provider) = gw.storage.providers().get(id).await? else {
             continue;
         };
@@ -1225,6 +1243,70 @@ impl Gateway {
         {
             tracing::warn!(provider_id, %error, "failed to clear provider credential invalidation");
         }
+    }
+
+    /// ADR-0111 收口：将一条确定性的上游账号受限/需验证证据按代际条件写落库，
+    /// 宿主侧再次校验 URL 安全性；写失败只记 warn，不改变原请求结果。
+    pub(crate) async fn record_provider_account_hold(
+        &self,
+        provider_id: &str,
+        mut evidence: crate::db::models::ProviderAccountHoldEvidence,
+    ) -> bool {
+        evidence.action_url = evidence
+            .action_url
+            .as_deref()
+            .and_then(validate_account_hold_url);
+        evidence.learn_more_url = evidence
+            .learn_more_url
+            .as_deref()
+            .and_then(validate_account_hold_url);
+        evidence.account_label = evidence
+            .account_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        match self
+            .storage
+            .providers()
+            .record_account_hold(provider_id, &evidence)
+            .await
+        {
+            Ok(true) => {
+                tracing::warn!(
+                    provider_id,
+                    reason = evidence.reason.as_str(),
+                    source_operation = %evidence.source_operation,
+                    has_action_url = evidence.action_url.is_some(),
+                    "provider placed on account hold pending manual intervention"
+                );
+                self.provider_allowance_state.notify_changed();
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                tracing::warn!(provider_id, %error, "failed to record provider account hold");
+                false
+            }
+        }
+    }
+
+    /// ADR-0111 收口：清除账号挂起并推进 `cleared_at_micros` 水位。
+    pub(crate) async fn clear_provider_account_hold(
+        &self,
+        provider_id: &str,
+    ) -> anyhow::Result<bool> {
+        let cleared_at_micros = chrono::Utc::now().timestamp_micros();
+        let was_held = self
+            .storage
+            .providers()
+            .clear_account_hold(provider_id, cleared_at_micros)
+            .await?;
+        if was_held {
+            tracing::info!(provider_id, "provider account hold cleared");
+        }
+        self.provider_allowance_state.notify_changed();
+        Ok(was_held)
     }
 
     pub fn web_access(&self) -> web_access::WebAccessService {

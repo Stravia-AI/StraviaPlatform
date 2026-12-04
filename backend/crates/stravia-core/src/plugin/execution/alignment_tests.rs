@@ -1097,6 +1097,7 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
                         .as_ref()
                         .map(|oauth| oauth.status_version),
                 },
+                started_at_micros: chrono::Utc::now().timestamp_micros(),
             };
             Ok::<_, anyhow::Error>((prepared, context, receiver, admitted_turn))
         }

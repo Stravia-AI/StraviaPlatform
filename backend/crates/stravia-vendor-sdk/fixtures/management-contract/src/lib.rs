@@ -499,6 +499,7 @@ fn allowance(
                 currency: "usd".into(),
             }),
         }),
+        verification: None,
     })
 }
 

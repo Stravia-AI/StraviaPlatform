@@ -403,6 +403,12 @@ pub(crate) fn parse_config(payload: &Value) -> ParsedConfig {
             else {
                 continue;
             };
+            if exp
+                .as_object()
+                .is_some_and(|obj| is_orchestrator_experience(name, obj))
+            {
+                continue;
+            }
             parsed.experience_map.insert(name.into(), name.into());
             if let Some(model_id) = exp
                 .pointer("/model/modelId")
@@ -670,6 +676,32 @@ pub(crate) fn infer(
     unreachable!("bounded AICode inference loop always returns within two attempts")
 }
 
+fn is_orchestrator_experience(name: &str, exp: &serde_json::Map<String, Value>) -> bool {
+    if selector::is_orchestrator_id(name) {
+        return true;
+    }
+    if let Some(model) = exp.get("model").and_then(Value::as_object) {
+        if model
+            .get("modelId")
+            .and_then(Value::as_str)
+            .is_some_and(selector::is_orchestrator_id)
+        {
+            return true;
+        }
+        if model
+            .get("displayName")
+            .and_then(Value::as_str)
+            .is_some_and(selector::is_orchestrator_display_name)
+        {
+            return true;
+        }
+    }
+    exp.get("surfaceConfig")
+        .and_then(|surface| surface.get("modelExperiments"))
+        .and_then(|exps| exps.get(selector::PLAN_EXECUTE_CONFIG_EXPERIMENT))
+        .is_some_and(selector::is_plan_execute_experiment)
+}
+
 /// Maps `GET /v1alpha:fetchConfig` (`availableExperiences` + `agySurfaceConfig`) into
 /// Stravia's `DiscoverResponse` for `api_backend = "aicode"`.
 pub(crate) fn discover_from_config(payload: &Value) -> Option<DiscoverResponse> {
@@ -719,6 +751,9 @@ pub(crate) fn discover_from_config(payload: &Value) -> Option<DiscoverResponse> 
         let Some(exp) = by_name.get(name) else {
             continue;
         };
+        if is_orchestrator_experience(name, exp) {
+            continue;
+        }
         let metadata = experience_metadata(exp);
         let slug = selector::user_facing_slug(name);
         let (family, effort) = selector::family_and_effort(slug);
@@ -794,6 +829,9 @@ pub(crate) fn discover_from_config(payload: &Value) -> Option<DiscoverResponse> 
         let Some(exp) = by_name.get(name) else {
             continue;
         };
+        if is_orchestrator_experience(name, exp) {
+            continue;
+        }
         if let Some(model) = models.iter_mut().find(|m| m.id == name) {
             if !model.capabilities.iter().any(|c| c == "media_image") {
                 model.capabilities.push("media_image".into());
@@ -825,6 +863,9 @@ pub(crate) fn discover_from_config(payload: &Value) -> Option<DiscoverResponse> 
         let Some(exp) = by_name.get(name) else {
             continue;
         };
+        if is_orchestrator_experience(name, exp) {
+            continue;
+        }
         let search_meta = json!({"model_id": name});
         if let Some(model) = models.iter_mut().find(|m| m.id == name) {
             if !model.capabilities.iter().any(|c| c == "search") {
@@ -1131,5 +1172,107 @@ mod tests {
             Some("g1-ultra-tier")
         );
         assert!(!is_insufficient_scope(403, tier_body));
+    }
+
+    #[test]
+    fn filters_orchestrator_experiences_from_aicode_config() {
+        let cfg = json!({
+            "availableExperiences": [
+                {
+                    "name": "gemini-pro-orchestrator",
+                    "model": {
+                        "modelId": "gemini-4-carbon",
+                        "displayName": "Orchestrator"
+                    }
+                },
+                {
+                    "name": "gemini-pro-orchestrator-neon",
+                    "model": {
+                        "modelId": "gemini-pro-orchestrator-neon",
+                        "displayName": "Orchestrator (Neon)"
+                    }
+                },
+                {
+                    "name": "gemini-pro-coordinator",
+                    "model": {
+                        "modelId": "gemini-pro-coordinator",
+                        "displayName": "Coordinator"
+                    }
+                },
+                {
+                    "name": "gemini-flash-worker-agy",
+                    "model": {
+                        "modelId": "gemini-4-hydrogen",
+                        "displayName": "Gemini 4 Hydrogen (Orchestrator)"
+                    }
+                },
+                {
+                    "name": "exp-plan-exec",
+                    "model": {
+                        "modelId": "gemini-4-experimental",
+                        "displayName": "Gemini Experimental"
+                    },
+                    "surfaceConfig": {
+                        "modelExperiments": {
+                            "plan-execute-config": {
+                                "stringValue": "{\"executionModel\": \"MODEL_PLACEHOLDER_M669\"}"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "gemini-4-carbon-high",
+                    "model": {
+                        "modelId": "gemini-4-carbon",
+                        "displayName": "Gemini 4 Carbon (High)"
+                    }
+                },
+                {
+                    "name": "gemini-3.8-flash-medium",
+                    "model": {
+                        "modelId": "gemini-3.8-flash",
+                        "displayName": "Gemini 3.8 Flash (Medium)"
+                    }
+                }
+            ],
+            "agySurfaceConfig": {
+                "agentExperiences": {
+                    "experienceNames": [
+                        "gemini-pro-orchestrator",
+                        "gemini-pro-orchestrator-neon",
+                        "gemini-flash-worker-agy",
+                        "exp-plan-exec",
+                        "gemini-4-carbon-high",
+                        "gemini-3.8-flash-medium"
+                    ],
+                    "defaultExperienceName": "gemini-pro-orchestrator"
+                },
+                "imageGenerationExperiences": {
+                    "experienceNames": ["gemini-pro-orchestrator"]
+                },
+                "webSearchExperiences": {
+                    "experienceNames": ["gemini-pro-coordinator"]
+                }
+            }
+        });
+
+        let parsed = parse_config(&cfg);
+        assert!(
+            !parsed
+                .experience_map
+                .contains_key("gemini-pro-orchestrator")
+        );
+        assert!(!parsed.experience_map.contains_key("exp-plan-exec"));
+        assert_eq!(
+            parsed
+                .experience_map
+                .get("gemini-4-carbon")
+                .map(String::as_str),
+            Some("gemini-4-carbon-high")
+        );
+
+        let discovered = discover_from_config(&cfg).unwrap();
+        let ids: Vec<&str> = discovered.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["gemini-3.8-flash", "gemini-4-carbon"]);
     }
 }

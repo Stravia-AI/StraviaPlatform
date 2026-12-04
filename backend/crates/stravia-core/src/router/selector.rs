@@ -94,6 +94,8 @@ pub struct RouteSchedulingSnapshot {
     /// 在资格装配时被排除，与 `is_enabled` 同一层，不进入熔断状态机。
     pub(super) credential_invalid_providers: HashSet<String>,
     pub(super) allowance_suspended_providers: HashSet<String>,
+    /// ADR-0111：账号受限或需人工验证而挂起的 Provider id 集合。
+    pub(super) account_held_providers: HashSet<String>,
 }
 
 /// Evidence `router::selection` assembles for one selection. Fields stay
@@ -652,13 +654,16 @@ impl RouteAttemptPolicy {
             if !target.enabled {
                 continue;
             }
-            // ADR-0073：凭据失效的 Provider 不参与调度——失效是持久凭据
-            // 属性，不是冷却；只有新凭据证据能恢复资格。
+            // ADR-0073 / ADR-0078 / ADR-0111：凭据失效、额度守护暂停或账号挂起
+            // 的 Provider 不参与调度——均为持久化资格状态，不进入瞬态冷却探活。
             if snapshot
                 .credential_invalid_providers
                 .contains(target.provider_id().as_str())
                 || snapshot
                     .allowance_suspended_providers
+                    .contains(target.provider_id().as_str())
+                || snapshot
+                    .account_held_providers
                     .contains(target.provider_id().as_str())
             {
                 continue;

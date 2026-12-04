@@ -48,18 +48,18 @@ pub use descriptor::{
 };
 pub use envelope::{CANONICAL_FORMAT_VERSION, CanonicalEnvelope, decode_payload, encode_payload};
 pub use guest::{
-    AllowanceAmount, AllowanceBilling, AllowanceBillingKind, AllowanceBillingPeriod,
-    AllowanceBillingPrice, AllowanceItem, AllowanceRequest, AllowanceResetGrant,
-    AllowanceResetOutcome, AllowanceResetRequest, AllowanceResetResult,
-    AllowanceResetUnavailableReason, AllowanceResets, AllowanceResponse, AuthRequest, AuthResponse,
-    AuthStep, CatalogSyncOutcome, CatalogSyncRequest, ConfigValidationRequest,
-    ConfigValidationResponse, ConnectionCheckRequest, ConnectionCheckResponse,
-    ConnectionCheckVerification, DiscoverRequest, DiscoverResponse, DiscoveredModel, ErrorKind,
-    MediaArtifact, MediaImageAspectRatio, MediaImageRequest, MediaImageResolution,
-    MediaImageResponse, MediaReference, ModelAllowance, ModelErrorKind, ModelMetadata, Operation,
-    OperationInput, OperationOutput, PluginError, ProviderSnapshot, SearchRequest, SearchResponse,
-    SearchSource, TRANSPORT_PREFERENCE_METADATA_KEY, TransportFailure, TransportPreference,
-    UpstreamFailure, ValidationIssue, VendorGuest,
+    AccountHoldReason, AccountHoldSignal, AllowanceAmount, AllowanceBilling, AllowanceBillingKind,
+    AllowanceBillingPeriod, AllowanceBillingPrice, AllowanceItem, AllowanceRequest,
+    AllowanceResetGrant, AllowanceResetOutcome, AllowanceResetRequest, AllowanceResetResult,
+    AllowanceResetUnavailableReason, AllowanceResets, AllowanceResponse, AllowanceVerification,
+    AllowanceVerificationKind, AuthRequest, AuthResponse, AuthStep, CatalogSyncOutcome,
+    CatalogSyncRequest, ConfigValidationRequest, ConfigValidationResponse, ConnectionCheckRequest,
+    ConnectionCheckResponse, ConnectionCheckVerification, DiscoverRequest, DiscoverResponse,
+    DiscoveredModel, ErrorKind, MediaArtifact, MediaImageAspectRatio, MediaImageRequest,
+    MediaImageResolution, MediaImageResponse, MediaReference, ModelAllowance, ModelErrorKind,
+    ModelMetadata, Operation, OperationInput, OperationOutput, PluginError, ProviderSnapshot,
+    SearchRequest, SearchResponse, SearchSource, TRANSPORT_PREFERENCE_METADATA_KEY,
+    TransportFailure, TransportPreference, UpstreamFailure, ValidationIssue, VendorGuest,
 };
 pub use host_api::{GuestHost, read_http_body};
 pub use net::{

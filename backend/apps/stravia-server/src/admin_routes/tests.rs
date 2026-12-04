@@ -681,6 +681,106 @@ async fn provider_allowance_reset_requires_admin_and_complete_request() -> anyho
     Ok(())
 }
 
+#[tokio::test]
+async fn provider_account_hold_routes_expose_hold_and_support_manual_reset() -> anyhow::Result<()> {
+    let data_dir = tempfile::tempdir()?;
+    let gateway = memory_gateway(data_dir.path()).await?;
+    let provider = gateway
+        .storage
+        .providers()
+        .create(stravia_core::db::models::CreateProviderRecord {
+            name: "held-provider".into(),
+            vendor: Some("antigravity".into()),
+            protocol: "google-gemini".into(),
+            base_url: "https://cloudcode-pa.googleapis.com".into(),
+            preset_key: Some("antigravity".into()),
+            channel: Some("default".into()),
+            models_source: None,
+            static_models: None,
+            api_key: "sk-test".into(),
+            adapter_credentials: "{}".into(),
+            vendor_options: "{}".into(),
+            auth_mode: "apikey".into(),
+            proxy_mode: "none".into(),
+        })
+        .await?;
+    let recorded = gateway
+        .storage
+        .providers()
+        .record_account_hold(
+            &provider.id,
+            &stravia_core::db::models::ProviderAccountHoldEvidence {
+                provider_revision: provider.revision,
+                oauth_connection_id: None,
+                started_at_micros: chrono::Utc::now().timestamp_micros(),
+                reason: stravia_core::db::models::AccountHoldReason::VerificationRequired,
+                source_operation: "infer".into(),
+                account_label: Some("user@example.com".into()),
+                action_url: Some("https://accounts.google.com/signin/continue?plt=abc".into()),
+                learn_more_url: Some("https://support.google.com/accounts/answer/40039".into()),
+            },
+        )
+        .await?;
+    assert!(recorded);
+
+    let app = create_unprotected_router(gateway);
+
+    // GET /api/v1/providers exposes account_hold
+    let list_resp = app
+        .clone()
+        .oneshot(Request::get("/api/v1/providers").body(Body::empty())?)
+        .await?;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(list_resp.into_body(), usize::MAX).await?)?;
+    assert_eq!(
+        list_json["data"][0]["account_hold"]["reason"],
+        "verification_required"
+    );
+    assert_eq!(
+        list_json["data"][0]["account_hold"]["action_url"],
+        "https://accounts.google.com/signin/continue?plt=abc"
+    );
+
+    // POST /api/v1/providers/{id}/account-hold/resume with force=true clears hold
+    let resume_resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/providers/{}/account-hold/resume",
+                provider.id
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"force":true}"#))?,
+        )
+        .await?;
+    assert_eq!(resume_resp.status(), StatusCode::OK);
+    let resume_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resume_resp.into_body(), usize::MAX).await?)?;
+    assert_eq!(resume_json["data"]["status"], "resumed");
+    assert_eq!(resume_json["data"]["forced"], true);
+
+    // Subsequent GET /api/v1/providers shows account_hold = null
+    let after_resp = app
+        .clone()
+        .oneshot(Request::get("/api/v1/providers").body(Body::empty())?)
+        .await?;
+    let after_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(after_resp.into_body(), usize::MAX).await?)?;
+    assert!(after_json["data"][0]["account_hold"].is_null());
+
+    // Unknown provider returns 404
+    let missing_resp = app
+        .oneshot(
+            Request::post("/api/v1/providers/missing-id/account-hold/resume")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"force":true}"#))?,
+        )
+        .await?;
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    Ok(())
+}
+
 async fn automatic_callback_failure_body(locale: &str) -> anyhow::Result<String> {
     let data_dir = tempfile::tempdir()?;
     let gateway = memory_gateway(data_dir.path()).await?;

@@ -32,6 +32,13 @@ pub(super) fn execute(
     )?;
     let status = response.status()?;
     if !(200..300).contains(&status) {
+        let error_body =
+            stravia_vendor_sdk::read_http_body(&response, MAX_RESPONSE_BYTES).unwrap_or_default();
+        if let Some(account_hold) =
+            stravia_vendor_common::account_hold::classify_openai_account_hold(status, &error_body)
+        {
+            return Err(account_hold);
+        }
         return Err(PluginError {
             kind: if matches!(status, 401 | 403) {
                 ErrorKind::Auth
@@ -238,6 +245,13 @@ fn consume_reset(
     )?;
     let status = response.status()?;
     if !(200..300).contains(&status) {
+        let error_body =
+            stravia_vendor_sdk::read_http_body(&response, MAX_RESPONSE_BYTES).unwrap_or_default();
+        if let Some(account_hold) =
+            stravia_vendor_common::account_hold::classify_openai_account_hold(status, &error_body)
+        {
+            return Err(account_hold);
+        }
         return Err(PluginError {
             kind: if matches!(status, 401 | 403) {
                 ErrorKind::Auth
@@ -260,6 +274,7 @@ fn consume_reset(
             request_id: reset.request_id.clone(),
             outcome: reset_outcome(&body)?,
         }),
+        verification: None,
     })
 }
 
@@ -418,6 +433,7 @@ fn parse(body: &[u8]) -> Option<AllowanceResponse> {
         billing: plan.as_deref().and_then(billing_for_plan),
         resets: None,
         reset_result: None,
+        verification: None,
     })
 }
 

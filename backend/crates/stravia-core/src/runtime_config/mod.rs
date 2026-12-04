@@ -40,6 +40,7 @@ struct Values {
     settings: HashMap<String, Option<String>>,
     invalid_providers: Option<HashSet<String>>,
     suspended_providers: Option<HashSet<String>>,
+    account_held_providers: Option<HashSet<String>>,
     auth_by_token_hash: HashMap<[u8; 32], ApiKeyAccessRecord>,
     auth_by_id: HashMap<String, ApiKeyAccessRecord>,
     bound_models: HashMap<String, Arc<Vec<String>>>,

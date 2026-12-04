@@ -207,6 +207,7 @@ fn parse_credits(body: &[u8]) -> Option<AllowanceResponse> {
         plan_label: None,
         account_label: None,
         billing: None,
+        verification: None,
     })
 }
 

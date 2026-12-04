@@ -12,6 +12,7 @@ import { toast } from 'svelte-sonner'
 import { admin, currencyQueryOptions } from '#lib/admin-client.js'
 import { getModelChanges } from '#lib/model-changes.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { accountHoldReasonLabel } from '#lib/provider-account-hold.js'
 import { providerOAuthStatusLabel } from '#lib/provider-oauth.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { formatLogTime } from '#lib/format.js'
@@ -44,6 +45,7 @@ import ProviderEditor from '#lib/components/provider-editor.svelte'
 import ProviderOAuthAuthorization from '#lib/components/provider-oauth-authorization.svelte'
 import ProviderMark from '#lib/components/provider-mark.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
+import AccountHoldBadge from '#lib/components/account-hold-badge.svelte'
 import AllowanceSuspension from '#lib/components/allowance-suspension.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
@@ -223,6 +225,7 @@ function providerSearchText(provider: Provider): string {
     provider.protocol,
     provider.base_url,
     provider.is_enabled ? m.common_enabled_status() : m.common_disabled_status(),
+    provider.account_hold ? accountHoldReasonLabel(provider.account_hold.reason) : undefined,
   ]
     .filter(Boolean)
     .join(' ')
@@ -600,8 +603,9 @@ async function copyProvider(): Promise<void> {
 {#snippet providerStatusCell(context: DataTableCellContext<ProviderListRow>)}
   {@const provider = context.row.original.provider}
   {@const credentialInvalid = provider.credential_status === 'invalid'}
+  {@const accountHold = provider.account_hold}
   <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
-    {#if credentialInvalid || !provider.is_enabled || !provider.allowance_suspension}
+    {#if credentialInvalid || !provider.is_enabled || (!accountHold && !provider.allowance_suspension)}
       <StatusIndicator
         compact
         label={credentialInvalid && provider.is_enabled
@@ -611,6 +615,7 @@ async function copyProvider(): Promise<void> {
             : m.common_disabled_status()}
         tone={credentialInvalid && provider.is_enabled ? 'error' : provider.is_enabled ? 'healthy' : 'neutral'} />
     {/if}
+    {#if accountHold}<AccountHoldBadge hold={accountHold} />{/if}
     {#if provider.allowance_suspension}<AllowanceSuspension suspension={provider.allowance_suspension} />{/if}
   </div>
   {#if credentialInvalid && !provider.is_enabled}
@@ -734,7 +739,7 @@ async function copyProvider(): Promise<void> {
                 </div>
               </div>
               <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
-                {#if credentialInvalid || !provider.is_enabled || !provider.allowance_suspension}
+                {#if credentialInvalid || !provider.is_enabled || (!provider.account_hold && !provider.allowance_suspension)}
                   <StatusIndicator
                     compact
                     label={credentialInvalid && provider.is_enabled
@@ -748,6 +753,7 @@ async function copyProvider(): Promise<void> {
                         ? 'healthy'
                         : 'neutral'} />
                 {/if}
+                {#if provider.account_hold}<AccountHoldBadge hold={provider.account_hold} />{/if}
                 {#if provider.allowance_suspension}<AllowanceSuspension
                     suspension={provider.allowance_suspension} />{/if}
               </div>

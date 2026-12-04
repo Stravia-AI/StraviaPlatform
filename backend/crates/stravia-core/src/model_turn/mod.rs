@@ -296,6 +296,13 @@ fn allowance_suspended_error() -> ModelTurnError {
     )
 }
 
+fn account_held_error() -> ModelTurnError {
+    ModelTurnError::new(
+        "account_held",
+        "All Targets for this model are held pending manual account verification or reset.",
+    )
+}
+
 fn mixed_allowance_exclusions_error() -> ModelTurnError {
     ModelTurnError::new("provider_unavailable", "No eligible Target remains")
 }

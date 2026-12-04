@@ -581,6 +581,14 @@ fn infer(
                 upstream_status: Some(status),
             });
         }
+        if let Some(account_hold) =
+            stravia_vendor_common::account_hold::classify_anthropic_account_hold(
+                status,
+                &error_body,
+            )
+        {
+            return Err(account_hold);
+        }
         let mut error = error_value
             .as_ref()
             .and_then(|value| common::classify_anthropic_error(value, false))
@@ -841,6 +849,11 @@ fn discover(
     let headers = response.headers()?;
     let body = read_http_body(&response, MAX_MODELS_BODY)?;
     if !(200..300).contains(&status) {
+        if let Some(account_hold) =
+            stravia_vendor_common::account_hold::classify_anthropic_account_hold(status, &body)
+        {
+            return Err(account_hold);
+        }
         return Err(common::upstream_error(status, &headers, &body));
     }
     let value: Value = serde_json::from_slice(&body)

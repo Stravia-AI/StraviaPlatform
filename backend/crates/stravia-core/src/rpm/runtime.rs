@@ -453,6 +453,21 @@ impl SendEligibility {
         if !provider.is_enabled || provider.credential_status == "invalid" {
             return Err(rejected());
         }
+        if self
+            .storage
+            .providers()
+            .account_held_provider_ids()
+            .await
+            .map_err(|error| {
+                AdmissionError::Rejected(ModelTurnError::new(
+                    "provider_unavailable",
+                    error.to_string(),
+                ))
+            })?
+            .contains(self.target.provider_id().as_str())
+        {
+            return Err(rejected());
+        }
         if provider.vendor.as_deref().map(str::trim) != Some(self.admitted_provider_id.as_str()) {
             return Err(rejected());
         }

@@ -149,7 +149,8 @@ async fn upstream(
                     "account-model", "gemini-pro-agent", "gemini-3.1-pro-low",
                     "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low",
                     "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low",
-                    "claude-sonnet-5-5-high", "claude-sonnet-5-5-medium"
+                    "claude-sonnet-5-5-high", "claude-sonnet-5-5-medium",
+                    "gemini-pro-orchestrator", "gemini-pro-orchestrator-neon", "gemini-pro-coordinator", "gemini-flash-worker-agy", "plan-exec-model"
                 ]}]}],
                 "deprecatedModelIds": {"gemini-3.1-pro-high": {"newModelId": "gemini-pro-agent"}},
                 "imageGenerationModelIds": ["gemini-3.1-flash-image", "account-image"],
@@ -161,6 +162,11 @@ async fn upstream(
                 "search-vertex-string":{"displayName":"Vertex string search","apiProvider":"API_PROVIDER_GOOGLE_VERTEX"},
                 "account-model":{"displayName":"Account model","supportsImages":true,"maxTokens":131072},
                 "hidden-model":{"isInternal":true},
+                "gemini-pro-orchestrator":{"displayName":"Orchestrator","supportsThinking":true,"thinkingLevel":3},
+                "gemini-pro-orchestrator-neon":{"displayName":"Orchestrator (Neon)","supportsThinking":true,"thinkingLevel":3},
+                "gemini-pro-coordinator":{"displayName":"Coordinator","supportsThinking":true,"thinkingLevel":3},
+                "gemini-flash-worker-agy":{"displayName":"Gemini 4 Hydrogen (Orchestrator)","supportsThinking":true,"thinkingLevel":2},
+                "plan-exec-model":{"displayName":"Gemini PlanExec","modelExperiments":{"experiments":{"plan-execute-config":{"stringValue":"{\"executionModel\": \"MODEL_PLACEHOLDER_M669\"}"}}}},
                 "gemini-pro-agent":{"displayName":"Gemini 3.1 Pro (High)","model":"MODEL_PRO_HIGH","supportsThinking":true,"thinkingBudget":-1},
                 "gemini-3.1-pro-high":{"displayName":"Gemini 3.1 Pro (High)","supportsThinking":true},
                 "gemini-3.1-pro-low":{"displayName":"Gemini 3.1 Pro (Low)","model":"MODEL_PRO_LOW","supportsThinking":true,"thinkingBudget":1024},
@@ -2046,6 +2052,18 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
         .unwrap();
     assert_eq!(image.capabilities, ["media_image"]);
     assert_eq!(image.metadata["modalities"]["output"], json!(["image"]));
+    for blocked in [
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-coordinator",
+        "gemini-flash-worker-agy",
+        "plan-exec-model",
+    ] {
+        assert!(
+            catalog.models.iter().all(|model| model.id != blocked),
+            "orchestrator model {blocked} must not appear in discovered catalog"
+        );
+    }
     let OperationOutput::Allowance(quota) = run(
         runtime,
         plugin,
@@ -3442,6 +3460,27 @@ async fn aicode_phase_b_dual_stack_inference_control_plane_tier_retry_and_scope_
                             },
                             "availableExperiences": [
                                 {
+                                    "name": "gemini-pro-orchestrator-neon",
+                                    "model": {
+                                        "modelId": "gemini-pro-orchestrator-neon",
+                                        "displayName": "Orchestrator (Neon)"
+                                    }
+                                },
+                                {
+                                    "name": "plan-exec-experience",
+                                    "model": {
+                                        "modelId": "gemini-4-experimental",
+                                        "displayName": "Gemini Experimental"
+                                    },
+                                    "surfaceConfig": {
+                                        "modelExperiments": {
+                                            "plan-execute-config": {
+                                                "stringValue": "{\"executionModel\": \"MODEL_PLACEHOLDER_M669\"}"
+                                            }
+                                        }
+                                    }
+                                },
+                                {
                                     "name": "gemini-3.8-flash-medium",
                                     "model": {
                                         "modelId": "gemini-3.8-flash",
@@ -3454,7 +3493,11 @@ async fn aicode_phase_b_dual_stack_inference_control_plane_tier_retry_and_scope_
                             ],
                             "agySurfaceConfig": {
                                 "agentExperiences": {
-                                    "experienceNames": ["gemini-3.8-flash-medium"],
+                                    "experienceNames": [
+                                        "gemini-pro-orchestrator-neon",
+                                        "plan-exec-experience",
+                                        "gemini-3.8-flash-medium"
+                                    ],
                                     "defaultExperienceName": "gemini-3.8-flash-medium"
                                 }
                             }
@@ -4026,6 +4069,217 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
     assert_eq!(
         failover_envelope["request"]["generationConfig"]["thinkingConfig"],
         json!({"includeThoughts": false, "thinkingBudget": 0})
+    );
+
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
+async fn allowance_extracts_google_validation_and_appeal_links() {
+    use stravia_vendor_sdk::{AllowanceVerification, AllowanceVerificationKind};
+
+    let mode = Arc::new(Mutex::new("direct_validation"));
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let mode_for_app = Arc::clone(&mode);
+    let requests_for_app = Arc::clone(&requests);
+    let app = Router::new().fallback(move |OriginalUri(uri): OriginalUri| {
+        let mode = Arc::clone(&mode_for_app);
+        let requests = Arc::clone(&requests_for_app);
+        async move {
+            requests.lock().push(uri.path().to_owned());
+            let current_mode = *mode.lock();
+            match (current_mode, uri.path()) {
+                ("direct_validation", "/v1internal:retrieveUserQuotaSummary") => (
+                    StatusCode::FORBIDDEN,
+                    axum::Json(json!({
+                        "error": {
+                            "code": 403,
+                            "status": "PERMISSION_DENIED",
+                            "message": "Verify your account to continue.",
+                            "details": [
+                                {
+                                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                    "reason": "VALIDATION_REQUIRED",
+                                    "domain": "cloudcode-pa.googleapis.com",
+                                    "metadata": {
+                                        "validation_url": "https://accounts.google.com/v3/signin/continue?plt=direct",
+                                        "validation_learn_more_url": "https://support.google.com/accounts?p=al_alert",
+                                        "validation_url_link_text": "Verify your account"
+                                    }
+                                }
+                            ]
+                        }
+                    })),
+                )
+                    .into_response(),
+                ("fallback_lca", "/v1internal:retrieveUserQuotaSummary") => (
+                    StatusCode::FORBIDDEN,
+                    axum::Json(json!({
+                        "error": {
+                            "code": 403,
+                            "status": "PERMISSION_DENIED",
+                            "message": "Verify your account to continue.",
+                            "details": [{
+                                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                "reason": "VALIDATION_REQUIRED"
+                            }]
+                        }
+                    })),
+                )
+                    .into_response(),
+                ("fallback_lca", "/v1internal:loadCodeAssist") => axum::Json(json!({
+                    "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+                    "ineligibleTiers": [{
+                        "reasonCode": "VALIDATION_REQUIRED",
+                        "validationUrl": "https://accounts.google.com/v3/signin/continue?plt=fallback",
+                        "validationLearnMoreUrl": "https://support.google.com/accounts?p=al_alert"
+                    }]
+                }))
+                .into_response(),
+                ("appeal", "/v1internal:retrieveUserQuotaSummary") => (
+                    StatusCode::FORBIDDEN,
+                    axum::Json(json!({
+                        "error": {
+                            "code": 403,
+                            "status": "PERMISSION_DENIED",
+                            "message": "Terms of Service appeal required.",
+                            "details": [{
+                                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                "reason": "VALIDATION_REQUIRED",
+                                "metadata": {
+                                    "appeal_url": "https://accounts.google.com/appeal?case=42",
+                                    "appeal_url_link_text": "Submit Appeal"
+                                }
+                            }]
+                        }
+                    })),
+                )
+                    .into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let services = Arc::new(DualStackServices {
+        root: format!("http://{}", listener.local_addr().unwrap()),
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        state: Mutex::new(None),
+        conversation: Arc::new(FixtureCell(Mutex::new(StateSnapshot {
+            revision: 0,
+            payload: None,
+        }))),
+        provider_state: Mutex::new(BTreeMap::new()),
+        deltas: Mutex::new(Vec::new()),
+        hosts_seen: Mutex::new(Vec::new()),
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (runtime, plugin) = load_plugin().await;
+
+    let mut provider = provider();
+    provider.credentials = BTreeMap::from([
+        ("access_token".into(), json!("test-token")),
+        ("project_id".into(), json!("aicode-consumers")),
+        ("email".into(), json!("csp85123@gmail.com")),
+    ]);
+
+    // 1. Direct validation_url from retrieveUserQuotaSummary does not make a redundant loadCodeAssist call.
+    let OperationOutput::Allowance(direct) = run_dual(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Allowance {
+            provider: provider.clone(),
+            request: AllowanceRequest {
+                model: None,
+                reset: None,
+            },
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected allowance response")
+    };
+    assert!(direct.allowances.is_empty());
+    assert_eq!(direct.account_label.as_deref(), Some("csp85123@gmail.com"));
+    assert_eq!(
+        direct.verification,
+        Some(AllowanceVerification {
+            kind: AllowanceVerificationKind::Verify,
+            url: Some("https://accounts.google.com/v3/signin/continue?plt=direct".into()),
+            learn_more_url: Some("https://support.google.com/accounts?p=al_alert".into()),
+        })
+    );
+    assert_eq!(
+        *requests.lock(),
+        vec!["/v1internal:retrieveUserQuotaSummary"]
+    );
+
+    // 2. When retrieveUserQuotaSummary omits the URL, plugin falls back to loadCodeAssist.
+    requests.lock().clear();
+    *mode.lock() = "fallback_lca";
+    let OperationOutput::Allowance(fallback) = run_dual(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Allowance {
+            provider: provider.clone(),
+            request: AllowanceRequest {
+                model: None,
+                reset: None,
+            },
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected allowance response")
+    };
+    assert_eq!(fallback.plan_label.as_deref(), Some("Google AI Pro"));
+    assert_eq!(
+        fallback.verification,
+        Some(AllowanceVerification {
+            kind: AllowanceVerificationKind::Verify,
+            url: Some("https://accounts.google.com/v3/signin/continue?plt=fallback".into()),
+            learn_more_url: Some("https://support.google.com/accounts?p=al_alert".into()),
+        })
+    );
+    assert_eq!(
+        *requests.lock(),
+        vec![
+            "/v1internal:retrieveUserQuotaSummary",
+            "/v1internal:loadCodeAssist"
+        ]
+    );
+
+    // 3. ToS appeal URL maps to Appeal kind.
+    requests.lock().clear();
+    *mode.lock() = "appeal";
+    let OperationOutput::Allowance(appeal) = run_dual(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Allowance {
+            provider,
+            request: AllowanceRequest {
+                model: None,
+                reset: None,
+            },
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected allowance response")
+    };
+    assert_eq!(
+        appeal.verification,
+        Some(AllowanceVerification {
+            kind: AllowanceVerificationKind::Appeal,
+            url: Some("https://accounts.google.com/appeal?case=42".into()),
+            learn_more_url: None,
+        })
     );
 
     server.abort();

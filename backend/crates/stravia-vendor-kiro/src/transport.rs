@@ -139,11 +139,14 @@ pub(super) fn send(host: &GuestHost, request: Request) -> Result<HttpResponse, P
     let response = host.http_start(request, &options)?;
     let status = response.status()?;
     if !(200..300).contains(&status) {
-        return Err(upstream_error(
-            status,
-            &response.headers()?,
-            &read_http_body(&response, 1024 * 1024)?,
-        ));
+        let headers = response.headers()?;
+        let body = read_http_body(&response, 1024 * 1024)?;
+        if let Some(account_hold) =
+            stravia_vendor_common::account_hold::classify_kiro_account_hold(status, &body)
+        {
+            return Err(account_hold);
+        }
+        return Err(upstream_error(status, &headers, &body));
     }
     Ok(response)
 }

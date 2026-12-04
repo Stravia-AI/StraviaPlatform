@@ -247,6 +247,7 @@ fn infer(
         },
         &crate::net_options(),
     )?;
+    let official_openai = official_openai_origin(&provider.base_url);
     match operation {
         Operation::Infer => {
             if preserve_upstream_errors {
@@ -255,16 +256,24 @@ fn infer(
                     &protocol.to_string(),
                     response,
                     common::HttpResponseMode::HeaderDetected,
-                    classify_responses_stream_error,
+                    if official_openai {
+                        classify_official_openai_responses_error
+                    } else {
+                        classify_responses_stream_error
+                    },
                 )
             } else {
-                ensure_success(&response, "OpenAI inference")?;
+                ensure_success(&response, "OpenAI inference", official_openai)?;
                 common::decode_inference_with_error_classifier(
                     host,
                     &protocol.to_string(),
                     response,
                     common::HttpResponseMode::HeaderDetected,
-                    classify_responses_stream_error,
+                    if official_openai {
+                        classify_official_openai_responses_error
+                    } else {
+                        classify_responses_stream_error
+                    },
                 )
             }
         }
@@ -424,7 +433,11 @@ fn discover(
         },
         &crate::net_options(),
     )?;
-    ensure_success(&response, "OpenAI model discovery")?;
+    ensure_success(
+        &response,
+        "OpenAI model discovery",
+        official_openai_origin(&provider.base_url),
+    )?;
     let body = stravia_vendor_sdk::read_http_body(&response, MAX_MODELS_BODY)?;
     let value: Value = serde_json::from_slice(&body)
         .map_err(|_| retryable("OpenAI model discovery returned invalid JSON"))?;
@@ -601,6 +614,7 @@ pub(super) fn endpoint(base_url: &str, path: &str) -> String {
 pub(super) fn ensure_success(
     response: &stravia_vendor_sdk::net::HttpResponse,
     label: &str,
+    official_openai: bool,
 ) -> Result<u16, PluginError> {
     let status = response.status()?;
     if (200..300).contains(&status) {
@@ -615,9 +629,29 @@ pub(super) fn ensure_success(
             upstream_status: Some(status),
         });
     }
+    if official_openai
+        && let Some(account_hold) =
+            stravia_vendor_common::account_hold::classify_openai_account_hold(status, &body)
+    {
+        return Err(account_hold);
+    }
     let mut error = common::upstream_error(status, &headers, &body);
     error.message = format!("{label} failed: {}", error.message);
     Err(error)
+}
+
+fn classify_official_openai_responses_error(
+    value: &Value,
+    saw_response_event: bool,
+) -> Option<PluginError> {
+    if let Some(error) = classify_responses_stream_error(value, saw_response_event) {
+        return Some(error);
+    }
+    if saw_response_event {
+        return None;
+    }
+    let bytes = serde_json::to_vec(value).ok()?;
+    stravia_vendor_common::account_hold::classify_openai_account_hold(401, &bytes)
 }
 
 fn protected_reasoning_rejected(body: &[u8]) -> bool {

@@ -2,7 +2,10 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use stravia_protocol_contract::protocol::ir::AiErrorKind;
 use stravia_vendor_common::common::{self, plugin_error};
-use stravia_vendor_sdk::{ErrorKind, GuestHost, PluginError, ProviderSnapshot, read_http_body};
+use stravia_vendor_sdk::{
+    AllowanceVerification, AllowanceVerificationKind, ErrorKind, GuestHost, PluginError,
+    ProviderSnapshot, read_http_body,
+};
 
 use stravia_vendor_sdk::net::{Coding, Fields, HttpVersion, Options, Request};
 
@@ -149,23 +152,51 @@ pub(crate) fn endpoint(host: &GuestHost, provider: &ProviderSnapshot, rpc: &str)
     format!("{}/v1internal:{rpc}", ccpa_root(host, provider))
 }
 
+pub(crate) enum DetailedHttpError {
+    Http {
+        status: u16,
+        body: Vec<u8>,
+        error: PluginError,
+    },
+    Other(PluginError),
+}
+
+impl DetailedHttpError {
+    pub(crate) fn into_plugin_error(self) -> PluginError {
+        match self {
+            Self::Http { error, .. } | Self::Other(error) => error,
+        }
+    }
+}
+
 pub(crate) fn post_json(
     host: &GuestHost,
     provider: &ProviderSnapshot,
     rpc: &str,
     body: &Value,
 ) -> Result<Value, PluginError> {
-    request_json(
+    post_json_detailed(host, provider, rpc, body).map_err(DetailedHttpError::into_plugin_error)
+}
+
+pub(crate) fn post_json_detailed(
+    host: &GuestHost,
+    provider: &ProviderSnapshot,
+    rpc: &str,
+    body: &Value,
+) -> Result<Value, DetailedHttpError> {
+    let headers = headers(provider).map_err(DetailedHttpError::Other)?;
+    let encoded = serde_json::to_vec(body).map_err(|_| {
+        DetailedHttpError::Other(plugin_error(
+            ErrorKind::Invalid,
+            "Antigravity request could not be encoded",
+        ))
+    })?;
+    request_json_detailed(
         host,
         "POST",
         endpoint(host, provider, rpc),
-        headers(provider)?,
-        serde_json::to_vec(body).map_err(|_| {
-            plugin_error(
-                ErrorKind::Invalid,
-                "Antigravity request could not be encoded",
-            )
-        })?,
+        headers,
+        encoded,
     )
 }
 
@@ -173,9 +204,20 @@ pub(crate) fn request_json(
     host: &GuestHost,
     method: &str,
     url: String,
-    mut headers: Fields,
+    headers: Fields,
     body: Vec<u8>,
 ) -> Result<Value, PluginError> {
+    request_json_detailed(host, method, url, headers, body)
+        .map_err(DetailedHttpError::into_plugin_error)
+}
+
+fn request_json_detailed(
+    host: &GuestHost,
+    method: &str,
+    url: String,
+    mut headers: Fields,
+    body: Vec<u8>,
+) -> Result<Value, DetailedHttpError> {
     if method != "POST" {
         headers.remove("content-type");
         headers.remove("content-length");
@@ -188,18 +230,24 @@ pub(crate) fn request_json(
             headers,
             body,
         },
-    )?;
-    let status = response.status()?;
-    let headers = response.headers()?;
-    let body = read_http_body(&response, MAX_JSON_BODY)?;
+    )
+    .map_err(DetailedHttpError::Other)?;
+    let status = response.status().map_err(DetailedHttpError::Other)?;
+    let headers = response.headers().map_err(DetailedHttpError::Other)?;
+    let body = read_http_body(&response, MAX_JSON_BODY).map_err(DetailedHttpError::Other)?;
     if !(200..300).contains(&status) {
-        return Err(upstream_error(status, &headers, &body));
+        let error = upstream_error(status, &headers, &body);
+        return Err(DetailedHttpError::Http {
+            status,
+            body,
+            error,
+        });
     }
     serde_json::from_slice(&body).map_err(|_| {
-        plugin_error(
+        DetailedHttpError::Other(plugin_error(
             ErrorKind::upstream_unknown(),
             "Antigravity response is not valid JSON",
-        )
+        ))
     })
 }
 
@@ -350,8 +398,332 @@ fn operation_result(
 
 const GOOGLE_RPC_RETRY_INFO: &str = "type.googleapis.com/google.rpc.RetryInfo";
 const GOOGLE_RPC_ERROR_INFO: &str = "type.googleapis.com/google.rpc.ErrorInfo";
+const GOOGLE_RPC_HELP: &str = "type.googleapis.com/google.rpc.Help";
+const MAX_VERIFICATION_URL_LEN: usize = 4096;
+
+fn valid_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_VERIFICATION_URL_LEN {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    Some(parsed.into())
+}
+
+fn first_valid_url(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .filter_map(|key| object.get(*key).and_then(Value::as_str))
+        .find_map(valid_http_url)
+}
+
+fn is_support_help_link(description: &str, url: &str) -> bool {
+    let lower_desc = description.to_ascii_lowercase();
+    if lower_desc.contains("learn more") {
+        return true;
+    }
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| host == "support.google.com")
+}
+
+/// Extracts Google Cloud Code Assist account verification / ToS appeal details
+/// (`VALIDATION_REQUIRED`, `validation_url`, `appeal_url`, `google.rpc.Help`)
+/// from an upstream 4xx error body.
+pub(crate) fn extract_verification_from_error_body(
+    status: u16,
+    body: &[u8],
+) -> Option<AllowanceVerification> {
+    if !(400..500).contains(&status) {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let error = value.get("error")?.as_object()?;
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let mut is_validation_reason = false;
+    let mut kind = AllowanceVerificationKind::Verify;
+    let mut url: Option<String> = None;
+    let mut learn_more_url: Option<String> = None;
+
+    if let Some(details) = error.get("details").and_then(Value::as_array) {
+        for detail in details {
+            if detail.get("@type").and_then(Value::as_str) != Some(GOOGLE_RPC_ERROR_INFO) {
+                continue;
+            }
+            if detail
+                .get("reason")
+                .and_then(Value::as_str)
+                .is_some_and(|reason| reason.trim().eq_ignore_ascii_case("VALIDATION_REQUIRED"))
+            {
+                is_validation_reason = true;
+            }
+            if let Some(metadata) = detail.get("metadata").and_then(Value::as_object) {
+                if url.is_none() {
+                    if let Some(appeal) = first_valid_url(metadata, &["appeal_url", "appealUrl"]) {
+                        kind = AllowanceVerificationKind::Appeal;
+                        url = Some(appeal);
+                    } else if let Some(validation) =
+                        first_valid_url(metadata, &["validation_url", "validationUrl"])
+                    {
+                        kind = AllowanceVerificationKind::Verify;
+                        url = Some(validation);
+                    }
+                }
+                if learn_more_url.is_none() {
+                    learn_more_url = first_valid_url(
+                        metadata,
+                        &[
+                            "validation_learn_more_url",
+                            "validationLearnMoreUrl",
+                            "appeal_learn_more_url",
+                            "appealLearnMoreUrl",
+                        ],
+                    );
+                }
+            }
+        }
+
+        let is_verification_error = is_validation_reason
+            || (status == 403
+                && (url.is_some() || message.to_ascii_lowercase().contains("verify your account")));
+        if !is_verification_error {
+            return None;
+        }
+
+        if url.is_none() || learn_more_url.is_none() {
+            for detail in details {
+                if detail.get("@type").and_then(Value::as_str) != Some(GOOGLE_RPC_HELP) {
+                    continue;
+                }
+                let Some(links) = detail.get("links").and_then(Value::as_array) else {
+                    continue;
+                };
+                for link in links {
+                    let Some(link_obj) = link.as_object() else {
+                        continue;
+                    };
+                    let Some(link_url) = link_obj
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .and_then(valid_http_url)
+                    else {
+                        continue;
+                    };
+                    let description = link_obj
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if is_support_help_link(description, &link_url) {
+                        if learn_more_url.is_none() {
+                            learn_more_url = Some(link_url);
+                        }
+                    } else if url.is_none() {
+                        if description.to_ascii_lowercase().contains("appeal") {
+                            kind = AllowanceVerificationKind::Appeal;
+                        }
+                        url = Some(link_url);
+                    }
+                }
+            }
+        }
+        return Some(AllowanceVerification {
+            kind,
+            url,
+            learn_more_url,
+        });
+    }
+
+    if status == 403 && message.to_ascii_lowercase().contains("verify your account") {
+        return Some(AllowanceVerification {
+            kind: AllowanceVerificationKind::Verify,
+            url: None,
+            learn_more_url: None,
+        });
+    }
+    None
+}
+
+/// Fallback extractor for `loadCodeAssist` responses whose `ineligibleTiers[]`
+/// expose `appealUrl` / `validationUrl` when `retrieveUserQuotaSummary` omitted
+/// a direct URL.
+pub(crate) fn extract_verification_from_load_code_assist(
+    payload: &Value,
+) -> Option<AllowanceVerification> {
+    let tiers = payload.get("ineligibleTiers")?.as_array()?;
+    let mut fallback_without_url: Option<AllowanceVerification> = None;
+    for tier in tiers {
+        let Some(object) = tier.as_object() else {
+            continue;
+        };
+        let learn_more_url = first_valid_url(
+            object,
+            &[
+                "validationLearnMoreUrl",
+                "validation_learn_more_url",
+                "appealLearnMoreUrl",
+                "appeal_learn_more_url",
+            ],
+        );
+        if let Some(appeal) = first_valid_url(object, &["appealUrl", "appeal_url"]) {
+            return Some(AllowanceVerification {
+                kind: AllowanceVerificationKind::Appeal,
+                url: Some(appeal),
+                learn_more_url,
+            });
+        }
+        if let Some(validation) = first_valid_url(object, &["validationUrl", "validation_url"]) {
+            return Some(AllowanceVerification {
+                kind: AllowanceVerificationKind::Verify,
+                url: Some(validation),
+                learn_more_url,
+            });
+        }
+        let is_validation_reason = object
+            .get("reasonCode")
+            .or_else(|| object.get("reason_code"))
+            .and_then(Value::as_str)
+            .is_some_and(|code| code.trim().eq_ignore_ascii_case("VALIDATION_REQUIRED"));
+        if is_validation_reason && fallback_without_url.is_none() {
+            fallback_without_url = Some(AllowanceVerification {
+                kind: AllowanceVerificationKind::Verify,
+                url: None,
+                learn_more_url,
+            });
+        }
+    }
+    fallback_without_url
+}
+
+pub(crate) fn detect_account_hold(
+    status: u16,
+    body: &[u8],
+) -> Option<stravia_vendor_sdk::AccountHoldSignal> {
+    if !matches!(status, 401 | 403) {
+        return None;
+    }
+    if crate::aicode::is_insufficient_scope(status, body)
+        || crate::aicode::extract_resolved_tier(status, body).is_some()
+    {
+        return None;
+    }
+    if let Some(verification) = extract_verification_from_error_body(status, body) {
+        let reason = match verification.kind {
+            AllowanceVerificationKind::Verify => {
+                stravia_vendor_sdk::AccountHoldReason::VerificationRequired
+            }
+            AllowanceVerificationKind::Appeal => {
+                stravia_vendor_sdk::AccountHoldReason::AppealRequired
+            }
+        };
+        return Some(stravia_vendor_sdk::AccountHoldSignal::with_urls(
+            reason,
+            verification.url,
+            verification.learn_more_url,
+        ));
+    }
+    if status != 403 {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let error = value.get("error")?.as_object()?;
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let lower = message.to_ascii_lowercase();
+    let details = parse_google_rpc_details(&value);
+    let reason_code = details.reason.as_deref().unwrap_or_default();
+    let is_tos_appeal = reason_code.eq_ignore_ascii_case("TOS_VIOLATION")
+        || lower.contains("disabled in this account for violation of terms of service")
+        || lower.contains("submit an appeal");
+    let is_suspended = reason_code.eq_ignore_ascii_case("ACCOUNT_SUSPENDED")
+        || reason_code.eq_ignore_ascii_case("ACCOUNT_DISABLED")
+        || lower.contains("account has been suspended")
+        || lower.contains("account has been disabled");
+    if !is_tos_appeal && !is_suspended {
+        return None;
+    }
+    let reason = if is_tos_appeal {
+        stravia_vendor_sdk::AccountHoldReason::AppealRequired
+    } else {
+        stravia_vendor_sdk::AccountHoldReason::AccountSuspended
+    };
+    let mut action_url = None;
+    let mut learn_more_url = None;
+    if let Some(detail_items) = error.get("details").and_then(Value::as_array) {
+        for detail in detail_items {
+            if detail.get("@type").and_then(Value::as_str) == Some(GOOGLE_RPC_ERROR_INFO)
+                && let Some(metadata) = detail.get("metadata").and_then(Value::as_object)
+            {
+                if action_url.is_none() {
+                    action_url = first_valid_url(metadata, &["appeal_url", "appealUrl"]);
+                }
+                if learn_more_url.is_none() {
+                    learn_more_url =
+                        first_valid_url(metadata, &["appeal_learn_more_url", "appealLearnMoreUrl"]);
+                }
+            } else if detail.get("@type").and_then(Value::as_str) == Some(GOOGLE_RPC_HELP)
+                && let Some(links) = detail.get("links").and_then(Value::as_array)
+            {
+                for link in links {
+                    let Some(link_obj) = link.as_object() else {
+                        continue;
+                    };
+                    let Some(link_url) = link_obj
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .and_then(valid_http_url)
+                    else {
+                        continue;
+                    };
+                    let description = link_obj
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if is_support_help_link(description, &link_url) {
+                        if learn_more_url.is_none() {
+                            learn_more_url = Some(link_url);
+                        }
+                    } else if action_url.is_none() {
+                        action_url = Some(link_url);
+                    }
+                }
+            }
+        }
+    }
+    Some(stravia_vendor_sdk::AccountHoldSignal::with_urls(
+        reason,
+        action_url,
+        learn_more_url,
+    ))
+}
 
 pub(crate) fn upstream_error(status: u16, headers: &Fields, body: &[u8]) -> PluginError {
+    if let Some(signal) = detect_account_hold(status, body) {
+        let message = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                format!("Antigravity account requires intervention (HTTP {status})")
+            });
+        return stravia_vendor_common::account_hold::account_hold_error(signal, status, message);
+    }
     let mut error = common::upstream_error(status, headers, body);
     let Some(base_kind) = error.kind.model_error_kind() else {
         return error;
@@ -637,5 +1009,226 @@ mod tests {
             })),
             crate::aicode::CcpaEndpoint::Daily
         );
+    }
+
+    #[test]
+    fn extracts_validation_and_appeal_urls_from_google_rpc_errors() {
+        let validation_body = serde_json::to_vec(&json!({
+            "error": {
+                "code": 403,
+                "status": "PERMISSION_DENIED",
+                "message": "Verify your account to continue.",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "VALIDATION_REQUIRED",
+                        "metadata": {
+                            "validation_url": "https://accounts.google.com/v3/signin/continue?plt=abc",
+                            "validation_learn_more_url": "https://support.google.com/accounts?p=al_alert"
+                        }
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_verification_from_error_body(403, &validation_body),
+            Some(AllowanceVerification {
+                kind: AllowanceVerificationKind::Verify,
+                url: Some("https://accounts.google.com/v3/signin/continue?plt=abc".into()),
+                learn_more_url: Some("https://support.google.com/accounts?p=al_alert".into()),
+            })
+        );
+
+        let appeal_body = serde_json::to_vec(&json!({
+            "error": {
+                "code": 403,
+                "status": "PERMISSION_DENIED",
+                "message": "Account suspended",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "VALIDATION_REQUIRED",
+                    "metadata": {
+                        "appeal_url": "https://accounts.google.com/appeal?id=123",
+                        "appeal_url_link_text": "Submit Appeal"
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_verification_from_error_body(403, &appeal_body),
+            Some(AllowanceVerification {
+                kind: AllowanceVerificationKind::Appeal,
+                url: Some("https://accounts.google.com/appeal?id=123".into()),
+                learn_more_url: None,
+            })
+        );
+
+        // Falls back to google.rpc.Help when ErrorInfo omits metadata URLs.
+        let help_only_body = serde_json::to_vec(&json!({
+            "error": {
+                "code": 403,
+                "status": "PERMISSION_DENIED",
+                "message": "Verify your account to continue.",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "VALIDATION_REQUIRED"
+                    },
+                    {
+                        "@type": "type.googleapis.com/google.rpc.Help",
+                        "links": [
+                            {"description": "Learn more", "url": "https://support.google.com/accounts?p=al_alert"},
+                            {"description": "Verify your account", "url": "https://accounts.google.com/v3/signin/continue?plt=help"}
+                        ]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_verification_from_error_body(403, &help_only_body),
+            Some(AllowanceVerification {
+                kind: AllowanceVerificationKind::Verify,
+                url: Some("https://accounts.google.com/v3/signin/continue?plt=help".into()),
+                learn_more_url: Some("https://support.google.com/accounts?p=al_alert".into()),
+            })
+        );
+
+        // Ignores unsafe schemes and non-verification 403 errors.
+        let unsafe_url_body = serde_json::to_vec(&json!({
+            "error": {
+                "code": 403,
+                "message": "Verify your account to continue.",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "VALIDATION_REQUIRED",
+                    "metadata": {
+                        "validation_url": "javascript:alert(1)"
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_verification_from_error_body(403, &unsafe_url_body),
+            Some(AllowanceVerification {
+                kind: AllowanceVerificationKind::Verify,
+                url: None,
+                learn_more_url: None,
+            })
+        );
+
+        let unrelated_403 = serde_json::to_vec(&json!({
+            "error": {
+                "code": 403,
+                "message": "Permission denied on resource"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_verification_from_error_body(403, &unrelated_403),
+            None
+        );
+    }
+
+    #[test]
+    fn extracts_verification_from_load_code_assist_ineligible_tiers() {
+        let payload = json!({
+            "ineligibleTiers": [{
+                "reasonCode": "VALIDATION_REQUIRED",
+                "validationUrl": "https://accounts.google.com/v3/signin/continue?plt=lca",
+                "validationLearnMoreUrl": "https://support.google.com/accounts?p=al_alert"
+            }]
+        });
+        assert_eq!(
+            extract_verification_from_load_code_assist(&payload),
+            Some(AllowanceVerification {
+                kind: AllowanceVerificationKind::Verify,
+                url: Some("https://accounts.google.com/v3/signin/continue?plt=lca".into()),
+                learn_more_url: Some("https://support.google.com/accounts?p=al_alert".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn detect_account_hold_matches_verification_tos_and_excludes_scope_and_tier() {
+        let validation_body = serde_json::to_vec(&json!({
+            "error": {
+                "code": 403,
+                "message": "Verify your account to continue.",
+                "details": [{
+                    "@type": GOOGLE_RPC_ERROR_INFO,
+                    "reason": "VALIDATION_REQUIRED",
+                    "metadata": {
+                        "validation_url": "https://accounts.google.com/signin/continue?plt=abc",
+                        "validation_learn_more_url": "https://support.google.com/accounts?p=al_alert"
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+        let signal = detect_account_hold(403, &validation_body).expect("validation hold");
+        assert_eq!(
+            signal.reason,
+            stravia_vendor_sdk::AccountHoldReason::VerificationRequired
+        );
+        assert_eq!(
+            signal.action_url.as_deref(),
+            Some("https://accounts.google.com/signin/continue?plt=abc")
+        );
+        assert_eq!(
+            signal.learn_more_url.as_deref(),
+            Some("https://support.google.com/accounts?p=al_alert")
+        );
+
+        let tos_body = serde_json::to_vec(&json!({
+            "error": {
+                "code": 403,
+                "message": "This service has been disabled in this account for violation of Terms of Service."
+            }
+        }))
+        .unwrap();
+        let tos_signal = detect_account_hold(403, &tos_body).expect("tos hold");
+        assert_eq!(
+            tos_signal.reason,
+            stravia_vendor_sdk::AccountHoldReason::AppealRequired
+        );
+
+        let scope_body = serde_json::to_vec(&json!({
+            "error": {
+                "code": 403,
+                "message": "Request had insufficient authentication scopes.",
+                "details": [{
+                    "@type": GOOGLE_RPC_ERROR_INFO,
+                    "reason": "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
+                }]
+            }
+        }))
+        .unwrap();
+        assert_eq!(detect_account_hold(403, &scope_body), None);
+
+        let tier_body = serde_json::to_vec(&json!({
+            "error": {
+                "code": 403,
+                "details": [{
+                    "@type": GOOGLE_RPC_ERROR_INFO,
+                    "reason": "USER_TIER_NOT_ENTITLED",
+                    "metadata": { "resolved_tier": "standard-tier" }
+                }]
+            }
+        }))
+        .unwrap();
+        assert_eq!(detect_account_hold(403, &tier_body), None);
+
+        let bare_403 = serde_json::to_vec(&json!({
+            "error": {
+                "code": 403,
+                "message": "You do not have a valid license of this product."
+            }
+        }))
+        .unwrap();
+        assert_eq!(detect_account_hold(403, &bare_403), None);
     }
 }

@@ -213,6 +213,7 @@ fn parse_response(body: &[u8]) -> Result<AllowanceResponse, ()> {
         plan_label,
         account_label,
         billing,
+        verification: None,
     })
 }
 
