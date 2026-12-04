@@ -175,6 +175,8 @@ impl crate::plugin::network::transport::Resolver for LoopbackOnlyResolver {
                     | "platform.claude.com"
                     | "opencode.ai"
                     | "api.commandcode.ai"
+                    | "api2.cursor.sh"
+                    | "cursor.com"
                     | "auth.x.ai"
                     | "api.x.ai"
                     | "runtime.us-east-1.kiro.dev"
@@ -217,6 +219,7 @@ async fn local_tls_server(
             "claude.ai",
             "claude.com",
             "platform.claude.com",
+            "api2.cursor.sh",
             "auth.x.ai",
             "localhost",
         ]
@@ -3303,18 +3306,11 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                     "currentTier": { "id": "standard-tier" }
                 }))
             }
-            ("auth.x.ai", "/oauth2/token") => {
-                let form: BTreeMap<String, String> = url::form_urlencoded::parse(&request.body)
-                    .into_owned()
-                    .collect();
-                assert_eq!(
-                    form.get("grant_type").map(String::as_str),
-                    Some("refresh_token")
-                );
-                assert_eq!(
-                    form.get("refresh_token").map(String::as_str),
-                    Some("rt-grok")
-                );
+            ("api2.cursor.sh", "/oauth/token") => {
+                let body: Value =
+                    serde_json::from_slice(&request.body).expect("cursor refresh JSON");
+                assert_eq!(body["grant_type"], "refresh_token");
+                assert_eq!(body["refresh_token"], "rt-grok");
                 LocalResponse::json(json!({
                     "access_token": "grok-access",
                     "refresh_token": "rt-grok-rotated",
@@ -3448,8 +3444,8 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                 vendor_id: "xai-grok".into(),
                 channel: "grok".into(),
                 provider_id: None,
-                base_url: "https://cli-chat-proxy.grok.com/v1".into(),
-                protocol: Some("open-responses".into()),
+                base_url: "https://api2.cursor.sh".into(),
+                protocol: Some("cursor-run-inference-v1".into()),
                 options: Default::default(),
                 credentials: Default::default(),
                 proxy_mode: "none".into(),
@@ -3466,8 +3462,8 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                 source: ProviderSourceInput::Custom {
                     vendor: "xai-grok".into(),
                     channel: "grok".into(),
-                    protocol: Some("open-responses".into()),
-                    base_url: "https://cli-chat-proxy.grok.com/v1".into(),
+                    protocol: Some("cursor-run-inference-v1".into()),
+                    base_url: "https://api2.cursor.sh".into(),
                     models_source: None,
                     static_models: None,
                 },

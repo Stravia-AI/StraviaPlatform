@@ -332,8 +332,8 @@ async fn dedicated_profiles_reuse_catalog_brands_without_merging_channels() -> a
                 "xai-grok",
                 Some("xai"),
                 "grok",
-                "open-responses",
-                Some("https://cli-chat-proxy.grok.com/v1"),
+                "cursor-run-inference-v1",
+                Some("https://api2.cursor.sh"),
             ),
         ])
         .await;

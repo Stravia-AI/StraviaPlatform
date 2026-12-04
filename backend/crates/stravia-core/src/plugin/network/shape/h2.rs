@@ -3,8 +3,8 @@ use std::{collections::HashSet, time::Duration};
 use rama_http_types::proto::h2::{
     PseudoHeader, PseudoHeaderOrder,
     frame::{
-        EarlyFrame, Priority, SettingId, SettingOrder, SettingsConfig, StreamDependency, StreamId,
-        WindowUpdate,
+        DEFAULT_INITIAL_WINDOW_SIZE, EarlyFrame, Priority, SettingId, SettingOrder, Settings,
+        SettingsConfig, StreamDependency, StreamId, WindowUpdate,
     },
 };
 
@@ -117,8 +117,20 @@ pub(super) fn resolve(shape: &Http2Shape) -> Result<H2Settings, ShapeError> {
         result.pseudo_header_order = Some(order);
     }
 
+    let mut frames = Vec::with_capacity(shape.early_frames.len() + 1);
+    if shape.settings.is_empty() && !shape.pseudo_order.is_empty() {
+        // Explicit H2 shape whose captured initial SETTINGS frame is empty
+        // (e.g. Node.js / nghttp2 default). Supplying EarlyFrame::Settings
+        // overrides rama-http-core's default ENABLE_PUSH/INITIAL_WINDOW_SIZE/
+        // MAX_HEADER_LIST_SIZE, and setting the connection window to the RFC 9113
+        // default prevents an unsolicited connection WINDOW_UPDATE frame.
+        frames.push(EarlyFrame::Settings(Settings::default()));
+        if shape.early_frames.is_empty() {
+            result.initial_connection_window_size = Some(DEFAULT_INITIAL_WINDOW_SIZE);
+        }
+    }
+
     if !shape.early_frames.is_empty() {
-        let mut frames = Vec::with_capacity(shape.early_frames.len());
         for frame in &shape.early_frames {
             frames.push(match *frame {
                 EarlyFrameShape::WindowUpdate { stream_id, increment } => {
@@ -138,6 +150,8 @@ pub(super) fn resolve(shape: &Http2Shape) -> Result<H2Settings, ShapeError> {
                 }
             });
         }
+    }
+    if !frames.is_empty() {
         result.early_frames = Some(frames);
     }
 

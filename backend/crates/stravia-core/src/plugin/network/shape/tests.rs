@@ -306,7 +306,7 @@ fn clienthello_matches_independently_captured_fingerprints() {
             "grok",
             include_str!("fixtures/grok-interactive.json"),
             false,
-            true,
+            false,
         ),
         (
             "codex-ws",
