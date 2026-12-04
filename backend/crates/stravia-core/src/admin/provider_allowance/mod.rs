@@ -42,6 +42,8 @@ pub struct ProviderAllowanceTarget {
     pub refreshing: bool,
     pub guard_supported: bool,
     pub suspension: Option<crate::db::models::AllowanceSuspension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_hold: Option<crate::db::models::ProviderAccountHold>,
 }
 
 /// Confirmed guard keys and the non-blocking state after the local commit.
@@ -81,6 +83,8 @@ pub struct ProviderAllowanceSnapshot {
     pub guard_supported: bool,
     pub missing_guarded_keys: Vec<String>,
     pub suspension: Option<crate::db::models::AllowanceSuspension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_hold: Option<crate::db::models::ProviderAccountHold>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -256,16 +260,35 @@ pub struct ModelAllowance {
     pub allowances: Vec<Allowance>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAllowanceVerificationKind {
+    Verify,
+    Appeal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderAllowanceVerification {
+    pub kind: ProviderAllowanceVerificationKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learn_more_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderAllowanceError {
     pub category: ProviderAllowanceErrorCategory,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<ProviderAllowanceVerification>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderAllowanceErrorCategory {
     Authentication,
+    VerificationRequired,
     RateLimited,
     Timeout,
     UpstreamUnavailable,

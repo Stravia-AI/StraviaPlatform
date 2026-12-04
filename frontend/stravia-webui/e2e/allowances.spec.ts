@@ -1416,3 +1416,312 @@ test('renders unchecked idle providers without firing GET /{id} and populates on
   await expect(provider.getByText('Weekly window', { exact: true })).toBeVisible()
   await expect(provider.getByTestId('allowance-unchecked-provider-alpha')).toHaveCount(0)
 })
+
+test('shows verification guidance, account label, link inspection, clipboard copy, and link refresh', async ({
+  context,
+  page,
+}) => {
+  const initialUrl = 'https://accounts.example.test/signin/continue?plt=initial-token-123'
+  const refreshedUrl = 'https://accounts.example.test/signin/continue?plt=refreshed-token-456'
+  const learnMoreUrl = 'https://support.example.test/accounts/answer/40039'
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  await context.route('https://accounts.example.test/**', (route) => route.fulfill({ body: 'Verify account' }))
+  await context.route('https://support.example.test/**', (route) => route.fulfill({ body: 'Verification help' }))
+
+  let currentUrl = initialUrl
+  const makeSnapshot = (): AllowanceFixture => ({
+    guard_supported: false,
+    missing_guarded_keys: [],
+    suspension: null,
+    provider_id: 'provider-verify',
+    provider_name: 'Antigravity Primary',
+    catalog_provider_id: 'google-antigravity',
+    channel: 'antigravity',
+    account_label: 'csp85123@gmail.com',
+    status: 'error',
+    allowances: [],
+    models: [],
+    error: {
+      category: 'verification_required',
+      message: 'Account verification required',
+      verification: { kind: 'verify', url: currentUrl, learn_more_url: learnMoreUrl },
+    },
+  })
+
+  const refreshPosts: string[] = []
+  await page.route('**/api/v1/provider-allowances**', async (route) => {
+    const request = route.request()
+    const path = new URL(request.url()).pathname
+    if (request.method() === 'POST' && path.endsWith('/provider-verify/refresh')) {
+      refreshPosts.push(path)
+      currentUrl = refreshedUrl
+      await route.fulfill({ json: { data: makeSnapshot() } })
+      return
+    }
+    if (path.endsWith('/provider-verify')) {
+      await route.fulfill({ json: { data: makeSnapshot() } })
+      return
+    }
+    const snapshot = makeSnapshot()
+    await route.fulfill({
+      json: {
+        data: [
+          {
+            provider_id: snapshot.provider_id,
+            guard_supported: snapshot.guard_supported,
+            suspension: snapshot.suspension,
+            provider_name: snapshot.provider_name,
+            catalog_provider_id: snapshot.catalog_provider_id,
+            channel: snapshot.channel,
+            snapshot,
+            refreshing: false,
+          },
+        ],
+      },
+    })
+  })
+
+  await page.goto('/allowances')
+  const provider = page.getByTestId('allowance-provider-provider-verify')
+  const alert = provider.getByTestId('allowance-verification-provider-verify')
+  await expect(alert).toBeVisible()
+  await expect(provider.getByText('Verification required', { exact: true })).toBeVisible()
+  await expect(provider.getByText('Unavailable', { exact: true })).toHaveCount(0)
+  await expect(alert.getByText('Account verification required')).toBeVisible()
+  await expect(alert.getByText('csp85123@gmail.com')).toBeVisible()
+
+  // 打开验证链接和了解原因链接
+  const verifyPopupPromise = context.waitForEvent('page')
+  await alert.getByRole('button', { name: 'Open verification link' }).click()
+  const verifyPopup = await verifyPopupPromise
+  await expect(verifyPopup).toHaveURL(initialUrl)
+  await verifyPopup.close()
+
+  const helpPopupPromise = context.waitForEvent('page')
+  await alert.getByRole('button', { name: 'Learn more' }).click()
+  const helpPopup = await helpPopupPromise
+  await expect(helpPopup).toHaveURL(learnMoreUrl)
+  await helpPopup.close()
+
+  // 复制链接
+  await alert.getByRole('button', { name: 'Copy link' }).click()
+  await expect(page.locator('[data-sonner-toast]').last()).toContainText('Copied to clipboard.')
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(initialUrl)
+
+  // 查看 / 收起只读 URL 框，并在点击重新提取链接后就地更新最新 URL
+  const viewLink = alert.getByRole('button', { name: 'View link' })
+  await expect(viewLink).toHaveAttribute('aria-expanded', 'false')
+  await viewLink.click()
+  const hideLink = alert.getByRole('button', { name: 'Hide link' })
+  await expect(hideLink).toHaveAttribute('aria-expanded', 'true')
+  const linkInput = alert.getByLabel('Verification link', { exact: true })
+  await expect(linkInput).toBeVisible()
+  await expect(linkInput).toHaveAttribute('readonly', '')
+  await expect(linkInput).toHaveValue(initialUrl)
+  await linkInput.focus()
+  expect(
+    await linkInput.evaluate((input: HTMLInputElement) =>
+      input.value.slice(input.selectionStart ?? 0, input.selectionEnd ?? 0),
+    ),
+  ).toBe(initialUrl)
+
+  await hideLink.click()
+  await expect(linkInput).toHaveCount(0)
+  await alert.getByRole('button', { name: 'View link' }).click()
+  await expect(linkInput).toHaveValue(initialUrl)
+
+  await alert.getByRole('button', { name: 'Refresh link' }).click()
+  await expect.poll(() => refreshPosts).toEqual(['/api/v1/provider-allowances/provider-verify/refresh'])
+  await expect(linkInput).toHaveValue(refreshedUrl)
+
+  // 展开行详情也能看到对应账号标签
+  await provider.getByRole('button', { name: 'Antigravity Primary allowance details' }).click()
+  await expect(provider.getByTestId('allowance-account-provider-verify')).toHaveText('csp85123@gmail.com')
+})
+
+test('renders appeal, missing-link, and stale verification states distinctly without broken actions', async ({
+  page,
+}) => {
+  const appealUrl = 'https://accounts.example.test/appeal?case=tos-123'
+  const recoveredUrl = 'https://accounts.example.test/verify?plt=recovered-789'
+  const staleUrl = 'https://accounts.example.test/verify?plt=stale-321'
+
+  const appealSnapshot: AllowanceFixture = {
+    guard_supported: false,
+    missing_guarded_keys: [],
+    suspension: null,
+    provider_id: 'provider-appeal',
+    provider_name: 'Appeal Account',
+    catalog_provider_id: 'google-antigravity',
+    channel: 'antigravity',
+    account_label: 'appeal@example.test',
+    status: 'error',
+    allowances: [],
+    models: [],
+    error: {
+      category: 'verification_required',
+      message: 'Account appeal required',
+      verification: { kind: 'appeal', url: appealUrl },
+    },
+  }
+
+  let missingLinkRecovered = false
+  const missingLinkSnapshot = (): AllowanceFixture => ({
+    guard_supported: false,
+    missing_guarded_keys: [],
+    suspension: null,
+    provider_id: 'provider-missing-link',
+    provider_name: 'Missing Link Account',
+    catalog_provider_id: 'google-antigravity',
+    channel: 'antigravity',
+    account_label: 'nolink@example.test',
+    status: 'error',
+    allowances: [],
+    models: [],
+    error: {
+      category: 'verification_required',
+      message: 'Account verification required',
+      verification: missingLinkRecovered ? { kind: 'verify', url: recoveredUrl } : { kind: 'verify' },
+    },
+  })
+
+  const staleVerifySnapshot: AllowanceFixture = {
+    ...staleSnapshot,
+    provider_id: 'provider-stale-verify',
+    provider_name: 'Stale Verify Account',
+    account_label: 'stale@example.test',
+    error: {
+      category: 'verification_required',
+      message: 'Account verification required',
+      verification: { kind: 'verify', url: staleUrl },
+    },
+  }
+
+  const refreshPosts: string[] = []
+  await page.route('**/api/v1/provider-allowances**', async (route) => {
+    const request = route.request()
+    const path = new URL(request.url()).pathname
+    if (request.method() === 'POST' && path.endsWith('/provider-missing-link/refresh')) {
+      refreshPosts.push(path)
+      missingLinkRecovered = true
+      await route.fulfill({ json: { data: missingLinkSnapshot() } })
+      return
+    }
+    const snapshots = [appealSnapshot, missingLinkSnapshot(), staleVerifySnapshot]
+    const providerId = path.match(/provider-allowances\/([^/]+?)(?:\/refresh)?$/)?.[1]
+    if (providerId) {
+      await route.fulfill({ json: { data: snapshots.find((item) => item.provider_id === providerId) ?? null } })
+      return
+    }
+    await route.fulfill({
+      json: {
+        data: snapshots.map((snapshot) => ({
+          provider_id: snapshot.provider_id,
+          guard_supported: snapshot.guard_supported,
+          suspension: snapshot.suspension,
+          provider_name: snapshot.provider_name,
+          catalog_provider_id: snapshot.catalog_provider_id,
+          channel: snapshot.channel,
+          snapshot,
+          refreshing: false,
+        })),
+      },
+    })
+  })
+
+  await page.goto('/allowances')
+
+  // 申诉场景
+  const appealRow = page.getByTestId('allowance-provider-provider-appeal')
+  const appealAlert = appealRow.getByTestId('allowance-verification-provider-appeal')
+  await expect(appealRow.getByText('Appeal required', { exact: true })).toBeVisible()
+  await expect(appealAlert.getByText('Account appeal required')).toBeVisible()
+  await expect(appealAlert.getByText('appeal@example.test')).toBeVisible()
+  await expect(appealAlert.getByRole('button', { name: 'Open appeal link' })).toBeVisible()
+  await expect(appealAlert.getByRole('button', { name: 'Open verification link' })).toHaveCount(0)
+  await appealAlert.getByRole('button', { name: 'View link' }).click()
+  await expect(appealAlert.getByLabel('Appeal link', { exact: true })).toHaveValue(appealUrl)
+
+  // 无链接场景：不显示空的打开/复制/查看按钮，重试提取后恢复直达链接
+  const missingRow = page.getByTestId('allowance-provider-provider-missing-link')
+  const missingAlert = missingRow.getByTestId('allowance-verification-provider-missing-link')
+  await expect(missingAlert.getByText('Account verification required')).toBeVisible()
+  await expect(missingAlert.getByText('nolink@example.test')).toBeVisible()
+  await expect(missingAlert.getByText(/did not return a direct link/)).toBeVisible()
+  await expect(missingAlert.getByRole('button', { name: 'Open verification link' })).toHaveCount(0)
+  await expect(missingAlert.getByRole('button', { name: 'Copy link' })).toHaveCount(0)
+  await expect(missingAlert.getByRole('button', { name: 'View link' })).toHaveCount(0)
+  await expect(missingAlert.getByRole('button', { name: 'Learn more' })).toHaveCount(0)
+
+  await missingAlert.getByRole('button', { name: 'Retry extraction' }).click()
+  await expect.poll(() => refreshPosts).toEqual(['/api/v1/provider-allowances/provider-missing-link/refresh'])
+  await expect(missingAlert.getByRole('button', { name: 'Open verification link' })).toBeVisible()
+  await expect(missingAlert.getByRole('button', { name: 'Copy link' })).toBeVisible()
+
+  // stale 场景保留旧数据前缀与已有额度展示
+  const staleRow = page.getByTestId('allowance-provider-provider-stale-verify')
+  const staleAlert = staleRow.getByTestId('allowance-verification-provider-stale-verify')
+  await expect(staleRow.getByText('Stale', { exact: true })).toBeVisible()
+  await expect(staleRow.getByText('Weekly window', { exact: true })).toBeVisible()
+  await expect(staleAlert).toContainText('Showing the last successful result because this refresh failed.')
+  await expect(staleAlert.getByRole('button', { name: 'Open verification link' })).toBeVisible()
+})
+
+test('verification alert stays readable without overflow on a 320px Chinese viewport and falls back on clipboard denial', async ({
+  page,
+}) => {
+  const longUrl =
+    'https://accounts.example.test/signin/continue?plt=AKgnsbtVeryLongVerificationTokenParameterForNarrowViewportCheck0123456789'
+  await page.setViewportSize({ width: 320, height: 720 })
+  await page.addInitScript(() => {
+    localStorage.setItem('stravia-locale', 'zh-CN')
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: () => Promise.reject(new Error('denied')) } })
+  })
+  await mockAllowances(page, [
+    {
+      guard_supported: false,
+      missing_guarded_keys: [],
+      suspension: null,
+      provider_id: 'provider-narrow-verify',
+      provider_name: 'Google Antigravity',
+      catalog_provider_id: 'google-antigravity',
+      channel: 'antigravity',
+      account_label: 'very-long-account-name-for-verification@example.test',
+      status: 'error',
+      allowances: [],
+      models: [],
+      error: {
+        category: 'verification_required',
+        message: 'Account verification required',
+        verification: {
+          kind: 'verify',
+          url: longUrl,
+          learn_more_url: 'https://support.example.test/accounts/answer/40039',
+        },
+      },
+    },
+  ])
+
+  await page.goto('/allowances')
+  const row = page.getByTestId('allowance-provider-provider-narrow-verify')
+  const alert = row.getByTestId('allowance-verification-provider-narrow-verify')
+  await expect(row.getByText('需要验证', { exact: true })).toBeVisible()
+  await expect(alert.getByText('账号需要身份验证')).toBeVisible()
+  await expect(alert.getByText('对应账号')).toBeVisible()
+  await expect(alert.getByText('very-long-account-name-for-verification@example.test')).toBeVisible()
+
+  const overflowCollapsed = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  )
+  expect(overflowCollapsed).toBeLessThanOrEqual(0)
+
+  // 复制失败时提示错误并自动展开只读 URL 框供手动复制
+  await alert.getByRole('button', { name: '复制链接' }).click()
+  await expect(page.locator('[data-sonner-toast]').last()).toContainText('无法复制到剪贴板。')
+  await expect(alert.getByLabel('验证链接', { exact: true })).toHaveValue(longUrl)
+
+  const overflowExpanded = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  )
+  expect(overflowExpanded).toBeLessThanOrEqual(0)
+})

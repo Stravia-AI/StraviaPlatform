@@ -823,6 +823,16 @@ fn classify_error(error: &anyhow::Error) -> FailureOutcome {
 }
 
 fn classify_plugin(kind: &ErrorKind, upstream_status: Option<u16>) -> FailureOutcome {
+    if kind.account_hold_signal().is_some() {
+        return FailureOutcome {
+            result: failed_with_status(
+                ConnectionCheckStage::Upstream,
+                "account_held",
+                upstream_status,
+            ),
+            persist: true,
+        };
+    }
     if matches!(kind, ErrorKind::Unsupported) {
         return FailureOutcome {
             result: unsupported(),

@@ -260,6 +260,7 @@ mod tests {
             guard_supported: true,
             missing_guarded_keys: Vec::new(),
             suspension: None,
+            account_hold: None,
             provider_id: "provider-1".into(),
             provider_name: "Provider 1".into(),
             catalog_provider_id: "catalog".into(),

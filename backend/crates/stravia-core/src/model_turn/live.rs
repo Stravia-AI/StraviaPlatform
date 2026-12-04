@@ -1068,6 +1068,7 @@ async fn select_with_rpm(
                 crate::router::SelectionError::AllowanceSuspended => {
                     super::allowance_suspended_error()
                 }
+                crate::router::SelectionError::AccountHeld => super::account_held_error(),
             })?;
         drop(routes);
         let wait = admission.filter_candidates(&mut policy, &input.root_request, excluded);
@@ -1171,6 +1172,8 @@ struct PreparedAttempt {
     /// ADR-0073：最近一次实际执行的连接凭据代际；重试会重取快照，必须与
     /// 被拒的那次执行一致，不能复用首个 lease 的版本。
     attempt_credential_version: Option<crate::db::models::ProviderCredentialVersion>,
+    /// ADR-0111：最近一次实际执行的账号挂起条件写上下文。
+    attempt_account_hold: Option<AttemptAccountHoldContext>,
     response_continuation_available: Arc<AtomicBool>,
     first_token_timed_out: Option<Arc<AtomicBool>>,
     upstream_state: Arc<AtomicU8>,
@@ -1181,6 +1184,43 @@ struct PreparedAttempt {
     sent: Arc<AtomicBool>,
 }
 
+#[derive(Clone)]
+struct AttemptAccountHoldContext {
+    provider_revision: i64,
+    oauth_connection_id: Option<String>,
+    started_at_micros: i64,
+    source_operation: &'static str,
+    account_label: Option<String>,
+}
+
+impl AttemptAccountHoldContext {
+    fn from_execution(execution: &PreparedVendorExecution) -> Self {
+        Self {
+            provider_revision: execution.credential_version().provider_revision,
+            oauth_connection_id: execution.oauth_connection_id().map(str::to_owned),
+            started_at_micros: execution.started_at_micros(),
+            source_operation: execution.operation_name(),
+            account_label: execution.account_label_hint(),
+        }
+    }
+
+    fn to_evidence(
+        &self,
+        signal: &stravia_vendor_sdk::AccountHoldSignal,
+    ) -> crate::db::models::ProviderAccountHoldEvidence {
+        crate::db::models::ProviderAccountHoldEvidence {
+            provider_revision: self.provider_revision,
+            oauth_connection_id: self.oauth_connection_id.clone(),
+            started_at_micros: self.started_at_micros,
+            reason: signal.reason,
+            source_operation: self.source_operation.to_owned(),
+            account_label: self.account_label.clone(),
+            action_url: signal.action_url.clone(),
+            learn_more_url: signal.learn_more_url.clone(),
+        }
+    }
+}
+
 struct AttemptFailure {
     error: Box<ModelTurnError>,
     diagnostic: Box<crate::interaction_observation::FailureDiagnostic>,
@@ -1189,6 +1229,7 @@ struct AttemptFailure {
     try_next_target: bool,
     retry_after: Option<Duration>,
     transport_failure: Option<TransportFailure>,
+    account_hold: Option<stravia_vendor_sdk::AccountHoldSignal>,
 }
 
 impl AttemptFailure {
@@ -1212,6 +1253,7 @@ impl AttemptFailure {
             try_next_target: true,
             retry_after: None,
             transport_failure: None,
+            account_hold: None,
         }
     }
 
@@ -1234,11 +1276,17 @@ impl AttemptFailure {
             try_next_target: false,
             retry_after,
             transport_failure: None,
+            account_hold: None,
         }
     }
 
     fn with_transport_failure(mut self, transport_failure: Option<TransportFailure>) -> Self {
         self.transport_failure = transport_failure;
+        self
+    }
+
+    fn with_account_hold(mut self, signal: stravia_vendor_sdk::AccountHoldSignal) -> Self {
+        self.account_hold = Some(signal);
         self
     }
 
@@ -1265,6 +1313,7 @@ impl AttemptFailure {
             try_next_target: false,
             retry_after: None,
             transport_failure: None,
+            account_hold: None,
         }
     }
 
@@ -1741,6 +1790,7 @@ async fn prepare_attempt(
         execution: Some(execution.clone()),
         pinned_execution: execution.clone(),
         attempt_credential_version: Some(execution.credential_version()),
+        attempt_account_hold: Some(AttemptAccountHoldContext::from_execution(&execution)),
         response_continuation_available,
         first_token_timed_out: None,
         upstream_state: Arc::new(AtomicU8::new(UPSTREAM_NOT_STARTED)),
@@ -2298,6 +2348,7 @@ async fn drive_vendor_attempt(
                             terminal_output,
                             failure_observer.as_ref(),
                             prepared.attempt_credential_version,
+                            prepared.attempt_account_hold.as_ref(),
                             prepared
                                 .model_turn_registration
                                 .as_deref()
@@ -2326,6 +2377,7 @@ async fn drive_vendor_attempt(
                         terminal_output,
                         failure_observer.as_ref(),
                         prepared.attempt_credential_version,
+                        prepared.attempt_account_hold.as_ref(),
                         prepared
                             .model_turn_registration
                             .as_deref()
@@ -2417,6 +2469,7 @@ async fn drive_vendor_attempt(
                     terminal_output,
                     failure_observer.as_ref(),
                     prepared.attempt_credential_version,
+                    prepared.attempt_account_hold.as_ref(),
                     prepared
                         .model_turn_registration
                         .as_deref()
@@ -2482,6 +2535,7 @@ async fn drive_vendor_attempt(
                     terminal_output,
                     failure_observer.as_ref(),
                     prepared.attempt_credential_version,
+                    prepared.attempt_account_hold.as_ref(),
                     prepared
                         .model_turn_registration
                         .as_deref()
@@ -2527,6 +2581,7 @@ async fn drive_vendor_attempt(
                     terminal_output,
                     failure_observer.as_ref(),
                     prepared.attempt_credential_version,
+                    prepared.attempt_account_hold.as_ref(),
                     prepared
                         .model_turn_registration
                         .as_deref()
@@ -2605,15 +2660,26 @@ async fn finish_vendor_failure(
     terminal_output: tokio::sync::mpsc::OwnedPermit<VendorPublishedResult>,
     observer: Option<&crate::interaction_observation::RunObserver>,
     credential_version: Option<crate::db::models::ProviderCredentialVersion>,
+    account_hold_context: Option<&AttemptAccountHoldContext>,
     atomic_lease: Option<&crate::plugin::atomic_lease::AtomicLeaseGuard>,
 ) {
-    // ADR-0073：上游确认的凭据拒绝 → 持久化 Provider 失效。OAuth 恢复路径
-    // 在此之前已尝试刷新；走到这里的拒绝即恢复耗尽后的终态。条件写失败只
-    // 记 warn，不改变本失败的既有处理。
-    if failure.error.code == "provider_auth_error"
+    // ADR-0111：上游确定性账号受限/需验证证据 → 持久化账号挂起，不走凭据失效。
+    if let Some(signal) = failure.account_hold.as_ref()
+        && let Some(context) = account_hold_context
+    {
+        gateway
+            .record_provider_account_hold(
+                target.provider_id().as_str(),
+                context.to_evidence(signal),
+            )
+            .await;
+    } else if failure.error.code == "provider_auth_error"
         && failure.is_upstream()
         && let Some(version) = credential_version
     {
+        // ADR-0073：上游确认的凭据拒绝 → 持久化 Provider 失效。OAuth 恢复路径
+        // 在此之前已尝试刷新；走到这里的拒绝即恢复耗尽后的终态。条件写失败只
+        // 记 warn，不改变本失败的既有处理。
         gateway
             .mark_provider_credential_invalid(target.provider_id().as_str(), version)
             .await;
@@ -2654,6 +2720,18 @@ async fn finish_vendor_failure(
 fn classify_vendor_error(error: anyhow::Error) -> AttemptFailure {
     match error.downcast::<RuntimeError>() {
         Ok(error) => {
+            if let Some(signal) = error.account_hold_signal() {
+                return AttemptFailure::upstream(
+                    stravia_runtime_contract::protocol::ir::AiErrorKind::AuthorizationError,
+                    error.upstream_status(),
+                    "provider_account_held",
+                    "Provider account requires manual intervention",
+                    None,
+                )
+                .with_status(error.upstream_status())
+                .with_diagnostic_message(error.diagnostic_message().map(str::to_owned))
+                .with_account_hold(signal);
+            }
             if error.is_upstream_failure() {
                 return classify_upstream_failure(
                     error.model_error_kind(),
@@ -2734,6 +2812,18 @@ fn classify_vendor_kind(
     upstream_status: Option<u16>,
     diagnostic_message: Option<String>,
 ) -> AttemptFailure {
+    if let Some(signal) = kind.account_hold_signal() {
+        return AttemptFailure::upstream(
+            stravia_runtime_contract::protocol::ir::AiErrorKind::AuthorizationError,
+            upstream_status,
+            "provider_account_held",
+            "Provider account requires manual intervention",
+            None,
+        )
+        .with_status(upstream_status)
+        .with_diagnostic_message(diagnostic_message)
+        .with_account_hold(signal);
+    }
     let model_error_kind = kind.model_error_kind();
     let retry_after = kind.retry_after();
     let transport_failure = kind.transport_failure();

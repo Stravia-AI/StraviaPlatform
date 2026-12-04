@@ -76,6 +76,7 @@ pub(super) fn response(
         plan_label: None,
         account_label: None,
         billing,
+        verification: None,
     }
 }
 
@@ -451,6 +452,7 @@ fn parse_zai(payload: &Value) -> Result<AllowanceResponse, ()> {
         plan_label: plan,
         account_label: None,
         billing,
+        verification: None,
     })
 }
 
@@ -699,6 +701,7 @@ fn parse_wafer(payload: &Value) -> Result<AllowanceResponse, ()> {
         plan_label: plan,
         account_label: None,
         billing,
+        verification: None,
     })
 }
 

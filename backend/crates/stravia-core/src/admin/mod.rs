@@ -32,6 +32,7 @@ mod observation_masking;
 mod observation_test_support;
 #[cfg(feature = "test-support")]
 pub use observation_test_support::SeededInteraction;
+pub mod provider_account_hold;
 pub mod provider_allowance;
 mod provider_connection;
 pub(crate) mod routes;

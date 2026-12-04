@@ -78,6 +78,9 @@ fn parse(payload: &Value) -> Option<DiscoverResponse> {
         Some(value) => Some(value.as_object()?),
         None => None,
     };
+    let shared_experiments = payload
+        .get("sharedModelExperiments")
+        .and_then(Value::as_object);
     let default = match payload.get("defaultAgentModelId") {
         Some(value) => Some(resolve_reroute(value.as_str()?, reroutes)?),
         None => None,
@@ -98,7 +101,9 @@ fn parse(payload: &Value) -> Option<DiscoverResponse> {
                     continue;
                 };
                 let details = entry.as_object()?;
-                if details.get("disabled").and_then(Value::as_bool) == Some(true) {
+                if details.get("disabled").and_then(Value::as_bool) == Some(true)
+                    || is_orchestrator_entry(id, Some(details), shared_experiments)
+                {
                     continue;
                 }
                 let metadata = model_metadata(details)?;
@@ -222,6 +227,7 @@ fn parse(payload: &Value) -> Option<DiscoverResponse> {
             .and_then(|details| details.get("disabled"))
             .and_then(Value::as_bool)
             == Some(true)
+            || is_orchestrator_entry(id, details, shared_experiments)
         {
             continue;
         }
@@ -271,6 +277,7 @@ fn parse(payload: &Value) -> Option<DiscoverResponse> {
             .and_then(|details| details.get("disabled"))
             .and_then(Value::as_bool)
             == Some(true)
+            || is_orchestrator_entry(id, details, shared_experiments)
         {
             continue;
         }
@@ -311,6 +318,68 @@ fn parse(payload: &Value) -> Option<DiscoverResponse> {
         models,
         next_cursor: None,
     })
+}
+
+fn is_orchestrator_entry(
+    id: &str,
+    details: Option<&serde_json::Map<String, Value>>,
+    shared_experiments: Option<&serde_json::Map<String, Value>>,
+) -> bool {
+    if selector::is_orchestrator_id(id) {
+        return true;
+    }
+    let Some(details) = details else {
+        return false;
+    };
+    if details
+        .get("displayName")
+        .and_then(Value::as_str)
+        .is_some_and(selector::is_orchestrator_display_name)
+    {
+        return true;
+    }
+    has_plan_execute_config(details, shared_experiments)
+}
+
+fn has_plan_execute_config(
+    details: &serde_json::Map<String, Value>,
+    shared_experiments: Option<&serde_json::Map<String, Value>>,
+) -> bool {
+    if details
+        .get("ignoreExperimentNames")
+        .and_then(Value::as_array)
+        .is_some_and(|ignored| {
+            ignored
+                .iter()
+                .any(|name| name.as_str() == Some(selector::PLAN_EXECUTE_CONFIG_EXPERIMENT))
+        })
+    {
+        return false;
+    }
+    if let Some(value) = details
+        .get("modelExperiments")
+        .and_then(|exps| exps.get("experiments"))
+        .and_then(|map| map.get(selector::PLAN_EXECUTE_CONFIG_EXPERIMENT))
+    {
+        return selector::is_plan_execute_experiment(value);
+    }
+    let Some(shared) = shared_experiments else {
+        return false;
+    };
+    let Some(exp_ids) = details.get("modelExperimentIds").and_then(Value::as_array) else {
+        return false;
+    };
+    exp_ids
+        .iter()
+        .rev()
+        .filter_map(Value::as_str)
+        .find_map(|exp_id| {
+            shared
+                .get(exp_id)
+                .and_then(|exps| exps.get("experiments"))
+                .and_then(|map| map.get(selector::PLAN_EXECUTE_CONFIG_EXPERIMENT))
+        })
+        .is_some_and(selector::is_plan_execute_experiment)
 }
 
 fn resolve_reroute<'a>(
@@ -819,6 +888,115 @@ mod tests {
                 .map(|model| model.id.as_str())
                 .collect::<Vec<_>>(),
             ["first", "second"]
+        );
+    }
+
+    #[test]
+    fn filters_orchestrator_models_from_ccpa_catalog() {
+        let result = parse(&json!({
+            "defaultAgentModelId": "gemini-pro-orchestrator",
+            "agentModelSorts": [{"groups": [{"modelIds": [
+                "gemini-pro-orchestrator",
+                "gemini-pro-orchestrator-neon",
+                "gemini-pro-coordinator",
+                "gemini-flash-worker-agy",
+                "gemini-4-orch-high",
+                "legacy-orch-alias",
+                "opaque-orch-display",
+                "plan-exec-inline",
+                "plan-exec-shared",
+                "plan-exec-overridden",
+                "plan-exec-ignored",
+                "gemini-4-neon-high",
+                "gemini-4-hydrogen-medium",
+                "gemini-4-hydrogen-high",
+                "pytorch-1"
+            ]}]}],
+            "deprecatedModelIds": {
+                "legacy-orch-alias": {"newModelId": "gemini-pro-orchestrator-argon"}
+            },
+            "imageGenerationModelIds": ["gemini-pro-orchestrator", "gemini-3.1-flash-image"],
+            "webSearchModelIds": ["gemini-pro-coordinator", "search-ok"],
+            "sharedModelExperiments": {
+                "exp-plan-exec": {
+                    "experiments": {
+                        "plan-execute-config": {
+                            "stringValue": "{\"executionModel\": \"MODEL_PLACEHOLDER_M669\"}"
+                        }
+                    }
+                }
+            },
+            "models": {
+                "gemini-pro-orchestrator": {"displayName": "Orchestrator"},
+                "gemini-pro-orchestrator-neon": {"displayName": "Orchestrator (Neon)"},
+                "gemini-pro-orchestrator-argon": {"displayName": "Orchestrator (Argon)"},
+                "gemini-pro-coordinator": {"displayName": "Coordinator"},
+                "gemini-flash-worker-agy": {"displayName": "Gemini 4 Hydrogen (Orchestrator)"},
+                "gemini-4-orch-high": {"displayName": "Gemini 4 (High)"},
+                "opaque-orch-display": {"displayName": "Gemini 4 Hydrogen (Orchestrator)"},
+                "plan-exec-inline": {
+                    "displayName": "Gemini Experimental",
+                    "modelExperiments": {
+                        "experiments": {
+                            "plan-execute-config": {
+                                "stringValue": "{\"executionModel\": \"MODEL_PLACEHOLDER_M669\"}"
+                            }
+                        }
+                    }
+                },
+                "plan-exec-shared": {
+                    "displayName": "Gemini Shared PlanExec",
+                    "modelExperimentIds": ["exp-plan-exec"]
+                },
+                "plan-exec-overridden": {
+                    "displayName": "Regular Overridden",
+                    "modelExperimentIds": ["exp-plan-exec"],
+                    "modelExperiments": {
+                        "experiments": {
+                            "plan-execute-config": {"stringValue": ""}
+                        }
+                    }
+                },
+                "plan-exec-ignored": {
+                    "displayName": "Regular Ignored",
+                    "modelExperimentIds": ["exp-plan-exec"],
+                    "ignoreExperimentNames": ["plan-execute-config"]
+                },
+                "gemini-4-neon-high": {"displayName": "Gemini 4 Neon (High)"},
+                "gemini-4-hydrogen-medium": {"displayName": "Gemini 4 Hydrogen (Medium)"},
+                "gemini-4-hydrogen-high": {"displayName": "Gemini 4 Hydrogen (High)"},
+                "pytorch-1": {"displayName": "Torch Preview"},
+                "gemini-3.1-flash-image": {"displayName": "Gemini 3.1 Flash Image"},
+                "search-ok": {"displayName": "Search"}
+            }
+        }))
+        .unwrap();
+
+        let ids: Vec<&str> = result
+            .models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "gemini-4-hydrogen",
+                "gemini-4-neon",
+                "plan-exec-ignored",
+                "plan-exec-overridden",
+                "pytorch-1",
+                "gemini-3.1-flash-image",
+                "search-ok",
+            ]
+        );
+        let hydrogen = result
+            .models
+            .iter()
+            .find(|model| model.id == "gemini-4-hydrogen")
+            .unwrap();
+        assert_eq!(
+            hydrogen.selector.as_deref(),
+            Some("gemini-4-hydrogen-medium")
         );
     }
 }

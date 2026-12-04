@@ -210,6 +210,7 @@ fn parse(bytes: &[u8], now: Option<i64>) -> Result<AllowanceResponse, PluginErro
             .as_ref()
             .and_then(|u| u.email.as_deref())]),
         billing: None,
+        verification: None,
     })
 }
 

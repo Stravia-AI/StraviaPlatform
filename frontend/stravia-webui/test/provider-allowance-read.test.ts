@@ -819,4 +819,95 @@ describe('provider allowance reads', () => {
       await h.cleanup()
     }
   })
+
+  test('passive list refresh updates verification error snapshots without fetched_at', async () => {
+    const verificationError = (url: string): ProviderAllowanceSnapshot => ({
+      ...target('a', false),
+      account_label: 'verify-user@example.test',
+      status: 'error',
+      missing_guarded_keys: [],
+      allowances: [],
+      models: [],
+      error: {
+        category: 'verification_required',
+        message: 'Account verification required',
+        verification: { kind: 'verify', url, learn_more_url: 'https://support.example.test/accounts/verify' },
+      },
+    })
+    const initialError = verificationError('https://accounts.example.test/verify?plt=initial')
+    const manualError = verificationError('https://accounts.example.test/verify?plt=manual')
+    const backgroundError = verificationError('https://accounts.example.test/verify?plt=background')
+    let listSnapshot = initialError
+    const h = harness(['a'], {
+      list: () => Promise.resolve([{ ...target('a', false), snapshot: listSnapshot }]),
+      refresh: () => {
+        listSnapshot = manualError
+        return Promise.resolve(manualError)
+      },
+    })
+    try {
+      h.controller.start()
+      await h.waitFor((snapshot) => snapshot.entries.length === 1 && !snapshot.loading)
+      expect(h.entry('a').credentialInvalid).toBe(false)
+      expect(h.entry('a').canRefresh).toBe(true)
+      expect(h.entry('a').snapshot?.error?.verification?.url).toBe('https://accounts.example.test/verify?plt=initial')
+
+      expect(await h.controller.refreshProvider('a')).toEqual({ status: 'refreshed' })
+      expect(h.entry('a').snapshot?.error?.verification?.url).toBe('https://accounts.example.test/verify?plt=manual')
+
+      // 两个快照都没有 fetched_at 时，被动列表刷新拿到更新时间戳的 targetSnapshot 后应同步最新验证链接。
+      h.client.setQueryData(['provider-allowance', 'a'], manualError, { updatedAt: Date.now() - 10_000 })
+      listSnapshot = backgroundError
+      await h.controller.retryTargets()
+      await h.waitFor(
+        () => h.entry('a').snapshot?.error?.verification?.url === 'https://accounts.example.test/verify?plt=background',
+      )
+      expect(h.entry('a').snapshot?.account_label).toBe('verify-user@example.test')
+
+      // 当手动刷新快照比列表元数据更新时，旧列表快照不应覆盖新的验证链接。
+      h.client.setQueryData(['provider-allowance', 'a'], manualError, { updatedAt: Date.now() + 60_000 })
+      listSnapshot = initialError
+      await h.controller.retryTargets()
+      expect(h.entry('a').snapshot?.error?.verification?.url).toBe('https://accounts.example.test/verify?plt=manual')
+    } finally {
+      await h.cleanup()
+    }
+  })
+
+  test('passive list refresh reconciles account_hold even when cached snapshot fetched_at is unchanged', async () => {
+    const fixedFetchedAt = '2026-12-01T10:00:00Z'
+    const hold = {
+      reason: 'verification_required' as const,
+      action_url: 'https://accounts.example.test/verify?plt=hold',
+      held_at: '2026-12-01T10:05:00Z',
+      updated_at: '2026-12-01T10:05:00Z',
+    }
+    let currentHold: typeof hold | null = hold
+    const makeSnapshot = (): ProviderAllowanceSnapshot => ({
+      ...allowance('a', 'cached'),
+      fetched_at: fixedFetchedAt,
+      account_hold: currentHold,
+    })
+    const h = harness(['a'], {
+      list: () => Promise.resolve([{ ...target('a', false), account_hold: currentHold, snapshot: makeSnapshot() }]),
+      refresh: () => Promise.resolve(makeSnapshot()),
+    })
+    try {
+      h.controller.start()
+      await h.waitFor((snapshot) => snapshot.entries.length === 1 && !snapshot.loading)
+      // Populate observer snapshot cache via manual refresh so observerSnapshot has the same fetched_at.
+      expect(await h.controller.refreshProvider('a')).toEqual({ status: 'refreshed' })
+      expect(h.entry('a').target.account_hold).toEqual(hold)
+      expect(h.entry('a').snapshot?.account_hold).toEqual(hold)
+
+      // Simulate manual reset clearing account_hold without changing fetched_at on the cached snapshot.
+      h.client.setQueryData(['provider-allowance', 'a'], makeSnapshot(), { updatedAt: Date.now() - 10_000 })
+      currentHold = null
+      await h.controller.retryTargets()
+      await h.waitFor(() => h.entry('a').target.account_hold === null)
+      expect(h.entry('a').snapshot?.account_hold).toBeNull()
+    } finally {
+      await h.cleanup()
+    }
+  })
 })

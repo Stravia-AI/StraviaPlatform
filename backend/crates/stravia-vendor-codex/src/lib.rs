@@ -791,6 +791,11 @@ pub(crate) fn ensure_success(
             upstream_status: Some(status),
         });
     }
+    if let Some(account_hold) =
+        stravia_vendor_common::account_hold::classify_openai_account_hold(status, &body)
+    {
+        return Err(account_hold);
+    }
     let mut error = common::upstream_error(status, &headers, &body);
     error.message = format!("{label} failed: {}", error.message);
     Err(error)

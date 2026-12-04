@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, fmt, str::FromStr};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeSeq};
 use sqlx::{FromRow, types::Json};
+pub use stravia_vendor_sdk::AccountHoldReason;
 use stravia_vendor_sdk::{ConnectionCheckVerification, ValidationIssue};
 
 use crate::pricing::{DisplayCurrency, DisplayMoney};
@@ -255,6 +256,71 @@ impl AllowanceSuspensionState {
             earliest_reset_at: self.earliest_reset_at,
         })
     }
+}
+
+/// ADR-0111：上游账号受限或需人工干预的对外投影。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderAccountHold {
+    pub reason: stravia_vendor_sdk::AccountHoldReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_operation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub learn_more_url: Option<String>,
+    pub held_at: String,
+    pub updated_at: String,
+}
+
+/// ADR-0111：`provider_account_holds` 持久化状态（保留清除水位，防止旧在途请求复活挂起）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderAccountHoldState {
+    pub held: bool,
+    pub reason: Option<stravia_vendor_sdk::AccountHoldReason>,
+    pub source_operation: Option<String>,
+    pub account_label: Option<String>,
+    pub action_url: Option<String>,
+    pub learn_more_url: Option<String>,
+    pub held_at: Option<String>,
+    pub updated_at: String,
+    pub evidence_revision: i64,
+    pub evidence_oauth_connection_id: Option<String>,
+    pub evidence_at_micros: i64,
+    pub cleared_at_micros: i64,
+}
+
+impl ProviderAccountHoldState {
+    pub fn hold(&self) -> Option<ProviderAccountHold> {
+        if !self.held {
+            return None;
+        }
+        Some(ProviderAccountHold {
+            reason: self.reason?,
+            source_operation: self.source_operation.clone(),
+            account_label: self.account_label.clone(),
+            action_url: self.action_url.clone(),
+            learn_more_url: self.learn_more_url.clone(),
+            held_at: self.held_at.clone()?,
+            updated_at: self.updated_at.clone(),
+        })
+    }
+}
+
+/// ADR-0111：记录账号挂起时的代际与证据载体。
+/// 绑定 `oauth_connection_id`（而非 `status_version`），因为 OAuth Token 刷新
+/// 不会解决账号封禁/验证，但重新授权会更换 `connection_id`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderAccountHoldEvidence {
+    pub provider_revision: i64,
+    pub oauth_connection_id: Option<String>,
+    pub started_at_micros: i64,
+    pub reason: stravia_vendor_sdk::AccountHoldReason,
+    pub source_operation: String,
+    pub account_label: Option<String>,
+    pub action_url: Option<String>,
+    pub learn_more_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, PartialEq, Eq)]

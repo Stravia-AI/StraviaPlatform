@@ -3,6 +3,7 @@
 //! host via `stravia:codec@1.0.0` and `stravia:platform@1.0.0`.
 
 pub mod account;
+pub mod account_hold;
 pub mod common;
 pub mod connection_check;
 pub mod gemini;

@@ -6,9 +6,26 @@ use stravia_vendor_common::common::plugin_error;
 use stravia_vendor_common::plan::display_name;
 use stravia_vendor_sdk::{
     AllowanceAmount, AllowanceBilling, AllowanceBillingKind, AllowanceBillingPeriod,
-    AllowanceBillingPrice, AllowanceItem, AllowanceResponse, ErrorKind, GuestHost, PluginError,
-    ProviderSnapshot,
+    AllowanceBillingPrice, AllowanceItem, AllowanceResponse, AllowanceVerification, ErrorKind,
+    GuestHost, PluginError, ProviderSnapshot,
 };
+
+fn verification_response(
+    account_label: Option<String>,
+    plan_label: Option<String>,
+    verification: AllowanceVerification,
+) -> AllowanceResponse {
+    AllowanceResponse {
+        resets: None,
+        reset_result: None,
+        allowances: Vec::new(),
+        models: Vec::new(),
+        plan_label,
+        account_label,
+        billing: None,
+        verification: Some(verification),
+    }
+}
 
 pub(crate) fn execute(
     host: &GuestHost,
@@ -16,20 +33,29 @@ pub(crate) fn execute(
 ) -> Result<AllowanceResponse, PluginError> {
     let backend = crate::aicode::ApiBackend::from_provider(provider)?;
     let stored = |key: &str| provider.credentials.get(key).and_then(Value::as_str);
+    let account_label = first_account_label([stored("email"), stored("name")]);
     if backend == crate::aicode::ApiBackend::Aicode {
-        let payload = crate::aicode::fetch_quota_status(host, provider).map_err(|failure| {
-            if failure
-                .status
-                .is_some_and(|status| crate::aicode::is_insufficient_scope(status, &failure.body))
-            {
-                crate::aicode::record_scope_cooldown(chrono::Utc::now().timestamp_millis());
-                return plugin_error(
-                    ErrorKind::Auth,
-                    "Antigravity AICode requires the auth/aicode OAuth scope; re-authorize the account",
-                );
+        let payload = match crate::aicode::fetch_quota_status(host, provider) {
+            Ok(payload) => payload,
+            Err(failure) => {
+                if failure.status.is_some_and(|status| {
+                    crate::aicode::is_insufficient_scope(status, &failure.body)
+                }) {
+                    crate::aicode::record_scope_cooldown(chrono::Utc::now().timestamp_millis());
+                    return Err(plugin_error(
+                        ErrorKind::Auth,
+                        "Antigravity AICode requires the auth/aicode OAuth scope; re-authorize the account",
+                    ));
+                }
+                if let Some(status) = failure.status
+                    && let Some(verification) =
+                        crate::client::extract_verification_from_error_body(status, &failure.body)
+                {
+                    return Ok(verification_response(account_label, None, verification));
+                }
+                return Err(failure.error);
             }
-            failure.error
-        })?;
+        };
         let summary = payload.get("quotaSummary").unwrap_or(&payload);
         let mut response = parse(summary).ok_or_else(|| {
             plugin_error(
@@ -37,7 +63,7 @@ pub(crate) fn execute(
                 "Upstream AICode quota summary has no valid allowances or an unsupported shape",
             )
         })?;
-        response.account_label = first_account_label([stored("email"), stored("name")]);
+        response.account_label = account_label;
         if let Ok(license) = crate::aicode::fetch_licenses(host, provider) {
             response.plan_label = license.tier_display_name.as_deref().and_then(display_name);
             response.billing = billing_for_plan(response.plan_label.as_deref());
@@ -45,12 +71,49 @@ pub(crate) fn execute(
         return Ok(response);
     }
     let project = crate::client::project(host, provider)?;
-    let payload = crate::client::post_json(
+    let payload = match crate::client::post_json_detailed(
         host,
         provider,
         "retrieveUserQuotaSummary",
         &json!({"project": project}),
-    )?;
+    ) {
+        Ok(payload) => payload,
+        Err(crate::client::DetailedHttpError::Http {
+            status,
+            body,
+            error,
+        }) => {
+            if let Some(mut verification) =
+                crate::client::extract_verification_from_error_body(status, &body)
+            {
+                let mut plan = None;
+                if verification.url.is_none()
+                    && let Ok(discovery) = crate::client::post_json(
+                        host,
+                        provider,
+                        "loadCodeAssist",
+                        &json!({"metadata":{"ideType":"ANTIGRAVITY"}}),
+                    )
+                {
+                    plan = plan_label(&discovery);
+                    if let Some(fallback) =
+                        crate::client::extract_verification_from_load_code_assist(&discovery)
+                    {
+                        if fallback.url.is_some() {
+                            verification.kind = fallback.kind;
+                            verification.url = fallback.url;
+                        }
+                        if verification.learn_more_url.is_none() {
+                            verification.learn_more_url = fallback.learn_more_url;
+                        }
+                    }
+                }
+                return Ok(verification_response(account_label, plan, verification));
+            }
+            return Err(error);
+        }
+        Err(crate::client::DetailedHttpError::Other(error)) => return Err(error),
+    };
     let mut response = parse(&payload).ok_or_else(|| {
         plugin_error(
             ErrorKind::upstream_unknown(),
@@ -58,7 +121,7 @@ pub(crate) fn execute(
         )
     })?;
     // 登录时由 Google id_token 的 `email`、`name` 声明保存。
-    response.account_label = first_account_label([stored("email"), stored("name")]);
+    response.account_label = account_label;
     // 等级只是附加展示信息，与 Command Code 的订阅查询一致：该请求失败时不让额度读取失败。
     let discovery = crate::client::post_json(
         host,
@@ -147,6 +210,7 @@ fn parse(payload: &Value) -> Option<AllowanceResponse> {
         plan_label: None,
         account_label: None,
         billing: None,
+        verification: None,
     })
 }
 

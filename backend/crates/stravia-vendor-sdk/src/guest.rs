@@ -14,6 +14,147 @@ pub use crate::bindings::stravia::vendor::types::{
     ErrorKind, ModelErrorKind, PluginError, UpstreamFailure,
 };
 
+const ACCOUNT_HOLD_SIGNAL_PREFIX: &str = "account_hold:v1:";
+const MAX_ACCOUNT_HOLD_SIGNAL_LEN: usize = 10 * 1024;
+const MAX_ACCOUNT_HOLD_URL_LEN: usize = 4096;
+
+/// Canonical reason why an upstream account requires manual intervention before
+/// routing can resume (ADR-0111).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountHoldReason {
+    VerificationRequired,
+    AppealRequired,
+    AccountSuspended,
+}
+
+impl AccountHoldReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::VerificationRequired => "verification_required",
+            Self::AppealRequired => "appeal_required",
+            Self::AccountSuspended => "account_suspended",
+        }
+    }
+
+    pub fn model_error_kind_tag(self) -> &'static str {
+        match self {
+            Self::VerificationRequired => "account_verification_required",
+            Self::AppealRequired => "account_appeal_required",
+            Self::AccountSuspended => "account_suspended",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "verification_required" | "account_verification_required" => {
+                Some(Self::VerificationRequired)
+            }
+            "appeal_required" | "account_appeal_required" => Some(Self::AppealRequired),
+            "account_suspended" => Some(Self::AccountSuspended),
+            _ => None,
+        }
+    }
+}
+
+/// Structured account-hold signal carried across the WIT boundary via
+/// `model-error-kind::other(string)` without changing the WIT ABI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountHoldSignal {
+    pub reason: AccountHoldReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learn_more_url: Option<String>,
+}
+
+impl AccountHoldSignal {
+    pub fn new(reason: AccountHoldReason) -> Self {
+        Self {
+            reason,
+            action_url: None,
+            learn_more_url: None,
+        }
+    }
+
+    pub fn with_urls(
+        reason: AccountHoldReason,
+        action_url: Option<String>,
+        learn_more_url: Option<String>,
+    ) -> Self {
+        Self {
+            reason,
+            action_url: action_url.and_then(|url| sanitize_account_hold_url(&url)),
+            learn_more_url: learn_more_url.and_then(|url| sanitize_account_hold_url(&url)),
+        }
+    }
+
+    pub fn to_model_error_kind(&self) -> ModelErrorKind {
+        let sanitized = Self::with_urls(
+            self.reason,
+            self.action_url.clone(),
+            self.learn_more_url.clone(),
+        );
+        if sanitized.action_url.is_none() && sanitized.learn_more_url.is_none() {
+            return ModelErrorKind::Other(sanitized.reason.model_error_kind_tag().to_owned());
+        }
+        if let Ok(json) = serde_json::to_string(&sanitized) {
+            let encoded = format!("{ACCOUNT_HOLD_SIGNAL_PREFIX}{json}");
+            if encoded.len() <= MAX_ACCOUNT_HOLD_SIGNAL_LEN {
+                return ModelErrorKind::Other(encoded);
+            }
+        }
+        ModelErrorKind::Other(sanitized.reason.model_error_kind_tag().to_owned())
+    }
+
+    pub fn from_model_error_kind(kind: &ModelErrorKind) -> Option<Self> {
+        let ModelErrorKind::Other(raw) = kind else {
+            return None;
+        };
+        if let Some(reason) = AccountHoldReason::parse(raw) {
+            return Some(Self::new(reason));
+        }
+        let json = raw.strip_prefix(ACCOUNT_HOLD_SIGNAL_PREFIX)?;
+        if raw.len() > MAX_ACCOUNT_HOLD_SIGNAL_LEN {
+            return None;
+        }
+        let parsed = serde_json::from_str::<Self>(json).ok()?;
+        Some(Self::with_urls(
+            parsed.reason,
+            parsed.action_url,
+            parsed.learn_more_url,
+        ))
+    }
+}
+
+pub fn sanitize_account_hold_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ACCOUNT_HOLD_URL_LEN
+        || trimmed
+            .bytes()
+            .any(|byte| byte <= 0x20 || byte == 0x7f || byte == b'<' || byte == b'>')
+    {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 /// Recognized transport-specific failures. Unknown wire values are not evidence
 /// that replaying a request on another transport is safe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +210,26 @@ impl ErrorKind {
     /// Upstream failure without a known canonical model classification.
     pub fn upstream_unknown() -> Self {
         Self::upstream(None, None)
+    }
+
+    /// Upstream failure indicating the provider account requires manual
+    /// verification, appeal, or suspension resolution (ADR-0111).
+    pub fn upstream_account_hold(signal: AccountHoldSignal) -> Self {
+        Self::Upstream(UpstreamFailure {
+            model_error_kind: Some(signal.to_model_error_kind()),
+            retry_after_milliseconds: None,
+            transport_failure: None,
+        })
+    }
+
+    pub fn account_hold_signal(&self) -> Option<AccountHoldSignal> {
+        match self {
+            Self::Upstream(failure) => failure
+                .model_error_kind
+                .as_ref()
+                .and_then(AccountHoldSignal::from_model_error_kind),
+            _ => None,
+        }
     }
 
     pub fn model_error_kind(&self) -> Option<stravia_protocol_contract::protocol::ir::AiErrorKind> {
@@ -163,6 +324,40 @@ mod error_conversion_tests {
         let kind = ModelErrorKind::Other("future-kind".into());
         assert_eq!(AiErrorKind::from(&kind), AiErrorKind::Unknown);
         assert!(matches!(&kind, ModelErrorKind::Other(name) if name == "future-kind"));
+    }
+
+    #[test]
+    fn account_hold_signal_round_trips_bare_and_with_validated_urls() {
+        let bare = AccountHoldSignal::new(AccountHoldReason::AccountSuspended);
+        let kind = ErrorKind::upstream_account_hold(bare.clone());
+        assert_eq!(kind.account_hold_signal(), Some(bare));
+        assert!(matches!(
+            &kind,
+            ErrorKind::Upstream(UpstreamFailure {
+                model_error_kind: Some(ModelErrorKind::Other(tag)),
+                ..
+            }) if tag == "account_suspended"
+        ));
+
+        let with_urls = AccountHoldSignal::with_urls(
+            AccountHoldReason::VerificationRequired,
+            Some("https://accounts.google.com/signin/continue?plt=abc".into()),
+            Some("https://user:pass@evil.example/phish".into()),
+        );
+        assert_eq!(with_urls.learn_more_url, None);
+        let round_trip = ErrorKind::upstream_account_hold(with_urls.clone()).account_hold_signal();
+        assert_eq!(round_trip, Some(with_urls));
+
+        let invalid_scheme = AccountHoldSignal::with_urls(
+            AccountHoldReason::AppealRequired,
+            Some("javascript:alert(1)".into()),
+            Some("https://support.google.com/accounts/answer/1".into()),
+        );
+        assert_eq!(invalid_scheme.action_url, None);
+        assert_eq!(
+            invalid_scheme.learn_more_url.as_deref(),
+            Some("https://support.google.com/accounts/answer/1")
+        );
     }
 
     #[test]
@@ -766,6 +961,28 @@ pub struct ModelAllowance {
     pub allowances: Vec<AllowanceItem>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowanceVerificationKind {
+    #[default]
+    Verify,
+    Appeal,
+}
+
+/// Account verification or appeal required by the upstream service before
+/// allowance data can be read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowanceVerification {
+    #[serde(default)]
+    pub kind: AllowanceVerificationKind,
+    /// Absolute HTTP(S) URL where the user can verify their account or submit an appeal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Optional absolute HTTP(S) documentation URL explaining the requirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learn_more_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AllowanceResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -787,6 +1004,9 @@ pub struct AllowanceResponse {
     /// Absent means unknown, never "pay as you go".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing: Option<AllowanceBilling>,
+    /// Upstream account verification or appeal required before allowances can be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<AllowanceVerification>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

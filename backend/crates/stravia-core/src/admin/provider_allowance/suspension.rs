@@ -88,5 +88,9 @@ pub(super) async fn decorate(
         .allowance_suspension(&snapshot.provider_id)
         .await?
         .and_then(|state| state.suspension());
+    snapshot.account_hold = store
+        .account_hold(&snapshot.provider_id)
+        .await?
+        .and_then(|state| state.hold());
     Ok(())
 }

@@ -1,5 +1,6 @@
 import type { ProviderCostPlan } from './money'
 import type { ProviderOAuthStatus } from './oauth'
+import type { AllowanceSuspension, ProviderAccountHold } from './provider-allowance'
 import type { RoutePurpose, ThinkingLevelMapping } from './route'
 
 export interface Provider {
@@ -24,7 +25,9 @@ export interface Provider {
   /** ADR-0073: `ok` | `invalid` — upstream confirmed rejection of the current credentials. */
   credential_status?: string
   credential_invalid_at?: string | null
-  allowance_suspension?: import('./provider-allowance').AllowanceSuspension | null
+  allowance_suspension?: AllowanceSuspension | null
+  /** ADR-0111: persisted upstream account restriction requiring manual verification, appeal, or reset. */
+  account_hold?: ProviderAccountHold | null
   /** Current effective cost plan; null means usage-based (default). */
   cost_plan?: ProviderCostPlan | null
   /** Upstream model inventory summary; only `GET /providers` rows carry it. */

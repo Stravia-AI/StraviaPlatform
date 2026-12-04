@@ -250,6 +250,7 @@ fn parse_xai(body: &[u8], now: i64) -> Result<AllowanceResponse, ()> {
         plan_label: None,
         account_label: None,
         billing: None,
+        verification: None,
     })
 }
 

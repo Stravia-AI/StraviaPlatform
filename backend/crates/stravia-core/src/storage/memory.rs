@@ -69,6 +69,8 @@ pub struct MemoryStorage {
         Arc<RwLock<std::collections::HashMap<String, std::collections::BTreeMap<String, String>>>>,
     allowance_suspensions:
         Arc<RwLock<std::collections::HashMap<String, crate::db::models::AllowanceSuspensionState>>>,
+    account_holds:
+        Arc<RwLock<std::collections::HashMap<String, crate::db::models::ProviderAccountHoldState>>>,
     provider_cost_plans: Arc<RwLock<Vec<ProviderCostPlan>>>,
     api_key_spends: Arc<RwLock<std::collections::HashMap<String, ApiKeySpend>>>,
     plugin_store: PluginStore,
@@ -117,6 +119,7 @@ impl MemoryStorage {
             oauth_credentials,
             allowance_guards: Arc::new(RwLock::new(std::collections::HashMap::new())),
             allowance_suspensions: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            account_holds: Arc::new(RwLock::new(std::collections::HashMap::new())),
             provider_cost_plans: Arc::new(RwLock::new(Vec::new())),
             api_key_spends: Arc::new(RwLock::new(std::collections::HashMap::new())),
             plugin_store,
@@ -467,6 +470,22 @@ impl ProviderStore for MemoryStorage {
         if reset_credential_status {
             provider.credential_status = "ok".to_string();
             provider.credential_invalid_at = None;
+            let now_micros = chrono::Utc::now().timestamp_micros();
+            let mut holds = self.account_holds.write().await;
+            if let Some(state) = holds.get_mut(id) {
+                state.held = false;
+                state.reason = None;
+                state.source_operation = None;
+                state.account_label = None;
+                state.action_url = None;
+                state.learn_more_url = None;
+                state.held_at = None;
+                state.updated_at = now_rfc3339();
+                state.cleared_at_micros = state
+                    .cleared_at_micros
+                    .max(state.evidence_at_micros)
+                    .max(now_micros);
+            }
         }
         provider.revision += 1;
         provider.updated_at = now_rfc3339();
@@ -521,6 +540,7 @@ impl ProviderStore for MemoryStorage {
         oauth_credentials.remove(id);
         self.allowance_guards.write().await.remove(id);
         self.allowance_suspensions.write().await.remove(id);
+        self.account_holds.write().await.remove(id);
         for route in routes.iter_mut() {
             route
                 .targets
@@ -578,6 +598,22 @@ impl ProviderStore for MemoryStorage {
         if result.success && result.credentials_verified {
             provider.credential_status = "ok".to_string();
             provider.credential_invalid_at = None;
+            let now_micros = chrono::Utc::now().timestamp_micros();
+            let mut holds = self.account_holds.write().await;
+            if let Some(state) = holds.get_mut(provider_id) {
+                state.held = false;
+                state.reason = None;
+                state.source_operation = None;
+                state.account_label = None;
+                state.action_url = None;
+                state.learn_more_url = None;
+                state.held_at = None;
+                state.updated_at = now_rfc3339();
+                state.cleared_at_micros = state
+                    .cleared_at_micros
+                    .max(state.evidence_at_micros)
+                    .max(now_micros);
+            }
         }
         provider.revision += 1;
         provider.updated_at = now_rfc3339();
@@ -750,6 +786,145 @@ impl ProviderStore for MemoryStorage {
             .await
             .iter()
             .filter(|(_, state)| state.suspended)
+            .map(|(id, _)| id.clone())
+            .collect())
+    }
+
+    async fn record_account_hold(
+        &self,
+        id: &str,
+        evidence: &crate::db::models::ProviderAccountHoldEvidence,
+    ) -> anyhow::Result<bool> {
+        let providers = self.providers.read().await;
+        if !providers
+            .iter()
+            .any(|provider| provider.id == id && provider.revision == evidence.provider_revision)
+        {
+            return Ok(false);
+        }
+        let oauth = self.oauth_credentials.credentials.read().await;
+        let current_connection_id = oauth
+            .get(id)
+            .map(|credential| credential.connection_id.as_str());
+        if current_connection_id != evidence.oauth_connection_id.as_deref() {
+            return Ok(false);
+        }
+        let mut holds = self.account_holds.write().await;
+        let now = now_rfc3339();
+        if let Some(existing) = holds.get_mut(id) {
+            if evidence.started_at_micros <= existing.cleared_at_micros
+                || evidence.started_at_micros < existing.evidence_at_micros
+            {
+                return Ok(false);
+            }
+            let same_held_reason = existing.held && existing.reason == Some(evidence.reason);
+            let held_at = if existing.held {
+                existing.held_at.clone().or_else(|| Some(now.clone()))
+            } else {
+                Some(now.clone())
+            };
+            existing.held = true;
+            existing.reason = Some(evidence.reason);
+            existing.source_operation = Some(evidence.source_operation.clone());
+            if let Some(label) = &evidence.account_label {
+                existing.account_label = Some(label.clone());
+            }
+            existing.action_url = evidence.action_url.clone().or_else(|| {
+                same_held_reason
+                    .then(|| existing.action_url.clone())
+                    .flatten()
+            });
+            existing.learn_more_url = evidence.learn_more_url.clone().or_else(|| {
+                same_held_reason
+                    .then(|| existing.learn_more_url.clone())
+                    .flatten()
+            });
+            existing.held_at = held_at;
+            existing.updated_at = now;
+            existing.evidence_revision = evidence.provider_revision;
+            existing.evidence_oauth_connection_id = evidence.oauth_connection_id.clone();
+            existing.evidence_at_micros = evidence.started_at_micros;
+            return Ok(true);
+        }
+        holds.insert(
+            id.to_owned(),
+            crate::db::models::ProviderAccountHoldState {
+                held: true,
+                reason: Some(evidence.reason),
+                source_operation: Some(evidence.source_operation.clone()),
+                account_label: evidence.account_label.clone(),
+                action_url: evidence.action_url.clone(),
+                learn_more_url: evidence.learn_more_url.clone(),
+                held_at: Some(now.clone()),
+                updated_at: now,
+                evidence_revision: evidence.provider_revision,
+                evidence_oauth_connection_id: evidence.oauth_connection_id.clone(),
+                evidence_at_micros: evidence.started_at_micros,
+                cleared_at_micros: 0,
+            },
+        );
+        Ok(true)
+    }
+
+    async fn clear_account_hold(&self, id: &str, cleared_at_micros: i64) -> anyhow::Result<bool> {
+        let providers = self.providers.read().await;
+        let Some(provider) = providers.iter().find(|provider| provider.id == id) else {
+            return Ok(false);
+        };
+        let revision = provider.revision;
+        drop(providers);
+        let mut holds = self.account_holds.write().await;
+        let now = now_rfc3339();
+        if let Some(existing) = holds.get_mut(id) {
+            let was_held = existing.held;
+            existing.held = false;
+            existing.reason = None;
+            existing.source_operation = None;
+            existing.account_label = None;
+            existing.action_url = None;
+            existing.learn_more_url = None;
+            existing.held_at = None;
+            existing.updated_at = now;
+            existing.cleared_at_micros = existing
+                .cleared_at_micros
+                .max(existing.evidence_at_micros)
+                .max(cleared_at_micros);
+            return Ok(was_held);
+        }
+        holds.insert(
+            id.to_owned(),
+            crate::db::models::ProviderAccountHoldState {
+                held: false,
+                reason: None,
+                source_operation: None,
+                account_label: None,
+                action_url: None,
+                learn_more_url: None,
+                held_at: None,
+                updated_at: now,
+                evidence_revision: revision,
+                evidence_oauth_connection_id: None,
+                evidence_at_micros: 0,
+                cleared_at_micros,
+            },
+        );
+        Ok(false)
+    }
+
+    async fn account_hold(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<crate::db::models::ProviderAccountHoldState>> {
+        Ok(self.account_holds.read().await.get(id).cloned())
+    }
+
+    async fn account_held_provider_ids(&self) -> anyhow::Result<std::collections::HashSet<String>> {
+        Ok(self
+            .account_holds
+            .read()
+            .await
+            .iter()
+            .filter(|(_, state)| state.held)
             .map(|(id, _)| id.clone())
             .collect())
     }

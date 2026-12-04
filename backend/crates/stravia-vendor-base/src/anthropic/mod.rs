@@ -195,6 +195,10 @@ fn infer(
     ensure_success(
         &response,
         "Anthropic inference",
+        stravia_vendor_common::account_hold::is_official_host(
+            &provider.base_url,
+            &["api.anthropic.com"],
+        ),
         Some(crate::generic::classify_anthropic_error),
     )?;
     common::decode_inference_with_error_classifier(
@@ -245,7 +249,15 @@ fn discover(
         },
         &crate::net_options(),
     )?;
-    ensure_success(&response, "Anthropic model discovery", None)?;
+    ensure_success(
+        &response,
+        "Anthropic model discovery",
+        stravia_vendor_common::account_hold::is_official_host(
+            &provider.base_url,
+            &["api.anthropic.com"],
+        ),
+        None,
+    )?;
     let bytes = stravia_vendor_sdk::read_http_body(&response, MAX_MODELS_BODY)?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|_| retryable("Anthropic model discovery returned invalid JSON"))?;
@@ -434,6 +446,7 @@ fn credential<'a>(provider: &'a ProviderSnapshot, key: &str) -> Option<&'a str> 
 fn ensure_success(
     response: &stravia_vendor_sdk::net::HttpResponse,
     label: &str,
+    official_anthropic: bool,
     classify: Option<fn(&Value, bool) -> Option<PluginError>>,
 ) -> Result<u16, PluginError> {
     let status = response.status()?;
@@ -442,6 +455,12 @@ fn ensure_success(
     }
     let headers = response.headers()?;
     let bytes = stravia_vendor_sdk::read_http_body(response, MAX_ERROR_BODY)?;
+    if official_anthropic
+        && let Some(account_hold) =
+            stravia_vendor_common::account_hold::classify_anthropic_account_hold(status, &bytes)
+    {
+        return Err(account_hold);
+    }
     // 受保护推理回放被拒是可恢复错误：交给分类器标记为
     // ProtectedReasoningRejected，宿主剥离签名/密文后重试。
     if let Some(classify) = classify

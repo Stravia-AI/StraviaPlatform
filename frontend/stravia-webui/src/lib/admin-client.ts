@@ -15,6 +15,7 @@ import type {
   PlatformLlmConfigView,
   UpdatePlatformLlmConfig,
   NewProviderCostPlan,
+  ProviderAccountHoldResumeResult,
   ProviderCostPlan,
   CredentialRuleCatalog,
   CredentialMatch,
@@ -417,6 +418,10 @@ export const admin = {
     test: (id: string, input: ProviderConnectionCheckInput = {}) =>
       request<ProviderConnectionCheckResult>('POST', `/providers/${encodeURIComponent(id)}/test`, input),
     testModels: (id: string) => request<string[]>('GET', `/providers/${encodeURIComponent(id)}/test-models`),
+    resumeAccountHold: (id: string, force = false) =>
+      request<ProviderAccountHoldResumeResult>('POST', `/providers/${encodeURIComponent(id)}/account-hold/resume`, {
+        force,
+      }),
     capabilityDrifts: () => request<ImageCapabilityDrift[]>('GET', '/providers/image-capability-drifts'),
     costPlans: (id: string) => request<ProviderCostPlan[]>('GET', `/providers/${encodeURIComponent(id)}/cost-plans`),
     appendCostPlan: (id: string, input: NewProviderCostPlan) =>

@@ -2346,6 +2346,29 @@ CREATE TABLE public.prompt_admissions (
 
 
 --
+-- Name: provider_account_holds; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.provider_account_holds (
+    provider_id text NOT NULL,
+    held boolean NOT NULL,
+    reason text,
+    source_operation text,
+    account_label text,
+    action_url text,
+    learn_more_url text,
+    held_at text,
+    updated_at text NOT NULL,
+    evidence_revision bigint DEFAULT 0 NOT NULL,
+    evidence_oauth_connection_id text,
+    evidence_at_micros bigint DEFAULT 0 NOT NULL,
+    cleared_at_micros bigint DEFAULT 0 NOT NULL,
+    CONSTRAINT provider_account_holds_check CHECK (((NOT held) OR (reason IS NOT NULL))),
+    CONSTRAINT provider_account_holds_reason_check CHECK (((reason IS NULL) OR (reason = ANY (ARRAY['verification_required'::text, 'appeal_required'::text, 'account_suspended'::text]))))
+);
+
+
+--
 -- Name: provider_allowance_guards; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4898,6 +4921,14 @@ ALTER TABLE ONLY public.prompt_admissions
 
 
 --
+-- Name: provider_account_holds provider_account_holds_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_account_holds
+    ADD CONSTRAINT provider_account_holds_pkey PRIMARY KEY (provider_id);
+
+
+--
 -- Name: provider_allowance_guards provider_allowance_guards_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -6686,6 +6717,14 @@ ALTER TABLE ONLY public.observation_tool_results
 
 ALTER TABLE ONLY public.prompt_admissions
     ADD CONSTRAINT prompt_admissions_principal_parent_id_fkey FOREIGN KEY (principal, parent_id) REFERENCES public.prompt_admissions(principal, id);
+
+
+--
+-- Name: provider_account_holds provider_account_holds_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_account_holds
+    ADD CONSTRAINT provider_account_holds_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.providers(id) ON DELETE CASCADE;
 
 
 --
