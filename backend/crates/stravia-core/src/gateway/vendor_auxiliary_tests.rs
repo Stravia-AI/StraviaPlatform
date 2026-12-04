@@ -3442,7 +3442,7 @@ async fn codex_refresh_token_login_creates_and_binds_provider() -> anyhow::Resul
 #[tokio::test]
 async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_login()
 -> anyhow::Result<()> {
-    let server = local_tls_server(6, move |request| {
+    let server = local_tls_server(7, move |request| {
         let host = request
             .headers
             .get("host")
@@ -3493,6 +3493,12 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                     "cloudaicompanionProject": "ag-project-123",
                     "currentTier": { "id": "standard-tier" }
                 }))
+            }
+            ("daily-cloudcode-pa.googleapis.com", "/v1internal:setUserSettings") => {
+                let body: Value =
+                    serde_json::from_slice(&request.body).expect("antigravity settings JSON");
+                assert_eq!(body, json!({"userSettings": {}}));
+                LocalResponse::json(json!({}))
             }
             ("api2.cursor.sh", "/oauth/token") => {
                 let body: Value =

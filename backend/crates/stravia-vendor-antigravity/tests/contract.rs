@@ -4336,7 +4336,7 @@ async fn allowance_extracts_google_validation_and_appeal_links() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires task build:vendors:all"]
 async fn acp_1_5_24_alignment_prefixes_restores_colliding_tools_preserves_signed_turns_and_disables_telemetry()
-{
+ {
     let received: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let received_srv = Arc::clone(&received);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

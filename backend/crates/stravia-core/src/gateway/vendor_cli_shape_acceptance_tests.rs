@@ -268,10 +268,8 @@ async fn h2_cursor_bidi_capture_server(
                         }
                     }
                 }
-                3 | 6 | 7 => {
-                    if kind == 6 && flags & 1 == 0 {
-                        write_h2_frame(&mut socket, 6, 1, 0, &payload).await?;
-                    }
+                6 if flags & 1 == 0 => {
+                    write_h2_frame(&mut socket, 6, 1, 0, &payload).await?;
                 }
                 _ => {}
             }
