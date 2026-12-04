@@ -515,7 +515,7 @@ export interface WorkerStateEventPayload {
 
 export interface WorkerTelemetryEventPayload {
   worker_id: string
-  telemetry: TelemetrySnapshot
+  telemetry?: TelemetrySnapshot | null
   capability_slots: CapabilitySlot[]
   timestamp_ms: number
 }
@@ -932,4 +932,55 @@ export interface WorkerModelDownloadJobRecord {
   created_at: number
   updated_at: number
   finished_at?: number | null
+}
+
+// ── Worker Historical Hardware & Capacity Telemetry ──
+
+export type WorkerTelemetryHistoryWindow = '1h' | '6h' | '24h' | '7d'
+
+export type WorkerTelemetryHistoryResolution = '15s' | '1m' | '5m' | '15m' | '1h'
+
+export interface WorkerTelemetryHistoryPoint {
+  timestamp_ms: number
+  resolution: WorkerTelemetryHistoryResolution
+  sample_count: number
+  vram_total_bytes?: number | null
+  vram_used_bytes_avg?: number | null
+  vram_used_bytes_max?: number | null
+  gpu_utilization_percent_avg?: number | null
+  gpu_utilization_percent_max?: number | null
+  gpu_temperature_celsius_avg?: number | null
+  gpu_temperature_celsius_max?: number | null
+  ram_total_bytes?: number | null
+  ram_used_bytes_avg?: number | null
+  ram_used_bytes_max?: number | null
+  cpu_utilization_percent_avg?: number | null
+  cpu_utilization_percent_max?: number | null
+  disk_total_bytes?: number | null
+  disk_available_bytes_min?: number | null
+  slots_total_max: number
+  slots_used_avg: number
+  slots_used_max: number
+  active_tasks_avg: number
+  active_tasks_max: number
+  queued_tasks_avg: number
+  queued_tasks_max: number
+  active_downloads_max: number
+}
+
+export interface WorkerTelemetryHistoryView {
+  worker_id: string
+  window: WorkerTelemetryHistoryWindow
+  start_ms: number
+  end_ms: number
+  step_ms: number
+  retention_days: number
+  has_gpu: boolean
+  gpu_count: number
+  has_cpu_utilization: boolean
+  primary_gpu_name?: string | null
+  vram_total_bytes?: number | null
+  ram_total_bytes?: number | null
+  disk_total_bytes?: number | null
+  points: WorkerTelemetryHistoryPoint[]
 }

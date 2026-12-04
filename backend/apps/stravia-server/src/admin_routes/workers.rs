@@ -157,6 +157,27 @@ pub(super) async fn get_worker_handler(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct WorkerTelemetryHistoryQuery {
+    #[serde(default)]
+    pub window: Option<String>,
+}
+
+pub(super) async fn get_worker_telemetry_history_handler(
+    State(gw): State<Gateway>,
+    Path(id): Path<String>,
+    Query(query): Query<WorkerTelemetryHistoryQuery>,
+) -> Response {
+    match gw
+        .admin()
+        .get_worker_telemetry_history(&id, query.window.as_deref())
+        .await
+    {
+        Ok(history) => Json(serde_json::json!({ "data": history })).into_response(),
+        Err(e) => worker_err(e),
+    }
+}
+
 pub(super) async fn update_worker_handler(
     State(gw): State<Gateway>,
     Path(id): Path<String>,
@@ -2932,6 +2953,242 @@ mod tests {
         .await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(resumed1["data"]["status"], "running");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_worker_telemetry_history_windows_stitching_and_retention() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (gw, app, token) = http_fixture(dir.path(), None).await?;
+
+        // Create worker and enroll + connect (Hello records an initial sample into memory ring & pending bucket).
+        let (status, created) = send_json(
+            &app,
+            &token,
+            "POST",
+            "/api/v1/workers",
+            Some(serde_json::json!({ "name": "gpu-telemetry-node" })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let worker_id = created["data"]["worker"]["id"]
+            .as_str()
+            .expect("worker id")
+            .to_owned();
+        let enroll_token = created["data"]["enrollment_token"]["token"]
+            .as_str()
+            .expect("enrollment token")
+            .to_owned();
+
+        let (mut client_stream, server_handle) =
+            enroll_and_connect(&gw, &enroll_token, "rt-telemetry-1").await?;
+
+        let gib = 1024 * 1024 * 1024_u64;
+        // Send a Heartbeat with concrete GPU telemetry and a subsequent CapacityUpdate burst peak.
+        let hb = WorkerToPlatformMessage::Heartbeat(stravia_worker_contract::Heartbeat {
+            seq: 1,
+            telemetry: Some(stravia_worker_contract::TelemetrySnapshot {
+                gpu_devices: vec![stravia_worker_contract::GpuDeviceTelemetry {
+                    device_id: DeviceId::new("gpu-0"),
+                    used_vram_bytes: 10 * gib,
+                    free_vram_bytes: 6 * gib,
+                    utilization_percent: Some(72),
+                    temperature_celsius: Some(68),
+                }],
+                available_memory_bytes: Some(12 * gib),
+                runtime_root_available_bytes: Some(200 * gib),
+                active_tasks: 1,
+                queued_tasks: 0,
+                active_downloads: 0,
+            }),
+        });
+        client_stream
+            .sink
+            .send(ControlFrame::Text(
+                serde_json::to_string(&hb)?.into(),
+            ))
+            .await?;
+
+        let cap =
+            WorkerToPlatformMessage::CapacityUpdate(stravia_worker_contract::CapacityUpdate {
+                seq: 1,
+                capability_slots: vec![CapabilitySlot {
+                    capability: WorkerCapability::Tts,
+                    engine_id: None,
+                    total_slots: 4,
+                    used_slots: 4,
+                    available_slots: 0,
+                    loaded_models: vec![],
+                }],
+            });
+        client_stream
+            .sink
+            .send(ControlFrame::Text(
+                serde_json::to_string(&cap)?.into(),
+            ))
+            .await?;
+
+        // Wait until registry observes both heartbeat and capacity peak.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let mem = gw
+                    .worker_connection_registry()
+                    .worker_telemetry_memory_state(&worker_id);
+                if mem
+                    .pending_bucket
+                    .as_ref()
+                    .is_some_and(|b| b.gpu_utilization_sample_count >= 1 && b.slots_used_max == 4)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+
+        // Seed older persisted DB buckets:
+        // - 20m ago (inside 1h window, before ring)
+        // - 3h ago (outside 1h, inside 6h)
+        // - 8d ago (older than 7d + 1h grace -> swept by retention)
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let current_min_ms =
+            stravia_core::worker::floor_bucket_start_ms(now_ms, stravia_core::worker::TELEMETRY_BUCKET_MS);
+        let b_20m = stravia_core::worker::WorkerTelemetryBucketRecord {
+            worker_id: worker_id.clone(),
+            bucket_start_ms: current_min_ms - 20 * 60_000,
+            sample_count: 4,
+            vram_total_bytes: Some(16 * gib),
+            vram_used_bytes_sum: Some(32 * gib),
+            vram_used_bytes_max: Some(9 * gib),
+            vram_sample_count: 4,
+            gpu_utilization_percent_sum: Some(200.0),
+            gpu_utilization_percent_max: Some(65.0),
+            gpu_utilization_sample_count: 4,
+            gpu_temperature_celsius_sum: Some(240.0),
+            gpu_temperature_celsius_max: Some(63.0),
+            gpu_temperature_sample_count: 4,
+            ram_total_bytes: Some(32 * gib),
+            ram_used_bytes_sum: Some(48 * gib),
+            ram_used_bytes_max: Some(14 * gib),
+            ram_sample_count: 4,
+            cpu_utilization_percent_sum: None,
+            cpu_utilization_percent_max: None,
+            cpu_utilization_sample_count: 0,
+            disk_total_bytes: Some(500 * gib),
+            disk_available_bytes_min: Some(250 * gib),
+            slots_total_max: 4,
+            slots_used_sum: 4,
+            slots_used_max: 2,
+            active_tasks_sum: 4,
+            active_tasks_max: 2,
+            queued_tasks_sum: 0,
+            queued_tasks_max: 0,
+            active_downloads_max: 0,
+            updated_at: current_min_ms - 20 * 60_000 + 45_000,
+        };
+        let b_3h = stravia_core::worker::WorkerTelemetryBucketRecord {
+            bucket_start_ms: current_min_ms - 180 * 60_000,
+            updated_at: current_min_ms - 180 * 60_000 + 45_000,
+            ..b_20m.clone()
+        };
+        let b_8d = stravia_core::worker::WorkerTelemetryBucketRecord {
+            bucket_start_ms: current_min_ms - 8 * 24 * 3_600_000,
+            updated_at: current_min_ms - 8 * 24 * 3_600_000 + 45_000,
+            ..b_20m.clone()
+        };
+        for bucket in [&b_20m, &b_3h, &b_8d] {
+            gw.storage
+                .workers()
+                .upsert_worker_telemetry_bucket(bucket)
+                .await?;
+        }
+
+        // Default window = 1h -> stitches DB 20m-ago bucket + live ring samples; excludes 3h-ago bucket.
+        let (status, h1) = send_json(
+            &app,
+            &token,
+            "GET",
+            &format!("/api/v1/workers/{worker_id}/telemetry/history"),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let d1 = &h1["data"];
+        assert_eq!(d1["window"], "1h");
+        assert_eq!(d1["has_gpu"], true);
+        assert_eq!(d1["gpu_count"], 1);
+        assert_eq!(d1["has_cpu_utilization"], false);
+        assert_eq!(d1["retention_days"], 7);
+        let p1 = d1["points"].as_array().expect("1h points array");
+        assert!(p1.len() >= 3, "expected stitched DB + Hello + Heartbeat points, got {p1:?}");
+        assert_eq!(p1[0]["resolution"], "1m");
+        assert_eq!(p1[0]["timestamp_ms"], b_20m.bucket_start_ms);
+        assert_eq!(p1.last().unwrap()["resolution"], "15s");
+        assert_eq!(p1.last().unwrap()["gpu_utilization_percent_avg"], 72.0);
+        assert_eq!(p1.last().unwrap()["slots_used_max"], 4);
+
+        // 6h window -> includes 3h-ago bucket + 20m-ago bucket + live pending minute rolled into 5m buckets.
+        let (status, h6) = send_json(
+            &app,
+            &token,
+            "GET",
+            &format!("/api/v1/workers/{worker_id}/telemetry/history?window=6h"),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let p6 = h6["data"]["points"].as_array().expect("6h points");
+        assert_eq!(p6.len(), 3);
+        assert!(p6.iter().all(|p| p["resolution"] == "5m"));
+        // Latest bucket preserved CapacityUpdate peak (slots_used_max = 4) without skewing GPU avg (72%).
+        let latest6 = p6.last().unwrap();
+        assert_eq!(latest6["slots_used_max"], 4);
+        assert_eq!(latest6["gpu_utilization_percent_avg"], 72.0);
+
+        // Invalid window -> 400; missing worker -> 404.
+        let (status, _) = send_json(
+            &app,
+            &token,
+            "GET",
+            &format!("/api/v1/workers/{worker_id}/telemetry/history?window=90d"),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = send_json(
+            &app,
+            &token,
+            "GET",
+            "/api/v1/workers/wrk_missing/telemetry/history?window=1h",
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Retention sweep removes the 8-day-old bucket while preserving 3h and 20m buckets.
+        gw.run_retention_worker_sweep_at(now_ms).await?;
+        let remaining = gw
+            .storage
+            .workers()
+            .list_worker_telemetry_buckets(&worker_id, 0, i64::MAX)
+            .await?;
+        assert!(remaining.iter().all(|b| b.bucket_start_ms != b_8d.bucket_start_ms));
+        assert!(remaining.iter().any(|b| b.bucket_start_ms == b_3h.bucket_start_ms));
+
+        // Clean disconnect flushes pending bucket to DB.
+        drop(client_stream);
+        let _ = server_handle.await;
+        let after_disconnect = gw
+            .storage
+            .workers()
+            .list_worker_telemetry_buckets(&worker_id, current_min_ms - 60_000, current_min_ms + 60_000)
+            .await?;
+        assert!(
+            !after_disconnect.is_empty(),
+            "disconnect must flush active pending telemetry bucket to storage"
+        );
 
         Ok(())
     }

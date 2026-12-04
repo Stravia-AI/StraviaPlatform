@@ -265,6 +265,10 @@ fn create_router_inner(
             get(workers::list_worker_tasks_handler),
         )
         .route(
+            "/workers/{id}/telemetry/history",
+            get(workers::get_worker_telemetry_history_handler),
+        )
+        .route(
             "/providers",
             get(list_providers).post(create_provider_handler),
         )

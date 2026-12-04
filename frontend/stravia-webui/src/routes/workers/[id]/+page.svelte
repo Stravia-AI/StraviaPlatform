@@ -50,8 +50,10 @@ import type {
   WorkerDeploymentMode,
   WorkerDetailView,
   WorkerSseEvent,
+  WorkerTelemetryHistoryView,
 } from '#lib/types/worker.js'
 import { patchComponentJobsFromSse, type LiveComponentJobState } from '#lib/worker-models-workspace.js'
+import { applyWorkerTelemetrySseToHistory } from '#lib/worker-telemetry-history.js'
 import { subscribeWorkerEvents } from '#lib/workers-sse.js'
 import {
   applyWorkerSseToDetail,
@@ -227,6 +229,16 @@ $effect(() => {
         needsRefetch = merged.needsRefetch
         return merged.detail
       })
+      if (event.type === 'worker_telemetry') {
+        const latestDetail = queryClient.getQueryData<WorkerDetailView>(['worker', id])
+        queryClient.setQueryData<WorkerTelemetryHistoryView>(['worker-telemetry-history', id, '1h'], (current) => {
+          if (!current) return current
+          return applyWorkerTelemetrySseToHistory(current, latestDetail, event)
+        })
+      }
+      if (event.type === 'worker_state' && event.payload.connection_state === 'online') {
+        void queryClient.invalidateQueries({ queryKey: ['worker-telemetry-history', id] })
+      }
       if (event.type === 'component_job') {
         const patched = patchComponentJobsFromSse(liveComponentJobs, event.payload)
         liveComponentJobs = patched.jobs

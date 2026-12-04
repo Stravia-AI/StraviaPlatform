@@ -11,11 +11,13 @@ use stravia_worker_contract::{
 use super::AdminService;
 use crate::error::ResourceInUseError;
 use crate::worker::{
-    CreateWorker, UpdateWorker, WorkerCredentialRecord, WorkerCredentialStatus,
-    WorkerDispatchError, WorkerDownloadJobStage, WorkerDownloadJobStatus, WorkerDownloadSettings,
-    WorkerEnrollmentTokenRecord, WorkerHubCredentialSummary, WorkerHubCredentialsSummary,
-    WorkerListFilter, WorkerModelSelectionPolicy, WorkerRecord, WorkerRuntimeConnectionState,
-    WorkerRuntimeSnapshot, delete_hub_credential, get_hub_credential_summaries, set_hub_credential,
+    CreateWorker, TELEMETRY_BUCKET_MS, TELEMETRY_RETENTION_DAYS, UpdateWorker,
+    WorkerCredentialRecord, WorkerCredentialStatus, WorkerDispatchError, WorkerDownloadJobStage,
+    WorkerDownloadJobStatus, WorkerDownloadSettings, WorkerEnrollmentTokenRecord,
+    WorkerHubCredentialSummary, WorkerHubCredentialsSummary, WorkerListFilter,
+    WorkerModelSelectionPolicy, WorkerRecord, WorkerRuntimeConnectionState, WorkerRuntimeSnapshot,
+    WorkerTelemetryHistoryView, WorkerTelemetryHistoryWindow, build_telemetry_history_points,
+    delete_hub_credential, floor_bucket_start_ms, get_hub_credential_summaries, set_hub_credential,
 };
 
 /// Default TTL (15 minutes) for one-time `swe_` remote worker enrollment tokens.
@@ -832,6 +834,97 @@ impl AdminService {
             last_seen_at,
             created_at: worker.created_at,
             updated_at: worker.updated_at,
+        })
+    }
+
+    /// Query time-series hardware & capacity load history for a worker.
+    ///
+    /// - `window`: `"1h"` (default), `"6h"`, `"24h"`, `"7d"`.
+    /// - Combines persisted 1-minute DB buckets with the in-memory 15s near-realtime ring buffer
+    ///   (for `1h`) or un-flushed active-minute accumulator (for `6h`/`24h`/`7d`) without double counting.
+    pub async fn get_worker_telemetry_history(
+        &self,
+        worker_id: &str,
+        window: Option<&str>,
+    ) -> anyhow::Result<WorkerTelemetryHistoryView> {
+        let parsed = match window {
+            None => WorkerTelemetryHistoryWindow::OneHour,
+            Some(raw) => WorkerTelemetryHistoryWindow::parse(raw)
+                .map_err(WorkerAdminError::InvalidInput)?,
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.get_worker_telemetry_history_at(worker_id, parsed, now_ms)
+            .await
+    }
+
+    pub async fn get_worker_telemetry_history_at(
+        &self,
+        worker_id: &str,
+        window: WorkerTelemetryHistoryWindow,
+        now_ms: i64,
+    ) -> anyhow::Result<WorkerTelemetryHistoryView> {
+        let worker = self.require_worker(worker_id).await?;
+        let registry = self.gw.worker_connection_registry();
+        let runtime = registry.worker_runtime_state(&worker.id).await;
+        let hardware = runtime
+            .as_ref()
+            .and_then(|r| r.hardware_snapshot.as_ref())
+            .or(worker.hardware_snapshot.as_ref());
+
+        let start_ms = now_ms.saturating_sub(window.span_ms());
+        let db_start_ms = floor_bucket_start_ms(start_ms, TELEMETRY_BUCKET_MS);
+        let db_end_ms = floor_bucket_start_ms(now_ms, TELEMETRY_BUCKET_MS);
+
+        let db_buckets = self
+            .gw
+            .storage
+            .workers()
+            .list_worker_telemetry_buckets(&worker.id, db_start_ms, db_end_ms)
+            .await?;
+        let memory = registry.worker_telemetry_memory_state(&worker.id);
+        let points = build_telemetry_history_points(window, start_ms, now_ms, &db_buckets, &memory);
+
+        let gpu_count = hardware.map(|h| h.gpu_devices.len()).unwrap_or(0);
+        let primary_gpu_name = hardware
+            .and_then(|h| h.gpu_devices.first())
+            .map(|g| g.name.clone());
+        let vram_total_bytes = hardware
+            .filter(|h| !h.gpu_devices.is_empty())
+            .map(|h| {
+                h.gpu_devices
+                    .iter()
+                    .map(|g| g.total_vram_bytes)
+                    .fold(0u64, u64::saturating_add)
+            })
+            .or_else(|| points.iter().rev().find_map(|p| p.vram_total_bytes));
+        let has_gpu = gpu_count > 0 || vram_total_bytes.is_some_and(|v| v > 0);
+        let ram_total_bytes = hardware
+            .map(|h| h.total_memory_bytes)
+            .filter(|v| *v > 0)
+            .or_else(|| points.iter().rev().find_map(|p| p.ram_total_bytes));
+        let disk_total_bytes = hardware
+            .map(|h| h.storage.runtime_root_total_bytes)
+            .filter(|v| *v > 0)
+            .or_else(|| points.iter().rev().find_map(|p| p.disk_total_bytes));
+        let has_cpu_utilization = points
+            .iter()
+            .any(|p| p.cpu_utilization_percent_avg.is_some());
+
+        Ok(WorkerTelemetryHistoryView {
+            worker_id: worker.id,
+            window,
+            start_ms,
+            end_ms: now_ms,
+            step_ms: window.step_ms(),
+            retention_days: TELEMETRY_RETENTION_DAYS,
+            has_gpu,
+            gpu_count,
+            has_cpu_utilization,
+            primary_gpu_name,
+            vram_total_bytes,
+            ram_total_bytes,
+            disk_total_bytes,
+            points,
         })
     }
 

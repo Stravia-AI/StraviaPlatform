@@ -518,4 +518,18 @@ pub trait WorkerConnectionRegistry: Send + Sync {
     ) -> Result<IssuedWorkerCredential, WorkerDispatchError>;
 
     async fn broadcast_server_going_away(&self, reconnect_after_ms: u64, reason: Option<String>);
+
+    /// Read in-memory near-realtime 15s samples and the un-flushed 1-minute delta bucket.
+    fn worker_telemetry_memory_state(
+        &self,
+        _worker_id: &str,
+    ) -> crate::worker::WorkerTelemetryMemoryState {
+        crate::worker::WorkerTelemetryMemoryState::default()
+    }
+
+    /// Flush any completed (past-minute) in-memory telemetry buckets to persistent storage.
+    async fn flush_stale_telemetry(&self, _now_ms: i64) {}
+
+    /// Flush all pending in-memory telemetry buckets (including the active minute) to storage.
+    async fn flush_pending_telemetry(&self) {}
 }

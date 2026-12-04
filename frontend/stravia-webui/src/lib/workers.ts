@@ -210,23 +210,27 @@ export function applyWorkerSseToList(
       const usedSlots = slots.reduce((sum, s) => sum + s.used_slots, 0)
       const availableSlots = slots.reduce((sum, s) => sum + s.available_slots, 0)
       let gpuSummary = current.gpu_summary ?? null
-      if (gpuSummary && telemetry.gpu_devices.length > 0) {
+      if (gpuSummary && telemetry && telemetry.gpu_devices.length > 0) {
         const usedVram = telemetry.gpu_devices.reduce((sum, g) => sum + g.used_vram_bytes, 0)
         const freeVram = telemetry.gpu_devices.reduce((sum, g) => sum + g.free_vram_bytes, 0)
         gpuSummary = { ...gpuSummary, used_vram_bytes: usedVram, free_vram_bytes: freeVram }
       }
       let storageSummary = current.storage_summary ?? null
-      if (storageSummary && telemetry.runtime_root_available_bytes != null) {
+      if (storageSummary && telemetry?.runtime_root_available_bytes != null) {
         storageSummary = { ...storageSummary, runtime_root_available_bytes: telemetry.runtime_root_available_bytes }
       }
+      const activeTasks = telemetry?.active_tasks ?? current.telemetry_summary?.active_tasks ?? current.active_task_count
+      const queuedTasks = telemetry?.queued_tasks ?? current.telemetry_summary?.queued_tasks ?? 0
+      const activeDownloads =
+        telemetry?.active_downloads ?? current.telemetry_summary?.active_downloads ?? current.active_download_count
       updated = {
         ...current,
         gpu_summary: gpuSummary,
         storage_summary: storageSummary,
         telemetry_summary: {
-          active_tasks: telemetry.active_tasks,
-          queued_tasks: telemetry.queued_tasks,
-          active_downloads: telemetry.active_downloads,
+          active_tasks: activeTasks,
+          queued_tasks: queuedTasks,
+          active_downloads: activeDownloads,
           total_slots: totalSlots,
           used_slots: usedSlots,
           available_slots: availableSlots,
@@ -234,8 +238,8 @@ export function applyWorkerSseToList(
             ...new Set(slots.map((s) => s.capability)),
           ],
         },
-        active_task_count: telemetry.active_tasks,
-        active_download_count: telemetry.active_downloads,
+        active_task_count: activeTasks,
+        active_download_count: activeDownloads,
         last_seen_at: timestamp_ms,
       }
       break
@@ -296,7 +300,7 @@ export function applyWorkerSseToDetail(
       return {
         detail: {
           ...detail,
-          telemetry: event.payload.telemetry,
+          telemetry: event.payload.telemetry ?? detail.telemetry,
           capability_slots: event.payload.capability_slots,
           last_seen_at: event.payload.timestamp_ms,
         },

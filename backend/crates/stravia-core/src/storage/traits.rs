@@ -1165,6 +1165,22 @@ pub trait WorkerStore: Send + Sync {
         finished_before_ms: i64,
         limit: u64,
     ) -> anyhow::Result<u64>;
+
+    async fn upsert_worker_telemetry_bucket(
+        &self,
+        bucket: &crate::worker::WorkerTelemetryBucketRecord,
+    ) -> anyhow::Result<()>;
+    async fn list_worker_telemetry_buckets(
+        &self,
+        worker_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> anyhow::Result<Vec<crate::worker::WorkerTelemetryBucketRecord>>;
+    async fn sweep_worker_telemetry_buckets(
+        &self,
+        before_ms: i64,
+        limit: u64,
+    ) -> anyhow::Result<u64>;
 }
 
 #[async_trait]
@@ -1980,6 +1996,122 @@ pub(crate) async fn verify_worker_storage_contract(
         1
     );
 
+    // 9b. Worker telemetry 1m buckets: upsert, additive merge, nullable CPU/GPU, range query, bounded sweep.
+    let t_m0 = 1_200_000_i64; // divisible by 60_000
+    let t_m1 = t_m0 + 60_000;
+    let t_m2 = t_m0 + 120_000;
+    let gib = 1024 * 1024 * 1024_u64;
+    let b_m0_a = crate::worker::WorkerTelemetryBucketRecord {
+        worker_id: remote.id.clone(),
+        bucket_start_ms: t_m0,
+        sample_count: 2,
+        vram_total_bytes: Some(24 * gib),
+        vram_used_bytes_sum: Some(12 * gib),
+        vram_used_bytes_max: Some(8 * gib),
+        vram_sample_count: 2,
+        gpu_utilization_percent_sum: Some(60.0),
+        gpu_utilization_percent_max: Some(40.0),
+        gpu_utilization_sample_count: 2,
+        gpu_temperature_celsius_sum: Some(110.0),
+        gpu_temperature_celsius_max: Some(58.0),
+        gpu_temperature_sample_count: 2,
+        ram_total_bytes: Some(64 * gib),
+        ram_used_bytes_sum: Some(32 * gib),
+        ram_used_bytes_max: Some(18 * gib),
+        ram_sample_count: 2,
+        cpu_utilization_percent_sum: None,
+        cpu_utilization_percent_max: None,
+        cpu_utilization_sample_count: 0,
+        disk_total_bytes: Some(500 * gib),
+        disk_available_bytes_min: Some(300 * gib),
+        slots_total_max: 4,
+        slots_used_sum: 3,
+        slots_used_max: 2,
+        active_tasks_sum: 2,
+        active_tasks_max: 1,
+        queued_tasks_sum: 1,
+        queued_tasks_max: 1,
+        active_downloads_max: 0,
+        updated_at: t_m0 + 30_000,
+    };
+    let b_m0_b = crate::worker::WorkerTelemetryBucketRecord {
+        worker_id: remote.id.clone(),
+        bucket_start_ms: t_m0,
+        sample_count: 1,
+        vram_total_bytes: Some(24 * gib),
+        vram_used_bytes_sum: Some(10 * gib),
+        vram_used_bytes_max: Some(10 * gib),
+        vram_sample_count: 1,
+        gpu_utilization_percent_sum: Some(90.0),
+        gpu_utilization_percent_max: Some(90.0),
+        gpu_utilization_sample_count: 1,
+        gpu_temperature_celsius_sum: Some(72.0),
+        gpu_temperature_celsius_max: Some(72.0),
+        gpu_temperature_sample_count: 1,
+        ram_total_bytes: Some(64 * gib),
+        ram_used_bytes_sum: Some(20 * gib),
+        ram_used_bytes_max: Some(20 * gib),
+        ram_sample_count: 1,
+        cpu_utilization_percent_sum: Some(55.5),
+        cpu_utilization_percent_max: Some(55.5),
+        cpu_utilization_sample_count: 1,
+        disk_total_bytes: Some(500 * gib),
+        disk_available_bytes_min: Some(280 * gib),
+        slots_total_max: 4,
+        slots_used_sum: 4,
+        slots_used_max: 4,
+        active_tasks_sum: 3,
+        active_tasks_max: 3,
+        queued_tasks_sum: 2,
+        queued_tasks_max: 2,
+        active_downloads_max: 1,
+        updated_at: t_m0 + 45_000,
+    };
+    let b_m1 = crate::worker::WorkerTelemetryBucketRecord {
+        bucket_start_ms: t_m1,
+        updated_at: t_m1 + 15_000,
+        ..b_m0_a.clone()
+    };
+    let b_m2 = crate::worker::WorkerTelemetryBucketRecord {
+        bucket_start_ms: t_m2,
+        updated_at: t_m2 + 15_000,
+        ..b_m0_b.clone()
+    };
+
+    workers.upsert_worker_telemetry_bucket(&b_m0_a).await?;
+    workers.upsert_worker_telemetry_bucket(&b_m0_b).await?;
+    workers.upsert_worker_telemetry_bucket(&b_m1).await?;
+    workers.upsert_worker_telemetry_bucket(&b_m2).await?;
+
+    let listed = workers
+        .list_worker_telemetry_buckets(&remote.id, t_m0, t_m1)
+        .await?;
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].bucket_start_ms, t_m0);
+    assert_eq!(listed[0].sample_count, 3);
+    assert_eq!(listed[0].vram_used_bytes_sum, Some(22 * gib));
+    assert_eq!(listed[0].vram_used_bytes_max, Some(10 * gib));
+    assert_eq!(listed[0].vram_sample_count, 3);
+    assert_eq!(listed[0].gpu_utilization_percent_sum, Some(150.0));
+    assert_eq!(listed[0].gpu_utilization_percent_max, Some(90.0));
+    assert_eq!(listed[0].gpu_temperature_celsius_max, Some(72.0));
+    assert_eq!(listed[0].cpu_utilization_percent_sum, Some(55.5));
+    assert_eq!(listed[0].cpu_utilization_percent_max, Some(55.5));
+    assert_eq!(listed[0].cpu_utilization_sample_count, 1);
+    assert_eq!(listed[0].disk_available_bytes_min, Some(280 * gib));
+    assert_eq!(listed[0].slots_used_max, 4);
+    assert_eq!(listed[0].active_tasks_max, 3);
+    assert_eq!(listed[0].active_downloads_max, 1);
+
+    // Bounded sweep: only 1 of 2 buckets before t_m2 deleted on limit=1, then remaining 1 deleted.
+    assert_eq!(workers.sweep_worker_telemetry_buckets(t_m2, 1).await?, 1);
+    assert_eq!(workers.sweep_worker_telemetry_buckets(t_m2, 10).await?, 1);
+    let remaining = workers
+        .list_worker_telemetry_buckets(&remote.id, t_m0, t_m2)
+        .await?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].bucket_start_ms, t_m2);
+
     // 10. Delete guard blocker propagation + cascade delete.
     struct BlockingGuard;
     #[async_trait]
@@ -2015,6 +2147,13 @@ pub(crate) async fn verify_worker_storage_contract(
             .await?
     );
     assert!(workers.get_worker(&remote.id).await?.is_none());
+    assert!(
+        workers
+            .list_worker_telemetry_buckets(&remote.id, 0, i64::MAX)
+            .await?
+            .is_empty(),
+        "deleting a worker must cascade-delete its telemetry buckets"
+    );
 
     Ok(())
 }

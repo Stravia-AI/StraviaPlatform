@@ -33,6 +33,11 @@ use crate::worker::registry::{
     WorkerEvent, WorkerRuntimeConnectionState, WorkerRuntimeSnapshot, WorkerTaskHandle,
 };
 use crate::worker::seams::{WorkerAdmissionRequest, WorkerEntitlementContext};
+use crate::worker::telemetry::{
+    TELEMETRY_BUCKET_MS, TELEMETRY_RING_MAX_SAMPLES, TELEMETRY_RING_WINDOW_MS,
+    WorkerTelemetryBucketRecord, WorkerTelemetryMemoryState, WorkerTelemetrySample,
+    floor_bucket_start_ms,
+};
 use crate::worker::types::{
     IssuedWorkerCredential, ReportedWorkerModel, TransitionDownloadJob, UpdateDownloadJobProgress,
     UpdateWorker, WorkerDownloadJobStage, WorkerDownloadJobStatus, WorkerModelDownloadJobRecord,
@@ -82,6 +87,8 @@ struct WorkerSlotState {
     capacity_version: u64,
     available_capabilities: Vec<WorkerCapability>,
     telemetry: Option<TelemetrySnapshot>,
+    telemetry_ring: VecDeque<WorkerTelemetrySample>,
+    pending_telemetry_bucket: Option<WorkerTelemetryBucketRecord>,
     last_heartbeat_seq: Option<u64>,
     last_capacity_seq: Option<u64>,
     last_inventory_seq: Option<u64>,
@@ -124,6 +131,8 @@ impl WorkerSlotState {
             capacity_version: 0,
             available_capabilities: Vec::new(),
             telemetry: None,
+            telemetry_ring: VecDeque::with_capacity(64),
+            pending_telemetry_bucket: None,
             last_heartbeat_seq: None,
             last_capacity_seq: None,
             last_inventory_seq: None,
@@ -158,6 +167,86 @@ impl WorkerSlotState {
         }
         self.recently_finished_set.insert(task_id.clone());
         self.recently_finished_tasks.push_back(task_id);
+    }
+
+    fn record_telemetry_sample(
+        &mut self,
+        sample: WorkerTelemetrySample,
+    ) -> Option<WorkerTelemetryBucketRecord> {
+        let cutoff_ms = sample.timestamp_ms.saturating_sub(TELEMETRY_RING_WINDOW_MS);
+        while self
+            .telemetry_ring
+            .front()
+            .is_some_and(|front| front.timestamp_ms < cutoff_ms)
+        {
+            self.telemetry_ring.pop_front();
+        }
+        while self.telemetry_ring.len() >= TELEMETRY_RING_MAX_SAMPLES {
+            self.telemetry_ring.pop_front();
+        }
+        let bucket_start_ms = floor_bucket_start_ms(sample.timestamp_ms, TELEMETRY_BUCKET_MS);
+        let to_flush = match self.pending_telemetry_bucket.as_mut() {
+            Some(pending) if pending.bucket_start_ms == bucket_start_ms => {
+                pending.record_sample(&sample);
+                None
+            }
+            Some(_) => {
+                let completed = self.pending_telemetry_bucket.replace(
+                    WorkerTelemetryBucketRecord::from_sample(self.worker_id.clone(), &sample),
+                );
+                completed
+            }
+            None => {
+                self.pending_telemetry_bucket = Some(WorkerTelemetryBucketRecord::from_sample(
+                    self.worker_id.clone(),
+                    &sample,
+                ));
+                None
+            }
+        };
+        self.telemetry_ring.push_back(sample);
+        to_flush
+    }
+
+    fn record_capacity_peak(
+        &mut self,
+        timestamp_ms: i64,
+        slots_total: u32,
+        slots_used: u32,
+        active_tasks: u32,
+    ) -> Option<WorkerTelemetryBucketRecord> {
+        if let Some(latest) = self.telemetry_ring.back_mut()
+            && timestamp_ms.saturating_sub(latest.timestamp_ms) <= 15_000
+        {
+            latest.raise_concurrency_peak(slots_total, slots_used, active_tasks);
+        }
+        let bucket_start_ms = floor_bucket_start_ms(timestamp_ms, TELEMETRY_BUCKET_MS);
+        match self.pending_telemetry_bucket.as_mut() {
+            Some(pending) if pending.bucket_start_ms == bucket_start_ms => {
+                pending.record_capacity_peak(timestamp_ms, slots_total, slots_used, active_tasks);
+                None
+            }
+            Some(_) => self.pending_telemetry_bucket.replace(
+                WorkerTelemetryBucketRecord::from_capacity_update(
+                    self.worker_id.clone(),
+                    timestamp_ms,
+                    slots_total,
+                    slots_used,
+                    active_tasks,
+                ),
+            ),
+            None => {
+                self.pending_telemetry_bucket =
+                    Some(WorkerTelemetryBucketRecord::from_capacity_update(
+                        self.worker_id.clone(),
+                        timestamp_ms,
+                        slots_total,
+                        slots_used,
+                        active_tasks,
+                    ));
+                None
+            }
+        }
     }
 
     fn to_snapshot(&self) -> WorkerRuntimeSnapshot {
@@ -328,6 +417,35 @@ impl InMemoryWorkerConnectionRegistry {
             available_capabilities,
             timestamp_ms,
         });
+    }
+
+    async fn persist_telemetry_bucket(&self, bucket: WorkerTelemetryBucketRecord) {
+        if let Err(error) = self
+            .storage
+            .workers()
+            .upsert_worker_telemetry_bucket(&bucket)
+            .await
+        {
+            tracing::warn!(
+                worker_id = %bucket.worker_id,
+                bucket_start_ms = bucket.bucket_start_ms,
+                error = ?error,
+                "failed to persist worker telemetry bucket"
+            );
+            // 若仍是同一分钟且节点仍在内存槽位中，将未落盘增量并回 pending，减少瞬时写锁错误造成的数据丢失。
+            let mut guard = self.state.write();
+            if let Some(slot) = guard.workers.get_mut(&bucket.worker_id) {
+                match slot.pending_telemetry_bucket.as_mut() {
+                    Some(existing) if existing.bucket_start_ms == bucket.bucket_start_ms => {
+                        existing.merge_from(&bucket);
+                    }
+                    None => {
+                        slot.pending_telemetry_bucket = Some(bucket);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
     }
 
     async fn read_initial_hello(
@@ -538,7 +656,7 @@ impl InMemoryWorkerConnectionRegistry {
                 });
             }
             WorkerToPlatformMessage::Heartbeat(hb) => {
-                let event = {
+                let (event, bucket_to_flush) = {
                     let mut guard = self.state.write();
                     let Some(slot) = guard.workers.get_mut(worker_id) else {
                         return Ok(());
@@ -551,13 +669,31 @@ impl InMemoryWorkerConnectionRegistry {
                     if let Some(telemetry) = hb.telemetry {
                         slot.telemetry = Some(telemetry);
                     }
-                    WorkerEvent::WorkerTelemetry {
-                        worker_id: worker_id.to_owned(),
-                        telemetry: slot.telemetry.clone(),
-                        capability_slots: slot.capability_slots.clone(),
-                        timestamp_ms: now_ms,
-                    }
+                    let bucket_to_flush = if let Some(telemetry) = slot.telemetry.as_ref() {
+                        let sample = WorkerTelemetrySample::from_heartbeat(
+                            now_ms,
+                            slot.hardware_snapshot.as_ref(),
+                            telemetry,
+                            &slot.capability_slots,
+                            slot.in_flight_tasks.len(),
+                        );
+                        slot.record_telemetry_sample(sample)
+                    } else {
+                        None
+                    };
+                    (
+                        WorkerEvent::WorkerTelemetry {
+                            worker_id: worker_id.to_owned(),
+                            telemetry: slot.telemetry.clone(),
+                            capability_slots: slot.capability_slots.clone(),
+                            timestamp_ms: now_ms,
+                        },
+                        bucket_to_flush,
+                    )
                 };
+                if let Some(bucket) = bucket_to_flush {
+                    self.persist_telemetry_bucket(bucket).await;
+                }
                 if let Err(error) = self
                     .storage
                     .workers()
@@ -569,7 +705,7 @@ impl InMemoryWorkerConnectionRegistry {
                 self.emit_event(event);
             }
             WorkerToPlatformMessage::CapacityUpdate(cap) => {
-                let (slots, avail) = {
+                let (slots, avail, bucket_to_flush) = {
                     let mut guard = self.state.write();
                     let Some(slot) = guard.workers.get_mut(worker_id) else {
                         return Ok(());
@@ -581,11 +717,30 @@ impl InMemoryWorkerConnectionRegistry {
                     slot.last_seen_at_ms = Some(now_ms);
                     slot.capability_slots = cap.capability_slots;
                     slot.capacity_version = slot.capacity_version.wrapping_add(1);
+                    let slots_total = slot
+                        .capability_slots
+                        .iter()
+                        .map(|s| s.total_slots)
+                        .fold(0u32, u32::saturating_add);
+                    let slots_used = slot
+                        .capability_slots
+                        .iter()
+                        .map(|s| s.used_slots)
+                        .fold(0u32, u32::saturating_add);
+                    let active_tasks = u32::try_from(slot.in_flight_tasks.len())
+                        .unwrap_or(u32::MAX)
+                        .max(slot.telemetry.as_ref().map_or(0, |t| t.active_tasks));
+                    let bucket_to_flush =
+                        slot.record_capacity_peak(now_ms, slots_total, slots_used, active_tasks);
                     (
                         slot.capability_slots.clone(),
                         slot.available_capabilities.clone(),
+                        bucket_to_flush,
                     )
                 };
+                if let Some(bucket) = bucket_to_flush {
+                    self.persist_telemetry_bucket(bucket).await;
+                }
                 self.emit_capacity_change(
                     worker_id,
                     WorkerRuntimeConnectionState::Online,
@@ -1112,7 +1267,7 @@ impl InMemoryWorkerConnectionRegistry {
             },
         }
 
-        let action = {
+        let (action, pending_telemetry) = {
             let mut guard = self.state.write();
             let Some(slot) = guard.workers.get_mut(worker_id) else {
                 return;
@@ -1129,8 +1284,9 @@ impl InMemoryWorkerConnectionRegistry {
             slot.capability_slots.clear();
             slot.capacity_version = slot.capacity_version.wrapping_add(1);
             slot.telemetry = None;
+            let pending_telemetry = slot.pending_telemetry_bucket.take();
 
-            if !self.config.reconnect_grace.is_zero() {
+            let action = if !self.config.reconnect_grace.is_zero() {
                 let grace_token = self.alloc_id();
                 let (cancel_tx, grace_rx) = oneshot::channel();
                 let expires_ms = now_ms.saturating_add(
@@ -1167,8 +1323,13 @@ impl InMemoryWorkerConnectionRegistry {
                     admin_state: slot.admin_state,
                     avail: slot.available_capabilities.clone(),
                 }
-            }
+            };
+            (action, pending_telemetry)
         };
+
+        if let Some(bucket) = pending_telemetry {
+            self.persist_telemetry_bucket(bucket).await;
+        }
 
         match action {
             Action::EnterGrace {
@@ -1512,6 +1673,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 mut reconcile,
                 post_hello_messages,
                 active_task_ids_snapshot,
+                hello_flush_bucket,
             ) = {
                 let mut guard = self.state.write();
                 let slot = guard
@@ -1637,6 +1799,14 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 let mut active_ids: Vec<TaskId> = slot.in_flight_tasks.keys().cloned().collect();
                 active_ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
 
+                let hello_sample = WorkerTelemetrySample::from_hello(
+                    now_ms,
+                    &hello.snapshot.hardware,
+                    &hello.snapshot.capability_slots,
+                    active_ids.len(),
+                );
+                let hello_flush_bucket = slot.record_telemetry_sample(hello_sample);
+
                 (
                     old_conn,
                     if !same_runtime {
@@ -1648,8 +1818,13 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                     reconcile,
                     post_hello_messages,
                     active_ids,
+                    hello_flush_bucket,
                 )
             };
+
+            if let Some(bucket) = hello_flush_bucket {
+                self.persist_telemetry_bucket(bucket).await;
+            }
 
             // Outside lock: terminate superseded link, fail stale tasks, notify extension handlers.
             if let Some(old) = old_conn {
@@ -3229,6 +3404,64 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             .await;
         }
         drop(retained_conns);
+    }
+
+    fn worker_telemetry_memory_state(&self, worker_id: &str) -> WorkerTelemetryMemoryState {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let cutoff_ms = now_ms.saturating_sub(TELEMETRY_RING_WINDOW_MS);
+        let guard = self.state.read();
+        let Some(slot) = guard.workers.get(worker_id) else {
+            return WorkerTelemetryMemoryState::default();
+        };
+        let ring_samples = slot
+            .telemetry_ring
+            .iter()
+            .filter(|sample| sample.timestamp_ms >= cutoff_ms)
+            .cloned()
+            .collect();
+        WorkerTelemetryMemoryState {
+            ring_samples,
+            pending_bucket: slot.pending_telemetry_bucket.clone(),
+        }
+    }
+
+    async fn flush_stale_telemetry(&self, now_ms: i64) {
+        let current_bucket_ms = floor_bucket_start_ms(now_ms, TELEMETRY_BUCKET_MS);
+        let stale: Vec<WorkerTelemetryBucketRecord> = {
+            let mut guard = self.state.write();
+            guard
+                .workers
+                .values_mut()
+                .filter_map(|slot| {
+                    if slot
+                        .pending_telemetry_bucket
+                        .as_ref()
+                        .is_some_and(|pending| pending.bucket_start_ms < current_bucket_ms)
+                    {
+                        slot.pending_telemetry_bucket.take()
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        for bucket in stale {
+            self.persist_telemetry_bucket(bucket).await;
+        }
+    }
+
+    async fn flush_pending_telemetry(&self) {
+        let pending: Vec<WorkerTelemetryBucketRecord> = {
+            let mut guard = self.state.write();
+            guard
+                .workers
+                .values_mut()
+                .filter_map(|slot| slot.pending_telemetry_bucket.take())
+                .collect()
+        };
+        for bucket in pending {
+            self.persist_telemetry_bucket(bucket).await;
+        }
     }
 }
 

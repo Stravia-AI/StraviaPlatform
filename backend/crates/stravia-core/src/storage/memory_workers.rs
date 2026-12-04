@@ -27,7 +27,8 @@ use crate::worker::{
     WorkerCredentialRecord, WorkerCredentialStatus, WorkerDeleteGuard, WorkerDownloadJobStatus,
     WorkerEngineSpecCacheRecord, WorkerEnrollmentTokenRecord, WorkerListFilter,
     WorkerModelDownloadJobRecord, WorkerModelLicenseAcceptanceRecord, WorkerModelRecord,
-    WorkerModelSelectionPolicy, WorkerRecord, WorkerTransferGrantRecord, token_hash_for_raw,
+    WorkerModelSelectionPolicy, WorkerRecord, WorkerTelemetryBucketRecord,
+    WorkerTransferGrantRecord, token_hash_for_raw,
 };
 
 #[derive(Debug, Clone)]
@@ -48,6 +49,7 @@ pub(crate) struct MemoryWorkerState {
     pub(crate) engine_spec_caches: BTreeMap<(String, String), WorkerEngineSpecCacheRecord>,
     pub(crate) license_acceptances: BTreeMap<(String, String), WorkerModelLicenseAcceptanceRecord>,
     pub(crate) download_jobs: BTreeMap<String, WorkerModelDownloadJobRecord>,
+    pub(crate) telemetry_buckets: BTreeMap<(String, i64), WorkerTelemetryBucketRecord>,
     pub(crate) audio_transcripts:
         BTreeMap<(String, String, String), AudioTranscriptDerivativeRecord>,
     pub(crate) route_bindings: Vec<MemoryWorkerRouteBinding>,
@@ -334,6 +336,9 @@ impl WorkerStore for MemoryStorage {
             .transfer_grants
             .retain(|_, g| g.worker_id != worker_id);
         state.download_jobs.retain(|_, j| j.worker_id != worker_id);
+        state
+            .telemetry_buckets
+            .retain(|(wid, _), _| wid != worker_id);
         Ok(true)
     }
 
@@ -1417,6 +1422,68 @@ impl WorkerStore for MemoryStorage {
         let count = victims.len() as u64;
         for (_, id) in victims {
             state.download_jobs.remove(&id);
+        }
+        Ok(count)
+    }
+
+    async fn upsert_worker_telemetry_bucket(
+        &self,
+        bucket: &WorkerTelemetryBucketRecord,
+    ) -> anyhow::Result<()> {
+        bucket.validate()?;
+        let mut state = self.worker_state.write().await;
+        anyhow::ensure!(
+            state.workers.contains_key(&bucket.worker_id),
+            "worker not found: {}",
+            bucket.worker_id
+        );
+        let key = (bucket.worker_id.clone(), bucket.bucket_start_ms);
+        state
+            .telemetry_buckets
+            .entry(key)
+            .and_modify(|existing| existing.merge_from(bucket))
+            .or_insert_with(|| bucket.clone());
+        Ok(())
+    }
+
+    async fn list_worker_telemetry_buckets(
+        &self,
+        worker_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> anyhow::Result<Vec<WorkerTelemetryBucketRecord>> {
+        if end_ms < start_ms {
+            return Ok(Vec::new());
+        }
+        let state = self.worker_state.read().await;
+        let rows = state
+            .telemetry_buckets
+            .range((worker_id.to_owned(), start_ms)..=(worker_id.to_owned(), end_ms))
+            .map(|(_, record)| record.clone())
+            .collect();
+        Ok(rows)
+    }
+
+    async fn sweep_worker_telemetry_buckets(
+        &self,
+        before_ms: i64,
+        limit: u64,
+    ) -> anyhow::Result<u64> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let mut state = self.worker_state.write().await;
+        let mut victims: Vec<(i64, String)> = state
+            .telemetry_buckets
+            .keys()
+            .filter(|(_, ts)| *ts < before_ms)
+            .map(|(wid, ts)| (*ts, wid.clone()))
+            .collect();
+        victims.sort();
+        victims.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        let count = victims.len() as u64;
+        for (ts, wid) in victims {
+            state.telemetry_buckets.remove(&(wid, ts));
         }
         Ok(count)
     }

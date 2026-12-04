@@ -11,6 +11,7 @@ pub mod registry;
 pub mod seams;
 pub mod settings;
 pub mod streams;
+pub mod telemetry;
 #[cfg(test)]
 mod tests;
 pub mod transfers;
@@ -60,6 +61,13 @@ pub use streams::{
     ConsumedStreamDelivery, CoreStreamReceiver, IssuedStreamToken, OpenStreamRequest,
     OpenedCoreStream, PreparedCoreStream, StreamTokenBinding, StreamTokenError, WorkerStreamBroker,
     WorkerStreamOpenError,
+};
+pub use telemetry::{
+    TELEMETRY_BUCKET_MS, TELEMETRY_RETENTION_DAYS, TELEMETRY_RETENTION_MS,
+    TELEMETRY_RETENTION_SWEEP_GRACE_MS, TELEMETRY_RING_MAX_SAMPLES, TELEMETRY_RING_WINDOW_MS,
+    WorkerTelemetryBucketRecord, WorkerTelemetryHistoryPoint, WorkerTelemetryHistoryView,
+    WorkerTelemetryHistoryWindow, WorkerTelemetryMemoryState, WorkerTelemetryPointResolution,
+    WorkerTelemetrySample, build_telemetry_history_points, floor_bucket_start_ms,
 };
 pub use transfers::{
     AuthorizedTransferDownload, AuthorizedTransferUpload, HttpByteRange, IssueDownloadGrantRequest,

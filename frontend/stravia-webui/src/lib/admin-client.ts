@@ -174,6 +174,8 @@ import type {
   WorkerSummaryView,
   WorkerTasksPage,
   WorkerTasksQuery,
+  WorkerTelemetryHistoryView,
+  WorkerTelemetryHistoryWindow,
 } from '#lib/types.js'
 
 export {
@@ -673,6 +675,11 @@ export const admin = {
       request<WorkerModelInventoryItem[]>('GET', `/workers/${encodeURIComponent(workerId)}/models`),
     listTasks: (workerId: string, params: WorkerTasksQuery = {}) =>
       request<WorkerTasksPage>('GET', `/workers/${encodeURIComponent(workerId)}/tasks${queryString(params)}`),
+    telemetryHistory: (workerId: string, window: WorkerTelemetryHistoryWindow = '1h') =>
+      request<WorkerTelemetryHistoryView>(
+        'GET',
+        `/workers/${encodeURIComponent(workerId)}/telemetry/history${queryString({ window })}`,
+      ),
     components: {
       list: (workerId: string) =>
         request<WorkerComponentsView>('GET', `/workers/${encodeURIComponent(workerId)}/components`),

@@ -9,6 +9,7 @@ import { formatAcceleratorBackend, formatWorkerOsArch } from '#lib/workers.js'
 import MetricStrip, { type MetricItem } from '#lib/components/metric-strip.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import WorkerDesktopHostAlerts from './worker-desktop-host-alerts.svelte'
+import WorkerTelemetryHistorySection from './worker-telemetry-history-section.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 
 interface Props {
@@ -223,6 +224,9 @@ const osArchText = $derived(formatWorkerOsArch(worker.hardware_snapshot?.os, wor
       </div>
     {/if}
   </section>
+
+  <!-- Historical Hardware Load & Concurrency Charts -->
+  <WorkerTelemetryHistorySection {worker} />
 
   <!-- Runtime Components & Preflight Doctor section (#worker-components) -->
   {#if componentsSection}

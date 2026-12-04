@@ -409,6 +409,10 @@ impl Gateway {
         {
             tracing::warn!(error = ?error, "maintenance sweep hook short_lived failed");
         }
+
+        self.worker_connection_registry
+            .flush_stale_telemetry(now_ms)
+            .await;
         Ok(())
     }
 
@@ -424,6 +428,19 @@ impl Gateway {
             .await
         {
             tracing::warn!(error = ?error, "worker terminal download job retention sweep failed");
+        }
+
+        let telemetry_cutoff_ms = now_ms.saturating_sub(
+            crate::worker::TELEMETRY_RETENTION_MS
+                .saturating_add(crate::worker::TELEMETRY_RETENTION_SWEEP_GRACE_MS),
+        );
+        if let Err(error) = self
+            .storage
+            .workers()
+            .sweep_worker_telemetry_buckets(telemetry_cutoff_ms, WORKER_SWEEP_BATCH_LIMIT)
+            .await
+        {
+            tracing::warn!(error = ?error, "worker telemetry bucket retention sweep failed");
         }
 
         if let Err(error) = self

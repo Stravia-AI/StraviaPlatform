@@ -31,8 +31,8 @@ use crate::worker::{
     WorkerCredentialRecord, WorkerCredentialStatus, WorkerDeleteGuard, WorkerDownloadJobStage,
     WorkerDownloadJobStatus, WorkerEngineSpecCacheRecord, WorkerEnrollmentTokenRecord,
     WorkerListFilter, WorkerModelDownloadJobRecord, WorkerModelLicenseAcceptanceRecord,
-    WorkerModelRecord, WorkerModelSelectionPolicy, WorkerRecord, WorkerTransferGrantRecord,
-    token_hash_for_raw,
+    WorkerModelRecord, WorkerModelSelectionPolicy, WorkerRecord, WorkerTelemetryBucketRecord,
+    WorkerTransferGrantRecord, token_hash_for_raw,
 };
 
 fn now_ms() -> i64 {
@@ -2182,6 +2182,391 @@ impl WorkerStore for SqliteStorage {
         .await?;
         tx.commit().await?;
         Ok(res.rows_affected())
+    }
+
+    async fn upsert_worker_telemetry_bucket(
+        &self,
+        bucket: &WorkerTelemetryBucketRecord,
+    ) -> anyhow::Result<()> {
+        bucket.validate()?;
+        let sample_count = i64::try_from(bucket.sample_count).context("sample_count overflow")?;
+        let vram_total_bytes = bucket
+            .vram_total_bytes
+            .map(i64::try_from)
+            .transpose()
+            .context("vram_total_bytes overflow")?;
+        let vram_used_bytes_sum = bucket
+            .vram_used_bytes_sum
+            .map(i64::try_from)
+            .transpose()
+            .context("vram_used_bytes_sum overflow")?;
+        let vram_used_bytes_max = bucket
+            .vram_used_bytes_max
+            .map(i64::try_from)
+            .transpose()
+            .context("vram_used_bytes_max overflow")?;
+        let vram_sample_count =
+            i64::try_from(bucket.vram_sample_count).context("vram_sample_count overflow")?;
+        let gpu_utilization_sample_count = i64::try_from(bucket.gpu_utilization_sample_count)
+            .context("gpu_utilization_sample_count overflow")?;
+        let gpu_temperature_sample_count = i64::try_from(bucket.gpu_temperature_sample_count)
+            .context("gpu_temperature_sample_count overflow")?;
+        let ram_total_bytes = bucket
+            .ram_total_bytes
+            .map(i64::try_from)
+            .transpose()
+            .context("ram_total_bytes overflow")?;
+        let ram_used_bytes_sum = bucket
+            .ram_used_bytes_sum
+            .map(i64::try_from)
+            .transpose()
+            .context("ram_used_bytes_sum overflow")?;
+        let ram_used_bytes_max = bucket
+            .ram_used_bytes_max
+            .map(i64::try_from)
+            .transpose()
+            .context("ram_used_bytes_max overflow")?;
+        let ram_sample_count =
+            i64::try_from(bucket.ram_sample_count).context("ram_sample_count overflow")?;
+        let cpu_utilization_sample_count = i64::try_from(bucket.cpu_utilization_sample_count)
+            .context("cpu_utilization_sample_count overflow")?;
+        let disk_total_bytes = bucket
+            .disk_total_bytes
+            .map(i64::try_from)
+            .transpose()
+            .context("disk_total_bytes overflow")?;
+        let disk_available_bytes_min = bucket
+            .disk_available_bytes_min
+            .map(i64::try_from)
+            .transpose()
+            .context("disk_available_bytes_min overflow")?;
+        let slots_used_sum =
+            i64::try_from(bucket.slots_used_sum).context("slots_used_sum overflow")?;
+        let active_tasks_sum =
+            i64::try_from(bucket.active_tasks_sum).context("active_tasks_sum overflow")?;
+        let queued_tasks_sum =
+            i64::try_from(bucket.queued_tasks_sum).context("queued_tasks_sum overflow")?;
+
+        let mut tx = self.pool.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO worker_telemetry_buckets ( \
+                 worker_id, bucket_start_ms, sample_count, \
+                 vram_total_bytes, vram_used_bytes_sum, vram_used_bytes_max, vram_sample_count, \
+                 gpu_utilization_percent_sum, gpu_utilization_percent_max, gpu_utilization_sample_count, \
+                 gpu_temperature_celsius_sum, gpu_temperature_celsius_max, gpu_temperature_sample_count, \
+                 ram_total_bytes, ram_used_bytes_sum, ram_used_bytes_max, ram_sample_count, \
+                 cpu_utilization_percent_sum, cpu_utilization_percent_max, cpu_utilization_sample_count, \
+                 disk_total_bytes, disk_available_bytes_min, \
+                 slots_total_max, slots_used_sum, slots_used_max, \
+                 active_tasks_sum, active_tasks_max, queued_tasks_sum, queued_tasks_max, \
+                 active_downloads_max, updated_at \
+             ) VALUES ( \
+                 ?, ?, ?, \
+                 ?, ?, ?, ?, \
+                 ?, ?, ?, \
+                 ?, ?, ?, \
+                 ?, ?, ?, ?, \
+                 ?, ?, ?, \
+                 ?, ?, \
+                 ?, ?, ?, \
+                 ?, ?, ?, ?, \
+                 ?, ? \
+             ) \
+             ON CONFLICT (worker_id, bucket_start_ms) DO UPDATE SET \
+                 sample_count = worker_telemetry_buckets.sample_count + excluded.sample_count, \
+                 vram_total_bytes = COALESCE(excluded.vram_total_bytes, worker_telemetry_buckets.vram_total_bytes), \
+                 vram_used_bytes_sum = CASE \
+                     WHEN worker_telemetry_buckets.vram_sample_count = 0 THEN excluded.vram_used_bytes_sum \
+                     WHEN excluded.vram_sample_count = 0 THEN worker_telemetry_buckets.vram_used_bytes_sum \
+                     ELSE worker_telemetry_buckets.vram_used_bytes_sum + excluded.vram_used_bytes_sum \
+                 END, \
+                 vram_used_bytes_max = CASE \
+                     WHEN worker_telemetry_buckets.vram_used_bytes_max IS NULL THEN excluded.vram_used_bytes_max \
+                     WHEN excluded.vram_used_bytes_max IS NULL THEN worker_telemetry_buckets.vram_used_bytes_max \
+                     WHEN worker_telemetry_buckets.vram_used_bytes_max >= excluded.vram_used_bytes_max THEN worker_telemetry_buckets.vram_used_bytes_max \
+                     ELSE excluded.vram_used_bytes_max \
+                 END, \
+                 vram_sample_count = worker_telemetry_buckets.vram_sample_count + excluded.vram_sample_count, \
+                 gpu_utilization_percent_sum = CASE \
+                     WHEN worker_telemetry_buckets.gpu_utilization_sample_count = 0 THEN excluded.gpu_utilization_percent_sum \
+                     WHEN excluded.gpu_utilization_sample_count = 0 THEN worker_telemetry_buckets.gpu_utilization_percent_sum \
+                     ELSE worker_telemetry_buckets.gpu_utilization_percent_sum + excluded.gpu_utilization_percent_sum \
+                 END, \
+                 gpu_utilization_percent_max = CASE \
+                     WHEN worker_telemetry_buckets.gpu_utilization_percent_max IS NULL THEN excluded.gpu_utilization_percent_max \
+                     WHEN excluded.gpu_utilization_percent_max IS NULL THEN worker_telemetry_buckets.gpu_utilization_percent_max \
+                     WHEN worker_telemetry_buckets.gpu_utilization_percent_max >= excluded.gpu_utilization_percent_max THEN worker_telemetry_buckets.gpu_utilization_percent_max \
+                     ELSE excluded.gpu_utilization_percent_max \
+                 END, \
+                 gpu_utilization_sample_count = worker_telemetry_buckets.gpu_utilization_sample_count + excluded.gpu_utilization_sample_count, \
+                 gpu_temperature_celsius_sum = CASE \
+                     WHEN worker_telemetry_buckets.gpu_temperature_sample_count = 0 THEN excluded.gpu_temperature_celsius_sum \
+                     WHEN excluded.gpu_temperature_sample_count = 0 THEN worker_telemetry_buckets.gpu_temperature_celsius_sum \
+                     ELSE worker_telemetry_buckets.gpu_temperature_celsius_sum + excluded.gpu_temperature_celsius_sum \
+                 END, \
+                 gpu_temperature_celsius_max = CASE \
+                     WHEN worker_telemetry_buckets.gpu_temperature_celsius_max IS NULL THEN excluded.gpu_temperature_celsius_max \
+                     WHEN excluded.gpu_temperature_celsius_max IS NULL THEN worker_telemetry_buckets.gpu_temperature_celsius_max \
+                     WHEN worker_telemetry_buckets.gpu_temperature_celsius_max >= excluded.gpu_temperature_celsius_max THEN worker_telemetry_buckets.gpu_temperature_celsius_max \
+                     ELSE excluded.gpu_temperature_celsius_max \
+                 END, \
+                 gpu_temperature_sample_count = worker_telemetry_buckets.gpu_temperature_sample_count + excluded.gpu_temperature_sample_count, \
+                 ram_total_bytes = COALESCE(excluded.ram_total_bytes, worker_telemetry_buckets.ram_total_bytes), \
+                 ram_used_bytes_sum = CASE \
+                     WHEN worker_telemetry_buckets.ram_sample_count = 0 THEN excluded.ram_used_bytes_sum \
+                     WHEN excluded.ram_sample_count = 0 THEN worker_telemetry_buckets.ram_used_bytes_sum \
+                     ELSE worker_telemetry_buckets.ram_used_bytes_sum + excluded.ram_used_bytes_sum \
+                 END, \
+                 ram_used_bytes_max = CASE \
+                     WHEN worker_telemetry_buckets.ram_used_bytes_max IS NULL THEN excluded.ram_used_bytes_max \
+                     WHEN excluded.ram_used_bytes_max IS NULL THEN worker_telemetry_buckets.ram_used_bytes_max \
+                     WHEN worker_telemetry_buckets.ram_used_bytes_max >= excluded.ram_used_bytes_max THEN worker_telemetry_buckets.ram_used_bytes_max \
+                     ELSE excluded.ram_used_bytes_max \
+                 END, \
+                 ram_sample_count = worker_telemetry_buckets.ram_sample_count + excluded.ram_sample_count, \
+                 cpu_utilization_percent_sum = CASE \
+                     WHEN worker_telemetry_buckets.cpu_utilization_sample_count = 0 THEN excluded.cpu_utilization_percent_sum \
+                     WHEN excluded.cpu_utilization_sample_count = 0 THEN worker_telemetry_buckets.cpu_utilization_percent_sum \
+                     ELSE worker_telemetry_buckets.cpu_utilization_percent_sum + excluded.cpu_utilization_percent_sum \
+                 END, \
+                 cpu_utilization_percent_max = CASE \
+                     WHEN worker_telemetry_buckets.cpu_utilization_percent_max IS NULL THEN excluded.cpu_utilization_percent_max \
+                     WHEN excluded.cpu_utilization_percent_max IS NULL THEN worker_telemetry_buckets.cpu_utilization_percent_max \
+                     WHEN worker_telemetry_buckets.cpu_utilization_percent_max >= excluded.cpu_utilization_percent_max THEN worker_telemetry_buckets.cpu_utilization_percent_max \
+                     ELSE excluded.cpu_utilization_percent_max \
+                 END, \
+                 cpu_utilization_sample_count = worker_telemetry_buckets.cpu_utilization_sample_count + excluded.cpu_utilization_sample_count, \
+                 disk_total_bytes = COALESCE(excluded.disk_total_bytes, worker_telemetry_buckets.disk_total_bytes), \
+                 disk_available_bytes_min = CASE \
+                     WHEN worker_telemetry_buckets.disk_available_bytes_min IS NULL THEN excluded.disk_available_bytes_min \
+                     WHEN excluded.disk_available_bytes_min IS NULL THEN worker_telemetry_buckets.disk_available_bytes_min \
+                     WHEN worker_telemetry_buckets.disk_available_bytes_min <= excluded.disk_available_bytes_min THEN worker_telemetry_buckets.disk_available_bytes_min \
+                     ELSE excluded.disk_available_bytes_min \
+                 END, \
+                 slots_total_max = CASE WHEN worker_telemetry_buckets.slots_total_max >= excluded.slots_total_max THEN worker_telemetry_buckets.slots_total_max ELSE excluded.slots_total_max END, \
+                 slots_used_sum = worker_telemetry_buckets.slots_used_sum + excluded.slots_used_sum, \
+                 slots_used_max = CASE WHEN worker_telemetry_buckets.slots_used_max >= excluded.slots_used_max THEN worker_telemetry_buckets.slots_used_max ELSE excluded.slots_used_max END, \
+                 active_tasks_sum = worker_telemetry_buckets.active_tasks_sum + excluded.active_tasks_sum, \
+                 active_tasks_max = CASE WHEN worker_telemetry_buckets.active_tasks_max >= excluded.active_tasks_max THEN worker_telemetry_buckets.active_tasks_max ELSE excluded.active_tasks_max END, \
+                 queued_tasks_sum = worker_telemetry_buckets.queued_tasks_sum + excluded.queued_tasks_sum, \
+                 queued_tasks_max = CASE WHEN worker_telemetry_buckets.queued_tasks_max >= excluded.queued_tasks_max THEN worker_telemetry_buckets.queued_tasks_max ELSE excluded.queued_tasks_max END, \
+                 active_downloads_max = CASE WHEN worker_telemetry_buckets.active_downloads_max >= excluded.active_downloads_max THEN worker_telemetry_buckets.active_downloads_max ELSE excluded.active_downloads_max END, \
+                 updated_at = CASE WHEN worker_telemetry_buckets.updated_at >= excluded.updated_at THEN worker_telemetry_buckets.updated_at ELSE excluded.updated_at END",
+        )
+        .bind(&bucket.worker_id)
+        .bind(bucket.bucket_start_ms)
+        .bind(sample_count)
+        .bind(vram_total_bytes)
+        .bind(vram_used_bytes_sum)
+        .bind(vram_used_bytes_max)
+        .bind(vram_sample_count)
+        .bind(bucket.gpu_utilization_percent_sum)
+        .bind(bucket.gpu_utilization_percent_max)
+        .bind(gpu_utilization_sample_count)
+        .bind(bucket.gpu_temperature_celsius_sum)
+        .bind(bucket.gpu_temperature_celsius_max)
+        .bind(gpu_temperature_sample_count)
+        .bind(ram_total_bytes)
+        .bind(ram_used_bytes_sum)
+        .bind(ram_used_bytes_max)
+        .bind(ram_sample_count)
+        .bind(bucket.cpu_utilization_percent_sum)
+        .bind(bucket.cpu_utilization_percent_max)
+        .bind(cpu_utilization_sample_count)
+        .bind(disk_total_bytes)
+        .bind(disk_available_bytes_min)
+        .bind(i64::from(bucket.slots_total_max))
+        .bind(slots_used_sum)
+        .bind(i64::from(bucket.slots_used_max))
+        .bind(active_tasks_sum)
+        .bind(i64::from(bucket.active_tasks_max))
+        .bind(queued_tasks_sum)
+        .bind(i64::from(bucket.queued_tasks_max))
+        .bind(i64::from(bucket.active_downloads_max))
+        .bind(bucket.updated_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn list_worker_telemetry_buckets(
+        &self,
+        worker_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> anyhow::Result<Vec<WorkerTelemetryBucketRecord>> {
+        if end_ms < start_ms {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query_as::<_, WorkerTelemetryBucketRow>(
+            "SELECT worker_id, bucket_start_ms, sample_count, \
+                    vram_total_bytes, vram_used_bytes_sum, vram_used_bytes_max, vram_sample_count, \
+                    gpu_utilization_percent_sum, gpu_utilization_percent_max, gpu_utilization_sample_count, \
+                    gpu_temperature_celsius_sum, gpu_temperature_celsius_max, gpu_temperature_sample_count, \
+                    ram_total_bytes, ram_used_bytes_sum, ram_used_bytes_max, ram_sample_count, \
+                    cpu_utilization_percent_sum, cpu_utilization_percent_max, cpu_utilization_sample_count, \
+                    disk_total_bytes, disk_available_bytes_min, \
+                    slots_total_max, slots_used_sum, slots_used_max, \
+                    active_tasks_sum, active_tasks_max, queued_tasks_sum, queued_tasks_max, \
+                    active_downloads_max, updated_at \
+             FROM worker_telemetry_buckets \
+             WHERE worker_id = ? AND bucket_start_ms >= ? AND bucket_start_ms <= ? \
+             ORDER BY bucket_start_ms ASC",
+        )
+        .bind(worker_id)
+        .bind(start_ms)
+        .bind(end_ms)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(WorkerTelemetryBucketRow::try_into_record)
+            .collect()
+    }
+
+    async fn sweep_worker_telemetry_buckets(
+        &self,
+        before_ms: i64,
+        limit: u64,
+    ) -> anyhow::Result<u64> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut tx = self.pool.begin_write().await?;
+        let res = sqlx::query(
+            "DELETE FROM worker_telemetry_buckets \
+             WHERE rowid IN ( \
+                 SELECT rowid FROM worker_telemetry_buckets \
+                 WHERE bucket_start_ms < ? \
+                 ORDER BY bucket_start_ms ASC, worker_id ASC \
+                 LIMIT ? \
+             )",
+        )
+        .bind(before_ms)
+        .bind(limit_i64)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected())
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct WorkerTelemetryBucketRow {
+    worker_id: String,
+    bucket_start_ms: i64,
+    sample_count: i64,
+    vram_total_bytes: Option<i64>,
+    vram_used_bytes_sum: Option<i64>,
+    vram_used_bytes_max: Option<i64>,
+    vram_sample_count: i64,
+    gpu_utilization_percent_sum: Option<f64>,
+    gpu_utilization_percent_max: Option<f64>,
+    gpu_utilization_sample_count: i64,
+    gpu_temperature_celsius_sum: Option<f64>,
+    gpu_temperature_celsius_max: Option<f64>,
+    gpu_temperature_sample_count: i64,
+    ram_total_bytes: Option<i64>,
+    ram_used_bytes_sum: Option<i64>,
+    ram_used_bytes_max: Option<i64>,
+    ram_sample_count: i64,
+    cpu_utilization_percent_sum: Option<f64>,
+    cpu_utilization_percent_max: Option<f64>,
+    cpu_utilization_sample_count: i64,
+    disk_total_bytes: Option<i64>,
+    disk_available_bytes_min: Option<i64>,
+    slots_total_max: i64,
+    slots_used_sum: i64,
+    slots_used_max: i64,
+    active_tasks_sum: i64,
+    active_tasks_max: i64,
+    queued_tasks_sum: i64,
+    queued_tasks_max: i64,
+    active_downloads_max: i64,
+    updated_at: i64,
+}
+
+impl WorkerTelemetryBucketRow {
+    fn try_into_record(self) -> anyhow::Result<WorkerTelemetryBucketRecord> {
+        Ok(WorkerTelemetryBucketRecord {
+            worker_id: self.worker_id,
+            bucket_start_ms: self.bucket_start_ms,
+            sample_count: u64::try_from(self.sample_count).context("negative sample_count")?,
+            vram_total_bytes: self
+                .vram_total_bytes
+                .map(u64::try_from)
+                .transpose()
+                .context("negative vram_total_bytes")?,
+            vram_used_bytes_sum: self
+                .vram_used_bytes_sum
+                .map(u64::try_from)
+                .transpose()
+                .context("negative vram_used_bytes_sum")?,
+            vram_used_bytes_max: self
+                .vram_used_bytes_max
+                .map(u64::try_from)
+                .transpose()
+                .context("negative vram_used_bytes_max")?,
+            vram_sample_count: u64::try_from(self.vram_sample_count)
+                .context("negative vram_sample_count")?,
+            gpu_utilization_percent_sum: self.gpu_utilization_percent_sum,
+            gpu_utilization_percent_max: self.gpu_utilization_percent_max,
+            gpu_utilization_sample_count: u64::try_from(self.gpu_utilization_sample_count)
+                .context("negative gpu_utilization_sample_count")?,
+            gpu_temperature_celsius_sum: self.gpu_temperature_celsius_sum,
+            gpu_temperature_celsius_max: self.gpu_temperature_celsius_max,
+            gpu_temperature_sample_count: u64::try_from(self.gpu_temperature_sample_count)
+                .context("negative gpu_temperature_sample_count")?,
+            ram_total_bytes: self
+                .ram_total_bytes
+                .map(u64::try_from)
+                .transpose()
+                .context("negative ram_total_bytes")?,
+            ram_used_bytes_sum: self
+                .ram_used_bytes_sum
+                .map(u64::try_from)
+                .transpose()
+                .context("negative ram_used_bytes_sum")?,
+            ram_used_bytes_max: self
+                .ram_used_bytes_max
+                .map(u64::try_from)
+                .transpose()
+                .context("negative ram_used_bytes_max")?,
+            ram_sample_count: u64::try_from(self.ram_sample_count)
+                .context("negative ram_sample_count")?,
+            cpu_utilization_percent_sum: self.cpu_utilization_percent_sum,
+            cpu_utilization_percent_max: self.cpu_utilization_percent_max,
+            cpu_utilization_sample_count: u64::try_from(self.cpu_utilization_sample_count)
+                .context("negative cpu_utilization_sample_count")?,
+            disk_total_bytes: self
+                .disk_total_bytes
+                .map(u64::try_from)
+                .transpose()
+                .context("negative disk_total_bytes")?,
+            disk_available_bytes_min: self
+                .disk_available_bytes_min
+                .map(u64::try_from)
+                .transpose()
+                .context("negative disk_available_bytes_min")?,
+            slots_total_max: u32::try_from(self.slots_total_max)
+                .context("invalid slots_total_max")?,
+            slots_used_sum: u64::try_from(self.slots_used_sum)
+                .context("negative slots_used_sum")?,
+            slots_used_max: u32::try_from(self.slots_used_max)
+                .context("invalid slots_used_max")?,
+            active_tasks_sum: u64::try_from(self.active_tasks_sum)
+                .context("negative active_tasks_sum")?,
+            active_tasks_max: u32::try_from(self.active_tasks_max)
+                .context("invalid active_tasks_max")?,
+            queued_tasks_sum: u64::try_from(self.queued_tasks_sum)
+                .context("negative queued_tasks_sum")?,
+            queued_tasks_max: u32::try_from(self.queued_tasks_max)
+                .context("invalid queued_tasks_max")?,
+            active_downloads_max: u32::try_from(self.active_downloads_max)
+                .context("invalid active_downloads_max")?,
+            updated_at: self.updated_at,
+        })
     }
 }
 

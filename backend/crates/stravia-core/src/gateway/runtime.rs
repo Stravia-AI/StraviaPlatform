@@ -309,6 +309,9 @@ impl Gateway {
         self.worker_connection_registry
             .broadcast_server_going_away(1000, Some("platform gateway shutting down".to_owned()))
             .await;
+        self.worker_connection_registry
+            .flush_pending_telemetry()
+            .await;
         self.lifecycle.shutdown().await;
         self.observation.shutdown().await;
         self.runtime_cache.shutdown().await;
