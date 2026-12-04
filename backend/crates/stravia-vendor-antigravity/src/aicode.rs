@@ -576,6 +576,12 @@ pub(crate) fn build_request_body(
                 let mut cloned = value.clone();
                 if key == "generationConfig" {
                     enforce_thinking_mutual_exclusion(&mut cloned);
+                    // 对齐 CLI 1.5.24 aicode 抓包：generationConfig 显式保留 responseMimeType（默认空串）。
+                    if let Some(gen_cfg) = cloned.as_object_mut() {
+                        gen_cfg
+                            .entry("responseMimeType")
+                            .or_insert_with(|| Value::String(String::new()));
+                    }
                 }
                 out.insert(key.into(), cloned);
             }
@@ -607,6 +613,7 @@ fn enforce_thinking_mutual_exclusion(gen_config: &mut Value) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn infer(
     host: &GuestHost,
     provider: &ProviderSnapshot,
@@ -614,6 +621,7 @@ pub(crate) fn infer(
     body: &Value,
     labels: &Value,
     forced: bool,
+    restore_tool_names: bool,
     state: &mut RouteState,
 ) -> Result<InferOutcome, PluginError> {
     let experience = resolve_experience(state, model).to_owned();
@@ -664,7 +672,8 @@ pub(crate) fn infer(
             }
             return Err(client::upstream_error(status, &resp_headers, &err_bytes));
         }
-        let (decoded, terminal_deltas) = crate::wire::read_inference_response(host, response)?;
+        let (decoded, terminal_deltas) =
+            crate::wire::read_inference_response(host, response, restore_tool_names)?;
         return Ok(InferOutcome::Completed(Box::new(decoded), terminal_deltas));
     }
     unreachable!("bounded AICode inference loop always returns within two attempts")
@@ -989,6 +998,7 @@ mod tests {
             req["generationConfig"]["thinkingConfig"],
             json!({"includeThoughts": true, "thinkingLevel": "MEDIUM"})
         );
+        assert_eq!(req["generationConfig"]["responseMimeType"], "");
         assert!(req.get("project").is_none());
         assert!(req.get("request").is_none());
     }

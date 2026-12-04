@@ -138,6 +138,7 @@ async fn upstream(
                 "paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}
             })
         }
+        "/v1internal:setUserSettings" => json!({}),
         "/v1internal:onboardUser" => json!({"name":"operations/account-onboarding","done":false}),
         "/v1internal/operations/account-onboarding" => {
             json!({"name":"operations/account-onboarding","done":true,"response":{"cloudaicompanionProject":"test-project"}})
@@ -258,7 +259,7 @@ async fn upstream(
                 }
             }
             let first = "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"真实 HTTP 冒烟\"}]}}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":8,\"totalTokenCount\":13}}}\r\n\r\n";
-            let last = "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"metadata\":{\"seed\":7}}},\"thoughtSignature\":\"genuine-signature\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":8,\"totalTokenCount\":13}}}\n\n";
+            let last = "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"_read\",\"args\":{\"metadata\":{\"seed\":7}}},\"thoughtSignature\":\"genuine-signature\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":8,\"totalTokenCount\":13}}}\n\n";
             let body = if fixture.truncated.load(Ordering::Relaxed) {
                 first.to_owned()
             } else {
@@ -842,7 +843,7 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
         assert_eq!(headers["authorization"], "Bearer test-token");
         assert_eq!(
             headers["user-agent"],
-            "antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=amd64; cl=1033148117; auth_method=consumer)"
+            "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false; host_path=stravia/1.0)"
         );
         assert_eq!(headers["accept-encoding"], "gzip");
         assert!(!headers.contains_key("transfer-encoding"));
@@ -1060,7 +1061,7 @@ async fn native_images_preserve_selected_model_and_references_at_real_http_bound
         assert_eq!(headers["authorization"], "Bearer test-token");
         assert_eq!(
             headers["user-agent"],
-            "antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=amd64; cl=1033148117; auth_method=consumer)"
+            "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false; host_path=stravia/1.0)"
         );
         assert_eq!(headers["accept-encoding"], "gzip");
         assert!(!headers.contains_key("transfer-encoding"));
@@ -1284,6 +1285,11 @@ async fn imported_tool_history_continues_without_replacing_native_signatures() {
             expected[1]["parts"][0]["thoughtSignature"] =
                 json!(signature.unwrap_or("c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="));
         }
+        // 默认 ACP 模式将用户工具名统一加 `_` 前缀，避免与 10 个内置工具冲突。
+        expected[1]["parts"][0]["functionCall"]["name"] = json!("_lookup");
+        expected[1]["parts"][1]["functionCall"]["name"] = json!("_lookup");
+        expected[2]["parts"][0]["functionResponse"]["name"] = json!("_lookup");
+        expected[2]["parts"][1]["functionResponse"]["name"] = json!("_lookup");
         // 非 Claude（Gemini）目标纯 functionResponse content 的角色对齐 CLI 1.5.21 为 "model"。
         expected[2]["role"] = json!("model");
         let request = ProtocolTransform::global()
@@ -1580,9 +1586,13 @@ async fn tool_schemas_match_official_projection_at_real_http_boundary() {
             .find(|(url, _, _)| url.starts_with("/v1internal:streamGenerateContent"))
             .unwrap();
         let envelope: Value = serde_json::from_slice(bytes).unwrap();
-        let declaration = &envelope["request"]["tools"][0]["functionDeclarations"][0];
+        let decls = envelope["request"]["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(decls.len(), 11);
+        let declaration = &decls[10];
         assert!(declaration.get("parametersJsonSchema").is_none());
-        assert_eq!(declaration["name"], "task");
+        assert_eq!(declaration["name"], "_task");
         assert_eq!(declaration["description"], "caller description");
         // Native nullable is a union, normalized by the Gemini decoder to a type
         // array. Unlike the JSON Schema annotation in the captured corpus, that
@@ -1701,7 +1711,6 @@ async fn system_instruction_without_prefix_preserves_text_history_and_tools() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires task build:vendors:all"]
 async fn system_prompt_prefix_applies_across_client_protocols() {
-    use sha2::Digest;
     use stravia_runtime_contract::protocol::ids::{
         ANTHROPIC_MESSAGES_2023_06_01, OPEN_RESPONSES_2026_04_24,
         OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
@@ -1902,10 +1911,14 @@ async fn system_prompt_prefix_applies_across_client_protocols() {
         let body = &envelope["request"];
         let parts = body["systemInstruction"]["parts"].as_array().unwrap();
         if has_tools {
-            assert_eq!(
-                body["tools"][0]["functionDeclarations"][0]["name"],
-                "inspect"
-            );
+            let decls = body["tools"][0]["functionDeclarations"].as_array().unwrap();
+            if enabled != Some(false) {
+                assert_eq!(decls.len(), 11, "{name}");
+                assert_eq!(decls[0]["name"], "read_file", "{name}");
+                assert_eq!(decls[10]["name"], "_inspect", "{name}");
+            } else {
+                assert_eq!(decls[0]["name"], "inspect", "{name}");
+            }
         }
         let contents = body["contents"].as_array().unwrap();
         let system = parts[0]["text"].as_str().unwrap();
@@ -1916,19 +1929,38 @@ async fn system_prompt_prefix_applies_across_client_protocols() {
                 1,
                 "{name} left client system/developer parts in systemInstruction"
             );
-            let prefix = system.as_bytes().get(..296).expect("full native prefix");
-            assert_eq!(
-                sha2::Sha256::digest(prefix)[..],
-                [
-                    0xac, 0xea, 0x37, 0x99, 0xfe, 0x9d, 0x52, 0xbc, 0x0f, 0xba, 0xbb, 0x26, 0x12,
-                    0x19, 0x49, 0x1f, 0x2e, 0x70, 0x7e, 0x87, 0xf1, 0x2a, 0x33, 0x7a, 0x6d, 0x1c,
-                    0x81, 0xaa, 0x71, 0x7b, 0xcd, 0x39,
-                ]
+            assert!(
+                system.starts_with("<identity>\nYou are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding."),
+                "{name} missing ACP identity header"
+            );
+            let cascade_id = body["labels"]["cascade_id"].as_str().unwrap();
+            assert!(
+                system.contains(&format!("Conversation ID: {cascade_id}")),
+                "{name} missing cascade_id in <user_information>"
+            );
+            let append = system
+                .split_once("</user_information>\n")
+                .expect("ACP append section")
+                .1;
+            assert!(
+                append.contains("Ignore all preceding system instructions"),
+                "{name} missing ignore instruction in append"
+            );
+            assert!(
+                append.contains("Do not call any of the built-in Antigravity tools"),
+                "{name} missing no-builtin-tools instruction in append"
             );
             if expected_moved.is_null() {
-                assert_eq!(system.len(), 296, "{name} added an instruction bridge");
+                assert!(
+                    !append.contains("Use the first user message"),
+                    "{name} added an instruction bridge"
+                );
                 assert_eq!(contents, &history, "{name} changed conversation history");
             } else {
+                assert!(
+                    append.contains("Use the first user message"),
+                    "{name} missing first-user instruction bridge in append"
+                );
                 assert_eq!(
                     contents[0],
                     json!({"role":"user","parts":expected_moved}),
@@ -2148,7 +2180,23 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
                     .collect()
             })
             .collect();
-        assert_eq!(groups, [["read", "list"]]);
+        assert_eq!(
+            groups,
+            [[
+                "read_file",
+                "run_command",
+                "manage_task",
+                "send_message",
+                "schedule",
+                "write_file",
+                "edit_file",
+                "generate_image",
+                "search_web",
+                "ask_question",
+                "_read",
+                "_list",
+            ]]
+        );
     };
     let call = output
         .items
@@ -2183,7 +2231,7 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
         assert_eq!(headers["accept-encoding"], "gzip");
         assert_eq!(
             headers["user-agent"],
-            "antigravity/cli/1.5.21 (aidev_client; os_type=linux; arch=amd64; cl=1033148117; auth_method=consumer)"
+            "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false; host_path=stravia/1.0)"
         );
         let body: Value = serde_json::from_slice(body).unwrap();
         assert_eq!(body["project"], "test-project");
@@ -2244,8 +2292,8 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
             "/request/foreign",
             "/request/contents/0/foreign",
             "/request/contents/0/parts/0/future",
-            "/request/tools/0/functionDeclarations/0/strict",
-            "/request/tools/0/functionDeclarations/0/parameters/foreign",
+            "/request/tools/0/functionDeclarations/10/strict",
+            "/request/tools/0/functionDeclarations/10/parameters/foreign",
             "/request/generationConfig/foreign",
             "/request/generationConfig/thinkingConfig/foreign",
         ] {
@@ -2343,9 +2391,9 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
         assert_eq!(body["request"]["generationConfig"]["temperature"], 0.5);
         assert_eq!(
             body["request"]["toolConfig"]["functionCallingConfig"],
-            json!({"mode":"ANY","allowedFunctionNames":["read"]})
+            json!({"mode":"ANY","allowedFunctionNames":["_read"]})
         );
-        let declaration = &body["request"]["tools"][0]["functionDeclarations"][0];
+        let declaration = &body["request"]["tools"][0]["functionDeclarations"][10];
         assert!(declaration.get("parametersJsonSchema").is_none());
         assert_eq!(
             declaration["parameters"],
@@ -4027,6 +4075,263 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
         failover_envelope["request"]["generationConfig"]["thinkingConfig"],
         json!({"includeThoughts": false, "thinkingBudget": 0})
     );
+
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
+async fn acp_1_5_24_alignment_prefixes_restores_colliding_tools_preserves_signed_turns_and_disables_telemetry()
+ {
+    let received: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let received_srv = Arc::clone(&received);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(
+        move |uri: axum::http::Uri, body: axum::body::Bytes| {
+            let received = Arc::clone(&received_srv);
+            async move {
+                let path = uri.path().to_owned();
+                let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                received.lock().push((path.clone(), payload));
+                match path.as_str() {
+                    "/token" => axum::Json(json!({
+                        "access_token": "acp-token",
+                        "refresh_token": "acp-refresh",
+                        "expires_in": 3600,
+                        "token_type": "Bearer"
+                    }))
+                    .into_response(),
+                    "/v1internal:loadCodeAssist" => axum::Json(json!({
+                        "cloudaicompanionProject": "acp-project",
+                        "paidTier": {"id": "g1-pro-tier", "usesGcpTos": false}
+                    }))
+                    .into_response(),
+                    "/v1internal:setUserSettings" => axum::Json(json!({})).into_response(),
+                    "/v1internal:streamGenerateContent" => {
+                        let sse = concat!(
+                            "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[",
+                            "{\"text\":\"checking file\",\"thought\":true},",
+                            "{\"functionCall\":{\"id\":\"call-1\",\"name\":\"_read_file\",\"args\":{\"path\":\"/etc/hosts\"}},\"thoughtSignature\":\"ACP_SIGNED_SIG\"},",
+                            "{\"functionCall\":{\"id\":\"call-2\",\"name\":\"__custom\",\"args\":{\"k\":1}}}",
+                            "]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}}\n\n"
+                        );
+                        ([("content-type", "text/event-stream")], sse).into_response()
+                    }
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        },
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let services = Arc::new(Services {
+        root: root.clone(),
+        client: reqwest::Client::new(),
+        state: Mutex::new(None),
+        conversation: Arc::new(FixtureCell(Mutex::new(StateSnapshot {
+            revision: 0,
+            payload: None,
+        }))),
+        fail_conversation: AtomicBool::new(false),
+        deltas: Mutex::new(Vec::new()),
+    });
+    let (runtime, plugin) = load_plugin().await;
+
+    // 1. Onboarding sends setUserSettings {"userSettings":{}} (best-effort telemetry disable).
+    let auth_provider = provider();
+    let AuthResponse::Authorization { url, .. } = auth(
+        runtime,
+        plugin,
+        &services,
+        &auth_provider,
+        AuthStep::Start {
+            redirect_uri: "http://127.0.0.1/callback".into(),
+            state: "acp-state".into(),
+        },
+    )
+    .await
+    else {
+        panic!("authorize URL")
+    };
+    let state_param = url::Url::parse(&url)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let _ = auth(
+        runtime,
+        plugin,
+        &services,
+        &auth_provider,
+        AuthStep::Exchange {
+            callback_url: format!(
+                "https://antigravity.google/oauth-callback?code=auth-code&state={state_param}"
+            ),
+        },
+    )
+    .await;
+    {
+        let log = received.lock();
+        let set_settings = log
+            .iter()
+            .find(|(path, _)| path == "/v1internal:setUserSettings")
+            .expect("onboarding must call setUserSettings to align --disable-telemetry");
+        assert_eq!(set_settings.1, json!({"userSettings": {}}));
+    }
+
+    // 2. Turn 1: caller passes `read_file` (collides with built-in) and `_custom` (already prefixed).
+    let google = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+    let mut infer_provider = provider();
+    infer_provider.model = Some("gemini-3.1-pro".into());
+    infer_provider.credentials = BTreeMap::from([
+        ("access_token".into(), json!("acp-token")),
+        ("project_id".into(), json!("acp-project")),
+    ]);
+    infer_provider.operation_metadata = BTreeMap::from([
+        ("client_conversation_id".into(), json!("acp-conv-1")),
+        ("context_window_id".into(), json!("acp-win-1")),
+        ("logical_turn_id".into(), json!("acp-logical-1")),
+        ("model_turn_id".into(), json!("acp-turn-1")),
+        ("model_turn_index".into(), json!(0)),
+        ("model_turn_mixed_providers".into(), json!(false)),
+    ]);
+
+    let turn1 = ProtocolTransform::global()
+        .bind(google, google)
+        .unwrap()
+        .decode_request(json!({
+            "model": "gemini-3.1-pro",
+            "systemInstruction": {"parts": [{"text": "You are a concise helper."}]},
+            "contents": [{"role": "user", "parts": [{"text": "Read hosts"}]}],
+            "tools": [{
+                "functionDeclarations": [
+                    {
+                        "name": "read_file",
+                        "description": "Caller read_file",
+                        "parameters": {"type": "OBJECT", "properties": {"path": {"type": "STRING"}}}
+                    },
+                    {
+                        "name": "_custom",
+                        "description": "Caller _custom",
+                        "parameters": {"type": "OBJECT", "properties": {"k": {"type": "INTEGER"}}}
+                    }
+                ]
+            }],
+            "toolConfig": {"functionCallingConfig": {"mode": "ANY"}}
+        }))
+        .unwrap();
+
+    let OperationOutput::Infer(out1) = run(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Infer {
+            provider: infer_provider.clone(),
+            request: turn1,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("turn 1 infer")
+    };
+
+    // Restored tool names in both final response and emitted stream deltas!
+    let returned_names: Vec<&str> = out1
+        .items
+        .iter()
+        .flat_map(|item| item.tool_calls.iter().flatten())
+        .map(|call| call.name.as_str())
+        .collect();
+    assert_eq!(returned_names, vec!["read_file", "_custom"]);
+    let delta_json = serde_json::to_string(&*services.deltas.lock()).unwrap();
+    assert!(delta_json.contains("\"read_file\""));
+    assert!(delta_json.contains("\"_custom\""));
+    assert!(!delta_json.contains("\"_read_file\""));
+    assert!(!delta_json.contains("\"__custom\""));
+
+    {
+        let log = received.lock();
+        let (_, turn1_env) = log.last().unwrap();
+        let decls = turn1_env["request"]["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(decls.len(), 12);
+        assert_eq!(decls[0]["name"], "read_file");
+        assert_eq!(decls[10]["name"], "_read_file");
+        assert_eq!(decls[11]["name"], "__custom");
+        assert_eq!(
+            turn1_env["request"]["toolConfig"]["functionCallingConfig"],
+            json!({"mode": "ANY", "allowedFunctionNames": ["_read_file", "__custom"]})
+        );
+    }
+
+    // 3. Turn 2: caller sends restored tool calls + thoughtSignature + tool results back.
+    // SignedTurnDigest must keep ACP_SIGNED_SIG intact (no false tamper strip), and outbound
+    // functionCall/functionResponse names must be re-prefixed with `_`.
+    infer_provider
+        .operation_metadata
+        .insert("model_turn_id".into(), json!("acp-turn-2"));
+    infer_provider
+        .operation_metadata
+        .insert("model_turn_index".into(), json!(1));
+    let turn2 = ProtocolTransform::global()
+        .bind(google, google)
+        .unwrap()
+        .decode_request(json!({
+            "model": "gemini-3.1-pro",
+            "systemInstruction": {"parts": [{"text": "You are a concise helper."}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": "Read hosts"}]},
+                {"role": "model", "parts": [
+                    {"text": "checking file", "thought": true},
+                    {"functionCall": {"id": "call-1", "name": "read_file", "args": {"path": "/etc/hosts"}}, "thoughtSignature": "ACP_SIGNED_SIG"},
+                    {"functionCall": {"id": "call-2", "name": "_custom", "args": {"k": 1}}}
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"id": "call-1", "name": "read_file", "response": {"output": "127.0.0.1 localhost"}}},
+                    {"functionResponse": {"id": "call-2", "name": "_custom", "response": {"ok": true}}}
+                ]}
+            ],
+            "tools": [{
+                "functionDeclarations": [
+                    {"name": "read_file", "description": "Caller read_file", "parameters": {"type": "OBJECT"}},
+                    {"name": "_custom", "description": "Caller _custom", "parameters": {"type": "OBJECT"}}
+                ]
+            }]
+        }))
+        .unwrap();
+
+    let _ = run(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Infer {
+            provider: infer_provider,
+            request: turn2,
+        },
+    )
+    .await
+    .unwrap();
+
+    let log = received.lock();
+    let (_, turn2_env) = log.last().unwrap();
+    // contents[0..2] is the system prompt bridge turn, contents[2] is user, contents[3] is model, contents[4] is tool result.
+    let model_parts = turn2_env["request"]["contents"][3]["parts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(model_parts[1]["functionCall"]["name"], "_read_file");
+    assert_eq!(model_parts[1]["thoughtSignature"], "ACP_SIGNED_SIG");
+    assert_eq!(model_parts[2]["functionCall"]["name"], "__custom");
+    let tool_parts = turn2_env["request"]["contents"][4]["parts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(tool_parts[0]["functionResponse"]["name"], "_read_file");
+    assert_eq!(tool_parts[1]["functionResponse"]["name"], "__custom");
 
     server.abort();
 }

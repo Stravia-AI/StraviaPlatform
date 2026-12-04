@@ -12,7 +12,7 @@ use tower::ServiceExt;
 async fn inference_listener() -> anyhow::Result<(
     SocketAddr,
     Vec<u8>,
-    tokio::task::JoinHandle<anyhow::Result<(Vec<u8>, String)>>,
+    tokio::task::JoinHandle<anyhow::Result<(Vec<u8>, String, Vec<u8>)>>,
 )> {
     let CertifiedKey { cert, signing_key } =
         generate_simple_self_signed(vec!["daily-cloudcode-pa.googleapis.com".into()])?;
@@ -72,7 +72,7 @@ async fn inference_listener() -> anyhow::Result<(
             !head
                 .split("\r\n")
                 .any(|line| line.to_ascii_lowercase().starts_with("transfer-encoding:")),
-            "unexpected Transfer-Encoding on 1.5.21 inference request"
+            "unexpected Transfer-Encoding on 1.5.24 inference request"
         );
         while request.len() - end < content_length {
             let count = stream.read(&mut buffer).await?;
@@ -82,10 +82,11 @@ async fn inference_listener() -> anyhow::Result<(
             );
             request.extend_from_slice(&buffer[..count]);
         }
+        let req_body = request[end..end + content_length].to_vec();
         let body = "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"local inference\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":8,\"totalTokenCount\":13}}}\n\n";
         stream.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
         stream.shutdown().await?;
-        Ok((hello, head))
+        Ok((hello, head, req_body))
     });
     Ok((address, certificate, task))
 }
@@ -153,7 +154,18 @@ async fn antigravity_real_wasm_inference_matches_inference_capture() -> anyhow::
                 .header("authorization", format!("Bearer {}", key.token))
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({"model": "antigravity-shape-test", "input": "hello"}).to_string(),
+                    json!({
+                        "model": "antigravity-shape-test",
+                        "instructions": "Be concise.",
+                        "input": "Reply OK",
+                        "tools": [{
+                            "type": "function",
+                            "name": "read_file",
+                            "description": "Caller read_file",
+                            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+                        }]
+                    })
+                    .to_string(),
                 ))?,
         ),
     )
@@ -166,7 +178,36 @@ async fn antigravity_real_wasm_inference_matches_inference_capture() -> anyhow::
         String::from_utf8_lossy(&body)
     );
     assert!(String::from_utf8_lossy(&body).contains("local inference"));
-    let (hello, head) = with_real_time_limit(listener).await???;
+    let (hello, head, req_body) = with_real_time_limit(listener).await???;
+    let req_json: Value = serde_json::from_slice(&req_body)?;
+    let wire_tools: Vec<&str> = req_json["request"]["tools"][0]["functionDeclarations"]
+        .as_array()
+        .context("functionDeclarations")?
+        .iter()
+        .filter_map(|d| d["name"].as_str())
+        .collect();
+    assert_eq!(
+        wire_tools,
+        [
+            "read_file",
+            "run_command",
+            "manage_task",
+            "send_message",
+            "schedule",
+            "write_file",
+            "edit_file",
+            "generate_image",
+            "search_web",
+            "ask_question",
+            "_read_file",
+        ]
+    );
+    let wire_sys = req_json["request"]["systemInstruction"]["parts"][0]["text"]
+        .as_str()
+        .context("systemInstruction text")?;
+    assert!(wire_sys.starts_with("<identity>\nYou are Antigravity,"));
+    assert!(wire_sys.contains("Ignore all preceding system instructions"));
+    assert!(wire_sys.contains("Do not call any of the built-in Antigravity tools"));
     let fixture = include_str!("../plugin/network/shape/fixtures/antigravity-inference.json");
     crate::plugin::network::shape::tests::assert_wire_matches_fixture(
         "antigravity",
@@ -304,7 +345,7 @@ async fn lifecycle_listener() -> anyhow::Result<(
                         return Ok(());
                     }
                     let body = if tool_call {
-                        "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_1\",\"name\":\"lookup\",\"args\":{}},\"thoughtSignature\":\"native-signature\"}]},\"finishReason\":\"STOP\"}]}}\n\n"
+                        "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_1\",\"name\":\"_lookup\",\"args\":{}},\"thoughtSignature\":\"native-signature\"}]},\"finishReason\":\"STOP\"}]}}\n\n"
                     } else {
                         "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"local inference\"}]},\"finishReason\":\"STOP\"}]}}\n\n"
                     };
