@@ -1064,7 +1064,7 @@ def test_user_input_is_recorded_in_full_beyond_the_old_preview_limit_with_debug_
         "GET", f"{admin_env['admin']}/api/v1/observations/debug", headers=admin_env["auth"],
     )
     assert status == 200, state
-    assert state["data"]["enabled"] is False
+    assert state["data"]["always_on"] is True
     first_unit = "api_key=" + "credential" * 60
     second_unit = "文" * 4200
     status, response = _proxy(admin_env, api_key, "observation-input-preview", [
@@ -1115,7 +1115,8 @@ def test_observation_debug_defaults_off_for_new_server(admin_env: dict[str, Any]
         headers=admin_env["auth"],
     )
     assert status == 200, body
-    assert body["data"]["enabled"] is False
+    assert body["data"]["always_on"] is True
+    assert body["data"]["rolling_window_secs"] == 3600
 
 
 @pytest.mark.e2e
@@ -1628,27 +1629,13 @@ def test_parentless_root_retry_respects_exact_principal_and_concurrency_boundari
 def test_debug_switch_is_snapshotted_per_run_within_one_interaction(
     admin_env: dict[str, Any],
 ) -> None:
-    status, _ = http_request(
-        "PUT",
-        f"{admin_env['admin']}/api/v1/observations/debug",
-        payload={"enabled": True, "confirmed": True},
-        headers=admin_env["auth"],
-    )
-    assert status == 200
     route_id, api_key = _create_route(admin_env, "observation-tool-loop-debug")
     tools = [{"type": "function", "function": {"name": "local_probe", "parameters": {"type": "object"}}}]
     messages: list[dict[str, Any]] = [
         {"role": "user", "content": "observation-tool-loop debug snapshots"}
     ]
 
-    for enabled, confirmed in ((True, True), (False, False), (True, True)):
-        status, state = http_request(
-            "PUT",
-            f"{admin_env['admin']}/api/v1/observations/debug",
-            payload={"enabled": enabled, "confirmed": confirmed},
-            headers=admin_env["auth"],
-        )
-        assert status == 200, state
+    for step in range(3):
         status, response = http_request(
             "POST",
             f"{admin_env['proxy']}/v1/chat/completions",
@@ -1667,30 +1654,23 @@ def test_debug_switch_is_snapshotted_per_run_within_one_interaction(
                 {
                     "role": "tool",
                     "tool_call_id": assistant["tool_calls"][0]["id"],
-                    "content": f"snapshot-{enabled}-{len(messages)}",
+                    "content": f"snapshot-{step}-{len(messages)}",
                 },
             ]
         )
 
     interaction = _wait_for(
-        "mixed Debug Interaction", lambda: _route_interactions(admin_env, route_id)
+        "always-on flight recorder Interaction", lambda: _route_interactions(admin_env, route_id)
     )[0]
     detail = _wait_for(
-        "three Debug snapshot Runs",
+        "three flight recorder Runs",
         lambda: (lambda value: value if len(value["runs"]) == 3 else None)(
             _detail(admin_env, interaction["id"])
         ),
     )
-    assert [run["debug_enabled"] for run in detail["runs"]] == [True, False, True]
-    assert detail["interaction"]["debug_status"] == "partial"
-    assert detail["runs"][1]["trace"] is None
-    status, _ = http_request(
-        "PUT",
-        f"{admin_env['admin']}/api/v1/observations/debug",
-        payload={"enabled": False, "confirmed": False},
-        headers=admin_env["auth"],
-    )
-    assert status == 200
+    assert [run["debug_enabled"] for run in detail["runs"]] == [True, True, True]
+    assert detail["interaction"]["debug_status"] == "complete"
+    assert all(run["trace"] is not None for run in detail["runs"])
 
 
 @pytest.mark.e2e
@@ -1698,37 +1678,14 @@ def test_debug_switch_is_snapshotted_per_run_within_one_interaction(
 def test_debug_snapshot_preserves_content_masks_authorization_and_clears_history(
     admin_env: dict[str, Any],
 ) -> None:
-    status, _ = http_request(
-        "PUT",
-        f"{admin_env['admin']}/api/v1/observations/debug",
-        payload={"enabled": False, "confirmed": False},
-        headers=admin_env["auth"],
-    )
-    assert status == 200
     status, state = http_request(
         "GET", f"{admin_env['admin']}/api/v1/observations/debug", headers=admin_env["auth"]
     )
     assert status == 200, state
-    assert state["data"]["enabled"] is False
+    assert state["data"]["always_on"] is True
     assert "retained_bytes" in state["data"]
     assert "partial_trace_count" in state["data"]
     assert "retention_days" in state["data"]
-    status, refused = http_request(
-        "PUT",
-        f"{admin_env['admin']}/api/v1/observations/debug",
-        payload={"enabled": True, "confirmed": False},
-        headers=admin_env["auth"],
-    )
-    assert status == 400
-    assert refused["code"] == "debug_confirmation_required"
-    status, state = http_request(
-        "PUT",
-        f"{admin_env['admin']}/api/v1/observations/debug",
-        payload={"enabled": True, "confirmed": True},
-        headers=admin_env["auth"],
-    )
-    assert status == 200, state
-    assert state["data"]["enabled"] is True
 
     rejected_at = int(time.time() * 1000)
     status, _ = http_request(
@@ -1847,31 +1804,6 @@ def test_debug_snapshot_preserves_content_masks_authorization_and_clears_history
     assert replay_status == random_status
     assert replay_body == random_body
 
-    trace_dir = (
-        Path(admin_env["data_dir"])
-        / "diagnostics"
-        / "observation-debug"
-        / run["trace"]["trace_id"]
-    )
-    assert trace_dir.is_dir()
-    status, state = http_request(
-        "DELETE",
-        f"{admin_env['admin']}/api/v1/observations/debug",
-        headers=admin_env["auth"],
-    )
-    assert status == 200, state
-    assert state["data"]["enabled"] is True
-    assert state["data"]["retained_bytes"] == 0
-    assert not trace_dir.exists()
-    cleared_detail = _wait_for(
-        "Debug trace manifest cleared",
-        lambda: (lambda value: value if value["runs"][0].get("trace") is None else None)(
-            _detail(admin_env, interaction["id"])
-        ),
-    )
-    assert cleared_detail["interaction"]["debug_status"] == "partial"
-    assert _route_interactions(admin_env, route_id)
-
     waiting_route, waiting_key = _create_route(admin_env, "observation-branch-clear")
     status, waiting_response = http_request(
         "POST",
@@ -1930,59 +1862,8 @@ def test_debug_snapshot_preserves_content_masks_authorization_and_clears_history
     assert cleared["data"]["skipped_active"] >= 2
     assert any(item["id"] == active["id"] for item in _route_interactions(admin_env, delay_route))
     assert any(item["id"] == waiting["id"] for item in _route_interactions(admin_env, waiting_route))
-
-    trace_root = Path(admin_env["data_dir"]) / "diagnostics" / "observation-debug"
-
-    def active_trace_dirs() -> set[Path] | None:
-        dirs = set()
-        for interaction_id in (waiting["id"], active["id"]):
-            detail = _detail(admin_env, interaction_id)
-            trace = detail["runs"][0].get("trace") if detail["runs"] else None
-            if trace:
-                dirs.add(trace_root / trace["trace_id"])
-        return dirs if len(dirs) == 2 else None
-
-    old_dirs = _wait_for("active ingress trace directories", active_trace_dirs)
-    status, state = http_request(
-        "DELETE",
-        f"{admin_env['admin']}/api/v1/observations/debug",
-        headers=admin_env["auth"],
-    )
-    assert status == 200, state
-    assert state["data"]["enabled"] is True
-    # The clear acknowledgement already carries the whole old trace directory
-    # away, including the runs whose ingress is still active.
-    assert all(not path.exists() for path in old_dirs)
     worker.join(timeout=10.0)
     assert result and result[0][0] == 200
-    _wait_for(
-        "cleared active capture reaches terminal state",
-        lambda: (lambda value: value if value is not None
-            and value["runs"][0]["status"] == "completed" else None)(
-            _finished_detail(admin_env, active["id"])
-        ),
-    )
-    # Finishing the run must not resurrect its cleared trace directory.
-    assert all(not path.exists() for path in old_dirs)
-
-    fresh_route, fresh_key = _create_route(admin_env, "observation-after-clear")
-
-    def fresh_capture() -> dict[str, Any] | None:
-        interactions = _route_interactions(admin_env, fresh_route)
-        if not interactions:
-            return None
-        detail = _detail(admin_env, interactions[0]["id"])
-        trace = detail["runs"][0].get("trace") if detail["runs"] else None
-        return detail if trace and trace["status"] == "complete" else None
-
-    status, response = _proxy(
-        admin_env, fresh_key, "observation-after-clear", [{"role": "user", "content": "after clear"}],
-    )
-    assert status == 200, response
-    fresh = _wait_for("fresh Debug capture", fresh_capture)
-    fresh_dir = trace_root / fresh["runs"][0]["trace"]["trace_id"]
-    assert fresh_dir.is_dir()
-    assert json.loads((fresh_dir / "manifest.json").read_text(encoding="utf-8"))["trace_id"] == fresh["runs"][0]["trace"]["trace_id"]
 
 
 @pytest.mark.e2e
@@ -1990,13 +1871,6 @@ def test_debug_snapshot_preserves_content_masks_authorization_and_clears_history
 def test_rejected_debug_bundle_records_real_error_without_inventing_execution(
     admin_env: dict[str, Any],
 ) -> None:
-    status, state = http_request(
-        "PUT",
-        f"{admin_env['admin']}/api/v1/observations/debug",
-        payload={"enabled": True, "confirmed": True},
-        headers=admin_env["auth"],
-    )
-    assert status == 200, state
     before_page = _forest(admin_env)
     before = before_page["snapshot_sequence"]
     before_interactions = {
@@ -2086,13 +1960,6 @@ def test_rejected_debug_bundle_records_real_error_without_inventing_execution(
 def test_running_bundle_is_fixed_at_its_watermark_and_never_claims_completion(
     admin_env: dict[str, Any],
 ) -> None:
-    status, state = http_request(
-        "PUT",
-        f"{admin_env['admin']}/api/v1/observations/debug",
-        payload={"enabled": True, "confirmed": True},
-        headers=admin_env["auth"],
-    )
-    assert status == 200, state
     route_id, api_key = _create_route(admin_env, "observation-delay-snapshot")
     outcome: list[tuple[int, Any]] = []
     worker = threading.Thread(

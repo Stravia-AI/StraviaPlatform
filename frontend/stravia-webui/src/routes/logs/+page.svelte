@@ -54,6 +54,7 @@ import InteractionCanvas from '#lib/components/interaction-canvas.svelte'
 import ObservationInspector from '#lib/components/observation-inspector.svelte'
 import ClientErrorTable from '#lib/components/client-error-table.svelte'
 import UpstreamErrorTable from '#lib/components/upstream-error-table.svelte'
+import PlatformErrorsPanel from '#lib/components/platform-errors-panel.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -631,7 +632,10 @@ async function downloadBundle(): Promise<void> {
             <Tabs.Trigger value="interactions">{m.observation_interaction_chains()}</Tabs.Trigger><Tabs.Trigger
               value="client-errors">
               {m.observation_client_errors()}
-            </Tabs.Trigger><Tabs.Trigger value="upstream-errors">{m.observation_upstream_errors()}</Tabs.Trigger>
+            </Tabs.Trigger><Tabs.Trigger value="upstream-errors">{m.observation_upstream_errors()}</Tabs.Trigger><Tabs.Trigger
+              value="platform-errors">
+              {m.observation_platform_errors()}
+            </Tabs.Trigger>
           </Tabs.List>
         </Tabs.Root>
         {#if ws.activeTab === 'client-errors'}
@@ -849,6 +853,19 @@ async function downloadBundle(): Promise<void> {
             onwidthchange={(value: number) => (inspectorWidth = value)}
             onclose={ws.closeInspector}
             onbundle={() => void downloadBundle()} />{/if}
+      </div>
+    {/if}
+
+    {#if mountedTabs.has('platform-errors') || ws.activeTab === 'platform-errors'}
+      {@const hidden = ws.activeTab !== 'platform-errors'}
+      <div class="error-list-view" {hidden} aria-hidden={hidden || undefined} inert={hidden || undefined}>
+        <h2 class="sr-only">{m.observation_platform_errors()}</h2>
+        <PlatformErrorsPanel
+          initialOpId={page.url.searchParams.get('op')}
+          initialDomain={page.url.searchParams.get('domain')}
+          initialSubjectId={page.url.searchParams.get('subject_id')}
+          startAt={ws.windowStart}
+          endAt={ws.windowEnd} />
       </div>
     {/if}
   </section>

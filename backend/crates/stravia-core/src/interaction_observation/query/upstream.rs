@@ -63,7 +63,7 @@ impl UpstreamErrorRow {
     fn summary(mut self, store: &ObservationStore) -> anyhow::Result<UpstreamErrorSummary> {
         if self.debug_status != "none" {
             self.debug_status = store
-                .debug_trace_index()
+                .flight_recorder()
                 .for_run(&self.run_id)
                 .map_or_else(|| "partial".into(), |trace| trace.status);
         }

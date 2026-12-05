@@ -112,11 +112,14 @@ def synthetic_token(label: str, index: int) -> str:
 
 
 def set_debug(env: dict[str, Any], enabled: bool) -> None:
+    # Flight recorder is always on; GET verifies the endpoint is reachable.
+    _ = enabled
     status, body = http_request(
-        "PUT", f"{env['admin']}/api/v1/observations/debug",
-        payload={"enabled": enabled, "confirmed": enabled}, headers=env["auth"],
+        "GET", f"{env['admin']}/api/v1/observations/debug",
+        headers=env["auth"],
     )
     assert status == 200, body
+    assert body["data"]["always_on"] is True
 
 
 @pytest.mark.e2e
@@ -863,13 +866,7 @@ def test_discoveries_read_committed_events_without_waiting_for_blocked_writer(
             assert baseline["next_cursor"] is None
 
             if debug_enabled:
-                status, body = http_request(
-                    "PUT",
-                    f"{env['admin']}/api/v1/observations/debug",
-                    payload={"enabled": True, "confirmed": True},
-                    headers=env["auth"],
-                )
-                assert status == 200, body
+                set_debug(env, True)
 
             executor = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="credential-discovery-read",

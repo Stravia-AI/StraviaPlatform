@@ -639,6 +639,14 @@ impl Gateway {
             generation_chains.clone(),
         )
         .await;
+        if !matches!(storage_kind, RuntimeStorageKind::Memory) {
+            crate::flight_recorder::install_panic_hook(
+                paths
+                    .diagnostics()
+                    .join("observation-debug")
+                    .join("crashes"),
+            );
+        }
         let allowance_samples = match storage_kind {
             RuntimeStorageKind::Memory => admin::provider_allowance::AllowanceSampleStore::memory(),
             RuntimeStorageKind::Sqlite => admin::provider_allowance::AllowanceSampleStore::sqlite(

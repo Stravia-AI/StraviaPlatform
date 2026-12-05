@@ -1,5 +1,6 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
+import { resolve } from '$app/paths'
 import { createQuery } from '@tanstack/svelte-query'
 import { admin } from '#lib/admin-client.js'
 import { formatLogTime } from '#lib/format.js'
@@ -137,5 +138,14 @@ const items = $derived.by<StatusItem[]>(() => {
         </div>
       {/each}
     </dl>
+    {#if provider.oauth_last_error || provider.credential_status === 'invalid' || syncStateQuery.data?.last_check?.error}
+      <div class="mt-3">
+        <a
+          href={resolve(`/logs?tab=platform-errors&subject_id=${encodeURIComponent(provider.id)}`)}
+          class="text-xs text-primary underline underline-offset-2">
+          {m.observation_platform_errors()}
+        </a>
+      </div>
+    {/if}
   </aside>
 {/if}

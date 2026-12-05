@@ -36,23 +36,20 @@ pub(crate) fn scope<F: Future>(
     observer: Option<RunObserver>,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    let capture = observer
-        .as_ref()
-        .filter(|observer| observer.inner.debug_enabled)
-        .and_then(|observer| {
-            let inherited = OBSERVER
-                .try_with(|current| {
-                    current.as_ref().is_some_and(|current| {
-                        std::sync::Arc::ptr_eq(&current.inner, &observer.inner)
-                    })
-                })
-                .unwrap_or(false);
-            if inherited {
-                wire_debug::current()
-            } else {
-                Some(Capture::new(RemoteWireSink(observer.clone())))
-            }
-        });
+    let capture = observer.as_ref().and_then(|observer| {
+        let inherited = OBSERVER
+            .try_with(|current| {
+                current
+                    .as_ref()
+                    .is_some_and(|current| std::sync::Arc::ptr_eq(&current.inner, &observer.inner))
+            })
+            .unwrap_or(false);
+        if inherited {
+            wire_debug::current()
+        } else {
+            Some(Capture::new(RemoteWireSink(observer.clone())))
+        }
+    });
     wire_debug::scope(capture, OBSERVER.scope(observer, future))
 }
 

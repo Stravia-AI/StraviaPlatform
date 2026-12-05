@@ -156,6 +156,10 @@ impl ServerHandler for StraviaMcpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        let tool_name = request.name.to_string();
+        let op = self
+            .gateway
+            .start_platform_op("mcp", Some(tool_name.clone()), Some(tool_name));
         let request_cancellation = context.ct.clone();
         let (mut mcp_ctx, scope) = mcp_context_and_scope(&context)?;
         let cancellation = stravia_runtime_contract::CancellationToken::new();
@@ -182,6 +186,17 @@ impl ServerHandler for StraviaMcpServer {
         };
         match outcome {
             Ok(output) => {
+                if output.is_error {
+                    op.finish_error(
+                        "mcp_tool_returned_error",
+                        output.structured_content.to_string(),
+                        None,
+                        false,
+                    )
+                    .await;
+                } else {
+                    op.finish_ok().await;
+                }
                 let mut result = if output.is_error {
                     let mut err = CallToolResult::structured_error(output.structured_content);
                     if !output.content.is_empty() {
@@ -199,13 +214,19 @@ impl ServerHandler for StraviaMcpServer {
                 Ok(result.into())
             }
             Err(error) if matches!(error.code, "tool_not_found" | "invalid_input") => {
+                op.finish_error(error.code, error.message.clone(), None, false)
+                    .await;
                 Err(McpError::invalid_params(error.message, None))
             }
-            Err(error) => Ok(
-                CallToolResult::error(vec![ContentBlock::text(error.message)])
-                    .with_meta(Some(result_metadata(Some(error.code))))
-                    .into(),
-            ),
+            Err(error) => {
+                op.finish_error(error.code, error.message.clone(), None, true)
+                    .await;
+                Ok(
+                    CallToolResult::error(vec![ContentBlock::text(error.message)])
+                        .with_meta(Some(result_metadata(Some(error.code))))
+                        .into(),
+                )
+            }
         }
     }
 

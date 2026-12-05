@@ -29,7 +29,7 @@ import type {
   RootChangesPage,
 } from '#lib/types/observation.js'
 
-export const OBSERVATION_TABS = ['interactions', 'client-errors', 'upstream-errors'] as const
+export const OBSERVATION_TABS = ['interactions', 'client-errors', 'upstream-errors', 'platform-errors'] as const
 export type ObservationTab = (typeof OBSERVATION_TABS)[number]
 
 export interface ObservationWorkspacePersistedState {
@@ -456,6 +456,9 @@ export class ObservationWorkspaceController {
       this.#loading = false
       this.#publish()
       await this.loadUpstreamErrors()
+    } else if (this.#activeTab === 'platform-errors') {
+      this.#loading = false
+      this.#publish()
     } else {
       await this.#loadForest(true)
     }
@@ -579,6 +582,9 @@ export class ObservationWorkspaceController {
     } else if (this.#activeTab === 'upstream-errors') {
       this.#updateLiveBounds()
       await this.loadUpstreamErrors()
+    } else if (this.#activeTab === 'platform-errors') {
+      this.#updateLiveBounds()
+      this.#publish()
     } else await this.#loadForest(true)
   }
 
@@ -642,6 +648,9 @@ export class ObservationWorkspaceController {
     } else if (value === 'upstream-errors') {
       this.#updateLiveBounds()
       await this.loadUpstreamErrors()
+    } else if (value === 'platform-errors') {
+      this.#updateLiveBounds()
+      this.#publish()
     } else await this.#loadForest(true)
   }
 

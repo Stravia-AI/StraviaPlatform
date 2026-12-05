@@ -136,14 +136,6 @@ def test_trace_storage_failure_is_partial_without_changing_inference_or_continua
                 )
                 assert status == 200, baseline
 
-                status, body = http_request(
-                    "PUT",
-                    f"{env['admin']}/api/v1/observations/debug",
-                    payload={"enabled": True, "confirmed": True},
-                    headers=env["auth"],
-                )
-                assert status == 200, body
-
                 trace_root = data_dir / "diagnostics" / "observation-debug"
                 displaced_root = data_dir / "observation-debug-before-failure"
                 trace_root.rename(displaced_root)
@@ -373,13 +365,6 @@ def test_startup_reconciliation_completes_trace_tombstone(stravia_binary: Path) 
             )
             trace_id = ""
             try:
-                status, body = http_request(
-                    "PUT",
-                    f"{env['admin']}/api/v1/observations/debug",
-                    payload={"enabled": True, "confirmed": True},
-                    headers=env["auth"],
-                )
-                assert status == 200, body
                 route_id, api_key = _create_route(env, "observation-tombstone")
                 status, response = _proxy(
                     env,
@@ -782,13 +767,6 @@ def test_expired_waiting_client_is_removed_with_events_and_trace(
                 stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
             )
             try:
-                status, body = http_request(
-                    "PUT",
-                    f"{env['admin']}/api/v1/observations/debug",
-                    payload={"enabled": True, "confirmed": True},
-                    headers=env["auth"],
-                )
-                assert status == 200, body
                 route_id, api_key = _create_route(env, "observation-branch-retention")
                 status, response = http_request(
                     "POST",

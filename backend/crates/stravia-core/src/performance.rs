@@ -1,4 +1,4 @@
-//! 进程内性能遥测：只使用 Observation Debug 原子开关。
+//! 进程内性能遥测：由按需性能录制会话独立控制（与常驻飞行记录器解耦，默认关闭，开启后最长 15 分钟自动停止）。
 //! 指标仅使用静态操作名，不以 SQL 或请求内容构造标签。
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use metrics::{counter, gauge, histogram};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 use tracing::{
@@ -35,6 +36,30 @@ struct ResourceSample {
     resources: Vec<resources::ResourcePoint>,
     pools: Vec<PoolPoint>,
 }
+
+/// 按需性能录制单次最长时长（15 分钟）；超时后自动停止，防止后台常驻开销。
+pub const MAX_RECORDING_DURATION_SECS: u64 = 15 * 60;
+
+#[derive(Debug, Clone, Copy)]
+struct RecordingWindow {
+    started_at_ms: i64,
+    expires_at_ms: i64,
+    deadline: Instant,
+}
+
+/// 对外暴露的按需性能录制状态。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PerformanceRecordingState {
+    pub enabled: bool,
+    pub started_at: Option<i64>,
+    pub expires_at: Option<i64>,
+    pub remaining_ms: u64,
+    pub max_duration_secs: u64,
+}
+
+static RECORDING: AtomicBool = AtomicBool::new(false);
+static RECORDING_WINDOW: LazyLock<RwLock<Option<RecordingWindow>>> =
+    LazyLock::new(|| RwLock::new(None));
 
 static DEBUG_SOURCES: LazyLock<RwLock<Vec<Weak<AtomicBool>>>> =
     LazyLock::new(|| RwLock::new(Vec::new()));
@@ -590,13 +615,188 @@ fn sources() -> &'static RwLock<Vec<Weak<AtomicBool>>> {
     &DEBUG_SOURCES
 }
 
-/// 直接绑定 Observation 的原子开关，不复制状态；弱引用不延长 Gateway 生命周期。
+fn is_recording_active() -> bool {
+    if !RECORDING.load(Ordering::Acquire) {
+        return false;
+    }
+    let expired = RECORDING_WINDOW
+        .read()
+        .is_some_and(|window| Instant::now() >= window.deadline);
+    if expired {
+        let invalidated = {
+            let mut window = RECORDING_WINDOW.write();
+            if window.is_some_and(|w| Instant::now() >= w.deadline) {
+                RECORDING.store(false, Ordering::Release);
+                *window = None;
+                true
+            } else {
+                false
+            }
+        };
+        if invalidated {
+            TIMELINE.lock().invalidate();
+            EPOCH.fetch_add(1, Ordering::AcqRel);
+        }
+        return false;
+    }
+    true
+}
+
+/// 查询当前是否处于按需性能录制中（自动处理到期惰性关闭）。
+pub fn is_recording() -> bool {
+    recording_state().enabled
+}
+
+/// 返回当前按需性能录制状态（若已超过 15 分钟自动停止窗口则立即返回已停止）。
+pub fn recording_state() -> PerformanceRecordingState {
+    let active = is_recording_active();
+    let window = if active {
+        *RECORDING_WINDOW.read()
+    } else {
+        None
+    };
+    match window {
+        Some(window) => {
+            let remaining_ms = window
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            PerformanceRecordingState {
+                enabled: true,
+                started_at: Some(window.started_at_ms),
+                expires_at: Some(window.expires_at_ms),
+                remaining_ms,
+                max_duration_secs: MAX_RECORDING_DURATION_SECS,
+            }
+        }
+        None => PerformanceRecordingState {
+            enabled: false,
+            started_at: None,
+            expires_at: None,
+            remaining_ms: 0,
+            max_duration_secs: MAX_RECORDING_DURATION_SECS,
+        },
+    }
+}
+
+/// 返回指定逻辑时间 `now_ms` 下的按需性能录制状态（便于确定性测试到期自动停止，无需 sleep）。
+pub fn recording_state_at(now_ms: i64) -> PerformanceRecordingState {
+    let window = *RECORDING_WINDOW.read();
+    match window {
+        Some(window) if now_ms < window.expires_at_ms => PerformanceRecordingState {
+            enabled: true,
+            started_at: Some(window.started_at_ms),
+            expires_at: Some(window.expires_at_ms),
+            remaining_ms: (window.expires_at_ms - now_ms) as u64,
+            max_duration_secs: MAX_RECORDING_DURATION_SECS,
+        },
+        Some(_) => {
+            let invalidated = {
+                let mut guard = RECORDING_WINDOW.write();
+                if guard.is_some_and(|w| now_ms >= w.expires_at_ms) {
+                    RECORDING.store(false, Ordering::Release);
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if invalidated {
+                TIMELINE.lock().invalidate();
+                EPOCH.fetch_add(1, Ordering::AcqRel);
+            }
+            PerformanceRecordingState {
+                enabled: false,
+                started_at: None,
+                expires_at: None,
+                remaining_ms: 0,
+                max_duration_secs: MAX_RECORDING_DURATION_SECS,
+            }
+        }
+        None => PerformanceRecordingState {
+            enabled: false,
+            started_at: None,
+            expires_at: None,
+            remaining_ms: 0,
+            max_duration_secs: MAX_RECORDING_DURATION_SECS,
+        },
+    }
+}
+
+/// 启停独立的性能录制会话（显式指定逻辑开始时间 `now_ms`）。
+pub fn set_recording_at(
+    enabled: bool,
+    duration_secs: Option<u64>,
+    now_ms: i64,
+) -> PerformanceRecordingState {
+    let _sources = sources().write();
+    if enabled {
+        let secs = duration_secs
+            .unwrap_or(MAX_RECORDING_DURATION_SECS)
+            .clamp(1, MAX_RECORDING_DURATION_SECS);
+        let duration = Duration::from_secs(secs);
+        let expires_at_ms = now_ms.saturating_add(duration.as_millis() as i64);
+        let deadline = Instant::now() + duration;
+        {
+            let mut window_guard = RECORDING_WINDOW.write();
+            *window_guard = Some(RecordingWindow {
+                started_at_ms: now_ms,
+                expires_at_ms,
+                deadline,
+            });
+            RECORDING.store(true, Ordering::Release);
+        }
+        let mut timeline = TIMELINE.lock();
+        timeline.invalidate();
+        EPOCH.fetch_add(1, Ordering::AcqRel);
+        PerformanceRecordingState {
+            enabled: true,
+            started_at: Some(now_ms),
+            expires_at: Some(expires_at_ms),
+            remaining_ms: duration.as_millis() as u64,
+            max_duration_secs: MAX_RECORDING_DURATION_SECS,
+        }
+    } else {
+        let was_enabled = {
+            let mut window_guard = RECORDING_WINDOW.write();
+            let was = RECORDING.swap(false, Ordering::AcqRel);
+            *window_guard = None;
+            was
+        };
+        if was_enabled {
+            let mut timeline = TIMELINE.lock();
+            timeline.invalidate();
+            EPOCH.fetch_add(1, Ordering::AcqRel);
+        }
+        PerformanceRecordingState {
+            enabled: false,
+            started_at: None,
+            expires_at: None,
+            remaining_ms: 0,
+            max_duration_secs: MAX_RECORDING_DURATION_SECS,
+        }
+    }
+}
+
+/// 启停独立的性能录制会话。开启时清空旧会话时间线并设置最长 15 分钟自动停止截止时间。
+pub fn set_recording(enabled: bool, duration_secs: Option<u64>) -> PerformanceRecordingState {
+    set_recording_at(
+        enabled,
+        duration_secs,
+        chrono::Utc::now().timestamp_millis(),
+    )
+}
+
+/// 仅用于测试的调试源绑定；生产路径已完全改用独立的 [`set_recording`]。
+#[cfg(test)]
 pub(crate) fn bind_debug(debug: &Arc<AtomicBool>) {
     let mut sources = sources().write();
     sources.retain(|source| source.strong_count() > 0);
     sources.push(Arc::downgrade(debug));
 }
 
+#[cfg(test)]
 pub(crate) fn set_debug(debug: &AtomicBool, enabled: bool) {
     // 切换与 span 创建/结束及指标写入串行；旧会话历史立即撤销，
     // 随后重开也绝不把旧 span 算入新会话的时间线或指标。
@@ -609,11 +809,12 @@ pub(crate) fn set_debug(debug: &AtomicBool, enabled: bool) {
 }
 
 fn any_enabled(sources: &[Weak<AtomicBool>]) -> bool {
-    sources.iter().any(|source| {
-        source
-            .upgrade()
-            .is_some_and(|debug| debug.load(Ordering::Acquire))
-    })
+    is_recording_active()
+        || sources.iter().any(|source| {
+            source
+                .upgrade()
+                .is_some_and(|debug| debug.load(Ordering::Acquire))
+        })
 }
 
 pub fn enabled() -> bool {
@@ -711,7 +912,6 @@ impl Visit for StatusVisitor {
             if self.capture_command_kind {
                 self.command_kind = match value {
                     "clear_tail" => Some("clear_tail"),
-                    "clear_debug" => Some("clear_debug"),
                     "client_disconnected" => Some("client_disconnected"),
                     "client_tool_results" => Some("client_tool_results"),
                     "commit_turn_start" => Some("commit_turn_start"),

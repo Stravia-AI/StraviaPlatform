@@ -163,7 +163,6 @@ async fn upload_delivery_roundtrip(stream: bool) {
         .set_setting(stravia_credential_protection::SETTING_KEY, "false")
         .await
         .unwrap();
-    gateway.observation.set_debug_enabled(true);
     let mut observations = gateway.observation.subscribe(0);
     let headers = authorized_headers(&gateway).await;
     let router = crate::proxy::server::create_router(gateway.clone());

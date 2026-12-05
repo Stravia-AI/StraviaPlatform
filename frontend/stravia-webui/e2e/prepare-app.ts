@@ -398,7 +398,38 @@ export async function prepareApp(page: Page): Promise<void> {
     }
     if (path === '/observations/debug') {
       await route.fulfill({
-        json: { data: { enabled: false, retained_bytes: 0, partial_trace_count: 0, retention_days: 7 } },
+        json: {
+          data: {
+            always_on: true,
+            rolling_window_secs: 3600,
+            rolling_bytes: 0,
+            pinned_bytes: 0,
+            retained_bytes: 0,
+            pinned_error_count: 0,
+            partial_trace_count: 0,
+            retention_days: 7,
+          },
+        },
+      })
+      return
+    }
+    if (path === '/performance/recording') {
+      await route.fulfill({
+        json: {
+          data: {
+            enabled: false,
+            started_at: null,
+            expires_at: null,
+            remaining_ms: 0,
+            max_duration_secs: 900,
+          },
+        },
+      })
+      return
+    }
+    if (path === '/observations/platform-errors') {
+      await route.fulfill({
+        json: { data: { items: [], total: 0, next_cursor: null } },
       })
       return
     }

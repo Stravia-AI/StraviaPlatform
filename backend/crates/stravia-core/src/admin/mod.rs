@@ -41,6 +41,9 @@ pub mod updates;
 mod web_access;
 mod web_search;
 
+pub use crate::flight_recorder::{
+    PlatformErrorDetail, PlatformErrorPage, PlatformErrorQuery, PlatformErrorSummary,
+};
 pub use crate::interaction_observation::CredentialVisibility;
 pub use crate::interaction_observation::{
     BundleRequest, BundleResourceKind, BundleStream, ClearHistoryResult, ClientErrorDetail,
@@ -57,6 +60,7 @@ pub use crate::interaction_observation::{
     UpstreamErrorDetail, UpstreamErrorPage, UpstreamErrorQuery, UpstreamErrorSummary,
     UsageCoverage,
 };
+pub use crate::performance::PerformanceRecordingState;
 pub use money::{ProviderCostPlanInput, provider_cost_plan_value};
 pub use provider_connection::{
     ProviderConfigurationPreview, ProviderConfigurationPreviewInput, ProviderConnectionCheckInput,

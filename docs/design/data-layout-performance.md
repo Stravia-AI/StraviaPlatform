@@ -17,7 +17,7 @@ Server 的数据库连接只归应用可写的 `server.toml`；默认在所选�
 - `db/`：SQLite 数据；切换到 PostgreSQL 不改变本地数据根的职责。
 - `plugins/artifacts/`：已安装的外部 Wasm 字节；SQL 保存安装身份和私有状态，不保存组件字节。内嵌插件跟随程序。
 - `artifacts/`：实例本地 Artifact；用外部对象存储时亦须保全对应对象与 SQL 引用。
-- `diagnostics/observation-debug/`：本地 Wire Debug 文件；导出与访问边界见[交互观察](interaction-observation.md)。
+- `diagnostics/observation-debug/`：常开飞行记录器目录，包含 `rolling/<bucket>/`（10 分钟分桶 1 小时滚动池，桶内 FastCDC + Zstd CAS）、`pinned/`（自动固化的失败/恢复/平台错误 Trace、manifest 与 CAS）及 `crashes/`（panic 脱敏遗言）；导出与访问边界见[交互观察](interaction-observation.md) 与 [ADR-0112](../adr/0112-always-on-flight-recorder-and-platform-diagnostics.md)。
 - `cache/`：可重建的目录与编译产物，不是历史或安装事实源。
 
 备份或搬迁必须取得**一致的数据库、配置和本地数据根**，包含安装插件、Artifact、诊断文件及相关外部存储。

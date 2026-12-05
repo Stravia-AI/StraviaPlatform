@@ -777,8 +777,6 @@ def test_candidate_cap_never_reports_the_indexed_subset_as_unique(diagnostic_pro
 def test_trace_failure_preserves_exact_compacted_inference_and_reports_partial(diagnostic_provider) -> None:
     conversation = diagnostic_provider("trace-failure")
     retained, source = _seed(conversation)
-    status, body = http_request("PUT", f"{conversation.env['admin']}/api/v1/observations/debug", headers=conversation.env["auth"], payload={"enabled": True, "confirmed": True})
-    assert status == 200, body
     trace_root = conversation.env["data_dir"] / "diagnostics" / "observation-debug"
     displaced = conversation.env["data_dir"] / ("diagnostic-trace-" + uuid4().hex)
     trace_root.rename(displaced)
@@ -796,8 +794,6 @@ def test_trace_failure_preserves_exact_compacted_inference_and_reports_partial(d
     finally:
         trace_root.unlink()
         displaced.rename(trace_root)
-        status, body = http_request("PUT", f"{conversation.env['admin']}/api/v1/observations/debug", headers=conversation.env["auth"], payload={"enabled": False})
-        assert status == 200, body
 
 
 @pytest.mark.e2e

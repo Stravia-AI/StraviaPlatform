@@ -678,6 +678,7 @@ impl Gateway {
                 prepared,
                 context.cancellation.clone(),
                 context.deadline.clone(),
+                context.observer.as_ref(),
             )
             .await
             .map_err(|error| RouteFailure::new(error, true))?;

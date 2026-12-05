@@ -31,37 +31,30 @@ def test_media_shaped_business_json_is_preserved_in_diagnostics(
         model = f"diagnostic-business-json-{tool}"
         route_id, api_key = _create_route(env, model)
         set_enabled(env, False)
-        status, state = http_request("PUT", f"{env['admin']}/api/v1/observations/debug",
-            payload={"enabled": True, "confirmed": True}, headers=env["auth"])
-        assert status == 200, state
-        try:
-            status, body = _proxy(env, api_key, model, [{"role": "user", "content": text}])
-            assert status == 200, body
-            assert received[-1]["body"]["messages"][-1]["content"] == text
-            message = body["choices"][0]["message"]
-            if tool:
-                assert json.loads(message["tool_calls"][0]["function"]["arguments"])["value"] == business
-            else:
-                assert message["content"] == text
+        status, body = _proxy(env, api_key, model, [{"role": "user", "content": text}])
+        assert status == 200, body
+        assert received[-1]["body"]["messages"][-1]["content"] == text
+        message = body["choices"][0]["message"]
+        if tool:
+            assert json.loads(message["tool_calls"][0]["function"]["arguments"])["value"] == business
+        else:
+            assert message["content"] == text
 
-            def finished() -> dict[str, Any] | None:
-                for interaction in _route_interactions(env, route_id):
-                    detail = _detail(env, interaction["id"])
-                    if detail["runs"] and all((run.get("trace") or {}).get("status") == "complete" for run in detail["runs"]):
-                        return detail
-                return None
+        def finished() -> dict[str, Any] | None:
+            for interaction in _route_interactions(env, route_id):
+                detail = _detail(env, interaction["id"])
+                if detail["runs"] and all((run.get("trace") or {}).get("status") == "complete" for run in detail["runs"]):
+                    return detail
+            return None
 
-            detail = _wait_for("preserved business JSON diagnostics", finished)
-            _, _, archive = download_observation_bundle(env, detail)
-            records = observation_bundle_events(archive)
-            for direction in ("client_to_platform", "upstream_request", "upstream_response", "platform_to_client"):
-                encoded = json.dumps([event for event in records if event.get("direction") == direction])
-                assert "b3JkaW5hcnktYnVzaW5lc3M=" in encoded
-                assert "ordinary-not-media" in encoded
-                assert "unrecoverable" not in encoded
-        finally:
-            http_request("PUT", f"{env['admin']}/api/v1/observations/debug",
-                payload={"enabled": False, "confirmed": False}, headers=env["auth"])
+        detail = _wait_for("preserved business JSON diagnostics", finished)
+        _, _, archive = download_observation_bundle(env, detail)
+        records = observation_bundle_events(archive)
+        for direction in ("client_to_platform", "upstream_request", "upstream_response", "platform_to_client"):
+            encoded = json.dumps([event for event in records if event.get("direction") == direction])
+            assert "b3JkaW5hcnktYnVzaW5lc3M=" in encoded
+            assert "ordinary-not-media" in encoded
+            assert "unrecoverable" not in encoded
 
 
 @pytest.mark.e2e
@@ -78,11 +71,6 @@ def test_reserved_expired_upload_grant_is_preserved_only_in_raw_wire(
         model = f"diagnostic-upload-grant-{enabled}"
         route_id, api_key = _create_route(env, model)
         set_enabled(env, enabled)
-        status, state = http_request(
-            "PUT", f"{env['admin']}/api/v1/observations/debug",
-            payload={"enabled": True, "confirmed": True}, headers=env["auth"],
-        )
-        assert status == 200, state
         try:
             status, body = _proxy(env, api_key, model, [
                 {"role": "user", "content": f"{ordinary} {grant}"},
@@ -114,10 +102,6 @@ def test_reserved_expired_upload_grant_is_preserved_only_in_raw_wire(
                 assert any(grant.encode() in bundle.read(name) for name in bundle.namelist())
         finally:
             set_enabled(env, False)
-            http_request(
-                "PUT", f"{env['admin']}/api/v1/observations/debug",
-                payload={"enabled": False, "confirmed": False}, headers=env["auth"],
-            )
 
 
 @pytest.mark.e2e
@@ -145,11 +129,6 @@ def test_diagnostics_mask_restored_plaintext_but_raw_wire_preserves_it(
             previous = {item["id"] for item in _wait_for(
                 "seed observation", lambda: _route_interactions(env, route_id),
             )}
-            status, state = http_request(
-                "PUT", f"{env['admin']}/api/v1/observations/debug",
-                payload={"enabled": True, "confirmed": True}, headers=env["auth"],
-            )
-            assert status == 200, state
             set_enabled(env, enabled)
             messages = [{"role": "user", "content": reference.group()}]
             expected = f"ordinary-before {SECRET} ordinary-after"
@@ -243,7 +222,3 @@ def test_diagnostics_mask_restored_plaintext_but_raw_wire_preserves_it(
                 assert any(SECRET.encode() in payload for payload in archived)
         finally:
             set_enabled(env, False)
-            http_request(
-                "PUT", f"{env['admin']}/api/v1/observations/debug",
-                payload={"enabled": False, "confirmed": False}, headers=env["auth"],
-            )

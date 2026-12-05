@@ -9,7 +9,6 @@ mod event_writes;
 mod grouping;
 mod hydrate;
 mod live;
-mod manifest_index;
 mod query;
 #[cfg(test)]
 mod read_tests;
@@ -26,20 +25,18 @@ mod search_index_task_tests;
 mod search_index_tests;
 mod store;
 mod tail;
-mod trace;
-mod trace_storage;
 mod types;
 pub(crate) mod upgrade;
 pub(crate) mod upgrade_normalize;
 mod writer;
 
+pub(crate) use crate::flight_recorder::optimize_trace_directory;
 pub(crate) use attribution::AdmissionFacts;
 pub(crate) use bundle::hex;
 pub(crate) use hydrate::{index_events_postgres, index_events_sqlite};
 pub(crate) use recall::*;
 pub(crate) use redaction::{ProtectedSecrets, redact_text, redact_url, redact_value};
 pub(crate) use search_index_task::index_progress_inconsistent;
-pub(crate) use trace::optimize_trace_directory;
 pub use types::*;
 
 use parking_lot::Mutex;
@@ -49,16 +46,20 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
 };
 use stravia_protocol_codec::accumulator::CanonicalPartIndex;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::flight_recorder::{
+    DecisionCheckpoint, ErrorCause, FlightRecorderEngine, FlightTraceHandle, LinkedPlatformOpRef,
+    PlatformErrorDetail, PlatformErrorPage, PlatformErrorQuery, RawTraceEvent, RedactionMode,
+    TraceOwner, WireHeaders,
+};
 use bundle::BundleExport;
 use store::ObservationStore;
-use trace::{TRACE_SCHEMA_VERSION, TraceHandle, TraceManager, TraceRecord};
 use writer::WriterCommand;
 
 #[derive(Clone)]
@@ -144,13 +145,12 @@ struct Inner {
     updates: broadcast::Sender<ObservationUpdate>,
     live_content: Arc<live::LiveState>,
     trace_sequence: Arc<AtomicI64>,
-    debug: Arc<AtomicBool>,
     metrics_upkeep: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    rolling_sweeper: Mutex<Option<tokio::task::JoinHandle<()>>>,
     retention: crate::history_retention::HistoryRetention,
-    traces: TraceManager,
+    flight_recorder: FlightRecorderEngine,
     bundles: BundleExport,
-    active_traces: Arc<Mutex<HashMap<String, TraceHandle>>>,
-    partial_trace_count: Arc<AtomicU64>,
+    active_traces: Arc<Mutex<HashMap<String, FlightTraceHandle>>>,
     ephemeral_root: Option<PathBuf>,
     read_ahead_plan: tokio::sync::OnceCell<retention::ReadAheadPlan>,
     shutdown: stravia_runtime_contract::CancellationToken,
@@ -180,35 +180,27 @@ impl InteractionObservation {
             ))
         });
         let trace_data_dir = ephemeral_root.clone().unwrap_or(data_dir);
-        let index_root = trace_data_dir.clone();
-        let debug_trace_index = Arc::new(
-            match tokio::task::spawn_blocking(move || {
-                manifest_index::DebugTraceIndex::load(&index_root)
-            })
-            .await
-            {
-                Ok(Ok(index)) => index,
-                _ => {
-                    tracing::warn!("observation file manifests unavailable");
-                    manifest_index::DebugTraceIndex::empty(&trace_data_dir)
-                }
-            },
-        );
-        let store = ObservationStore::new(sqlite, postgres, Arc::clone(&debug_trace_index))
+        let retention_days = retention.days();
+        let flight_recorder = match tokio::task::spawn_blocking(move || {
+            FlightRecorderEngine::new(trace_data_dir, retention_days)
+        })
+        .await
+        {
+            Ok(Ok(engine)) => engine,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "flight recorder storage unavailable");
+                FlightRecorderEngine::degraded()
+            }
+            Err(error) => {
+                tracing::warn!(%error, "flight recorder startup join failed");
+                FlightRecorderEngine::degraded()
+            }
+        };
+        let store = ObservationStore::new(sqlite, postgres, flight_recorder.clone())
             .expect("Gateway provides exactly one observation SQL backend");
         if store.recover_after_restart().await.is_err() {
             tracing::warn!("observation restart recovery unavailable");
         }
-        if let Err(error) = debug_trace_index
-            .recover(chrono::Utc::now().timestamp_millis())
-            .await
-        {
-            tracing::warn!(%error, "trace manifest restart recovery unavailable");
-        }
-        let traces = TraceManager::new(trace_data_dir).unwrap_or_else(|_| {
-            tracing::warn!("observation trace storage unavailable");
-            TraceManager::degraded()
-        });
         let trace_sequence = Arc::new(AtomicI64::new(match store.max_sequence().await {
             Ok(sequence) => sequence,
             Err(_) => {
@@ -218,29 +210,57 @@ impl InteractionObservation {
         }));
         let (updates, _) = broadcast::channel(2048);
         let live_content = Arc::new(live::LiveState::default());
-        let (_, partial_count) = store.debug_manifest_counts().await.unwrap_or((0, 0));
         let active_traces = Arc::new(Mutex::new(HashMap::new()));
-        let partial_trace_count = Arc::new(AtomicU64::new(partial_count));
         let (writer, task) = writer::spawn(writer::WriterDeps {
             store: store.clone(),
-            debug_trace_index: Arc::clone(&debug_trace_index),
+            flight_recorder: flight_recorder.clone(),
             retention: retention.clone(),
             updates: updates.clone(),
             trace_sequence: Arc::clone(&trace_sequence),
-            traces: traces.clone(),
             active_traces: Arc::clone(&active_traces),
-            partial_trace_count: Arc::clone(&partial_trace_count),
             live: Arc::clone(&live_content),
             generation_chains,
         });
-        let debug = Arc::new(AtomicBool::new(false));
-        crate::performance::bind_debug(&debug);
         let bundles = BundleExport::new(
             store.clone(),
             writer.clone(),
-            traces.clone(),
+            flight_recorder.clone(),
             Arc::clone(&active_traces),
         );
+        let shutdown = stravia_runtime_contract::CancellationToken::new();
+        let sweeper_engine = flight_recorder.clone();
+        let sweeper_store = store.clone();
+        let sweeper_cancel = shutdown.clone();
+        let rolling_sweeper = tokio::spawn(async move {
+            let mut rolling_tick = tokio::time::interval(std::time::Duration::from_secs(120));
+            rolling_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut platform_tick = tokio::time::interval(std::time::Duration::from_secs(900));
+            platform_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // 跳过立即触发的首拍，避免启动后立刻重复扫盘。
+            rolling_tick.tick().await;
+            platform_tick.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = sweeper_cancel.cancelled() => break,
+                    _ = rolling_tick.tick() => {
+                        let now = chrono::Utc::now().timestamp_millis();
+                        if let Err(error) = sweeper_engine.sweep_rolling(now).await {
+                            tracing::debug!(%error, "flight recorder rolling sweep failed");
+                        }
+                    }
+                    _ = platform_tick.tick() => {
+                        let now = chrono::Utc::now().timestamp_millis();
+                        if let Err(error) = sweeper_engine.sweep_platform_ops(now).await {
+                            tracing::debug!(%error, "flight recorder platform op sweep failed");
+                        }
+                        if let Err(error) = sweeper_store.remove_orphan_manifests().await {
+                            tracing::debug!(%error, "flight recorder orphan sweep failed");
+                        }
+                    }
+                }
+            }
+        });
         Self {
             inner: Arc::new(Inner {
                 store,
@@ -250,36 +270,45 @@ impl InteractionObservation {
                 updates,
                 live_content,
                 trace_sequence,
-                debug,
                 metrics_upkeep: Mutex::new(crate::performance::spawn_upkeep(
                     performance_sqlite_pool,
                     performance_postgres_pool,
                 )),
+                rolling_sweeper: Mutex::new(Some(rolling_sweeper)),
                 retention,
-                traces,
+                flight_recorder,
                 bundles,
                 active_traces,
-                partial_trace_count,
                 ephemeral_root,
                 read_ahead_plan: tokio::sync::OnceCell::new(),
-                shutdown: stravia_runtime_contract::CancellationToken::new(),
+                shutdown,
                 stopped: AtomicBool::new(false),
             }),
         }
     }
+    pub(crate) fn flight_recorder(&self) -> &FlightRecorderEngine {
+        &self.inner.flight_recorder
+    }
     pub(crate) fn observe_ingress(&self, start: IngressStart) -> IngressObserver {
         let received_at = writer::now();
-        let debug = self.inner.debug.load(Ordering::Acquire);
         // 保留一个控制槽，最终状态与 Trace 关闭不能被普通事件挤出队列。
         let finalization = self.inner.writer.clone().try_reserve_owned().ok();
-        let trace = (debug && finalization.is_some()).then(|| self.inner.traces.create());
+        let trace = finalization.is_some().then(|| {
+            self.inner.flight_recorder.create_trace(
+                TraceOwner::RejectedRequest {
+                    rejection_id: start.id.clone(),
+                },
+                String::new(),
+                RedactionMode::Standard,
+                received_at,
+            )
+        });
         let websocket = start.method == "WEBSOCKET";
         IngressObserver {
             observation: self.clone(),
             received_at,
             metadata: RequestMetadata::default(),
             start: Some(start),
-            debug_enabled: debug,
             trace,
             finalization,
             rejection_id: None,
@@ -333,52 +362,40 @@ impl InteractionObservation {
     pub(crate) async fn get_rejection(&self, id: &str) -> anyhow::Result<Option<RejectionDetail>> {
         self.inner.store.get_rejection(id).await
     }
-    pub(crate) fn debug_enabled(&self) -> bool {
-        self.inner.debug.load(Ordering::Acquire)
-    }
 
     pub(crate) fn writer_queue_depth(&self) -> usize {
         writer::QUEUE_CAPACITY.saturating_sub(self.inner.writer.capacity())
     }
 
     pub(crate) fn debug_state(&self) -> DebugState {
-        let partial_trace_count = {
-            let active = self.inner.active_traces.lock();
-            let active_partial = active
-                .values()
-                .filter(|trace| trace.manifest().status == "partial")
-                .count() as u64;
-            self.inner
-                .partial_trace_count
-                .load(Ordering::Acquire)
-                .saturating_add(active_partial)
-        };
-        DebugState {
-            enabled: self.inner.debug.load(Ordering::Acquire),
-            retained_bytes: self.inner.traces.retained_bytes(),
-            partial_trace_count,
-            retention_days: self.inner.retention.days(),
-        }
+        let mut state = self
+            .inner
+            .flight_recorder
+            .debug_state(self.inner.retention.days());
+        let active_partial = self
+            .inner
+            .active_traces
+            .lock()
+            .values()
+            .filter(|trace| trace.manifest().status == "partial")
+            .count() as u64;
+        state.partial_trace_count = state.partial_trace_count.saturating_add(active_partial);
+        state
     }
-    pub(crate) fn set_debug_enabled(&self, enabled: bool) -> DebugState {
-        crate::performance::set_debug(&self.inner.debug, enabled);
-        self.debug_state()
-    }
-    /// 删除全部已落盘 Debug Trace 与 manifest，不动请求记录；活动 Trace 标记 partial 后停止。
-    /// 在 observation writer 中串行执行，退役的 capture 不再发布 manifest；清除后新建 capture 不受影响。
     pub(crate) async fn clear_debug(&self) -> anyhow::Result<DebugState> {
-        let (response, receive) = tokio::sync::oneshot::channel();
-        self.inner
-            .writer
-            .send(WriterCommand::ClearDebug { response })
-            .await
-            .map_err(|_| anyhow::anyhow!("observation writer unavailable during debug clear"))?;
-        receive
-            .await
-            .map_err(|_| anyhow::anyhow!("observation writer stopped during debug clear"))??;
+        for trace in self.inner.active_traces.lock().values() {
+            trace.mark_partial("debug_data_cleared", true);
+        }
+        self.inner.flight_recorder.clear_all().await?;
         Ok(self.debug_state())
     }
-    /// 共享保留期（`HistoryRetention`）变更后调用：Debug manifest 的到期水位按当前天数重算，
+    pub(crate) fn query_platform_errors(&self, query: PlatformErrorQuery) -> PlatformErrorPage {
+        self.inner.flight_recorder.query_platform_errors(&query)
+    }
+    pub(crate) fn get_platform_error(&self, op_id: &str) -> Option<PlatformErrorDetail> {
+        self.inner.flight_recorder.get_platform_error(op_id)
+    }
+    /// 共享保留期（`HistoryRetention`）变更后调用：PlatformOp 固化到期水位按当前天数重算，
     /// 并丢弃按旧窗口缓存的尾部来源。保留天数本身只存在于共享句柄里。
     pub(crate) async fn apply_retention_change(&self) -> anyhow::Result<DebugState> {
         self.inner
@@ -396,29 +413,11 @@ impl InteractionObservation {
         }
         self.flush().await?;
         let result = self.inner.store.mark_clear_tombstones().await?;
-        let (_, tomb) = self.inner.store.manifest_ids().await?;
-        let mut deleted = Vec::new();
-        for id in &tomb {
-            match self.inner.traces.delete(id).await {
-                Ok(()) => deleted.push(id.clone()),
-                Err(error) => tracing::warn!(trace_id=%id,%error,"trace clear failed"),
-            }
-        }
-        self.inner.store.delete_manifests(&deleted).await?;
         self.purge_history(None).await?;
-        let (_, partial) = self
-            .inner
-            .store
-            .debug_manifest_counts()
-            .await
-            .unwrap_or((0, 0));
-        self.inner
-            .partial_trace_count
-            .store(partial, Ordering::Release);
         Ok(result)
     }
     /// 统一历史扫描入口：`now` 与 `retention` 都由调用方给定，与其他域同一轮扫描。
-    /// 超过保留期且已结束的交互整体清理，过期调试 trace、空闲等待的客户端叶也在这里收口。
+    /// 超过保留期且已结束的交互整体清理，过期滚动池/平台错误固化与空闲等待客户端叶也在这里收口。
     /// 返回本轮清理的交互与拒绝记录数。
     #[tracing::instrument(
         target = "stravia::perf",
@@ -431,14 +430,12 @@ impl InteractionObservation {
         retention: std::time::Duration,
     ) -> anyhow::Result<u64> {
         self.flush().await?;
-        let ids = self.inner.store.mark_expired_tombstones(now).await?;
-        let mut deleted = Vec::new();
-        for id in ids {
-            if self.inner.traces.delete(&id).await.is_ok() {
-                deleted.push(id)
-            }
+        if let Err(error) = self.inner.flight_recorder.sweep_rolling(now).await {
+            tracing::warn!(%error, "flight recorder rolling sweep failed");
         }
-        self.inner.store.delete_manifests(&deleted).await?;
+        if let Err(error) = self.inner.flight_recorder.sweep_platform_ops(now).await {
+            tracing::warn!(%error, "flight recorder platform op sweep failed");
+        }
         let cutoff = now.saturating_sub(i64::try_from(retention.as_millis()).unwrap_or(i64::MAX));
         let removed = self.purge_history(Some(cutoff)).await?;
         for event in self
@@ -452,15 +449,6 @@ impl InteractionObservation {
                 .fetch_max(event.sequence, Ordering::AcqRel);
             let _ = self.inner.updates.send(ObservationUpdate::Event(event));
         }
-        let (_, partial) = self
-            .inner
-            .store
-            .debug_manifest_counts()
-            .await
-            .unwrap_or((0, 0));
-        self.inner
-            .partial_trace_count
-            .store(partial, Ordering::Release);
         Ok(removed)
     }
 
@@ -677,8 +665,10 @@ impl InteractionObservation {
     }
     pub(crate) fn stop_background(&self) {
         self.close_subscriptions();
-        crate::performance::set_debug(&self.inner.debug, false);
         if let Some(task) = self.inner.metrics_upkeep.lock().take() {
+            task.abort();
+        }
+        if let Some(task) = self.inner.rolling_sweeper.lock().take() {
             task.abort();
         }
         if !self.inner.stopped.swap(true, Ordering::AcqRel) {
@@ -688,8 +678,10 @@ impl InteractionObservation {
     }
     pub(crate) async fn shutdown(&self) {
         self.close_subscriptions();
-        crate::performance::set_debug(&self.inner.debug, false);
         if let Some(task) = self.inner.metrics_upkeep.lock().take() {
+            task.abort();
+        }
+        if let Some(task) = self.inner.rolling_sweeper.lock().take() {
             task.abort();
         }
         self.inner.stopped.store(true, Ordering::Release);
@@ -710,7 +702,7 @@ impl InteractionObservation {
                 tracing::debug!(%error, "observation writer task failed during shutdown");
             }
         }
-        self.inner.traces.shutdown().await;
+        self.inner.flight_recorder.shutdown().await;
         if let Some(root) = &self.inner.ephemeral_root
             && let Err(error) = tokio::fs::remove_dir_all(root).await
         {
@@ -833,8 +825,7 @@ pub(crate) struct IngressObserver {
     metadata: RequestMetadata,
     observation: InteractionObservation,
     start: Option<IngressStart>,
-    debug_enabled: bool,
-    trace: Option<TraceHandle>,
+    trace: Option<FlightTraceHandle>,
     finalization: Option<writer::WriterPermit>,
     rejection_id: Option<String>,
     websocket: bool,
@@ -842,7 +833,7 @@ pub(crate) struct IngressObserver {
 
 #[derive(Clone)]
 pub(crate) struct IngressCapture {
-    trace: TraceHandle,
+    trace: FlightTraceHandle,
 }
 
 pub(crate) fn wire_headers_value(headers: &axum::http::HeaderMap) -> serde_json::Value {
@@ -876,7 +867,7 @@ pub(crate) fn wire_headers_value(headers: &axum::http::HeaderMap) -> serde_json:
 
 pub(crate) fn wire_headers_value_for_async(headers: &axum::http::HeaderMap) -> serde_json::Value {
     let mut encoded = wire_headers_value(headers);
-    trace::redact_credential_headers(&mut encoded);
+    crate::flight_recorder::redact_headers_json(&mut encoded);
     encoded
 }
 
@@ -907,23 +898,16 @@ impl IngressObserver {
         self.websocket
     }
     pub(crate) fn capture(&self) -> Option<IngressCapture> {
-        self.debug_enabled
-            .then(|| self.trace.clone())
-            .flatten()
-            .map(|trace| IngressCapture { trace })
+        self.trace.clone().map(|trace| IngressCapture { trace })
     }
     pub(crate) fn reject_pending(&mut self, outcome: RejectedOutcome) {
         self.reject_inner(outcome);
     }
     pub(crate) fn record_debug(&self, event: impl FnOnce() -> RunEvent) {
-        if self.debug_enabled {
-            self.record(event());
-        }
+        self.record(event());
     }
     pub(crate) fn record_debug_at(&self, recorded_at: i64, event: impl FnOnce() -> RunEvent) {
-        if self.debug_enabled
-            && let Some(trace) = &self.trace
-        {
+        if let Some(trace) = &self.trace {
             record_trace_observed_at(trace, None, None, event(), 0, recorded_at);
         }
     }
@@ -941,18 +925,11 @@ impl IngressObserver {
     pub(crate) fn admit(mut self, start: RunStart, facts: AdmissionFacts) -> RunObserver {
         let occurred_at = writer::now();
         let ingress = self.start.take();
-        let debug_enabled = self.observation.inner.debug.load(Ordering::Acquire);
-        let discarded_trace = if !debug_enabled {
-            self.trace.take()
-        } else {
-            None
-        };
-        if debug_enabled && self.trace.is_none() && self.finalization.is_some() {
-            let trace = self.observation.inner.traces.create();
-            trace.mark_partial("debug_enabled_after_ingress", false);
-            self.trace = Some(trace);
-        }
         if let Some(trace) = &self.trace {
+            trace.update_owner(TraceOwner::InferenceRun {
+                interaction_id: None,
+                run_id: start.id.clone(),
+            });
             self.observation
                 .inner
                 .active_traces
@@ -961,7 +938,7 @@ impl IngressObserver {
         }
         let protected = self.trace.as_ref().map_or_else(
             redaction::ProtectedSecrets::default,
-            TraceHandle::protected_secrets,
+            FlightTraceHandle::protected_secrets,
         );
         let (interaction_sender, interaction_id) = tokio::sync::watch::channel(None);
         let mut inner = RunObserverInner {
@@ -969,7 +946,7 @@ impl IngressObserver {
             observation: self.observation.clone(),
             run_id: start.id.clone(),
             principal: start.principal.clone(),
-            debug_enabled,
+            received_at: self.received_at,
             trace: self.trace.take(),
             terminal: AtomicBool::new(false),
             client_output_committed: AtomicBool::new(false),
@@ -1018,6 +995,31 @@ impl IngressObserver {
         } else {
             None
         };
+        if let Some(trace) = &inner.trace {
+            trace.record_checkpoint(
+                None,
+                None,
+                DecisionCheckpoint::IngressParse {
+                    protocol: start.ingress_protocol.clone(),
+                    unknown_field_paths: Vec::new(),
+                    validation_error_path: None,
+                    validation_error_code: None,
+                },
+            );
+            trace.record_checkpoint(
+                None,
+                None,
+                DecisionCheckpoint::TimingAndHeaders {
+                    milestones: vec![crate::flight_recorder::StageMilestone {
+                        stage: "admitted".into(),
+                        occurred_at_ms: occurred_at,
+                        elapsed_ms: occurred_at.saturating_sub(self.received_at),
+                        attempt_id: None,
+                    }],
+                    troubleshooting_headers: Vec::new(),
+                },
+            );
+        }
         let admitted = if let Some(admission) = admission {
             let facts = facts.prepare(&start.id);
             !admission
@@ -1027,9 +1029,8 @@ impl IngressObserver {
                     received_at: self.received_at,
                     occurred_at,
                     metadata: std::mem::take(&mut self.metadata),
-                    debug_enabled,
+                    debug_enabled: true,
                     trace: inner.trace.clone(),
-                    discarded_trace,
                     interaction_id: interaction_sender,
                 })))
                 .is_closed()
@@ -1058,6 +1059,36 @@ impl IngressObserver {
     fn reject_inner(&mut self, outcome: RejectedOutcome) {
         let occurred_at = writer::now();
         if let Some(start) = self.start.take() {
+            if let Some(trace) = &self.trace {
+                trace.record_checkpoint(
+                    None,
+                    None,
+                    DecisionCheckpoint::IngressParse {
+                        protocol: start.protocol.clone(),
+                        unknown_field_paths: Vec::new(),
+                        validation_error_path: None,
+                        validation_error_code: Some(outcome.code.clone()),
+                    },
+                );
+                trace.record_error_chain(vec![ErrorCause {
+                    layer: "ingress".into(),
+                    component: outcome.stage.clone(),
+                    plugin_id: None,
+                    plugin_digest: None,
+                    code: outcome.code.clone(),
+                    kind: "rejected".into(),
+                    retryable: false,
+                    http_status: Some(outcome.status_code),
+                    upstream_code: None,
+                    message: outcome
+                        .failure
+                        .as_ref()
+                        .and_then(|f| f.message.clone())
+                        .unwrap_or_else(|| {
+                            format!("rejected at {} ({})", outcome.stage, outcome.code)
+                        }),
+                }]);
+            }
             if self
                 .observation
                 .inner
@@ -1066,7 +1097,7 @@ impl IngressObserver {
                     ingress: start.clone(),
                     outcome,
                     metadata: std::mem::take(&mut self.metadata),
-                    debug_enabled: self.debug_enabled,
+                    debug_enabled: true,
                     started_at: self.received_at,
                     duration_ms: occurred_at.saturating_sub(self.received_at),
                     occurred_at,
@@ -1123,8 +1154,8 @@ struct RunObserverInner {
     observation: InteractionObservation,
     run_id: String,
     principal: String,
-    debug_enabled: bool,
-    trace: Option<TraceHandle>,
+    received_at: i64,
+    trace: Option<FlightTraceHandle>,
     terminal: AtomicBool,
     client_output_committed: AtomicBool,
     /// 请求阶段 Hook 拒绝发生在 Target 选择之前：这类 Run 是拒绝请求，不是失败请求。
@@ -1271,6 +1302,19 @@ impl RunObserver {
         let Some(units) = self.inner.pending_user_input.lock().take() else {
             return;
         };
+        let digests: Vec<[u8; 32]> = units
+            .iter()
+            .filter(|unit| unit.len() >= crate::flight_recorder::frame::CONTENT_REF_MIN_BYTES)
+            .map(|unit| {
+                crate::content_store::content_digest(
+                    stravia_runtime_contract::protocol::ir::content::ContentFormat::Text,
+                    unit.as_bytes(),
+                )
+            })
+            .collect();
+        if !digests.is_empty() {
+            self.register_known_content_digests(digests);
+        }
         self.inner.queued_text.lock().take();
         if self
             .inner
@@ -1364,7 +1408,24 @@ impl RunObserver {
     }
 
     pub(crate) fn mark_upstream_started(&self) {
-        self.inner.upstream_started.store(true, Ordering::Release);
+        if !self.inner.upstream_started.swap(true, Ordering::AcqRel)
+            && let Some(trace) = &self.inner.trace
+        {
+            let now = writer::now();
+            trace.record_checkpoint(
+                None,
+                None,
+                DecisionCheckpoint::TimingAndHeaders {
+                    milestones: vec![crate::flight_recorder::StageMilestone {
+                        stage: "upstream_started".into(),
+                        occurred_at_ms: now,
+                        elapsed_ms: now.saturating_sub(self.inner.received_at),
+                        attempt_id: None,
+                    }],
+                    troubleshooting_headers: Vec::new(),
+                },
+            );
+        }
     }
 
     pub(crate) fn record_response_failure(&self, error: FailureDiagnostic) {
@@ -1373,12 +1434,30 @@ impl RunObserver {
             self.record_failure(error);
         }
     }
-    pub(crate) fn debug_enabled(&self) -> bool {
-        self.inner.debug_enabled
-    }
     pub(crate) fn record_debug(&self, event: impl FnOnce() -> RunEvent) {
-        if self.inner.debug_enabled {
-            self.record(event());
+        self.record(event());
+    }
+    pub(crate) fn record_checkpoint(&self, checkpoint: DecisionCheckpoint) {
+        if let Some(trace) = &self.inner.trace {
+            trace.record_checkpoint(None, None, checkpoint);
+        }
+    }
+    pub(crate) fn record_error_cause(&self, cause: ErrorCause) {
+        if let Some(trace) = &self.inner.trace {
+            trace.record_error_chain(vec![cause]);
+        }
+    }
+    pub(crate) fn attach_linked_op(&self, linked: LinkedPlatformOpRef) {
+        if let Some(trace) = &self.inner.trace {
+            trace.link_platform_op(linked);
+        }
+    }
+    pub(crate) fn register_known_content_digests(
+        &self,
+        digests: impl IntoIterator<Item = [u8; 32]>,
+    ) {
+        if let Some(trace) = &self.inner.trace {
+            trace.register_known_content_digests(digests);
         }
     }
     pub(crate) fn run_id(&self) -> &str {
@@ -1398,9 +1477,6 @@ impl RunObserver {
                 *retention_detached = self.retention_detached;
             }
             _ => {}
-        }
-        if !self.inner.debug_enabled && matches!(event, RunEvent::Wire { .. }) {
-            return;
         }
         if let RunEvent::ModelThinkingDelta {
             model_turn_id,
@@ -1669,6 +1745,53 @@ impl RunObserver {
         let _boundary = self.inner.event_boundary.lock();
         let mut generation_commit_fences = self.inner.generation_commit_fences.lock();
         if !self.inner.terminal.swap(true, Ordering::AcqRel) {
+            if let Some(trace) = &self.inner.trace {
+                trace.record_checkpoint(
+                    None,
+                    None,
+                    DecisionCheckpoint::ProtocolAndProjection {
+                        stage: outcome.status.clone(),
+                        lossy_warnings: Vec::new(),
+                        stream_event_reconciliation: None,
+                    },
+                );
+                trace.record_checkpoint(
+                    None,
+                    None,
+                    DecisionCheckpoint::TimingAndHeaders {
+                        milestones: vec![crate::flight_recorder::StageMilestone {
+                            stage: "finished".into(),
+                            occurred_at_ms: finished_at,
+                            elapsed_ms: finished_at.saturating_sub(self.inner.received_at),
+                            attempt_id: None,
+                        }],
+                        troubleshooting_headers: Vec::new(),
+                    },
+                );
+                if let Some(error) = self.inner.failure.lock().as_ref() {
+                    trace.record_error_chain(vec![ErrorCause {
+                        layer: error
+                            .source
+                            .clone()
+                            .unwrap_or_else(|| "inference".to_owned()),
+                        component: "inference_run".into(),
+                        plugin_id: None,
+                        plugin_digest: None,
+                        code: error
+                            .code
+                            .clone()
+                            .unwrap_or_else(|| "inference_failed".to_owned()),
+                        kind: outcome.status.clone(),
+                        retryable: false,
+                        http_status: error.status_code,
+                        upstream_code: None,
+                        message: error
+                            .message
+                            .clone()
+                            .unwrap_or_else(|| "inference run failed".to_owned()),
+                    }]);
+                }
+            }
             outcome.client_output_committed |=
                 self.inner.client_output_committed.load(Ordering::Acquire);
             let command = WriterCommand::Finish {
@@ -1697,6 +1820,42 @@ impl RunObserver {
                 fence.resolve();
             }
         }
+    }
+}
+
+impl crate::flight_recorder::OperationSink for RunObserver {
+    fn record_wire(&self, event: crate::flight_recorder::OperationWireEvent) {
+        let _active =
+            crate::flight_recorder::ActiveOpGuard::enter(Some(self.inner.run_id.clone()), None);
+        if let Some(trace) = &self.inner.trace {
+            let now = chrono::Utc::now().timestamp_millis();
+            let sequence = self
+                .inner
+                .observation
+                .inner
+                .trace_sequence
+                .load(Ordering::Acquire);
+            let _ = trace.record_at(
+                event.into_raw(sequence, now, Some(self.inner.run_id.clone()), None),
+                now,
+            );
+        }
+    }
+
+    fn record_checkpoint(&self, checkpoint: DecisionCheckpoint) {
+        RunObserver::record_checkpoint(self, checkpoint);
+    }
+
+    fn record_error_cause(&self, cause: ErrorCause) {
+        RunObserver::record_error_cause(self, cause);
+    }
+
+    fn mark_upstream_started(&self) {
+        RunObserver::mark_upstream_started(self);
+    }
+
+    fn protect_secrets(&self, secrets: &[&str]) {
+        RunObserver::protect_secrets(self, secrets.iter().copied());
     }
 }
 
@@ -1873,11 +2032,16 @@ impl Drop for RunObserverInner {
     }
 }
 
-fn record_trace(trace: &TraceHandle, run: Option<&str>, rejection: Option<&str>, event: RunEvent) {
+fn record_trace(
+    trace: &FlightTraceHandle,
+    run: Option<&str>,
+    rejection: Option<&str>,
+    event: RunEvent,
+) {
     record_trace_at(trace, run, rejection, event, 0)
 }
 pub(super) fn record_trace_at(
-    trace: &TraceHandle,
+    trace: &FlightTraceHandle,
     run: Option<&str>,
     rejection: Option<&str>,
     event: RunEvent,
@@ -1894,7 +2058,7 @@ pub(super) fn record_trace_at(
 }
 
 fn record_trace_observed_at(
-    trace: &TraceHandle,
+    trace: &FlightTraceHandle,
     run: Option<&str>,
     rejection: Option<&str>,
     event: RunEvent,
@@ -1916,12 +2080,12 @@ fn record_trace_observed_at(
     else {
         return;
     };
-    let (payload_encoding, payload) = match payload {
+    let (payload_encoding, payload): (&'static str, WirePayload) = match payload {
         WirePayload::Json(serde_json::Value::Object(mut object))
             if object.get("encoding").and_then(serde_json::Value::as_str) == Some("base64") =>
         {
             (
-                "base64".to_owned(),
+                "base64",
                 object
                     .remove("data")
                     .unwrap_or(serde_json::Value::Null)
@@ -1929,36 +2093,37 @@ fn record_trace_observed_at(
             )
         }
         WirePayload::Bytes(bytes) if std::str::from_utf8(&bytes).is_err() => {
-            ("base64".to_owned(), WirePayload::Base64(bytes))
+            ("base64", WirePayload::Base64(bytes))
         }
-        WirePayload::Base64(bytes) => ("base64".to_owned(), WirePayload::Base64(bytes)),
-        other => ("json".to_owned(), other),
+        WirePayload::Base64(bytes) => ("base64", WirePayload::Base64(bytes)),
+        other => ("json", other),
     };
-    let _ = trace.record(TraceRecord {
-        schema_version: TRACE_SCHEMA_VERSION,
-        sequence,
+    let wire_headers = if headers.is_null() {
+        WireHeaders::Empty
+    } else {
+        WireHeaders::Json(headers)
+    };
+    let _ = trace.record_at(
+        RawTraceEvent::Wire {
+            sequence,
+            recorded_at,
+            run_id: run.map(str::to_owned),
+            rejection_id: rejection.map(str::to_owned),
+            model_turn_id,
+            attempt_id,
+            direction,
+            transport,
+            protocol,
+            message_type,
+            status_code,
+            url,
+            headers: wire_headers,
+            payload_encoding,
+            payload,
+            redactions: Vec::new(),
+        },
         recorded_at,
-        interaction_id: None,
-        run_id: run.map(str::to_owned),
-        rejection_id: rejection.map(str::to_owned),
-        model_turn_id,
-        attempt_id,
-        layer: "wire".into(),
-        direction: Some(direction),
-        stage: None,
-        transport: Some(transport),
-        protocol: Some(protocol),
-        message_type: Some(message_type),
-        representation: "json".into(),
-        status: None,
-        status_code,
-        url,
-        headers,
-        payload_encoding,
-        payload,
-        error: None,
-        redactions: Vec::new(),
-    });
+    );
 }
 
 #[cfg(test)]
@@ -2016,15 +2181,19 @@ mod snapshot_tests {
             .collect()
     }
 
-    async fn load_trace_values(snapshot: trace::TraceSnapshot) -> anyhow::Result<Vec<Value>> {
+    async fn load_trace_values(
+        snapshot: crate::flight_recorder::FlightTraceSnapshot,
+    ) -> anyhow::Result<Vec<Value>> {
         tokio::task::spawn_blocking(move || {
             let mut values = Vec::new();
-            for segment in snapshot.segments {
-                trace_storage::visit(&segment.path, segment.bytes, |record| {
+            crate::flight_recorder::materialize_snapshot_records(
+                &snapshot,
+                |_, _| Ok(None),
+                |record| {
                     values.push(record);
                     Ok(())
-                })?;
-            }
+                },
+            )?;
             Ok::<_, std::io::Error>(values)
         })
         .await?
@@ -2090,8 +2259,17 @@ mod snapshot_tests {
     #[tokio::test]
     async fn shared_wire_capture_preserves_binary_payload_encoding() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let manager = trace::TraceManager::new(directory.path().to_owned())?;
-        let handle = manager.create();
+        let engine =
+            crate::flight_recorder::FlightRecorderEngine::new(directory.path().to_path_buf(), 7)?;
+        let handle = engine.create_trace(
+            crate::flight_recorder::TraceOwner::InferenceRun {
+                interaction_id: None,
+                run_id: "run".into(),
+            },
+            "test".into(),
+            crate::flight_recorder::RedactionMode::Standard,
+            123,
+        );
         for (index, body) in [b"\xff\0".as_slice(), "雪".as_bytes()]
             .into_iter()
             .enumerate()
@@ -2122,7 +2300,7 @@ mod snapshot_tests {
         assert_eq!(records[1]["payload_encoding"], "json");
         assert_eq!(records[1]["payload"], "雪");
         handle.finish().await;
-        manager.shutdown().await;
+        engine.shutdown().await;
         Ok(())
     }
 
@@ -4390,149 +4568,11 @@ mod snapshot_tests {
     }
 
     #[tokio::test]
-    async fn clear_debug_active_trace_does_not_resurrect() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let observation = test_observation(&pool, directory.path(), true).await;
-        observation.set_debug_enabled(true);
-        let active = test_run(&observation, "cleared-active", facts(Vec::new()));
-        observation.flush().await?;
-        let old = active
-            .inner
-            .trace
-            .as_ref()
-            .expect("debug trace")
-            .manifest()
-            .trace_id;
-        let old_directory = directory.path().join("observation-debug").join(&old);
-        assert!(old_directory.join("manifest.json").is_file());
-        observation.clear_debug().await?;
-        observation.flush().await?;
-        observation
-            .sweep_history(
-                chrono::Utc::now().timestamp_millis(),
-                retention_window(&observation),
-            )
-            .await?;
-        assert!(!old_directory.exists());
-        assert!(
-            observation
-                .inner
-                .store
-                .debug_trace_index()
-                .get(&old)
-                .is_none()
-        );
-        drop(active);
-        observation.flush().await?;
-        observation
-            .sweep_history(
-                chrono::Utc::now().timestamp_millis(),
-                retention_window(&observation),
-            )
-            .await?;
-        assert!(!old_directory.exists());
-        assert!(
-            observation
-                .inner
-                .store
-                .debug_trace_index()
-                .get(&old)
-                .is_none()
-        );
-        let fresh = test_run(&observation, "fresh-after-clear", facts(Vec::new()));
-        observation.flush().await?;
-        let new = fresh
-            .inner
-            .trace
-            .as_ref()
-            .expect("new debug trace")
-            .manifest()
-            .trace_id;
-        drop(fresh);
-        observation.flush().await?;
-        assert!(
-            directory
-                .path()
-                .join("observation-debug")
-                .join(&new)
-                .join("manifest.json")
-                .is_file()
-        );
-        assert!(
-            observation
-                .inner
-                .store
-                .debug_trace_index()
-                .get(&new)
-                .is_some()
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn clear_debug_retires_unadmitted_trace_without_active_writer() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let observation = test_observation(&pool, directory.path(), true).await;
-        observation.set_debug_enabled(true);
-        let ingress = observation.observe_ingress(IngressStart {
-            id: "unadmitted".into(),
-            method: "POST".into(),
-            path: "/v1/responses".into(),
-            protocol: "responses".into(),
-        });
-        let trace = ingress.trace.as_ref().expect("ingress capture").clone();
-        // Finish removes ActiveWriter while the ingress handle still owns its state,
-        // reproducing the ownership shape of failed Create/recording without filesystem timing.
-        let old = trace.finish().await.trace_id;
-        trace.mark_partial("storage_error", true);
-        assert!(observation.inner.active_traces.lock().is_empty());
-        observation.clear_debug().await?;
-        drop(ingress);
-        observation.flush().await?;
-        observation
-            .sweep_history(
-                chrono::Utc::now().timestamp_millis(),
-                retention_window(&observation),
-            )
-            .await?;
-        assert!(
-            trace
-                .manifest()
-                .reasons
-                .iter()
-                .any(|reason| reason == "debug_data_cleared")
-        );
-        assert!(
-            !directory
-                .path()
-                .join("observation-debug")
-                .join(&old)
-                .exists()
-        );
-        assert!(
-            observation
-                .inner
-                .store
-                .debug_trace_index()
-                .get(&old)
-                .is_none()
-        );
-        assert_eq!(
-            observation.inner.store.debug_manifest_counts().await?,
-            (0, 0)
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn wire_capture_is_eligible_at_the_durable_sequence_it_was_observed_at()
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let observation = test_observation(&pool, directory.path(), true).await;
-        observation.set_debug_enabled(true);
         let observer = test_run(&observation, "wire-frontier", facts(Vec::new()));
         observation.flush().await?;
         let trace = observer.inner.trace.clone().expect("debug trace");
@@ -4562,69 +4602,15 @@ mod snapshot_tests {
                 .collect::<Vec<_>>(),
             ["incomplete-prefix"]
         );
-        // The same record stays outside snapshots bounded before the frontier.
+        // The same wire record stays outside snapshots bounded before the frontier.
         let before_frontier = load_trace_values(trace.snapshot(frontier - 1).await?).await?;
-        assert!(before_frontier.is_empty());
-        drop(observer);
-        observation.shutdown().await;
-        pool.close().await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn blocked_trace_root_retains_terminal_manifest_state() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let observation = test_observation(&pool, directory.path(), true).await;
-        observation.set_debug_enabled(true);
-        // Displace the managed root after startup so every manifest write fails.
-        let root = directory.path().join("observation-debug");
-        let displaced = directory.path().join("observation-debug-displaced");
-        std::fs::rename(&root, &displaced)?;
-        std::fs::write(&root, b"regular file blocks managed trace directories")?;
-
-        let active = test_run(&observation, "blocked-run", facts(Vec::new()));
-        let trace = active.inner.trace.clone().expect("debug trace");
-        observation.flush().await?;
-        // The trace channel barrier orders the failed Create before the assert.
-        trace.flush().await?;
-        // While the capture is active the live handle already counts as partial
-        // and no manifest answers run-level queries yet.
-        assert!(observation.debug_state().partial_trace_count >= 1);
-        let index = observation.inner.store.debug_trace_index();
-        assert!(index.for_run("blocked-run").is_none());
-
-        active.finish(RunOutcome {
-            client_output_committed: false,
-            delivery: None,
-            status: "completed".into(),
-            terminal_reason: None,
-            generation_node_id: None,
-            generation_root_id: None,
-            delivery_completed_at: Some(writer::now()),
-        });
-        drop(active);
-        observation.flush().await?;
-        // The finalized manifest is retained in the in-memory index even though
-        // the durable write failed, so queries and counts still see it.
-        assert!(observation.debug_state().partial_trace_count >= 1);
-        assert_eq!(
-            index.for_run("blocked-run").map(|m| m.status).as_deref(),
-            Some("partial")
+        assert!(
+            before_frontier
+                .iter()
+                .all(|record| record["layer"] != "wire"),
+            "unexpected wire record before frontier: {before_frontier:?}"
         );
-        let (_, partial) = observation.inner.store.debug_manifest_counts().await?;
-        assert!(partial >= 1);
-        observation
-            .sweep_history(
-                chrono::Utc::now().timestamp_millis(),
-                retention_window(&observation),
-            )
-            .await?;
-        assert!(observation.debug_state().partial_trace_count >= 1);
-        // Clear and retention erase the retained state without durable files.
-        observation.clear_debug().await?;
-        assert_eq!(observation.debug_state().partial_trace_count, 0);
-        assert!(index.for_run("blocked-run").is_none());
+        drop(observer);
         observation.shutdown().await;
         pool.close().await;
         Ok(())
@@ -4635,57 +4621,47 @@ mod snapshot_tests {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         let observation = test_observation(&pool, directory.path(), true).await;
-        for enabled in [true, false] {
-            observation.set_debug_enabled(enabled);
-            let observer = test_run(&observation, &format!("trace-{enabled}"), facts(Vec::new()));
-            observation.flush().await?;
-            let trace = observer.inner.trace.clone();
-            for marker in ["before-flush", "after-flush"] {
-                observer.record(RunEvent::Wire {
-                    direction: "platform_to_client".into(),
-                    transport: "http".into(),
-                    protocol: "responses".into(),
-                    message_type: "body_chunk".into(),
-                    model_turn_id: None,
-                    attempt_id: None,
-                    status_code: Some(200),
-                    url: None,
-                    headers: Value::Null,
-                    payload: serde_json::json!({"marker":marker}).into(),
-                });
-                observation.flush().await?;
-            }
-            observer.finish(RunOutcome {
-                client_output_committed: false,
-                delivery: None,
-                status: "completed".into(),
-                terminal_reason: None,
-                generation_node_id: None,
-                generation_root_id: None,
-                delivery_completed_at: Some(writer::now()),
+        let observer = test_run(&observation, "trace-always-on", facts(Vec::new()));
+        observation.flush().await?;
+        let trace = observer.inner.trace.clone().expect("always-on trace");
+        for marker in ["before-flush", "after-flush"] {
+            observer.record(RunEvent::Wire {
+                direction: "platform_to_client".into(),
+                transport: "http".into(),
+                protocol: "responses".into(),
+                message_type: "body_chunk".into(),
+                model_turn_id: None,
+                attempt_id: None,
+                status_code: Some(200),
+                url: None,
+                headers: Value::Null,
+                payload: serde_json::json!({"marker":marker}).into(),
             });
-            drop(observer);
             observation.flush().await?;
-            if let Some(trace) = trace {
-                let records = load_trace_values(trace.snapshot(i64::MAX).await?).await?;
-                let markers: Vec<_> = records
-                    .iter()
-                    .filter_map(|record| record["payload"]["marker"].as_str())
-                    .collect();
-                assert_eq!(markers, ["before-flush", "after-flush"]);
-                let manifest_path = directory
-                    .path()
-                    .join("observation-debug")
-                    .join(&trace.manifest().trace_id)
-                    .join("manifest.json");
-                let manifest: Value =
-                    serde_json::from_slice(&tokio::fs::read(manifest_path).await?)?;
-                assert_eq!(manifest["status"], "complete");
-                assert_eq!(manifest["run_id"], format!("trace-{enabled}"));
-            } else {
-                assert!(!enabled);
-            }
         }
+        observer.finish(RunOutcome {
+            client_output_committed: false,
+            delivery: None,
+            status: "completed".into(),
+            terminal_reason: None,
+            generation_node_id: None,
+            generation_root_id: None,
+            delivery_completed_at: Some(writer::now()),
+        });
+        drop(observer);
+        observation.flush().await?;
+        let records = load_trace_values(trace.snapshot(i64::MAX).await?).await?;
+        let markers: Vec<_> = records
+            .iter()
+            .filter_map(|record| record["payload"]["marker"].as_str())
+            .collect();
+        assert_eq!(markers, ["before-flush", "after-flush"]);
+        let manifest = observation
+            .inner
+            .flight_recorder
+            .for_run("trace-always-on")
+            .expect("rolling trace manifest");
+        assert_eq!(manifest.status, "complete");
         let debug_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM observation_events WHERE kind IN ('wire','content','target_selected','trace_manifest_updated')").fetch_one(&pool).await?;
         assert_eq!(debug_rows, 0);
         observation.shutdown().await;
@@ -5188,7 +5164,7 @@ mod snapshot_tests {
         let at = writer::now();
         let store = store::ObservationStore::Sqlite(
             pool.clone(),
-            Arc::new(manifest_index::DebugTraceIndex::load(directory.path())?),
+            crate::flight_recorder::FlightRecorderEngine::new(directory.path().to_path_buf(), 7)?,
         );
         for (id, parent, offset) in [("initial", None, 0), ("child", Some("initial"), 1)] {
             store
@@ -7013,11 +6989,11 @@ mod snapshot_tests {
 
     #[tokio::test]
     async fn credential_reuse_registration_contract_on_sqlite() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
+        let _directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_pool().await?;
         let store = store::ObservationStore::Sqlite(
             pool.clone(),
-            Arc::new(manifest_index::DebugTraceIndex::empty(directory.path())),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
         );
         let now = chrono::Utc::now().timestamp_millis();
         assert_credential_reuse_registration_contract(&store, now).await?;
@@ -7137,11 +7113,11 @@ mod snapshot_tests {
     #[tokio::test]
     async fn credential_reuse_paging_walks_tied_keys_without_skip_or_duplicate()
     -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
+        let _directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_pool().await?;
         let store = store::ObservationStore::Sqlite(
             pool.clone(),
-            Arc::new(manifest_index::DebugTraceIndex::empty(directory.path())),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
         );
         let now = chrono::Utc::now().timestamp_millis();
         let record = seed_reuse_page_fixture(&store, now).await?;
@@ -7299,11 +7275,11 @@ mod snapshot_tests {
 
     #[tokio::test]
     async fn credential_reuse_exact_page_boundary_clears_cursor() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
+        let _directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_pool().await?;
         let store = store::ObservationStore::Sqlite(
             pool.clone(),
-            Arc::new(manifest_index::DebugTraceIndex::empty(directory.path())),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
         );
         let now = chrono::Utc::now().timestamp_millis();
         seed_reuse_interaction(&store, "page-boundary", "api-key:page-owner", now).await?;
@@ -7365,11 +7341,11 @@ mod snapshot_tests {
 
     #[tokio::test]
     async fn credential_reuse_total_excludes_other_principal() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
+        let _directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_pool().await?;
         let store = store::ObservationStore::Sqlite(
             pool.clone(),
-            Arc::new(manifest_index::DebugTraceIndex::empty(directory.path())),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
         );
         let now = chrono::Utc::now().timestamp_millis();
         seed_reuse_interaction(&store, "visible", "api-key:page-owner", now).await?;
@@ -7440,14 +7416,14 @@ mod snapshot_tests {
         let options: sqlx::postgres::PgConnectOptions =
             url.parse().expect("PostgreSQL connection options");
 
-        let diagnostics = directory.path().to_path_buf();
+        let _diagnostics = directory.path().to_path_buf();
         let scenario_pool = isolated.pool.clone();
         let scenario_schema = isolated.schema().to_owned();
         let scenario = tokio::spawn(async move {
             let now = chrono::Utc::now().timestamp_millis();
             let store = store::ObservationStore::Postgres(
                 scenario_pool.clone(),
-                Arc::new(manifest_index::DebugTraceIndex::empty(&diagnostics)),
+                crate::flight_recorder::FlightRecorderEngine::degraded(),
             );
             assert_credential_reuse_registration_contract(&store, now)
                 .await
@@ -7462,7 +7438,7 @@ mod snapshot_tests {
                 .expect("reconnect isolated PostgreSQL pool");
             let store = store::ObservationStore::Postgres(
                 pool.clone(),
-                Arc::new(manifest_index::DebugTraceIndex::empty(&diagnostics)),
+                crate::flight_recorder::FlightRecorderEngine::degraded(),
             );
             assert_eq!(
                 reuse_row_count(&store, "m-wide")
@@ -7504,7 +7480,7 @@ mod snapshot_tests {
         let now = chrono::Utc::now().timestamp_millis();
         let seed_store = store::ObservationStore::Sqlite(
             pool.clone(),
-            Arc::new(manifest_index::DebugTraceIndex::empty(directory.path())),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
         );
         seed_credential_discoveries(&seed_store, now).await?;
         drop(seed_store);
@@ -7515,7 +7491,7 @@ mod snapshot_tests {
             .await?;
         let store = store::ObservationStore::Sqlite(
             pool.clone(),
-            Arc::new(manifest_index::DebugTraceIndex::load(directory.path())?),
+            crate::flight_recorder::FlightRecorderEngine::new(directory.path().to_path_buf(), 7)?,
         );
         assert_credential_discovery_contract(&store, now).await?;
         pool.close().await;
@@ -7544,14 +7520,14 @@ mod snapshot_tests {
         let options: sqlx::postgres::PgConnectOptions =
             url.parse().expect("PostgreSQL connection options");
 
-        let diagnostics = directory.path().to_path_buf();
+        let _diagnostics = directory.path().to_path_buf();
         let scenario_pool = isolated.pool.clone();
         let scenario_schema = isolated.schema().to_owned();
         let scenario = tokio::spawn(async move {
             let now = chrono::Utc::now().timestamp_millis();
             let seed_store = store::ObservationStore::Postgres(
                 scenario_pool.clone(),
-                Arc::new(manifest_index::DebugTraceIndex::empty(&diagnostics)),
+                crate::flight_recorder::FlightRecorderEngine::degraded(),
             );
             seed_credential_discoveries(&seed_store, now)
                 .await
@@ -7567,7 +7543,7 @@ mod snapshot_tests {
                 .expect("reconnect isolated PostgreSQL pool");
             let store = store::ObservationStore::Postgres(
                 pool.clone(),
-                Arc::new(manifest_index::DebugTraceIndex::empty(&diagnostics)),
+                crate::flight_recorder::FlightRecorderEngine::degraded(),
             );
             assert_credential_discovery_contract(&store, now)
                 .await

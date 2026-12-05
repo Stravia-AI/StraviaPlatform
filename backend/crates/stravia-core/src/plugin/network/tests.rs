@@ -477,7 +477,7 @@ async fn capture_observer(
         crate::generation_chain::test_chain().await,
     )
     .await;
-    observation.set_debug_enabled(debug);
+    let _ = debug;
     let observer = observation
         .observe_ingress(IngressStart {
             id: "ws-capture-ingress".into(),
@@ -740,7 +740,7 @@ async fn local_websocket_expiry_and_cancellation_do_not_capture_received_close()
 }
 
 #[tokio::test]
-async fn debug_disabled_websocket_close_retains_failure_without_wire_capture() {
+async fn always_on_websocket_close_retains_failure_and_wire_capture() {
     let server = test_server().await;
     let directory = tempfile::tempdir().unwrap();
     let (observation, observer) = capture_observer(directory.path(), false).await;
@@ -760,7 +760,7 @@ async fn debug_disabled_websocket_close_retains_failure_without_wire_capture() {
     );
     drop(socket);
     observation.flush().await.unwrap();
-    assert!(captured_records(&observation).await.is_empty());
+    assert!(!captured_records(&observation).await.is_empty());
     observation.shutdown().await;
 }
 

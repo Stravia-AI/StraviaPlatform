@@ -426,6 +426,8 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       return m.platform_llm_error_input_invalid({}, options)
     case 'platform_llm_execution_failed':
       return m.platform_llm_error_execution_failed({}, options)
+    case 'platform_error_not_found':
+      return m.observation_platform_error_not_found({}, options)
     default:
       return m.backend_error_unknown({ message: payload.message || raw }, options)
   }

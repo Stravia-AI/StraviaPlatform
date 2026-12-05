@@ -851,6 +851,47 @@ fn execute_inner(
                             input.deadline.clone(),
                             upstream_state,
                         );
+                        if let Some(observer) = input.observer.as_ref() {
+                            let candidates = route
+                                .targets
+                                .iter()
+                                .map(|candidate| {
+                                    let target_id = format!(
+                                        "{}:{}",
+                                        candidate.provider_id(),
+                                        candidate.model()
+                                    );
+                                    let is_excluded = excluded.iter().any(|k| {
+                                        k.contains(candidate.provider_id().as_str())
+                                            && k.contains(candidate.model().as_str())
+                                    });
+                                    crate::flight_recorder::RoutingCandidateDecision {
+                                        target_id,
+                                        provider_id: Some(candidate.provider_id().to_string()),
+                                        model_id: Some(candidate.model().to_string()),
+                                        eligible: !is_excluded,
+                                        exclusion_reason: is_excluded
+                                            .then(|| "excluded_after_failure".to_owned()),
+                                    }
+                                })
+                                .collect();
+                            observer.record_checkpoint(
+                                crate::flight_recorder::DecisionCheckpoint::RoutingSelection {
+                                    route_id: route.model_id.to_string(),
+                                    strategy: None,
+                                    affinity_hit: None,
+                                    candidates,
+                                    selected_target_id: Some(format!(
+                                        "{}:{}",
+                                        target.provider_id(),
+                                        target.model()
+                                    )),
+                                    failover_reason: last_error
+                                        .as_ref()
+                                        .map(|prev| prev.error.code.clone()),
+                                },
+                            );
+                        }
                         begin_attempt(
                             gateway,
                             &route,
@@ -877,7 +918,23 @@ fn execute_inner(
                         attempts.accept_current();
                         return Ok(turn);
                     }
-                    Err(failure) => failure,
+                    Err(failure) => {
+                        if let Some(observer) = input.observer.as_ref() {
+                            observer.record_error_cause(crate::flight_recorder::ErrorCause {
+                                layer: "routing".into(),
+                                component: format!("{}:{}", target.provider_id(), target.model()),
+                                plugin_id: None,
+                                plugin_digest: None,
+                                code: failure.error.code.clone(),
+                                kind: "attempt_failure".into(),
+                                retryable: true,
+                                http_status: failure.error.upstream_status,
+                                upstream_code: None,
+                                message: failure.error.message.clone(),
+                            });
+                        }
+                        failure
+                    }
                 };
                 if failure.error.code == "target_rpm_busy" {
                     attempts.release_unsent_exception();
@@ -2513,6 +2570,7 @@ async fn drive_vendor_attempt(
                     &prepared.pinned_execution,
                     operation_cancellation.clone(),
                     deadline.clone(),
+                    failure_observer.as_ref(),
                 );
                 let refreshed = tokio::select! {
                     biased;

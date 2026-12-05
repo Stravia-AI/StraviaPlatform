@@ -297,6 +297,7 @@ export interface RunDetail {
   usage: ConfirmedUsage
   events: ObservationEvent[]
   trace: TraceManifest | null
+  linked_ops?: LinkedPlatformOpRef[]
 }
 
 export interface LiveContentBlock {
@@ -338,10 +339,105 @@ export interface InteractionDetail {
 }
 
 export interface DebugState {
-  enabled: boolean
+  always_on: boolean
+  rolling_window_secs: number
+  rolling_bytes: number
+  pinned_bytes: number
   retained_bytes: number
+  pinned_error_count: number
   partial_trace_count: number
   retention_days: number
+}
+
+export interface PerformanceRecordingState {
+  enabled: boolean
+  started_at: number | null
+  expires_at: number | null
+  remaining_ms: number | null
+  max_duration_secs: number
+}
+
+export interface LinkedPlatformOpRef {
+  op_id: string
+  domain: string
+  subject_id?: string | null
+  reason: string
+}
+
+export interface ErrorCause {
+  layer: string
+  component: string
+  plugin_id?: string | null
+  plugin_digest?: string | null
+  code: string
+  kind: string
+  retryable: boolean
+  http_status?: number | null
+  upstream_code?: string | null
+  message: string
+}
+
+export interface RuntimeSnapshot {
+  stravia_version: string
+  os: string
+  arch: string
+  provider_id?: string | null
+  vendor_id?: string | null
+  plugin_id?: string | null
+  plugin_digest?: string | null
+  route_summary?: string | null
+}
+
+export interface RingLogEntry {
+  timestamp_ms: number
+  level: string
+  target: string
+  message: string
+  fields?: Record<string, string>
+}
+
+export interface PlatformErrorSummary {
+  id: string
+  trace_id: string
+  domain: string
+  subject_id?: string | null
+  subject_name?: string | null
+  occurred_at: number
+  pinned_at: number
+  promotion_reason: string
+  error_fingerprint?: string | null
+  error_code?: string | null
+  http_status?: number | null
+  message?: string | null
+  linked_run_id?: string | null
+  debug_status: string
+  bytes_written: number
+}
+
+export interface PlatformErrorDetail {
+  summary: PlatformErrorSummary
+  runtime_snapshot: RuntimeSnapshot
+  error_fingerprint?: string | null
+  error_chain: ErrorCause[]
+  checkpoints: unknown[]
+  tracing_window: RingLogEntry[]
+  linked_run_id?: string | null
+  trace: TraceManifest
+}
+
+export interface PlatformErrorPage {
+  items: PlatformErrorSummary[]
+  next_cursor: string | null
+  total: number
+}
+
+export interface PlatformErrorQuery {
+  domain?: string
+  subject_id?: string
+  start_at?: number
+  end_at?: number
+  cursor?: string
+  limit?: number
 }
 
 export interface ClearHistoryResult {
@@ -350,7 +446,7 @@ export interface ClearHistoryResult {
   skipped_active: number
 }
 
-export type BundleResourceKind = 'interaction' | 'rejected_request'
+export type BundleResourceKind = 'interaction' | 'rejected_request' | 'platform_op'
 
 export interface BundleRequest {
   kind: BundleResourceKind

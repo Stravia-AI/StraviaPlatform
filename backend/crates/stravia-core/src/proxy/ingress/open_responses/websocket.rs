@@ -166,14 +166,10 @@ pub async fn handler(
     headers: HeaderMap,
     origins: Option<Extension<AllowedWebSocketOrigins>>,
 ) -> Response {
-    let pending_handshake_request =
-        gateway
-            .observation
-            .debug_enabled()
-            .then(|| PendingHandshakeRequest {
-                recorded_at: chrono::Utc::now().timestamp_millis(),
-                headers: crate::interaction_observation::wire_headers_value_for_async(&headers),
-            });
+    let pending_handshake_request = Some(PendingHandshakeRequest {
+        recorded_at: chrono::Utc::now().timestamp_millis(),
+        headers: crate::interaction_observation::wire_headers_value_for_async(&headers),
+    });
     if let Some(origin) = headers
         .get(axum::http::header::ORIGIN)
         .and_then(|value| value.to_str().ok())
