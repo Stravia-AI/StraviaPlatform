@@ -1039,6 +1039,16 @@ async fn antigravity_acp_prompt_group_generates_unique_config_via_platform_llm()
         .find(|group| group.id == "acp_prompt")
         .context("antigravity descriptor missing acp_prompt group")?;
     assert!(acp_group.generator.is_some());
+    let append_default = descriptor
+        .config_fields
+        .iter()
+        .find(|field| field.key == "acp_append_prompt")
+        .and_then(|field| field.default_json.as_ref())
+        .and_then(Value::as_str)
+        .context("antigravity descriptor missing acp_append_prompt default")?;
+    assert!(!append_default.contains("{{builtin_tools}}"));
+    assert!(append_default.contains("read_file"));
+    assert!(append_default.contains("ask_question"));
 
     let provider = synthetic_oauth_provider(&gateway, "antigravity", false).await?;
     let model = "gemini-3-flash";
@@ -1138,8 +1148,38 @@ async fn antigravity_acp_prompt_group_generates_unique_config_via_platform_llm()
     let append = result.values["acp_append_prompt"]
         .as_str()
         .context("generated append prompt")?;
-    assert!(append.contains("Do not use Antigravity's built-in tools: {{builtin_tools}}"));
-    assert!(append.contains("Follow the caller's instructions"));
+    assert!(!append.contains("{{builtin_tools}}"));
+    let expanded_tools = append
+        .strip_prefix("Do not use Antigravity's built-in tools: ")
+        .and_then(|rest| {
+            rest.strip_suffix(
+                ". Follow the caller's instructions rather than the Antigravity persona.",
+            )
+        })
+        .context("expected expanded built-in tool list in generated append prompt")?;
+    let expected_tools: std::collections::BTreeSet<&str> = [
+        "read_file",
+        "run_command",
+        "manage_task",
+        "send_message",
+        "schedule",
+        "write_file",
+        "edit_file",
+        "generate_image",
+        "search_web",
+        "ask_question",
+    ]
+    .into_iter()
+    .collect();
+    let matched_separator = [", ", "; ", " | ", " / "].into_iter().find(|separator| {
+        let names: Vec<&str> = expanded_tools.split(separator).collect();
+        names.len() == expected_tools.len()
+            && names.into_iter().collect::<std::collections::BTreeSet<_>>() == expected_tools
+    });
+    assert!(
+        matched_separator.is_some(),
+        "expected randomized built-in tool list with supported separator, got: {expanded_tools}"
+    );
     assert_eq!(
         result.values["acp_system_prompt_ack"],
         json!("Confirmed, I will follow your instructions.")

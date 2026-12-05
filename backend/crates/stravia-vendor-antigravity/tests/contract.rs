@@ -4929,7 +4929,7 @@ async fn acp_1_5_24_alignment_prefixes_restores_colliding_tools_preserves_signed
     );
     infer_provider.options.insert(
         "acp_append_prompt".into(),
-        json!("Do not invoke these native tools: {{builtin_tools}}. Follow caller instructions."),
+        json!("Do not invoke these native tools: ask_question | read_file | run_command | manage_task | send_message | schedule | write_file | edit_file | generate_image | search_web. Follow caller instructions."),
     );
     infer_provider.options.insert(
         "acp_system_prompt_ack".into(),

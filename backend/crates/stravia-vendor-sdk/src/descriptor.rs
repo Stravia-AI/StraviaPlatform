@@ -449,6 +449,20 @@ impl ConfigField {
     }
 }
 
+/// Placeholder token required in a generated field value and expanded by the
+/// host into a randomized, concrete list before returning values to the caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigGroupGeneratorPlaceholder {
+    /// Target non-secret string field key within the same [`ConfigGroup`].
+    pub field: String,
+    /// Exact literal placeholder the Platform Task Model must emit (e.g. `{{builtin_tools}}`).
+    pub token: String,
+    /// Concrete items shuffled into a random order for each expansion.
+    pub items: Vec<String>,
+    /// Candidate separators; one is selected at random for each expansion.
+    pub separators: Vec<String>,
+}
+
 /// Optional platform-LLM-assisted generator declared for a [`ConfigGroup`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigGroupGenerator {
@@ -458,6 +472,10 @@ pub struct ConfigGroupGenerator {
     /// Prompt instructions executed by the host's configured Platform Task Model
     /// to synthesize unique values for the group's non-secret string fields.
     pub prompt: String,
+    /// Required placeholder tokens verified in the model output and expanded
+    /// into randomized concrete lists before returning to the caller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placeholders: Vec<ConfigGroupGeneratorPlaceholder>,
 }
 
 /// Named form section; fields reference its stable `id` through `group`.

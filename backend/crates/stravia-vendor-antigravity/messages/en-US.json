@@ -11,7 +11,7 @@
   "acp_app_data_dir": "App data directory",
   "acp_app_data_dir_description": "Path used for App Data Directory and Artifact Directory Path (<dir>/brain/<conversation-id>). Leave empty for /home/user/.gemini/antigravity-cli.",
   "acp_append_prompt": "System prompt append instruction",
-  "acp_append_prompt_description": "Use {{{{builtin_tools}}}} for the names of the prohibited Antigravity built-in tools. Each occurrence expands at send time with a random order and separator. If omitted, the prohibition is added automatically. Caller-provided tools are not on this list.",
+  "acp_append_prompt_description": "Appended after </user_information> in systemInstruction to prohibit Antigravity's built-in tools and let caller instructions take precedence over the Antigravity persona. Caller-provided tools are not affected. Leave empty for the default instruction.",
   "acp_system_prompt_ack": "Caller system prompt acknowledgment",
   "acp_system_prompt_ack_description": "Synthetic assistant reply inserted right after bridged caller system instructions at the start of the conversation. Leave empty for the default reply.",
   "authorization_code": "Authorization code",
