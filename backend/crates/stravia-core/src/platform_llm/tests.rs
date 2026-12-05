@@ -407,9 +407,7 @@ fn validate_generated_group_values_enforces_schema_and_extracts_fenced_json() {
         description: None,
         kind: ConfigFieldKind::String { multiline: true },
         required: false,
-        default_json: Some(json!(
-            "Original {{tool_catalog}} {{_profile2}} {{not-an-identifier}}"
-        )),
+        default_json: Some(json!("Do not call read_file, edit_file, search_web.")),
         group: Some("acp_prompt".into()),
         secret: false,
         min: None,
@@ -418,29 +416,82 @@ fn validate_generated_group_values_enforces_schema_and_extracts_fenced_json() {
         pattern: None,
         visible_when: None,
     };
+    let placeholders = vec![
+        stravia_vendor_sdk::ConfigGroupGeneratorPlaceholder {
+            field: "acp_append_prompt".into(),
+            token: "{{tool_catalog}}".into(),
+            items: vec!["read_file".into(), "edit_file".into(), "search_web".into()],
+            separators: vec![", ".into(), "; ".into(), " | ".into(), " / ".into()],
+        },
+        stravia_vendor_sdk::ConfigGroupGeneratorPlaceholder {
+            field: "acp_append_prompt".into(),
+            token: "{{_profile2}}".into(),
+            items: vec!["alpha".into(), "beta".into()],
+            separators: vec![", ".into(), " / ".into()],
+        },
+    ];
     let fields = vec![&workspace, &append];
 
     let fenced = "Here is the config:\n```json\n{\"acp_workspace_dir\": \" /home/sara/dev/billing \", \"acp_append_prompt\": \"Line 1 {{tool_catalog}}\\nLine 2 {{_profile2}}\", \"extra\": \"ignored\"}\n```";
-    let parsed = super::service::validate_generated_group_values(&fields, fenced)
-        .expect("fenced JSON should validate");
-    assert_eq!(parsed.len(), 2);
-    assert_eq!(parsed["acp_workspace_dir"], json!("/home/sara/dev/billing"));
+    let mut draws_a = [2u64, 0, 0, 1, 0].into_iter();
+    let parsed_a = super::service::validate_generated_group_values_with_entropy(
+        &fields,
+        &placeholders,
+        fenced,
+        || draws_a.next().unwrap(),
+    )
+    .expect("fenced JSON should validate and expand placeholders");
+    assert_eq!(parsed_a.len(), 2);
     assert_eq!(
-        parsed["acp_append_prompt"],
-        json!("Line 1 {{tool_catalog}}\nLine 2 {{_profile2}}")
+        parsed_a["acp_workspace_dir"],
+        json!("/home/sara/dev/billing")
     );
-    assert!(!parsed.contains_key("extra"));
+    let expanded_a = parsed_a["acp_append_prompt"].as_str().unwrap();
+    assert!(!expanded_a.contains("{{tool_catalog}}"));
+    assert!(!expanded_a.contains("{{_profile2}}"));
+    assert_eq!(
+        expanded_a,
+        "Line 1 edit_file | search_web | read_file\nLine 2 beta / alpha"
+    );
+    assert!(!parsed_a.contains_key("extra"));
+
+    let mut draws_b = [1u64, 2, 1, 0, 1].into_iter();
+    let parsed_b = super::service::validate_generated_group_values_with_entropy(
+        &fields,
+        &placeholders,
+        fenced,
+        || draws_b.next().unwrap(),
+    )
+    .expect("different entropy should produce a different separator and order");
+    assert_eq!(
+        parsed_b["acp_append_prompt"],
+        json!("Line 1 read_file; edit_file; search_web\nLine 2 alpha, beta")
+    );
+    assert_ne!(parsed_a["acp_append_prompt"], parsed_b["acp_append_prompt"]);
 
     let missing_token = r#"{"acp_workspace_dir": "/home/sara/dev", "acp_append_prompt": "{{tool_catalog}} {{ _profile2 }}"}"#;
     let error =
-        super::service::validate_generated_group_values(&fields, missing_token).unwrap_err();
+        super::service::validate_generated_group_values(&fields, &placeholders, missing_token)
+            .unwrap_err();
     assert_eq!(error.code, "platform_llm_execution_failed");
     assert!(error.message.contains("{{_profile2}}"));
+
+    // Max length is enforced after placeholder expansion.
+    let mut tight_append = append.clone();
+    tight_append.max_length = Some(24);
+    let tight_fields = vec![&workspace, &tight_append];
+    let over_limit = r#"{"acp_workspace_dir": "/home/sara/dev", "acp_append_prompt": "{{tool_catalog}} {{_profile2}}"}"#;
+    assert_eq!(
+        super::service::validate_generated_group_values(&tight_fields, &placeholders, over_limit)
+            .unwrap_err()
+            .code,
+        "platform_llm_execution_failed"
+    );
 
     // Pattern mismatch (relative path) rejected.
     let bad_path = r#"{"acp_workspace_dir": "relative/path", "acp_append_prompt": "{{tool_catalog}} {{_profile2}}"}"#;
     assert_eq!(
-        super::service::validate_generated_group_values(&fields, bad_path)
+        super::service::validate_generated_group_values(&fields, &placeholders, bad_path)
             .unwrap_err()
             .code,
         "platform_llm_execution_failed"
@@ -449,7 +500,7 @@ fn validate_generated_group_values_enforces_schema_and_extracts_fenced_json() {
     // Single-line field containing newline rejected.
     let bad_newline = r#"{"acp_workspace_dir": "/home/sara\n/dev", "acp_append_prompt": "{{tool_catalog}} {{_profile2}}"}"#;
     assert_eq!(
-        super::service::validate_generated_group_values(&fields, bad_newline)
+        super::service::validate_generated_group_values(&fields, &placeholders, bad_newline)
             .unwrap_err()
             .code,
         "platform_llm_execution_failed"
@@ -458,7 +509,7 @@ fn validate_generated_group_values_enforces_schema_and_extracts_fenced_json() {
     // Missing required target field rejected.
     let missing = r#"{"acp_workspace_dir": "/home/sara/dev"}"#;
     assert_eq!(
-        super::service::validate_generated_group_values(&fields, missing)
+        super::service::validate_generated_group_values(&fields, &placeholders, missing)
             .unwrap_err()
             .code,
         "platform_llm_execution_failed"

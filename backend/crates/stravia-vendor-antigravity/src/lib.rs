@@ -24,9 +24,9 @@ use stravia_vendor_sdk::VendorGuest;
 use stravia_vendor_sdk::{
     AuthDescriptor, AuthFlow, AuthManualInput, AuthManualInputType, CANONICAL_FORMAT_VERSION,
     Capability, ChannelDescriptor, ConfigField, ConfigFieldKind, ConfigGroup, ConfigGroupGenerator,
-    DataCompatibility, ErrorKind, FieldCondition, GuestHost, NetworkDeclaration, Operation,
-    OperationInput, OperationOutput, OriginDeclaration, PluginError, ProviderDescriptor,
-    ProviderSnapshot, VendorDescriptor, VendorKind,
+    ConfigGroupGeneratorPlaceholder, DataCompatibility, ErrorKind, FieldCondition, GuestHost,
+    NetworkDeclaration, Operation, OperationInput, OperationOutput, OriginDeclaration, PluginError,
+    ProviderDescriptor, ProviderSnapshot, VendorDescriptor, VendorKind,
 };
 
 const VENDOR_ID: &str = "antigravity";
@@ -106,6 +106,15 @@ pub fn descriptor() -> VendorDescriptor {
                     label: messages::acp_prompt_generator_label(),
                     description: Some(messages::acp_prompt_generator_description()),
                     prompt: acp::CONFIG_GENERATOR_PROMPT.into(),
+                    placeholders: vec![ConfigGroupGeneratorPlaceholder {
+                        field: ACP_APPEND_PROMPT_OPTION.into(),
+                        token: acp::BUILTIN_TOOLS_PLACEHOLDER.into(),
+                        items: acp::builtin_tool_names(),
+                        separators: acp::BUILTIN_TOOL_LIST_SEPARATORS
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect(),
+                    }],
                 }),
             }],
             // `api_backend` 暂不暴露到管理端 config_fields：当前上游 `enable-inference-traffic-migration`

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use stravia_runtime_contract::model_turn::{CanonicalEvent, ModelTurnError};
 use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest, MessageContent, Role};
 use stravia_runtime_contract::{Deadline, Principal};
-use stravia_vendor_sdk::{ConfigField, ConfigFieldKind};
+use stravia_vendor_sdk::{ConfigField, ConfigFieldKind, ConfigGroupGeneratorPlaceholder};
 
 use super::config::resolve_active_route;
 use super::{
@@ -185,7 +185,7 @@ impl PlatformLlmTask {
                     "You generate unique, rule-compliant configuration JSON for a Stravia provider plugin.\n\
 Output ONLY a single valid JSON object (no markdown fences, no commentary, no extra keys) containing every required key from the target field schema.\n\
 Strictly satisfy every field's single-line/multiline rule, max_length, and regex pattern.\n\
-Keep every literal in the field's required_placeholders exactly as written.\n\n\
+Include every literal in the field's required_placeholders verbatim (even if existing values already show expanded text).\n\n\
 Plugin generator instructions:\n{prompt}"
                 );
                 let mut input = format!(
@@ -397,21 +397,96 @@ fn extract_json_object(raw: &str) -> Option<Map<String, Value>> {
     None
 }
 
-fn required_placeholders(field: &ConfigField) -> impl Iterator<Item = &str> {
-    static PLACEHOLDER: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"\{\{[A-Za-z_][A-Za-z0-9_]*\}\}").expect("valid placeholder pattern")
-    });
-    field
-        .default_json
-        .as_ref()
-        .and_then(Value::as_str)
-        .into_iter()
-        .flat_map(|template| PLACEHOLDER.find_iter(template).map(|token| token.as_str()))
+fn next_placeholder_entropy() -> u64 {
+    let (hi, lo) = uuid::Uuid::new_v4().as_u64_pair();
+    hi ^ lo
+}
+
+fn write_randomized_placeholder_list(
+    out: &mut String,
+    items: &[String],
+    separators: &[String],
+    entropy: &mut impl FnMut() -> u64,
+) {
+    let separator = &separators[(entropy() % separators.len() as u64) as usize];
+    let mut order: Vec<&str> = items.iter().map(String::as_str).collect();
+    for end in (1..order.len()).rev() {
+        let swap_idx = (entropy() % (end as u64 + 1)) as usize;
+        order.swap(end, swap_idx);
+    }
+    for (index, item) in order.into_iter().enumerate() {
+        if index != 0 {
+            out.push_str(separator);
+        }
+        out.push_str(item);
+    }
+}
+
+fn expand_field_placeholders(
+    field_key: &str,
+    cleaned: &str,
+    placeholders: &[&ConfigGroupGeneratorPlaceholder],
+    entropy: &mut impl FnMut() -> u64,
+) -> Result<String, PlatformLlmError> {
+    for placeholder in placeholders {
+        if placeholder.token.is_empty()
+            || placeholder.items.is_empty()
+            || placeholder.separators.is_empty()
+        {
+            return Err(PlatformLlmError::new(
+                "platform_llm_input_invalid",
+                format!("invalid generator placeholder configuration on `{field_key}`"),
+            ));
+        }
+        if !cleaned.contains(placeholder.token.as_str()) {
+            return Err(PlatformLlmError::new(
+                "platform_llm_execution_failed",
+                format!(
+                    "Platform LLM value for `{field_key}` is missing required placeholder `{}`",
+                    placeholder.token
+                ),
+            ));
+        }
+    }
+    let mut current = cleaned.to_owned();
+    for placeholder in placeholders {
+        let mut expanded = String::with_capacity(current.len());
+        let mut parts = current.split(placeholder.token.as_str());
+        if let Some(prefix) = parts.next() {
+            expanded.push_str(prefix);
+        }
+        for part in parts {
+            write_randomized_placeholder_list(
+                &mut expanded,
+                &placeholder.items,
+                &placeholder.separators,
+                entropy,
+            );
+            expanded.push_str(part);
+        }
+        current = expanded;
+    }
+    Ok(current)
 }
 
 pub(crate) fn validate_generated_group_values(
     fields: &[&ConfigField],
+    placeholders: &[ConfigGroupGeneratorPlaceholder],
     raw: &str,
+) -> Result<BTreeMap<String, Value>, PlatformLlmError> {
+    validate_generated_group_values_with_entropy(
+        fields,
+        placeholders,
+        raw,
+        next_placeholder_entropy,
+    )
+}
+
+pub(crate) fn validate_generated_group_values_with_entropy(
+    fields: &[&ConfigField],
+    placeholders: &[ConfigGroupGeneratorPlaceholder],
+    raw: &str,
+    mut entropy: impl FnMut() -> u64,
 ) -> Result<BTreeMap<String, Value>, PlatformLlmError> {
     let object = extract_json_object(raw).ok_or_else(|| {
         PlatformLlmError::new(
@@ -449,8 +524,23 @@ pub(crate) fn validate_generated_group_values(
                 ),
             ));
         }
+        let field_placeholders: Vec<&ConfigGroupGeneratorPlaceholder> = placeholders
+            .iter()
+            .filter(|placeholder| placeholder.field == field.key)
+            .collect();
+        let expanded =
+            expand_field_placeholders(&field.key, cleaned, &field_placeholders, &mut entropy)?;
+        if expanded.contains('\0') || (!multiline && expanded.contains(['\r', '\n'])) {
+            return Err(PlatformLlmError::new(
+                "platform_llm_execution_failed",
+                format!(
+                    "Platform LLM returned invalid line breaks for `{}`",
+                    field.key
+                ),
+            ));
+        }
         if let Some(max_length) = field.max_length
-            && cleaned.chars().count() > max_length as usize
+            && expanded.chars().count() > max_length as usize
         {
             return Err(PlatformLlmError::new(
                 "platform_llm_execution_failed",
@@ -467,7 +557,7 @@ pub(crate) fn validate_generated_group_values(
                     format!("invalid pattern on `{}`: {error}", field.key),
                 )
             })?;
-            if !regex.is_match(cleaned) {
+            if !regex.is_match(&expanded) {
                 return Err(PlatformLlmError::new(
                     "platform_llm_execution_failed",
                     format!(
@@ -477,16 +567,7 @@ pub(crate) fn validate_generated_group_values(
                 ));
             }
         }
-        if let Some(token) = required_placeholders(field).find(|token| !cleaned.contains(*token)) {
-            return Err(PlatformLlmError::new(
-                "platform_llm_execution_failed",
-                format!(
-                    "Platform LLM value for `{}` is missing required placeholder `{token}`",
-                    field.key
-                ),
-            ));
-        }
-        values.insert(field.key.clone(), Value::String(cleaned.to_owned()));
+        values.insert(field.key.clone(), Value::String(expanded));
     }
     Ok(values)
 }
@@ -547,6 +628,12 @@ pub async fn generate_provider_config_group(
         .iter()
         .map(|field| {
             let multiline = matches!(field.kind, ConfigFieldKind::String { multiline: true });
+            let required_placeholders: Vec<&str> = generator
+                .placeholders
+                .iter()
+                .filter(|placeholder| placeholder.field == field.key)
+                .map(|placeholder| placeholder.token.as_str())
+                .collect();
             json!({
                 "key": field.key,
                 "label": field.label.english_text(),
@@ -554,7 +641,7 @@ pub async fn generate_provider_config_group(
                 "multiline": multiline,
                 "max_length": field.max_length,
                 "pattern": field.pattern,
-                "required_placeholders": required_placeholders(field).collect::<Vec<_>>(),
+                "required_placeholders": required_placeholders,
             })
         })
         .collect();
@@ -609,6 +696,6 @@ pub async fn generate_provider_config_group(
         );
     })?;
 
-    let values = validate_generated_group_values(&target_fields, &raw)?;
+    let values = validate_generated_group_values(&target_fields, &generator.placeholders, &raw)?;
     Ok(GenerateProviderConfigGroupResult { values })
 }
