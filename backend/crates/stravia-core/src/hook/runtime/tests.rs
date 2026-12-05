@@ -972,6 +972,32 @@ async fn no_hooks_preserve_route_errors_and_client_tool_ownership() {
     assert!(run.flush_stream().unwrap().is_empty());
 }
 
+#[test]
+fn feedback_alias_does_not_expose_a_tool_and_a_later_declaration_takes_precedence() {
+    let mut request = AiRequest::new("model", Vec::new());
+    let mut run = HookRuntime::new(Vec::new())
+        .begin(session_context(), &request, ContextCompleteness::Full, 0)
+        .unwrap();
+    let alias = run.offer_tool_feedback(&request).expect("first offer");
+    run.set_tool_feedback_enabled(true);
+    let mut response = AiResponse::new("response", "model");
+    response.extend_tool_calls(vec![tool_call("call", &alias, "{}")]);
+    assert!(run.classify_tool_calls(&response).client.is_empty());
+    assert!(!run.has_exposed_tools());
+
+    request.tools = Some(vec![ToolSpec {
+        name: alias.clone(),
+        description: None,
+        parameters: serde_json::json!({"type": "object"}),
+        strict: None,
+        defer_loading: None,
+    }]);
+    assert!(run.offer_tool_feedback(&request).is_none());
+    let classified = run.classify_tool_calls(&response);
+    assert!(classified.platform.is_empty());
+    assert_eq!(classified.client[0].name, alias);
+}
+
 #[async_trait]
 impl HookSession for ResponseStagesSession {
     async fn handle(&mut self, event: HookEvent<'_>) -> Result<ActionBatch, String> {

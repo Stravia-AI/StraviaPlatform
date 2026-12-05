@@ -134,6 +134,7 @@ Egress Shape 是宿主校验执行的连接层数据：TLS ClientHello、ALPN、
 普通推理默认共享 300 秒无活动期限，有边界活动可续期；显式固定 deadline、首 Token 限制和取消仍各自适用。
 
 - 同一 Model Turn 的恢复与重发固定原组件、操作租约和数据代际，不在重试中切换到管理器新版本。插件只分类失败，不能自行重放模型生成。
+- 声明 `supports_tool_feedback` 的组件可在宿主的工具循环中报告不可执行的工具调用。宿主通过当次 `operation_metadata.tool_feedback_alias` 提供私有名称；它不是模型工具声明，不授予工具执行权限。组件在该名称下保留原调用 ID 并提供错误提示，工具循环只生成错误结果。旧组件默认不支持，旧宿主不提供名称；不得把未协商的调用当成客户端或平台工具派发。
 - 宿主按结果提交边界决定重试和 failover；有效输出前有界暂存控制事件，超限明确失败，不丢事件后继续。操作结束后不留下网络、存储或发布任务。
 - Vendor Write Permit 同时持有操作准入和写回围栏，直到结果或事务提交；取消、代际撤销及多步写回的临界区必须按当前身份复检。
 - 发布围栏还检查调用方取消和 deadline。迟到 Provider 状态、凭据、模型、工具报告或图片不得在权限已撤销后成功提交；失败通知也不得阻塞资源归还。
@@ -251,7 +252,9 @@ State 资源的 key、payload 和 journal 正文有明确配额；超限失败�
 [Antigravity 插件](../../backend/crates/stravia-vendor-antigravity)用网站回调后的手动授权码登录，不依赖 loopback；项目接入未完成应报告 pending，保留账号证据，不猜 project 或 tier。参见 [OAuth 捕获](../research/antigravity-oauth.md)。
 
 - 推理目录只选登录账号 Agent 列表，依据真实重定向、家族和档位生成目标 selector；不按显示名或型号 enum 盲合并。显式档位须有真实映射，不构造模型名或降档。见[模型映射](../research/antigravity-model-mapping.md)。
-- `system_prompt_prefix` 默认开启；仅改变本次上游推理副本的身份前缀与系统／developer 指令位置（含顶层指令与独立的 system／developer 消息），不改本地历史，也不作用于搜索、生图、发现或额度。
+- `system_prompt_prefix` 默认开启。仅在本次上游推理中使用 ACP 身份前缀；有调用方顶层、system 或 developer 指令时，将其放入合成的首条 `user` 消息，随后插入 `model` 确认，再接真实历史。没有调用方指令时不插入这两条消息。该开关不改本地历史，也不作用于搜索、生图、发现或额度。
+- 连接表单显示工作区、应用数据目录、追加指令和确认回复的默认值；可直接使用，无需先快速生成。默认和快速生成的追加指令使用 `{{builtin_tools}}` 表示禁止调用的内置工具。出站时从插件的内置工具声明取名，每处独立打乱顺序并随机选择分隔符；手写或旧配置没有占位符时自动补充禁用指令，不改保存值。ACP 模式仍按原顺序声明内置工具，但不向调用方转发模型对它们的调用；调用方工具即使同名也不受影响（出站前缀为 `mcp_client_`）。关闭 ACP 前缀则跳过这套工具映射和消息桥接。
+- 开启 ACP 前缀后，模型若仍请求内置工具，支持反馈的宿主不会执行它，而是用原工具名和调用 ID 把错误作为 `functionResponse` 送回模型。只有本次确实声明同名调用方工具且工具选择配置允许时，才提示其实际出站名称；否则提示改用已声明的工具或直接作答。混合调用仍按正常流程交接客户端工具，不代为执行。代理每个推理运行最多因这类反馈自动续跑三轮，内置 Agent 计入原有工具和轮次预算。续轮按正常模型调用计量；无反馈能力时仍拒绝原生调用。
 - 会话累计计数基于宿主持久 Model Turn 事实与 CAS，分支独立；checkpoint 再次分叉时在分叉首轮轮换 `trajectory_id`（保留 `cascade_id` 与回滚计数，同轮重试不重复轮换）。每条 Antigravity trajectory 始终使用 5 段式派发 `requestId` 与单调递增的 `labels.request_id` / `last_step_index`（不再退回 2 段 `agent/<uuid>`），冷启动多轮历史按可见步数校准初始步号与保守标志，出站前拦截末条 `model` 轮并净化非法或被篡改的 `thoughtSignature`，遇到历史缺口或跨 Provider 时清除未决工具基线并标记保守模型使用标志。任何归属信息都不能当作上游已执行的证明。
 - 完整搜索与生图按 CLI 1.5.19/1.5.20 实测对齐非流式 `generateContent` 外层形态（均携带 `userAgent: "antigravity"`；`web_search` 无 `requestId` 且保持逐字 `SEARCH_INSTRUCTION`，`image_gen` 使用 4 段 `image_gen/<ms>/<uuid>/1` 且仅发 `aspectRatio`）；搜索用已登记身份，不猜其他工具或降级文本答案，不提供外部续接。协议证据见[搜索捕获](../research/antigravity-cli-web-search.md)；生图映射见[媒体生成](media-generation.md)。
 - 静态声明 `extra_origins` 包含 `oauth2.googleapis.com`、`cloudcode-pa.googleapis.com` 与 `aicode.googleapis.com`；`loadCodeAssist` 报告 `paidTier.usesGcpTos == true` 时在 Provider 状态内切往 `cloudcode-pa.googleapis.com`（自定义 `base_url` 覆盖不受影响，连接检查保持只读）。AICode `/v1alpha` 双栈路由（`src/aicode.rs`）已就绪并在 `auto` 下遇到 `403 ACCESS_TOKEN_SCOPE_INSUFFICIENT` 时自动记录冷却并回退 CCPA；因当前上游默认未放量，`api_backend` 选项暂不暴露于 `config_fields`（默认走 CCPA）。OAuth token 请求使用 Go HTTP/2 内置 shape `antigravity-oauth`。

@@ -1,5 +1,268 @@
 use super::*;
 
+const CLIENT_ALIAS_LIKE_TOOL: &str = "StraviaFeedback_00000000000000000000000000000000";
+const PRIVATE_NATIVE_ARGUMENT: &str = "private-native-argument";
+const NATIVE_HINT: &str = "Use a tool declared by the client instead.";
+
+#[derive(Clone, Copy)]
+enum FeedbackScenario {
+    Recover,
+    Mixed,
+    Unsupported,
+    ExhaustBudget,
+}
+
+struct NativeFeedbackExecutor {
+    scenario: FeedbackScenario,
+    inputs: parking_lot::Mutex<Vec<(Arc<AiRequest>, Option<String>)>>,
+}
+
+#[async_trait]
+impl crate::model_turn::ModelTurnExecutor for NativeFeedbackExecutor {
+    async fn execute(
+        &self,
+        input: crate::model_turn::TurnInput,
+    ) -> Result<crate::model_turn::ModelTurn, stravia_runtime_contract::model_turn::ModelTurnError>
+    {
+        use stravia_runtime_contract::model_turn::CanonicalEvent;
+        use stravia_runtime_contract::protocol::ir::{AiStreamDelta, ToolCall};
+
+        let alias = input.tool_feedback_alias;
+        let ordinal = {
+            let mut inputs = self.inputs.lock();
+            inputs.push((Arc::clone(&input.request), alias.clone()));
+            inputs.len()
+        };
+        assert!(ordinal <= 4, "native feedback failed to stop retrying");
+        let mut response = AiResponse::new(format!("feedback-leg-{ordinal}"), "fixture-model");
+        let mut deltas = Vec::new();
+        let send_call = ordinal == 1
+            || (matches!(self.scenario, FeedbackScenario::ExhaustBudget) && alias.is_some());
+        let negotiated = alias.is_some() && !matches!(self.scenario, FeedbackScenario::Unsupported);
+        if send_call {
+            let alias = alias.expect("host offered a feedback alias");
+            let mut calls = vec![ToolCall {
+                id: format!("native-{ordinal}").into(),
+                name: alias,
+                arguments: serde_json::json!({
+                    "tool": "read_file",
+                    "arguments": { "path": PRIVATE_NATIVE_ARGUMENT },
+                    "hint": NATIVE_HINT,
+                })
+                .to_string(),
+            }];
+            if matches!(self.scenario, FeedbackScenario::Mixed) {
+                calls.push(ToolCall {
+                    id: "client-call".into(),
+                    name: CLIENT_ALIAS_LIKE_TOOL.into(),
+                    arguments: r#"{"query":"keep this exact tool"}"#.into(),
+                });
+            }
+            for (index, call) in calls.iter().enumerate() {
+                deltas.extend([
+                    AiStreamDelta::ToolCallStart {
+                        index,
+                        id: call.id.to_string(),
+                        name: call.name.clone(),
+                    },
+                    AiStreamDelta::ToolCallDelta {
+                        index,
+                        arguments: call.arguments.clone(),
+                    },
+                    AiStreamDelta::ToolCallComplete {
+                        index,
+                        tool_call: call.clone(),
+                    },
+                ]);
+            }
+            response.extend_tool_calls(calls);
+            response.stop_reason = Some("tool_calls".into());
+        } else {
+            deltas.push(AiStreamDelta::TextDelta("final answer".into()));
+            response.push_output_text("final answer");
+            response.stop_reason = Some("stop".into());
+        }
+        let streamed = input.request.stream.enabled;
+        let route = stravia_runtime_contract::hook::RouteContext {
+            model_id: input.request.model.clone(),
+            provider_id: "feedback-provider".into(),
+            target_id: "feedback-target".into(),
+            egress: Some(OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1),
+        };
+        let events = deltas
+            .into_iter()
+            .filter(|_| streamed)
+            .map(|delta| Ok(CanonicalEvent::Delta(delta)))
+            .chain([Ok(CanonicalEvent::Completed(Box::new(response)))]);
+        let mut turn = crate::model_turn::ModelTurn::in_memory(
+            route,
+            Arc::unwrap_or_clone(input.request),
+            events,
+        );
+        turn.streamed = streamed;
+        turn.tool_feedback_enabled = negotiated;
+        Ok(turn)
+    }
+}
+
+fn expected_native_feedback() -> serde_json::Value {
+    serde_json::json!({"error": {
+        "code": "tool_unavailable",
+        "tool": "read_file",
+        "message": NATIVE_HINT,
+    }})
+}
+
+async fn native_feedback_proxy_roundtrip(scenario: FeedbackScenario, streamed: bool) {
+    use crate::history_marker::{
+        HISTORY_MARKER_PREFIX, HiddenHistorySegment, PlatformExecutionState,
+    };
+    use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent, ToolSpec};
+
+    let data_dir = tempfile::tempdir().expect("temporary data directory");
+    let gateway = Gateway::builder(crate::config::GatewayConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .build()
+    .await
+    .expect("Gateway without Platform Tools or hooks");
+    let headers = authorized_headers(&gateway).await;
+    let executor = Arc::new(NativeFeedbackExecutor {
+        scenario,
+        inputs: Default::default(),
+    });
+    let mut request = AiRequest::new("feedback-route", Vec::new());
+    request.stream.enabled = streamed;
+    if matches!(scenario, FeedbackScenario::Mixed) {
+        request.tools = Some(vec![ToolSpec {
+            name: CLIENT_ALIAS_LIKE_TOOL.into(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+            strict: None,
+            defer_loading: None,
+        }]);
+    }
+    let response = execute(RunInput {
+        gateway: gateway.clone(),
+        executor: executor.clone(),
+        headers: headers.clone(),
+        envelope: RawEnvelope::new(
+            Some(serde_json::json!({"model": "feedback-route", "stream": streamed})),
+            HashMap::new(),
+            "POST",
+            "/v1/chat/completions",
+        ),
+        request,
+        ingress: OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        context: RequestContext::new(
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            std::time::Duration::from_secs(10),
+        ),
+    })
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("full delivery");
+    let body = String::from_utf8_lossy(&body);
+    let inputs = std::mem::take(&mut *executor.inputs.lock());
+    let (first_request, alias) = &inputs[0];
+    let alias = alias.as_deref().expect("first leg alias");
+
+    if matches!(scenario, FeedbackScenario::Unsupported) {
+        assert_eq!(inputs.len(), 1);
+        assert!(body.contains(alias), "{body}");
+        assert!(body.contains("native-1"), "{body}");
+        assert!(!body.contains(HISTORY_MARKER_PREFIX), "{body}");
+    } else {
+        assert!(!body.contains(alias), "{body}");
+        assert!(!body.contains("native-1"), "{body}");
+        assert!(!body.contains(PRIVATE_NATIVE_ARGUMENT), "{body}");
+        assert!(!body.contains(NATIVE_HINT), "{body}");
+        assert!(body.contains(HISTORY_MARKER_PREFIX), "{body}");
+        if matches!(scenario, FeedbackScenario::Mixed) {
+            assert_eq!(inputs.len(), 1, "client call holds the next leg");
+            assert!(body.contains(CLIENT_ALIAS_LIKE_TOOL), "{body}");
+            assert!(body.contains("client-call"), "{body}");
+            assert!(body.contains("keep this exact tool"), "{body}");
+            let reference = body
+                .split_once(HISTORY_MARKER_PREFIX)
+                .unwrap()
+                .1
+                .split_once("-->")
+                .unwrap()
+                .0;
+            let principal = crate::proxy::security::Security::new(gateway.storage.auth())
+                .required_principal(
+                    &crate::proxy::security::ClientCredential::from_inference_headers(&headers),
+                )
+                .await
+                .expect("authorized principal");
+            let marker = gateway
+                .history_markers
+                .wait_terminal(&principal, reference)
+                .await
+                .expect("terminal Platform Marker")
+                .expect("published Platform Marker");
+            assert_eq!(marker.execution_state, Some(PlatformExecutionState::Failed));
+            assert!(matches!(
+                marker.segment,
+                Some(HiddenHistorySegment::Platform {
+                    call,
+                    result: ContentBlock::ToolResult { tool_use_id, content, is_error: Some(true), .. }
+                }) if call.name == alias && tool_use_id.as_str() == "native-1"
+                    && content == expected_native_feedback()
+            ));
+        } else {
+            assert!(first_request.tools.is_none());
+            assert!(body.contains("final answer"), "{body}");
+            assert_eq!(inputs[1].1.as_deref(), Some(alias));
+            assert!(inputs[1].0.items.iter().any(|item| matches!(
+                &item.content,
+                MessageContent::Blocks(blocks) if blocks.iter().any(|block| matches!(
+                    block,
+                    ContentBlock::ToolResult { tool_use_id, content, is_error: Some(true), .. }
+                        if tool_use_id.as_str() == "native-1" && content == &expected_native_feedback()
+                ))
+            )));
+            if matches!(scenario, FeedbackScenario::ExhaustBudget) {
+                assert_eq!(inputs.len(), 4);
+                assert!(
+                    inputs[3].1.is_none(),
+                    "fourth leg may answer without feedback"
+                );
+                assert_eq!(body.matches(HISTORY_MARKER_PREFIX).count(), 3);
+            } else {
+                assert_eq!(inputs.len(), 2);
+                assert_eq!(body.matches(HISTORY_MARKER_PREFIX).count(), 1);
+            }
+        }
+    }
+    close_test_gateway(gateway, data_dir).await;
+}
+
+#[tokio::test]
+async fn native_feedback_is_hidden_and_retried_in_buffered_and_sse_responses() {
+    native_feedback_proxy_roundtrip(FeedbackScenario::Recover, false).await;
+    native_feedback_proxy_roundtrip(FeedbackScenario::Recover, true).await;
+}
+
+#[tokio::test]
+async fn native_feedback_preserves_alias_shaped_client_tool_handoff() {
+    native_feedback_proxy_roundtrip(FeedbackScenario::Mixed, true).await;
+}
+
+#[tokio::test]
+async fn native_feedback_alias_is_not_intercepted_on_unnegotiated_legs() {
+    native_feedback_proxy_roundtrip(FeedbackScenario::Unsupported, true).await;
+}
+
+#[tokio::test]
+async fn native_feedback_stops_negotiating_after_three_hidden_rounds() {
+    native_feedback_proxy_roundtrip(FeedbackScenario::ExhaustBudget, false).await;
+}
+
 struct ChangingTargetExecutor(AtomicUsize);
 
 #[async_trait]

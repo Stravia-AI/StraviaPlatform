@@ -140,7 +140,7 @@ pub(super) async fn handle_model_turn_stream(input: ModelTurnStreamInput) -> Rou
                     observer: &observer,
                 },
                 &turn,
-                &inference_run,
+                &mut inference_run,
                 &mut projection,
                 LegPolicy {
                     emit_live: !buffer_terminal_hooks,

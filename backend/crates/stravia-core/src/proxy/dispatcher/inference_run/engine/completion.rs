@@ -575,6 +575,9 @@ pub(super) async fn complete_canonical_response(
     let classified = run.classify_tool_calls(&response);
     let has_platform_calls = !classified.platform.is_empty();
     let has_client_calls = !classified.client.is_empty();
+    if has_platform_calls && !has_client_calls {
+        run.record_tool_feedback_round(&classified.platform);
+    }
     for call in &classified.client {
         observer.record(
             crate::interaction_observation::RunEvent::ClientToolHandoff {

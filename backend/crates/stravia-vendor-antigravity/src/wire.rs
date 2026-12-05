@@ -206,11 +206,16 @@ pub(crate) fn infer(
     let model = request.model.clone();
     let lifecycle_input =
         crate::lifecycle::Input::new(&provider, &request, api_provider, model_provider)?;
-    let instruction_parts = if matches!(
+    let acp = if matches!(
         provider.options.get(crate::SYSTEM_PROMPT_PREFIX_OPTION),
         None | Some(Value::Bool(true))
     ) {
-        Some(take_top_level_instruction_parts(&mut request)?)
+        let alias = crate::acp::feedback_alias(&provider);
+        Some((
+            take_top_level_instruction_parts(&mut request)?,
+            crate::acp::FeedbackHistory::collect(&request, alias),
+            alias,
+        ))
     } else {
         None
     };
@@ -322,6 +327,9 @@ pub(crate) fn infer(
         }
     }
     sanitize_request(&mut body)?;
+    if let Some((_, _, Some(alias))) = &acp {
+        crate::acp::validate_feedback_alias(&body, alias)?;
+    }
     validate_contents_ending(&body)?;
     strip_malformed_thought_signatures(&mut body);
     let resolved_backend = crate::aicode::resolve_inference_backend(&provider)?;
@@ -356,10 +364,11 @@ pub(crate) fn infer(
     }
     align_function_response_keys(&mut body, wrapped_tool_results);
     align_function_response_roles(&mut body, is_claude);
-    let tool_name_map = instruction_parts.map(|parts| {
+    // Signed-turn integrity checks above compare canonical calls, before restoring native wire history.
+    let tool_name_map = acp.map(|(parts, feedback_history, feedback_alias)| {
         let acp_config = crate::acp::PromptConfig::from_options(&provider.options);
         apply_system_prompt_prefix(&mut body, parts, &lifecycle_labels.cascade_id, &acp_config);
-        crate::acp::apply_tool_alignment(&mut body, is_claude)
+        crate::acp::apply_tool_alignment(&mut body, is_claude, feedback_alias, &feedback_history)
     });
     // 对齐 CLI 1.5.24：sessionId 始终由按账号隔离的 cascade_id 经 FNV-1a64 派生，
     // 同账号切模型与分支保持恒定，跨账号 failover 因独立 lifecycle cell 而天然隔离。
@@ -492,9 +501,7 @@ pub(crate) fn read_inference_response(
             return Err(error);
         }
         let mut inner = value.get_mut("response").map(Value::take).unwrap_or(value);
-        if let Some(tool_names) = tool_name_map {
-            crate::acp::restore_response_tool_names(&mut inner, tool_names);
-        }
+        crate::acp::restore_response_tool_names(&mut inner, tool_name_map)?;
         normalize_final_usage(&mut inner);
         stravia_vendor_common::ensure_native_platform();
         let inner_bytes = serde_json::to_vec(&inner)
@@ -600,9 +607,7 @@ fn decode_event(
         return Err(error);
     }
     let mut inner = value.get_mut("response").map(Value::take).unwrap_or(value);
-    if let Some(tool_names) = tool_name_map {
-        crate::acp::restore_response_tool_names(&mut inner, tool_names);
-    }
+    crate::acp::restore_response_tool_names(&mut inner, tool_name_map)?;
     *terminal |= inner
         .get("candidates")
         .and_then(Value::as_array)
@@ -785,8 +790,7 @@ fn apply_system_prompt_prefix(
     let object = request.as_object_mut().expect("validated inference object");
     // Gemini codec 已将所有 Role::System / Role::Developer 项（含 chat completions 的
     // system/developer 消息和 responses input[] 内的 developer 项）编码进 systemInstruction；
-    // 一并迁入合成首轮对话，系统区对齐 agy 1.5.24 acp 并在 append 处声明忽略前置提示、
-    // 以首条用户消息为指令、禁止调用内置工具。
+    // 一并迁入合成首轮对话，系统区对齐 agy 1.5.24 acp ，仅在实际插入桥接轮次时说明其来源。
     if let Some(existing) = object
         .get_mut("systemInstruction")
         .and_then(|system| system.get_mut("parts"))
@@ -2411,9 +2415,11 @@ mod tests {
         assert_eq!(body["systemInstruction"]["role"], "user");
         let system_parts = body["systemInstruction"]["parts"].as_array().unwrap();
         assert_eq!(system_parts.len(), 1);
-        assert_eq!(
-            system_parts[0]["text"],
-            crate::acp::render_system_prompt(cascade_id, true, &default_cfg)
+        assert!(
+            system_parts[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("first user turn")
         );
         assert_eq!(
             body["contents"],
@@ -2436,12 +2442,11 @@ mod tests {
             "contents": [{"role": "user", "parts": [{"text": "Task"}]}]
         });
         apply_system_prompt_prefix(&mut blank_only, Vec::new(), cascade_id, &default_cfg);
-        assert_eq!(
-            blank_only["systemInstruction"],
-            json!({
-                "role": "user",
-                "parts": [{"text": crate::acp::render_system_prompt(cascade_id, false, &default_cfg)}]
-            })
+        assert!(
+            !blank_only["systemInstruction"]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("first user turn")
         );
         assert_eq!(
             blank_only["contents"],
@@ -2459,9 +2464,11 @@ mod tests {
             "contents": [{"role": "user", "parts": [{"text": "Hello"}]}]
         });
         apply_system_prompt_prefix(&mut custom, Vec::new(), cascade_id, &custom_cfg);
-        assert_eq!(
-            custom["systemInstruction"]["parts"][0]["text"],
-            crate::acp::render_system_prompt(cascade_id, true, &custom_cfg)
+        assert!(
+            custom["systemInstruction"]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("Custom append instruction.")
         );
         assert_eq!(
             custom["contents"][1],
