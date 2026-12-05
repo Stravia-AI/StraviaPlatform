@@ -1045,6 +1045,122 @@ async fn antigravity_background_refresh_recovers_after_transient_token_endpoint_
 }
 
 #[tokio::test]
+async fn resume_account_hold_returns_only_current_allowance_links() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::admin::provider_account_hold::ProviderAccountHoldResumeStatus;
+
+    let requests = AtomicUsize::new(0);
+    let server = local_tls_server(3, move |request| {
+        assert!(request.path.ends_with(":retrieveUserQuotaSummary"));
+        let mut response = match requests.fetch_add(1, Ordering::Relaxed) {
+            0 => LocalResponse::json(json!({
+                "error": {"details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "VALIDATION_REQUIRED",
+                    "metadata": {
+                        "validation_url": "https://accounts.google.com/verify?token=old",
+                        "validation_learn_more_url": "https://support.google.com/old",
+                    },
+                }]},
+            })),
+            1 => {
+                let mut response = LocalResponse::json(json!({"error": {"message": "timeout"}}));
+                response.status = "504 Gateway Timeout";
+                return response;
+            }
+            _ => LocalResponse::json(json!({
+                "error": {"details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "VALIDATION_REQUIRED",
+                    "metadata": {"validation_url": "https://accounts.google.com/verify?token=new"},
+                }]},
+            })),
+        };
+        response.status = "403 Forbidden";
+        response
+    })
+    .await?;
+    let (_directory, gateway) = gateway_for(&server, &["antigravity"]).await?;
+    let provider = synthetic_oauth_provider(&gateway, "antigravity", false).await?;
+    let admin = gateway.admin();
+
+    with_real_time_limit(admin.refresh_provider_allowance(&provider.id))
+        .await??
+        .expect("Antigravity supports allowance");
+    let initial_hold = admin
+        .get_provider_account_hold(&provider.id)
+        .await?
+        .expect("verification holds the provider");
+    assert_eq!(
+        initial_hold.action_url.as_deref(),
+        Some("https://accounts.google.com/verify?token=old")
+    );
+    assert_eq!(
+        initial_hold.learn_more_url.as_deref(),
+        Some("https://support.google.com/old")
+    );
+
+    let timed_out = with_real_time_limit(admin.resume_provider_account_hold(&provider.id, false))
+        .await??
+        .expect("provider exists");
+    assert_eq!(timed_out.status, ProviderAccountHoldResumeStatus::StillHeld);
+    assert_eq!(timed_out.probe.as_deref(), Some("allowance"));
+    let hold = timed_out.account_hold.expect("still held");
+    assert_eq!(hold.action_url, None);
+    assert_eq!(hold.learn_more_url, None);
+    assert_eq!(
+        admin.get_provider_account_hold(&provider.id).await?,
+        Some(initial_hold)
+    );
+
+    let refreshed = with_real_time_limit(admin.resume_provider_account_hold(&provider.id, false))
+        .await??
+        .expect("provider exists");
+    assert_eq!(refreshed.status, ProviderAccountHoldResumeStatus::StillHeld);
+    let hold = refreshed.account_hold.expect("still held");
+    assert_eq!(
+        hold.action_url.as_deref(),
+        Some("https://accounts.google.com/verify?token=new")
+    );
+    assert_eq!(hold.learn_more_url, None, "the probe did not return a help link");
+    let persisted = admin
+        .get_provider_account_hold(&provider.id)
+        .await?
+        .expect("still held");
+    assert_eq!(
+        persisted.learn_more_url.as_deref(),
+        Some("https://support.google.com/old"),
+        "the response does not alter retained storage evidence"
+    );
+    with_real_time_limit(server.task).await???;
+
+    gateway
+        .storage
+        .providers()
+        .update(
+            &provider.id,
+            crate::db::models::UpdateProvider {
+                is_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let disabled = admin
+        .refresh_provider_allowance(&provider.id)
+        .await?
+        .expect("disabled provider still supports allowance");
+    let hold = disabled.account_hold.expect("still held while disabled");
+    assert_eq!(hold.action_url, None);
+    assert_eq!(hold.learn_more_url, None);
+    assert_eq!(
+        admin.get_provider_account_hold(&provider.id).await?,
+        Some(persisted)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn deepseek_allowance_uses_real_tls_get_and_preserves_multi_currency_unknowns()
 -> anyhow::Result<()> {
     let mut server = local_tls_server(1, |_| {

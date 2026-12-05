@@ -1417,19 +1417,21 @@ test('renders unchecked idle providers without firing GET /{id} and populates on
   await expect(provider.getByTestId('allowance-unchecked-provider-alpha')).toHaveCount(0)
 })
 
-test('shows verification guidance, account label, link inspection, clipboard copy, and link refresh', async ({
-  context,
-  page,
-}) => {
-  const initialUrl = 'https://accounts.example.test/signin/continue?plt=initial-token-123'
-  const refreshedUrl = 'https://accounts.example.test/signin/continue?plt=refreshed-token-456'
-  const learnMoreUrl = 'https://support.example.test/accounts/answer/40039'
+test('legacy verification fetches a fresh link for every action', async ({ context, page }) => {
+  const actionUrl = (token: number) => `https://accounts.example.test/signin/continue?token=${token}`
+  const learnMoreUrl = (token: number) => `https://support.example.test/accounts/answer/${token}`
   await context.grantPermissions(['clipboard-read', 'clipboard-write'])
   await context.route('https://accounts.example.test/**', (route) => route.fulfill({ body: 'Verify account' }))
   await context.route('https://support.example.test/**', (route) => route.fulfill({ body: 'Verification help' }))
 
-  let currentUrl = initialUrl
-  const makeSnapshot = (): AllowanceFixture => ({
+  const hold = {
+    reason: 'verification_required',
+    action_url: actionUrl(0),
+    held_at: '2026-09-01T12:00:00Z',
+    updated_at: '2026-09-01T12:00:00Z',
+  }
+  const makeSnapshot = (token: number, held = false): AllowanceFixture => ({
+    ...(held ? { account_hold: hold } : {}),
     guard_supported: false,
     missing_guarded_keys: [],
     suspension: null,
@@ -1444,25 +1446,27 @@ test('shows verification guidance, account label, link inspection, clipboard cop
     error: {
       category: 'verification_required',
       message: 'Account verification required',
-      verification: { kind: 'verify', url: currentUrl, learn_more_url: learnMoreUrl },
+      verification: { kind: 'verify', url: actionUrl(token), learn_more_url: learnMoreUrl(token) },
     },
   })
 
-  const refreshPosts: string[] = []
+  const cachedSnapshot = makeSnapshot(0)
+  let probes = 0
+  let refreshes = 0
   await page.route('**/api/v1/provider-allowances**', async (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname
     if (request.method() === 'POST' && path.endsWith('/provider-verify/refresh')) {
-      refreshPosts.push(path)
-      currentUrl = refreshedUrl
-      await route.fulfill({ json: { data: makeSnapshot() } })
+      refreshes += 1
+      await route.fulfill({ json: { data: makeSnapshot(refreshes, refreshes >= 6) } })
       return
     }
     if (path.endsWith('/provider-verify')) {
-      await route.fulfill({ json: { data: makeSnapshot() } })
+      probes += 1
+      await route.fulfill({ json: { data: cachedSnapshot } })
       return
     }
-    const snapshot = makeSnapshot()
+    const snapshot = refreshes >= 6 ? makeSnapshot(0, true) : cachedSnapshot
     await route.fulfill({
       json: {
         data: [
@@ -1490,181 +1494,128 @@ test('shows verification guidance, account label, link inspection, clipboard cop
   await expect(alert.getByText('Account verification required')).toBeVisible()
   await expect(alert.getByText('csp85123@gmail.com')).toBeVisible()
 
-  // 打开验证链接和了解原因链接
+  const linkInput = alert.getByLabel('Verification link', { exact: true })
+  await expect(linkInput).toHaveCount(0)
+  await expect(alert.locator('a[href*="accounts.example.test"], a[href*="support.example.test"]')).toHaveCount(0)
+  const more = alert.getByTestId('account-hold-more')
+  await more.click()
+  await expect(page.getByText('Copy link', { exact: true })).toBeVisible()
+  expect(refreshes).toBe(0)
+  expect(probes).toBe(0)
+  await page.keyboard.press('Escape')
+
+  await alert.getByTestId('account-hold-refresh').click()
+  await expect(linkInput).toHaveValue(actionUrl(1))
+  await expect(linkInput).toHaveAttribute('readonly', '')
+  expect(context.pages()).toEqual([page])
+
   const verifyPopupPromise = context.waitForEvent('page')
-  await alert.getByRole('button', { name: 'Open verification link' }).click()
+  await alert.getByTestId('account-hold-action-link').click()
   const verifyPopup = await verifyPopupPromise
-  await expect(verifyPopup).toHaveURL(initialUrl)
+  await expect(verifyPopup).toHaveURL(actionUrl(2))
   await verifyPopup.close()
 
+  await more.click()
+  await page.getByText('Copy link', { exact: true }).click()
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(actionUrl(3))
+
+  await more.click()
+  await page.getByText('View link', { exact: true }).click()
+  await expect(linkInput).toHaveValue(actionUrl(4))
+
   const helpPopupPromise = context.waitForEvent('page')
-  await alert.getByRole('button', { name: 'Learn more' }).click()
+  await more.click()
+  await page.getByText('Learn more', { exact: true }).click()
   const helpPopup = await helpPopupPromise
-  await expect(helpPopup).toHaveURL(learnMoreUrl)
+  await expect(helpPopup).toHaveURL(learnMoreUrl(5))
   await helpPopup.close()
-
-  // 复制链接
-  await alert.getByRole('button', { name: 'Copy link' }).click()
-  await expect(page.locator('[data-sonner-toast]').last()).toContainText('Copied to clipboard.')
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(initialUrl)
-
-  // 查看 / 收起只读 URL 框，并在点击重新提取链接后就地更新最新 URL
-  const viewLink = alert.getByRole('button', { name: 'View link' })
-  await expect(viewLink).toHaveAttribute('aria-expanded', 'false')
-  await viewLink.click()
-  const hideLink = alert.getByRole('button', { name: 'Hide link' })
-  await expect(hideLink).toHaveAttribute('aria-expanded', 'true')
-  const linkInput = alert.getByLabel('Verification link', { exact: true })
-  await expect(linkInput).toBeVisible()
-  await expect(linkInput).toHaveAttribute('readonly', '')
-  await expect(linkInput).toHaveValue(initialUrl)
-  await linkInput.focus()
-  expect(
-    await linkInput.evaluate((input: HTMLInputElement) =>
-      input.value.slice(input.selectionStart ?? 0, input.selectionEnd ?? 0),
-    ),
-  ).toBe(initialUrl)
-
-  await hideLink.click()
-  await expect(linkInput).toHaveCount(0)
-  await alert.getByRole('button', { name: 'View link' }).click()
-  await expect(linkInput).toHaveValue(initialUrl)
-
-  await alert.getByRole('button', { name: 'Refresh link' }).click()
-  await expect.poll(() => refreshPosts).toEqual(['/api/v1/provider-allowances/provider-verify/refresh'])
-  await expect(linkInput).toHaveValue(refreshedUrl)
+  expect(probes).toBe(0)
 
   // 展开行详情也能看到对应账号标签
   await provider.getByRole('button', { name: 'Antigravity Primary allowance details' }).click()
   await expect(provider.getByTestId('allowance-account-provider-verify')).toHaveText('csp85123@gmail.com')
+
+  // A fresh response can establish a hold; the returned URL stays visible in the new panel.
+  await alert.getByTestId('account-hold-refresh').click()
+  const holdPanel = provider.getByTestId('allowance-account-hold-provider-verify')
+  await expect(holdPanel.getByLabel('Verification link', { exact: true })).toHaveValue(actionUrl(6))
+  expect(context.pages()).toEqual([page])
 })
 
-test('renders appeal, missing-link, and stale verification states distinctly without broken actions', async ({
+test('legacy appeal retries missing links and request errors, then recovers without navigation', async ({
+  context,
   page,
 }) => {
-  const appealUrl = 'https://accounts.example.test/appeal?case=tos-123'
-  const recoveredUrl = 'https://accounts.example.test/verify?plt=recovered-789'
-  const staleUrl = 'https://accounts.example.test/verify?plt=stale-321'
-
-  const appealSnapshot: AllowanceFixture = {
-    guard_supported: false,
-    missing_guarded_keys: [],
-    suspension: null,
-    provider_id: 'provider-appeal',
+  const cachedUrl = 'https://accounts.example.test/appeal?case=cached'
+  const freshUrl = 'https://accounts.example.test/appeal?case=fresh'
+  const providerId = 'provider-appeal'
+  const snapshot = (url?: string): AllowanceFixture => ({
+    ...staleSnapshot,
+    provider_id: providerId,
     provider_name: 'Appeal Account',
-    catalog_provider_id: 'google-antigravity',
-    channel: 'antigravity',
     account_label: 'appeal@example.test',
-    status: 'error',
-    allowances: [],
-    models: [],
     error: {
       category: 'verification_required',
       message: 'Account appeal required',
-      verification: { kind: 'appeal', url: appealUrl },
-    },
-  }
-
-  let missingLinkRecovered = false
-  const missingLinkSnapshot = (): AllowanceFixture => ({
-    guard_supported: false,
-    missing_guarded_keys: [],
-    suspension: null,
-    provider_id: 'provider-missing-link',
-    provider_name: 'Missing Link Account',
-    catalog_provider_id: 'google-antigravity',
-    channel: 'antigravity',
-    account_label: 'nolink@example.test',
-    status: 'error',
-    allowances: [],
-    models: [],
-    error: {
-      category: 'verification_required',
-      message: 'Account verification required',
-      verification: missingLinkRecovered ? { kind: 'verify', url: recoveredUrl } : { kind: 'verify' },
+      verification: { kind: 'appeal', url },
     },
   })
-
-  const staleVerifySnapshot: AllowanceFixture = {
-    ...staleSnapshot,
-    provider_id: 'provider-stale-verify',
-    provider_name: 'Stale Verify Account',
-    account_label: 'stale@example.test',
-    error: {
-      category: 'verification_required',
-      message: 'Account verification required',
-      verification: { kind: 'verify', url: staleUrl },
-    },
-  }
-
-  const refreshPosts: string[] = []
-  await page.route('**/api/v1/provider-allowances**', async (route) => {
-    const request = route.request()
-    const path = new URL(request.url()).pathname
-    if (request.method() === 'POST' && path.endsWith('/provider-missing-link/refresh')) {
-      refreshPosts.push(path)
-      missingLinkRecovered = true
-      await route.fulfill({ json: { data: missingLinkSnapshot() } })
-      return
+  let recovered = false
+  const recoveredSnapshot = { ...freshSnapshot, provider_id: providerId, provider_name: 'Appeal Account' }
+  await page.route('**/api/v1/provider-allowances', async (route) => {
+    const current = recovered ? recoveredSnapshot : snapshot(cachedUrl)
+    await route.fulfill({ json: { data: [{ ...current, snapshot: current, refreshing: false }] } })
+  })
+  let refreshes = 0
+  await page.route(`**/api/v1/provider-allowances/${providerId}/refresh`, async (route) => {
+    switch (++refreshes) {
+      case 1:
+        await route.fulfill({ json: { data: snapshot('file:///tmp/invalid-appeal-link') } })
+        break
+      case 2:
+        await route.fulfill({
+          status: 500,
+          json: { error: 'failed to refresh provider allowance', code: 'PROVIDER_ALLOWANCE_REFRESH_FAILED' },
+        })
+        break
+      case 3:
+        await route.fulfill({ json: { data: snapshot(freshUrl) } })
+        break
+      default:
+        recovered = true
+        await route.fulfill({ json: { data: recoveredSnapshot } })
     }
-    const snapshots = [appealSnapshot, missingLinkSnapshot(), staleVerifySnapshot]
-    const providerId = path.match(/provider-allowances\/([^/]+?)(?:\/refresh)?$/)?.[1]
-    if (providerId) {
-      await route.fulfill({ json: { data: snapshots.find((item) => item.provider_id === providerId) ?? null } })
-      return
-    }
-    await route.fulfill({
-      json: {
-        data: snapshots.map((snapshot) => ({
-          provider_id: snapshot.provider_id,
-          guard_supported: snapshot.guard_supported,
-          suspension: snapshot.suspension,
-          provider_name: snapshot.provider_name,
-          catalog_provider_id: snapshot.catalog_provider_id,
-          channel: snapshot.channel,
-          snapshot,
-          refreshing: false,
-        })),
-      },
-    })
   })
 
   await page.goto('/allowances')
+  const row = page.getByTestId(`allowance-provider-${providerId}`)
+  const alert = row.getByTestId(`allowance-verification-${providerId}`)
+  await expect(row.getByText('Stale', { exact: true })).toBeVisible()
+  await expect(row.getByText('Weekly window', { exact: true })).toBeVisible()
+  await expect(alert).toContainText('Showing the last successful result because this refresh failed.')
+  await expect(alert.getByText('Account appeal required')).toBeVisible()
+  await expect(alert.getByText('appeal@example.test')).toBeVisible()
+  await expect(alert.getByTestId('account-hold-action-link')).toHaveAccessibleName('Open appeal link')
 
-  // 申诉场景
-  const appealRow = page.getByTestId('allowance-provider-provider-appeal')
-  const appealAlert = appealRow.getByTestId('allowance-verification-provider-appeal')
-  await expect(appealRow.getByText('Appeal required', { exact: true })).toBeVisible()
-  await expect(appealAlert.getByText('Account appeal required')).toBeVisible()
-  await expect(appealAlert.getByText('appeal@example.test')).toBeVisible()
-  await expect(appealAlert.getByRole('button', { name: 'Open appeal link' })).toBeVisible()
-  await expect(appealAlert.getByRole('button', { name: 'Open verification link' })).toHaveCount(0)
-  await appealAlert.getByRole('button', { name: 'View link' }).click()
-  await expect(appealAlert.getByLabel('Appeal link', { exact: true })).toHaveValue(appealUrl)
+  const refresh = alert.getByTestId('account-hold-refresh')
+  const feedback = alert.getByTestId('account-hold-feedback')
+  const linkInput = alert.getByLabel('Appeal link', { exact: true })
+  await refresh.click()
+  await expect(feedback).toBeVisible()
+  await expect(linkInput).toHaveCount(0)
 
-  // 无链接场景：不显示空的打开/复制/查看按钮，重试提取后恢复直达链接
-  const missingRow = page.getByTestId('allowance-provider-provider-missing-link')
-  const missingAlert = missingRow.getByTestId('allowance-verification-provider-missing-link')
-  await expect(missingAlert.getByText('Account verification required')).toBeVisible()
-  await expect(missingAlert.getByText('nolink@example.test')).toBeVisible()
-  await expect(missingAlert.getByText(/did not return a direct link/)).toBeVisible()
-  await expect(missingAlert.getByRole('button', { name: 'Open verification link' })).toHaveCount(0)
-  await expect(missingAlert.getByRole('button', { name: 'Copy link' })).toHaveCount(0)
-  await expect(missingAlert.getByRole('button', { name: 'View link' })).toHaveCount(0)
-  await expect(missingAlert.getByRole('button', { name: 'Learn more' })).toHaveCount(0)
+  await refresh.click()
+  await expect(feedback).toContainText('Provider allowances could not be refreshed.')
+  await expect(linkInput).toHaveCount(0)
 
-  await missingAlert.getByRole('button', { name: 'Retry extraction' }).click()
-  await expect.poll(() => refreshPosts).toEqual(['/api/v1/provider-allowances/provider-missing-link/refresh'])
-  await expect(missingAlert.getByRole('button', { name: 'Open verification link' })).toBeVisible()
-  await expect(missingAlert.getByRole('button', { name: 'Copy link' })).toBeVisible()
+  await refresh.click()
+  await expect(linkInput).toHaveValue(freshUrl)
+  await expect(feedback).toHaveCount(0)
 
-  // stale 场景保留旧数据前缀与已有额度展示
-  const staleRow = page.getByTestId('allowance-provider-provider-stale-verify')
-  const staleAlert = staleRow.getByTestId('allowance-verification-provider-stale-verify')
-  await expect(staleRow.getByText('Stale', { exact: true })).toBeVisible()
-  await expect(staleRow.getByText('Weekly window', { exact: true })).toBeVisible()
-  await expect(staleAlert).toContainText('Showing the last successful result because this refresh failed.')
-  await expect(staleAlert.getByRole('button', { name: 'Open verification link' })).toBeVisible()
+  await refresh.click()
+  await expect(alert).toHaveCount(0)
+  await expect(row.getByText('Stale', { exact: true })).toHaveCount(0)
+  expect(context.pages()).toEqual([page])
 })
 
 test('verification alert stays readable without overflow on a 320px Chinese viewport and falls back on clipboard denial', async ({
@@ -1715,9 +1666,10 @@ test('verification alert stays readable without overflow on a 320px Chinese view
   )
   expect(overflowCollapsed).toBeLessThanOrEqual(0)
 
-  // 复制失败时提示错误并自动展开只读 URL 框供手动复制
-  await alert.getByRole('button', { name: '复制链接' }).click()
-  await expect(page.locator('[data-sonner-toast]').last()).toContainText('无法复制到剪贴板。')
+  // 复制失败时提示错误并展示本次取得的链接，供手动复制。
+  await alert.getByTestId('account-hold-more').click()
+  await page.getByText('复制链接', { exact: true }).click()
+  await expect(alert.getByTestId('account-hold-feedback')).toContainText('无法复制到剪贴板。')
   await expect(alert.getByLabel('验证链接', { exact: true })).toHaveValue(longUrl)
 
   const overflowExpanded = await page.evaluate(

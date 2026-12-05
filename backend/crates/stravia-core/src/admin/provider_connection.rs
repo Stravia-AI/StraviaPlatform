@@ -7,6 +7,7 @@ mod configuration;
 mod interface;
 
 pub use check::ProviderConnectionCheckInput;
+pub(super) use check::probe_saved_connection;
 use configuration::{
     NormalizedConfiguration, require_descriptor, resolved_permissions,
     validate_configuration_fields, validate_persisted_configuration_fields,

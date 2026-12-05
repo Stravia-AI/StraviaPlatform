@@ -7,7 +7,7 @@ import {
   accountHoldDescription,
   accountHoldReasonLabel,
   accountHoldStatusTone,
-  resolveEffectiveAccountHoldLinks,
+  verificationLinks,
   safeExternalHttpUrl,
   syncAccountHoldResolution,
 } from '../src/lib/provider-account-hold'
@@ -96,32 +96,11 @@ describe('safeExternalHttpUrl', () => {
   })
 })
 
-describe('resolveEffectiveAccountHoldLinks', () => {
-  test('prefers hold URLs, falls back to allowance verification URLs, filters unsafe URLs, and deduplicates', () => {
-    const hold = makeHold({
-      action_url: 'javascript:alert(1)',
-      learn_more_url: 'https://support.example.test/hold-help',
-    })
-    expect(
-      resolveEffectiveAccountHoldLinks(hold, {
-        kind: 'verify',
-        url: 'https://accounts.example.test/verify?token=abc',
-        learn_more_url: 'https://support.example.test/fallback-help',
-      }),
-    ).toEqual({
-      actionUrl: 'https://accounts.example.test/verify?token=abc',
-      learnMoreUrl: 'https://support.example.test/hold-help',
-    })
-
-    // Deduplicates learnMoreUrl when identical to actionUrl.
-    expect(
-      resolveEffectiveAccountHoldLinks(
-        makeHold({
-          action_url: 'https://accounts.example.test/appeal',
-          learn_more_url: 'https://accounts.example.test/appeal',
-        }),
-      ),
-    ).toEqual({ actionUrl: 'https://accounts.example.test/appeal', learnMoreUrl: undefined })
+describe('verificationLinks', () => {
+  test('validates each probe URL independently without substituting one for the other', () => {
+    const url = 'https://accounts.example.test/appeal'
+    expect(verificationLinks('javascript:alert(1)', url)).toEqual({ actionUrl: undefined, learnMoreUrl: url })
+    expect(verificationLinks(url, undefined)).toEqual({ actionUrl: url, learnMoreUrl: undefined })
   })
 })
 
@@ -139,7 +118,7 @@ describe('account hold labels and tones', () => {
       expect(accountHoldActionLabel('verification_required')).toBe('Open verification')
       expect(accountHoldActionLabel('appeal_required')).toBe('Open appeal')
       expect(accountHoldActionLabel('account_suspended')).toBe('Open link')
-      expect(accountHoldDescription('verification_required', false)).toContain('Verify & Resume')
+      expect(accountHoldDescription('verification_required')).toContain('Refresh')
 
       await setLocale('zh-CN', { reload: false })
       expect(accountHoldReasonLabel('verification_required')).toBe('需要账号验证')
@@ -148,7 +127,7 @@ describe('account hold labels and tones', () => {
       expect(accountHoldActionLabel('verification_required')).toBe('打开验证页面')
       expect(accountHoldActionLabel('appeal_required')).toBe('打开申诉页面')
       expect(accountHoldActionLabel('account_suspended')).toBe('打开链接')
-      expect(accountHoldDescription('appeal_required', false)).toContain('验证并恢复')
+      expect(accountHoldDescription('appeal_required')).toContain('刷新')
     } finally {
       await setLocale('en-US', { reload: false })
     }

@@ -38,6 +38,14 @@ const NO_RESET_SENTINEL_MILLIS: i64 = 253_402_214_400_000;
 type SharedFetch =
     Shared<BoxFuture<'static, Result<Option<ProviderAllowanceSnapshot>, Arc<anyhow::Error>>>>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AllowanceFetchPurpose {
+    Sample,
+    Refresh,
+    GuardSave,
+    AccountVerification,
+}
+
 struct InflightAllowanceFetch {
     fetch: SharedFetch,
     identity: Arc<()>,
@@ -584,7 +592,14 @@ impl AdminService {
         let mut snapshot = previous.as_ref().map(|entry| entry.snapshot.clone());
         let refreshing = provider.is_enabled && !provider.credential_invalid();
         if refreshing {
-            let fetch = register_allowance_fetch(self, &provider, identity, previous, true).await;
+            let fetch = register_allowance_fetch(
+                self,
+                &provider,
+                identity,
+                previous,
+                AllowanceFetchPurpose::GuardSave,
+            )
+            .await;
             spawn_registered_allowance_fetch(self, &provider.id, fetch);
         } else if provider.credential_invalid() {
             snapshot = Some(invalid_credential_snapshot(self, &provider, &identity).await);
@@ -596,12 +611,12 @@ impl AdminService {
         Ok(Some(super::ProviderAllowanceGuardUpdate { keys, target }))
     }
     pub async fn list_provider_allowances(&self) -> anyhow::Result<Vec<ProviderAllowanceSnapshot>> {
-        list_provider_allowances(self, false).await
+        list_provider_allowances(self).await
     }
 
     /// 供后台定时采样器使用：对尚未缓存或上次成功采样超过 5 分钟的有效 Provider 并发拉取额度。
     pub async fn sample_provider_allowances_due(&self) -> anyhow::Result<()> {
-        let _ = list_provider_allowances(self, false).await?;
+        let _ = list_provider_allowances(self).await?;
         Ok(())
     }
 
@@ -763,7 +778,14 @@ impl AdminService {
         &self,
         provider_id: &str,
     ) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
-        provider_allowance(self, provider_id, true).await
+        fetch_provider_allowance(self, provider_id, AllowanceFetchPurpose::Refresh).await
+    }
+
+    pub(in crate::admin) async fn probe_provider_allowance(
+        &self,
+        provider_id: &str,
+    ) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
+        fetch_provider_allowance(self, provider_id, AllowanceFetchPurpose::AccountVerification).await
     }
 
     /// 在开启 `allowance_background_refresh` 时，为单个支持额度的已启用 Provider 异步触发一次后台采样。
@@ -801,7 +823,14 @@ impl AdminService {
             return;
         }
         let previous = state.cached(&identity).await;
-        let fetch = register_allowance_fetch(self, &provider, identity, previous, false).await;
+        let fetch = register_allowance_fetch(
+            self,
+            &provider,
+            identity,
+            previous,
+            AllowanceFetchPurpose::Sample,
+        )
+        .await;
         spawn_registered_allowance_fetch(self, &provider.id, fetch);
     }
 
@@ -820,20 +849,6 @@ impl AdminService {
             }
         }
     }
-}
-
-async fn provider_allowance(
-    admin: &AdminService,
-    provider_id: &str,
-    force: bool,
-) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
-    let Some(provider) = admin.gw.storage.providers().get(provider_id).await? else {
-        return Ok(None);
-    };
-    if !eligible_allowance_provider(admin, &provider) {
-        return Ok(None);
-    }
-    fetch_provider_allowance(admin, provider, force).await
 }
 
 async fn eligible_allowance_providers(admin: &AdminService) -> anyhow::Result<Vec<Provider>> {
@@ -900,27 +915,27 @@ async fn allowance_target(
 
 async fn list_provider_allowances(
     admin: &AdminService,
-    force: bool,
 ) -> anyhow::Result<Vec<ProviderAllowanceSnapshot>> {
     let providers = eligible_allowance_providers(admin).await?;
     let mut results = stream::iter(providers.into_iter().map(|provider| {
         let admin = admin.clone();
         async move {
-            let provider_for_error = provider.clone();
-            match fetch_provider_allowance(&admin, provider, force).await {
+            match fetch_provider_allowance(&admin, &provider.id, AllowanceFetchPurpose::Sample)
+                .await
+            {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     tracing::error!(
-                        provider_id = %provider_for_error.id,
+                        provider_id = %provider.id,
                         error = %error,
                         "failed to revalidate provider allowance state"
                     );
                     let mut snapshot = error_snapshot(
-                        &provider_for_error,
+                        &provider,
                         safe_error(error_category(&error)),
                     );
                     if let Err(error) = super::suspension::decorate(&admin, &mut snapshot).await {
-                        tracing::warn!(provider_id = %provider_for_error.id, error = ?error, "provider allowance suspension decoration failed");
+                        tracing::warn!(provider_id = %provider.id, error = ?error, "provider allowance suspension decoration failed");
                     }
                     Some(snapshot)
                 }
@@ -943,12 +958,11 @@ async fn list_provider_allowances(
 
 async fn fetch_provider_allowance(
     admin: &AdminService,
-    provider: Provider,
-    force: bool,
+    provider_id: &str,
+    purpose: AllowanceFetchPurpose,
 ) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
-    // Background tasks may hold a provider captured before its credential was
-    // rejected. Always consult persisted health before cache or inflight reuse.
-    let Some(provider) = admin.gw.storage.providers().get(&provider.id).await? else {
+    // Always consult persisted health before cache or in-flight reuse.
+    let Some(provider) = admin.gw.storage.providers().get(provider_id).await? else {
         return Ok(None);
     };
     if !eligible_allowance_provider(admin, &provider) {
@@ -977,6 +991,22 @@ async fn fetch_provider_allowance(
                 )
             });
         super::suspension::decorate(admin, &mut snapshot).await?;
+        if purpose != AllowanceFetchPurpose::Sample {
+            // A disabled Provider did not perform an upstream read. Keep cached
+            // allowance data but do not offer cached verification links as fresh.
+            if let Some(verification) = snapshot
+                .error
+                .as_mut()
+                .and_then(|error| error.verification.as_mut())
+            {
+                verification.url = None;
+                verification.learn_more_url = None;
+            }
+            if let Some(hold) = &mut snapshot.account_hold {
+                hold.action_url = None;
+                hold.learn_more_url = None;
+            }
+        }
         return Ok(Some(snapshot));
     }
     if provider.credential_invalid() {
@@ -984,25 +1014,31 @@ async fn fetch_provider_allowance(
             invalid_credential_snapshot(admin, &provider, &identity).await,
         ));
     }
-    if !force && let Some(hold) = admin.get_provider_account_hold(&provider.id).await? {
+    if purpose == AllowanceFetchPurpose::Sample
+        && let Some(hold) = admin.get_provider_account_hold(&provider.id).await?
+    {
         return Ok(Some(
             account_held_snapshot(admin, &provider, &identity, hold).await,
         ));
     }
     let state = &admin.gw.provider_allowance_state;
-    let inflight_key = format!("{}:{identity}", provider.id);
-    let pending = state
-        .inner
-        .inflight
-        .lock()
-        .await
-        .get(&inflight_key)
-        .map(|entry| entry.fetch.clone());
+    let pending = if purpose == AllowanceFetchPurpose::Sample {
+        let inflight_key = format!("{}:{identity}", provider.id);
+        state
+            .inner
+            .inflight
+            .lock()
+            .await
+            .get(&inflight_key)
+            .map(|entry| entry.fetch.clone())
+    } else {
+        None
+    };
     let shared_fetch = if let Some(fetch) = pending {
         fetch
     } else {
         let previous = state.cached(&identity).await;
-        if !force
+        if purpose == AllowanceFetchPurpose::Sample
             && let Some(entry) = previous.as_ref()
             && state.is_recently_sampled(entry)
         {
@@ -1010,7 +1046,19 @@ async fn fetch_provider_allowance(
             super::suspension::decorate(admin, &mut snapshot).await?;
             return Ok(Some(snapshot));
         }
-        register_allowance_fetch(admin, &provider, identity, previous, false).await
+        // The allowance page uses explicit refresh to request a replacement
+        // verification link as well as for ordinary quota reads.
+        let purpose = if purpose == AllowanceFetchPurpose::Refresh
+            && previous
+                .as_ref()
+                .and_then(|entry| entry.snapshot.error.as_ref())
+                .is_some_and(|error| error.verification.is_some())
+        {
+            AllowanceFetchPurpose::AccountVerification
+        } else {
+            purpose
+        };
+        register_allowance_fetch(admin, &provider, identity, previous, purpose).await
     };
 
     let result = shared_fetch
@@ -1039,7 +1087,7 @@ async fn register_allowance_fetch(
     provider: &Provider,
     identity: String,
     previous: Option<Arc<CacheEntry>>,
-    needs_guard_evidence: bool,
+    purpose: AllowanceFetchPurpose,
 ) -> SharedFetch {
     let inflight_key = format!("{}:{identity}", provider.id);
     {
@@ -1050,14 +1098,16 @@ async fn register_allowance_fetch(
             .inflight
             .lock()
             .await;
-        if let Some(entry) = inflight.get(&inflight_key)
-            && (!needs_guard_evidence || entry.accepts_guard_changes)
-        {
+        if let Some(entry) = inflight.get(&inflight_key).filter(|entry| match purpose {
+            AllowanceFetchPurpose::GuardSave => entry.accepts_guard_changes,
+            // An in-flight read may already have obtained its verification link.
+            AllowanceFetchPurpose::AccountVerification => false,
+            AllowanceFetchPurpose::Sample | AllowanceFetchPurpose::Refresh => true,
+        }) {
             entry.fetch.clone()
         } else {
-            // The older read already observed guard keys. Queue a new forced
-            // read behind its publication so its cache tail cannot overwrite
-            // the evidence produced for this save; the caller never waits here.
+            // Serialize a new read behind older publication so the old cache
+            // tail cannot overwrite the evidence from this request.
             let publication_barrier = inflight.get(&inflight_key).map(|entry| entry.fetch.clone());
             let fetch_identity = Arc::new(());
             let identity_for_cleanup = fetch_identity.clone();
@@ -1067,8 +1117,12 @@ async fn register_allowance_fetch(
             let provider_id = provider.id.clone();
             let inflight_key_for_future = inflight_key.clone();
             let fetch = async move {
+                let mut previous = previous;
                 if let Some(barrier) = publication_barrier {
                     let _ = barrier.await;
+                    if purpose == AllowanceFetchPurpose::AccountVerification {
+                        previous = state.cached(&identity_for_future).await;
+                    }
                 }
                 let operation_lock = state.operation_lock(&provider_id).await;
                 let _operation_guard = operation_lock.lock().await;

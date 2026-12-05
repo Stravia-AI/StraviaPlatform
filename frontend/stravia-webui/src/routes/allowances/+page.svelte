@@ -3,17 +3,12 @@ import * as m from '#lib/paraglide/messages.js'
 import { snapshot } from '$app/navigation'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import { onMount } from 'svelte'
-import type { FocusEventHandler } from 'svelte/elements'
 import { useQueryClient } from '@tanstack/svelte-query'
 import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import CircleHelpIcon from '@lucide/svelte/icons/circle-help'
-import CopyIcon from '@lucide/svelte/icons/copy'
-import ExternalLinkIcon from '@lucide/svelte/icons/external-link'
-import LinkIcon from '@lucide/svelte/icons/link'
 import ShieldCheckIcon from '@lucide/svelte/icons/shield-check'
 import GaugeIcon from '@lucide/svelte/icons/gauge'
-import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Progress } from '#lib/components/ui/progress/index.js'
 import * as Collapsible from '#lib/components/ui/collapsible/index.js'
@@ -28,11 +23,9 @@ import { toast } from 'svelte-sonner'
 
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import { copyText } from '#lib/clipboard.js'
 import { formatDate, formatLogTime, formatMonthDay, formatTime } from '#lib/format.js'
 import { localeState } from '#lib/localization.svelte.js'
-import { openExternalUrl } from '#lib/open-external.js'
-import { safeExternalHttpUrl } from '#lib/provider-account-hold.js'
+import { verificationLinks } from '#lib/provider-account-hold.js'
 import { formatAllowanceAmount, formatAllowancePercent } from '#lib/provider-allowance-format.js'
 import { ProviderAllowanceRead } from '#lib/provider-allowance-read.svelte.js'
 import type { ProviderAllowanceReadEntry } from '#lib/provider-allowance-read.js'
@@ -50,7 +43,6 @@ import type {
   AllowanceCondition,
   ModelAllowance,
   ProviderAccountHold,
-  ProviderAllowanceError,
   ProviderAllowanceErrorCategory,
   ProviderAllowanceSnapshot,
   ProviderAllowanceStatus,
@@ -61,7 +53,6 @@ import StatusIndicator from '#lib/components/status-indicator.svelte'
 import { Badge, type BadgeVariant } from '#lib/components/ui/badge/index.js'
 import { Button, buttonVariants } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
-import { Input } from '#lib/components/ui/input/index.js'
 import * as InputGroup from '#lib/components/ui/input-group/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
@@ -132,7 +123,6 @@ let conditionFilter = $state<'all' | AllowanceCondition>(storedFilters?.conditio
 let freshnessFilter = $state<'all' | ProviderAllowanceStatus>(storedFilters?.freshnessFilter ?? 'all')
 let valueMode = $state<AllowanceValueMode>('remaining')
 const expandedProviderIds = new SvelteSet<string>()
-const expandedVerificationLinkIds = new SvelteSet<string>()
 let timelineExpanded = $state(false)
 let exhaustedOpen = $state(false)
 let willExhaustOpen = $state(false)
@@ -183,32 +173,6 @@ function changeValueMode(next: string): void {
 function setProviderExpanded(providerId: string, open: boolean): void {
   if (open) expandedProviderIds.add(providerId)
   else expandedProviderIds.delete(providerId)
-}
-
-const selectVerificationLink: FocusEventHandler<HTMLInputElement> = ({ currentTarget }) => currentTarget.select()
-
-function toggleVerificationLink(providerId: string): void {
-  if (expandedVerificationLinkIds.has(providerId)) expandedVerificationLinkIds.delete(providerId)
-  else expandedVerificationLinkIds.add(providerId)
-}
-
-async function openVerificationUrl(providerId: string, url: string, revealOnFailure = false): Promise<void> {
-  try {
-    await openExternalUrl(url)
-  } catch {
-    if (revealOnFailure) expandedVerificationLinkIds.add(providerId)
-    toast.error(m.allowances_verification_open_failed())
-  }
-}
-
-async function copyVerificationUrl(providerId: string, url: string, trigger: HTMLElement): Promise<void> {
-  try {
-    await copyText(url, trigger)
-    toast.success(m.common_copied_clipboard())
-  } catch {
-    expandedVerificationLinkIds.add(providerId)
-    toast.error(m.common_not_copy_clipboard())
-  }
 }
 
 const collator = $derived(new Intl.Collator(localeState.current, { sensitivity: 'base', numeric: true }))
@@ -373,6 +337,22 @@ async function refreshProvider(provider: VisibleProvider): Promise<void> {
   else if (outcome.status === 'refreshed') {
     toast.success(m.allowances_refreshed_provider({ provider: provider.target.provider_name }))
   }
+}
+
+async function requestVerificationLinks(provider: VisibleProvider) {
+  const outcome = await reading.refreshProvider(provider.target.provider_id)
+  if (outcome.status === 'failed') throw outcome.error
+  if (outcome.status === 'ignored') return null
+
+  const { snapshot } = outcome
+  if (snapshot.error?.category === 'verification_required') {
+    const verification = snapshot.error.verification
+    return verificationLinks(verification?.url, verification?.learn_more_url)
+  }
+  if (snapshot.status === 'fresh' && !snapshot.error && !snapshot.account_hold) {
+    toast.success(m.allowances_refreshed_provider({ provider: provider.target.provider_name }))
+  }
+  return null
 }
 
 function resetGrantReason(grant: {
@@ -756,137 +736,13 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
   {/if}
 {/snippet}
 
-{#snippet verificationAlert(
-  provider: VisibleProvider,
-  snapshot: ProviderAllowanceSnapshot,
-  error: ProviderAllowanceError,
-)}
-  {@const providerId = provider.target.provider_id}
-  {@const verification = error.verification}
-  {@const isAppeal = verification?.kind === 'appeal'}
-  {@const verificationUrl = safeExternalHttpUrl(verification?.url)}
-  {@const learnMoreUrl = safeExternalHttpUrl(verification?.learn_more_url)}
-  {@const linkVisible = Boolean(verificationUrl) && expandedVerificationLinkIds.has(providerId)}
-  {@const linkInputId = `allowance-verification-link-${encodeURIComponent(providerId)}`}
-  <Alert.Root
-    variant="warning"
-    role="status"
-    class="gap-y-1.5 px-3 py-2.5 has-[>svg]:grid-cols-[auto_minmax(0,1fr)]"
-    data-testid={`allowance-verification-${providerId}`}>
-    <TriangleAlertIcon aria-hidden="true" />
-    <Alert.Title class="min-w-0">
-      {isAppeal ? m.allowances_verification_appeal_title() : m.allowances_verification_title()}
-    </Alert.Title>
-    <Alert.Description class="grid min-w-0 gap-2 text-pretty [&_p:not(:last-child)]:mb-0">
-      {#if snapshot.account_label}
-        <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted-foreground">
-          <span>{m.allowances_verification_account()}</span>
-          <code class="font-technical rounded-sm bg-muted/60 px-1.5 py-0.5 text-foreground break-all">
-            {snapshot.account_label}
-          </code>
-        </div>
-      {/if}
-      <p class="min-w-0">
-        {snapshot.status === 'stale' ? `${m.allowances_stale_message()} ` : ''}{verificationUrl
-          ? isAppeal
-            ? m.allowances_verification_appeal_description()
-            : m.allowances_verification_description()
-          : isAppeal
-            ? m.allowances_verification_appeal_missing_link()
-            : m.allowances_verification_missing_link()}
-      </p>
-      <div class="relative z-10 flex min-w-0 flex-wrap items-center gap-2">
-        {#if verificationUrl}
-          <Button type="button" size="sm" onclick={() => void openVerificationUrl(providerId, verificationUrl, true)}>
-            <ExternalLinkIcon data-icon="inline-start" />
-            {isAppeal ? m.allowances_verification_open_appeal_link() : m.allowances_verification_open_link()}
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onclick={(event: MouseEvent) =>
-              void copyVerificationUrl(
-                providerId,
-                verificationUrl,
-                event.currentTarget instanceof HTMLElement ? event.currentTarget : document.body,
-              )}>
-            <CopyIcon data-icon="inline-start" />
-            {m.allowances_verification_copy_link()}
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            aria-expanded={linkVisible}
-            aria-controls={linkVisible ? linkInputId : undefined}
-            onclick={() => toggleVerificationLink(providerId)}>
-            <LinkIcon data-icon="inline-start" />
-            {linkVisible ? m.allowances_verification_hide_link() : m.allowances_verification_view_link()}
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={!provider.canRefresh}
-            aria-busy={provider.refreshing}
-            onclick={() => void refreshProvider(provider)}>
-            {#if provider.refreshing}
-              <Spinner data-icon="inline-start" aria-hidden="true" />
-            {:else}
-              <RefreshCwIcon data-icon="inline-start" />
-            {/if}
-            {m.allowances_verification_refresh_link()}
-          </Button>
-        {:else}
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={!provider.canRefresh}
-            aria-busy={provider.refreshing}
-            onclick={() => void refreshProvider(provider)}>
-            {#if provider.refreshing}
-              <Spinner data-icon="inline-start" aria-hidden="true" />
-            {:else}
-              <RefreshCwIcon data-icon="inline-start" />
-            {/if}
-            {m.allowances_verification_retry_extract()}
-          </Button>
-        {/if}
-        {#if learnMoreUrl}
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            class="text-muted-foreground hover:text-foreground"
-            onclick={() => void openVerificationUrl(providerId, learnMoreUrl)}>
-            {m.allowances_verification_learn_more()}
-            <ExternalLinkIcon data-icon="inline-end" />
-          </Button>
-        {/if}
-      </div>
-      {#if linkVisible && verificationUrl}
-        <div class="relative z-10 grid min-w-0 gap-1 pt-0.5">
-          <label for={linkInputId} class="text-xs font-medium text-muted-foreground">
-            {isAppeal ? m.allowances_verification_appeal_link_label() : m.allowances_verification_link_label()}
-          </label>
-          <Input
-            id={linkInputId}
-            class="font-technical text-xs text-foreground md:text-xs"
-            readonly
-            spellcheck={false}
-            value={verificationUrl}
-            onfocus={selectVerificationLink} />
-        </div>
-      {/if}
-    </Alert.Description>
-  </Alert.Root>
-{/snippet}
-
 {#snippet providerAlerts(provider: VisibleProvider)}
   {@const snapshot = provider.snapshot}
   {@const accountHold = snapshot?.account_hold ?? provider.target.account_hold ?? null}
+  {@const legacyVerification =
+    !accountHold && !provider.credentialInvalid && snapshot?.error?.category === 'verification_required'
+      ? { kind: snapshot.error.verification?.kind ?? 'verify' }
+      : undefined}
   {#if provider.credentialInvalid}
     <Alert.Root
       variant={snapshot?.status === 'stale' ? 'warning' : 'destructive'}
@@ -905,19 +761,17 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
       </Alert.Description>
     </Alert.Root>
   {/if}
-  {#if accountHold}
+  {#if accountHold || legacyVerification}
     <ProviderAccountHoldPanel
       providerId={provider.target.provider_id}
       providerName={provider.target.provider_name}
-      hold={accountHold}
+      hold={accountHold ?? undefined}
+      {legacyVerification}
+      requestAllowanceLinks={legacyVerification ? () => requestVerificationLinks(provider) : undefined}
+      disabled={Boolean(legacyVerification) && !provider.canRefresh}
       fallbackAccountLabel={snapshot?.account_label}
-      fallbackVerification={snapshot?.error?.category === 'verification_required'
-        ? snapshot.error.verification
-        : undefined}
       descriptionPrefix={snapshot?.status === 'stale' ? m.allowances_stale_message() : undefined}
-      testId={`allowance-account-hold-${provider.target.provider_id}`} />
-  {:else if !provider.credentialInvalid && snapshot?.error?.category === 'verification_required'}
-    {@render verificationAlert(provider, snapshot, snapshot.error)}
+      testId={`allowance-${accountHold ? 'account-hold' : 'verification'}-${provider.target.provider_id}`} />
   {:else if !provider.credentialInvalid && snapshot?.error}
     <Alert.Root variant={snapshot.status === 'stale' ? 'warning' : 'destructive'} role="status">
       <Alert.Description>

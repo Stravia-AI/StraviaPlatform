@@ -357,6 +357,48 @@ describe('provider allowance reset', () => {
 })
 
 describe('provider allowance reads', () => {
+  test('does not fetch individual held or verification-required accounts on load', async () => {
+    const heldAt = '2026-12-01T10:05:00Z'
+    const held = {
+      ...target('held'),
+      account_hold: { reason: 'verification_required' as const, held_at: heldAt, updated_at: heldAt },
+    }
+    const legacy: ProviderAllowanceSnapshot = {
+      ...allowance('legacy'),
+      status: 'error',
+      error: {
+        category: 'verification_required',
+        message: 'Account verification required',
+        verification: { kind: 'verify', url: 'https://accounts.example.test/verify?token=cached' },
+      },
+    }
+    const freshUrl = 'https://accounts.example.test/verify?token=fresh'
+    const fresh: ProviderAllowanceSnapshot = {
+      ...legacy,
+      error: {
+        category: 'verification_required',
+        message: 'Account verification required',
+        verification: { kind: 'verify', url: freshUrl },
+      },
+    }
+    const h = harness(['healthy', 'held', 'legacy'], {
+      list: () => Promise.resolve([target('healthy'), held, { ...target('legacy'), snapshot: legacy }]),
+      refresh: () => Promise.resolve(fresh),
+    })
+    try {
+      h.controller.start()
+      await h.waitFor((state) => state.entries.some((entry) => entry.target.provider_id === 'healthy' && entry.snapshot))
+      expect(h.calls.reads).toEqual(['healthy'])
+      expect(h.calls.refreshes).toEqual([])
+
+      const outcome = await h.controller.refreshProvider('legacy')
+      expect(outcome.status === 'refreshed' && outcome.snapshot.error?.verification?.url).toBe(freshUrl)
+      expect(h.calls.reads).toEqual(['healthy'])
+    } finally {
+      await h.cleanup()
+    }
+  })
+
   test('invalid credentials pause only that provider and newer credential evidence resumes reads', async () => {
     const h = harness(['invalid', 'healthy'], {
       providers: () =>
@@ -405,7 +447,7 @@ describe('provider allowance reads', () => {
       await h.controller.retryProvider('a')
       expect(await h.controller.refreshProvider('a')).toEqual({ status: 'ignored' })
       expect(h.calls.reads).toEqual(['a', 'b'])
-      expect(await h.controller.refreshProvider('b')).toEqual({ status: 'refreshed' })
+      expect((await h.controller.refreshProvider('b')).status).toBe('refreshed')
       h.client.setQueryData(
         ['providers'],
         [
@@ -438,7 +480,7 @@ describe('provider allowance reads', () => {
       const saving = h.controller.setGuard('a', 'quota', false)
       await h.guardInvoked.promise
       expect(await h.controller.refreshProvider('a')).toEqual({ status: 'ignored' })
-      expect(await h.controller.refreshProvider('b')).toEqual({ status: 'refreshed' })
+      expect((await h.controller.refreshProvider('b')).status).toBe('refreshed')
       save.resolve({ keys: ['missing'], target: { ...target('a'), snapshot: saved, refreshing: true } })
       await saving
       const refreshing = h.controller.refreshProvider('a')
@@ -446,7 +488,7 @@ describe('provider allowance reads', () => {
       await h.controller.setGuard('a', 'quota', false)
       expect(h.calls.guards).toHaveLength(1)
       refresh.resolve(allowance('a', 'refreshed'))
-      expect(await refreshing).toEqual({ status: 'refreshed' })
+      expect((await refreshing).status).toBe('refreshed')
       expect(h.entry('b').snapshot?.plan_label).toBe('other refreshed')
     } finally {
       await h.cleanup()
@@ -504,7 +546,7 @@ describe('provider allowance reads', () => {
       expect(h.entry('a').snapshot?.plan_label).toBe('saved guards')
       expect(h.entry('a').snapshot?.allowances[0].guarded).toBe(false)
       expect(h.entry('a').credentialInvalid).toBe(false)
-      expect(await h.controller.refreshProvider('a')).toEqual({ status: 'refreshed' })
+      expect((await h.controller.refreshProvider('a')).status).toBe('refreshed')
       expect(h.calls.refreshes).toEqual(['a'])
     } finally {
       await h.cleanup()
@@ -807,7 +849,7 @@ describe('provider allowance reads', () => {
       await h.waitFor((snapshot) => snapshot.entries.length === 1 && !snapshot.loading)
       expect(h.entry('a').snapshot?.plan_label).toBe('initial')
 
-      expect(await h.controller.refreshProvider('a')).toEqual({ status: 'refreshed' })
+      expect((await h.controller.refreshProvider('a')).status).toBe('refreshed')
       // 即使 list 元数据刷新仍返回旧时间戳快照，也不应回退刚发布的手动刷新结果。
       expect(h.entry('a').snapshot?.plan_label).toBe('refreshed')
 
@@ -852,7 +894,7 @@ describe('provider allowance reads', () => {
       expect(h.entry('a').canRefresh).toBe(true)
       expect(h.entry('a').snapshot?.error?.verification?.url).toBe('https://accounts.example.test/verify?plt=initial')
 
-      expect(await h.controller.refreshProvider('a')).toEqual({ status: 'refreshed' })
+      expect((await h.controller.refreshProvider('a')).status).toBe('refreshed')
       expect(h.entry('a').snapshot?.error?.verification?.url).toBe('https://accounts.example.test/verify?plt=manual')
 
       // 两个快照都没有 fetched_at 时，被动列表刷新拿到更新时间戳的 targetSnapshot 后应同步最新验证链接。
@@ -896,7 +938,7 @@ describe('provider allowance reads', () => {
       h.controller.start()
       await h.waitFor((snapshot) => snapshot.entries.length === 1 && !snapshot.loading)
       // Populate observer snapshot cache via manual refresh so observerSnapshot has the same fetched_at.
-      expect(await h.controller.refreshProvider('a')).toEqual({ status: 'refreshed' })
+      expect((await h.controller.refreshProvider('a')).status).toBe('refreshed')
       expect(h.entry('a').target.account_hold).toEqual(hold)
       expect(h.entry('a').snapshot?.account_hold).toEqual(hold)
 

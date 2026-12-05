@@ -6,7 +6,8 @@ use serde_json::Value;
 use stravia_runtime_contract::protocol::ir::AiErrorKind;
 use stravia_vendor_runtime::RuntimeError;
 use stravia_vendor_sdk::{
-    Capability, ChannelDescriptor, ConnectionCheckRequest, ConnectionCheckVerification, ErrorKind,
+    AccountHoldSignal, Capability, ChannelDescriptor, ConnectionCheckRequest,
+    ConnectionCheckVerification, ErrorKind,
     LocalizedText, Operation, OperationOutput, ProviderDescriptor, ProviderSnapshot,
     ValidationIssue,
 };
@@ -59,16 +60,43 @@ struct FailureOutcome {
     persist: bool,
 }
 
+struct SavedConnectionCheck {
+    result: ProviderConnectionCheckResult,
+    account_hold: Option<AccountHoldSignal>,
+}
+
+impl From<ProviderConnectionCheckResult> for SavedConnectionCheck {
+    fn from(result: ProviderConnectionCheckResult) -> Self {
+        Self {
+            result,
+            account_hold: None,
+        }
+    }
+}
+
+fn check_context(started: Instant) -> VendorCallContext {
+    VendorCallContext::new(
+        stravia_runtime_contract::CancellationToken::new(),
+        stravia_runtime_contract::Deadline::fixed(started + CHECK_DEADLINE),
+    )
+}
+
+pub(in crate::admin) async fn probe_saved_connection(
+    admin: &AdminService,
+    provider_id: &str,
+) -> anyhow::Result<(ProviderConnectionCheckResult, Option<AccountHoldSignal>)> {
+    let started = Instant::now();
+    let check = check_saved(admin, provider_id, started, check_context(started)).await?;
+    Ok((check.result, check.account_hold))
+}
+
 pub(super) async fn check_provider_connection(
     admin: &AdminService,
     provider_id: &str,
     input: ProviderConnectionCheckInput,
 ) -> anyhow::Result<ProviderConnectionCheckResult> {
     let started = Instant::now();
-    let context = VendorCallContext::new(
-        stravia_runtime_contract::CancellationToken::new(),
-        stravia_runtime_contract::Deadline::fixed(started + CHECK_DEADLINE),
-    );
+    let context = check_context(started);
     match input.configuration {
         Some(configuration) => {
             check_draft(
@@ -82,7 +110,7 @@ pub(super) async fn check_provider_connection(
             )
             .await
         }
-        None => check_saved(admin, provider_id, started, context).await,
+        None => Ok(check_saved(admin, provider_id, started, context).await?.result),
     }
 }
 
@@ -91,18 +119,18 @@ async fn check_saved(
     provider_id: &str,
     started: Instant,
     context: VendorCallContext,
-) -> anyhow::Result<ProviderConnectionCheckResult> {
+) -> anyhow::Result<SavedConnectionCheck> {
     let Some(provider) = admin.gw.storage.providers().get(provider_id).await? else {
-        return Ok(configuration_failure("plugin_unavailable"));
+        return Ok(configuration_failure("plugin_unavailable").into());
     };
     let Some(vendor_id) = non_empty(provider.vendor.as_deref()) else {
-        return Ok(configuration_failure("plugin_unavailable"));
+        return Ok(configuration_failure("plugin_unavailable").into());
     };
     let Some(channel_id) = non_empty(provider.channel.as_deref()) else {
-        return Ok(configuration_failure("plugin_unavailable"));
+        return Ok(configuration_failure("plugin_unavailable").into());
     };
     let Ok(descriptor) = require_descriptor(&admin.gw.vendor_plugins, vendor_id) else {
-        return Ok(configuration_failure("plugin_unavailable"));
+        return Ok(configuration_failure("plugin_unavailable").into());
     };
     let Some(channel) = descriptor
         .channels
@@ -110,18 +138,18 @@ async fn check_saved(
         .find(|channel| channel.id == channel_id)
         .cloned()
     else {
-        return Ok(configuration_failure("plugin_unavailable"));
+        return Ok(configuration_failure("plugin_unavailable").into());
     };
     let options = match parse_object(&provider.vendor_options) {
         Ok(options) => options,
-        Err(_) => return Ok(configuration_failure("invalid_configuration")),
+        Err(_) => return Ok(configuration_failure("invalid_configuration").into()),
     };
     let credentials = match admin
         .provider_configuration_credentials(&provider, &descriptor)
         .await
     {
         Ok(credentials) => declared_secret_credentials(&descriptor, credentials),
-        Err(_) => return Ok(configuration_failure("invalid_configuration")),
+        Err(_) => return Ok(configuration_failure("invalid_configuration").into()),
     };
     let allow_missing_secrets = channel.auth.is_some() || provider.auth_mode.trim() == "oauth";
     let protocol = match resolve_protocol(
@@ -132,7 +160,7 @@ async fn check_saved(
             .unwrap_or_default(),
     ) {
         Ok(protocol) => protocol,
-        Err(result) => return Ok(result),
+        Err(result) => return Ok(result.into()),
     };
     let validated = match validate_fields(
         &descriptor,
@@ -143,14 +171,14 @@ async fn check_saved(
         allow_missing_secrets,
     ) {
         Ok(validated) => validated,
-        Err(result) => return Ok(result),
+        Err(result) => return Ok(result.into()),
     };
     let validated = match finalize_configuration(validated, &provider.base_url) {
         Ok(validated) => validated,
-        Err(result) => return Ok(result),
+        Err(result) => return Ok(result.into()),
     };
     if let Err(result) = validate_guest_configuration(admin, &validated, &context).await {
-        return Ok(result);
+        return Ok(result.into());
     }
 
     let prepared = match admin
@@ -159,7 +187,7 @@ async fn check_saved(
         .await
     {
         Ok(prepared) => prepared,
-        Err(error) => return Ok(classify_error(&error).result),
+        Err(error) => return Ok(classify_error(&error).result.into()),
     };
     if prepared.credential_version().provider_revision != provider.revision {
         let current = admin.gw.storage.providers().get(provider_id).await?;
@@ -168,7 +196,7 @@ async fn check_saved(
             current.revision != prepared.credential_version().provider_revision
                 || !same_connection_configuration(&provider, current)
         }) {
-            return Ok(failed(ConnectionCheckStage::Transport, "cancelled"));
+            return Ok(failed(ConnectionCheckStage::Transport, "cancelled").into());
         }
     }
     // Keep a clone for the conditional write; the execution consumes its own copy.
@@ -184,14 +212,17 @@ async fn check_saved(
     {
         Ok(execution) => execution,
         Err(error) => {
-            let outcome = classify_error(&error);
+            let (outcome, account_hold) = classify_error_with_account_hold(&error);
             let expected = error
                 .downcast_ref::<VendorFailureCredentialVersion>()
                 .map_or_else(|| writer.credential_version(), |version| version.0);
             if outcome.persist && !write_saved(admin, &writer, expected, false, false).await? {
-                return Ok(failed(ConnectionCheckStage::Transport, "cancelled"));
+                return Ok(failed(ConnectionCheckStage::Transport, "cancelled").into());
             }
-            return Ok(outcome.result);
+            return Ok(SavedConnectionCheck {
+                result: outcome.result,
+                account_hold,
+            });
         }
     };
 
@@ -200,9 +231,9 @@ async fn check_saved(
         .unwrap_or_else(|| writer.credential_version());
     let OperationOutput::ConnectionCheck(response) = execution.output else {
         if !write_saved(admin, &writer, expected, false, false).await? {
-            return Ok(failed(ConnectionCheckStage::Transport, "cancelled"));
+            return Ok(failed(ConnectionCheckStage::Transport, "cancelled").into());
         }
-        return Ok(failed(ConnectionCheckStage::Response, "invalid_response"));
+        return Ok(failed(ConnectionCheckStage::Response, "invalid_response").into());
     };
     let verified = response.verified;
     let credentials_verified = matches!(
@@ -211,12 +242,13 @@ async fn check_saved(
             | ConnectionCheckVerification::EndpointAndCredentials
     );
     if !write_saved(admin, &writer, expected, true, credentials_verified).await? {
-        return Ok(failed(ConnectionCheckStage::Transport, "cancelled"));
+        return Ok(failed(ConnectionCheckStage::Transport, "cancelled").into());
     }
     Ok(ProviderConnectionCheckResult::Passed {
         verified,
         duration_ms: elapsed_ms(started),
-    })
+    }
+    .into())
 }
 
 async fn check_draft(
@@ -791,18 +823,28 @@ fn base_url_failure() -> ProviderConnectionCheckResult {
 }
 
 fn classify_error(error: &anyhow::Error) -> FailureOutcome {
+    classify_error_with_account_hold(error).0
+}
+
+fn classify_error_with_account_hold(
+    error: &anyhow::Error,
+) -> (FailureOutcome, Option<AccountHoldSignal>) {
     let Some(runtime) = error.downcast_ref::<RuntimeError>() else {
-        return FailureOutcome {
-            result: configuration_failure("plugin_unavailable"),
-            persist: false,
-        };
+        return (
+            FailureOutcome {
+                result: configuration_failure("plugin_unavailable"),
+                persist: false,
+            },
+            None,
+        );
     };
-    match runtime {
+    let account_hold = runtime.account_hold_signal();
+    let outcome = match runtime {
         RuntimeError::Plugin {
             kind,
             upstream_status,
             ..
-        } => classify_plugin(kind, *upstream_status),
+        } => classify_plugin(kind, *upstream_status, account_hold.is_some()),
         RuntimeError::Cancelled => FailureOutcome {
             result: failed(ConnectionCheckStage::Transport, "cancelled"),
             persist: false,
@@ -819,11 +861,16 @@ fn classify_error(error: &anyhow::Error) -> FailureOutcome {
             result: failed(ConnectionCheckStage::Response, "invalid_response"),
             persist: true,
         },
-    }
+    };
+    (outcome, account_hold)
 }
 
-fn classify_plugin(kind: &ErrorKind, upstream_status: Option<u16>) -> FailureOutcome {
-    if kind.account_hold_signal().is_some() {
+fn classify_plugin(
+    kind: &ErrorKind,
+    upstream_status: Option<u16>,
+    account_held: bool,
+) -> FailureOutcome {
+    if account_held {
         return FailureOutcome {
             result: failed_with_status(
                 ConnectionCheckStage::Upstream,

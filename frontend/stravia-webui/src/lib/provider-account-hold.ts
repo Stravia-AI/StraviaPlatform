@@ -7,7 +7,6 @@ import type {
   ProviderAccountHoldResumeResult,
   ProviderAllowanceSnapshot,
   ProviderAllowanceTarget,
-  ProviderAllowanceVerification,
 } from '#lib/types.js'
 
 function hasControlChar(value: string): boolean {
@@ -51,16 +50,14 @@ export function accountHoldStatusTone(reason: AccountHoldReason): 'warning' | 'e
   return reason === 'account_suspended' ? 'error' : 'warning'
 }
 
-export function accountHoldDescription(reason: AccountHoldReason, hasActionUrl: boolean): string {
+export function accountHoldDescription(reason: AccountHoldReason): string {
   switch (reason) {
     case 'verification_required':
-      return hasActionUrl
-        ? m.account_hold_description_verification()
-        : m.account_hold_description_verification_no_link()
+      return m.account_hold_description_verification()
     case 'appeal_required':
-      return hasActionUrl ? m.account_hold_description_appeal() : m.account_hold_description_appeal_no_link()
+      return m.account_hold_description_appeal()
     case 'account_suspended':
-      return hasActionUrl ? m.account_hold_description_suspended() : m.account_hold_description_suspended_no_link()
+      return m.account_hold_description_suspended()
   }
 }
 
@@ -86,14 +83,11 @@ export function accountHoldLinkInputLabel(reason: AccountHoldReason): string {
   }
 }
 
-export function resolveEffectiveAccountHoldLinks(
-  hold: ProviderAccountHold,
-  verification?: ProviderAllowanceVerification,
+export function verificationLinks(
+  action?: string | null,
+  help?: string | null,
 ): { actionUrl?: string; learnMoreUrl?: string } {
-  const actionUrl = safeExternalHttpUrl(hold.action_url) ?? safeExternalHttpUrl(verification?.url)
-  const rawLearnMore = safeExternalHttpUrl(hold.learn_more_url) ?? safeExternalHttpUrl(verification?.learn_more_url)
-  const learnMoreUrl = rawLearnMore && rawLearnMore !== actionUrl ? rawLearnMore : undefined
-  return { actionUrl, learnMoreUrl }
+  return { actionUrl: safeExternalHttpUrl(action), learnMoreUrl: safeExternalHttpUrl(help) }
 }
 
 /**

@@ -58,8 +58,9 @@ export interface ProviderAllowanceReadSnapshot {
   refreshingAll: boolean
 }
 
-export type ProviderAllowanceRefreshOutcome =
-  { status: 'refreshed' } | { status: 'failed'; error: unknown } | { status: 'ignored' }
+type ProviderAllowanceRefreshFailure = { status: 'failed'; error: unknown } | { status: 'ignored' }
+
+export type ProviderAllowanceRefreshOutcome = { status: 'refreshed' } | ProviderAllowanceRefreshFailure
 
 export type ProviderAllowanceResetControllerOutcome =
   | { status: 'completed'; outcome: ProviderAllowanceResetOutcome; refreshError?: unknown }
@@ -279,7 +280,9 @@ export class ProviderAllowanceReadController {
     await this.#snapshots.get(id)?.refetch()
   }
 
-  async refreshProvider(id: string): Promise<ProviderAllowanceRefreshOutcome> {
+  async refreshProvider(
+    id: string,
+  ): Promise<{ status: 'refreshed'; snapshot: ProviderAllowanceSnapshot } | ProviderAllowanceRefreshFailure> {
     if (
       !this.#started ||
       this.#disposed ||
@@ -293,10 +296,11 @@ export class ProviderAllowanceReadController {
     this.#refreshingProviders.add(id)
     this.#changed()
     try {
-      this.#publish(await this.#deps.api.refresh(id))
+      const snapshot = await this.#deps.api.refresh(id)
+      this.#publish(snapshot)
       this.#refreshErrors.delete(id)
       await this.#refreshMetadata()
-      return this.#disposed ? { status: 'ignored' } : { status: 'refreshed' }
+      return this.#disposed ? { status: 'ignored' } : { status: 'refreshed', snapshot }
     } catch (error) {
       return this.#disposed ? { status: 'ignored' } : { status: 'failed', error }
     } finally {
@@ -565,10 +569,13 @@ export class ProviderAllowanceReadController {
       for (const target of targets) {
         const id = target.provider_id
         const invalid = this.#credentialInvalid(id)
-        // 仅在后端标记该 Provider 有进行中的后台刷新时挂载单项 GET 汇合结果，空闲时不主动发起 GET /{id}。
+        const held = 'account_hold' in target ? target.account_hold : target.snapshot?.account_hold
+        // 仅等待健康账号正在进行的后台刷新；账号需要验证时，只在用户操作后重试。
         const enabled =
           !this.#providers.getCurrentResult().isPending &&
           !invalid &&
+          !held &&
+          target.snapshot?.error?.category !== 'verification_required' &&
           !this.#savingGuards.has(id) &&
           !this.#resettingProviders.has(id) &&
           target.refreshing

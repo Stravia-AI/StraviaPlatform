@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use stravia_vendor_sdk::ConnectionCheckVerification;
 
-use super::{AdminService, ProviderConnectionCheckInput};
+use super::AdminService;
+use super::provider_allowance::ProviderAllowanceErrorCategory;
+use super::provider_connection::probe_saved_connection;
 use crate::db::models::{ProviderAccountHold, ProviderConnectionCheckResult};
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -94,9 +96,28 @@ impl AdminService {
         }
 
         if self.supports_provider_allowance(&provider) {
-            let snapshot = self.refresh_provider_allowance(provider_id).await?;
+            let snapshot = self.probe_provider_allowance(provider_id).await?;
             let remaining_hold = self.get_provider_account_hold(provider_id).await?;
-            return Ok(Some(if remaining_hold.is_none() {
+            return Ok(Some(if let Some(mut hold) = remaining_hold {
+                let mut error = snapshot.and_then(|item| item.error);
+                // The stored hold supplies status and metadata, not this probe's links.
+                (hold.action_url, hold.learn_more_url) = error
+                    .as_mut()
+                    .filter(|error| {
+                        error.category == ProviderAllowanceErrorCategory::VerificationRequired
+                    })
+                    .and_then(|error| error.verification.take())
+                    .map(|verification| (verification.url, verification.learn_more_url))
+                    .unwrap_or_default();
+                ProviderAccountHoldResumeResult {
+                    provider_id: provider.id,
+                    status: ProviderAccountHoldResumeStatus::StillHeld,
+                    forced: false,
+                    probe: Some("allowance".into()),
+                    account_hold: Some(hold),
+                    message: error.map(|error| error.message),
+                }
+            } else {
                 ProviderAccountHoldResumeResult {
                     provider_id: provider.id,
                     status: ProviderAccountHoldResumeStatus::Resumed,
@@ -105,26 +126,11 @@ impl AdminService {
                     account_hold: None,
                     message: None,
                 }
-            } else {
-                let message = snapshot
-                    .and_then(|item| item.error)
-                    .map(|error| error.message);
-                ProviderAccountHoldResumeResult {
-                    provider_id: provider.id,
-                    status: ProviderAccountHoldResumeStatus::StillHeld,
-                    forced: false,
-                    probe: Some("allowance".into()),
-                    account_hold: remaining_hold,
-                    message,
-                }
             }));
         }
 
-        let check = self
-            .test_provider(provider_id, ProviderConnectionCheckInput::default())
-            .await?;
-        let remaining_hold = self.get_provider_account_hold(provider_id).await?;
-        if remaining_hold.is_none() {
+        let (check, signal) = probe_saved_connection(self, provider_id).await?;
+        let Some(mut hold) = self.get_provider_account_hold(provider_id).await? else {
             return Ok(Some(ProviderAccountHoldResumeResult {
                 provider_id: provider.id,
                 status: ProviderAccountHoldResumeStatus::Resumed,
@@ -133,7 +139,10 @@ impl AdminService {
                 account_hold: None,
                 message: None,
             }));
-        }
+        };
+        (hold.action_url, hold.learn_more_url) = signal
+            .map(|signal| (signal.action_url, signal.learn_more_url))
+            .unwrap_or_default();
 
         let message = match check {
             ProviderConnectionCheckResult::Passed {
@@ -157,7 +166,7 @@ impl AdminService {
             status: ProviderAccountHoldResumeStatus::StillHeld,
             forced: false,
             probe: Some("connection_check".into()),
-            account_hold: remaining_hold,
+            account_hold: Some(hold),
             message,
         }))
     }
@@ -188,12 +197,13 @@ mod tests {
         gw: &crate::Gateway,
         name: &str,
         auth_mode: &str,
+        vendor: Option<&str>,
     ) -> anyhow::Result<crate::db::models::Provider> {
         gw.storage
             .providers()
             .create(CreateProviderRecord {
                 name: name.into(),
-                vendor: Some("antigravity".into()),
+                vendor: vendor.map(str::to_owned),
                 protocol: "google-gemini".into(),
                 base_url: "https://cloudcode-pa.googleapis.com".into(),
                 preset_key: Some("antigravity".into()),
@@ -214,9 +224,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_account_hold_omits_links_without_connection_evidence() -> anyhow::Result<()> {
+        let (_dir, gw) = sqlite_gateway().await?;
+        let provider = seed_provider(&gw, "missing-vendor", "apikey", None).await?;
+        assert!(
+            gw.record_provider_account_hold(
+                &provider.id,
+                ProviderAccountHoldEvidence {
+                    provider_revision: provider.revision,
+                    oauth_connection_id: None,
+                    started_at_micros: chrono::Utc::now().timestamp_micros(),
+                    reason: AccountHoldReason::VerificationRequired,
+                    source_operation: "infer".into(),
+                    account_label: None,
+                    action_url: Some("https://accounts.google.com/verify?token=old".into()),
+                    learn_more_url: Some("https://support.google.com/old".into()),
+                },
+            )
+            .await
+        );
+
+        let admin = gw.admin();
+        let stored_hold = admin.get_provider_account_hold(&provider.id).await?;
+        let result = admin
+            .resume_provider_account_hold(&provider.id, false)
+            .await?
+            .expect("provider exists");
+        assert_eq!(result.status, ProviderAccountHoldResumeStatus::StillHeld);
+        assert_eq!(result.probe.as_deref(), Some("connection_check"));
+        let hold = result.account_hold.expect("still held");
+        assert_eq!(hold.action_url, None);
+        assert_eq!(hold.learn_more_url, None);
+        assert_eq!(
+            admin.get_provider_account_hold(&provider.id).await?,
+            stored_hold
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn sqlite_account_hold_cas_manual_reset_and_stale_rejection() -> anyhow::Result<()> {
         let (_dir, gw) = sqlite_gateway().await?;
-        let provider = seed_provider(&gw, "ag-cas", "oauth").await?;
+        let provider = seed_provider(&gw, "ag-cas", "oauth", Some("antigravity")).await?;
         let oauth = gw
             .storage
             .oauth_credentials()
@@ -404,7 +453,7 @@ mod tests {
         );
 
         // Credential update clears hold atomically on API-key provider.
-        let api_provider = seed_provider(&gw, "openai-api", "apikey").await?;
+        let api_provider = seed_provider(&gw, "openai-api", "apikey", Some("antigravity")).await?;
         let held_api = gw
             .record_provider_account_hold(
                 &api_provider.id,
