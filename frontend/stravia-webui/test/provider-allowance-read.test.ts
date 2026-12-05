@@ -954,4 +954,33 @@ describe('provider allowance reads', () => {
       await h.cleanup()
     }
   })
+
+  test('uncached held target is never marked unchecked until hold clears', async () => {
+    const hold = {
+      reason: 'appeal_required' as const,
+      held_at: '2026-12-01T10:05:00Z',
+      updated_at: '2026-12-01T10:05:00Z',
+    }
+    let currentHold: typeof hold | null = hold
+    const h = harness(['held'], {
+      list: () => Promise.resolve([{ ...target('held', false), account_hold: currentHold, snapshot: undefined }]),
+    })
+    try {
+      h.controller.start()
+      await h.waitFor((snapshot) => snapshot.entries.length === 1 && !snapshot.loading)
+      expect(h.calls.reads).toEqual([])
+      expect(h.entry('held').target.account_hold).toEqual(hold)
+      expect(h.entry('held').snapshot).toBeUndefined()
+      expect(h.entry('held').pending).toBe(false)
+      expect(h.entry('held').unchecked).toBe(false)
+
+      // 解除账号限制且仍无缓存快照时，恢复为未检测状态以便用户知晓尚未拉取额度。
+      currentHold = null
+      await h.controller.retryTargets()
+      await h.waitFor(() => h.entry('held').target.account_hold === null)
+      expect(h.entry('held').unchecked).toBe(true)
+    } finally {
+      await h.cleanup()
+    }
+  })
 })

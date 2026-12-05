@@ -646,6 +646,7 @@ impl AdminService {
                 && current_credential.status_version == locked.status_version,
             "provider OAuth connection changed during refresh"
         );
+        let was_credential_invalid = current_provider.credential_invalid();
         oauth_store
             .complete_refresh(
                 provider_id,
@@ -655,6 +656,11 @@ impl AdminService {
             .await?;
         // ADR-0073：刷新成功=上游已接受新凭据，清除失效标记。
         self.gw.clear_provider_credential_invalid(provider_id).await;
+        if was_credential_invalid {
+            // 同一 connection_id 下额度缓存键在令牌续期时保持稳定；
+            // 从凭据失效态恢复时须清掉旧的 invalid_credential_snapshot，避免页面滞留失效提示。
+            self.clear_cached_provider_allowance(provider_id).await;
+        }
         self.gw
             .vendor_plugins
             .store
