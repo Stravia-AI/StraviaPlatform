@@ -382,7 +382,7 @@ mod tests {
         // Build a RunInferenceServerMessage sequence matching Grok Build 2.0.9 proto tags:
         // RunReady (f2) -> Thinking (f3->f9) -> Text (f3->f1) + ToolCall (f3->f2) + ExtendedUsage (f3->f5) -> End (f4)
         let mut run_ready = proto::ProtoWriter::new();
-        run_ready.write_message(1, &proto::encode_requested_model("grok-4.6", false));
+        run_ready.write_message(1, &proto::encode_requested_model("grok-4.6", false, &[]));
         run_ready.write_bytes(17, b"fp-abc");
         let mut msg1 = proto::ProtoWriter::new();
         msg1.write_message(2, &run_ready.into_bytes());
@@ -492,8 +492,7 @@ mod tests {
             strict: None,
             defer_loading: None,
         }]);
-        let bytes =
-            infer::encode_inference_stream_request(&req, "grok-4.6", "conv-1", "inv-1").unwrap();
+        let bytes = infer::encode_inference_stream_request(&req).unwrap();
         assert!(!bytes.is_empty());
         let mut r = proto::ProtoReader::new(&bytes);
         let mut fields = Vec::new();
@@ -503,10 +502,10 @@ mod tests {
         assert!(fields.contains(&1)); // messages
         assert!(fields.contains(&2)); // tools
         assert!(fields.contains(&4)); // model_config
-        assert!(fields.contains(&5)); // model_id
-        assert!(fields.contains(&6)); // invocation_id
-        assert!(fields.contains(&7)); // requested_model
-        assert!(fields.contains(&8)); // conversation_id
+        assert!(!fields.contains(&5)); // model_id is run-scoped
+        assert!(!fields.contains(&6)); // invocation_id is run-scoped
+        assert!(!fields.contains(&7)); // requested_model is run-scoped
+        assert!(!fields.contains(&8)); // conversation_id is run-scoped
     }
 
     #[test]
@@ -570,6 +569,390 @@ mod tests {
                 "x-request-id",
                 "cookie",
             ]
+        );
+    }
+
+    fn decode_requested_model(bytes: &[u8]) -> (String, bool, Vec<proto::ModelParameter>) {
+        let mut r = proto::ProtoReader::new(bytes);
+        let mut model_id = String::new();
+        let mut max_mode = false;
+        let mut params = Vec::new();
+        while let Some((field, val)) = r.next_field().unwrap() {
+            match (field, val) {
+                (1, proto::WireField::Bytes(b)) => {
+                    model_id = String::from_utf8(b.to_vec()).unwrap();
+                }
+                (2, proto::WireField::Varint(v)) => {
+                    max_mode = v != 0;
+                }
+                (3, proto::WireField::Bytes(b)) => {
+                    let mut pr = proto::ProtoReader::new(b);
+                    let mut id = String::new();
+                    let mut value = String::new();
+                    while let Some((pf, pv)) = pr.next_field().unwrap() {
+                        match (pf, pv) {
+                            (1, proto::WireField::Bytes(pb)) => {
+                                id = String::from_utf8(pb.to_vec()).unwrap();
+                            }
+                            (2, proto::WireField::Bytes(pb)) => {
+                                value = String::from_utf8(pb.to_vec()).unwrap();
+                            }
+                            _ => {}
+                        }
+                    }
+                    params.push(proto::ModelParameter { id, value });
+                }
+                _ => {}
+            }
+        }
+        (model_id, max_mode, params)
+    }
+
+    #[test]
+    fn discovery_filters_non_runnable_models_and_parses_context_and_efforts() {
+        let payload = serde_json::to_vec(&json!({
+            "models": [
+                {
+                    "name": "   "
+                },
+                {
+                    "name": "non-agent-model",
+                    "supportsAgent": false
+                },
+                {
+                    "name": "cmdk-only-model",
+                    "onlySupportsCmdK": true
+                },
+                {
+                    "name": "disabled-string-model",
+                    "degradationStatus": "DEGRADATION_STATUS_DISABLED"
+                },
+                {
+                    "name": "disabled-num-model",
+                    "degradationStatus": 2
+                },
+                {
+                    "name": "claude-fable-5-2",
+                    "requiresDataRetention": true,
+                    "reasonForZdrConsentBlock": "individual_settings_blocked"
+                },
+                {
+                    "name": "default",
+                    "clientDisplayName": "Auto",
+                    "supportsAgent": true,
+                    "supportsThinking": false
+                },
+                {
+                    "name": "grok-4.6",
+                    "clientDisplayName": "Grok 4.6",
+                    "serverModelName": "grok-4.6-prod",
+                    "supportsAgent": true,
+                    "supportsThinking": true,
+                    "supportsImages": true,
+                    "contextTokenLimit": 500000,
+                    "tagline": "Fast reasoning model",
+                    "parameterDefinitions": [
+                        {
+                            "id": "effort",
+                            "name": "Effort",
+                            "parameterType": {
+                                "enumParameter": {
+                                    "values": [
+                                        { "value": "default" },
+                                        { "value": "low" },
+                                        { "value": "medium" },
+                                        { "value": "high" },
+                                        { "value": "xhigh", "blockedByAdminAllowlist": true }
+                                    ]
+                                }
+                            }
+                        }
+                    ],
+                    "variants": [
+                        {
+                            "parameterValues": [{ "id": "effort", "value": "medium" }],
+                            "isMaxMode": false,
+                            "isDefaultNonMaxConfig": true
+                        },
+                        {
+                            "parameterValues": [{ "id": "effort", "value": "high" }],
+                            "isMaxMode": false
+                        }
+                    ]
+                },
+                {
+                    "name": "max-only-model",
+                    "clientDisplayName": "Max Only",
+                    "supportsNonMaxMode": false,
+                    "requiresDataRetention": true,
+                    "contextTokenLimit": 300000,
+                    "contextTokenLimitForMaxMode": 1000000,
+                    "variants": [
+                        {
+                            "parameterValues": [
+                                { "id": "reasoning", "value": "high" },
+                                { "id": "context", "value": "1000000" }
+                            ],
+                            "isMaxMode": true,
+                            "isDefaultMaxConfig": true
+                        },
+                        {
+                            "parameterValues": [
+                                { "id": "reasoning", "value": "max" },
+                                { "id": "context", "value": "1000000" }
+                            ],
+                            "isMaxMode": true
+                        }
+                    ]
+                },
+                {
+                    "name": "context-param-only",
+                    "supportsThinking": false,
+                    "parameterDefinitions": [
+                        {
+                            "id": "context",
+                            "parameterType": {
+                                "enumParameter": {
+                                    "values": [{ "value": "256k" }, { "value": "1m" }]
+                                }
+                            }
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let resp = discovery::parse_available_models(&payload).unwrap();
+        let ids: Vec<&str> = resp.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "default",
+                "grok-4.6",
+                "max-only-model",
+                "context-param-only"
+            ]
+        );
+
+        let grok = &resp.models[1];
+        assert_eq!(grok.metadata["limit"]["context"], json!(500_000));
+        assert_eq!(
+            grok.metadata["reasoning_efforts"],
+            json!(["low", "medium", "high"])
+        );
+        assert_eq!(
+            grok.metadata["grok_reasoning_parameter_id"],
+            json!("effort")
+        );
+        assert_eq!(grok.metadata["description"], json!("Fast reasoning model"));
+        assert!(!grok.metadata.contains_key("reasoning"));
+
+        let max_only = &resp.models[2];
+        assert_eq!(max_only.metadata["limit"]["context"], json!(1_000_000));
+        assert_eq!(max_only.metadata["grok_max_mode_only"], json!(true));
+        assert_eq!(
+            max_only.metadata["reasoning_efforts"],
+            json!(["high", "max"])
+        );
+        assert_eq!(
+            max_only.metadata["grok_reasoning_parameter_id"],
+            json!("reasoning")
+        );
+
+        let ctx_only = &resp.models[3];
+        assert_eq!(ctx_only.metadata["limit"]["context"], json!(256_000));
+        assert!(!ctx_only.metadata.contains_key("reasoning_efforts"));
+    }
+
+    #[test]
+    fn infer_resolves_variants_and_encodes_effort_parameters_in_run_request_only() {
+        use stravia_protocol_contract::thinking::{TargetThinkingControl, ThinkingLevel};
+
+        let payload = serde_json::to_vec(&json!({
+            "models": [{
+                "name": "grok-4.6",
+                "parameterDefinitions": [{
+                    "id": "effort",
+                    "parameterType": {
+                        "enumParameter": {
+                            "values": [
+                                { "value": "low" },
+                                { "value": "medium" },
+                                { "value": "high" },
+                                { "value": "xhigh" }
+                            ]
+                        }
+                    }
+                }],
+                "variants": [
+                    {
+                        "parameterValues": [
+                            { "id": "effort", "value": "medium" },
+                            { "id": "context", "value": "256k" }
+                        ],
+                        "isMaxMode": false,
+                        "isDefaultNonMaxConfig": true
+                    },
+                    {
+                        "parameterValues": [
+                            { "id": "effort", "value": "high" },
+                            { "id": "context", "value": "256k" }
+                        ],
+                        "isMaxMode": false
+                    },
+                    {
+                        "parameterValues": [
+                            { "id": "effort", "value": "xhigh" },
+                            { "id": "context", "value": "1m" }
+                        ],
+                        "isMaxMode": true
+                    }
+                ]
+            }]
+        }))
+        .unwrap();
+        let discovered = discovery::parse_available_models(&payload).unwrap();
+        let model_meta = stravia_vendor_sdk::ModelMetadata {
+            id: Some("grok-4.6".into()),
+            family: None,
+            selector: None,
+            capabilities: discovered.models[0].capabilities.clone(),
+            extensions: discovered.models[0].metadata.clone(),
+        };
+
+        // 1. No reasoning requested -> default non-max variant
+        let base_req = AiRequest::new(
+            "grok-4.6",
+            vec![AiItem {
+                role: Role::User,
+                content: MessageContent::Text(std::sync::Arc::new("hi".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            }],
+        );
+        let default_res = infer::resolve_requested_model(&base_req, Some(&model_meta)).unwrap();
+        assert!(!default_res.max_mode);
+        assert_eq!(
+            default_res.parameters,
+            vec![
+                proto::ModelParameter {
+                    id: "effort".into(),
+                    value: "medium".into(),
+                },
+                proto::ModelParameter {
+                    id: "context".into(),
+                    value: "256k".into(),
+                },
+            ]
+        );
+
+        // 2. Explicit xhigh -> solves max-mode variant and preserves sibling context=1m
+        let mut xhigh_req = base_req.clone();
+        xhigh_req.reasoning.target_control = Some(TargetThinkingControl::Effort {
+            value: "xhigh".into(),
+        });
+        let xhigh_res = infer::resolve_requested_model(&xhigh_req, Some(&model_meta)).unwrap();
+        assert!(xhigh_res.max_mode);
+        assert_eq!(
+            xhigh_res.parameters,
+            vec![
+                proto::ModelParameter {
+                    id: "effort".into(),
+                    value: "xhigh".into(),
+                },
+                proto::ModelParameter {
+                    id: "context".into(),
+                    value: "1m".into(),
+                },
+            ]
+        );
+
+        // Verify wire encoding in RunInferenceRunRequest (field 1 -> field 3)
+        let client_run_msg =
+            infer::encode_run_request_for("conv-1", "grok-4.6", &xhigh_res, &xhigh_req);
+        let mut outer = proto::ProtoReader::new(&client_run_msg);
+        let run_req_bytes = match outer.next_field().unwrap() {
+            Some((1, proto::WireField::Bytes(b))) => b,
+            other => panic!("expected RunInferenceClientMessage.run_request, got {other:?}"),
+        };
+        let mut rr = proto::ProtoReader::new(run_req_bytes);
+        let mut rr_requested = None;
+        while let Some((f, v)) = rr.next_field().unwrap() {
+            if f == 3
+                && let proto::WireField::Bytes(b) = v
+            {
+                rr_requested = Some(decode_requested_model(b));
+            }
+        }
+        assert_eq!(
+            rr_requested,
+            Some(("grok-4.6".into(), true, xhigh_res.parameters.clone()))
+        );
+
+        // Verify InferenceStreamRequest omits run-scoped fields 5/6/7/8 (rejected by live api2.cursor.sh)
+        let stream_bytes = infer::encode_inference_stream_request(&xhigh_req).unwrap();
+        let mut sr = proto::ProtoReader::new(&stream_bytes);
+        let mut stream_fields = Vec::new();
+        while let Some((f, _)) = sr.next_field().unwrap() {
+            stream_fields.push(f);
+        }
+        assert!(stream_fields.contains(&1));
+        for forbidden in [5u32, 6, 7, 8] {
+            assert!(
+                !stream_fields.contains(&forbidden),
+                "InferenceStreamRequest must not set run-scoped field {forbidden}"
+            );
+        }
+
+        // 3. TargetThinkingControl::Hidden -> default variant
+        let mut hidden_req = base_req.clone();
+        hidden_req.reasoning.target_control = Some(TargetThinkingControl::Hidden);
+        let hidden_res = infer::resolve_requested_model(&hidden_req, Some(&model_meta)).unwrap();
+        assert_eq!(hidden_res, default_res);
+
+        // 4. Unsupported effort rejected with ErrorKind::Invalid
+        let mut bad_req = base_req.clone();
+        bad_req.reasoning.target_control = Some(TargetThinkingControl::Effort {
+            value: "max".into(),
+        });
+        let err = infer::resolve_requested_model(&bad_req, Some(&model_meta)).unwrap_err();
+        assert!(matches!(err.kind, ErrorKind::Invalid));
+
+        // 5. Discovered model without effort parameter: explicit target_control fails, bare level is ignored
+        let no_effort_meta = stravia_vendor_sdk::ModelMetadata {
+            id: Some("grok-fast".into()),
+            family: None,
+            selector: None,
+            capabilities: Vec::new(),
+            extensions: [(discovery::META_PARAMETERS_KNOWN.into(), json!(true))]
+                .into_iter()
+                .collect(),
+        };
+        let mut level_only = base_req.clone();
+        level_only.reasoning.level = Some(ThinkingLevel::High);
+        let level_res = infer::resolve_requested_model(&level_only, Some(&no_effort_meta)).unwrap();
+        assert!(level_res.parameters.is_empty());
+        let mut explicit_on_no_effort = base_req.clone();
+        explicit_on_no_effort.reasoning.target_control = Some(TargetThinkingControl::Effort {
+            value: "high".into(),
+        });
+        assert!(matches!(
+            infer::resolve_requested_model(&explicit_on_no_effort, Some(&no_effort_meta))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Invalid
+        ));
+
+        // 6. Manual model (no metadata) forwards effort using default `reasoning` parameter ID
+        let manual_res = infer::resolve_requested_model(&level_only, None).unwrap();
+        assert_eq!(
+            manual_res.parameters,
+            vec![proto::ModelParameter {
+                id: "reasoning".into(),
+                value: "high".into(),
+            }]
         );
     }
 }

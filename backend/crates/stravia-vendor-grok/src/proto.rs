@@ -1,7 +1,7 @@
-//! Minimal protobuf wire codec and ConnectRPC framing for Cursor / Grok Build 2.0.9.
+//! Minimal protobuf wire codec and ConnectRPC framing for Cursor / Grok Build 2.0.13.
 //!
 //! Wire field numbers match the protobuf descriptors extracted from
-//! Grok Build 2.0.9 (`xai-grok-agent-host.cjs`, `aiserver.v1.*`).
+//! Grok Build 2.0.13 (`xai-grok-agent-host.cjs`, `aiserver.v1.*`).
 
 use std::io::Read as _;
 
@@ -381,10 +381,26 @@ pub(crate) fn encode_bidi_append_request(
 
 // ── RunInference client messages ──────────────────────────────────────────────
 
-pub(crate) fn encode_requested_model(model_id: &str, max_mode: bool) -> Vec<u8> {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ModelParameter {
+    pub(crate) id: String,
+    pub(crate) value: String,
+}
+
+pub(crate) fn encode_requested_model(
+    model_id: &str,
+    max_mode: bool,
+    parameters: &[ModelParameter],
+) -> Vec<u8> {
     let mut w = ProtoWriter::new();
     w.write_string(1, model_id);
     w.write_bool(2, max_mode);
+    for param in parameters {
+        let mut pw = ProtoWriter::new();
+        pw.write_string(1, &param.id);
+        pw.write_string(2, &param.value);
+        w.write_message(3, &pw.into_bytes());
+    }
     w.into_bytes()
 }
 
@@ -396,11 +412,13 @@ pub(crate) struct RoutingMessage<'a> {
 pub(crate) fn encode_run_request(
     conversation_id: &str,
     model_id: &str,
+    max_mode: bool,
+    parameters: &[ModelParameter],
     routing_messages: &[RoutingMessage<'_>],
 ) -> Vec<u8> {
     let mut w = ProtoWriter::new();
     w.write_string(1, conversation_id);
-    w.write_message(3, &encode_requested_model(model_id, false));
+    w.write_message(3, &encode_requested_model(model_id, max_mode, parameters));
     for msg in routing_messages {
         let mut rm = ProtoWriter::new();
         rm.write_enum(1, msg.role);

@@ -18,9 +18,14 @@ use stravia_vendor_sdk::{
     ErrorKind, GuestHost, OperationOutput, PluginError, ProviderSnapshot, read_http_body,
 };
 
+use crate::discovery::{
+    DEFAULT_REASONING_PARAMETER_ID, META_DEFAULT_PARAMETERS, META_MAX_MODE_ONLY,
+    META_PARAMETERS_KNOWN, META_REASONING_PARAMETER_ID, META_VARIANTS, StoredModelVariant,
+    default_variant,
+};
 use crate::proto::{
-    self, ConnectFrameDecoder, InferenceStreamResponse, ProtoWriter, RoutingMessage,
-    RunInferenceServerMessage,
+    self, ConnectFrameDecoder, InferenceStreamResponse, ModelParameter, ProtoWriter,
+    RoutingMessage, RunInferenceServerMessage,
 };
 use crate::{
     CURSOR_AGENT_HOST_CLIENT_VERSION, GROK_CLIENT_VERSION, MAX_JSON_BODY, access_token,
@@ -28,6 +33,207 @@ use crate::{
 };
 
 const CONNECT_USER_AGENT: &str = "connect-es/1.6.1";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedRequestedModel {
+    pub(crate) max_mode: bool,
+    pub(crate) parameters: Vec<ModelParameter>,
+}
+
+pub(crate) fn resolve_requested_model(
+    request: &AiRequest,
+    metadata: Option<&stravia_vendor_sdk::ModelMetadata>,
+) -> Result<ResolvedRequestedModel, PluginError> {
+    use stravia_protocol_contract::thinking::{TargetThinkingControl, ThinkingLevel};
+
+    let (requested_effort, explicit_target_control) = match &request.reasoning.target_control {
+        Some(TargetThinkingControl::Hidden) => (None, false),
+        Some(TargetThinkingControl::Effort { value }) => {
+            let trimmed = value.trim();
+            ((!trimmed.is_empty()).then_some(trimmed), true)
+        }
+        None => match request.reasoning.level {
+            Some(ThinkingLevel::Off) => (Some("none"), false),
+            Some(level) => (Some(level.as_str()), false),
+            None => (None, false),
+        },
+    };
+
+    let extensions = metadata.map(|m| &m.extensions);
+    let max_mode_only = extensions
+        .and_then(|ext| ext.get(META_MAX_MODE_ONLY))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let parameters_known = extensions
+        .and_then(|ext| ext.get(META_PARAMETERS_KNOWN))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let reasoning_param_id = extensions
+        .and_then(|ext| ext.get(META_REASONING_PARAMETER_ID))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let declared_efforts: Option<Vec<&str>> = extensions
+        .and_then(|ext| ext.get("reasoning_efforts"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+    let variants: Vec<StoredModelVariant> = extensions
+        .and_then(|ext| ext.get(META_VARIANTS))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let default_params: Vec<ModelParameter> = extensions
+        .and_then(|ext| ext.get(META_DEFAULT_PARAMETERS))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+
+    let starting_variant = default_variant(&variants, max_mode_only);
+    let starting_params = starting_variant
+        .map(|v| v.parameters.as_slice())
+        .unwrap_or(&default_params);
+    let starting_max_mode = max_mode_only || starting_variant.is_some_and(|v| v.is_max_mode);
+
+    let Some(requested_effort) = requested_effort else {
+        return Ok(ResolvedRequestedModel {
+            max_mode: starting_max_mode,
+            parameters: starting_params.to_vec(),
+        });
+    };
+
+    // Resolve and validate against declared `reasoning_efforts` when present.
+    let resolved_effort = if let Some(efforts) = declared_efforts.as_deref() {
+        match efforts
+            .iter()
+            .find(|candidate| candidate.eq_ignore_ascii_case(requested_effort))
+        {
+            Some(exact) => *exact,
+            None => {
+                return Err(common::plugin_error(
+                    ErrorKind::Invalid,
+                    format!(
+                        "Grok model does not declare requested reasoning effort `{requested_effort}`"
+                    ),
+                ));
+            }
+        }
+    } else {
+        requested_effort
+    };
+
+    // Discovered model explicitly has no reasoning effort parameter: do not invent
+    // unknown parameters that upstream rejects with BAD_MODEL_NAME.
+    let param_id = match reasoning_param_id {
+        Some(id) => id,
+        None if parameters_known && declared_efforts.is_none() => {
+            if explicit_target_control {
+                return Err(common::plugin_error(
+                    ErrorKind::Invalid,
+                    "Grok model does not declare a reasoning effort parameter",
+                ));
+            }
+            return Ok(ResolvedRequestedModel {
+                max_mode: starting_max_mode,
+                parameters: starting_params.to_vec(),
+            });
+        }
+        None => DEFAULT_REASONING_PARAMETER_ID,
+    };
+
+    if let Some(solved) = solve_parameter_change(
+        &variants,
+        starting_params,
+        param_id,
+        resolved_effort,
+        max_mode_only,
+    ) {
+        return Ok(ResolvedRequestedModel {
+            max_mode: max_mode_only || solved.is_max_mode,
+            parameters: solved.parameters.clone(),
+        });
+    }
+
+    let merged = merge_param(
+        starting_params,
+        ModelParameter {
+            id: param_id.to_owned(),
+            value: resolved_effort.to_owned(),
+        },
+    );
+    Ok(ResolvedRequestedModel {
+        max_mode: starting_max_mode,
+        parameters: merged,
+    })
+}
+
+fn merge_param(params: &[ModelParameter], change: ModelParameter) -> Vec<ModelParameter> {
+    let mut next = params.to_vec();
+    if let Some(existing) = next.iter_mut().find(|p| p.id == change.id) {
+        existing.value = change.value;
+    } else {
+        next.push(change);
+    }
+    next
+}
+
+fn params_match_exactly(variant: &StoredModelVariant, params: &[ModelParameter]) -> bool {
+    variant.parameters.len() == params.len()
+        && variant
+            .parameters
+            .iter()
+            .all(|vp| params.iter().any(|p| p.id == vp.id && p.value == vp.value))
+}
+
+fn count_matching_params(variant: &StoredModelVariant, params: &[ModelParameter]) -> usize {
+    variant
+        .parameters
+        .iter()
+        .filter(|vp| params.iter().any(|p| p.id == vp.id && p.value == vp.value))
+        .count()
+}
+
+/// Port of `solveParameterChange` from `xai-grok-agent-host.cjs`.
+fn solve_parameter_change<'a>(
+    variants: &'a [StoredModelVariant],
+    current_params: &[ModelParameter],
+    param_id: &str,
+    param_value: &str,
+    want_max: bool,
+) -> Option<&'a StoredModelVariant> {
+    if variants.is_empty() {
+        return None;
+    }
+    let merged = merge_param(
+        current_params,
+        ModelParameter {
+            id: param_id.to_owned(),
+            value: param_value.to_owned(),
+        },
+    );
+    if let Some(exact) = variants.iter().find(|v| params_match_exactly(v, &merged)) {
+        return Some(exact);
+    }
+    let tiebreak_params = default_variant(variants, want_max)
+        .map(|v| v.parameters.as_slice())
+        .unwrap_or(&[]);
+    variants
+        .iter()
+        .filter(|v| {
+            v.parameters
+                .iter()
+                .any(|p| p.id == param_id && p.value == param_value)
+        })
+        .max_by_key(|v| {
+            (
+                count_matching_params(v, &merged),
+                count_matching_params(v, tiebreak_params),
+            )
+        })
+}
 
 pub(crate) fn execute(
     host: &GuestHost,
@@ -50,9 +256,10 @@ pub(crate) fn execute(
     let invocation_id = uuid::Uuid::new_v4().to_string();
     let base = api_base_url(provider);
 
-    let run_request_msg = encode_run_request_for(&conversation_id, &model, &request);
-    let stream_request_bytes =
-        encode_inference_stream_request(&request, &model, &conversation_id, &invocation_id)?;
+    let resolved_model = resolve_requested_model(&request, provider.model_metadata.as_ref())?;
+    let run_request_msg =
+        encode_run_request_for(&conversation_id, &model, &resolved_model, &request);
+    let stream_request_bytes = encode_inference_stream_request(&request)?;
 
     host.emit_started()?;
 
@@ -296,7 +503,12 @@ fn conversation_id_for(provider: &ProviderSnapshot) -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-fn encode_run_request_for(conversation_id: &str, model: &str, request: &AiRequest) -> Vec<u8> {
+pub(crate) fn encode_run_request_for(
+    conversation_id: &str,
+    model: &str,
+    resolved: &ResolvedRequestedModel,
+    request: &AiRequest,
+) -> Vec<u8> {
     let mut routing_texts: Vec<(i32, String)> = Vec::new();
     for item in &request.items {
         let role = match item.role {
@@ -316,7 +528,13 @@ fn encode_run_request_for(conversation_id: &str, model: &str, request: &AiReques
             text: text.as_str(),
         })
         .collect();
-    let run_req = proto::encode_run_request(conversation_id, model, &refs);
+    let run_req = proto::encode_run_request(
+        conversation_id,
+        model,
+        resolved.max_mode,
+        &resolved.parameters,
+        &refs,
+    );
     proto::encode_client_run_request(&run_req)
 }
 
@@ -325,12 +543,7 @@ const ROLE_ASSISTANT: i32 = 2;
 const ROLE_TOOL: i32 = 3;
 const ROLE_SYSTEM: i32 = 4;
 
-pub(crate) fn encode_inference_stream_request(
-    request: &AiRequest,
-    model: &str,
-    conversation_id: &str,
-    invocation_id: &str,
-) -> Result<Vec<u8>, PluginError> {
+pub(crate) fn encode_inference_stream_request(request: &AiRequest) -> Result<Vec<u8>, PluginError> {
     let mut w = ProtoWriter::new();
 
     // field 1: messages (repeated InferenceCoreMessage)
@@ -385,14 +598,10 @@ pub(crate) fn encode_inference_stream_request(
         w.write_message(4, &cfg_bytes);
     }
 
-    // field 5: model_id
-    w.write_string(5, model);
-    // field 6: invocation_id
-    w.write_string(6, invocation_id);
-    // field 7: requested_model
-    w.write_message(7, &proto::encode_requested_model(model, false));
-    // field 8: conversation_id
-    w.write_string(8, conversation_id);
+    // Run-scoped fields 5 (model_id), 6 (invocation_id), 7 (requested_model), and
+    // 8 (conversation_id) must NOT be set here: api2.cursor.sh rejects them on
+    // `invoke_model.request` with `invalid_argument` because they are fixed by
+    // `run_request` for the whole attempt (verified against live Grok Build 2.0.13).
 
     Ok(w.into_bytes())
 }
