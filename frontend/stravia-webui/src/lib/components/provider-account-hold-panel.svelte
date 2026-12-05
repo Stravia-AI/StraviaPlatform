@@ -2,6 +2,7 @@
 import * as m from '#lib/paraglide/messages.js'
 import { useQueryClient } from '@tanstack/svelte-query'
 import BanIcon from '@lucide/svelte/icons/ban'
+import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
 import { toast } from 'svelte-sonner'
 import { admin } from '#lib/admin-client.js'
@@ -21,6 +22,7 @@ import { cn } from '#lib/utils.js'
 import AccountVerificationActions from '#lib/components/account-verification-actions.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
+import { Button } from '#lib/components/ui/button/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 
 interface Props {
@@ -31,6 +33,8 @@ interface Props {
   legacyVerification?: ProviderAllowanceVerification
   requestAllowanceLinks?: () => Promise<(ReturnType<typeof verificationLinks> & { message?: string }) | null>
   disabled?: boolean
+  collapsible?: boolean
+  open?: boolean
   descriptionPrefix?: string
   testId?: string
   class?: string
@@ -45,6 +49,8 @@ let {
   legacyVerification,
   requestAllowanceLinks,
   disabled,
+  collapsible = false,
+  open = $bindable(true),
   descriptionPrefix,
   testId,
   class: className,
@@ -59,24 +65,30 @@ let resetDialogError = $state('')
 const isAppeal = $derived(legacyVerification?.kind === 'appeal')
 const reason = $derived(hold?.reason ?? (isAppeal ? 'appeal_required' : 'verification_required'))
 const isSuspended = $derived(reason === 'account_suspended')
-const title = $derived(
+const copy = $derived.by(() =>
   hold
-    ? accountHoldReasonLabel(reason)
-    : isAppeal
-      ? m.allowances_verification_appeal_title()
-      : m.allowances_verification_title(),
+    ? {
+        title: accountHoldReasonLabel(reason),
+        description: accountHoldDescription(reason),
+        actionLabel: accountHoldActionLabel(reason),
+        linkLabel: accountHoldLinkInputLabel(reason),
+        stillHeldMessage: isSuspended ? m.account_hold_description_suspended() : m.account_hold_still_held(),
+      }
+    : {
+        title: isAppeal ? m.allowances_verification_appeal_title() : m.allowances_verification_title(),
+        description: isAppeal
+          ? m.allowances_verification_appeal_description()
+          : m.allowances_verification_description(),
+        actionLabel: isAppeal ? m.allowances_verification_open_appeal_link() : m.allowances_verification_open_link(),
+        linkLabel: accountHoldLinkInputLabel(reason),
+        stillHeldMessage: m.account_hold_still_held(),
+      },
 )
 const accountLabel = $derived(hold?.account_label?.trim() || fallbackAccountLabel?.trim())
-const description = $derived(
-  hold
-    ? accountHoldDescription(reason)
-    : isAppeal
-      ? m.allowances_verification_appeal_description()
-      : m.allowances_verification_description(),
-)
 const heldSince = $derived(
   hold?.held_at ? m.account_hold_held_since({ time: formatLogTime(hold.held_at, localeState.current) }) : '',
 )
+const bodyVisible = $derived(!collapsible || open)
 
 async function requestHoldLinks() {
   const id = providerId
@@ -135,86 +147,105 @@ async function confirmManualReset(): Promise<void> {
     <TriangleAlertIcon aria-hidden="true" />
   {/if}
 
-  <Alert.Title class="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
-    <span class="min-w-0 break-words">{title}</span>
-    {#if heldSince}
-      <span class="font-technical text-xs font-normal text-muted-foreground tabular-nums">{heldSince}</span>
-    {/if}
+  <Alert.Title class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-0.5">
+    <span class="min-w-0 break-words">{copy.title}</span>
+    <span class="inline-flex items-center gap-2">
+      {#if heldSince}
+        <span class="font-technical text-xs font-normal text-muted-foreground tabular-nums">{heldSince}</span>
+      {/if}
+      {#if collapsible}
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          class="-my-1 -me-1 size-6 text-muted-foreground hover:text-foreground"
+          data-testid="account-hold-toggle"
+          aria-expanded={open}
+          aria-label={open ? m.account_hold_collapse_details() : m.account_hold_expand_details()}
+          title={open ? m.account_hold_collapse_details() : m.account_hold_expand_details()}
+          onclick={() => (open = !open)}>
+          <ChevronRightIcon
+            class={cn(
+              'size-4 transition-transform duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)]',
+              open && 'rotate-90',
+            )}
+            aria-hidden="true" />
+        </Button>
+      {/if}
+    </span>
   </Alert.Title>
 
-  <Alert.Description class="grid min-w-0 gap-1.5 text-pretty [&_p:not(:last-child)]:mb-0">
-    {#if accountLabel}
-      <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted-foreground">
-        <span>{m.allowances_verification_account()}</span>
-        <code class="font-technical rounded-sm bg-muted/60 px-1.5 py-0.5 text-foreground break-all">
-          {accountLabel}
-        </code>
-      </div>
-    {/if}
-    <p class="min-w-0 text-foreground">
-      {descriptionPrefix ? `${descriptionPrefix} ${description}` : description}
-    </p>
-  </Alert.Description>
+  {#if bodyVisible}
+    <Alert.Description class="grid min-w-0 gap-1.5 text-pretty [&_p:not(:last-child)]:mb-0">
+      {#if accountLabel}
+        <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted-foreground">
+          <span>{m.allowances_verification_account()}</span>
+          <code class="font-technical rounded-sm bg-muted/60 px-1.5 py-0.5 text-foreground break-all">
+            {accountLabel}
+          </code>
+        </div>
+      {/if}
+      <p class="min-w-0 text-foreground">
+        {descriptionPrefix ? `${descriptionPrefix} ${copy.description}` : copy.description}
+      </p>
+    </Alert.Description>
 
-  <div class="relative z-10 grid min-w-0 gap-2 pt-0.5 text-foreground group-has-[>svg]/alert:col-start-2">
-    <AccountVerificationActions
-      actionLabel={hold
-        ? accountHoldActionLabel(reason)
-        : isAppeal
-          ? m.allowances_verification_open_appeal_link()
-          : m.allowances_verification_open_link()}
-      linkLabel={accountHoldLinkInputLabel(reason)}
-      canOpen={!isSuspended || Boolean(hold?.action_url)}
-      showLearnMore={!isSuspended || Boolean(hold?.learn_more_url)}
-      disabled={resetting || disabled}
-      requestLinks={requestAllowanceLinks ?? requestHoldLinks}
-      onManualReset={hold
-        ? () => {
-            resetDialogError = ''
-            manualResetOpen = true
-          }
-        : undefined} />
-    <AlertDialog.Root
-      open={manualResetOpen}
-      onOpenChange={(open: boolean) => {
-        if (!resetting) {
-          manualResetOpen = open
-          if (open) resetDialogError = ''
-        }
-      }}>
-      <AlertDialog.Content
-        size="sm"
-        onOpenAutoFocus={(event: Event) => {
-          event.preventDefault()
-          document.getElementById(cancelResetId)?.focus()
-        }}
-        onEscapeKeydown={(event: KeyboardEvent) => resetting && event.preventDefault()}>
-        <AlertDialog.Header>
-          <AlertDialog.Title>{m.account_hold_manual_reset_title({ provider: providerName })}</AlertDialog.Title>
-          <AlertDialog.Description>{m.account_hold_manual_reset_description()}</AlertDialog.Description>
-        </AlertDialog.Header>
-        {#if resetDialogError}
-          <p class="text-sm text-destructive" role="alert">{resetDialogError}</p>
-        {/if}
-        <AlertDialog.Footer>
-          <AlertDialog.Cancel id={cancelResetId} disabled={resetting}>{m.common_cancel()}</AlertDialog.Cancel>
-          <AlertDialog.Action
-            data-testid="account-hold-manual-reset-confirm"
-            disabled={resetting}
-            aria-busy={resetting}
-            onclick={(event: MouseEvent) => {
-              event.preventDefault()
-              void confirmManualReset()
-            }}>
-            {#if resetting}
-              <Spinner data-icon="inline-start" aria-hidden="true" />
-              {m.account_hold_resetting()}
-            {:else}
-              {m.account_hold_manual_reset_confirm()}
-            {/if}
-          </AlertDialog.Action>
-        </AlertDialog.Footer>
-      </AlertDialog.Content>
-    </AlertDialog.Root>
-  </div>
+    <div class="relative z-10 grid min-w-0 gap-2 pt-0.5 text-foreground group-has-[>svg]/alert:col-start-2">
+      <AccountVerificationActions
+        actionLabel={copy.actionLabel}
+        linkLabel={copy.linkLabel}
+        stillHeldMessage={copy.stillHeldMessage}
+        canOpen={!isSuspended || Boolean(hold?.action_url)}
+        showLearnMore={!isSuspended || Boolean(hold?.learn_more_url)}
+        disabled={resetting || disabled}
+        requestLinks={requestAllowanceLinks ?? requestHoldLinks}
+        onManualReset={hold
+          ? () => {
+              resetDialogError = ''
+              manualResetOpen = true
+            }
+          : undefined} />
+    </div>
+  {/if}
+  <AlertDialog.Root
+    open={manualResetOpen}
+    onOpenChange={(nextOpen: boolean) => {
+      if (!resetting) {
+        manualResetOpen = nextOpen
+        if (nextOpen) resetDialogError = ''
+      }
+    }}>
+    <AlertDialog.Content
+      size="sm"
+      onOpenAutoFocus={(event: Event) => {
+        event.preventDefault()
+        document.getElementById(cancelResetId)?.focus()
+      }}
+      onEscapeKeydown={(event: KeyboardEvent) => resetting && event.preventDefault()}>
+      <AlertDialog.Header>
+        <AlertDialog.Title>{m.account_hold_manual_reset_title({ provider: providerName })}</AlertDialog.Title>
+        <AlertDialog.Description>{m.account_hold_manual_reset_description()}</AlertDialog.Description>
+      </AlertDialog.Header>
+      {#if resetDialogError}
+        <p class="text-sm text-destructive" role="alert">{resetDialogError}</p>
+      {/if}
+      <AlertDialog.Footer>
+        <AlertDialog.Cancel id={cancelResetId} disabled={resetting}>{m.common_cancel()}</AlertDialog.Cancel>
+        <AlertDialog.Action
+          data-testid="account-hold-manual-reset-confirm"
+          disabled={resetting}
+          aria-busy={resetting}
+          onclick={(event: MouseEvent) => {
+            event.preventDefault()
+            void confirmManualReset()
+          }}>
+          {#if resetting}
+            <Spinner data-icon="inline-start" aria-hidden="true" />
+            {m.account_hold_resetting()}
+          {:else}
+            {m.account_hold_manual_reset_confirm()}
+          {/if}
+        </AlertDialog.Action>
+      </AlertDialog.Footer>
+    </AlertDialog.Content>
+  </AlertDialog.Root>
 </Alert.Root>

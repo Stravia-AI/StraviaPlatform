@@ -9,31 +9,44 @@ import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 
 interface Props {
   hold: ProviderAccountHold
+  expanded?: boolean
+  onclick?: () => void
   class?: string
 }
 
-let { hold, class: className }: Props = $props()
+let { hold, expanded, onclick, class: className }: Props = $props()
 
 const hintId = $props.id()
 let open = $state(false)
 
 const label = $derived(accountHoldReasonLabel(hold.reason))
 const tone = $derived(accountHoldStatusTone(hold.reason))
+
+function handleClick(): void {
+  if (onclick) {
+    open = false
+    onclick()
+  } else {
+    open = true
+  }
+}
 </script>
 
-<Tooltip.Root bind:open delayDuration={0} disableCloseOnTriggerClick>
+<Tooltip.Root bind:open delayDuration={0} disableCloseOnTriggerClick={!onclick}>
   <Tooltip.Trigger
     type="button"
     class={cn(
-      'relative inline-flex shrink-0 cursor-help items-center gap-1.5 rounded-md border px-2 py-0.5 text-start text-xs leading-4 font-medium whitespace-nowrap transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)]',
+      'relative inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 text-start text-xs leading-4 font-medium whitespace-nowrap transition-colors duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)]',
+      onclick ? 'cursor-pointer' : 'cursor-help',
       tone === 'error'
         ? 'border-destructive/40 bg-destructive/10 text-destructive hover:bg-destructive/15'
         : 'border-warning/40 bg-warning/10 text-warning hover:bg-warning/15',
       className,
     )}
     aria-label={label}
+    aria-expanded={onclick ? expanded : undefined}
     aria-describedby={hintId}
-    onclick={() => (open = true)}
+    onclick={handleClick}
     data-testid="provider-account-hold-badge"
     data-hold-reason={hold.reason}>
     {#if tone === 'error'}

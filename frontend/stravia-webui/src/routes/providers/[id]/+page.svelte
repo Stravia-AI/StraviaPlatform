@@ -53,6 +53,7 @@ const changesSheet = getModelChanges()
 let syncError = $state('')
 let autoSyncStarted = $state(false)
 let savedProvider = $state<Provider>()
+let accountHoldExpanded = $state(true)
 const provider = $derived(
   savedProvider?.id === providerId ? savedProvider : providersQuery.data?.find((item) => item.id === providerId),
 )
@@ -181,7 +182,12 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
                   : m.common_inactive_status()}
               tone={credentialInvalid && provider.is_enabled ? 'error' : provider.is_enabled ? 'healthy' : 'neutral'} />
           {/if}
-          {#if accountHold}<AccountHoldBadge hold={accountHold} />{/if}
+          {#if accountHold}
+            <AccountHoldBadge
+              hold={accountHold}
+              expanded={accountHoldExpanded}
+              onclick={() => (accountHoldExpanded = !accountHoldExpanded)} />
+          {/if}
           {#if provider.allowance_suspension}<AllowanceSuspension suspension={provider.allowance_suspension} />{/if}
           {#if credentialInvalid && !provider.is_enabled}
             <Badge variant="destructive">{m.providers_credential_invalid()}</Badge>
@@ -215,6 +221,8 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
           providerId={provider.id}
           providerName={provider.name.trim() || provider.id}
           hold={provider.account_hold}
+          collapsible
+          bind:open={accountHoldExpanded}
           class={effectiveView === 'connection' ? 'mx-auto w-full max-w-(--content-column-max-width)' : 'w-full'}
           onResult={handleAccountHoldResult} />
       {/if}

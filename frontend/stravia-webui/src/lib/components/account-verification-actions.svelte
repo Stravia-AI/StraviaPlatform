@@ -21,6 +21,7 @@ type Action = 'open' | 'refresh' | 'copy' | 'view' | 'help'
 interface Props {
   actionLabel: string
   linkLabel: string
+  stillHeldMessage?: string
   requestLinks: () => Promise<{ actionUrl?: string; learnMoreUrl?: string; message?: string } | null>
   canOpen?: boolean
   showLearnMore?: boolean
@@ -28,7 +29,16 @@ interface Props {
   onManualReset?: () => void
 }
 
-let { actionLabel, linkLabel, requestLinks, canOpen = true, showLearnMore, disabled, onManualReset }: Props = $props()
+let {
+  actionLabel,
+  linkLabel,
+  stillHeldMessage,
+  requestLinks,
+  canOpen = true,
+  showLearnMore,
+  disabled,
+  onManualReset,
+}: Props = $props()
 const linkId = $props.id()
 let pending = $state<Action | null>(null)
 let displayed = $state('')
@@ -51,21 +61,26 @@ async function run(action: Action): Promise<void> {
     if (navigate && !isTauri) {
       tab = window.open('about:blank', '_blank')
       if (tab) {
+        try {
+          const policy = tab.document.createElement('meta')
+          policy.name = 'referrer'
+          policy.content = 'no-referrer'
+          tab.document.head.append(policy)
+        } catch {
+          // 忽略浏览器对空白页 document 的访问限制，继续按无 opener 导航。
+        }
         tab.opener = null
-        const policy = tab.document.createElement('meta')
-        policy.name = 'referrer'
-        policy.content = 'no-referrer'
-        tab.document.head.append(policy)
       }
     }
     const links = await requestLinks()
     if (!links) return
+    if (action === 'refresh') {
+      feedback = links.message || stillHeldMessage || m.account_hold_still_held()
+      return
+    }
     const url = action === 'help' ? links.learnMoreUrl : links.actionUrl
     if (!url) {
-      feedback =
-        !canOpen && action === 'refresh'
-          ? links.message || m.account_hold_description_suspended()
-          : [m.account_hold_no_fresh_link(), links.message].filter(Boolean).join(' ')
+      feedback = [m.account_hold_no_fresh_link(), links.message].filter(Boolean).join(' ')
     } else if (navigate) {
       try {
         if (isTauri) await openExternalUrl(url)

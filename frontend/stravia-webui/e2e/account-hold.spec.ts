@@ -188,7 +188,10 @@ async function setupHeldApp(page: Page, initialHold: ProviderAccountHold, probes
   return { providerId, resumeRequests, visitedUrls }
 }
 
-test('verification actions fetch a fresh link only on click', async ({ page, baseURL }) => {
+test('verification actions are tucked inside collapsible rows and fetch a fresh link only on click', async ({
+  page,
+  baseURL,
+}) => {
   const [viewUrl, refreshUrl, copyUrl, firstOpenUrl, secondOpenUrl] = [
     'view',
     'refresh',
@@ -211,26 +214,35 @@ test('verification actions fetch a fresh link only on click', async ({ page, bas
   page.on('popup', () => (popupCount += 1))
   await page.goto(allowancesUrl)
   const row = page.getByTestId(`allowance-provider-${providerId}`)
+  const badge = row.getByTestId('provider-account-hold-badge')
   const panel = row.getByTestId(`allowance-account-hold-${providerId}`)
   const action = panel.getByTestId('account-hold-action-link')
   const refresh = panel.getByTestId('account-hold-refresh')
   const linkField = panel.getByRole('textbox', { name: 'Verification link', exact: true })
-  await expect(row.getByTestId('provider-account-hold-badge')).toBeVisible()
+  await expect(badge).toBeVisible()
+  await expect(badge).toHaveAttribute('aria-expanded', 'false')
+  await expect(panel).toHaveCount(0)
   await expect(row.getByTestId(`allowance-verification-${providerId}`)).toHaveCount(0)
+  expect(resumeRequests).toEqual([])
+  expect(visitedUrls).toEqual([])
+
+  await badge.click()
+  await expect(badge).toHaveAttribute('aria-expanded', 'true')
+  await expect(panel).toBeVisible()
   await expect(action).toHaveAccessibleName('Open verification')
   await expect(refresh).toHaveAccessibleName('Refresh')
   await expect(linkField).toHaveCount(0)
   expect(resumeRequests).toEqual([])
-  expect(visitedUrls).toEqual([])
 
   await panel.getByTestId('account-hold-more').click()
   await page.getByRole('menu').getByRole('menuitem', { name: 'View link', exact: true }).click()
   await expect(linkField).toHaveValue(viewUrl)
   expect(resumeRequests).toEqual([false])
 
+  // Refresh checks account status without populating the dynamic link input.
   await refresh.click()
-  await expect(linkField).toHaveValue(refreshUrl)
-  await expect(panel.getByTestId('account-hold-feedback')).toHaveCount(0)
+  await expect(linkField).toHaveCount(0)
+  await expect(panel.getByTestId('account-hold-feedback')).toContainText('Upstream still requires verification.')
   await expect(page).toHaveURL(allowancesUrl)
   expect(popupCount).toBe(0)
   expect(visitedUrls).toEqual([])
@@ -245,20 +257,25 @@ test('verification actions fetch a fresh link only on click', async ({ page, bas
   await expectPopup(page, action, secondOpenUrl)
   expect(visitedUrls).toEqual([firstOpenUrl, secondOpenUrl])
   expect(resumeRequests).toEqual([false, false, false, false, false])
+
+  // Collapsing the row tucks the issue panel back away cleanly.
+  await badge.click()
+  await expect(badge).toHaveAttribute('aria-expanded', 'false')
+  await expect(panel).toHaveCount(0)
 })
 
 test('missing or unsafe probe links never reuse a stored or previously refreshed verification link', async ({
   page,
   baseURL,
 }) => {
-  const refreshedUrl = accountUrl(baseURL, 'verify?token=refreshed')
+  const viewedUrl = accountUrl(baseURL, 'verify?token=viewed')
   const unsafeUrl = new URL(accountUrl(baseURL, 'verify?token=unsafe'))
   unsafeUrl.username = 'unexpected'
   const { providerId, resumeRequests, visitedUrls } = await setupHeldApp(
     page,
     { ...verificationHold, action_url: accountUrl(baseURL, 'verify?token=expired') },
     [
-      { status: 'still_held', actionUrl: refreshedUrl },
+      { status: 'still_held', actionUrl: viewedUrl },
       { status: 'still_held', actionUrl: unsafeUrl.href },
       { status: 'still_held' },
     ],
@@ -266,12 +283,15 @@ test('missing or unsafe probe links never reuse a stored or previously refreshed
 
   const allowancesUrl = new URL('/allowances', baseURL).href
   await page.goto(allowancesUrl)
-  const panel = page.getByTestId(`allowance-account-hold-${providerId}`)
+  const row = page.getByTestId(`allowance-provider-${providerId}`)
+  await row.getByTestId('provider-account-hold-badge').click()
+  const panel = row.getByTestId(`allowance-account-hold-${providerId}`)
   const action = panel.getByTestId('account-hold-action-link')
   const feedback = panel.getByTestId('account-hold-feedback')
   const linkField = panel.getByRole('textbox', { name: 'Verification link', exact: true })
-  await panel.getByTestId('account-hold-refresh').click()
-  await expect(linkField).toHaveValue(refreshedUrl)
+  await panel.getByTestId('account-hold-more').click()
+  await page.getByRole('menu').getByRole('menuitem', { name: 'View link', exact: true }).click()
+  await expect(linkField).toHaveValue(viewedUrl)
 
   for (const probeCount of [2, 3]) {
     await action.click()
@@ -297,11 +317,13 @@ for (const status of ['resumed', 'not_held'] as const) {
     const allowancesUrl = new URL('/allowances', baseURL).href
     await page.goto(allowancesUrl)
     const row = page.getByTestId(`allowance-provider-${providerId}`)
+    const badge = row.getByTestId('provider-account-hold-badge')
     const panel = row.getByTestId(`allowance-account-hold-${providerId}`)
-    await expect(row.getByTestId('provider-account-hold-badge')).toBeVisible()
+    await expect(badge).toBeVisible()
+    await badge.click()
     await panel.getByTestId('account-hold-action-link').click()
     await expect(panel).toHaveCount(0)
-    await expect(row.getByTestId('provider-account-hold-badge')).toHaveCount(0)
+    await expect(badge).toHaveCount(0)
     await expect.poll(() => page.context().pages().length).toBe(1)
     await expect(page).toHaveURL(allowancesUrl)
     expect(resumeRequests).toEqual([false])
@@ -309,7 +331,7 @@ for (const status of ['resumed', 'not_held'] as const) {
   })
 }
 
-test('Chinese provider detail opens fresh appeal and help links and confirms manual reset from the menu', async ({
+test('Chinese provider detail supports collapsing the panel, opens fresh appeal/help links, and confirms manual reset', async ({
   page,
   baseURL,
 }) => {
@@ -336,11 +358,21 @@ test('Chinese provider detail opens fresh appeal and help links and confirms man
 
   await page.goto(`/providers/${providerId}`)
   const panel = page.getByTestId('provider-account-hold-panel')
+  const toggle = panel.getByTestId('account-hold-toggle')
   const action = panel.getByTestId('account-hold-action-link')
   const more = panel.getByTestId('account-hold-more')
   const menu = page.getByRole('menu')
   await expect(action).toHaveAccessibleName('打开申诉页面')
   await expect(panel.getByTestId('account-hold-refresh')).toHaveAccessibleName('刷新')
+  expect(resumeRequests).toEqual([])
+
+  // Panel can be collapsed and re-expanded without triggering upstream probes.
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await expect(action).toHaveCount(0)
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(action).toBeVisible()
   expect(resumeRequests).toEqual([])
 
   await expectPopup(page, action, freshAppealUrl)

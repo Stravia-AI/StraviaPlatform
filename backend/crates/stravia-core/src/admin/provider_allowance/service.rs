@@ -35,8 +35,14 @@ const MAX_PARALLEL_REFRESHES: usize = 4;
 // 9999-12-31T00:00:00Z and later are upstream "never resets" placeholders.
 const NO_RESET_SENTINEL_MILLIS: i64 = 253_402_214_400_000;
 
+#[derive(Clone)]
+pub(in crate::admin) struct AllowanceProbeOutcome {
+    pub snapshot: ProviderAllowanceSnapshot,
+    pub fresh_links: Option<(Option<String>, Option<String>)>,
+}
+
 type SharedFetch =
-    Shared<BoxFuture<'static, Result<Option<ProviderAllowanceSnapshot>, Arc<anyhow::Error>>>>;
+    Shared<BoxFuture<'static, Result<Option<AllowanceProbeOutcome>, Arc<anyhow::Error>>>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AllowanceFetchPurpose {
@@ -729,9 +735,11 @@ impl AdminService {
                 )));
             }
             return match result {
-                Some(mut snapshot) => {
-                    super::suspension::decorate(self, &mut snapshot).await?;
-                    Ok(ProviderAllowanceLookup::Snapshot(Box::new(snapshot)))
+                Some(mut outcome) => {
+                    super::suspension::decorate(self, &mut outcome.snapshot).await?;
+                    Ok(ProviderAllowanceLookup::Snapshot(Box::new(
+                        outcome.snapshot,
+                    )))
                 }
                 None => Ok(ProviderAllowanceLookup::Unavailable),
             };
@@ -784,8 +792,8 @@ impl AdminService {
     pub(in crate::admin) async fn probe_provider_allowance(
         &self,
         provider_id: &str,
-    ) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
-        fetch_provider_allowance(
+    ) -> anyhow::Result<Option<AllowanceProbeOutcome>> {
+        fetch_provider_allowance_outcome(
             self,
             provider_id,
             AllowanceFetchPurpose::AccountVerification,
@@ -966,6 +974,18 @@ async fn fetch_provider_allowance(
     provider_id: &str,
     purpose: AllowanceFetchPurpose,
 ) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
+    Ok(
+        fetch_provider_allowance_outcome(admin, provider_id, purpose)
+            .await?
+            .map(|outcome| outcome.snapshot),
+    )
+}
+
+async fn fetch_provider_allowance_outcome(
+    admin: &AdminService,
+    provider_id: &str,
+    purpose: AllowanceFetchPurpose,
+) -> anyhow::Result<Option<AllowanceProbeOutcome>> {
     // Always consult persisted health before cache or in-flight reuse.
     let Some(provider) = admin.gw.storage.providers().get(provider_id).await? else {
         return Ok(None);
@@ -1012,19 +1032,25 @@ async fn fetch_provider_allowance(
                 hold.learn_more_url = None;
             }
         }
-        return Ok(Some(snapshot));
+        return Ok(Some(AllowanceProbeOutcome {
+            snapshot,
+            fresh_links: None,
+        }));
     }
     if provider.credential_invalid() {
-        return Ok(Some(
-            invalid_credential_snapshot(admin, &provider, &identity).await,
-        ));
+        return Ok(Some(AllowanceProbeOutcome {
+            snapshot: invalid_credential_snapshot(admin, &provider, &identity).await,
+            fresh_links: None,
+        }));
     }
+    let persisted_hold = admin.get_provider_account_hold(&provider.id).await?;
     if purpose == AllowanceFetchPurpose::Sample
-        && let Some(hold) = admin.get_provider_account_hold(&provider.id).await?
+        && let Some(hold) = persisted_hold
     {
-        return Ok(Some(
-            account_held_snapshot(admin, &provider, &identity, hold).await,
-        ));
+        return Ok(Some(AllowanceProbeOutcome {
+            snapshot: account_held_snapshot(admin, &provider, &identity, hold).await,
+            fresh_links: None,
+        }));
     }
     let state = &admin.gw.provider_allowance_state;
     let pending = if purpose == AllowanceFetchPurpose::Sample {
@@ -1049,15 +1075,21 @@ async fn fetch_provider_allowance(
         {
             let mut snapshot = entry.snapshot.clone();
             super::suspension::decorate(admin, &mut snapshot).await?;
-            return Ok(Some(snapshot));
+            return Ok(Some(AllowanceProbeOutcome {
+                snapshot,
+                fresh_links: None,
+            }));
         }
         // The allowance page uses explicit refresh to request a replacement
-        // verification link as well as for ordinary quota reads.
+        // verification link as well as for ordinary quota reads. Upgrade even
+        // when no snapshot is cached yet if the provider already has an active
+        // account hold in storage.
         let purpose = if purpose == AllowanceFetchPurpose::Refresh
-            && previous
-                .as_ref()
-                .and_then(|entry| entry.snapshot.error.as_ref())
-                .is_some_and(|error| error.verification.is_some())
+            && (persisted_hold.is_some()
+                || previous
+                    .as_ref()
+                    .and_then(|entry| entry.snapshot.error.as_ref())
+                    .is_some_and(|error| error.verification.is_some()))
         {
             AllowanceFetchPurpose::AccountVerification
         } else {
@@ -1074,14 +1106,15 @@ async fn fetch_provider_allowance(
         && current.credential_invalid()
     {
         let identity = provider_identity(admin, &current).await?;
-        return Ok(Some(
-            invalid_credential_snapshot(admin, &current, &identity).await,
-        ));
+        return Ok(Some(AllowanceProbeOutcome {
+            snapshot: invalid_credential_snapshot(admin, &current, &identity).await,
+            fresh_links: None,
+        }));
     }
     match result {
-        Ok(Some(mut snapshot)) => {
-            super::suspension::decorate(admin, &mut snapshot).await?;
-            Ok(Some(snapshot))
+        Ok(Some(mut outcome)) => {
+            super::suspension::decorate(admin, &mut outcome.snapshot).await?;
+            Ok(Some(outcome))
         }
         other => other,
     }
@@ -1125,13 +1158,11 @@ async fn register_allowance_fetch(
                 let mut previous = previous;
                 if let Some(barrier) = publication_barrier {
                     let _ = barrier.await;
-                    if purpose == AllowanceFetchPurpose::AccountVerification {
-                        previous = state.cached(&identity_for_future).await;
-                    }
+                    previous = state.cached(&identity_for_future).await;
                 }
                 let operation_lock = state.operation_lock(&provider_id).await;
                 let _operation_guard = operation_lock.lock().await;
-                let result: anyhow::Result<Option<ProviderAllowanceSnapshot>> = async {
+                let result: anyhow::Result<Option<AllowanceProbeOutcome>> = async {
                     let Some(current) = admin.gw.storage.providers().get(&provider_id).await?
                     else {
                         return Ok(None);
@@ -1139,9 +1170,11 @@ async fn register_allowance_fetch(
                     if eligible_allowance_provider(&admin, &current) && current.credential_invalid()
                     {
                         let identity = provider_identity(&admin, &current).await?;
-                        return Ok(Some(
-                            invalid_credential_snapshot(&admin, &current, &identity).await,
-                        ));
+                        return Ok(Some(AllowanceProbeOutcome {
+                            snapshot: invalid_credential_snapshot(&admin, &current, &identity)
+                                .await,
+                            fresh_links: None,
+                        }));
                     }
                     let current_oauth = if current.auth_mode.trim() == "oauth" {
                         admin
@@ -1195,9 +1228,13 @@ async fn register_allowance_fetch(
                             };
                             if latest.credential_invalid() {
                                 let identity = provider_identity(&admin, &latest).await?;
-                                return Ok(Some(
-                                    invalid_credential_snapshot(&admin, &latest, &identity).await,
-                                ));
+                                return Ok(Some(AllowanceProbeOutcome {
+                                    snapshot: invalid_credential_snapshot(
+                                        &admin, &latest, &identity,
+                                    )
+                                    .await,
+                                    fresh_links: None,
+                                }));
                             }
                             admin
                                 .gw
@@ -1214,7 +1251,13 @@ async fn register_allowance_fetch(
                     };
 
                     let completed_at = chrono::Utc::now().timestamp_micros();
-                    let (mut snapshot, publication, evidence_version, oauth_connection_id) =
+                    let (
+                        mut snapshot,
+                        publication,
+                        evidence_version,
+                        oauth_connection_id,
+                        fresh_links,
+                    ) =
                         match execution {
                             Ok(execution) => {
                                 let version = execution.credential_version.ok_or_else(|| {
@@ -1245,11 +1288,26 @@ async fn register_allowance_fetch(
                                         safe_error(ProviderAllowanceErrorCategory::InvalidResponse),
                                     )
                                 });
+                                let fresh_links = mapped
+                                    .error
+                                    .as_ref()
+                                    .filter(|error| {
+                                        error.category
+                                            == ProviderAllowanceErrorCategory::VerificationRequired
+                                    })
+                                    .and_then(|error| error.verification.as_ref())
+                                    .map(|verification| {
+                                        (
+                                            verification.url.clone(),
+                                            verification.learn_more_url.clone(),
+                                        )
+                                    });
                                 (
                                     mapped,
                                     Some(execution.publication),
                                     Some(version),
                                     execution.oauth_connection_id,
+                                    fresh_links,
                                 )
                             }
                             Err(error) => {
@@ -1276,6 +1334,16 @@ async fn register_allowance_fetch(
                                     error = %error,
                                     "provider allowance fetch failed"
                                 );
+                                let fresh_links = account_hold_signal.as_ref().map(|signal| {
+                                    (
+                                        signal.action_url.as_deref().and_then(
+                                            crate::admin::provider_account_hold::validate_account_hold_url,
+                                        ),
+                                        signal.learn_more_url.as_deref().and_then(
+                                            crate::admin::provider_account_hold::validate_account_hold_url,
+                                        ),
+                                    )
+                                });
                                 let allowance_error = account_hold_signal
                                     .as_ref()
                                     .map(account_hold_allowance_error)
@@ -1289,6 +1357,7 @@ async fn register_allowance_fetch(
                                     None,
                                     None,
                                     None,
+                                    fresh_links,
                                 )
                             }
                         };
@@ -1298,9 +1367,10 @@ async fn register_allowance_fetch(
                     };
                     if eligible_allowance_provider(&admin, &latest) && latest.credential_invalid() {
                         let identity = provider_identity(&admin, &latest).await?;
-                        return Ok(Some(
-                            invalid_credential_snapshot(&admin, &latest, &identity).await,
-                        ));
+                        return Ok(Some(AllowanceProbeOutcome {
+                            snapshot: invalid_credential_snapshot(&admin, &latest, &identity).await,
+                            fresh_links: None,
+                        }));
                     }
                     if !latest.is_enabled || !eligible_allowance_provider(&admin, &latest) {
                         return Ok(None);
@@ -1464,7 +1534,10 @@ async fn register_allowance_fetch(
                             snapshot,
                         )
                         .await;
-                    Ok(Some(snapshot))
+                    Ok(Some(AllowanceProbeOutcome {
+                        snapshot,
+                        fresh_links,
+                    }))
                 }
                 .await;
                 let mut inflight = state.inner.inflight.lock().await;
@@ -1753,24 +1826,12 @@ async fn failed_execution_identity(
     Ok(Some(identity))
 }
 
-const MAX_VERIFICATION_URL_LEN: usize = 4096;
-
 fn validate_verification_url(raw: &str) -> anyhow::Result<String> {
-    let trimmed = raw.trim();
-    anyhow::ensure!(
-        !trimmed.is_empty() && trimmed.len() <= MAX_VERIFICATION_URL_LEN,
-        "vendor verification URL length is invalid"
-    );
-    let url = url::Url::parse(trimmed)
-        .map_err(|_| anyhow::anyhow!("vendor verification URL is invalid"))?;
-    anyhow::ensure!(
-        matches!(url.scheme(), "http" | "https")
-            && url.host().is_some()
-            && url.username().is_empty()
-            && url.password().is_none(),
-        "vendor verification URL must be an absolute HTTP(S) URL without credentials"
-    );
-    Ok(url.into())
+    crate::admin::provider_account_hold::validate_account_hold_url(raw).ok_or_else(|| {
+        anyhow::anyhow!(
+            "vendor verification URL must be an absolute HTTP(S) URL without credentials"
+        )
+    })
 }
 
 fn verification_error_message(kind: ProviderAllowanceVerificationKind) -> &'static str {

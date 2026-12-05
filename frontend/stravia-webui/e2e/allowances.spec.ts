@@ -1488,11 +1488,15 @@ test('legacy verification fetches a fresh link for every action', async ({ conte
   await page.goto('/allowances')
   const provider = page.getByTestId('allowance-provider-provider-verify')
   const alert = provider.getByTestId('allowance-verification-provider-verify')
-  await expect(alert).toBeVisible()
   await expect(provider.getByText('Verification required', { exact: true })).toBeVisible()
   await expect(provider.getByText('Unavailable', { exact: true })).toHaveCount(0)
+  await expect(alert).toHaveCount(0)
+
+  await provider.getByRole('button', { name: 'Antigravity Primary allowance details' }).click()
+  await expect(alert).toBeVisible()
   await expect(alert.getByText('Account verification required')).toBeVisible()
   await expect(alert.getByText('csp85123@gmail.com')).toBeVisible()
+  await expect(provider.getByTestId('allowance-account-provider-verify')).toHaveText('csp85123@gmail.com')
 
   const linkInput = alert.getByLabel('Verification link', { exact: true })
   await expect(linkInput).toHaveCount(0)
@@ -1505,8 +1509,8 @@ test('legacy verification fetches a fresh link for every action', async ({ conte
   await page.keyboard.press('Escape')
 
   await alert.getByTestId('account-hold-refresh').click()
-  await expect(linkInput).toHaveValue(actionUrl(1))
-  await expect(linkInput).toHaveAttribute('readonly', '')
+  await expect(linkInput).toHaveCount(0)
+  await expect(alert.getByTestId('account-hold-feedback')).toBeVisible()
   expect(context.pages()).toEqual([page])
 
   const verifyPopupPromise = context.waitForEvent('page')
@@ -1522,6 +1526,7 @@ test('legacy verification fetches a fresh link for every action', async ({ conte
   await more.click()
   await page.getByText('View link', { exact: true }).click()
   await expect(linkInput).toHaveValue(actionUrl(4))
+  await expect(linkInput).toHaveAttribute('readonly', '')
 
   const helpPopupPromise = context.waitForEvent('page')
   await more.click()
@@ -1531,12 +1536,9 @@ test('legacy verification fetches a fresh link for every action', async ({ conte
   await helpPopup.close()
   expect(probes).toBe(0)
 
-  // 展开行详情也能看到对应账号标签
-  await provider.getByRole('button', { name: 'Antigravity Primary allowance details' }).click()
-  await expect(provider.getByTestId('allowance-account-provider-verify')).toHaveText('csp85123@gmail.com')
-
   // A fresh response can establish a hold; the returned URL stays visible in the new panel.
-  await alert.getByTestId('account-hold-refresh').click()
+  await more.click()
+  await page.getByText('View link', { exact: true }).click()
   const holdPanel = provider.getByTestId('allowance-account-hold-provider-verify')
   await expect(holdPanel.getByLabel('Verification link', { exact: true })).toHaveValue(actionUrl(6))
   expect(context.pages()).toEqual([page])
@@ -1592,15 +1594,20 @@ test('legacy appeal retries missing links and request errors, then recovers with
   const alert = row.getByTestId(`allowance-verification-${providerId}`)
   await expect(row.getByText('Stale', { exact: true })).toBeVisible()
   await expect(row.getByText('Weekly window', { exact: true })).toBeVisible()
+  await expect(alert).toHaveCount(0)
+
+  await row.getByRole('button', { name: 'Appeal Account allowance details' }).click()
   await expect(alert).toContainText('Showing the last successful result because this refresh failed.')
   await expect(alert.getByText('Account appeal required')).toBeVisible()
   await expect(alert.getByText('appeal@example.test')).toBeVisible()
   await expect(alert.getByTestId('account-hold-action-link')).toHaveAccessibleName('Open appeal link')
 
   const refresh = alert.getByTestId('account-hold-refresh')
+  const more = alert.getByTestId('account-hold-more')
   const feedback = alert.getByTestId('account-hold-feedback')
   const linkInput = alert.getByLabel('Appeal link', { exact: true })
-  await refresh.click()
+  await more.click()
+  await page.getByText('View link', { exact: true }).click()
   await expect(feedback).toBeVisible()
   await expect(linkInput).toHaveCount(0)
 
@@ -1608,7 +1615,8 @@ test('legacy appeal retries missing links and request errors, then recovers with
   await expect(feedback).toContainText('Provider allowances could not be refreshed.')
   await expect(linkInput).toHaveCount(0)
 
-  await refresh.click()
+  await more.click()
+  await page.getByText('View link', { exact: true }).click()
   await expect(linkInput).toHaveValue(freshUrl)
   await expect(feedback).toHaveCount(0)
 
@@ -1657,14 +1665,17 @@ test('verification alert stays readable without overflow on a 320px Chinese view
   const row = page.getByTestId('allowance-provider-provider-narrow-verify')
   const alert = row.getByTestId('allowance-verification-provider-narrow-verify')
   await expect(row.getByText('需要验证', { exact: true })).toBeVisible()
-  await expect(alert.getByText('账号需要身份验证')).toBeVisible()
-  await expect(alert.getByText('对应账号')).toBeVisible()
-  await expect(alert.getByText('very-long-account-name-for-verification@example.test')).toBeVisible()
+  await expect(alert).toHaveCount(0)
 
   const overflowCollapsed = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   )
   expect(overflowCollapsed).toBeLessThanOrEqual(0)
+
+  await row.getByRole('button', { name: 'Google Antigravity 额度详情' }).click()
+  await expect(alert.getByText('账号需要身份验证')).toBeVisible()
+  await expect(alert.getByText('对应账号')).toBeVisible()
+  await expect(alert.getByText('very-long-account-name-for-verification@example.test')).toBeVisible()
 
   // 复制失败时提示错误并展示本次取得的链接，供手动复制。
   await alert.getByTestId('account-hold-more').click()
