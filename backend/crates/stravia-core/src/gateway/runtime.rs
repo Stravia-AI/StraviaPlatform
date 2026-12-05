@@ -32,22 +32,6 @@ const FIRST_ALLOWANCE_SAMPLE_DELAY: Duration = Duration::from_secs(2);
 const BACKGROUND_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const BACKGROUND_MARKETPLACE_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
-fn validate_account_hold_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 4096 {
-        return None;
-    }
-    let parsed = url::Url::parse(trimmed).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || parsed.host().is_none()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return None;
-    }
-    Some(parsed.into())
-}
-
 struct SuspendedAllowanceProviders {
     ids: std::collections::HashSet<String>,
     refreshable: Vec<(String, Option<i64>)>,
@@ -1255,11 +1239,11 @@ impl Gateway {
         evidence.action_url = evidence
             .action_url
             .as_deref()
-            .and_then(validate_account_hold_url);
+            .and_then(crate::admin::provider_account_hold::validate_account_hold_url);
         evidence.learn_more_url = evidence
             .learn_more_url
             .as_deref()
-            .and_then(validate_account_hold_url);
+            .and_then(crate::admin::provider_account_hold::validate_account_hold_url);
         evidence.account_label = evidence
             .account_label
             .as_deref()

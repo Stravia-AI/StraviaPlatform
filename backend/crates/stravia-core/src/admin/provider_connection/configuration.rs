@@ -208,7 +208,9 @@ fn validate_field_value(field: &ConfigField, value: &Value) -> Result<(), Locali
                     &max_length.to_string(),
                 ));
             }
-            if let Some(pattern) = &field.pattern {
+            if let Some(pattern) = &field.pattern
+                && (field.required || !value.is_empty())
+            {
                 let regex = regex::Regex::new(pattern)
                     .map_err(|_| messages::config_invalid_pattern(&field.key))?;
                 if !regex.is_match(value) {
@@ -309,5 +311,35 @@ mod image_base_url_tests {
             validate_provider_base_url("https://example.com/base/v1/").unwrap(),
             "https://example.com/base/v1"
         );
+    }
+
+    #[test]
+    fn optional_string_field_with_pattern_allows_empty_value() {
+        use super::validate_field_value;
+        use serde_json::json;
+        use stravia_vendor_sdk::{ConfigField, ConfigFieldKind, LocalizedText};
+
+        let mut field = ConfigField {
+            key: "acp_workspace_dir".into(),
+            label: LocalizedText::english("Workspace"),
+            description: None,
+            kind: ConfigFieldKind::String { multiline: false },
+            required: false,
+            default_json: None,
+            pattern: Some(r"^/[^\r\n\x00]+$".into()),
+            min: None,
+            max: None,
+            max_length: Some(512),
+            secret: false,
+            visible_when: None,
+            group: None,
+        };
+
+        assert!(validate_field_value(&field, &json!("")).is_ok());
+        assert!(validate_field_value(&field, &json!("/workspace")).is_ok());
+        assert!(validate_field_value(&field, &json!("relative/path")).is_err());
+
+        field.required = true;
+        assert!(validate_field_value(&field, &json!("")).is_err());
     }
 }

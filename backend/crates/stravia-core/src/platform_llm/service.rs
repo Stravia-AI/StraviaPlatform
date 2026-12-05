@@ -363,36 +363,40 @@ fn extract_json_object(raw: &str) -> Option<Map<String, Value>> {
     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(candidate) {
         return Some(map);
     }
-    let start = candidate.find('{')?;
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (offset, ch) in candidate[start..].char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_string = true,
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    let slice = &candidate[start..=start + offset];
-                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(slice) {
-                        return Some(map);
-                    }
-                    break;
+    let mut search_from = 0usize;
+    while let Some(rel_start) = candidate[search_from..].find('{') {
+        let start = search_from + rel_start;
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (offset, ch) in candidate[start..].char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
                 }
+                continue;
             }
-            _ => {}
+            match ch {
+                '"' => in_string = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let slice = &candidate[start..=start + offset];
+                        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(slice) {
+                            return Some(map);
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
         }
+        search_from = start + 1;
     }
     None
 }

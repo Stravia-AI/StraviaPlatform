@@ -526,3 +526,53 @@ async fn generate_provider_config_group_uses_admin_internal_without_api_key() ->
     assert_eq!(spec.thinking_level, Some(ThinkingLevel::Off));
     Ok(())
 }
+
+#[test]
+fn extract_json_object_skips_non_json_braces_in_preamble() {
+    let raw = "Here is the config preserving {{builtin_tools}}:\n```json\n{\"acp_workspace_dir\":\"/work/repo\",\"acp_append_prompt\":\"Do not call {{builtin_tools}}.\"}\n```";
+    let workspace_field = stravia_vendor_sdk::ConfigField {
+        key: "acp_workspace_dir".into(),
+        label: stravia_vendor_sdk::LocalizedText::english("Workspace"),
+        description: None,
+        kind: stravia_vendor_sdk::ConfigFieldKind::String { multiline: false },
+        required: false,
+        default_json: None,
+        pattern: Some(r"^/[^\r\n\x00]+$".into()),
+        min: None,
+        max: None,
+        max_length: Some(512),
+        secret: false,
+        visible_when: None,
+        group: None,
+    };
+    let prompt_field = stravia_vendor_sdk::ConfigField {
+        key: "acp_append_prompt".into(),
+        label: stravia_vendor_sdk::LocalizedText::english("Prompt"),
+        description: None,
+        kind: stravia_vendor_sdk::ConfigFieldKind::String { multiline: true },
+        required: false,
+        default_json: Some("\"Never call {{builtin_tools}}.\"".into()),
+        pattern: None,
+        min: None,
+        max: None,
+        max_length: Some(4096),
+        secret: false,
+        visible_when: None,
+        group: None,
+    };
+    let parsed =
+        super::service::validate_generated_group_values(&[&workspace_field, &prompt_field], raw)
+            .expect("should skip {{builtin_tools}} braces and parse the JSON object");
+    assert_eq!(
+        parsed
+            .get("acp_workspace_dir")
+            .and_then(serde_json::Value::as_str),
+        Some("/work/repo")
+    );
+    assert_eq!(
+        parsed
+            .get("acp_append_prompt")
+            .and_then(serde_json::Value::as_str),
+        Some("Do not call {{builtin_tools}}.")
+    );
+}

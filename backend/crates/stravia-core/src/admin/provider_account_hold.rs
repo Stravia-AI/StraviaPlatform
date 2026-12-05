@@ -7,6 +7,30 @@ use super::provider_allowance::ProviderAllowanceErrorCategory;
 use super::provider_connection::probe_saved_connection;
 use crate::db::models::{ProviderAccountHold, ProviderConnectionCheckResult};
 
+const MAX_ACCOUNT_HOLD_URL_LEN: usize = 4096;
+
+/// Validate an upstream-supplied verification/appeal/help URL before storing
+/// or returning it to clients: absolute `http(s)` only, no embedded userinfo,
+/// no ASCII control characters, and bounded length.
+pub(crate) fn validate_account_hold_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ACCOUNT_HOLD_URL_LEN
+        || trimmed.bytes().any(|byte| byte <= 0x1f || byte == 0x7f)
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    Some(parsed.into())
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ProviderAccountHoldResumeInput {
     /// `true`: manual reset — clear the account hold immediately without probing
@@ -96,26 +120,28 @@ impl AdminService {
         }
 
         if self.supports_provider_allowance(&provider) {
-            let snapshot = self.probe_provider_allowance(provider_id).await?;
+            let probe = self.probe_provider_allowance(provider_id).await?;
             let remaining_hold = self.get_provider_account_hold(provider_id).await?;
             return Ok(Some(if let Some(mut hold) = remaining_hold {
-                let mut error = snapshot.and_then(|item| item.error);
-                // The stored hold supplies status and metadata, not this probe's links.
-                (hold.action_url, hold.learn_more_url) = error
-                    .as_mut()
-                    .filter(|error| {
-                        error.category == ProviderAllowanceErrorCategory::VerificationRequired
-                    })
-                    .and_then(|error| error.verification.take())
-                    .map(|verification| (verification.url, verification.learn_more_url))
+                let (fresh_links, error) = probe
+                    .map(|probe| (probe.fresh_links, probe.snapshot.error))
                     .unwrap_or_default();
+                // The stored hold supplies status and metadata, not this probe's links.
+                (hold.action_url, hold.learn_more_url) = fresh_links.unwrap_or_default();
                 ProviderAccountHoldResumeResult {
                     provider_id: provider.id,
                     status: ProviderAccountHoldResumeStatus::StillHeld,
                     forced: false,
                     probe: Some("allowance".into()),
                     account_hold: Some(hold),
-                    message: error.map(|error| error.message),
+                    // Ordinary verification-required errors are already represented
+                    // by `status: still_held` + `account_hold.reason`; only surface
+                    // diagnostic probe failures (timeout, disabled, etc.) as message.
+                    message: error
+                        .filter(|error| {
+                            error.category != ProviderAllowanceErrorCategory::VerificationRequired
+                        })
+                        .map(|error| error.message),
                 }
             } else {
                 ProviderAccountHoldResumeResult {
@@ -141,7 +167,18 @@ impl AdminService {
             }));
         };
         (hold.action_url, hold.learn_more_url) = signal
-            .map(|signal| (signal.action_url, signal.learn_more_url))
+            .map(|signal| {
+                (
+                    signal
+                        .action_url
+                        .as_deref()
+                        .and_then(validate_account_hold_url),
+                    signal
+                        .learn_more_url
+                        .as_deref()
+                        .and_then(validate_account_hold_url),
+                )
+            })
             .unwrap_or_default();
 
         let message = match check {
@@ -221,6 +258,27 @@ mod tests {
                 proxy_mode: "none".into(),
             })
             .await
+    }
+
+    #[test]
+    fn validate_account_hold_url_rejects_unsafe_or_control_char_urls() {
+        assert_eq!(
+            validate_account_hold_url("  https://accounts.google.com/verify?plt=1  ").as_deref(),
+            Some("https://accounts.google.com/verify?plt=1")
+        );
+        for invalid in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://user:pass@evil.example/x",
+            "https://user@evil.example/x",
+            "https://accounts.google.com/verify\nmalicious",
+            "https://accounts.google.com/verify\tmalicious",
+            &format!("https://accounts.google.com/{}", "a".repeat(4096)),
+        ] {
+            assert_eq!(validate_account_hold_url(invalid), None, "{invalid:?}");
+        }
     }
 
     #[tokio::test]

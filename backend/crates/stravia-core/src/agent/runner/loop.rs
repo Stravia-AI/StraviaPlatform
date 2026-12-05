@@ -580,8 +580,18 @@ impl AgentRunner {
                                         cancellation.clone(),
                                         stravia_runtime_contract::Deadline::fixed(turn_deadline),
                                     )
-                                    .with_lineage(turn_lineage)
+                                    .with_lineage(turn_lineage);
+                            let can_handle_tool_feedback = !finalizing
+                                && record
+                                    .spec
+                                    .budgets
+                                    .tool_calls
+                                    .is_none_or(|limit| tool_calls < limit)
+                                && model_turns.saturating_add(1) < record.spec.budgets.model_turns;
+                            if can_handle_tool_feedback {
+                                turn_input = turn_input
                                     .with_tool_feedback_alias(tool_feedback_alias.clone());
+                            }
                             if let Some(observer) = observation.as_ref() {
                                 turn_input = turn_input.with_observer(observer.for_agent_turn());
                             }

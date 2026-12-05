@@ -451,13 +451,12 @@ const CHECKPOINT_EXPERIMENT_KEY: &str = "CASCADE_USE_EXPERIMENT_CHECKPOINTER";
 const CHECKPOINT_EXPERIMENT_PREFIX: &str = "CASCADE_USE_EXPERIMENT_CHECKPOINTER/";
 const CONTEXT_WINDOW_EXPERIMENT_PREFIX: &str =
     "CASCADE_USE_EXPERIMENT_CHECKPOINTER/context-window_";
-const CONTEXT_WINDOW_OPTIONS_KEY: &str = "context-window-options";
 
 /// Resolves the effective compaction/context limit for a model, lifting `limit.context` to the
 /// highest enabled server-granted checkpointer / context-window tier when present in the model's
 /// merged `modelExperiments` (`CASCADE_USE_EXPERIMENT_CHECKPOINTER` and
-/// `CASCADE_USE_EXPERIMENT_CHECKPOINTER/*`, plus `context-window-options` backed by a checkpointer
-/// entry), clamped to the model's safe ceiling (`ClampCheckpointConfigForModelInfo`).
+/// `CASCADE_USE_EXPERIMENT_CHECKPOINTER/*`), clamped to the model's safe ceiling
+/// (`ClampCheckpointConfigForModelInfo`).
 /// Falls back to [`agy_compaction_threshold`] when the server sends no checkpointer experiment.
 pub(crate) fn resolve_compaction_context_limit(
     max_tokens: i64,
@@ -541,7 +540,7 @@ fn parse_checkpoint_override(raw: &str) -> CheckpointLimitParse {
     let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) else {
         return CheckpointLimitParse::DisabledOrInvalid;
     };
-    if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+    if obj.get("enabled").and_then(Value::as_bool) != Some(true) {
         return CheckpointLimitParse::DisabledOrInvalid;
     }
     let limit = obj
@@ -605,39 +604,6 @@ fn resolve_server_max_checkpoint_limit(experiments: &BTreeMap<&str, &Value>) -> 
                 }
             }
             CheckpointLimitParse::DisabledOrInvalid => {}
-        }
-    }
-    if let Some(raw_options) = experiments
-        .get(CONTEXT_WINDOW_OPTIONS_KEY)
-        .and_then(|value| experiment_string_value(value))
-        && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw_options)
-        && let Some(options) = obj.get("options").and_then(Value::as_array)
-    {
-        for option in options {
-            let Some(name) = option
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
-            else {
-                continue;
-            };
-            let lookup = format!("{CONTEXT_WINDOW_EXPERIMENT_PREFIX}{name}");
-            let Some(raw_checkpoint) = experiments
-                .get(lookup.as_str())
-                .and_then(|value| experiment_string_value(value))
-            else {
-                continue;
-            };
-            match parse_checkpoint_override(raw_checkpoint) {
-                CheckpointLimitParse::Enabled(limit) => record(limit),
-                CheckpointLimitParse::EnabledNoLimit => {
-                    if let Some(limit) = parse_context_window_name_tokens(name) {
-                        record(limit);
-                    }
-                }
-                CheckpointLimitParse::DisabledOrInvalid => {}
-            }
         }
     }
     best
@@ -1432,5 +1398,29 @@ mod tests {
         assert_eq!(limit_of("gemini-shared-ignored"), 512_000);
         // 512K exceeds 200_000 - 64_000 ceiling → clamped to 136_000.
         assert_eq!(limit_of("claude-200k-clamped"), 136_000);
+    }
+
+    #[test]
+    fn parse_checkpoint_override_requires_explicit_enabled_true() {
+        assert!(matches!(
+            parse_checkpoint_override("{}"),
+            CheckpointLimitParse::DisabledOrInvalid
+        ));
+        assert!(matches!(
+            parse_checkpoint_override(r#"{"max_token_limit":"900000"}"#),
+            CheckpointLimitParse::DisabledOrInvalid
+        ));
+        assert!(matches!(
+            parse_checkpoint_override(r#"{"enabled":false,"max_token_limit":"900000"}"#),
+            CheckpointLimitParse::DisabledOrInvalid
+        ));
+        assert!(matches!(
+            parse_checkpoint_override(r#"{"enabled":true}"#),
+            CheckpointLimitParse::EnabledNoLimit
+        ));
+        assert!(matches!(
+            parse_checkpoint_override(r#"{"enabled":true,"max_token_limit":"512000"}"#),
+            CheckpointLimitParse::Enabled(512_000)
+        ));
     }
 }

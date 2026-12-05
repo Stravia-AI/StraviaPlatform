@@ -349,7 +349,10 @@ async function requestVerificationLinks(provider: VisibleProvider) {
     const verification = snapshot.error.verification
     return verificationLinks(verification?.url, verification?.learn_more_url)
   }
-  if (snapshot.status === 'fresh' && !snapshot.error && !snapshot.account_hold) {
+  if (snapshot.error) {
+    return { message: allowanceErrorMessage(snapshot.error.category) }
+  }
+  if (snapshot.status === 'fresh' && !snapshot.account_hold) {
     toast.success(m.allowances_refreshed_provider({ provider: provider.target.provider_name }))
   }
   return null
@@ -736,13 +739,11 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
   {/if}
 {/snippet}
 
-{#snippet providerAlerts(provider: VisibleProvider)}
+{#snippet providerInlineAlerts(provider: VisibleProvider)}
   {@const snapshot = provider.snapshot}
   {@const accountHold = snapshot?.account_hold ?? provider.target.account_hold ?? null}
-  {@const legacyVerification =
-    !accountHold && !provider.credentialInvalid && snapshot?.error?.category === 'verification_required'
-      ? { kind: snapshot.error.verification?.kind ?? 'verify' }
-      : undefined}
+  {@const hasVerificationPanel =
+    Boolean(accountHold) || (!provider.credentialInvalid && snapshot?.error?.category === 'verification_required')}
   {#if provider.credentialInvalid}
     <Alert.Root
       variant={snapshot?.status === 'stale' ? 'warning' : 'destructive'}
@@ -761,18 +762,7 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
       </Alert.Description>
     </Alert.Root>
   {/if}
-  {#if accountHold || legacyVerification}
-    <ProviderAccountHoldPanel
-      providerId={provider.target.provider_id}
-      providerName={provider.target.provider_name}
-      hold={accountHold ?? undefined}
-      {legacyVerification}
-      requestAllowanceLinks={legacyVerification ? () => requestVerificationLinks(provider) : undefined}
-      disabled={Boolean(legacyVerification) && !provider.canRefresh}
-      fallbackAccountLabel={snapshot?.account_label}
-      descriptionPrefix={snapshot?.status === 'stale' ? m.allowances_stale_message() : undefined}
-      testId={`allowance-${accountHold ? 'account-hold' : 'verification'}-${provider.target.provider_id}`} />
-  {:else if !provider.credentialInvalid && snapshot?.error}
+  {#if !hasVerificationPanel && !provider.credentialInvalid && snapshot?.error}
     <Alert.Root variant={snapshot.status === 'stale' ? 'warning' : 'destructive'} role="status">
       <Alert.Description>
         {snapshot.status === 'stale' ? `${m.allowances_stale_message()} ` : ''}{allowanceErrorMessage(
@@ -780,6 +770,27 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
         )}
       </Alert.Description>
     </Alert.Root>
+  {/if}
+{/snippet}
+
+{#snippet providerExpandedAlerts(provider: VisibleProvider)}
+  {@const snapshot = provider.snapshot}
+  {@const accountHold = snapshot?.account_hold ?? provider.target.account_hold ?? null}
+  {@const legacyVerification =
+    !accountHold && !provider.credentialInvalid && snapshot?.error?.category === 'verification_required'
+      ? { kind: snapshot.error.verification?.kind ?? 'verify' }
+      : undefined}
+  {#if accountHold || legacyVerification}
+    <ProviderAccountHoldPanel
+      providerId={provider.target.provider_id}
+      providerName={provider.target.provider_name}
+      hold={accountHold ?? undefined}
+      {legacyVerification}
+      requestAllowanceLinks={legacyVerification ? () => requestVerificationLinks(provider) : undefined}
+      disabled={!provider.canRefresh}
+      fallbackAccountLabel={snapshot?.account_label}
+      descriptionPrefix={snapshot?.status === 'stale' ? m.allowances_stale_message() : undefined}
+      testId={`allowance-${accountHold ? 'account-hold' : 'verification'}-${provider.target.provider_id}`} />
   {/if}
   {#if snapshot?.missing_guarded_keys?.length}
     <Alert.Root variant="warning">
@@ -908,10 +919,11 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
   {@const providerCondition = worstAllowanceCondition(provider.allowances.map(effectiveAllowanceCondition))}
   {@const refreshingProvider = provider.refreshing}
   {@const expanded = expandedProviderIds.has(providerId)}
-  {@const hasAlerts =
-    provider.credentialInvalid ||
-    Boolean(accountHold) ||
-    Boolean(snapshot?.error) ||
+  {@const hasVerificationPanel =
+    Boolean(accountHold) || (!provider.credentialInvalid && snapshot?.error?.category === 'verification_required')}
+  {@const hasInlineAlerts = provider.credentialInvalid || (!hasVerificationPanel && Boolean(snapshot?.error))}
+  {@const hasExpandedAlerts =
+    hasVerificationPanel ||
     Boolean(snapshot?.missing_guarded_keys?.length) ||
     provider.guardError != null ||
     provider.refreshError != null}
@@ -947,7 +959,12 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
                 tone={conditionStatusTone(providerCondition)} />
             {/if}
             {#if accountHold}
-              <span class="relative z-10 inline-flex"><AccountHoldBadge hold={accountHold} /></span>
+              <span class="relative z-10 inline-flex">
+                <AccountHoldBadge
+                  hold={accountHold}
+                  {expanded}
+                  onclick={() => setProviderExpanded(providerId, !expanded)} />
+              </span>
             {/if}
             {#if suspension}
               <span class="relative z-10 inline-flex"><AllowanceSuspension {suspension} /></span>
@@ -980,12 +997,15 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
               aria-label={m.allowances_loading()} />{:else}<RefreshCwIcon />{/if}
         </Button>
       </div>
-      {#if hasAlerts}
-        <div class="grid gap-2 px-2 pb-3 @md:ps-8">{@render providerAlerts(provider)}</div>
+      {#if hasInlineAlerts}
+        <div class="grid gap-2 px-2 pb-3 @md:ps-8">{@render providerInlineAlerts(provider)}</div>
       {/if}
       <!-- Collapsible.Content 收起时仍保留隐藏 DOM；只在展开时渲染详情，避免每行常驻一份明细与开关 -->
       {#if expanded}
         <Collapsible.Content class="border-t bg-muted/10 px-2 pb-2 @md:ps-8">
+          {#if hasExpandedAlerts}
+            <div class="grid gap-2 pt-2.5">{@render providerExpandedAlerts(provider)}</div>
+          {/if}
           <Collapsible.Root>
             {#if snapshot?.account_label || snapshot?.plan_label || snapshot?.resets?.grants.length}
               <div class="flex min-h-10 min-w-0 items-center gap-2">

@@ -1018,6 +1018,55 @@ async fn unmatched_or_unnegotiated_feedback_calls_are_not_allowed() {
 }
 
 #[tokio::test]
+async fn tool_feedback_alias_omitted_when_tool_budget_or_finalization_precludes_feedback_round() {
+    let seen_aliases = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen_clone = Arc::clone(&seen_aliases);
+    let model = Arc::new(FeedbackTestModel {
+        step: AtomicUsize::new(0),
+        enabled: true,
+        respond: move |_step, input: &TurnInput| {
+            seen_clone.lock().push(input.tool_feedback_alias.clone());
+            let mut response = AiResponse::new("response", "model-1");
+            response.push_output_text(r#"{"answer":"done"}"#);
+            response
+        },
+    });
+    let mut spec = definition();
+    spec.budgets.tool_calls = Some(0);
+    let registry = AgentDefinitionRegistry::default();
+    registry.synchronize(vec![spec]).await.expect("synchronize");
+    registry
+        .patch_config(
+            &AgentDefinitionId::new("research"),
+            AgentDefinitionConfig {
+                enabled: true,
+                model_id: Some("model-1".into()),
+                thinking_level: Some(stravia_runtime_contract::thinking::ThinkingLevel::Medium),
+            },
+        )
+        .await
+        .expect("enable Definition");
+    let turns: Arc<dyn TurnChainStore> = Arc::new(crate::turn_chain::test_store().await);
+    let runner = AgentRunner::new(registry, model, vec![Arc::new(EchoTool)], turns).unwrap();
+    let events = runner
+        .run(AgentInput {
+            principal: Principal::new("owner"),
+            definition_id: AgentDefinitionId::new("research"),
+            parent_turn_id: None,
+            prompt: "question".into(),
+            artifacts: Vec::new(),
+            cancellation: CancellationToken::new(),
+        })
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        matches!(events.last(), Some(AgentEvent::Completed(_))),
+        "{events:?}"
+    );
+    assert_eq!(*seen_aliases.lock(), vec![None]);
+}
+
+#[tokio::test]
 async fn request_content_hook_processes_tool_loop_inputs_once_and_reuses_parent_turn_history() {
     use stravia_runtime_contract::hook::{
         ActionBatch, Hook, HookAction, HookDescriptor, HookEvent, HookSession, RequestPatch,
