@@ -189,6 +189,7 @@ export class ProviderAllowanceReadController {
           ? { ...baseSnapshot, account_hold: effectiveAccountHold }
           : baseSnapshot
       const failed = snapshot == null && Boolean(result?.isError)
+      const held = effectiveAccountHold != null
       const settledObserver =
         result != null &&
         result.dataUpdatedAt >= targets.dataUpdatedAt &&
@@ -209,7 +210,7 @@ export class ProviderAllowanceReadController {
           : { ...target, refreshing },
         snapshot,
         pending: snapshot == null && refreshing && !failed && !invalid,
-        unchecked: snapshot == null && !refreshing && !failed && !invalid,
+        unchecked: snapshot == null && !refreshing && !failed && !invalid && !held,
         failed,
         refreshing,
         credentialInvalid: invalid,

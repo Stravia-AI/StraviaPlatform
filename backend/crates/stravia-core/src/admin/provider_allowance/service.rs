@@ -657,6 +657,12 @@ impl AdminService {
                 .lock()
                 .await
                 .contains_key(&inflight_key);
+            if snapshot.is_none()
+                && !pending
+                && let Some(hold) = self.get_provider_account_hold(&provider.id).await?
+            {
+                snapshot = Some(account_held_snapshot(self, &provider, &identity, hold).await);
+            }
             targets.push(allowance_target(self, &provider, snapshot, pending).await?);
         }
         Ok(targets)
@@ -1632,6 +1638,9 @@ fn provider_configuration_digest(
     Ok(digest)
 }
 
+/// OAuth 额度缓存键绑定到稳定连接身份（`connection_id` 等，重新授权会生成新 `connection_id`），
+/// 不包含会周期性轮换的 `access_token`、`refresh_token`、`expires_at` 及含原始令牌的 `meta`，
+/// 避免后台或推理路径自动续期令现有额度缓存失效并把页面打回「尚未检测」。
 fn provider_identity_with_oauth(
     mut digest: Sha256,
     credential: Option<&OAuthCredential>,
@@ -1639,12 +1648,10 @@ fn provider_identity_with_oauth(
     if let Some(credential) = credential {
         for value in [
             credential.connection_id.as_str(),
-            credential.access_token.as_str(),
-            credential.refresh_token.as_deref().unwrap_or_default(),
-            credential.expires_at.as_deref().unwrap_or_default(),
+            credential.driver_key.as_str(),
+            credential.scheme.as_str(),
             credential.resource_url.as_deref().unwrap_or_default(),
             credential.subject_id.as_deref().unwrap_or_default(),
-            credential.meta.as_str(),
         ] {
             digest.update(value.as_bytes());
             digest.update([0]);
@@ -2570,6 +2577,68 @@ mod tests {
             state.cached("new-token-identity").await.is_none(),
             "carried stale snapshot must not extend original last-good retention"
         );
+    }
+
+    #[test]
+    fn oauth_identity_is_stable_across_token_refresh_and_changes_on_reauthorization() {
+        let base_digest = || {
+            let mut digest = Sha256::new();
+            digest.update(b"provider-config");
+            digest
+        };
+        let initial = OAuthCredential {
+            provider_id: "provider-1".into(),
+            connection_id: "conn-1".into(),
+            driver_key: "antigravity".into(),
+            scheme: "oauth_auth_code_pkce".into(),
+            access_token: "access-1".into(),
+            refresh_token: Some("refresh-1".into()),
+            expires_at: Some("2026-12-05T10:00:00Z".into()),
+            resource_url: Some("https://api.example.test".into()),
+            subject_id: Some("sub-1".into()),
+            scopes: r#"["openid"]"#.into(),
+            meta: r#"{"access_token":"access-1","expires_in":3600}"#.into(),
+            status: "connected".into(),
+            status_version: 1,
+            last_error: None,
+            last_refresh_at: None,
+            created_at: "2026-12-05T09:00:00Z".into(),
+            updated_at: "2026-12-05T09:00:00Z".into(),
+        };
+        let refreshed = OAuthCredential {
+            access_token: "access-2".into(),
+            refresh_token: Some("refresh-2".into()),
+            expires_at: Some("2026-12-05T11:00:00Z".into()),
+            meta: r#"{"access_token":"access-2","refresh_token":"refresh-2","expires_in":3600}"#
+                .into(),
+            status_version: 3,
+            last_refresh_at: Some("2026-12-05T10:00:00Z".into()),
+            updated_at: "2026-12-05T10:00:00Z".into(),
+            ..initial.clone()
+        };
+        let reauthorized = OAuthCredential {
+            connection_id: "conn-2".into(),
+            ..refreshed.clone()
+        };
+        let different_subject = OAuthCredential {
+            subject_id: Some("sub-2".into()),
+            ..initial.clone()
+        };
+
+        let initial_id = provider_identity_with_oauth(base_digest(), Some(&initial));
+        let refreshed_id = provider_identity_with_oauth(base_digest(), Some(&refreshed));
+        let reauthorized_id = provider_identity_with_oauth(base_digest(), Some(&reauthorized));
+        let different_subject_id =
+            provider_identity_with_oauth(base_digest(), Some(&different_subject));
+        let disconnected_id = provider_identity_with_oauth(base_digest(), None);
+
+        assert_eq!(
+            initial_id, refreshed_id,
+            "OAuth token/meta rotation on the same connection must keep the cache identity"
+        );
+        assert_ne!(initial_id, reauthorized_id);
+        assert_ne!(initial_id, different_subject_id);
+        assert_ne!(initial_id, disconnected_id);
     }
 
     #[tokio::test]

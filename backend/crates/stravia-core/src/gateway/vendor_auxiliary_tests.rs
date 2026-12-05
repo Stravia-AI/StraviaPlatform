@@ -1743,6 +1743,195 @@ async fn codex_expired_allowance_refreshes_then_non_401_failure_returns_error_sn
 }
 
 #[tokio::test]
+async fn codex_oauth_refresh_preserves_cached_allowance_and_reconnect_clears_invalid_snapshot()
+-> anyhow::Result<()> {
+    let refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let refresh_calls_for_server = refresh_calls.clone();
+    let server = local_tls_server(4, move |request| {
+        if request.path == "/backend-api/wham/usage" {
+            return LocalResponse::json(json!({
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": 20.0,
+                        "limit_window_seconds": 18000,
+                        "reset_at": 1800000000
+                    }
+                }
+            }));
+        }
+        if request.path == "/backend-api/wham/rate-limit-reset-credits" {
+            return LocalResponse::json(json!({
+                "available_count": 0,
+                "credits": []
+            }));
+        }
+        let n = refresh_calls_for_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        LocalResponse::json(json!({
+            "access_token": format!("synthetic-rotated-access-{n}"),
+            "refresh_token": format!("synthetic-rotated-refresh-{n}"),
+            "expires_in": 3600
+        }))
+    })
+    .await?;
+    let (_directory, gateway) = gateway_for(&server, &["openai-codex"]).await?;
+    let provider = synthetic_oauth_provider(&gateway, "openai-codex", false).await?;
+
+    // 先拉取一次额度并写入缓存。
+    let initial = with_real_time_limit(gateway.admin().refresh_provider_allowance(&provider.id))
+        .await??
+        .context("initial fresh allowance snapshot")?;
+    assert_eq!(initial.status, ProviderAllowanceStatus::Fresh);
+
+    // 后台/手动续期轮换 access_token、refresh_token、expires_at 与 meta 后，
+    // 同一 connection_id 下的缓存快照必须保持命中，不能回退成「尚未检测」。
+    with_real_time_limit(gateway.admin().reconnect_provider_oauth(&provider.id)).await??;
+    let targets = gateway.admin().list_provider_allowance_targets().await?;
+    let target = targets
+        .iter()
+        .find(|target| target.provider_id == provider.id)
+        .context("codex allowance target after OAuth refresh")?;
+    assert!(
+        !target.refreshing,
+        "pure read target list must not trigger a new refresh"
+    );
+    assert_eq!(
+        target.snapshot.as_ref().map(|snapshot| snapshot.status),
+        Some(ProviderAllowanceStatus::Fresh),
+        "OAuth token refresh on the same connection must preserve cached allowance snapshot"
+    );
+    assert_eq!(
+        gateway
+            .admin()
+            .lookup_provider_allowance(&provider.id)
+            .await?,
+        crate::admin::provider_allowance::ProviderAllowanceLookup::Snapshot(Box::new(
+            initial.clone()
+        ))
+    );
+
+    // 当凭据曾被标为失效并缓存了 invalid_credential_snapshot 后，
+    // 重新连接成功必须清掉旧的失效快照，避免页面滞留凭据异常提示。
+    let refreshed_oauth = gateway
+        .storage
+        .oauth_credentials()
+        .get(&provider.id)
+        .await?
+        .context("refreshed oauth credential")?;
+    let marked = gateway
+        .storage
+        .providers()
+        .mark_credential_invalid(
+            &provider.id,
+            crate::db::models::ProviderCredentialVersion {
+                provider_revision: provider.revision,
+                oauth_status_version: Some(refreshed_oauth.status_version),
+            },
+        )
+        .await?;
+    assert!(marked, "credential invalidation CAS should succeed");
+    let invalid_targets = gateway.admin().list_provider_allowance_targets().await?;
+    let invalid_target = invalid_targets
+        .iter()
+        .find(|target| target.provider_id == provider.id)
+        .context("invalid credential target")?;
+    assert_eq!(
+        invalid_target
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.error.as_ref())
+            .map(|error| error.category),
+        Some(crate::admin::provider_allowance::ProviderAllowanceErrorCategory::Authentication)
+    );
+
+    with_real_time_limit(gateway.admin().reconnect_provider_oauth(&provider.id)).await??;
+    let recovered_targets = gateway.admin().list_provider_allowance_targets().await?;
+    let recovered_target = recovered_targets
+        .iter()
+        .find(|target| target.provider_id == provider.id)
+        .context("recovered target")?;
+    assert!(
+        recovered_target.snapshot.is_none(),
+        "reconnecting from credential_invalid must evict stale invalid_credential_snapshot"
+    );
+
+    let observed = with_real_time_limit(server.task).await???;
+    assert_eq!(observed.len(), 4);
+    assert_eq!(observed[0].path, "/backend-api/wham/usage");
+    assert_eq!(observed[1].path, "/backend-api/wham/rate-limit-reset-credits");
+    assert_eq!(observed[2].path, "/oauth/token");
+    assert_eq!(observed[3].path, "/oauth/token");
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_provider_allowance_targets_synthesizes_snapshot_for_uncached_account_hold()
+-> anyhow::Result<()> {
+    let server = local_tls_server(0, |_| unreachable!("no upstream requests expected")).await?;
+    let (_directory, gateway) = gateway_for(&server, &["openai-codex"]).await?;
+    let provider = synthetic_oauth_provider(&gateway, "openai-codex", false).await?;
+    let oauth = gateway
+        .storage
+        .oauth_credentials()
+        .get(&provider.id)
+        .await?
+        .context("oauth credential")?;
+
+    let recorded = gateway
+        .record_provider_account_hold(
+            &provider.id,
+            crate::db::models::ProviderAccountHoldEvidence {
+                provider_revision: provider.revision,
+                oauth_connection_id: Some(oauth.connection_id),
+                started_at_micros: chrono::Utc::now().timestamp_micros(),
+                reason: stravia_vendor_sdk::AccountHoldReason::AppealRequired,
+                source_operation: "infer".into(),
+                account_label: Some("held-user@example.test".into()),
+                action_url: Some("https://accounts.example.test/appeal".into()),
+                learn_more_url: None,
+            },
+        )
+        .await;
+    assert!(recorded);
+
+    let targets = gateway.admin().list_provider_allowance_targets().await?;
+    let target = targets
+        .iter()
+        .find(|target| target.provider_id == provider.id)
+        .context("held allowance target")?;
+    assert!(!target.refreshing);
+    assert_eq!(
+        target.account_hold.as_ref().map(|hold| hold.reason),
+        Some(stravia_vendor_sdk::AccountHoldReason::AppealRequired)
+    );
+    let snapshot = target
+        .snapshot
+        .as_ref()
+        .context("uncached held provider must synthesize account_held_snapshot instead of None")?;
+    assert_eq!(snapshot.status, ProviderAllowanceStatus::Error);
+    assert_eq!(
+        snapshot.account_label.as_deref(),
+        Some("held-user@example.test")
+    );
+    assert_eq!(
+        snapshot.account_hold.as_ref().map(|hold| hold.reason),
+        Some(stravia_vendor_sdk::AccountHoldReason::AppealRequired)
+    );
+    assert_eq!(
+        gateway
+            .admin()
+            .lookup_provider_allowance(&provider.id)
+            .await?,
+        crate::admin::provider_allowance::ProviderAllowanceLookup::Snapshot(Box::new(
+            snapshot.clone()
+        ))
+    );
+
+    let observed = with_real_time_limit(server.task).await???;
+    assert!(observed.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn list_provider_allowances_does_not_head_of_line_block_behind_a_slow_provider()
 -> anyhow::Result<()> {
     let CertifiedKey { cert, signing_key } =
