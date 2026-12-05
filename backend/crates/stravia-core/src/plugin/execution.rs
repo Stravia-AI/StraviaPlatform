@@ -260,6 +260,10 @@ impl PreparedVendorExecution {
         &self.vendor_id
     }
 
+    pub(crate) fn supports_tool_feedback(&self) -> bool {
+        self.plugin.component.descriptor().supports_tool_feedback
+    }
+
     pub(crate) fn pinned_component(&self) -> LoadedPlugin {
         self.plugin.component.clone()
     }

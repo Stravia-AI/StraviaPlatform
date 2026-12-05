@@ -376,7 +376,7 @@ impl ModelLegConsume {
     pub(super) fn begin(
         env: LegEnv<'_>,
         turn: &ModelTurn,
-        run: &InferenceRun,
+        run: &mut InferenceRun,
         projection: &mut ClientProjectionSession,
         policy: LegPolicy,
     ) -> Self {
@@ -386,9 +386,11 @@ impl ModelLegConsume {
             ingress,
             observer,
         } = env;
+        run.set_tool_feedback_enabled(turn.tool_feedback_enabled);
         projection.begin_model_leg(
             super::thinking_carrier_facts(ingress, turn.route.egress),
-            run.exposed_tool_names(),
+            run.exposed_tool_names()
+                .chain(run.negotiated_tool_feedback_alias().map(str::to_owned)),
             Some(turn.target.thinking_source()),
         );
         Self {
@@ -544,7 +546,9 @@ impl ModelLegConsume {
                 }
             }
         }
-        if !self.policy.early_platform {
+        if !self.policy.early_platform
+            || (!run.has_exposed_tools() && run.negotiated_tool_feedback_alias().is_none())
+        {
             return LegFlow::Open;
         }
         let mut completed_platform_calls = deltas
@@ -561,7 +565,7 @@ impl ModelLegConsume {
         }
         let mut completed_call_ids = HashSet::new();
         completed_platform_calls.retain(|call| {
-            run.is_exposed_tool(&call.name)
+            run.is_platform_tool(&call.name)
                 && completed_call_ids.insert(call.id.clone())
                 && !self
                     .early_platform_executions
@@ -1225,7 +1229,7 @@ mod tests {
                 observer: &fx.observer,
             },
             turn,
-            &fx.run,
+            &mut fx.run,
             &mut fx.projection,
             LegPolicy {
                 emit_live: false,

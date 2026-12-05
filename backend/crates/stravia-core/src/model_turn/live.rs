@@ -1699,6 +1699,24 @@ async fn prepare_attempt(
             .unwrap_or(model_turn_id),
     ));
     let mut metadata = BTreeMap::new();
+    if let Some(alias) = input.tool_feedback_alias.as_deref()
+        && !compact
+        && execution.supports_tool_feedback()
+        && !provider_request
+            .tools
+            .iter()
+            .flatten()
+            .any(|tool| tool.name == alias)
+        && !continuation_fallback
+            .iter()
+            .flat_map(|r| r.tools.iter().flatten())
+            .any(|tool| tool.name == alias)
+    {
+        metadata.insert(
+            stravia_vendor_sdk::tool_feedback::OPTION.into(),
+            alias.into(),
+        );
+    }
     lineage.project_vendor_metadata(&mut metadata, &input.principal, target_key.as_str());
     metadata.insert(
         "transport_affinity".into(),
@@ -2059,6 +2077,9 @@ async fn begin_attempt(
             .as_ref()
             .unwrap_or(&prepared.request),
     );
+    let tool_feedback_enabled = prepared
+        .metadata
+        .contains_key(stravia_vendor_sdk::tool_feedback::OPTION);
     let target_identity = TargetIdentity {
         actual_model: prepared.actual_model.clone(),
         provider_id: prepared.route.provider_id.clone(),
@@ -2187,6 +2208,7 @@ async fn begin_attempt(
         Ok(Ok(ready)) => {
             driver.deadline_guard = Some(deadline_guard);
             Ok(ModelTurn {
+                tool_feedback_enabled,
                 model_turn_id,
                 provider_request: effective_request,
                 route: route_context,

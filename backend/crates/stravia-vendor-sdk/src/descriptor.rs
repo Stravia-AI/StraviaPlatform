@@ -623,6 +623,10 @@ pub struct VendorDescriptor {
     pub kind: VendorKind,
     /// Provider profiles owned by this package. Profiles never merge at runtime.
     pub providers: Vec<ProviderDescriptor>,
+    /// Can return a non-executable tool error through a host-negotiated feedback alias.
+    /// Older guests omit this field; older hosts never offer the alias.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_tool_feedback: bool,
     /// Transport shapes owned by this component, selected as `plugin:<name>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub egress_shapes: Vec<crate::net::EgressShape>,
@@ -691,8 +695,26 @@ mod tests {
             canonical_format_version: 1,
             kind,
             providers,
+            supports_tool_feedback: false,
             egress_shapes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn legacy_descriptor_without_tool_feedback_does_not_opt_in() {
+        let mut descriptor = manifest("alpha", VendorKind::Dedicated, vec![provider("alpha")]);
+        let legacy = serde_json::to_value(&descriptor).unwrap();
+        assert!(legacy.get("supports_tool_feedback").is_none());
+        assert!(
+            !serde_json::from_value::<VendorDescriptor>(legacy)
+                .unwrap()
+                .supports_tool_feedback
+        );
+        descriptor.supports_tool_feedback = true;
+        assert_eq!(
+            serde_json::to_value(descriptor).unwrap()["supports_tool_feedback"],
+            true
+        );
     }
 
     #[test]

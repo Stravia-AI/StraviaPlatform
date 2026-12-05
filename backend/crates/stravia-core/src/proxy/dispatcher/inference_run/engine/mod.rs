@@ -1515,7 +1515,7 @@ struct AcquireTurnInput<'a> {
     ledger: &'a RunLedger,
     generation: &'a mut GenerationChainRun,
     lineage: crate::generation_chain::TurnLineage,
-    exposed_tools: &'a [String],
+    run: &'a mut crate::hook::InferenceRun,
 }
 
 async fn acquire_turn(input: AcquireTurnInput<'_>) -> Result<ModelTurn, RoundOutcome> {
@@ -1527,9 +1527,9 @@ async fn acquire_turn(input: AcquireTurnInput<'_>) -> Result<ModelTurn, RoundOut
         ledger,
         generation,
         mut lineage,
-        exposed_tools,
+        run,
     } = input;
-    lineage.set_exposed_tools(exposed_tools.to_vec());
+    lineage.set_exposed_tools(run.exposed_tool_names().collect());
     let mut turn_input = TurnInput::new(generation.principal.clone(), Arc::clone(request))
         .with_execution(
             request_context.cancellation.clone(),
@@ -1543,6 +1543,9 @@ async fn acquire_turn(input: AcquireTurnInput<'_>) -> Result<ModelTurn, RoundOut
         )
         .with_extra_headers(forwarded_client_headers(headers))
         .with_lineage(lineage);
+    if let Some(alias) = run.offer_tool_feedback(request) {
+        turn_input = turn_input.with_tool_feedback_alias(alias);
+    }
     turn_input.compaction_records = ledger.compaction_records.clone();
     turn_input.root_request = request_context
         .extensions
@@ -1586,11 +1589,6 @@ async fn execute_shared_model_turn(input: SharedModelTurnInput<'_>) -> RoundOutc
         ledger,
         lineage,
     } = input;
-    let exposed_tools = inference_run
-        .as_ref()
-        .expect("Inference Run before Model Turn")
-        .exposed_tool_names()
-        .collect::<Vec<_>>();
     let turn = match acquire_turn(AcquireTurnInput {
         executor: executor.as_ref(),
         headers,
@@ -1599,7 +1597,9 @@ async fn execute_shared_model_turn(input: SharedModelTurnInput<'_>) -> RoundOutc
         ledger,
         generation: &mut generation,
         lineage,
-        exposed_tools: &exposed_tools,
+        run: inference_run
+            .as_mut()
+            .expect("Inference Run before Model Turn"),
     })
     .await
     {

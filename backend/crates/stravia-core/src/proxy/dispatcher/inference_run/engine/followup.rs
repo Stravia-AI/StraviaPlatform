@@ -235,7 +235,6 @@ pub(super) async fn acquire_followup_model_turn(
         ));
     }
     enter_phase(phase, Phase::Selecting).map_err(|response| buffered_response(*response))?;
-    let exposed_tools = inference_run.exposed_tool_names().collect::<Vec<_>>();
     let turn = acquire_turn(AcquireTurnInput {
         executor,
         headers,
@@ -244,7 +243,7 @@ pub(super) async fn acquire_followup_model_turn(
         ledger,
         generation,
         lineage,
-        exposed_tools: &exposed_tools,
+        run: inference_run,
     })
     .await?;
     inference_run.set_route(turn.route.clone());

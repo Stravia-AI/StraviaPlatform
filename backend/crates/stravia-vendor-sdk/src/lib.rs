@@ -31,6 +31,7 @@ mod language_tag;
 pub mod net;
 pub mod platform;
 pub mod state;
+pub mod tool_feedback;
 
 #[cfg(test)]
 #[allow(dead_code)]

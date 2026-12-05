@@ -167,7 +167,17 @@ pub(crate) enum CompactionReceipt {
 
 pub(crate) type CompactionPublications = Arc<parking_lot::Mutex<Vec<CompactionPublication>>>;
 
+pub(crate) fn new_tool_feedback_alias() -> String {
+    format!(
+        "{}{}",
+        stravia_vendor_sdk::tool_feedback::ALIAS_PREFIX,
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
 pub struct TurnInput {
+    /// Offered only by an enclosing loop that can handle an error-only tool result.
+    pub(crate) tool_feedback_alias: Option<String>,
     pub purpose: ModelTurnPurpose,
     pub principal: Principal,
     /// Canonical input shared across attempts; target preparation owns its edits.
@@ -192,6 +202,7 @@ impl TurnInput {
         let mut request = request.into();
         Arc::make_mut(&mut request).normalize_parameters();
         Self {
+            tool_feedback_alias: None,
             purpose: ModelTurnPurpose::Generation,
             principal,
             request,
@@ -206,6 +217,11 @@ impl TurnInput {
             lineage: None,
             root_request: crate::rpm::RootRequest::default(),
         }
+    }
+
+    pub(crate) fn with_tool_feedback_alias(mut self, alias: String) -> Self {
+        self.tool_feedback_alias = Some(alias);
+        self
     }
 
     pub fn with_authorization(mut self, authorization: ModelTurnAuthorization) -> Self {
@@ -400,6 +416,7 @@ impl TargetIdentity {
 }
 
 pub struct ModelTurn {
+    pub(crate) tool_feedback_enabled: bool,
     pub(crate) model_turn_id: String,
     pub(crate) provider_request: Arc<AiRequest>,
     pub route: RouteContext,
@@ -417,6 +434,7 @@ impl ModelTurn {
     ) -> Self {
         let events = events.into_iter().collect::<Vec<_>>();
         Self {
+            tool_feedback_enabled: false,
             model_turn_id: stravia_runtime_contract::identifier::new_id(),
             target: TargetIdentity {
                 actual_model: request.model.clone(),

@@ -75,6 +75,7 @@ pub(crate) fn descriptor() -> VendorDescriptor {
         Capability::Allowance,
     ]);
     VendorDescriptor {
+        supports_tool_feedback: false,
         egress_shapes: Vec::new(),
         vendor_id: "devin".into(),
         version: semver::Version::parse(env!("CARGO_PKG_VERSION"))

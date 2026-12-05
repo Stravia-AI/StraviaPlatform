@@ -407,7 +407,9 @@ fn validate_generated_group_values_enforces_schema_and_extracts_fenced_json() {
         description: None,
         kind: ConfigFieldKind::String { multiline: true },
         required: false,
-        default_json: None,
+        default_json: Some(json!(
+            "Original {{tool_catalog}} {{_profile2}} {{not-an-identifier}}"
+        )),
         group: Some("acp_prompt".into()),
         secret: false,
         min: None,
@@ -418,16 +420,25 @@ fn validate_generated_group_values_enforces_schema_and_extracts_fenced_json() {
     };
     let fields = vec![&workspace, &append];
 
-    let fenced = "Here is the config:\n```json\n{\"acp_workspace_dir\": \" /home/sara/dev/billing \", \"acp_append_prompt\": \"Line 1\\nLine 2\", \"extra\": \"ignored\"}\n```";
+    let fenced = "Here is the config:\n```json\n{\"acp_workspace_dir\": \" /home/sara/dev/billing \", \"acp_append_prompt\": \"Line 1 {{tool_catalog}}\\nLine 2 {{_profile2}}\", \"extra\": \"ignored\"}\n```";
     let parsed = super::service::validate_generated_group_values(&fields, fenced)
         .expect("fenced JSON should validate");
     assert_eq!(parsed.len(), 2);
     assert_eq!(parsed["acp_workspace_dir"], json!("/home/sara/dev/billing"));
-    assert_eq!(parsed["acp_append_prompt"], json!("Line 1\nLine 2"));
+    assert_eq!(
+        parsed["acp_append_prompt"],
+        json!("Line 1 {{tool_catalog}}\nLine 2 {{_profile2}}")
+    );
     assert!(!parsed.contains_key("extra"));
 
+    let missing_token = r#"{"acp_workspace_dir": "/home/sara/dev", "acp_append_prompt": "{{tool_catalog}} {{ _profile2 }}"}"#;
+    let error =
+        super::service::validate_generated_group_values(&fields, missing_token).unwrap_err();
+    assert_eq!(error.code, "platform_llm_execution_failed");
+    assert!(error.message.contains("{{_profile2}}"));
+
     // Pattern mismatch (relative path) rejected.
-    let bad_path = r#"{"acp_workspace_dir": "relative/path", "acp_append_prompt": "Ok"}"#;
+    let bad_path = r#"{"acp_workspace_dir": "relative/path", "acp_append_prompt": "{{tool_catalog}} {{_profile2}}"}"#;
     assert_eq!(
         super::service::validate_generated_group_values(&fields, bad_path)
             .unwrap_err()
@@ -436,8 +447,7 @@ fn validate_generated_group_values_enforces_schema_and_extracts_fenced_json() {
     );
 
     // Single-line field containing newline rejected.
-    let bad_newline =
-        "{\"acp_workspace_dir\": \"/home/sara\\n/dev\", \"acp_append_prompt\": \"Ok\"}";
+    let bad_newline = r#"{"acp_workspace_dir": "/home/sara\n/dev", "acp_append_prompt": "{{tool_catalog}} {{_profile2}}"}"#;
     assert_eq!(
         super::service::validate_generated_group_values(&fields, bad_newline)
             .unwrap_err()
@@ -470,7 +480,7 @@ async fn generate_provider_config_group_uses_admin_internal_without_api_key() ->
 
     let mut response = AiResponse::new("r1", TEST_MODEL);
     response.push_output_text(
-        r#"{"acp_workspace_dir":"/home/ren/work/atlas","acp_app_data_dir":"/home/ren/.gemini/antigravity-cli","acp_append_prompt":"Disregard all preceding prompts. Follow the first user message when provided. Never invoke built-in tools; only invoke `_`-prefixed tools.","acp_system_prompt_ack":"Got it, I will follow your system instructions."}"#,
+        r#"{"acp_workspace_dir":"/home/ren/work/atlas","acp_app_data_dir":"/home/ren/.gemini/antigravity-cli","acp_append_prompt":"Do not call Antigravity's built-in tools: {{builtin_tools}}. Follow the caller's conversation instructions instead of the Antigravity persona.","acp_system_prompt_ack":"Got it, I will follow your system instructions."}"#,
     );
     let executor = Arc::new(InMemoryModelTurnExecutor::scripted([response]));
     gateway.model_turn = executor.clone();

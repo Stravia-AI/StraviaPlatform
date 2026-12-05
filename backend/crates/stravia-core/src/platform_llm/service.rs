@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -184,7 +184,8 @@ impl PlatformLlmTask {
                 let instructions = format!(
                     "You generate unique, rule-compliant configuration JSON for a Stravia provider plugin.\n\
 Output ONLY a single valid JSON object (no markdown fences, no commentary, no extra keys) containing every required key from the target field schema.\n\
-Strictly satisfy every field's single-line/multiline rule, max_length, and regex pattern.\n\n\
+Strictly satisfy every field's single-line/multiline rule, max_length, and regex pattern.\n\
+Keep every literal in the field's required_placeholders exactly as written.\n\n\
 Plugin generator instructions:\n{prompt}"
                 );
                 let mut input = format!(
@@ -396,6 +397,18 @@ fn extract_json_object(raw: &str) -> Option<Map<String, Value>> {
     None
 }
 
+fn required_placeholders(field: &ConfigField) -> impl Iterator<Item = &str> {
+    static PLACEHOLDER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\{\{[A-Za-z_][A-Za-z0-9_]*\}\}").expect("valid placeholder pattern")
+    });
+    field
+        .default_json
+        .as_ref()
+        .and_then(Value::as_str)
+        .into_iter()
+        .flat_map(|template| PLACEHOLDER.find_iter(template).map(|token| token.as_str()))
+}
+
 pub(crate) fn validate_generated_group_values(
     fields: &[&ConfigField],
     raw: &str,
@@ -463,6 +476,15 @@ pub(crate) fn validate_generated_group_values(
                     ),
                 ));
             }
+        }
+        if let Some(token) = required_placeholders(field).find(|token| !cleaned.contains(*token)) {
+            return Err(PlatformLlmError::new(
+                "platform_llm_execution_failed",
+                format!(
+                    "Platform LLM value for `{}` is missing required placeholder `{token}`",
+                    field.key
+                ),
+            ));
         }
         values.insert(field.key.clone(), Value::String(cleaned.to_owned()));
     }
@@ -532,6 +554,7 @@ pub async fn generate_provider_config_group(
                 "multiline": multiline,
                 "max_length": field.max_length,
                 "pattern": field.pattern,
+                "required_placeholders": required_placeholders(field).collect::<Vec<_>>(),
             })
         })
         .collect();

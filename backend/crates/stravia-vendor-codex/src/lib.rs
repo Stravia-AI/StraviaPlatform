@@ -49,6 +49,7 @@ pub fn descriptor() -> VendorDescriptor {
         Capability::ConfigValidation,
     ]);
     VendorDescriptor {
+        supports_tool_feedback: false,
         egress_shapes: Vec::new(),
         vendor_id: VENDOR_ID.into(),
         version: semver::Version::parse(env!("CARGO_PKG_VERSION"))

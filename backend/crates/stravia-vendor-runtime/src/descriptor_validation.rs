@@ -539,6 +539,7 @@ mod tests {
             canonical_format_version: 1,
             kind,
             providers,
+            supports_tool_feedback: false,
             egress_shapes: Vec::new(),
         }
     }

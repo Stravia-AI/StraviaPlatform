@@ -176,6 +176,7 @@ pub fn descriptor() -> VendorDescriptor {
     );
 
     VendorDescriptor {
+        supports_tool_feedback: false,
         egress_shapes: Vec::new(),
         vendor_id: "base".into(),
         version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
