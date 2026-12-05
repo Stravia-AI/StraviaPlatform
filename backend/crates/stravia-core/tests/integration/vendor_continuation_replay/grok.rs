@@ -538,13 +538,16 @@ async fn grok_upstream(
     Response::builder().status(404).body(Body::empty()).unwrap()
 }
 
-async fn configure_grok(gateway: &Gateway, url: String) -> anyhow::Result<(String, String)> {
-    install_distributed_vendor_plugin(gateway, "xai-grok").await?;
+async fn create_grok_provider(
+    gateway: &Gateway,
+    name: String,
+    url: String,
+) -> anyhow::Result<stravia_core::db::models::Provider> {
     let provider = gateway
         .storage
         .providers()
         .create(CreateProviderRecord {
-            name: "Grok conversation fixture".into(),
+            name,
             vendor: Some("xai-grok".into()),
             protocol: "cursor-run-inference-v1".into(),
             base_url: url,
@@ -574,6 +577,99 @@ async fn configure_grok(gateway: &Gateway, url: String) -> anyhow::Result<(Strin
             },
         )
         .await?;
+    Ok(provider)
+}
+
+#[tokio::test]
+async fn grok_discovers_models_from_compressed_json() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use async_compression::tokio::write::{BrotliEncoder, GzipEncoder, ZlibEncoder, ZstdEncoder};
+    use tokio::io::AsyncWriteExt;
+
+    let json =
+        br#"{"models":[{"name":"grok-discovery-fixture","clientDisplayName":"Grok Discovery Fixture"}]}"#;
+    macro_rules! encode {
+        ($encoder:ident) => {{
+            let mut encoder = $encoder::new(Vec::new());
+            encoder.write_all(json).await?;
+            encoder.shutdown().await?;
+            encoder.into_inner()
+        }};
+    }
+    let responses = [
+        ("gzip", encode!(GzipEncoder)),
+        ("br", encode!(BrotliEncoder)),
+        ("zstd", encode!(ZstdEncoder)),
+        ("deflate", encode!(ZlibEncoder)),
+        ("identity", json.to_vec()),
+    ];
+    let encodings = responses.each_ref().map(|(coding, _)| *coding);
+    let responses = Arc::new(Mutex::new(VecDeque::from(responses)));
+    let upstream = Router::new().route(
+        "/aiserver.v1.AiService/AvailableModels",
+        axum::routing::post(move |headers: HeaderMap| {
+            let responses = Arc::clone(&responses);
+            async move {
+                let (coding, body) = responses
+                    .lock()
+                    .pop_front()
+                    .expect("extra discovery request");
+                if coding != "identity" {
+                    let accepted = headers["accept-encoding"]
+                        .to_str()
+                        .expect("Accept-Encoding");
+                    assert!(
+                        accepted.split(',').any(|value| value.trim() == coding),
+                        "{coding} was not negotiated: {accepted}"
+                    );
+                }
+                Response::builder()
+                    .header("content-type", "application/json")
+                    .header("content-encoding", coding)
+                    .body(Body::from(body))
+                    .expect("discovery response")
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await });
+    let directory = tempfile::tempdir()?;
+    sqlite_fixture::seed_database(directory.path()).await?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .await?;
+    install_distributed_vendor_plugin(&gateway, "xai-grok").await?;
+
+    for coding in encodings {
+        let provider =
+            create_grok_provider(&gateway, format!("Grok {coding} fixture"), url.clone()).await?;
+        let admin = gateway.admin();
+        let sync = admin
+            .sync_provider_models(&provider.id)
+            .await
+            .with_context(|| format!("Grok Discover with {coding}"))?;
+        assert_eq!(sync.added, 1, "{coding}: {sync:?}");
+        let inventory = admin.list_provider_models(&provider.id).await?;
+        let [model] = inventory.models.as_slice() else {
+            panic!(
+                "{coding}: expected one discovered model, got {:?}",
+                inventory.models
+            );
+        };
+        assert_eq!(model.id, "grok-discovery-fixture", "{coding}");
+        assert_eq!(model.name, "Grok Discovery Fixture", "{coding}");
+    }
+    gateway.shutdown().await;
+    server.abort();
+    Ok(())
+}
+
+async fn configure_grok(gateway: &Gateway, url: String) -> anyhow::Result<(String, String)> {
+    install_distributed_vendor_plugin(gateway, "xai-grok").await?;
+    let provider = create_grok_provider(gateway, "Grok conversation fixture".into(), url).await?;
     gateway.admin().create_manual_provider_model(&provider.id, "grok-4.6", CreateManualProviderModel {
         metadata:json!({"id":"grok-4.6","name":"grok-4.6","modalities":{"input":["text"],"output":["text"]}}), template_id:None,
     }).await?;

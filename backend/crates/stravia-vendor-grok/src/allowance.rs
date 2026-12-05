@@ -27,7 +27,7 @@ pub(crate) fn execute(
         token,
         "/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
     );
-    let response = host.http_start(usage_req, &shell_net_options())?;
+    let response = host.http_start(usage_req, &dashboard_net_options())?;
     let status = response.status()?;
     let body = read_http_body(&response, MAX_PROTO_BODY)?;
     if !(200..300).contains(&status) {
@@ -167,6 +167,12 @@ fn usd_amount(cents: i32) -> AllowanceAmount {
     }
 }
 
+fn dashboard_net_options() -> stravia_vendor_sdk::net::Options {
+    use stravia_vendor_sdk::net::Coding;
+
+    crate::decoded_http_options(&[Coding::Gzip, Coding::Br])
+}
+
 fn dashboard_proto_request(
     provider: &ProviderSnapshot,
     token: &str,
@@ -200,7 +206,7 @@ fn fetch_plan_info(
     token: &str,
 ) -> Option<proto::PlanInfo> {
     let req = dashboard_proto_request(provider, token, "/aiserver.v1.DashboardService/GetPlanInfo");
-    let response = host.http_start(req, &shell_net_options()).ok()?;
+    let response = host.http_start(req, &dashboard_net_options()).ok()?;
     let status = response.status().ok()?;
     if !(200..300).contains(&status) {
         return None;

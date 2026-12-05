@@ -413,3 +413,11 @@ GrokCredentialStore
 - [xAI Enterprise Deployments](https://docs.x.ai/build/enterprise)
 - [xAI Grok Build overview](https://docs.x.ai/build/overview)
 - [xAI 开源公告](https://x.ai/news/grok-build-open-source)
+
+## 12. Grok Build unified 的模型发现 `AvailableModels`
+
+**版本基线。** 2026-12-05，[官方安装器](https://x.ai/cli/unified/install.sh)默认 `unified` 渠道的[发布指针](https://x.ai/cli/unified/latest)与[备用指针](https://storage.googleapis.com/grok-build-public-artifacts/cli/unified/latest)均为 `2.0.13`；当日[产品 changelog](https://x.ai/changelog/build)仍列 `2.0.9`。Linux x86-64 [发布包](https://x.ai/cli/unified/agent-host-2.0.13-linux-x86_64.zst)的对象时间为 `2026-12-05 01:47:15 UTC`，解包后通过 [SHA-256](https://x.ai/cli/unified/agent-host-2.0.13-linux-x86_64.sha256) 校验，`--version` 为 `grok 2.0.13 (c886b8920efa, public 1.0.104) [unified]`。
+
+**已确认的请求构造（静态）。** 在该 ELF 的同一构造路径中，`0xdfafa66` 取 `/aiserver.v1.AiService/AvailableModels` 参与 URL 拼接，`0xdfafacd`–`0xdfafaf1` 把 `content-type` 与 `application/json` 一起传入请求头构造，`0xdfafb89`–`0xdfafba0` 把 `{"useModelParameters":true,"doNotUseMarkdown":true}` 传入请求体构造。这些指令确认该操作构造 JSON 请求，不证明响应使用哪些解码器。仓库中 `2.0.9 unified` 的 [fixture](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/grok-interactive.json)和[重复样本](../../backend/crates/stravia-core/src/plugin/network/shape/fixtures/grok-interactive.repeat.json)属于 `InferenceService/RunInference`；其中的 Connect 压缩头不适用于判定此 RPC 的 HTTP `Content-Encoding`。
+
+**响应解码未实证。** 在仅有 loopback、无凭据的隔离环境运行 [`grok models`](https://docs.grok.com/build/cli/reference)，CLI 提示未认证，退出 0 并列出内置的 `default`；本地 stub 未收到目标请求，未返回准备好的未压缩或 `gzip`、`br`、`zstd`、`deflate` JSON。API key 分支的 `GET /models` 不是 `AvailableModels`。[官方终端认证文档](https://docs.grok.com/build/enterprise#authentication)未给出免凭据进入此 RPC 的本地测试路径。确认某种编码需要 stub 收到目标 RPC 请求并返回带该 HTTP `Content-Encoding` 的合成 JSON，且 CLI 列出其中的唯一模型 ID；退出码、内置目录、二进制中的编码字符串或推理流 fixture 都不满足该判据。

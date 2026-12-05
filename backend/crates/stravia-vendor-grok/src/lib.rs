@@ -200,7 +200,19 @@ pub(crate) fn grok_net_options() -> stravia_vendor_sdk::net::Options {
 }
 
 pub(crate) fn shell_net_options() -> stravia_vendor_sdk::net::Options {
-    stravia_vendor_sdk::net::Options::new()
+    use stravia_vendor_sdk::net::Coding;
+
+    decoded_http_options(&[Coding::Gzip, Coding::Br, Coding::Zstd, Coding::Deflate])
+}
+
+fn decoded_http_options(
+    codings: &[stravia_vendor_sdk::net::Coding],
+) -> stravia_vendor_sdk::net::Options {
+    let mut options = stravia_vendor_sdk::net::Options::new();
+    options
+        .response_decoding(codings)
+        .expect("valid Grok response codings");
+    options
 }
 
 pub(crate) fn net_fields(headers: Vec<(String, String)>) -> stravia_vendor_sdk::net::Fields {
