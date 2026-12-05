@@ -1123,7 +1123,10 @@ async fn resume_account_hold_returns_only_current_allowance_links() -> anyhow::R
         hold.action_url.as_deref(),
         Some("https://accounts.google.com/verify?token=new")
     );
-    assert_eq!(hold.learn_more_url, None, "the probe did not return a help link");
+    assert_eq!(
+        hold.learn_more_url, None,
+        "the probe did not return a help link"
+    );
     let persisted = admin
         .get_provider_account_hold(&provider.id)
         .await?

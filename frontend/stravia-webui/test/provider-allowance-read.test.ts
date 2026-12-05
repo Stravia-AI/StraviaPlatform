@@ -387,7 +387,9 @@ describe('provider allowance reads', () => {
     })
     try {
       h.controller.start()
-      await h.waitFor((state) => state.entries.some((entry) => entry.target.provider_id === 'healthy' && entry.snapshot))
+      await h.waitFor((state) =>
+        state.entries.some((entry) => entry.target.provider_id === 'healthy' && entry.snapshot),
+      )
       expect(h.calls.reads).toEqual(['healthy'])
       expect(h.calls.refreshes).toEqual([])
 

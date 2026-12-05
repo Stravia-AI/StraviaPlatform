@@ -33,8 +33,7 @@ const verificationHold: ProviderAccountHold = {
 }
 
 type ProbeOutcome =
-  | { status: 'still_held'; actionUrl?: string; learnMoreUrl?: string }
-  | { status: 'resumed' | 'not_held' }
+  { status: 'still_held'; actionUrl?: string; learnMoreUrl?: string } | { status: 'resumed' | 'not_held' }
 
 function accountUrl(baseURL: string | undefined, path: string): string {
   return new URL(`/__e2e/account-hold/${path}`, baseURL).href
@@ -190,13 +189,20 @@ async function setupHeldApp(page: Page, initialHold: ProviderAccountHold, probes
 }
 
 test('verification actions fetch a fresh link only on click', async ({ page, baseURL }) => {
-  const [viewUrl, refreshUrl, copyUrl, firstOpenUrl, secondOpenUrl] = ['view', 'refresh', 'copy', 'first-open', 'second-open'].map(
-    (token) => accountUrl(baseURL, `verify?token=${token}`),
-  )
+  const [viewUrl, refreshUrl, copyUrl, firstOpenUrl, secondOpenUrl] = [
+    'view',
+    'refresh',
+    'copy',
+    'first-open',
+    'second-open',
+  ].map((token) => accountUrl(baseURL, `verify?token=${token}`))
   const { providerId, resumeRequests, visitedUrls } = await setupHeldApp(
     page,
     { ...verificationHold, action_url: accountUrl(baseURL, 'verify?token=expired') },
-    [viewUrl, refreshUrl, copyUrl, firstOpenUrl, secondOpenUrl].map((actionUrl) => ({ status: 'still_held', actionUrl })),
+    [viewUrl, refreshUrl, copyUrl, firstOpenUrl, secondOpenUrl].map((actionUrl) => ({
+      status: 'still_held',
+      actionUrl,
+    })),
   )
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
 
@@ -319,11 +325,7 @@ test('Chinese provider detail opens fresh appeal and help links and confirms man
       learn_more_url: accountUrl(baseURL, 'help?token=expired'),
     },
     [
-      {
-        status: 'still_held',
-        actionUrl: freshAppealUrl,
-        learnMoreUrl: accountUrl(baseURL, 'help?token=first-probe'),
-      },
+      { status: 'still_held', actionUrl: freshAppealUrl, learnMoreUrl: accountUrl(baseURL, 'help?token=first-probe') },
       { status: 'still_held', learnMoreUrl: freshHelpUrl },
     ],
     'zh-CN',

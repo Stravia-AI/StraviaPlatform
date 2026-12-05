@@ -7,9 +7,8 @@ use stravia_runtime_contract::protocol::ir::AiErrorKind;
 use stravia_vendor_runtime::RuntimeError;
 use stravia_vendor_sdk::{
     AccountHoldSignal, Capability, ChannelDescriptor, ConnectionCheckRequest,
-    ConnectionCheckVerification, ErrorKind,
-    LocalizedText, Operation, OperationOutput, ProviderDescriptor, ProviderSnapshot,
-    ValidationIssue,
+    ConnectionCheckVerification, ErrorKind, LocalizedText, Operation, OperationOutput,
+    ProviderDescriptor, ProviderSnapshot, ValidationIssue,
 };
 
 use super::configuration::{
@@ -110,7 +109,9 @@ pub(super) async fn check_provider_connection(
             )
             .await
         }
-        None => Ok(check_saved(admin, provider_id, started, context).await?.result),
+        None => Ok(check_saved(admin, provider_id, started, context)
+            .await?
+            .result),
     }
 }
 

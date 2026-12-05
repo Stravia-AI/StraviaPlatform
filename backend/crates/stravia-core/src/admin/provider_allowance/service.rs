@@ -785,7 +785,12 @@ impl AdminService {
         &self,
         provider_id: &str,
     ) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
-        fetch_provider_allowance(self, provider_id, AllowanceFetchPurpose::AccountVerification).await
+        fetch_provider_allowance(
+            self,
+            provider_id,
+            AllowanceFetchPurpose::AccountVerification,
+        )
+        .await
     }
 
     /// 在开启 `allowance_background_refresh` 时，为单个支持额度的已启用 Provider 异步触发一次后台采样。
