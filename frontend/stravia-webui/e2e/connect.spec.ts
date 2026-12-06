@@ -353,3 +353,121 @@ test('MCP tab links directly to MCP platform errors view', async ({ page }) => {
   await expect(link).toBeVisible()
   await expect(link).toHaveAttribute('href', /\/logs\?tab=platform-errors&domain=mcp$/)
 })
+
+test('Codex surfaces web search requirements inline with status-aware actions and preserves setup across web search', async ({
+  page,
+}) => {
+  let webSearchEnabled = false
+  await setup(page, [
+    key('NoSearch'),
+    key('WithSearch', { transparent_injection_enabled: true, transparent_injections: ['web_search'] }),
+  ])
+  await page.route('**/api/v1/web-search/config', (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          revision: 1,
+          enabled: webSearchEnabled,
+          backend: { kind: 'external', route_id: null },
+          updated_at: '2026-08-20T14:01:40Z',
+        },
+      },
+    }),
+  )
+  await page.goto('/connect')
+
+  const notices = page.locator('[data-slot="connect-client-notices"]')
+  // 选择缺少权限的密钥且全局未启用：同时给出「前往联网搜索」和「编辑密钥权限」以及 web_search = "disabled"。
+  await page.locator('#cli-key').click()
+  await page.getByRole('option', { name: /NoSearch/ }).click()
+  await expect(notices.getByText('Web search not ready — chats may return 403')).toBeVisible()
+  await expect(notices.getByRole('link', { name: 'Open web search', exact: true })).toHaveAttribute(
+    'href',
+    /\/web-search$/,
+  )
+  await expect(notices.getByRole('link', { name: 'Edit key permissions', exact: true })).toHaveAttribute(
+    'href',
+    /\/api-keys\/NoSearch$/,
+  )
+  await expect(notices.getByText('web_search = "disabled"')).toBeVisible()
+
+  // 切换到已授权的密钥：仅缺全局开关，不再要求编辑密钥。
+  await page.locator('#cli-key').click()
+  await page.getByRole('option', { name: /WithSearch/ }).click()
+  await expect(notices.getByRole('link', { name: 'Open web search', exact: true })).toBeVisible()
+  await expect(notices.getByRole('link', { name: 'Edit key permissions', exact: true })).toHaveCount(0)
+
+  // 从「前往联网搜索」跳转并返回「继续接入」，状态刷新为已就绪，并保留选择。
+  await notices.getByRole('link', { name: 'Open web search', exact: true }).click()
+  await expect(page).toHaveURL(/\/web-search$/)
+  webSearchEnabled = true
+  await page.getByRole('link', { name: 'Continue setup', exact: true }).click()
+  await expect(page).toHaveURL(/\/connect/)
+  await expect(page.locator('#cli-key')).toContainText('WithSearch')
+  await expect(notices.getByText('Web search is ready for this API Key.')).toBeVisible()
+  await expect(notices.getByText('Web search not ready — chats may return 403')).toHaveCount(0)
+  await expect(notices.getByText('web_search = "disabled"')).toBeVisible()
+})
+
+test('Antigravity surfaces non-loopback HTTP warning and web search notice in the same control-column slot', async ({
+  page,
+  baseURL,
+}) => {
+  const nonLoopbackOrigin = 'http://gateway.example.test'
+  await page.route(`${nonLoopbackOrigin}/**`, async (route) => {
+    const response = await route.fetch({ url: route.request().url().replace(nonLoopbackOrigin, baseURL!) })
+    await route.fulfill({ response })
+  })
+  await setup(page, [
+    key('NoSearch'),
+    key('WithSearch', { transparent_injection_enabled: true, transparent_injections: ['web_search'] }),
+  ])
+  await page.route('**/api/v1/web-search/config', (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          revision: 1,
+          enabled: true,
+          backend: { kind: 'external', route_id: null },
+          updated_at: '2026-08-20T14:01:40Z',
+        },
+      },
+    }),
+  )
+
+  // 回环地址（127.0.0.1）：不应出现非本机 HTTPS 告警，只呈现联网搜索状态。
+  await page.goto('/connect')
+  await page.locator('#cli-tool').click()
+  await page.getByRole('option', { name: 'Antigravity / agy CLI', exact: true }).click()
+  const notices = page.locator('[data-slot="connect-client-notices"]')
+  await expect(notices.getByText('HTTPS required for non-local address')).toHaveCount(0)
+  await expect(notices.getByText('web_search = "disabled"')).toHaveCount(0)
+
+  // 非回环明文 HTTP：同一槽位同时呈现 HTTPS 告警与联网搜索权限状态。
+  await page.goto(`${nonLoopbackOrigin}/connect`)
+  await page.locator('#cli-tool').click()
+  await page.getByRole('option', { name: 'Antigravity / agy CLI', exact: true }).click()
+  await expect(notices.getByText('HTTPS required for non-local address')).toBeVisible()
+  await expect(notices.getByText(nonLoopbackOrigin)).toBeVisible()
+  await expect(notices.getByText('web_search = "disabled"')).toHaveCount(0)
+
+  // 选择无搜索权限的密钥：提示开启密钥权限。
+  await page.locator('#cli-key').click()
+  await page.getByRole('option', { name: /NoSearch/ }).click()
+  await expect(notices.getByText('Web search is not ready')).toBeVisible()
+  await expect(notices.getByRole('link', { name: 'Edit key permissions', exact: true })).toHaveAttribute(
+    'href',
+    /\/api-keys\/NoSearch$/,
+  )
+
+  // 切换到已授权密钥：变为已就绪状态。
+  await page.locator('#cli-key').click()
+  await page.getByRole('option', { name: /WithSearch/ }).click()
+  await expect(notices.getByText('Web search is ready for this API Key.')).toBeVisible()
+  await expect(notices.getByText('Web search is not ready')).toHaveCount(0)
+
+  // 切换到其他客户端（OpenCode）：该提示槽位完全隐藏。
+  await page.locator('#cli-tool').click()
+  await page.getByRole('option', { name: 'OpenCode', exact: true }).click()
+  await expect(notices).toHaveCount(0)
+})
