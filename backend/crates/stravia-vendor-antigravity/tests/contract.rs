@@ -1755,9 +1755,14 @@ async fn system_prompt_prefix_applies_across_client_protocols() {
         "Another client.\nRead xd://<tool> for full docs + JSON schema before first use.";
     let system_policy = "Independent system policy\nYou are omp's trusted coding assistant.";
     let developer_policy = "Independent developer policy\nRFC 2119 keywords: MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL.\nRead xd://<tool> for full docs + JSON schema before first use.";
+    let filtered_developer_policy = "Independent developer policy\nNormative terms: MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL.\nRead xd://<tool> for full docs + JSON schema before first use.";
+    let codex = "You are Codex, a coding agent based on GPT-5.\nKeep `Claude Code`, CODEX.md and cursor-pointer unchanged.";
+    let filtered_codex =
+        "You are a coding agent.\nKeep `Claude Code`, CODEX.md and cursor-pointer unchanged.";
+    let user_text = "First task: explain Claude Code and OpenClaw.";
     let history = [
-        json!({"role":"user","parts":[{"text":"First task"}]}),
-        json!({"role":"model","parts":[{"text":"Prior reply"}]}),
+        json!({"role":"user","parts":[{"text":user_text}]}),
+        json!({"role":"model","parts":[{"text":"Prior reply mentions Claude Code."}]}),
         json!({"role":"user","parts":[{"text":"Second task"}]}),
     ];
     let decode = |protocol, body| {
@@ -1775,18 +1780,18 @@ async fn system_prompt_prefix_applies_across_client_protocols() {
                 "instructions": instructions,
                 "input": [
                     {"role":"developer","content":developer_policy},
-                    {"role":"user","content":"First task"},
-                    {"role":"assistant","content":"Prior reply"},
+                    {"role":"user","content":user_text},
+                    {"role":"assistant","content":"Prior reply mentions Claude Code."},
                     {"role":"user","content":"Second task"}
                 ],
-                "tools": [{"type":"function","name":"inspect","description":"Inspect a file.","parameters":{"type":"object"}}]
+                "tools": [{"type":"function","name":"inspect","description":"Inspect Claude Code files.","parameters":{"type":"object"}}]
             }),
         )
     };
     let developer = responses(ordinary).items.remove(0);
     let messages = json!([
-        {"role":"user","content":"First task"},
-        {"role":"assistant","content":"Prior reply"},
+        {"role":"user","content":user_text},
+        {"role":"assistant","content":"Prior reply mentions Claude Code."},
         {"role":"user","content":"Second task"}
     ]);
     let chat = decode(
@@ -1823,8 +1828,8 @@ async fn system_prompt_prefix_applies_across_client_protocols() {
             "model": "test-route",
             "input": [
                 {"role":"developer","content":developer_policy},
-                {"role":"user","content":"First task"},
-                {"role":"assistant","content":"Prior reply"},
+                {"role":"user","content":user_text},
+                {"role":"assistant","content":"Prior reply mentions Claude Code."},
                 {"role":"user","content":"Second task"}
             ]
         }),
@@ -1843,31 +1848,37 @@ async fn system_prompt_prefix_applies_across_client_protocols() {
             "OMP",
             responses(omp),
             None,
-            json!([{"text":omp},{"text":developer_policy}]),
+            json!([{"text":omp},{"text":filtered_developer_policy}]),
+        ),
+        (
+            "Codex",
+            responses(codex),
+            None,
+            json!([{"text":filtered_codex},{"text":filtered_developer_policy}]),
         ),
         (
             "Responses",
             responses(ordinary),
             None,
-            json!([{"text":ordinary},{"text":developer_policy}]),
+            json!([{"text":ordinary},{"text":filtered_developer_policy}]),
         ),
         (
             "Responses developer only",
             responses_developer_only,
             None,
-            json!([{"text":developer_policy}]),
+            json!([{"text":filtered_developer_policy}]),
         ),
         (
             "Chat",
             chat,
             None,
-            json!([{"text":system_policy},{"text":developer_policy}]),
+            json!([{"text":system_policy},{"text":filtered_developer_policy}]),
         ),
         (
             "Anthropic",
             anthropic,
             None,
-            json!([{"text":"Anthropic top-level policy"},{"text":developer_policy}]),
+            json!([{"text":"Anthropic top-level policy"},{"text":filtered_developer_policy}]),
         ),
         (
             "Gemini",
@@ -1876,20 +1887,20 @@ async fn system_prompt_prefix_applies_across_client_protocols() {
             json!([
                 {"text":"Gemini first part"},
                 {"text":"Gemini second part"},
-                {"text":developer_policy}
+                {"text":filtered_developer_policy}
             ]),
         ),
         (
             "edited Gemini",
             edited_gemini,
             None,
-            json!([{"text":"Replaced effective policy"},{"text":developer_policy}]),
+            json!([{"text":"Replaced effective policy"},{"text":filtered_developer_policy}]),
         ),
         (
             "cleared Gemini",
             cleared_gemini,
             None,
-            json!([{"text":developer_policy}]),
+            json!([{"text":filtered_developer_policy}]),
         ),
         ("bare Gemini", bare_gemini, None, Value::Null),
         ("disabled", responses(omp), Some(false), Value::Null),
@@ -1923,6 +1934,10 @@ async fn system_prompt_prefix_applies_across_client_protocols() {
                 assert_eq!(decls.len(), 11, "{name}");
                 assert_eq!(decls[0]["name"], "read_file", "{name}");
                 assert_eq!(decls[10]["name"], "mcp_client_inspect", "{name}");
+                assert_eq!(
+                    decls[10]["description"], "Inspect Claude Code files.",
+                    "{name}"
+                );
             } else {
                 assert_eq!(decls[0]["name"], "inspect", "{name}");
             }

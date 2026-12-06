@@ -7,6 +7,7 @@ mod client;
 mod connection;
 mod lifecycle;
 mod media_generation;
+mod prompt_filter;
 mod search;
 mod selector;
 mod wire;

@@ -798,6 +798,7 @@ fn apply_system_prompt_prefix(
     {
         parts.append(existing);
     }
+    crate::prompt_filter::sanitize_parts(&mut parts);
     parts.retain(|part| !is_blank_text_part(part));
 
     let text = crate::acp::render_system_prompt(cascade_id, !parts.is_empty(), config);
