@@ -514,13 +514,26 @@ async function toggleFullscreen(): Promise<void> {
   }
 }
 
+async function refreshWindowAnchor(): Promise<void> {
+  const refresh = ws.refreshAnchor()
+  if (ws.activeTab === 'platform-errors') {
+    await tick()
+    void queryClient.invalidateQueries({ queryKey: ['platform-errors'] })
+  }
+  await refresh
+}
+
 async function clearHistory(): Promise<void> {
   clearing = true
   try {
     const result = await admin.observations.clearHistory()
     clearResult = result
     clearOpen = false
-    await Promise.all([ws.refreshData(), queryClient.invalidateQueries({ queryKey: ['observation-debug'] })])
+    await Promise.all([
+      ws.refreshData(),
+      queryClient.invalidateQueries({ queryKey: ['observation-debug'] }),
+      queryClient.invalidateQueries({ queryKey: ['platform-errors'] }),
+    ])
     toast.success(
       m.observation_history_cleared({
         interactions: result.deleted_interactions,
@@ -572,7 +585,7 @@ async function downloadBundle(): Promise<void> {
     variant="ghost"
     size="icon-sm"
     aria-label={m.observation_refresh_anchor()}
-    onclick={() => void ws.refreshAnchor()}>
+    onclick={() => void refreshWindowAnchor()}>
     <RefreshCwIcon />
   </Button>
   <Button
@@ -632,8 +645,9 @@ async function downloadBundle(): Promise<void> {
             <Tabs.Trigger value="interactions">{m.observation_interaction_chains()}</Tabs.Trigger><Tabs.Trigger
               value="client-errors">
               {m.observation_client_errors()}
-            </Tabs.Trigger><Tabs.Trigger value="upstream-errors">{m.observation_upstream_errors()}</Tabs.Trigger><Tabs.Trigger
-              value="platform-errors">
+            </Tabs.Trigger><Tabs.Trigger value="upstream-errors">
+              {m.observation_upstream_errors()}
+            </Tabs.Trigger><Tabs.Trigger value="platform-errors">
               {m.observation_platform_errors()}
             </Tabs.Trigger>
           </Tabs.List>
@@ -865,7 +879,10 @@ async function downloadBundle(): Promise<void> {
           initialDomain={page.url.searchParams.get('domain')}
           initialSubjectId={page.url.searchParams.get('subject_id')}
           startAt={ws.windowStart}
-          endAt={ws.windowEnd} />
+          endAt={ws.windowEnd}
+          live={ws.liveWindow}
+          durationMs={ws.durationMs}
+          active={storageReady && !hidden} />
       </div>
     {/if}
   </section>
