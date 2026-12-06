@@ -508,11 +508,16 @@ mod tests {
             Vec::new(),
             None,
         );
-        session.project_platform_marker(&HistoryMarker {
-            reference: reference.into(),
-            kind: HistoryMarkerKind::Platform,
-            activity: "Running a Platform Tool".into(),
-        })
+        let prepared = super::super::completion::PreparedPlatformMarker::for_test(
+            "call-platform",
+            "web_search",
+            HistoryMarker {
+                reference: reference.into(),
+                kind: HistoryMarkerKind::Platform,
+                activity: "Running a Platform Tool".into(),
+            },
+        );
+        session.project_platform_activity_start(&prepared)
     }
 
     /// Delivery timestamps seed observation retention and tail attribution.

@@ -45,6 +45,40 @@ impl PlatformTool for AgentCallPlatformTool {
         Some(&self.description)
     }
 
+    fn activity_label(&self) -> &str {
+        "Calling built-in agent"
+    }
+
+    fn activity_title_fallback(&self, arguments: &Value) -> Option<String> {
+        let prompt = arguments.get("prompt").and_then(Value::as_str)?.trim();
+        (!prompt.is_empty()).then(|| format!("Agent: {prompt}"))
+    }
+
+    fn activity_result(
+        &self,
+        _arguments: &Value,
+        result: &stravia_runtime_contract::hook::PlatformToolResult,
+    ) -> Option<stravia_runtime_contract::protocol::ir::PlatformToolActivityResult> {
+        use stravia_runtime_contract::protocol::ir::PlatformToolActivityResult;
+
+        if result.is_error {
+            let code = result
+                .content
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .and_then(|value| crate::hook::activity::sanitize_progress_text(value, 64))
+                .unwrap_or_else(|| "agent_failed".to_owned());
+            Some(PlatformToolActivityResult::Summary { summary: code })
+        } else {
+            let summary = result
+                .content
+                .get("summary")
+                .and_then(Value::as_str)
+                .and_then(|value| crate::hook::activity::sanitize_progress_text(value, 120))?;
+            Some(PlatformToolActivityResult::Summary { summary })
+        }
+    }
+
     fn parameters(&self) -> Value {
         agent_call_input_schema()
     }

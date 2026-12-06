@@ -41,6 +41,34 @@ pub enum TransportKind {
     WebSocket,
 }
 
+/// Global display mode for Platform Tool activity projection (`platform_tool_display`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformToolDisplay {
+    #[default]
+    Auto,
+    Off,
+}
+
+impl PlatformToolDisplay {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
 use crate::Principal;
 
 #[derive(Debug, Clone)]

@@ -35,7 +35,8 @@ pub struct GatewayExtensions {
     pub worker_engine_upstream_source: Option<Arc<dyn crate::worker::WorkerEngineUpstreamSource>>,
     pub media_preprocessor_backend: Option<Arc<dyn stravia_media::MediaPreprocessorBackend>>,
     pub web_provider_factories: Vec<Arc<dyn stravia_web_access::WebProviderFactory>>,
-    pub public_read_fetch_policy_hook: Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>>,
+    pub public_read_fetch_policy_hook:
+        Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>>,
 }
 
 /// Factory invoked with a background-owned [`Gateway`] clone after storage and pools are
@@ -498,6 +499,27 @@ impl Gateway {
         let days = crate::history_retention::HistoryRetention::parse_setting_days(raw.as_deref());
         self.retention.set_days(days);
         Ok(self.retention.window())
+    }
+
+    pub const PLATFORM_TOOL_DISPLAY_SETTING_KEY: &'static str = "platform_tool_display";
+
+    pub async fn load_platform_tool_display(
+        &self,
+    ) -> stravia_runtime_contract::hook::PlatformToolDisplay {
+        use stravia_runtime_contract::hook::PlatformToolDisplay;
+        match self
+            .storage
+            .settings()
+            .get(Self::PLATFORM_TOOL_DISPLAY_SETTING_KEY)
+            .await
+        {
+            Ok(Some(raw)) => PlatformToolDisplay::parse(raw.trim()).unwrap_or_default(),
+            Ok(None) => PlatformToolDisplay::default(),
+            Err(error) => {
+                tracing::warn!(%error, "failed to load platform_tool_display setting; using default");
+                PlatformToolDisplay::default()
+            }
+        }
     }
 
     /// 统一解析并校验 `artifact_settings` JSON；缺失时返回默认配置。

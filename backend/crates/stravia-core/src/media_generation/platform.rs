@@ -218,6 +218,86 @@ impl PlatformTool for GenerateTool {
     fn activity_label(&self) -> &str {
         "Generating media"
     }
+    fn activity_title_fallback(&self, arguments: &Value) -> Option<String> {
+        let is_speech = arguments
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("speech"));
+        let candidate = arguments
+            .pointer("/input/prompt")
+            .or_else(|| arguments.pointer("/input/text"))
+            .or_else(|| arguments.get("prompt"))
+            .or_else(|| arguments.get("text"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        match (is_speech, candidate) {
+            (true, Some(text)) => Some(format!("Generating speech: {text}")),
+            (true, None) => Some("Generating speech".to_owned()),
+            (false, Some(prompt)) => Some(format!("Generating image: {prompt}")),
+            (false, None) => None,
+        }
+    }
+    fn activity_metadata(
+        &self,
+        _arguments: &Value,
+    ) -> stravia_runtime_contract::hook::PlatformToolActivityMetadata {
+        stravia_runtime_contract::hook::PlatformToolActivityMetadata {
+            kind: stravia_runtime_contract::protocol::ir::PlatformToolActivityKind::MediaGeneration,
+            query: None,
+            url: None,
+        }
+    }
+    fn activity_result(
+        &self,
+        arguments: &Value,
+        result: &stravia_runtime_contract::hook::PlatformToolResult,
+    ) -> Option<stravia_runtime_contract::protocol::ir::PlatformToolActivityResult> {
+        use stravia_runtime_contract::protocol::ir::PlatformToolActivityResult;
+
+        if result.is_error {
+            let code = result
+                .content
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .and_then(|value| crate::hook::activity::sanitize_progress_text(value, 64))
+                .unwrap_or_else(|| "generation_failed".to_owned());
+            return Some(PlatformToolActivityResult::Summary { summary: code });
+        }
+        let is_speech = arguments
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("speech"));
+        if is_speech {
+            let duration = result
+                .content
+                .get("duration_seconds")
+                .and_then(Value::as_f64)
+                .map(|seconds| format!("audio ({seconds:.1}s)"))
+                .unwrap_or_else(|| "audio".to_owned());
+            Some(PlatformToolActivityResult::Summary { summary: duration })
+        } else {
+            let count = result
+                .content
+                .get("images")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .or_else(|| {
+                    result
+                        .content
+                        .get("artifacts")
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                })
+                .unwrap_or(1);
+            let label = if count == 1 {
+                "1 image".to_owned()
+            } else {
+                format!("{count} images")
+            };
+            Some(PlatformToolActivityResult::Summary { summary: label })
+        }
+    }
     fn execution_limit(&self) -> Option<Duration> {
         Some(LIMIT)
     }

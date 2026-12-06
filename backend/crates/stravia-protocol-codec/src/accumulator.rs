@@ -11,6 +11,10 @@ use stravia_runtime_contract::protocol::ir::AiResponse;
 use stravia_runtime_contract::protocol::ir::AiStreamDelta;
 use stravia_runtime_contract::protocol::ir::ContentBlock;
 use stravia_runtime_contract::protocol::ir::MessageContent;
+use stravia_runtime_contract::protocol::ir::PlatformToolActivity;
+use stravia_runtime_contract::protocol::ir::PlatformToolActivityKind;
+use stravia_runtime_contract::protocol::ir::PlatformToolActivityStatus;
+use stravia_runtime_contract::protocol::ir::PlatformToolActivityStep;
 use stravia_runtime_contract::protocol::ir::Usage;
 use stravia_runtime_contract::protocol::ir::request::ToolCall;
 use stravia_runtime_contract::protocol::ir::vendor_ext::CHAT_REASONING_FIELD_META;
@@ -34,6 +38,7 @@ enum AccumulatedItem {
         signature: String,
     },
     ToolCall(usize),
+    PlatformToolActivity(PlatformToolActivity),
     Unknown(AiItem),
     /// 只有完成事件、没有增量 delta 的 item（如 Anthropic `redacted_thinking`）。
     /// 无索引流里它的位置就是到达位置，不能让它按 `ItemDone.index` 排到增量项之前。
@@ -408,6 +413,128 @@ impl StreamResponseAccumulator {
                 } else {
                     self.completed_items
                         .insert(*index, completed_item_semantic_shell(item));
+                }
+            }
+            AiStreamDelta::PlatformToolActivityStart {
+                activity_id,
+                tool_name,
+                title,
+                kind,
+                query,
+                url,
+                history_marker,
+                ..
+            } => {
+                self.item_closed = true;
+                if let Some(AccumulatedItem::PlatformToolActivity(existing)) =
+                    self.items.iter_mut().find(|item| {
+                        matches!(
+                            item,
+                            AccumulatedItem::PlatformToolActivity(a) if a.activity_id == *activity_id
+                        )
+                    })
+                {
+                    existing.tool_name = tool_name.clone();
+                    existing.title = title.clone();
+                    existing.kind = *kind;
+                    existing.query = query.clone();
+                    existing.url = url.clone();
+                    if history_marker.is_some() {
+                        existing.history_marker = history_marker.clone();
+                    }
+                } else {
+                    self.items.push(AccumulatedItem::PlatformToolActivity(
+                        PlatformToolActivity {
+                            activity_id: activity_id.clone(),
+                            tool_name: tool_name.clone(),
+                            title: title.clone(),
+                            kind: *kind,
+                            status: PlatformToolActivityStatus::Running,
+                            query: query.clone(),
+                            url: url.clone(),
+                            steps: Vec::new(),
+                            result: None,
+                            elapsed_ms: None,
+                            history_marker: history_marker.clone(),
+                            hidden: false,
+                        },
+                    ));
+                }
+            }
+            AiStreamDelta::PlatformToolActivityProgress {
+                activity_id,
+                phase,
+                message,
+                ..
+            } => {
+                if let Some(AccumulatedItem::PlatformToolActivity(existing)) =
+                    self.items.iter_mut().find(|item| {
+                        matches!(
+                            item,
+                            AccumulatedItem::PlatformToolActivity(a) if a.activity_id == *activity_id
+                        )
+                    })
+                {
+                    existing.steps.push(PlatformToolActivityStep {
+                        phase: phase.clone(),
+                        message: message.clone(),
+                    });
+                }
+            }
+            AiStreamDelta::PlatformToolActivityDone {
+                activity_id,
+                tool_name,
+                title,
+                kind,
+                status,
+                result,
+                elapsed_ms,
+                history_marker,
+                hidden,
+                ..
+            } => {
+                self.item_closed = true;
+                if let Some(AccumulatedItem::PlatformToolActivity(existing)) =
+                    self.items.iter_mut().find(|item| {
+                        matches!(
+                            item,
+                            AccumulatedItem::PlatformToolActivity(a) if a.activity_id == *activity_id
+                        )
+                    })
+                {
+                    if let Some(name) = tool_name {
+                        existing.tool_name = name.clone();
+                    }
+                    if let Some(t) = title {
+                        existing.title = t.clone();
+                    }
+                    if let Some(k) = kind {
+                        existing.kind = *k;
+                    }
+                    existing.status = *status;
+                    existing.result = result.clone();
+                    existing.elapsed_ms = Some(*elapsed_ms);
+                    if history_marker.is_some() {
+                        existing.history_marker = history_marker.clone();
+                    }
+                    existing.hidden = *hidden;
+                } else {
+                    self.items.push(AccumulatedItem::PlatformToolActivity(
+                        PlatformToolActivity {
+                            activity_id: activity_id.clone(),
+                            tool_name: tool_name.clone().unwrap_or_default(),
+                            title: title.clone().unwrap_or_default(),
+                            kind: kind.unwrap_or(PlatformToolActivityKind::Generic),
+                            status: *status,
+                            query: None,
+                            url: None,
+                            steps: Vec::new(),
+                            result: result.clone(),
+                            elapsed_ms: Some(*elapsed_ms),
+                            history_marker: history_marker.clone(),
+                            hidden: *hidden,
+                        },
+                    ));
                 }
             }
             AiStreamDelta::Usage(usage) => {
@@ -962,6 +1089,9 @@ fn accumulated_item_to_ai(
                 }
                 item
             }),
+        AccumulatedItem::PlatformToolActivity(activity) => {
+            Some(AiItem::platform_tool_activity(activity))
+        }
         AccumulatedItem::Unknown(item) | AccumulatedItem::Completed(item) => Some(item),
         AccumulatedItem::Text(_)
         | AccumulatedItem::Refusal(_)
@@ -1808,5 +1938,75 @@ mod tests {
             response.items[1].function_call_ref().unwrap().name,
             "second"
         );
+    }
+
+    #[test]
+    fn accumulates_platform_tool_activity_lifecycle_and_hidden_done() {
+        let mut accumulator = StreamResponseAccumulator::default();
+        accumulator.apply_all(&[
+            AiStreamDelta::PlatformToolActivityStart {
+                activity_id: "act_1".into(),
+                tool_name: "StraviaRead".into(),
+                title: "Searching docs".into(),
+                kind: PlatformToolActivityKind::WebSearch,
+                query: Some("tokio select".into()),
+                url: None,
+                history_marker: None,
+                output_index: None,
+            },
+            AiStreamDelta::PlatformToolActivityProgress {
+                activity_id: "act_1".into(),
+                phase: "searching".into(),
+                message: Some("Querying index".into()),
+                output_index: None,
+            },
+            AiStreamDelta::PlatformToolActivityDone {
+                activity_id: "act_1".into(),
+                tool_name: None,
+                title: None,
+                kind: None,
+                status: PlatformToolActivityStatus::Completed,
+                result: None,
+                elapsed_ms: 420,
+                history_marker: Some("<!--sh:ref1-->".into()),
+                hidden: false,
+                output_index: None,
+            },
+            AiStreamDelta::PlatformToolActivityDone {
+                activity_id: "act_hidden".into(),
+                tool_name: Some("StraviaRead".into()),
+                title: Some("Reading".into()),
+                kind: Some(PlatformToolActivityKind::Generic),
+                status: PlatformToolActivityStatus::Completed,
+                result: None,
+                elapsed_ms: 15,
+                history_marker: Some("<!--sh:ref2-->".into()),
+                hidden: true,
+                output_index: None,
+            },
+            AiStreamDelta::TextDelta("Final answer".into()),
+        ]);
+
+        let response = accumulator.into_ai_response();
+        assert_eq!(response.items.len(), 3);
+        let first = response.items[0]
+            .platform_tool_activity_ref()
+            .expect("first activity");
+        assert_eq!(first.activity_id, "act_1");
+        assert_eq!(first.title, "Searching docs");
+        assert_eq!(first.steps.len(), 1);
+        assert_eq!(first.status, PlatformToolActivityStatus::Completed);
+        assert_eq!(first.elapsed_ms, Some(420));
+        assert_eq!(first.marker_reference(), Some("ref1"));
+        assert!(!first.hidden);
+
+        let second = response.items[1]
+            .platform_tool_activity_ref()
+            .expect("hidden activity");
+        assert_eq!(second.activity_id, "act_hidden");
+        assert!(second.hidden);
+        assert_eq!(second.marker_reference(), Some("ref2"));
+
+        assert_eq!(response.items[2].output_text_ref(), Some("Final answer"));
     }
 }

@@ -66,6 +66,14 @@ impl AdminService {
             ));
         }
         let value = self.gw.storage.settings().get(key).await?;
+        if key == crate::Gateway::PLATFORM_TOOL_DISPLAY_SETTING_KEY {
+            let display = value
+                .as_deref()
+                .map(str::trim)
+                .and_then(stravia_runtime_contract::hook::PlatformToolDisplay::parse)
+                .unwrap_or_default();
+            return Ok(Some(display.as_str().to_owned()));
+        }
         if key == crate::rpm::SETTINGS_KEY {
             let config = crate::rpm::RpmConfig::from_setting(value.as_deref())?;
             return Ok(Some(serde_json::to_string(&config)?));
@@ -212,6 +220,14 @@ impl AdminService {
                 return Err(error);
             }
             return Ok(());
+        }
+        if key == crate::Gateway::PLATFORM_TOOL_DISPLAY_SETTING_KEY {
+            let Some(display) =
+                stravia_runtime_contract::hook::PlatformToolDisplay::parse(value.trim())
+            else {
+                anyhow::bail!("platform_tool_display must be auto or off");
+            };
+            return self.gw.storage.settings().set(key, display.as_str()).await;
         }
         if key == "reversible_redaction_enabled" && !matches!(value, "true" | "false") {
             anyhow::bail!("reversible_redaction_enabled must be true or false");

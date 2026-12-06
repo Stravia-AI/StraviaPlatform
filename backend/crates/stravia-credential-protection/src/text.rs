@@ -787,6 +787,49 @@ pub(super) fn blocks(blocks: & $($qualifier)* [ContentBlock], reject_ambiguous: 
             ContentBlock::ExecutableCode { code, .. } => apply(code, None, location, visit)?,
             ContentBlock::CodeExecutionResult { stdout, stderr, .. } => { let location = location.with_source("tool_result"); apply(stdout, None, location, visit)?; apply(stderr, None, location, visit)?; }
             ContentBlock::Refusal { refusal } => apply(refusal, None, location, visit)?,
+            ContentBlock::PlatformToolActivity(activity) => {
+                apply(& $($qualifier)* activity.title, None, location, visit)?;
+                if let Some(query) = & $($qualifier)* activity.query {
+                    apply(query, None, location, visit)?;
+                }
+                if let Some(url) = & $($qualifier)* activity.url {
+                    apply(url, None, location, visit)?;
+                }
+                for step in activity.steps.$iter() {
+                    apply(& $($qualifier)* step.phase, None, location, visit)?;
+                    if let Some(message) = & $($qualifier)* step.message {
+                        apply(message, None, location, visit)?;
+                    }
+                }
+                if let Some(result) = & $($qualifier)* activity.result {
+                    match result {
+                        stravia_runtime_contract::protocol::ir::PlatformToolActivityResult::Summary { summary } => {
+                            apply(summary, None, location, visit)?;
+                        }
+                        stravia_runtime_contract::protocol::ir::PlatformToolActivityResult::WebSearch { query, sources, .. } => {
+                            apply(query, None, location, visit)?;
+                            for source in sources.$iter() {
+                                apply(& $($qualifier)* source.url, None, location, visit)?;
+                                if let Some(title) = & $($qualifier)* source.title {
+                                    apply(title, None, location, visit)?;
+                                }
+                                if let Some(page_age) = & $($qualifier)* source.page_age {
+                                    apply(page_age, None, location, visit)?;
+                                }
+                            }
+                        }
+                        stravia_runtime_contract::protocol::ir::PlatformToolActivityResult::WebFetch { url, title, summary, .. } => {
+                            apply(url, None, location, visit)?;
+                            if let Some(title) = title {
+                                apply(title, None, location, visit)?;
+                            }
+                            if let Some(summary) = summary {
+                                apply(summary, None, location, visit)?;
+                            }
+                        }
+                    }
+                }
+            }
             ContentBlock::Unknown { raw } => wire_text(raw, location, visit)?,
             ContentBlock::Image { .. } | ContentBlock::Audio { .. } | ContentBlock::File { .. } | ContentBlock::Video { .. } | ContentBlock::RedactedThinking { .. } | ContentBlock::Compaction { .. } | ContentBlock::CompactionTrigger {} | ContentBlock::ContainerUpload { .. } => {}
         }
@@ -1289,6 +1332,65 @@ pub(super) fn restore_unknown(
         *raw = serde_json::to_string(&value).map_err(|_| RedactionError::InvalidText)?;
     }
     Ok(!response_metadata)
+}
+
+pub(super) fn restore_plain_text(
+    text: &mut String,
+    mappings: &[Mapping],
+    used: &mut BTreeSet<String>,
+) {
+    let candidates = Candidates::restoring(mappings);
+    if let Cow::Owned(replaced) = replace(text, &candidates, used) {
+        *text = replaced;
+    }
+}
+
+pub(super) fn restore_activity_result(
+    result: &mut stravia_runtime_contract::protocol::ir::PlatformToolActivityResult,
+    mappings: &[Mapping],
+    used: &mut BTreeSet<String>,
+) {
+    let candidates = Candidates::restoring(mappings);
+    let mut restore_one = |text: &mut String| {
+        if let Cow::Owned(replaced) = replace(text, &candidates, used) {
+            *text = replaced;
+        }
+    };
+    match result {
+        stravia_runtime_contract::protocol::ir::PlatformToolActivityResult::Summary { summary } => {
+            restore_one(summary);
+        }
+        stravia_runtime_contract::protocol::ir::PlatformToolActivityResult::WebSearch {
+            query,
+            sources,
+            ..
+        } => {
+            restore_one(query);
+            for source in sources {
+                restore_one(&mut source.url);
+                if let Some(title) = &mut source.title {
+                    restore_one(title);
+                }
+                if let Some(page_age) = &mut source.page_age {
+                    restore_one(page_age);
+                }
+            }
+        }
+        stravia_runtime_contract::protocol::ir::PlatformToolActivityResult::WebFetch {
+            url,
+            title,
+            summary,
+            ..
+        } => {
+            restore_one(url);
+            if let Some(title) = title {
+                restore_one(title);
+            }
+            if let Some(summary) = summary {
+                restore_one(summary);
+            }
+        }
+    }
 }
 
 pub(super) fn restore_compaction(

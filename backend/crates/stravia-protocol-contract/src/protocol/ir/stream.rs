@@ -76,6 +76,50 @@ pub enum StreamDelta {
     ToolCallComplete { index: usize, tool_call: ToolCall },
     /// Completed canonical output item with dated wire metadata retained.
     ItemDone { index: usize, item: AiItem },
+    /// A Platform Tool execution has started and its sanitized title is ready.
+    PlatformToolActivityStart {
+        activity_id: String,
+        tool_name: String,
+        title: String,
+        kind: super::PlatformToolActivityKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history_marker: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_index: Option<usize>,
+    },
+    /// Incremental execution phase update for an active Platform Tool.
+    PlatformToolActivityProgress {
+        activity_id: String,
+        phase: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_index: Option<usize>,
+    },
+    /// Terminal (or mixed-turn handoff) completion for a Platform Tool activity.
+    PlatformToolActivityDone {
+        activity_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<super::PlatformToolActivityKind>,
+        status: super::PlatformToolActivityStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<super::PlatformToolActivityResult>,
+        elapsed_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history_marker: Option<String>,
+        #[serde(default)]
+        hidden: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_index: Option<usize>,
+    },
     /// Final token usage statistics.
     Usage(Usage),
     /// Dated Responses terminal resource semantics.
@@ -114,6 +158,9 @@ impl StreamDelta {
             Self::ToolCallDelta { .. } => "tool_call_delta",
             Self::ToolCallComplete { .. } => "tool_call_complete",
             Self::ItemDone { .. } => "item_done",
+            Self::PlatformToolActivityStart { .. } => "platform_tool_activity_start",
+            Self::PlatformToolActivityProgress { .. } => "platform_tool_activity_progress",
+            Self::PlatformToolActivityDone { .. } => "platform_tool_activity_done",
             Self::Usage(_) => "usage",
             Self::ResponseTerminal { .. } => "response_terminal",
             Self::Done { .. } => "done",

@@ -1202,13 +1202,18 @@ fn prepare_orchestration<'a>(
                 }
             },
         );
+        let platform_tool_display = gw.load_platform_tool_display().await;
+        if let Some(run) = inference_run.as_mut() {
+            run.set_platform_tool_display(platform_tool_display);
+        }
         let projection = Some(
             ClientProjectionSession::new(
                 Arc::clone(&gw.history_markers),
                 generation.principal.clone(),
                 ingress,
             )
-            .with_upload_gateway(gw.clone()),
+            .with_upload_gateway(gw.clone())
+            .with_platform_tool_display(platform_tool_display),
         );
         OrchestrationPreparation::Ready(Box::new(PreparedOrchestration {
             gw,

@@ -90,6 +90,31 @@ impl PlatformToolRegistry {
         self.tools.get(id).map(|tool| tool.external_name())
     }
 
+    pub(crate) fn describe_activity(
+        &self,
+        id: &ToolId,
+        raw_arguments: &str,
+    ) -> crate::hook::activity::ResolvedPlatformToolActivity {
+        let tool = self.tools.get(id).map(Arc::as_ref);
+        crate::hook::activity::describe_platform_tool_activity(
+            raw_arguments,
+            tool,
+            "Running a platform tool",
+        )
+    }
+
+    pub(crate) fn activity_result(
+        &self,
+        id: &ToolId,
+        raw_arguments: &str,
+        result: &PlatformToolResult,
+    ) -> Option<stravia_runtime_contract::protocol::ir::PlatformToolActivityResult> {
+        let tool = self.tools.get(id)?;
+        let mut parsed = serde_json::from_str::<Value>(raw_arguments).unwrap_or(Value::Null);
+        crate::hook::activity::strip_activity_title(&mut parsed);
+        tool.activity_result(&parsed, result)
+    }
+
     pub fn execution_limit(&self, id: &ToolId) -> Duration {
         self.tools
             .get(id)
@@ -102,6 +127,7 @@ impl PlatformToolRegistry {
         &self,
         id: &ToolId,
         existing_names: &HashSet<String>,
+        inject_activity_title: bool,
     ) -> Result<ExposedPlatformTool, PlatformToolError> {
         let tool = self
             .tools
@@ -122,14 +148,20 @@ impl PlatformToolRegistry {
         } else {
             base
         };
+        let strict = tool.strict_schema();
+        let parameters = if inject_activity_title {
+            crate::hook::activity::inject_activity_title_parameter(tool.parameters(), strict)
+        } else {
+            tool.parameters()
+        };
         Ok(ExposedPlatformTool {
             id: id.clone(),
             provider_name: provider_name.clone(),
             spec: ToolSpec {
                 name: provider_name,
                 description: tool.description().map(str::to_string),
-                parameters: tool.parameters(),
-                strict: Some(tool.strict_schema()),
+                parameters,
+                strict: Some(strict),
                 defer_loading: None,
             },
         })
@@ -158,6 +190,8 @@ impl PlatformToolRegistry {
                 },
             };
         };
+        let mut arguments = arguments;
+        crate::hook::activity::strip_activity_title(&mut arguments);
         let mut system_cancelled = false;
         let (exec_result, diagnostics) = crate::tool_execution::capture_platform_tool_diagnostics(
             std::panic::AssertUnwindSafe(async {
@@ -350,7 +384,7 @@ mod tests {
         ]);
 
         let exposed = registry
-            .expose(&ToolId::new("image-understanding"), &existing)
+            .expose(&ToolId::new("image-understanding"), &existing, true)
             .unwrap();
 
         assert!(

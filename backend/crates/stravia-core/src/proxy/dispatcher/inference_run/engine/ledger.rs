@@ -46,6 +46,7 @@ pub(super) fn retain_hidden_round_item(item: &AiItem) -> bool {
         || item.output_text_ref().is_some()
         || item.thinking_ref().is_some()
         || item.reasoning_ref().is_some()
+        || item.platform_tool_activity_ref().is_some()
 }
 
 /// Shared run state for one Inference Run.

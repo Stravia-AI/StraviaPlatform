@@ -3778,5 +3778,16 @@
   "connect_client_web_search_unknown": "如需在 {client} 中使用联网搜索，请先在 Stravia 中启用联网搜索并为所用密钥开启权限。",
   "connect_codex_web_search_disable_hint": "不需要时，在 ~/.codex/config.toml 最开头（任意 [配置节] 之前）添加，写入配置会自动保留：",
   "connect_open_web_search": "前往联网搜索",
-  "connect_edit_key_web_search": "编辑密钥权限"
+  "connect_edit_key_web_search": "编辑密钥权限",
+  "settings_platform_tool_display": "平台工具活动展示",
+  "settings_platform_tool_display_mode_label": "展示模式",
+  "settings_platform_tool_display_description": "在接入客户端和控制台对话中实时展示平台工具的动作标题、执行进度与脱敏摘要；切换为关闭时仅保留不可见的历史标记。",
+  "settings_platform_tool_display_auto": "自动",
+  "settings_platform_tool_display_off": "关闭",
+  "settings_platform_tool_display_save_failed": "更新展示模式失败",
+  "console_platform_activity_running": "执行中",
+  "console_platform_activity_completed": "已完成",
+  "console_platform_activity_failed": "失败",
+  "console_platform_activity_sources": "来源",
+  "console_platform_activity_steps": "执行步骤"
 }

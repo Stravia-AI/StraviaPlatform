@@ -268,6 +268,7 @@ pub(super) struct ToolExposure<'a> {
     pub specs: &'a mut HashMap<String, ToolSpec>,
     pub read_scope: &'a mut ReadExposureScope,
     pub advertised_read_scope: &'a mut ReadExposureScope,
+    pub inject_activity_title: bool,
 }
 
 pub(super) fn apply_request_actions(
@@ -385,7 +386,7 @@ fn apply_request_actions_staged(
                     Some(spec) => spec.clone(),
                     None => {
                         registry
-                            .expose(&tool_id, &HashSet::new())
+                            .expose(&tool_id, &HashSet::new(), exposure.inject_activity_title)
                             .map_err(|error| {
                                 invalid_action(hook_id, EventKind::Request, error.to_string())
                             })?
@@ -396,7 +397,15 @@ fn apply_request_actions_staged(
                 staged_read_scope = staged_read_scope.union(scope);
                 staged_advertised_read_scope =
                     staged_advertised_read_scope.union(advertised.unwrap_or(scope));
-                spec.parameters = stravia_web_access_contract::read_path::model_input_schema();
+                let raw_read_schema = stravia_web_access_contract::read_path::model_input_schema();
+                spec.parameters = if exposure.inject_activity_title {
+                    crate::hook::activity::inject_activity_title_parameter(
+                        raw_read_schema,
+                        spec.strict.unwrap_or(false),
+                    )
+                } else {
+                    raw_read_schema
+                };
                 spec.description = Some(crate::mcp::read::render_description(
                     staged_advertised_read_scope,
                 ));
@@ -420,15 +429,23 @@ fn apply_request_actions_staged(
                     .chain(staged_tools.keys().cloned())
                     .collect();
                 let mut exposed = registry
-                    .expose(&tool_id, &existing_names)
+                    .expose(&tool_id, &existing_names, exposure.inject_activity_title)
                     .map_err(|error| {
                         invalid_action(hook_id, EventKind::Request, error.to_string())
                     })?;
                 exposed.spec.description = Some(
                     crate::media_generation::platform::render_description(image, speech),
                 );
-                exposed.spec.parameters =
+                let raw_gen_schema =
                     crate::media_generation::platform::input_schema_for(image, speech);
+                exposed.spec.parameters = if exposure.inject_activity_title {
+                    crate::hook::activity::inject_activity_title_parameter(
+                        raw_gen_schema,
+                        exposed.spec.strict.unwrap_or(false),
+                    )
+                } else {
+                    raw_gen_schema
+                };
                 if let Some(stravia_runtime_contract::protocol::ir::ToolChoice::Named { name }) =
                     staged_request.to_mut().tool_choice.as_mut()
                     && registry.external_name(&tool_id) == Some(name.as_str())
@@ -458,7 +475,7 @@ fn apply_request_actions_staged(
                     .chain(staged_tools.keys().cloned())
                     .collect();
                 let exposed = registry
-                    .expose(&tool_id, &existing_names)
+                    .expose(&tool_id, &existing_names, exposure.inject_activity_title)
                     .map_err(|error| {
                         invalid_action(hook_id, EventKind::Request, error.to_string())
                     })?;

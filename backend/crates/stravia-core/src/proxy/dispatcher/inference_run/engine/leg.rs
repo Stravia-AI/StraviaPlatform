@@ -253,16 +253,19 @@ impl LegOps<'_> {
         LegFlow::Open
     }
 
-    /// Emit a prepared Platform Marker before its execution starts.
-    async fn emit_platform_marker(
+    /// Emit a prepared Platform Tool activity Start event before execution starts.
+    async fn emit_platform_activity_start(
         &mut self,
         projection: &mut ClientProjectionSession,
-        marker: &crate::history_marker::HistoryMarker,
+        prepared: &super::completion::PreparedPlatformMarker,
     ) -> LegFlow {
         let Self::Live(ops) = self else {
             return LegFlow::Open;
         };
-        let batch = projection.project_platform_marker(marker);
+        let batch = projection.project_platform_activity_start(prepared);
+        if batch.is_empty() && batch.deltas().is_empty() {
+            return LegFlow::Open;
+        }
         match ops.deliver(projection, batch).await {
             Ok(()) => LegFlow::Open,
             Err(ProjectedDeliveryFailure::Delivery(progress)) => LegFlow::Disrupted(progress),
@@ -277,7 +280,7 @@ impl LegOps<'_> {
     /// wire for live legs (`emit_live`), deferred until terminal buffered flush
     /// when live emission is suppressed by terminal hooks, or reported Sent
     /// against the projection for buffered runs.
-    async fn emit_staged(
+    pub(super) async fn emit_staged(
         &mut self,
         projection: &mut ClientProjectionSession,
         batch: ProjectedDeltaBatch,
@@ -365,6 +368,10 @@ pub(super) struct ModelLegConsume {
     response: Option<AiResponse>,
     upstream_response_id: Option<String>,
     early_platform_executions: Vec<EarlyPlatformExecution>,
+    progress_tx:
+        Option<tokio::sync::mpsc::Sender<crate::hook::activity::PlatformToolProgressEvent>>,
+    progress_rx:
+        Option<tokio::sync::mpsc::Receiver<crate::hook::activity::PlatformToolProgressEvent>>,
     tool_calls_complete: bool,
     faulted: bool,
     sealed: bool,
@@ -393,6 +400,14 @@ impl ModelLegConsume {
                 .chain(run.negotiated_tool_feedback_alias().map(str::to_owned)),
             Some(turn.target.thinking_source()),
         );
+        let (progress_tx, progress_rx) = if projection.platform_tool_display()
+            == stravia_runtime_contract::hook::PlatformToolDisplay::Auto
+        {
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         Self {
             completion: CompletionContext::from_model_turn(
                 gateway.clone(),
@@ -410,6 +425,8 @@ impl ModelLegConsume {
             response: None,
             upstream_response_id: None,
             early_platform_executions: Vec::new(),
+            progress_tx,
+            progress_rx,
             tool_calls_complete: false,
             faulted: false,
             sealed: false,
@@ -590,16 +607,21 @@ impl ModelLegConsume {
                 platform_call,
                 stravia_runtime_contract::CancellationToken::new(),
             );
-            let (markers, jobs) =
-                match prepare_platform_markers(&self.completion, vec![execution]).await {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        self.faulted = true;
-                        return LegFlow::Failed(LegFailure::Projection(error));
-                    }
-                };
+            let (markers, jobs) = match prepare_platform_markers(
+                &self.completion,
+                vec![execution],
+                self.progress_tx.clone(),
+            )
+            .await
+            {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    self.faulted = true;
+                    return LegFlow::Failed(LegFailure::Projection(error));
+                }
+            };
             for marker in &markers {
-                match ops.emit_platform_marker(projection, marker.marker()).await {
+                match ops.emit_platform_activity_start(projection, marker).await {
                     LegFlow::Open => {}
                     flow => {
                         self.faulted |= matches!(flow, LegFlow::Faulted | LegFlow::Failed(_));
@@ -735,6 +757,7 @@ impl ModelLegConsume {
                 response: self.response.take().expect("sealed Model Leg response"),
                 upstream_response_id: self.upstream_response_id.take(),
                 early_platform_executions: std::mem::take(&mut self.early_platform_executions),
+                progress_tx: self.progress_tx.take(),
                 projection: &mut *projection,
                 ledger,
             },
@@ -784,7 +807,17 @@ impl ModelLegConsume {
             LegFlow::Failed(failure) => return LegAdvance::Failed(failure),
         }
         let history_boundary_gap = match continuation
-            .finish(&self.completion, ledger, Arc::make_mut(request), run, phase)
+            .finish(
+                &self.completion,
+                ledger,
+                Arc::make_mut(request),
+                run,
+                phase,
+                ops,
+                projection,
+                &mut self.progress_rx,
+                self.policy.emit_live,
+            )
             .await
         {
             Ok(gap) => gap,

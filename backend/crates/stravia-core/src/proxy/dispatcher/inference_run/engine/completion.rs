@@ -239,25 +239,177 @@ pub(super) struct PlatformOnlyContinuation {
 }
 
 impl PlatformOnlyContinuation {
+    async fn record_and_emit_progress(
+        &mut self,
+        event: crate::hook::activity::PlatformToolProgressEvent,
+        ops: &mut super::leg::LegOps<'_>,
+        projection: &mut ClientProjectionSession,
+        emit_live: bool,
+        progress_disrupted: &mut bool,
+    ) {
+        if let Some(activity) = self
+            .projected_response
+            .items
+            .iter_mut()
+            .filter_map(AiItem::platform_tool_activity_mut)
+            .find(|activity| activity.activity_id == event.activity_id)
+        {
+            activity.steps.push(
+                stravia_runtime_contract::protocol::ir::PlatformToolActivityStep {
+                    phase: event.phase.clone(),
+                    message: event.message.clone(),
+                },
+            );
+        }
+        if emit_live && !*progress_disrupted {
+            let batch = projection.project_platform_activity_progress(event);
+            if !matches!(
+                ops.emit_staged(projection, batch, true).await,
+                super::leg::LegFlow::Open
+            ) {
+                *progress_disrupted = true;
+            }
+        }
+    }
+
     pub(super) async fn finish(
-        self,
+        mut self,
         context: &CompletionContext,
         ledger: &RunLedger,
         request: &mut AiRequest,
         run: &mut crate::hook::InferenceRun,
         phase: &mut PhaseTracker,
+        ops: &mut super::leg::LegOps<'_>,
+        projection: &mut ClientProjectionSession,
+        progress_rx: &mut Option<
+            tokio::sync::mpsc::Receiver<crate::hook::activity::PlatformToolProgressEvent>,
+        >,
+        emit_live: bool,
     ) -> Result<usize, CompletionFailure> {
-        ledger.record_hidden_round(&self.projected_response);
-        let mut executions = context
-            .gateway
-            .start_history_marker_executions(context.principal.clone(), self.jobs);
-        executions.extend(self.started_executions);
-        run.finish_marker_deliveries(executions)
-            .await
-            .map_err(|error| CompletionFailure::hook(error, self.commit))?;
+        let mut executions = context.gateway.start_history_marker_executions(
+            context.principal.clone(),
+            std::mem::take(&mut self.jobs),
+        );
+        executions.extend(std::mem::take(&mut self.started_executions));
+
+        let mut progress_disrupted = false;
+        let mut completed_results = std::collections::HashMap::with_capacity(executions.len());
+        for mut execution in executions {
+            let marker_ref = execution.marker_reference().to_owned();
+            let raw_result = loop {
+                if let Some(rx) = progress_rx.as_mut() {
+                    tokio::select! {
+                        biased;
+                        maybe_event = rx.recv() => {
+                            if let Some(event) = maybe_event {
+                                self.record_and_emit_progress(
+                                    event,
+                                    ops,
+                                    projection,
+                                    emit_live,
+                                    &mut progress_disrupted,
+                                )
+                                .await;
+                            } else {
+                                *progress_rx = None;
+                            }
+                        }
+                        res = execution.result() => {
+                            break res.map_err(|error| CompletionFailure::hook(error, self.commit))?;
+                        }
+                    }
+                } else {
+                    break execution
+                        .result()
+                        .await
+                        .map_err(|error| CompletionFailure::hook(error, self.commit))?;
+                }
+            };
+            if let Some(completed) = run
+                .complete_marker_delivery(execution, raw_result)
+                .await
+                .map_err(|error| CompletionFailure::hook(error, self.commit))?
+            {
+                completed_results.insert(marker_ref, completed);
+            }
+        }
+        if let Some(rx) = progress_rx.as_mut() {
+            while let Ok(event) = rx.try_recv() {
+                self.record_and_emit_progress(
+                    event,
+                    ops,
+                    projection,
+                    emit_live,
+                    &mut progress_disrupted,
+                )
+                .await;
+            }
+        }
+
         let terminal = wait_platform_markers(context, &self.markers)
             .await
             .map_err(|error| CompletionFailure::hook(error, self.commit))?;
+
+        let hidden = projection.platform_tool_display()
+            == stravia_runtime_contract::hook::PlatformToolDisplay::Off;
+        for (prepared, segment) in self.markers.iter().zip(terminal.iter()) {
+            let reference = prepared.marker.reference.as_str();
+            let elapsed_ms = prepared.started_at.elapsed().as_millis() as u64;
+            let (is_error, activity_result) = if let Some(result) = completed_results.get(reference)
+            {
+                (
+                    result.is_error,
+                    run.platform_activity_result(
+                        &prepared.tool_id,
+                        &prepared.raw_arguments,
+                        result,
+                    ),
+                )
+            } else if let HiddenHistorySegment::Platform {
+                result: ContentBlock::ToolResult { is_error, .. },
+                ..
+            } = segment
+            {
+                (is_error.unwrap_or(false), None)
+            } else {
+                (false, None)
+            };
+            let status = if is_error {
+                stravia_runtime_contract::protocol::ir::PlatformToolActivityStatus::Failed
+            } else {
+                stravia_runtime_contract::protocol::ir::PlatformToolActivityStatus::Completed
+            };
+            let mut updated_activity = None;
+            if let Some(activity) = self
+                .projected_response
+                .items
+                .iter_mut()
+                .filter_map(AiItem::platform_tool_activity_mut)
+                .find(|activity| activity.activity_id == reference)
+            {
+                activity.status = status;
+                activity.result = activity_result;
+                activity.elapsed_ms = Some(elapsed_ms);
+                activity.hidden = hidden;
+                updated_activity = Some(activity.clone());
+            }
+            if let Some(activity) = updated_activity {
+                let done_batch = projection.project_platform_activity_done(&activity, hidden);
+                if progress_disrupted
+                    || !matches!(
+                        ops.emit_staged(projection, done_batch, emit_live).await,
+                        super::leg::LegFlow::Open
+                    )
+                {
+                    return Err(CompletionFailure::hook(
+                        "failed to publish platform tool activity completion",
+                        self.commit,
+                    ));
+                }
+            }
+        }
+
+        ledger.record_hidden_round(&self.projected_response);
         let mut result_gap =
             append_restored_platform_round(request, &self.canonical_response, terminal);
         {
@@ -379,22 +531,98 @@ pub(super) struct CompletionInput<'a> {
     pub(super) response: AiResponse,
     pub(super) upstream_response_id: Option<String>,
     pub(super) early_platform_executions: Vec<EarlyPlatformExecution>,
+    pub(super) progress_tx:
+        Option<tokio::sync::mpsc::Sender<crate::hook::activity::PlatformToolProgressEvent>>,
     pub(super) projection: &'a mut ClientProjectionSession,
     pub(super) ledger: &'a RunLedger,
 }
 
 pub(super) struct PreparedPlatformMarker {
     call_id: stravia_runtime_contract::protocol::ir::ToolCallId,
+    tool_id: stravia_runtime_contract::hook::ToolId,
+    tool_name: String,
+    raw_arguments: String,
     marker: HistoryMarker,
+    activity: crate::hook::activity::ResolvedPlatformToolActivity,
+    started_at: std::time::Instant,
 }
 
 impl PreparedPlatformMarker {
+    #[cfg(test)]
+    pub(super) fn for_test(call_id: &str, tool_name: &str, marker: HistoryMarker) -> Self {
+        Self {
+            call_id: call_id.to_owned().into(),
+            tool_id: stravia_runtime_contract::hook::ToolId::new(tool_name),
+            tool_name: tool_name.to_owned(),
+            raw_arguments: "{}".to_owned(),
+            marker,
+            activity: crate::hook::activity::ResolvedPlatformToolActivity {
+                title: "Running a platform tool".to_owned(),
+                kind: stravia_runtime_contract::protocol::ir::PlatformToolActivityKind::Generic,
+                query: None,
+                url: None,
+            },
+            started_at: std::time::Instant::now(),
+        }
+    }
+
     pub(super) fn call_id(&self) -> &str {
         &self.call_id
     }
 
     pub(super) fn marker(&self) -> &HistoryMarker {
         &self.marker
+    }
+
+    pub(super) fn to_start_delta(&self) -> stravia_runtime_contract::protocol::ir::AiStreamDelta {
+        stravia_runtime_contract::protocol::ir::AiStreamDelta::PlatformToolActivityStart {
+            activity_id: self.marker.reference.clone(),
+            tool_name: self.tool_name.clone(),
+            title: self.activity.title.clone(),
+            kind: self.activity.kind,
+            query: self.activity.query.clone(),
+            url: self.activity.url.clone(),
+            history_marker: Some(crate::history_marker::render_history_marker(&self.marker)),
+            output_index: None,
+        }
+    }
+
+    pub(super) fn to_running_done_delta(
+        &self,
+        hidden: bool,
+    ) -> stravia_runtime_contract::protocol::ir::AiStreamDelta {
+        stravia_runtime_contract::protocol::ir::AiStreamDelta::PlatformToolActivityDone {
+            activity_id: self.marker.reference.clone(),
+            tool_name: Some(self.tool_name.clone()),
+            title: Some(self.activity.title.clone()),
+            kind: Some(self.activity.kind),
+            status: stravia_runtime_contract::protocol::ir::PlatformToolActivityStatus::Running,
+            result: None,
+            elapsed_ms: self.started_at.elapsed().as_millis() as u64,
+            history_marker: Some(crate::history_marker::render_history_marker(&self.marker)),
+            hidden,
+            output_index: None,
+        }
+    }
+
+    pub(super) fn to_running_activity(
+        &self,
+        hidden: bool,
+    ) -> stravia_runtime_contract::protocol::ir::PlatformToolActivity {
+        stravia_runtime_contract::protocol::ir::PlatformToolActivity {
+            activity_id: self.marker.reference.clone(),
+            tool_name: self.tool_name.clone(),
+            title: self.activity.title.clone(),
+            kind: self.activity.kind,
+            status: stravia_runtime_contract::protocol::ir::PlatformToolActivityStatus::Running,
+            query: self.activity.query.clone(),
+            url: self.activity.url.clone(),
+            steps: Vec::new(),
+            result: None,
+            elapsed_ms: None,
+            history_marker: Some(crate::history_marker::render_history_marker(&self.marker)),
+            hidden,
+        }
     }
 }
 
@@ -406,6 +634,9 @@ pub(super) struct EarlyPlatformExecution {
 pub(super) async fn prepare_platform_markers(
     context: &CompletionContext,
     executions: Vec<DetachedPlatformExecution>,
+    progress_tx: Option<
+        tokio::sync::mpsc::Sender<crate::hook::activity::PlatformToolProgressEvent>,
+    >,
 ) -> Result<
     (
         Vec<PreparedPlatformMarker>,
@@ -429,6 +660,11 @@ pub(super) async fn prepare_platform_markers(
     let mut jobs = Vec::with_capacity(executions.len());
     for execution in executions {
         let call_id = execution.call().call.id.clone();
+        let tool_id = execution.call().tool_id.clone();
+        let tool_name = execution.call().call.name.clone();
+        let raw_arguments = execution.call().call.arguments.clone();
+        let activity = execution.describe_activity();
+        let started_at = std::time::Instant::now();
         let (marker, execution) = context
             .gateway
             .prepare_marker_execution(
@@ -436,10 +672,19 @@ pub(super) async fn prepare_platform_markers(
                 execution,
                 Some(context.observer.clone()),
                 context.model_turn_id.clone(),
+                progress_tx.clone(),
             )
             .await?;
         jobs.push(execution);
-        prepared.push(PreparedPlatformMarker { call_id, marker });
+        prepared.push(PreparedPlatformMarker {
+            call_id,
+            tool_id,
+            tool_name,
+            raw_arguments,
+            marker,
+            activity,
+            started_at,
+        });
     }
     Ok((prepared, jobs))
 }
@@ -534,6 +779,7 @@ pub(super) async fn complete_canonical_response(
         mut response,
         upstream_response_id,
         early_platform_executions,
+        progress_tx,
         projection,
         ledger,
     } = input;
@@ -613,12 +859,13 @@ pub(super) async fn complete_canonical_response(
                 )
             })
             .collect();
-        let (prepared, jobs) = match prepare_platform_markers(context, executions).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                return CompletionOutcome::Failed(CompletionFailure::hook(error, commit));
-            }
-        };
+        let (prepared, jobs) =
+            match prepare_platform_markers(context, executions, progress_tx).await {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    return CompletionOutcome::Failed(CompletionFailure::hook(error, commit));
+                }
+            };
         prepared_platform = early_platform_executions
             .into_iter()
             .map(|early| {
@@ -629,10 +876,7 @@ pub(super) async fn complete_canonical_response(
             .collect::<Vec<_>>();
         platform_jobs = jobs;
     }
-    let platform = prepared_platform
-        .iter()
-        .map(|marker| (marker.call_id(), marker.marker()))
-        .collect::<Vec<_>>();
+    let platform = prepared_platform.iter().collect::<Vec<_>>();
     let staged_delivery = match projection.project_staged(&mut response, &platform).await {
         Ok(batch) => batch,
         Err(error) => {
@@ -771,6 +1015,21 @@ fn stamp_canonical_item_metadata_with_id(response_id: &str, response: &mut AiRes
     let terminal_item_status = response_item_default_status(response);
     for (index, item) in response.items.iter_mut().enumerate() {
         if item.is_compaction() || item.is_compaction_trigger() {
+            continue;
+        }
+        if item.platform_tool_activity_ref().is_some() {
+            item.set_graph_metadata(
+                Some(
+                    stravia_protocol_codec::codec::open_responses::formatter::gateway_item_id(
+                        "rs",
+                        response_id,
+                        index,
+                    ),
+                ),
+                Some(terminal_item_status),
+                AiItemProvenance::Platform,
+                AiItemAudience::Client,
+            );
             continue;
         }
         let prefix = if item.thinking_ref().is_some()
@@ -1447,8 +1706,10 @@ mod tests {
             AiItem::function_call(call.clone()),
         ];
         stamp_canonical_item_metadata_with_id(&turn1_id, &mut round1_response);
+        let prepared_platform =
+            PreparedPlatformMarker::for_test("call_gen_1", "StraviaGenerate", platform_marker);
         let staged1 = projection
-            .project_staged(&mut round1_response, &[("call_gen_1", &platform_marker)])
+            .project_staged(&mut round1_response, &[&prepared_platform])
             .await
             .unwrap();
         events.extend(formatter.format_deltas(staged1.deltas()));

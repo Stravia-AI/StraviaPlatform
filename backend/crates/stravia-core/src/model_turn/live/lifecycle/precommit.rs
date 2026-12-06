@@ -91,6 +91,9 @@ fn precommit_payload_bytes(delta: &AiStreamDelta) -> usize {
         D::ToolCallStart { .. }
         | D::ToolCallDelta { .. }
         | D::ToolCallComplete { .. }
+        | D::PlatformToolActivityStart { .. }
+        | D::PlatformToolActivityProgress { .. }
+        | D::PlatformToolActivityDone { .. }
         | D::ResponseTerminal { .. }
         | D::Done { .. }
         | D::StreamError { .. }
@@ -177,7 +180,10 @@ fn is_first_output(delta: &AiStreamDelta) -> bool {
         | AiStreamDelta::ReasoningSummaryDelta { text, .. } => !text.is_empty(),
         AiStreamDelta::ToolCallStart { .. }
         | AiStreamDelta::ToolCallDelta { .. }
-        | AiStreamDelta::ToolCallComplete { .. } => true,
+        | AiStreamDelta::ToolCallComplete { .. }
+        | AiStreamDelta::PlatformToolActivityStart { .. }
+        | AiStreamDelta::PlatformToolActivityProgress { .. }
+        | AiStreamDelta::PlatformToolActivityDone { .. } => true,
         AiStreamDelta::ItemDone { item, .. } => item_has_first_output(item),
         _ => false,
     }

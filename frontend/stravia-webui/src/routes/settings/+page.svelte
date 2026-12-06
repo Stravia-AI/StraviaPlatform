@@ -24,6 +24,7 @@ import DesktopWorkerRuntimeSettings from '#lib/components/settings/desktop-worke
 import DiagnosticsSettings from '#lib/components/settings/diagnostics-settings.svelte'
 import ExperimentalFeaturesSettings from '#lib/components/settings/experimental-features-settings.svelte'
 import PlatformLlmSettings from '#lib/components/settings/platform-llm-settings.svelte'
+import PlatformToolDisplaySettings from '#lib/components/settings/platform-tool-display-settings.svelte'
 import ProxySettings from '#lib/components/settings/proxy-settings.svelte'
 import RequestHistorySettings from '#lib/components/settings/request-history-settings.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
@@ -173,6 +174,7 @@ $effect(() => {
         <AppearanceSettings />
         <CurrencySettings />
         <PlatformLlmSettings />
+        <PlatformToolDisplaySettings />
         {#if isTauri}<DesktopStartupSettings />{/if}
         <ProductUpdateSettings />
         <AboutSettings />

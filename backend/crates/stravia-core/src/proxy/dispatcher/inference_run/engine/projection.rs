@@ -577,6 +577,7 @@ pub(super) struct ClientProjectionSession {
     staged_item_count: usize,
     retained_upload_items: Vec<bool>,
     hidden_upload_items: Vec<bool>,
+    platform_tool_display: stravia_runtime_contract::hook::PlatformToolDisplay,
 }
 
 impl ClientProjectionSession {
@@ -624,7 +625,22 @@ impl ClientProjectionSession {
             staged_item_count: 0,
             retained_upload_items: Vec::new(),
             hidden_upload_items: Vec::new(),
+            platform_tool_display: stravia_runtime_contract::hook::PlatformToolDisplay::Auto,
         }
+    }
+
+    pub(super) fn with_platform_tool_display(
+        mut self,
+        display: stravia_runtime_contract::hook::PlatformToolDisplay,
+    ) -> Self {
+        self.platform_tool_display = display;
+        self
+    }
+
+    pub(super) fn platform_tool_display(
+        &self,
+    ) -> stravia_runtime_contract::hook::PlatformToolDisplay {
+        self.platform_tool_display
     }
 
     pub(super) fn with_upload_gateway(mut self, gateway: crate::Gateway) -> Self {
@@ -885,17 +901,6 @@ impl ClientProjectionSession {
         Ok(markers)
     }
 
-    fn project_platform_marker_delta(
-        &mut self,
-        reference: &str,
-        rendered: String,
-    ) -> AiStreamDelta {
-        let post_text = self.state.post_text_started();
-        self.live_platform_carriers
-            .insert(reference.to_owned(), post_text);
-        self.state.marker_delta(rendered)
-    }
-
     async fn publish(&self, references: &[String]) -> Result<(), HistoryMarkerError> {
         self.marker_store.publish(&self.principal, references).await
     }
@@ -951,19 +956,83 @@ impl ClientProjectionSession {
         self.pending_unindexed_signature = None;
     }
 
-    pub(super) fn project_platform_marker(
+    pub(super) fn project_platform_activity_start(
         &mut self,
-        marker: &HistoryMarker,
+        prepared: &super::completion::PreparedPlatformMarker,
     ) -> ProjectedDeltaBatch {
-        let delta =
-            self.project_platform_marker_delta(&marker.reference, render_history_marker(marker));
+        let post_text = self.state.post_text_started();
+        self.live_platform_carriers
+            .insert(prepared.marker().reference.clone(), post_text);
+        if self.platform_tool_display == stravia_runtime_contract::hook::PlatformToolDisplay::Off {
+            return ProjectedDeltaBatch {
+                deltas: Vec::new(),
+                references: Vec::new(),
+            };
+        }
+        let delta = prepared.to_start_delta();
         ProjectedDeltaBatch {
             deltas: self.commit_visible(vec![delta]),
             references: vec![ProjectedMarkerReference {
-                reference: marker.reference.clone(),
+                reference: prepared.marker().reference.clone(),
                 platform: true,
             }],
         }
+    }
+
+    pub(super) fn project_platform_activity_progress(
+        &mut self,
+        event: crate::hook::activity::PlatformToolProgressEvent,
+    ) -> ProjectedDeltaBatch {
+        if self.platform_tool_display == stravia_runtime_contract::hook::PlatformToolDisplay::Off {
+            return ProjectedDeltaBatch {
+                deltas: Vec::new(),
+                references: Vec::new(),
+            };
+        }
+        ProjectedDeltaBatch::visible(vec![AiStreamDelta::PlatformToolActivityProgress {
+            activity_id: event.activity_id,
+            phase: event.phase,
+            message: event.message,
+            output_index: None,
+        }])
+    }
+
+    pub(super) fn project_platform_activity_done(
+        &mut self,
+        activity: &stravia_runtime_contract::protocol::ir::PlatformToolActivity,
+        publish_marker: bool,
+    ) -> ProjectedDeltaBatch {
+        let delta = AiStreamDelta::PlatformToolActivityDone {
+            activity_id: activity.activity_id.clone(),
+            tool_name: Some(activity.tool_name.clone()),
+            title: Some(activity.title.clone()),
+            kind: Some(activity.kind),
+            status: activity.status,
+            result: activity.result.clone(),
+            elapsed_ms: activity.elapsed_ms.unwrap_or(0),
+            history_marker: activity.history_marker.clone(),
+            hidden: activity.hidden,
+            output_index: None,
+        };
+        let references = if publish_marker {
+            activity
+                .marker_reference()
+                .map(|reference| {
+                    vec![ProjectedMarkerReference {
+                        reference: reference.to_owned(),
+                        platform: true,
+                    }]
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let deltas = if activity.hidden && (!publish_marker || self.state.openai_compatible) {
+            vec![delta]
+        } else {
+            self.commit_visible(vec![delta])
+        };
+        ProjectedDeltaBatch { deltas, references }
     }
 
     pub(super) async fn project_live_deltas(
@@ -1704,12 +1773,20 @@ impl ClientProjectionSession {
     pub(super) async fn project_staged(
         &mut self,
         response: &mut AiResponse,
-        platform: &[(&str, &HistoryMarker)],
+        platform: &[&super::completion::PreparedPlatformMarker],
     ) -> Result<ProjectedDeltaBatch, HistoryMarkerError> {
         let by_call_id = platform
             .iter()
-            .copied()
-            .collect::<HashMap<&str, &HistoryMarker>>();
+            .map(|prepared| (prepared.call_id(), *prepared))
+            .collect::<HashMap<&str, &super::completion::PreparedPlatformMarker>>();
+        let has_client_calls = response
+            .items
+            .iter()
+            .flat_map(|item| item.tool_calls.iter().flatten())
+            .any(|call| !by_call_id.contains_key(call.id.as_str()));
+        let is_platform_only = !by_call_id.is_empty() && !has_client_calls;
+        let hidden =
+            self.platform_tool_display == stravia_runtime_contract::hook::PlatformToolDisplay::Off;
         let mut post_text = self.leg_started_post_text;
         let mut native_thinking_seen = self.leg_started_native_thinking;
         let mut projected = Vec::with_capacity(response.items.len() + platform.len());
@@ -1847,25 +1924,37 @@ impl ClientProjectionSession {
 
             if let Some(calls) = item.tool_calls.take() {
                 for call in calls {
-                    let mut call_item = if let Some(marker) = by_call_id.get(call.id.as_str()) {
+                    let mut call_item = if let Some(prepared_marker) =
+                        by_call_id.get(call.id.as_str())
+                    {
+                        let marker = prepared_marker.marker();
                         let live_marker_post_text =
                             self.live_platform_carriers.remove(&marker.reference);
                         let marker_post_text = live_marker_post_text.unwrap_or(post_text);
                         if marker_post_text != post_text {
                             return Err(HistoryMarkerError::InvalidPayload);
                         }
-                        if live_marker_post_text.is_none() {
-                            staged_deltas.push(marker_delta_for(
-                                self.state.openai_compatible,
-                                marker_post_text,
-                                render_history_marker(marker),
-                            ));
-                            staged_references.push(ProjectedMarkerReference {
-                                reference: marker.reference.clone(),
-                                platform: true,
-                            });
+                        if is_platform_only {
+                            if live_marker_post_text.is_none() && !hidden {
+                                staged_deltas.push(prepared_marker.to_start_delta());
+                                staged_references.push(ProjectedMarkerReference {
+                                    reference: marker.reference.clone(),
+                                    platform: true,
+                                });
+                            }
+                        } else {
+                            if live_marker_post_text.is_none() && !hidden {
+                                staged_deltas.push(prepared_marker.to_start_delta());
+                            }
+                            staged_deltas.push(prepared_marker.to_running_done_delta(hidden));
+                            if live_marker_post_text.is_none() || hidden {
+                                staged_references.push(ProjectedMarkerReference {
+                                    reference: marker.reference.clone(),
+                                    platform: true,
+                                });
+                            }
                         }
-                        marker_item_for(self.state.openai_compatible, marker_post_text, marker)
+                        AiItem::platform_tool_activity(prepared_marker.to_running_activity(hidden))
                     } else {
                         self.staged_upload_items.insert(projected.len());
                         AiItem::function_call(call)
@@ -2345,14 +2434,6 @@ impl ProjectionState {
                 )
                 .collect(),
             other => unreachable!("protected preview remains Thinking: {other:?}"),
-        }
-    }
-
-    pub(super) fn marker_delta(&self, rendered: String) -> AiStreamDelta {
-        if self.openai_compatible && self.post_text_started {
-            AiStreamDelta::TextDelta(rendered)
-        } else {
-            AiStreamDelta::ThinkingDelta(rendered)
         }
     }
 
@@ -4559,7 +4640,12 @@ mod tests {
             )
             .await
             .expect("persist Platform Marker");
-        let batch = session.project_platform_marker(&marker);
+        let prepared = super::super::completion::PreparedPlatformMarker::for_test(
+            "call-platform",
+            "web_search",
+            marker.clone(),
+        );
+        let batch = session.project_platform_activity_start(&prepared);
         assert!(
             store
                 .resolve(&principal, &marker.reference)
@@ -4654,7 +4740,12 @@ mod tests {
                 .await
                 .expect("deliver Thinking Marker");
         }
-        let platform_batch = session.project_platform_marker(&platform);
+        let prepared_platform = super::super::completion::PreparedPlatformMarker::for_test(
+            "call-platform",
+            "web_search",
+            platform.clone(),
+        );
+        let platform_batch = session.project_platform_activity_start(&prepared_platform);
         live.extend_from_slice(platform_batch.deltas());
         session
             .report_delivery(platform_batch, ProjectionDelivery::Sent)
@@ -4678,7 +4769,7 @@ mod tests {
             }),
         ];
         let staged_batch = session
-            .project_staged(&mut staged, &[("call-platform", &platform)])
+            .project_staged(&mut staged, &[&prepared_platform])
             .await
             .expect("project staged response");
         assert!(
@@ -4986,19 +5077,27 @@ mod tests {
     async fn platform_markers_follow_run_wide_post_text_carrier() {
         let (mut session, _, _) = projection_session_fixture("platform-owner").await;
         begin_openai_leg(&mut session);
-        let platform = marker("abcdefghijklmnopqrstuvwxyzab", HistoryMarkerKind::Platform);
+        let platform = super::super::completion::PreparedPlatformMarker::for_test(
+            "call-before",
+            "web_search",
+            marker("abcdefghijklmnopqrstuvwxyzab", HistoryMarkerKind::Platform),
+        );
         assert!(matches!(
-            session.project_platform_marker(&platform).deltas(),
-            [AiStreamDelta::ThinkingDelta(_)]
+            session.project_platform_activity_start(&platform).deltas(),
+            [AiStreamDelta::PlatformToolActivityStart { .. }]
         ));
         session
             .project_live_deltas(vec![AiStreamDelta::TextDelta("C1".into())], false)
             .await
             .expect("project Text");
-        let second = marker("abcdefghijklmnopqrstuvwxyzac", HistoryMarkerKind::Platform);
+        let second = super::super::completion::PreparedPlatformMarker::for_test(
+            "call-after",
+            "web_search",
+            marker("abcdefghijklmnopqrstuvwxyzac", HistoryMarkerKind::Platform),
+        );
         assert!(matches!(
-            session.project_platform_marker(&second).deltas(),
-            [AiStreamDelta::TextDelta(_)]
+            session.project_platform_activity_start(&second).deltas(),
+            [AiStreamDelta::PlatformToolActivityStart { .. }]
         ));
         let mut staged = AiResponse::new("response", "model");
         staged.items = vec![
@@ -5015,17 +5114,18 @@ mod tests {
             }),
         ];
         let _ = session
-            .project_staged(
-                &mut staged,
-                &[("call-before", &platform), ("call-after", &second)],
-            )
+            .project_staged(&mut staged, &[&platform, &second])
             .await
             .expect("consume live Platform Marker carriers");
         begin_openai_leg(&mut session);
-        let third = marker("abcdefghijklmnopqrstuvwxyzad", HistoryMarkerKind::Platform);
+        let third = super::super::completion::PreparedPlatformMarker::for_test(
+            "call-next",
+            "web_search",
+            marker("abcdefghijklmnopqrstuvwxyzad", HistoryMarkerKind::Platform),
+        );
         assert!(matches!(
-            session.project_platform_marker(&third).deltas(),
-            [AiStreamDelta::TextDelta(_)]
+            session.project_platform_activity_start(&third).deltas(),
+            [AiStreamDelta::PlatformToolActivityStart { .. }]
         ));
     }
 
@@ -5045,20 +5145,34 @@ mod tests {
             .project_live_deltas(vec![AiStreamDelta::TextDelta(String::new())], false)
             .await
             .expect("project empty Text");
-        let before_text = marker("abcdefghijklmnopqrstuvwxyzab", HistoryMarkerKind::Platform);
+        assert!(!session.state.post_text_started);
+        let before_text = super::super::completion::PreparedPlatformMarker::for_test(
+            "call-before",
+            "web_search",
+            marker("abcdefghijklmnopqrstuvwxyzab", HistoryMarkerKind::Platform),
+        );
         assert!(matches!(
-            session.project_platform_marker(&before_text).deltas(),
-            [AiStreamDelta::ThinkingDelta(_)]
+            session
+                .project_platform_activity_start(&before_text)
+                .deltas(),
+            [AiStreamDelta::PlatformToolActivityStart { .. }]
         ));
 
         let whitespace = session
             .project_live_deltas(vec![AiStreamDelta::TextDelta(" ".into())], false)
             .await
             .expect("project whitespace Text");
-        let after_text = marker("abcdefghijklmnopqrstuvwxyzac", HistoryMarkerKind::Platform);
+        assert!(session.state.post_text_started);
+        let after_text = super::super::completion::PreparedPlatformMarker::for_test(
+            "call-after",
+            "web_search",
+            marker("abcdefghijklmnopqrstuvwxyzac", HistoryMarkerKind::Platform),
+        );
         assert!(matches!(
-            session.project_platform_marker(&after_text).deltas(),
-            [AiStreamDelta::TextDelta(_)]
+            session
+                .project_platform_activity_start(&after_text)
+                .deltas(),
+            [AiStreamDelta::PlatformToolActivityStart { .. }]
         ));
         assert_eq!(empty.len(), 1);
         assert_eq!(whitespace.len(), 1);
@@ -5195,8 +5309,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn platform_tool_display_off_suppresses_start_and_progress_and_marks_done_hidden() {
+        let (mut session, _, _) = projection_session_fixture("display-off-owner").await;
+        session = session
+            .with_platform_tool_display(stravia_runtime_contract::hook::PlatformToolDisplay::Off);
+        begin_openai_leg(&mut session);
+
+        let prepared = super::super::completion::PreparedPlatformMarker::for_test(
+            "call-off",
+            "web_search",
+            marker("abcdefghijklmnopqrstuvwxyzab", HistoryMarkerKind::Platform),
+        );
+        assert!(
+            session
+                .project_platform_activity_start(&prepared)
+                .deltas()
+                .is_empty(),
+            "Off mode must suppress Start delta"
+        );
+        assert!(
+            session
+                .project_platform_activity_progress(
+                    crate::hook::activity::PlatformToolProgressEvent {
+                        activity_id: "abcdefghijklmnopqrstuvwxyzab".into(),
+                        phase: "searching".into(),
+                        message: Some("q".into()),
+                    }
+                )
+                .deltas()
+                .is_empty(),
+            "Off mode must suppress Progress delta"
+        );
+        let activity = prepared.to_running_activity(true);
+        let done = session.project_platform_activity_done(&activity, true);
+        assert!(matches!(
+            done.deltas(),
+            [AiStreamDelta::PlatformToolActivityDone { hidden: true, .. }]
+        ));
+    }
+
+    #[tokio::test]
     async fn platform_projection_never_retypes_text() {
         let platform = marker("abcdefghijklmnopqrstuvwxyzab", HistoryMarkerKind::Platform);
+        let prepared_platform = super::super::completion::PreparedPlatformMarker::for_test(
+            "call-1",
+            "web_search",
+            platform.clone(),
+        );
         let (mut session, _, _) = projection_session_fixture("platform-staged-owner").await;
         begin_openai_leg(&mut session);
         let mut response = AiResponse::new("response", "model");
@@ -5209,16 +5368,18 @@ mod tests {
             }),
         ];
         let _ = session
-            .project_staged(&mut response, &[("call-1", &platform)])
+            .project_staged(&mut response, &[&prepared_platform])
             .await
             .expect("project Platform Marker");
 
         assert_eq!(response.items[0].output_text_ref(), Some("C1"));
         assert!(response.items[0].thinking_ref().is_none());
-        assert!(
-            response.items[1]
-                .output_text_ref()
-                .is_some_and(|text| text.contains(HISTORY_MARKER_PREFIX))
+        let activity = response.items[1]
+            .platform_tool_activity_ref()
+            .expect("platform tool activity item");
+        assert_eq!(
+            activity.marker_reference(),
+            Some(platform.reference.as_str())
         );
     }
 }

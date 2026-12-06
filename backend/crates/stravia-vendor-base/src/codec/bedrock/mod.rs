@@ -1447,6 +1447,7 @@ fn content_block_name(block: &ContentBlock) -> &'static str {
         ContentBlock::CodeExecutionResult { .. } => "code_execution_result",
         ContentBlock::ContainerUpload { .. } => "container_upload",
         ContentBlock::Refusal { .. } => "refusal",
+        ContentBlock::PlatformToolActivity(_) => "platform_tool_activity",
         ContentBlock::Unknown { .. } => "unknown",
     }
 }

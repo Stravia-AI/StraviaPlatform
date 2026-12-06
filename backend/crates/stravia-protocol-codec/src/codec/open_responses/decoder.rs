@@ -601,6 +601,7 @@ pub(super) fn set_input_graph_metadata(item: &mut AiItem, wire: &Value) {
                         | "arguments"
                         | "output"
                         | "phase"
+                        | "stravia_activity"
                 )
             })
             .map(|(key, value)| (key.clone(), value.clone()))

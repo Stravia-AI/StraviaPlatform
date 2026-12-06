@@ -240,7 +240,7 @@ async fn read_tool_responses_schema_accepts_path_and_body() {
     let mcp_schema = McpTool::input_schema(&tool);
     let registry = PlatformToolRegistry::new(vec![Arc::new(tool)]).expect("registry");
     let exposed = registry
-        .expose(&ToolId::new(read::TOOL_ID), &Default::default())
+        .expose(&ToolId::new(read::TOOL_ID), &Default::default(), true)
         .expect("expose read tool");
     let mut input = AiItem::output_text("Read stravia://search");
     input.role = Role::User;

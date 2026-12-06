@@ -234,7 +234,9 @@ impl AnthropicContentBlock {
     }
 
     pub fn is_stravia_synthetic_server_block(&self) -> bool {
-        use stravia_runtime_contract::protocol::ir::STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX;
+        use stravia_runtime_contract::protocol::ir::{
+            STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX, is_stravia_signature_marker,
+        };
         match self {
             Self::ServerToolUse { id, .. } => {
                 id.starts_with(STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX)
@@ -247,6 +249,10 @@ impl AnthropicContentBlock {
             | Self::ToolSearchToolResult { tool_use_id, .. } => {
                 tool_use_id.starts_with(STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX)
             }
+            Self::Thinking {
+                signature: Some(signature),
+                ..
+            } => is_stravia_signature_marker(signature),
             _ => false,
         }
     }

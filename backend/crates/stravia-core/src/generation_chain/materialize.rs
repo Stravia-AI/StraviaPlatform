@@ -1204,6 +1204,24 @@ fn block_retained_bytes(block: &ContentBlock) -> usize {
         }
         ContentBlock::CompactionTrigger {} => bytes,
         ContentBlock::RedactedThinking { data } => bytes.saturating_add(data.len()),
+        ContentBlock::PlatformToolActivity(activity) => bytes
+            .saturating_add(activity.activity_id.len())
+            .saturating_add(activity.tool_name.len())
+            .saturating_add(activity.title.len())
+            .saturating_add(activity.query.as_ref().map_or(0, String::len))
+            .saturating_add(activity.url.as_ref().map_or(0, String::len))
+            .saturating_add(activity.history_marker.as_ref().map_or(0, String::len))
+            .saturating_add(
+                activity
+                    .steps
+                    .iter()
+                    .map(|step| {
+                        step.phase
+                            .len()
+                            .saturating_add(step.message.as_ref().map_or(0, String::len))
+                    })
+                    .sum::<usize>(),
+            ),
         ContentBlock::ToolUse {
             id, name, input, ..
         } => bytes
