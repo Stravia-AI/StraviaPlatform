@@ -203,6 +203,15 @@ impl InferenceRun {
             cancellation,
         )
     }
+    /// 返回当前已注册且订阅 `EventKind::Request` 的 Hook ID 列表（用于零开销门控白盒 diff）。
+    pub(crate) fn active_request_hook_ids(&self) -> Vec<String> {
+        self.sessions
+            .iter()
+            .filter(|session| session.descriptor.accepts(EventKind::Request))
+            .map(|session| session.descriptor.id.as_str().to_owned())
+            .collect()
+    }
+
     pub(crate) async fn on_request_with_provenance(
         &mut self,
         request: &mut AiRequest,

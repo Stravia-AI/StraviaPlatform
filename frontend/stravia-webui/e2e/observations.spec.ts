@@ -5312,4 +5312,69 @@ test.describe('Interaction Observation canvas', () => {
     await page.mouse.wheel(0, 600)
     await expect.poll(() => scroller.evaluate((node) => (node as HTMLElement).scrollTop)).toBeGreaterThan(0)
   })
+
+  test('renders platform errors in standard DataTable, opens detail sheet, and adapts to mobile list', async ({
+    page,
+  }) => {
+    await installObservationFixture(page)
+    const pinnedAt = startedAt + 5_000
+    const summary = {
+      id: 'op-mcp-001',
+      domain: 'mcp',
+      subject_id: 'web_search',
+      subject_name: 'web_search',
+      pinned_at: pinnedAt,
+      error_code: 'mcp_tool_returned_error',
+      http_status: 502,
+      message: 'upstream MCP search failed',
+      error_fingerprint: 'a'.repeat(64),
+      bytes_written: 4096,
+    }
+    await page.route('**/api/v1/observations/platform-errors**', async (route) => {
+      const url = new URL(route.request().url())
+      if (url.pathname.endsWith('/op-mcp-001')) {
+        await route.fulfill({
+          json: {
+            data: {
+              summary,
+              error_chain: [
+                {
+                  layer: 'platform',
+                  component: 'mcp',
+                  code: 'mcp_tool_returned_error',
+                  kind: 'mcp',
+                  retryable: false,
+                  http_status: 502,
+                  message: 'upstream MCP search failed',
+                },
+              ],
+              checkpoints: [{ checkpoint: 'platform_step', step: 'mcp_call_tool', outcome: 'dispatched' }],
+              runtime_snapshot: { stravia_version: '0.7.11', os: 'linux', arch: 'x86_64' },
+              tracing_window: [],
+            },
+          },
+        })
+        return
+      }
+      await route.fulfill({ json: { data: { items: [summary], next_cursor: null } } })
+    })
+
+    await page.goto('/logs?tab=platform-errors&domain=mcp')
+    const table = page.getByRole('table', { name: 'Platform errors', exact: true })
+    await expect(table).toBeVisible()
+    await expect(table.getByRole('columnheader')).toHaveText(['Pinned at', 'Domain', 'Subject', 'Summary'])
+    await expect(table).toContainText('web_search')
+    await expect(table).toContainText('upstream MCP search failed')
+
+    await table.getByRole('button', { name: logTime(pinnedAt), exact: true }).click()
+    await expect(page.getByText('op-mcp-001', { exact: true })).toBeVisible()
+    await expect(page.getByText('mcp_tool_returned_error').first()).toBeVisible()
+
+    // 窄屏切换到移动端列表
+    await page.keyboard.press('Escape')
+    await page.setViewportSize({ width: 500, height: 844 })
+    const mobileList = page.getByRole('list', { name: 'Platform errors', exact: true })
+    await expect(mobileList).toBeVisible()
+    await expect(mobileList).toContainText('upstream MCP search failed')
+  })
 })

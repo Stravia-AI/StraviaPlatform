@@ -69,7 +69,7 @@ fn ws_wire(
         attempt_id: None,
         status_code: None,
         url: Some("/v1/responses".into()),
-        headers: Value::Null,
+        headers: crate::flight_recorder::WireHeaders::Empty,
         payload: payload.into(),
     }
 }
@@ -96,7 +96,7 @@ fn handshake_ingress(
         attempt_id: None,
         status_code: None,
         url: Some("/v1/responses".into()),
-        headers: crate::interaction_observation::wire_headers_value(headers),
+        headers: crate::interaction_observation::wire_headers_pairs(headers),
         payload: Value::Null.into(),
     });
     observer
@@ -104,14 +104,14 @@ fn handshake_ingress(
 
 struct PendingHandshakeRequest {
     recorded_at: i64,
-    headers: Value,
+    headers: crate::flight_recorder::WireHeaders,
 }
 
 struct PendingHandshake {
     request: PendingHandshakeRequest,
     response_recorded_at: i64,
     response_status: u16,
-    response_headers: Value,
+    response_headers: crate::flight_recorder::WireHeaders,
 }
 
 fn websocket_ingress(
@@ -168,7 +168,7 @@ pub async fn handler(
 ) -> Response {
     let pending_handshake_request = Some(PendingHandshakeRequest {
         recorded_at: chrono::Utc::now().timestamp_millis(),
-        headers: crate::interaction_observation::wire_headers_value_for_async(&headers),
+        headers: crate::interaction_observation::wire_headers_pairs_for_async(&headers),
     });
     if let Some(origin) = headers
         .get(axum::http::header::ORIGIN)
@@ -205,7 +205,7 @@ pub async fn handler(
         request,
         response_recorded_at: chrono::Utc::now().timestamp_millis(),
         response_status: response.status().as_u16(),
-        response_headers: crate::interaction_observation::wire_headers_value_for_async(
+        response_headers: crate::interaction_observation::wire_headers_pairs_for_async(
             response.headers(),
         ),
     });

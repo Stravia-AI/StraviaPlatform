@@ -345,3 +345,11 @@ test('On a phone the preview starts earlier than the old layout and keeps its mi
   expect(box.height).toBeGreaterThanOrEqual(384)
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
 })
+
+test('MCP tab links directly to MCP platform errors view', async ({ page }) => {
+  await setup(page, [key('MCP Key')])
+  await page.goto('/connect?tab=mcp')
+  const link = page.getByRole('link', { name: 'Platform errors', exact: true })
+  await expect(link).toBeVisible()
+  await expect(link).toHaveAttribute('href', /\/logs\?tab=platform-errors&domain=mcp$/)
+})

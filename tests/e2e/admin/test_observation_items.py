@@ -533,7 +533,8 @@ def test_wire_bundle_is_four_direction_raw_only_and_malformed_capture_stays_comp
             for record in records
             if record["direction"] == "client_to_platform" and record["headers"]
         )
-        assert client_head["headers"]["authorization"] == "***"
+        assert client_head["headers"]["authorization"].startswith("<REDACTED:authorization:len=")
+        assert api_key not in client_head["headers"]["authorization"]
         assert client_head["headers"]["x-debug-risk"] == marker
         assert marker in _payload_bytes(records, "client_to_platform").decode()
 
@@ -831,7 +832,7 @@ def test_rejected_ingress_preserves_duplicate_headers(
         if record.get("direction") == "client_to_platform"
         and record.get("message_type") == "request_head"
     )
-    assert head["headers"]["authorization"] == "***"
+    assert head["headers"]["authorization"].startswith("<REDACTED:authorization:len=")
     assert head["headers"]["x-raw-duplicate"] == [
         value.decode() for value in duplicates
     ]

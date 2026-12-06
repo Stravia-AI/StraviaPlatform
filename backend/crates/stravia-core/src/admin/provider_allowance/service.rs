@@ -592,6 +592,16 @@ impl AdminService {
                 suspended = false,
                 "provider allowance suspension changed"
             );
+            let op = self.gw.start_platform_op(
+                "provider_allowance",
+                Some(provider_id.to_owned()),
+                Some(provider.name.clone()),
+            );
+            let mut details = std::collections::BTreeMap::new();
+            details.insert("guarded_keys".into(), keys.join(","));
+            details.insert("suspended".into(), "false".into());
+            op.record_step("allowance_guard_updated", "suspension_cleared", details);
+            op.finish_ok().await;
         }
         let state = &self.gw.provider_allowance_state;
         let previous = state.cached(&identity).await;
@@ -1270,137 +1280,135 @@ async fn register_allowance_fetch(
                         evidence_version,
                         oauth_connection_id,
                         fresh_links,
-                    ) =
-                        match execution {
-                            Ok(execution) => {
-                                let version = execution.credential_version.ok_or_else(|| {
-                                    anyhow::anyhow!(
-                                        "persisted allowance execution has no credential version"
-                                    )
-                                })?;
-                                let response = match execution.output {
-                                    stravia_vendor_sdk::OperationOutput::Allowance(response) => {
-                                        response
-                                    }
-                                    _ => anyhow::bail!("vendor returned a non-allowance result"),
-                                };
-                                let (mapped, parse_error) = match map_allowance_response(
-                                    &current,
-                                    previous.as_ref().map(|entry| &entry.snapshot),
-                                    response,
-                                ) {
-                                    Ok(snapshot) => (snapshot, None),
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            provider_id = %provider_id,
-                                            error = %error,
-                                            "vendor allowance result was invalid"
-                                        );
-                                        let message = error.to_string();
-                                        (
-                                            stale_or_error_snapshot(
-                                                &current,
-                                                previous.as_ref().map(|entry| &entry.snapshot),
-                                                safe_error(
-                                                    ProviderAllowanceErrorCategory::InvalidResponse,
-                                                ),
-                                            ),
-                                            Some(message),
-                                        )
-                                    }
-                                };
-                                if let Some(message) = parse_error {
-                                    op.finish_error(
-                                        "InvalidResponse".to_owned(),
-                                        message,
-                                        None,
-                                        true,
-                                    )
-                                    .await;
-                                } else {
-                                    op.finish_ok().await;
-                                }
-                                let fresh_links = mapped
-                                    .error
-                                    .as_ref()
-                                    .filter(|error| {
-                                        error.category
-                                            == ProviderAllowanceErrorCategory::VerificationRequired
-                                    })
-                                    .and_then(|error| error.verification.as_ref())
-                                    .map(|verification| {
-                                        (
-                                            verification.url.clone(),
-                                            verification.learn_more_url.clone(),
-                                        )
-                                    });
-                                (
-                                    mapped,
-                                    Some(execution.publication),
-                                    Some(version),
-                                    execution.oauth_connection_id,
-                                    fresh_links,
+                        op_already_finished,
+                    ) = match execution {
+                        Ok(execution) => {
+                            let version = execution.credential_version.ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "persisted allowance execution has no credential version"
                                 )
-                            }
-                            Err(error) => {
-                                if matches!(
-                                    error.downcast_ref::<stravia_vendor_runtime::RuntimeError>(),
-                                    Some(stravia_vendor_runtime::RuntimeError::Cancelled)
-                                ) || error.to_string().contains("vendor operation was cancelled")
-                                {
-                                    op.finish_ok().await;
-                                    return Err(error);
+                            })?;
+                            let response = match execution.output {
+                                stravia_vendor_sdk::OperationOutput::Allowance(response) => {
+                                    response
                                 }
-                                let category = error_category(&error);
-                                let account_hold_signal = error
-                                    .downcast_ref::<stravia_vendor_runtime::RuntimeError>()
-                                    .and_then(
-                                        stravia_vendor_runtime::RuntimeError::account_hold_signal,
+                                _ => anyhow::bail!("vendor returned a non-allowance result"),
+                            };
+                            let (mapped, parse_error) = match map_allowance_response(
+                                &current,
+                                previous.as_ref().map(|entry| &entry.snapshot),
+                                response,
+                            ) {
+                                Ok(snapshot) => (snapshot, None),
+                                Err(error) => {
+                                    tracing::warn!(
+                                        provider_id = %provider_id,
+                                        error = %error,
+                                        "vendor allowance result was invalid"
                                     );
-                                let upstream_status = error
-                                    .downcast_ref::<stravia_vendor_runtime::RuntimeError>()
-                                    .and_then(|runtime_error| runtime_error.upstream_status());
-                                op.finish_error(
-                                    format!("{category:?}"),
-                                    error.to_string(),
-                                    upstream_status,
-                                    true,
-                                )
-                                .await;
-                                tracing::warn!(
-                                    provider_id = %provider_id,
-                                    category = ?category,
-                                    upstream_status = ?upstream_status,
-                                    error = %error,
-                                    "provider allowance fetch failed"
-                                );
-                                let fresh_links = account_hold_signal.as_ref().map(|signal| {
+                                    let message = error.to_string();
                                     (
-                                        signal.action_url.as_deref().and_then(
-                                            crate::admin::provider_account_hold::validate_account_hold_url,
+                                        stale_or_error_snapshot(
+                                            &current,
+                                            previous.as_ref().map(|entry| &entry.snapshot),
+                                            safe_error(
+                                                ProviderAllowanceErrorCategory::InvalidResponse,
+                                            ),
                                         ),
-                                        signal.learn_more_url.as_deref().and_then(
-                                            crate::admin::provider_account_hold::validate_account_hold_url,
-                                        ),
+                                        Some(message),
+                                    )
+                                }
+                            };
+                            let op_already_finished = if let Some(message) = parse_error {
+                                op.finish_error("InvalidResponse".to_owned(), message, None, true)
+                                    .await;
+                                true
+                            } else {
+                                false
+                            };
+                            let fresh_links = mapped
+                                .error
+                                .as_ref()
+                                .filter(|error| {
+                                    error.category
+                                        == ProviderAllowanceErrorCategory::VerificationRequired
+                                })
+                                .and_then(|error| error.verification.as_ref())
+                                .map(|verification| {
+                                    (
+                                        verification.url.clone(),
+                                        verification.learn_more_url.clone(),
                                     )
                                 });
-                                let allowance_error = account_hold_signal
-                                    .as_ref()
-                                    .map(account_hold_allowance_error)
-                                    .unwrap_or_else(|| safe_error(category));
-                                (
-                                    stale_or_error_snapshot(
-                                        &current,
-                                        previous.as_ref().map(|entry| &entry.snapshot),
-                                        allowance_error,
-                                    ),
-                                    None,
-                                    None,
-                                    None,
-                                    fresh_links,
-                                )
+                            (
+                                mapped,
+                                Some(execution.publication),
+                                Some(version),
+                                execution.oauth_connection_id,
+                                fresh_links,
+                                op_already_finished,
+                            )
+                        }
+                        Err(error) => {
+                            if matches!(
+                                error.downcast_ref::<stravia_vendor_runtime::RuntimeError>(),
+                                Some(stravia_vendor_runtime::RuntimeError::Cancelled)
+                            ) || error.to_string().contains("vendor operation was cancelled")
+                            {
+                                op.finish_ok().await;
+                                return Err(error);
                             }
-                        };
+                            let category = error_category(&error);
+                            let account_hold_signal = error
+                                .downcast_ref::<stravia_vendor_runtime::RuntimeError>()
+                                .and_then(
+                                    stravia_vendor_runtime::RuntimeError::account_hold_signal,
+                                );
+                            let upstream_status = error
+                                .downcast_ref::<stravia_vendor_runtime::RuntimeError>()
+                                .and_then(|runtime_error| runtime_error.upstream_status());
+                            op.finish_error(
+                                format!("{category:?}"),
+                                error.to_string(),
+                                upstream_status,
+                                true,
+                            )
+                            .await;
+                            tracing::warn!(
+                                provider_id = %provider_id,
+                                category = ?category,
+                                upstream_status = ?upstream_status,
+                                error = %error,
+                                "provider allowance fetch failed"
+                            );
+                            let fresh_links = account_hold_signal.as_ref().map(|signal| {
+                                (
+                                    signal.action_url.as_deref().and_then(
+                                        crate::admin::provider_account_hold::validate_account_hold_url,
+                                    ),
+                                    signal.learn_more_url.as_deref().and_then(
+                                        crate::admin::provider_account_hold::validate_account_hold_url,
+                                    ),
+                                )
+                            });
+                            let allowance_error = account_hold_signal
+                                .as_ref()
+                                .map(account_hold_allowance_error)
+                                .unwrap_or_else(|| safe_error(category));
+                            (
+                                stale_or_error_snapshot(
+                                    &current,
+                                    previous.as_ref().map(|entry| &entry.snapshot),
+                                    allowance_error,
+                                ),
+                                None,
+                                None,
+                                None,
+                                fresh_links,
+                                true,
+                            )
+                        }
+                    };
 
                     let Some(latest) = admin.gw.storage.providers().get(&provider_id).await? else {
                         return Ok(None);
@@ -1503,8 +1511,14 @@ async fn register_allowance_fetch(
                                 entry.accepts_guard_changes = false;
                             }
                             drop(inflight);
-                            super::suspension::submit(&admin, &snapshot, version, completed_at)
-                                .await;
+                            super::suspension::submit(
+                                &admin,
+                                &snapshot,
+                                version,
+                                completed_at,
+                                (!op_already_finished).then_some(&op),
+                            )
+                            .await;
                             state.notify_changed();
                         }
                         if let Err(error) = admin
@@ -1565,6 +1579,9 @@ async fn register_allowance_fetch(
                                 },
                             )
                             .await;
+                    }
+                    if !op_already_finished {
+                        op.finish_ok().await;
                     }
 
                     snapshot = state

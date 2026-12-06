@@ -30,9 +30,9 @@ use super::fastcdc::{
     chunk_boundaries, compress_chunk, decompress_chunk, is_high_entropy_base64,
 };
 use super::frame::{
-    CasChunkRef, ContentRefMeta, PendingStreamBlock, RawTraceEvent, StoredFrame, StoredHeaders,
-    StoredPayload, StreamCoalescer, decode_binary_frame, encode_binary_frame, restore_content_refs,
-    substitute_known_content_refs,
+    CasChunkRef, ContentRefBody, ContentRefMeta, PendingStreamBlock, RawTraceEvent, StoredFrame,
+    StoredHeaders, StoredPayload, StreamCoalescer, decode_binary_frame, encode_binary_frame,
+    restore_content_refs, restore_content_refs_and_cas, substitute_json_refs_and_media,
 };
 use super::redaction::RedactionMode;
 use super::ring_tracing::{RingLogEntry, snapshot_for_error};
@@ -337,6 +337,8 @@ pub(crate) struct FlightTraceState {
     pub protected: crate::interaction_observation::ProtectedSecrets,
     /// 本轮已知的数据库 `Content Store` 正文摘要集合（只增不删，后台线程按需读取）。
     pub known_content_digests: parking_lot::RwLock<HashSet<ContentDigest>>,
+    /// 已登记的 `Artifact` 摘要引用表（`sha256 -> stravia-artifact://...`），供后台工作线程复用。
+    pub known_artifacts: parking_lot::RwLock<HashMap<[u8; 32], String>>,
     /// 本次运行捕获到的关联平台操作。
     pub linked_ops: parking_lot::Mutex<Vec<LinkedPlatformOpRef>>,
     /// 关联的推理运行 ID（仅 `TraceOwner::InferenceRun` 存在），用于自动标注检查点与错误链。
@@ -792,6 +794,7 @@ impl FlightRecorderEngine {
             reasons: dashmap::DashSet::new(),
             protected: crate::interaction_observation::ProtectedSecrets::default(),
             known_content_digests: parking_lot::RwLock::new(HashSet::new()),
+            known_artifacts: parking_lot::RwLock::new(HashMap::new()),
             linked_ops: parking_lot::Mutex::new(Vec::new()),
             run_id: parking_lot::RwLock::new(initial_run_id),
         });
@@ -1254,6 +1257,15 @@ impl FlightTraceHandle {
         guard.extend(digests);
     }
 
+    /// 向当前 Trace 登记已存在的 Artifact 引用（供大内联媒体/附件去重复用）。
+    pub(crate) fn register_known_artifacts(
+        &self,
+        artifacts: impl IntoIterator<Item = ([u8; 32], String)>,
+    ) {
+        let mut guard = self.state.known_artifacts.write();
+        guard.extend(artifacts);
+    }
+
     /// 登记本次推理运行触发或等待的平台操作（用于详情跳转与错误级联固化）。
     pub(crate) fn link_platform_op(&self, link: LinkedPlatformOpRef) {
         {
@@ -1709,7 +1721,14 @@ impl RecorderWorker {
         }
         let principal = state.principal.clone();
         let known_digests = state.known_content_digests.read().clone();
-        let frame = self.encode_event_to_frame(&principal, &known_digests, event, recorded_at)?;
+        let known_artifacts = state.known_artifacts.read().clone();
+        let frame = self.encode_event_to_frame(
+            &principal,
+            &known_digests,
+            &known_artifacts,
+            event,
+            recorded_at,
+        )?;
         self.write_frame_to_rolling(trace_id, state, &frame, recorded_at)
     }
 
@@ -1724,6 +1743,7 @@ impl RecorderWorker {
         let payload = self.encode_bytes_to_stored_payload(
             &principal,
             &HashSet::new(),
+            &HashMap::new(),
             &block.buffer,
             "utf8",
             false,
@@ -1757,6 +1777,7 @@ impl RecorderWorker {
         &mut self,
         principal: &str,
         known_digests: &HashSet<ContentDigest>,
+        known_artifacts: &HashMap<[u8; 32], String>,
         event: RawTraceEvent,
         timestamp_ms: i64,
     ) -> io::Result<StoredFrame> {
@@ -1783,12 +1804,14 @@ impl RecorderWorker {
                     WirePayload::Json(value) => {
                         let raw = serde_json::to_vec(&value)
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                        if raw.len() < 256 && known_digests.is_empty() {
+                        if raw.len() < 256 && known_digests.is_empty() && known_artifacts.is_empty()
+                        {
                             StoredPayload::InlineJson(value)
                         } else {
                             self.encode_bytes_to_stored_payload(
                                 principal,
                                 known_digests,
+                                known_artifacts,
                                 &raw,
                                 "json_bytes",
                                 false,
@@ -1802,6 +1825,7 @@ impl RecorderWorker {
                         self.encode_bytes_to_stored_payload(
                             principal,
                             known_digests,
+                            known_artifacts,
                             &bytes,
                             encoding,
                             !is_utf8,
@@ -1811,6 +1835,7 @@ impl RecorderWorker {
                     WirePayload::Base64(bytes) => self.encode_bytes_to_stored_payload(
                         principal,
                         &HashSet::new(),
+                        &HashMap::new(),
                         &bytes,
                         "base64",
                         true,
@@ -1865,28 +1890,129 @@ impl RecorderWorker {
         }
     }
 
+    fn write_single_cas_chunk_rolling(
+        &mut self,
+        principal: &str,
+        slice: &[u8],
+        force_skip_compression: bool,
+        timestamp_ms: i64,
+    ) -> io::Result<CasChunkRef> {
+        let current_bucket_id = timestamp_ms.div_euclid(ROLLING_BUCKET_MS);
+        let digest = cas_chunk_digest(principal, slice);
+        let digest_hex = crate::interaction_observation::hex(&digest);
+        // 同桶内复用已有 Rolling CAS 块（跨桶不跨引用，避免旧桶淘汰产生悬空）。
+        if let Some((raw_len, codec)) = self.cas_index.get(&digest).and_then(|loc| match loc {
+            CasLocation::RollingBucket {
+                bucket_id,
+                raw_len,
+                codec,
+                ..
+            } if bucket_id == current_bucket_id => Some((raw_len, codec)),
+            _ => None,
+        }) {
+            return Ok(CasChunkRef {
+                digest_hex,
+                raw_len,
+                codec: codec as u8,
+            });
+        }
+        let (codec, stored) = compress_chunk(slice, force_skip_compression);
+        let bucket = self.ensure_bucket(timestamp_ms)?;
+        let (offset, written) =
+            bucket.write_cas_chunk(&digest, codec, slice.len() as u32, &stored)?;
+        *self.bucket_sizes.entry(current_bucket_id).or_insert(0) += written;
+        self.rolling_bytes.fetch_add(written, Ordering::AcqRel);
+        self.cas_index.insert(
+            digest,
+            CasLocation::RollingBucket {
+                bucket_id: current_bucket_id,
+                offset,
+                stored_len: stored.len() as u32,
+                raw_len: slice.len() as u32,
+                codec,
+            },
+        );
+        Ok(CasChunkRef {
+            digest_hex,
+            raw_len: slice.len() as u32,
+            codec: codec as u8,
+        })
+    }
+
+    fn write_cas_chunks_rolling(
+        &mut self,
+        principal: &str,
+        raw: &[u8],
+        force_skip_compression: bool,
+        timestamp_ms: i64,
+    ) -> io::Result<Vec<CasChunkRef>> {
+        let boundaries = if force_skip_compression {
+            vec![(0, raw.len())]
+        } else {
+            chunk_boundaries(raw)
+        };
+        let mut chunks = Vec::with_capacity(boundaries.len());
+        for (start, end) in boundaries {
+            let chunk = self.write_single_cas_chunk_rolling(
+                principal,
+                &raw[start..end],
+                force_skip_compression,
+                timestamp_ms,
+            )?;
+            chunks.push(chunk);
+        }
+        Ok(chunks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn encode_bytes_to_stored_payload(
         &mut self,
         principal: &str,
         known_digests: &HashSet<ContentDigest>,
+        known_artifacts: &HashMap<[u8; 32], String>,
         raw: &[u8],
         encoding: &str,
         force_skip_compression: bool,
         timestamp_ms: i64,
     ) -> io::Result<StoredPayload> {
-        // 1. 合法 JSON 中命中数据库 Content Store 的大文本/JSON 槽位优先以 `$stravia_content_ref` 替换。
+        // 1. 合法 JSON 中优先执行三类结构化去重：Content Store 摘要回指、已登记 Artifact 复用、
+        // 内嵌高熵 Base64 媒体字段跳过 Zstd 直存本地 CAS；若替换后的骨架仍 >= 4 KiB，继续走 FastCDC/CAS。
         if !force_skip_compression
-            && !known_digests.is_empty()
             && matches!(encoding, "utf8" | "json_bytes")
-            && let Some((substituted, refs)) = substitute_known_content_refs(raw, known_digests)
+            && let Some(sub) = substitute_json_refs_and_media(
+                raw,
+                known_digests,
+                known_artifacts,
+                &mut |media_slice| {
+                    self.write_single_cas_chunk_rolling(principal, media_slice, true, timestamp_ms)
+                },
+            )?
+            && sub.changed
         {
-            let (codec, compressed) = compress_chunk(&substituted, false);
+            let body = if sub.skeleton_bytes.len() < FASTCDC_MIN_INPUT {
+                let (codec, compressed) = compress_chunk(&sub.skeleton_bytes, false);
+                ContentRefBody::Inline {
+                    codec: codec as u8,
+                    raw_len: sub.skeleton_bytes.len() as u32,
+                    data: compressed,
+                }
+            } else {
+                let chunks = self.write_cas_chunks_rolling(
+                    principal,
+                    &sub.skeleton_bytes,
+                    false,
+                    timestamp_ms,
+                )?;
+                ContentRefBody::CasChunks {
+                    raw_len: sub.skeleton_bytes.len() as u64,
+                    chunks,
+                }
+            };
             return Ok(StoredPayload::ContentRefJson {
-                codec: codec as u8,
-                raw_len: substituted.len() as u32,
+                body,
                 encoding: encoding.to_owned(),
-                data: compressed,
-                refs,
+                refs: sub.content_refs,
+                embedded_cas_chunks: sub.embedded_cas_chunks,
             });
         }
 
@@ -1904,63 +2030,8 @@ impl RecorderWorker {
             });
         }
 
-        let boundaries = if high_entropy_media {
-            vec![(0, raw.len())]
-        } else {
-            chunk_boundaries(raw)
-        };
-        let current_bucket_id = timestamp_ms.div_euclid(ROLLING_BUCKET_MS);
-        let mut chunks = Vec::with_capacity(boundaries.len());
-        let mut cas_disk_delta = 0u64;
-
-        for (start, end) in boundaries {
-            let slice = &raw[start..end];
-            let digest = cas_chunk_digest(principal, slice);
-            let digest_hex = crate::interaction_observation::hex(&digest);
-            // 同桶内复用已有 Rolling CAS 块（跨桶不跨引用，避免旧桶淘汰产生悬空）。
-            let existing = self.cas_index.get(&digest).and_then(|loc| match loc {
-                CasLocation::RollingBucket {
-                    bucket_id,
-                    raw_len,
-                    codec,
-                    ..
-                } if bucket_id == current_bucket_id => Some((raw_len, codec)),
-                _ => None,
-            });
-            if let Some((raw_len, codec)) = existing {
-                chunks.push(CasChunkRef {
-                    digest_hex,
-                    raw_len,
-                    codec: codec as u8,
-                });
-                continue;
-            }
-            let (codec, stored) = compress_chunk(slice, high_entropy_media);
-            let bucket = self.ensure_bucket(timestamp_ms)?;
-            let (offset, written) =
-                bucket.write_cas_chunk(&digest, codec, slice.len() as u32, &stored)?;
-            cas_disk_delta = cas_disk_delta.saturating_add(written);
-            self.cas_index.insert(
-                digest,
-                CasLocation::RollingBucket {
-                    bucket_id: current_bucket_id,
-                    offset,
-                    stored_len: stored.len() as u32,
-                    raw_len: slice.len() as u32,
-                    codec,
-                },
-            );
-            chunks.push(CasChunkRef {
-                digest_hex,
-                raw_len: slice.len() as u32,
-                codec: codec as u8,
-            });
-        }
-        if cas_disk_delta > 0 {
-            *self.bucket_sizes.entry(current_bucket_id).or_insert(0) += cas_disk_delta;
-            self.rolling_bytes
-                .fetch_add(cas_disk_delta, Ordering::AcqRel);
-        }
+        let chunks =
+            self.write_cas_chunks_rolling(principal, raw, high_entropy_media, timestamp_ms)?;
         Ok(StoredPayload::CasChunks {
             raw_len: raw.len() as u64,
             encoding: encoding.to_owned(),
@@ -2271,18 +2342,17 @@ impl RecorderWorker {
             }
 
             // 2. 若帧内有未受 DB 引用保护的 Content Store 摘要，将未受保护的正文回填；
-            // 若仍余受 DB 引用保护的 `$stravia_content_ref`，保留 `ContentRefJson` 以便导出透明回填，
-            // 若全部已回填则落入本地 `pinned/cas/` 避免悬空。
+            // 若仍余受 DB 引用保护的 `$stravia_content_ref` 或内嵌 `$stravia_cas_ref`，
+            // 保留 `ContentRefJson` 以便导出透明回填，否则落入本地 `pinned/cas/` 避免悬空。
             if !request.unprotected_contents.is_empty()
                 && !frame.content_refs().is_empty()
                 && let StoredFrame::Wire {
                     payload:
                         StoredPayload::ContentRefJson {
-                            codec,
-                            raw_len,
+                            body,
                             encoding,
-                            data,
                             refs,
+                            embedded_cas_chunks,
                         },
                     ..
                 } = frame
@@ -2290,9 +2360,12 @@ impl RecorderWorker {
                 let has_unprotected = refs
                     .iter()
                     .any(|r| request.unprotected_contents.contains_key(&r.digest_hex));
-                if has_unprotected
-                    && let Some(chunk_codec) = ChunkCodec::from_byte(*codec)
-                    && let Ok(raw_json) = decompress_chunk(chunk_codec, data, *raw_len as usize)
+                let raw_json_opt = if has_unprotected {
+                    decode_content_ref_body_bytes(body, &snapshot.cas_locations).ok()
+                } else {
+                    None
+                };
+                if let Some(raw_json) = raw_json_opt
                     && let Ok(mut parsed) = serde_json::from_slice::<Value>(&raw_json)
                 {
                     if let Err(error) =
@@ -2308,7 +2381,8 @@ impl RecorderWorker {
                             .cloned()
                             .collect();
                         let original_encoding = encoding.clone();
-                        if remaining_refs.is_empty() {
+                        let kept_embedded_cas = embedded_cas_chunks.clone();
+                        if remaining_refs.is_empty() && kept_embedded_cas.is_empty() {
                             let (new_payload, added_digests, added_bytes) = self
                                 .store_bytes_into_pinned_cas(
                                     &principal,
@@ -2321,14 +2395,53 @@ impl RecorderWorker {
                                 *payload = new_payload;
                             }
                         } else {
-                            let (new_codec, compressed) = compress_chunk(&materialized, false);
-                            if let StoredFrame::Wire { payload, .. } = frame {
-                                *payload = StoredPayload::ContentRefJson {
+                            let new_body = if materialized.len() < FASTCDC_MIN_INPUT {
+                                let (new_codec, compressed) = compress_chunk(&materialized, false);
+                                ContentRefBody::Inline {
                                     codec: new_codec as u8,
                                     raw_len: materialized.len() as u32,
-                                    encoding: original_encoding,
                                     data: compressed,
+                                }
+                            } else {
+                                let (cas_payload, added_digests, added_bytes) = self
+                                    .store_bytes_into_pinned_cas(
+                                        &principal,
+                                        &materialized,
+                                        &original_encoding,
+                                    )?;
+                                cas_digests.extend(added_digests);
+                                pinned_delta_bytes += added_bytes;
+                                match cas_payload {
+                                    StoredPayload::CasChunks {
+                                        raw_len, chunks, ..
+                                    } => ContentRefBody::CasChunks { raw_len, chunks },
+                                    StoredPayload::InlineBytes {
+                                        codec,
+                                        raw_len,
+                                        data,
+                                        ..
+                                    } => ContentRefBody::Inline {
+                                        codec,
+                                        raw_len,
+                                        data,
+                                    },
+                                    _ => {
+                                        let (new_codec, compressed) =
+                                            compress_chunk(&materialized, false);
+                                        ContentRefBody::Inline {
+                                            codec: new_codec as u8,
+                                            raw_len: materialized.len() as u32,
+                                            data: compressed,
+                                        }
+                                    }
+                                }
+                            };
+                            if let StoredFrame::Wire { payload, .. } = frame {
+                                *payload = StoredPayload::ContentRefJson {
+                                    body: new_body,
+                                    encoding: original_encoding,
                                     refs: remaining_refs,
+                                    embedded_cas_chunks: kept_embedded_cas,
                                 };
                             }
                         }
@@ -3167,6 +3280,34 @@ where
     Ok(())
 }
 
+fn decode_content_ref_body_bytes(
+    body: &ContentRefBody,
+    cas_locations: &HashMap<String, SnapshotCasSource>,
+) -> io::Result<Vec<u8>> {
+    match body {
+        ContentRefBody::Inline {
+            codec,
+            raw_len,
+            data,
+        } => {
+            let chunk_codec = ChunkCodec::from_byte(*codec)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid codec"))?;
+            Ok(decompress_chunk(chunk_codec, data, *raw_len as usize)?.into_owned())
+        }
+        ContentRefBody::CasChunks { chunks, .. } => {
+            let mut out = Vec::new();
+            for chunk in chunks {
+                let src = cas_locations.get(&chunk.digest_hex).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "cas chunk missing from snapshot")
+                })?;
+                let bytes = read_cas_source(src)?;
+                out.extend_from_slice(&bytes);
+            }
+            Ok(out)
+        }
+    }
+}
+
 fn decode_stored_payload_to_raw_bytes(
     payload: &StoredPayload,
     cas_locations: &HashMap<String, SnapshotCasSource>,
@@ -3196,15 +3337,8 @@ fn decode_stored_payload_to_raw_bytes(
             }
             Ok(out)
         }
-        StoredPayload::ContentRefJson {
-            codec,
-            raw_len,
-            data,
-            ..
-        } => {
-            let chunk_codec = ChunkCodec::from_byte(*codec)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid codec"))?;
-            Ok(decompress_chunk(chunk_codec, data, *raw_len as usize)?.into_owned())
+        StoredPayload::ContentRefJson { body, .. } => {
+            decode_content_ref_body_bytes(body, cas_locations)
         }
     }
 }
@@ -3219,19 +3353,16 @@ where
 {
     match payload {
         StoredPayload::InlineJson(val) => Ok(val.clone()),
-        StoredPayload::ContentRefJson {
-            codec,
-            raw_len,
-            encoding,
-            data,
-            ..
-        } => {
-            let chunk_codec = ChunkCodec::from_byte(*codec)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid codec"))?;
-            let raw = decompress_chunk(chunk_codec, data, *raw_len as usize)?;
+        StoredPayload::ContentRefJson { body, encoding, .. } => {
+            let raw = decode_content_ref_body_bytes(body, cas_locations)?;
             let mut value: Value = serde_json::from_slice(&raw)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            restore_content_refs(&mut value, content_resolver)?;
+            restore_content_refs_and_cas(&mut value, content_resolver, &mut |digest_hex| {
+                let Some(src) = cas_locations.get(digest_hex) else {
+                    return Ok(None);
+                };
+                read_cas_source(src).map(Some)
+            })?;
             if encoding == "utf8" {
                 let text = serde_json::to_string(&value)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;

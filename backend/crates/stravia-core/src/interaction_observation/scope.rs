@@ -19,7 +19,7 @@ impl WireSink for RemoteWireSink {
             attempt_id: None,
             status_code: event.status_code,
             url: Some(event.url),
-            headers: event.headers,
+            headers: crate::flight_recorder::WireHeaders::from_json_value(event.headers),
             payload: WirePayload::Bytes(event.payload),
         });
     }
@@ -29,6 +29,15 @@ impl WireSink for RemoteWireSink {
             trace.mark_partial(reason, false);
         }
     }
+}
+
+/// 若当前异步任务正处于某次推理运行的观测作用域内，自动把平台操作挂载为 `linked_op`。
+pub(crate) fn attach_linked_op_if_active(linked: crate::flight_recorder::LinkedPlatformOpRef) {
+    let _ = OBSERVER.try_with(|current| {
+        if let Some(observer) = current.as_ref() {
+            observer.attach_linked_op(linked);
+        }
+    });
 }
 
 /// 仅传播诊断归属；离开平台工具执行作用域后不保留环境状态。

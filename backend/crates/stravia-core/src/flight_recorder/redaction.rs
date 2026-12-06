@@ -79,117 +79,19 @@ pub(crate) fn oauth_sensitive_kind(key: &str) -> Option<&'static str> {
     }
 }
 
-/// 对紧凑字节对形式的 HTTP Header 原地执行凭据头脱敏。
-/// `Standard` 模式统一遮蔽为 `***`（保持既有观测与导出契约）；
-/// `OAuthAuth` 模式使用确定性指纹占位符以诊断令牌一致性与轮换。
-pub(crate) fn redact_header_pairs_with_mode(
-    headers: &mut [(String, Vec<u8>)],
-    mode: RedactionMode,
-) -> bool {
+/// 对紧凑字节对形式的 HTTP Header 原地执行确定性凭据头脱敏。
+/// 所有协议域统一输出带长度与进程盐短指纹的确定性占位符 `<REDACTED:{kind}:len=N:fp=XXXXXXXX>`。
+pub(crate) fn redact_header_pairs(headers: &mut [(String, Vec<u8>)]) -> bool {
     let mut redacted = false;
     for (name, value) in headers.iter_mut() {
         if is_credential_header(name) {
-            let replacement = match mode {
-                RedactionMode::Standard => "***".to_owned(),
-                RedactionMode::OAuthAuth => deterministic_placeholder(header_kind(name), value),
-            };
+            let replacement = deterministic_placeholder(header_kind(name), value);
             value.clear();
             value.extend_from_slice(replacement.as_bytes());
             redacted = true;
         }
     }
     redacted
-}
-
-/// 对紧凑字节对形式的 HTTP Header 原地执行标准凭据头脱敏。
-#[cfg(test)]
-pub(crate) fn redact_header_pairs(headers: &mut [(String, Vec<u8>)]) -> bool {
-    redact_header_pairs_with_mode(headers, RedactionMode::Standard)
-}
-
-/// 对 JSON 形态的 HTTP Header 原地执行凭据头脱敏。
-pub(crate) fn redact_headers_json_with_mode(headers: &mut Value, mode: RedactionMode) -> bool {
-    let mut redacted = false;
-    match headers {
-        Value::Object(map) => {
-            for (name, value) in map {
-                if is_credential_header(name) {
-                    let kind = header_kind(name);
-                    redact_header_json_value(kind, value, mode);
-                    redacted = true;
-                }
-            }
-        }
-        Value::Array(fields) => {
-            for field in fields {
-                let Value::Object(obj) = field else {
-                    continue;
-                };
-                let Some(kind) = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|name| is_credential_header(name))
-                    .map(header_kind)
-                else {
-                    continue;
-                };
-                let raw_bytes: Vec<u8> = obj
-                    .get("bytes")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let placeholder = match mode {
-                    RedactionMode::Standard => "***".to_owned(),
-                    RedactionMode::OAuthAuth => deterministic_placeholder(kind, &raw_bytes),
-                };
-                obj.insert(
-                    "bytes".into(),
-                    Value::Array(
-                        placeholder
-                            .as_bytes()
-                            .iter()
-                            .map(|&b| Value::from(b))
-                            .collect(),
-                    ),
-                );
-                redacted = true;
-            }
-        }
-        _ => {}
-    }
-    redacted
-}
-
-/// 对 JSON 形态的 HTTP Header 原地执行标准凭据头脱敏（统一遮蔽为 `***`）。
-pub(crate) fn redact_headers_json(headers: &mut Value) -> bool {
-    redact_headers_json_with_mode(headers, RedactionMode::Standard)
-}
-
-fn redact_header_json_value(kind: &str, value: &mut Value, mode: RedactionMode) {
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                redact_header_json_value(kind, item, mode);
-            }
-        }
-        Value::String(text) => {
-            *text = match mode {
-                RedactionMode::Standard => "***".to_owned(),
-                RedactionMode::OAuthAuth => deterministic_placeholder(kind, text.as_bytes()),
-            };
-        }
-        other => {
-            let encoded = other.to_string();
-            *other = Value::String(match mode {
-                RedactionMode::Standard => "***".to_owned(),
-                RedactionMode::OAuthAuth => deterministic_placeholder(kind, encoded.as_bytes()),
-            });
-        }
-    }
 }
 
 /// 对 OAuth URL 的 Query 参数执行确定性脱敏。

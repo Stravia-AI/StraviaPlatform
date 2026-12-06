@@ -44,13 +44,14 @@ pub async fn handler(
             );
         }
     };
-    let observer = observation::begin(
+    let mut observer = observation::begin(
         &gw,
         &ctx,
         "POST",
         &path,
         GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
     );
+    observation::record_unknown_fields(&mut observer, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA, &body);
     let (model, action) = match model_action.rsplit_once(':') {
         Some((m, a)) => (m.to_string(), a.to_string()),
         None => (model_action.clone(), "generateContent".to_string()),

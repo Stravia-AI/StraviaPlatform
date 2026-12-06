@@ -561,7 +561,7 @@ fn event_bytes(event: &RunEvent) -> usize {
                 + optional_len(model_turn_id)
                 + optional_len(attempt_id)
                 + optional_len(url)
-                + json_bytes(headers)
+                + headers.approx_byte_len()
                 + match payload {
                     super::WirePayload::Json(value) => json_bytes(value),
                     super::WirePayload::Bytes(bytes) | super::WirePayload::Base64(bytes) => {

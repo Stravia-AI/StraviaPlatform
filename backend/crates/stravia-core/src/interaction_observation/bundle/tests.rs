@@ -325,7 +325,12 @@ async fn platform_tool_remote_bytes_and_header_redaction_survive_bundle_export()
         .collect::<Vec<_>>();
     assert_eq!(incoming, response_body);
     assert!(records.iter().any(|record| {
-        record["status_code"] == 503 && record["headers"]["authorization"] == "***"
+        record["status_code"] == 503
+            && record["headers"]["authorization"]
+                .as_str()
+                .is_some_and(|v| {
+                    v.starts_with("<REDACTED:authorization:len=") && !v.contains("secret")
+                })
     }));
     assert!(
         records

@@ -41,13 +41,14 @@ pub async fn handler(
             );
         }
     };
-    let observer = observation::begin(
+    let mut observer = observation::begin(
         &gw,
         &ctx,
         "POST",
         "/v1/responses",
         OPEN_RESPONSES_2026_04_24,
     );
+    observation::record_unknown_fields(&mut observer, OPEN_RESPONSES_2026_04_24, &body);
     if !has_unambiguous_bearer(&headers) {
         return observation::reject(
             observer,

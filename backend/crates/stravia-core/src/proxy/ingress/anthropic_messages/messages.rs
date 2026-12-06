@@ -40,13 +40,14 @@ pub async fn handler(
             );
         }
     };
-    let observer = observation::begin(
+    let mut observer = observation::begin(
         &gw,
         &ctx,
         "POST",
         "/v1/messages",
         ANTHROPIC_MESSAGES_2023_06_01,
     );
+    observation::record_unknown_fields(&mut observer, ANTHROPIC_MESSAGES_2023_06_01, &body);
     let flat_headers: std::collections::HashMap<String, String> = headers
         .iter()
         .filter_map(|(k, v)| {

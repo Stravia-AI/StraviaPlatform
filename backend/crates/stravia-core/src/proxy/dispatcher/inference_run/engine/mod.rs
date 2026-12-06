@@ -1366,6 +1366,18 @@ async fn dispatch_round(
         )
     });
     if request_hook_pending {
+        let active_hook_ids = inference_run
+            .as_ref()
+            .map(|run| run.active_request_hook_ids())
+            .unwrap_or_default();
+        let observer = ctx
+            .extensions
+            .get::<crate::interaction_observation::RunObserver>();
+        let before_snapshot = if observer.is_some() && !active_hook_ids.is_empty() {
+            serde_json::to_value(request.as_ref()).ok()
+        } else {
+            None
+        };
         let hook_started = std::time::Instant::now();
         let request_hook_result = inference_run
             .as_mut()
@@ -1377,10 +1389,7 @@ async fn dispatch_round(
             lineage.after_hook(request, &outcome);
             outcome.control
         });
-        if let Some(observer) = ctx
-            .extensions
-            .get::<crate::interaction_observation::RunObserver>()
-        {
+        if let Some(observer) = observer {
             let action = match &request_hook_result {
                 Ok(stravia_runtime_contract::hook::HookControl::Continue) => "continue",
                 Ok(stravia_runtime_contract::hook::HookControl::Respond(_)) => "respond",
@@ -1390,14 +1399,40 @@ async fn dispatch_round(
                 }
                 Err(_) => "error",
             };
-            observer.record_checkpoint(
-                crate::flight_recorder::DecisionCheckpoint::HookAndRedaction {
-                    hooks: vec![crate::flight_recorder::HookCheckpoint {
-                        hook_id: "request_pipeline".into(),
+            let modified_pointer_paths = match before_snapshot {
+                Some(before) => serde_json::to_value(request.as_ref())
+                    .ok()
+                    .map(|after| crate::flight_recorder::diff_json_pointer_paths(&before, &after))
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let hooks = if active_hook_ids.is_empty() {
+                vec![crate::flight_recorder::HookCheckpoint {
+                    hook_id: "request_pipeline".into(),
+                    duration_ms: hook_duration_ms,
+                    action: action.into(),
+                    modified_pointer_paths,
+                }]
+            } else {
+                let last_idx = active_hook_ids.len().saturating_sub(1);
+                active_hook_ids
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, hook_id)| crate::flight_recorder::HookCheckpoint {
+                        hook_id,
                         duration_ms: hook_duration_ms,
                         action: action.into(),
-                        modified_pointer_paths: Vec::new(),
-                    }],
+                        modified_pointer_paths: if idx == last_idx {
+                            modified_pointer_paths.clone()
+                        } else {
+                            Vec::new()
+                        },
+                    })
+                    .collect()
+            };
+            observer.record_checkpoint(
+                crate::flight_recorder::DecisionCheckpoint::HookAndRedaction {
+                    hooks,
                     redaction_rule_hits: Vec::new(),
                 },
             );

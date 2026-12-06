@@ -231,13 +231,17 @@ impl Gateway {
         subject_id: Option<String>,
         subject_name: Option<String>,
     ) -> crate::flight_recorder::PlatformOpHandle {
-        crate::flight_recorder::PlatformOpHandle::start(
+        let op = crate::flight_recorder::PlatformOpHandle::start(
             self.observation.flight_recorder().clone(),
             domain,
             subject_id,
             subject_name,
             self.retention.days(),
-        )
+        );
+        crate::interaction_observation::scope::attach_linked_op_if_active(
+            op.to_linked_ref(op.domain().to_owned()),
+        );
+        op
     }
 
     /// 统一读取并解析 `log_retention_days`，同步内存保留期并返回时间窗口。

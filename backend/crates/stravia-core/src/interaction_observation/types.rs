@@ -753,7 +753,7 @@ pub(crate) enum RunEvent {
         attempt_id: Option<String>,
         status_code: Option<u16>,
         url: Option<String>,
-        headers: Value,
+        headers: crate::flight_recorder::WireHeaders,
         payload: WirePayload,
     },
     ObservationGap {
