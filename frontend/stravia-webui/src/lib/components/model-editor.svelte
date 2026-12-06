@@ -28,6 +28,7 @@ import { isResourceConflictError } from '#lib/auth.js'
 import { modelIdFromCatalogId } from '#lib/catalog-model-id.js'
 import { localizeBackendErrorMessage, unrepresentableThinkingTarget } from '#lib/backend-error.js'
 import { startDragAutoscroll } from '#lib/drag-autoscroll.js'
+import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { beginPointerDrag } from '#lib/pointer-drag.js'
 import { idNameOption, type SearchComboboxOption } from '#lib/search-combobox-option.js'
 import { formatList } from '#lib/format.js'
@@ -293,8 +294,15 @@ beforeNavigate((navigation) => {
   leaveConfirmOpen = true
 })
 
-const workersQuery = createQuery(() => ({ queryKey: ['workers'], queryFn: admin.workers.list }))
-const workers = $derived(workersQuery.data ?? [])
+const workersEnabled = $derived(experimentalFeatures.isEnabled('workers'))
+const hasExistingWorkerTargets = $derived(targets.some((target) => target.backendKind === 'worker'))
+const workersQueryEnabled = $derived(workersEnabled || hasExistingWorkerTargets)
+const workersQuery = createQuery(() => ({
+  queryKey: ['workers'],
+  queryFn: admin.workers.list,
+  enabled: workersQueryEnabled,
+}))
+const workers = $derived(workersQueryEnabled ? (workersQuery.data ?? []) : [])
 
 const availableProviders = $derived(providersForRoutePurpose(providers, form.purpose))
 const targetLanes = $derived(priorityLanes(targets))
@@ -693,7 +701,8 @@ function useInventory(target: RouteTargetForm): void {
 }
 
 function addTarget(initialKind?: TargetBackendKind): void {
-  const kind: TargetBackendKind = initialKind ?? (providers.length === 0 && workers.length > 0 ? 'worker' : 'provider')
+  const kind: TargetBackendKind =
+    initialKind ?? (workersEnabled && providers.length === 0 && workers.length > 0 ? 'worker' : 'provider')
   const target = addRouteTarget(targets)
   if (kind === 'worker') {
     target.backendKind = 'worker'
@@ -2295,7 +2304,7 @@ async function retryConflictAction(): Promise<void> {
           {#if savedRouteId}<Field.Help hint={m.model_editor_target_status_refresh_note()} />{/if}
         </div>
         <div class="flex flex-wrap items-center gap-2">
-          {#if workers.length > 0}
+          {#if workersEnabled && workers.length > 0}
             <Button
               type="button"
               variant="outline"
@@ -2392,7 +2401,7 @@ async function retryConflictAction(): Promise<void> {
                         </span>
                       </div>
                       <div class="flex shrink-0 items-center gap-1">
-                        {#if workers.length > 0}
+                        {#if workersEnabled && workers.length > 0}
                           <Button
                             type="button"
                             variant="ghost"
@@ -3005,8 +3014,11 @@ async function retryConflictAction(): Promise<void> {
         providers={availableProviders}
         allProviders={providers}
         {workers}
-        workersLoading={workersQuery.isPending}
-        workersError={workersQuery.isError ? localizeBackendErrorMessage(workersQuery.error) : ''}
+        allowWorkers={workersEnabled}
+        workersLoading={workersQueryEnabled && workersQuery.isPending}
+        workersError={workersQueryEnabled && workersQuery.isError
+          ? localizeBackendErrorMessage(workersQuery.error)
+          : ''}
         otherEnabledTargetCount={targets.filter(
           (candidate) => candidate.enabled && candidate.key !== targetEditorTarget?.key,
         ).length}
@@ -3092,6 +3104,7 @@ async function retryConflictAction(): Promise<void> {
         purpose={form.purpose}
         providers={batchAddProviders}
         {workers}
+        allowWorkers={workersEnabled}
         existingProviderIds={batchAddExistingProviders}
         existingInRouteIds={batchAddRouteProviders}
         {existingWorkerDestinations}

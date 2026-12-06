@@ -3657,5 +3657,12 @@
   "workers_import_browse_folder": "浏览",
   "workers_import_pick_folder_title": "选择本地模型目录",
   "workers_import_pick_file_label": "选择模型文件",
-  "workers_import_pick_file_title": "选择本地模型文件"
+  "workers_import_pick_file_title": "选择本地模型文件",
+  "settings_experimental_features": "实验性功能",
+  "settings_experimental_features_toggle": "显示实验性功能",
+  "settings_experimental_features_description": "未完成的功能可能尚不完整或随时变动。当前包含：{features}。",
+  "settings_experimental_features_hint": "默认关闭，仅保存在当前设备。",
+  "experimental_feature_gate_title": "实验性功能未开启",
+  "experimental_feature_gate_description": "“{feature}”当前在实验性功能下默认隐藏。如需访问此页面，请在高级设置中开启实验性功能。",
+  "experimental_feature_gate_open_settings": "打开高级设置"
 }

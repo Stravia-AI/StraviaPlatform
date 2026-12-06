@@ -73,6 +73,7 @@ interface Props {
   providers: Provider[]
   allProviders: Provider[]
   workers: WorkerSummaryView[]
+  allowWorkers?: boolean
   workersLoading?: boolean
   workersError?: string
   otherEnabledTargetCount: number
@@ -115,6 +116,7 @@ let {
   providers,
   allProviders,
   workers,
+  allowWorkers = true,
   workersLoading = false,
   workersError = '',
   otherEnabledTargetCount,
@@ -347,18 +349,20 @@ function handleToggleEnabled(
           </div>
         </div>
 
-        <Field.Field orientation="vertical">
-          <Field.Label id={`target-source-label-${target.key}`}>{m.model_editor_target_backend_source()}</Field.Label>
-          <SegmentedControl
-            id={`target-source-${target.key}`}
-            options={backendSourceOptions}
-            value={target.backendKind}
-            onValueChange={(nextKind: TargetBackendKind) => {
-              onChangeBackendKind(target, nextKind)
-              maxQueueWaitDraft = target.maxQueueWaitMs == null ? '' : String(target.maxQueueWaitMs)
-            }}
-            ariaLabelledby={`target-source-label-${target.key}`} />
-        </Field.Field>
+        {#if allowWorkers || isWorker}
+          <Field.Field orientation="vertical">
+            <Field.Label id={`target-source-label-${target.key}`}>{m.model_editor_target_backend_source()}</Field.Label>
+            <SegmentedControl
+              id={`target-source-${target.key}`}
+              options={backendSourceOptions}
+              value={target.backendKind}
+              onValueChange={(nextKind: TargetBackendKind) => {
+                onChangeBackendKind(target, nextKind)
+                maxQueueWaitDraft = target.maxQueueWaitMs == null ? '' : String(target.maxQueueWaitMs)
+              }}
+              ariaLabelledby={`target-source-label-${target.key}`} />
+          </Field.Field>
+        {/if}
 
         {#if !isWorker}
           <Field.Group class="grid gap-4 sm:grid-cols-2">
@@ -461,9 +465,11 @@ function handleToggleEnabled(
               class="flex flex-col items-start gap-2.5 rounded-lg border border-dashed border-border bg-muted/20 p-4">
               <p class="text-sm font-medium text-foreground">{m.model_editor_no_workers_registered()}</p>
               <p class="text-xs text-muted-foreground">{m.model_editor_no_workers_hint()}</p>
-              <Button href="/workers" variant="outline" size="sm">
-                {m.model_editor_manage_workers()}
-              </Button>
+              {#if allowWorkers}
+                <Button href="/workers" variant="outline" size="sm">
+                  {m.model_editor_manage_workers()}
+                </Button>
+              {/if}
             </div>
           {:else}
             {@const workerCandidates = workerModelCandidates(target)}

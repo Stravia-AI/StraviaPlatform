@@ -29,6 +29,7 @@ import type { ConnectSetup } from '#lib/connect-setup.js'
 import { connectDesktopStartup, desktopFrontendFailure, initialDesktopStartupState } from '#lib/desktop-startup.js'
 
 import type { DesktopStartupState } from '#lib/desktop-startup.js'
+import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { localeState } from '#lib/localization.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
 import { admin, isTauri } from '#lib/admin-client.js'
@@ -190,7 +191,10 @@ $effect(() => {
 const desktopE2eBridge =
   browser && isTauri && import.meta.env.MODE === 'desktop-e2e' ? import('@wdio/tauri-plugin') : Promise.resolve()
 
-if (browser) localeState.restore()
+if (browser) {
+  localeState.restore()
+  experimentalFeatures.restore()
+}
 
 onMount(() => {
   let disposed = false

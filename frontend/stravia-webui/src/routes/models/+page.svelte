@@ -13,6 +13,7 @@ import { admin, invalidateRouteCatalogs } from '#lib/admin-client.js'
 import { isResourceConflictError } from '#lib/auth.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
+import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { effectiveModelDisplayName, routePurposeLabels, sortLogicalModels } from '#lib/logical-model.js'
 import { formatSpecificationTokens } from '#lib/model-specification.js'
 import { openExternalUrl } from '#lib/open-external.js'
@@ -46,9 +47,14 @@ import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
 const modelPickerUrl = 'https://model-picker.stravia.cn/'
 const queryClient = useQueryClient()
+const workersEnabled = $derived(experimentalFeatures.isEnabled('workers'))
 const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
 const providersQuery = createQuery(() => ({ queryKey: ['providers'], queryFn: admin.providers.list }))
-const workersQuery = createQuery(() => ({ queryKey: ['workers'], queryFn: admin.workers.list }))
+const workersQuery = createQuery(() => ({
+  queryKey: ['workers'],
+  queryFn: admin.workers.list,
+  enabled: workersEnabled,
+}))
 const apiKeysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin.apiKeys.list }))
 
 const mediaUnderstandingQuery = createQuery(() => ({
@@ -67,7 +73,7 @@ let conflictRetrying = $state(false)
 
 const models = $derived(sortLogicalModels(modelsQuery.data ?? []))
 const providers = $derived(providersQuery.data ?? [])
-const workers = $derived(workersQuery.data ?? [])
+const workers = $derived(workersEnabled ? (workersQuery.data ?? []) : [])
 const hasBackends = $derived(providers.length > 0 || workers.length > 0)
 const providerNames = $derived(new Map(providers.map((provider) => [provider.id, provider.name])))
 const workerNames = $derived(new Map(workers.map((worker) => [worker.id, worker.name])))
@@ -305,7 +311,9 @@ async function retryConflictDelete(): Promise<void> {
     <ExternalLinkIcon data-icon="inline-start" />{m.models_model_picker()}
   </Button>
   {#if models.length > 0}
-    <Button href="/models/new" disabled={!hasBackends || (providersQuery.isPending && workersQuery.isPending)}>
+    <Button
+      href="/models/new"
+      disabled={!hasBackends || (providersQuery.isPending && (!workersEnabled || workersQuery.isPending))}>
       <PlusIcon data-icon="inline-start" />{m.common_add_model()}
     </Button>
   {/if}
@@ -426,22 +434,34 @@ async function retryConflictDelete(): Promise<void> {
       <Empty.Root class="mx-auto my-auto w-full max-w-xl py-10">
         <Empty.Header>
           <Empty.Title>
-            {!hasBackends ? m.models_empty_no_backends() : m.models_no_models_configured()}
+            {!hasBackends
+              ? workersEnabled
+                ? m.models_empty_no_backends()
+                : m.models_connect_model_service_first()
+              : m.models_no_models_configured()}
           </Empty.Title>
           <Empty.Description>
-            {!hasBackends ? m.models_empty_no_backends_description() : m.models_empty_description()}
+            {!hasBackends
+              ? workersEnabled
+                ? m.models_empty_no_backends_description()
+                : m.models_connect_ai_service_adding_model()
+              : m.models_empty_description()}
           </Empty.Description>
         </Empty.Header>
         <Empty.Content>
           {#if !hasBackends}
             <Button href="/providers">{m.models_go_model_services()}</Button>
-            <Button href="/workers" variant="outline">{m.model_editor_manage_workers()}</Button>
+            {#if workersEnabled}
+              <Button href="/workers" variant="outline">{m.model_editor_manage_workers()}</Button>
+            {/if}
           {:else if providers.length > 0}
             <Button href={providerModelsHref}>{m.models_browse_provider_models()}</Button>
             <Button href="/models/new" variant="outline">{m.models_add_manually()}</Button>
           {:else}
             <Button href="/models/new">{m.common_add_model()}</Button>
-            <Button href="/workers" variant="outline">{m.model_editor_manage_workers()}</Button>
+            {#if workersEnabled}
+              <Button href="/workers" variant="outline">{m.model_editor_manage_workers()}</Button>
+            {/if}
           {/if}
         </Empty.Content>
       </Empty.Root>

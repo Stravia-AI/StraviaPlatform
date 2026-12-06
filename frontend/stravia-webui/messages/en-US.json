@@ -3666,5 +3666,12 @@
   "workers_import_browse_folder": "Browse",
   "workers_import_pick_folder_title": "Select local model directory",
   "workers_import_pick_file_label": "Select model file",
-  "workers_import_pick_file_title": "Select local model file"
+  "workers_import_pick_file_title": "Select local model file",
+  "settings_experimental_features": "Experimental features",
+  "settings_experimental_features_toggle": "Show experimental features",
+  "settings_experimental_features_description": "Unfinished features may be incomplete or change without notice. Currently includes: {features}.",
+  "settings_experimental_features_hint": "Disabled by default. Saved locally on this device.",
+  "experimental_feature_gate_title": "Experimental features are off",
+  "experimental_feature_gate_description": "{feature} is currently hidden under Experimental features. Turn on Experimental features in Advanced settings to access this page.",
+  "experimental_feature_gate_open_settings": "Open Advanced settings"
 }

@@ -30,6 +30,7 @@ import { renderSnippet, type RowSelectionState, type SortingState } from '@tanst
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
+import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import {
   formatCompactCount,
   formatDuration,
@@ -275,32 +276,39 @@ const apiKeysQuery = createQuery(() => ({
   queryFn: ({ queryKey }) => admin.stats.apiKeys({ start_at: Number(queryKey[1]), end_at: Number(queryKey[2]) }),
   refetchInterval: 30_000,
 }))
+const workersEnabled = $derived(experimentalFeatures.isEnabled('workers'))
 const workersListQuery = createQuery(() => ({
   queryKey: ['workers'],
   queryFn: admin.workers.list,
+  enabled: workersEnabled,
   refetchInterval: 30_000,
 }))
 const workersStatsQuery = createQuery(() => ({
   queryKey: ['stats-workers', window.start_at, window.end_at],
   queryFn: ({ queryKey }) => admin.stats.workers({ start_at: Number(queryKey[1]), end_at: Number(queryKey[2]) }),
+  enabled: workersEnabled,
   refetchInterval: 30_000,
 }))
 const providerStats = $derived(providersQuery.data ?? [])
 const apiKeyStats = $derived(apiKeysQuery.data ?? [])
-const registeredWorkers = $derived(workersListQuery.data ?? [])
+const registeredWorkers = $derived(workersEnabled ? (workersListQuery.data ?? []) : [])
 const registeredWorkersById = $derived(
   new Map<string, WorkerSummaryView>(registeredWorkers.map((worker) => [worker.id, worker])),
 )
-const workerStats = $derived(workersStatsQuery.data ?? [])
-const showWorkersSection = $derived(shouldShowWorkersStatsSection(registeredWorkers.length, workerStats.length))
+const workerStats = $derived(workersEnabled ? (workersStatsQuery.data ?? []) : [])
+const showWorkersSection = $derived(
+  workersEnabled && shouldShowWorkersStatsSection(registeredWorkers.length, workerStats.length),
+)
 
 const statsFilter = $derived(
   deriveStatsFilter(
-    { providers: providerSelection, apiKeys: apiKeySelection, workers: workerSelection },
+    { providers: providerSelection, apiKeys: apiKeySelection, workers: workersEnabled ? workerSelection : {} },
     {
       providerIds: providersQuery.data?.flatMap((provider) => (provider.provider_id ? [provider.provider_id] : [])),
       apiKeyIds: apiKeysQuery.data?.flatMap((apiKey) => (apiKey.api_key_id ? [apiKey.api_key_id] : [])),
-      workerIds: workersStatsQuery.data?.flatMap((worker) => (worker.worker_id ? [worker.worker_id] : [])),
+      workerIds: workersEnabled
+        ? workersStatsQuery.data?.flatMap((worker) => (worker.worker_id ? [worker.worker_id] : []))
+        : [],
     },
   ),
 )
@@ -966,7 +974,7 @@ const anyError = $derived(
     activityQuery.error ??
     providersQuery.error ??
     apiKeysQuery.error ??
-    workersStatsQuery.error ??
+    (workersEnabled ? workersStatsQuery.error : null) ??
     modelsQuery.error,
 )
 // 先读取每个查询状态，避免短路跳过 TanStack 属性订阅后错过先完成的查询。
@@ -976,7 +984,7 @@ const analyticsPending = $derived.by(() => {
   const series = seriesQuery.isPending
   const providers = providersQuery.isPending
   const apiKeys = apiKeysQuery.isPending
-  const workers = workersStatsQuery.isPending
+  const workers = workersEnabled && workersStatsQuery.isPending
   const models = modelsQuery.isPending
   return overview || series || providers || apiKeys || workers || models
 })
@@ -987,7 +995,7 @@ const analyticsFetching = $derived.by(() => {
   const activity = activityQuery.isFetching
   const providers = providersQuery.isFetching
   const apiKeys = apiKeysQuery.isFetching
-  const workers = workersStatsQuery.isFetching
+  const workers = workersEnabled && workersStatsQuery.isFetching
   const models = modelsQuery.isFetching
   return overview || viewOverview || series || activity || providers || apiKeys || workers || models
 })
@@ -998,7 +1006,7 @@ const failedAnalyticsLabels = $derived.by(() => {
   if (activityQuery.error && activityQuery.error !== seriesQuery.error) labels.push(m.stats_token_activity())
   if (modelsQuery.error) labels.push(m.common_models())
   if (providersQuery.error) labels.push(m.common_model_services())
-  if (workersStatsQuery.error) labels.push(m.stats_workers())
+  if (workersEnabled && workersStatsQuery.error) labels.push(m.stats_workers())
   if (apiKeysQuery.error) labels.push(m.app_shell_nav_api_keys())
   return labels
 })
@@ -1024,17 +1032,19 @@ function formatBucket(value: number | Date): string {
 }
 
 function retryAll(): void {
-  void Promise.all([
+  const tasks: Promise<unknown>[] = [
     overviewQuery.refetch(),
     viewOverviewQuery.refetch(),
     seriesQuery.refetch(),
     activityQuery.refetch(),
     providersQuery.refetch(),
     apiKeysQuery.refetch(),
-    workersListQuery.refetch(),
-    workersStatsQuery.refetch(),
     modelsQuery.refetch(),
-  ])
+  ]
+  if (workersEnabled) {
+    tasks.push(workersListQuery.refetch(), workersStatsQuery.refetch())
+  }
+  void Promise.all(tasks)
 }
 const windowPresets = $derived([
   { value: '6', label: m.stats_last_6h() },

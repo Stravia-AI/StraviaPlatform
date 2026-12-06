@@ -16,6 +16,7 @@ import { toast } from 'svelte-sonner'
 
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { formatCompactCount } from '#lib/format.js'
 import { HIT_HIGHLIGHT_QUERY, HIT_HIGHLIGHT_VALUE } from '#lib/credential-hit-records.js'
 import { credentialRulesQuery, customCredentialRulesQuery } from '#lib/credential-protection-queries.js'
@@ -94,8 +95,13 @@ let clearOpen = $state(false)
 let clearing = $state(false)
 let clearResult = $state<{ skipped_active: number }>()
 
+const workersEnabled = $derived(experimentalFeatures.isEnabled('workers'))
 const providersQuery = createQuery(() => ({ queryKey: ['providers'], queryFn: admin.providers.list }))
-const workersQuery = createQuery(() => ({ queryKey: ['workers'], queryFn: admin.workers.list }))
+const workersQuery = createQuery(() => ({
+  queryKey: ['workers'],
+  queryFn: admin.workers.list,
+  enabled: workersEnabled,
+}))
 const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
 const keysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin.apiKeys.list }))
 
@@ -231,10 +237,12 @@ if (initialUrlTab !== 'interactions' || initialUrlWorker !== 'all') {
   })
 }
 
-const workerNames = $derived(new Map((workersQuery.data ?? []).map((worker) => [worker.id, worker.name])))
+const workerNames = $derived(
+  new Map((workersEnabled ? (workersQuery.data ?? []) : []).map((worker) => [worker.id, worker.name])),
+)
 const urlWorkerParam = $derived(page.url.searchParams.get('worker')?.trim() || '')
 const showWorkerFilter = $derived(
-  shouldShowWorkerFilter((workersQuery.data ?? []).length, ws.workerFilter, urlWorkerParam),
+  workersEnabled && shouldShowWorkerFilter((workersQuery.data ?? []).length, ws.workerFilter, urlWorkerParam),
 )
 
 const mountedTabs = new SvelteSet<ObservationTab>([toObservationTab(ws.activeTab)])

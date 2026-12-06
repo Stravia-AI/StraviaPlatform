@@ -48,6 +48,7 @@ interface Props {
   purpose: RoutePurpose | null
   providers: Provider[]
   workers: WorkerSummaryView[]
+  allowWorkers?: boolean
   existingProviderIds: ReadonlySet<string>
   existingInRouteIds: ReadonlySet<string>
   existingWorkerDestinations: ReadonlySet<string>
@@ -75,6 +76,7 @@ let {
   purpose,
   providers,
   workers,
+  allowWorkers = true,
   existingProviderIds,
   existingInRouteIds,
   existingWorkerDestinations,
@@ -190,7 +192,7 @@ $effect(() => {
   }
   if (sessionId === lastSessionId) return
   lastSessionId = sessionId
-  const nextSource: TargetBackendKind = !hasProviderGroupContext ? 'worker' : initialSource
+  const nextSource: TargetBackendKind = !allowWorkers ? 'provider' : !hasProviderGroupContext ? 'worker' : initialSource
   source = nextSource
   search = ''
   selectedIds.clear()
@@ -204,7 +206,17 @@ $effect(() => {
   })
 })
 
+$effect(() => {
+  if (!allowWorkers && source !== 'provider') {
+    source = 'provider'
+    if (open) {
+      untrack(() => fetchMissingInventories())
+    }
+  }
+})
+
 function handleSourceChange(nextSource: TargetBackendKind): void {
+  if (!allowWorkers && nextSource === 'worker') return
   if (nextSource === source) return
   source = nextSource
   if (nextSource === 'provider') {
@@ -397,14 +409,16 @@ const activeSelectedCount = $derived(source === 'worker' ? selectedWorkerModelKe
     </Sheet.Header>
 
     <div class="route-overlay-body flex flex-col gap-3">
-      <div class="flex items-center justify-between gap-2">
-        <SegmentedControl
-          id="batch-add-source"
-          options={sourceOptions}
-          value={source}
-          onValueChange={handleSourceChange}
-          ariaLabel={m.model_editor_target_backend_source()} />
-      </div>
+      {#if allowWorkers}
+        <div class="flex items-center justify-between gap-2">
+          <SegmentedControl
+            id="batch-add-source"
+            options={sourceOptions}
+            value={source}
+            onValueChange={handleSourceChange}
+            ariaLabel={m.model_editor_target_backend_source()} />
+        </div>
+      {/if}
 
       {#if source === 'provider'}
         <div class="flex flex-wrap items-center gap-2">

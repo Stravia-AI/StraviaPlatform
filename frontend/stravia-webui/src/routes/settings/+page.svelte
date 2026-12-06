@@ -7,6 +7,8 @@ import { tick } from 'svelte'
 
 import { capabilitiesQueryOptions, isTauri } from '#lib/admin-client.js'
 import { hasBrowserCapabilitySignal } from '#lib/desktop-worker.js'
+import { hasExperimentalFeatures } from '#lib/experimental-features.js'
+import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import { DraftGuard } from '#lib/draft-guard.svelte.js'
 import { provideInlineDraftRegistry } from '#lib/inline-draft-registry.svelte.js'
@@ -20,6 +22,7 @@ import DesktopServiceSettings from '#lib/components/settings/desktop-service-set
 import DesktopStartupSettings from '#lib/components/settings/desktop-startup-settings.svelte'
 import DesktopWorkerRuntimeSettings from '#lib/components/settings/desktop-worker-runtime-settings.svelte'
 import DiagnosticsSettings from '#lib/components/settings/diagnostics-settings.svelte'
+import ExperimentalFeaturesSettings from '#lib/components/settings/experimental-features-settings.svelte'
 import PlatformLlmSettings from '#lib/components/settings/platform-llm-settings.svelte'
 import ProxySettings from '#lib/components/settings/proxy-settings.svelte'
 import RequestHistorySettings from '#lib/components/settings/request-history-settings.svelte'
@@ -184,7 +187,8 @@ $effect(() => {
       {:else if group === 'data'}
         <RequestHistorySettings />
         <ArtifactSettings />
-        {#if isTauri}<DesktopWorkerRuntimeSettings {hasBrowserCapability} />{/if}
+        {#if isTauri && experimentalFeatures.isEnabled('workers')}<DesktopWorkerRuntimeSettings
+            {hasBrowserCapability} />{/if}
       {:else if group === 'account'}
         {#if isServer}
           <AdminCredentialsSettings />
@@ -194,6 +198,7 @@ $effect(() => {
       {:else}
         <RpmManagement />
         <DiagnosticsSettings />
+        {#if hasExperimentalFeatures()}<ExperimentalFeaturesSettings />{/if}
       {/if}
     </div>
   </div>
