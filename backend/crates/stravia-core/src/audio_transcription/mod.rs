@@ -1006,6 +1006,7 @@ async fn execute_transcription_on_route(
                 false,
                 observer.as_ref(),
                 &excluded,
+                &std::collections::HashSet::new(),
                 &cancellation,
                 &deadline,
             )

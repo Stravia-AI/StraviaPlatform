@@ -1207,3 +1207,278 @@ async fn antigravity_acp_prompt_group_generates_unique_config_via_platform_llm()
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn antigravity_429_without_retry_after_skips_same_vendor_without_cooldown_and_caches_exact_request()
+-> anyhow::Result<()> {
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ag_hits = Arc::new(AtomicUsize::new(0));
+    let fallback_hits = Arc::new(AtomicUsize::new(0));
+    let ag_hits_server = Arc::clone(&ag_hits);
+    let fallback_hits_server = Arc::clone(&fallback_hits);
+    // 预期恰好 5 次真实上游请求：
+    // 1. mixed route 首次坏请求 -> ag-1 (429 无 retry-after)
+    // 2. mixed route 首次坏请求 -> fallback (200)
+    // 3. mixed route 重复坏请求 -> 直接 fallback (200)
+    // 4. mixed route 好请求 -> ag-1 (200)
+    // 5. ag-only route 首次坏请求 -> ag-1 (429 无 retry-after)；后续重复坏请求 0 上游请求
+    let server = local_tls_server(5, move |request| {
+        if request.path.starts_with("/v1internal:streamGenerateContent") {
+            ag_hits_server.fetch_add(1, Ordering::SeqCst);
+            let body_text = String::from_utf8_lossy(&request.body);
+            if body_text.contains("good payload") {
+                let sse = "data: {\"response\":{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ag ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":4,\"totalTokenCount\":9}}}\n\n";
+                LocalResponse {
+                    status: "200 OK",
+                    content_type: "text/event-stream",
+                    body: sse.as_bytes().to_vec(),
+                    release: None,
+                }
+            } else {
+                LocalResponse {
+                    status: "429 Too Many Requests",
+                    content_type: "application/json",
+                    body: serde_json::to_vec(&json!({
+                        "error": {
+                            "code": 429,
+                            "status": "RESOURCE_EXHAUSTED",
+                            "message": "Resource has been exhausted (e.g. check quota)."
+                        }
+                    }))
+                    .expect("429 fixture JSON"),
+                    release: None,
+                }
+            }
+        } else {
+            fallback_hits_server.fetch_add(1, Ordering::SeqCst);
+            LocalResponse::json(json!({
+                "id": "chatcmpl-fallback",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "fallback-model",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "fallback ok"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9}
+            }))
+        }
+    })
+    .await?;
+
+    let _sqlite_dir = tempfile::tempdir()?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(_sqlite_dir.path()).await?;
+    let (_directory, gateway) = gateway_for_storage(
+        &server,
+        &["antigravity"],
+        Arc::new(crate::storage::SqliteStorage::from_pool(pool)),
+    )
+    .await?;
+    let ag1 = synthetic_oauth_provider_named(&gateway, "antigravity", "ag-1", false).await?;
+    let ag2 = synthetic_oauth_provider_named(&gateway, "antigravity", "ag-2", false).await?;
+    let fallback = create_vendor_provider(
+        &gateway,
+        "fallback-openai",
+        "custom",
+        "default",
+        "openai-compatible",
+        "https://localhost/v1",
+        ProviderCredentialInput::ApiKey {
+            value: "fallback-key".into(),
+        },
+    )
+    .await?;
+
+    let ag_model = "gemini-2.5-pro";
+    for provider in [&ag1, &ag2] {
+        gateway
+            .admin()
+            .create_manual_provider_model(
+                &provider.id,
+                ag_model,
+                CreateManualProviderModel {
+                    metadata: json!({
+                        "id": ag_model,
+                        "name": ag_model,
+                        "modalities": {"input": ["text"], "output": ["text"]}
+                    }),
+                    template_id: None,
+                },
+            )
+            .await?;
+    }
+    gateway
+        .admin()
+        .create_manual_provider_model(
+            &fallback.id,
+            "fallback-model",
+            CreateManualProviderModel {
+                metadata: json!({
+                    "id": "fallback-model",
+                    "name": "fallback-model",
+                    "modalities": {"input": ["text"], "output": ["text"]}
+                }),
+                template_id: None,
+            },
+        )
+        .await?;
+
+    let ag_target = |provider_id: &str, priority: i32| CreateTarget {
+        provider_id: provider_id.into(),
+        worker_id: None,
+        worker_engine_id: None,
+        model: ag_model.into(),
+        enabled: true,
+        priority: Some(priority),
+        first_token_timeout_ms: None,
+        // 严格设置 0 重试预算 + 60s 冷却：若错误计入了失败计数，目标会立刻进入 CoolingDown。
+        target_retry_budget: Some(0),
+        target_cooldown_ms: Some(60_000),
+        max_queue_wait_ms: None,
+        config_mode: None,
+        thinking_level_map: Vec::new(),
+    };
+    let mixed_route = gateway
+        .admin()
+        .create_model(CreateRoute {
+            model_id: "ag-mixed-route".into(),
+            display_name: None,
+            purpose: RoutePurpose::Inference,
+            balance: None,
+            targets: vec![
+                ag_target(&ag1.id, 20),
+                ag_target(&ag2.id, 10),
+                CreateTarget {
+                    provider_id: fallback.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
+                    model: "fallback-model".into(),
+                    enabled: true,
+                    priority: Some(1),
+                    first_token_timeout_ms: None,
+                    target_retry_budget: Some(0),
+                    target_cooldown_ms: Some(60_000),
+                    max_queue_wait_ms: None,
+                    config_mode: None,
+                    thinking_level_map: Vec::new(),
+                },
+            ],
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await?;
+    let ag_only_route = gateway
+        .admin()
+        .create_model(CreateRoute {
+            model_id: "ag-only-route".into(),
+            display_name: None,
+            purpose: RoutePurpose::Inference,
+            balance: None,
+            targets: vec![ag_target(&ag1.id, 20), ag_target(&ag2.id, 10)],
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await?;
+    let key = gateway
+        .admin()
+        .create_api_key(CreateApiKey {
+            key: None,
+            name: "antigravity-429-invalid-key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            mcp_access_enabled: false,
+            transparent_injection_enabled: false,
+            transparent_injections: Default::default(),
+            allow_all_models: None,
+            model_ids: vec![
+                mixed_route.id.clone().into(),
+                ag_only_route.id.clone().into(),
+            ],
+            spend_limit: None,
+        })
+        .await?;
+
+    let app = crate::proxy::server::create_router(gateway.clone());
+    let send = |model: &'static str, input: &'static str| {
+        let app = app.clone();
+        let token = key.token.clone();
+        async move {
+            let response = with_real_time_limit(
+                app.oneshot(
+                    Request::post("/v1/responses")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"model": model, "input": input}).to_string(),
+                        ))?,
+                ),
+            )
+            .await??;
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1024 * 1024).await?;
+            Ok::<_, anyhow::Error>((status, String::from_utf8_lossy(&body).into_owned()))
+        }
+    };
+
+    // 1) mixed route 首次坏请求：仅打 ag-1（跳过 ag-2），不冷却 ag-1，failover 到 fallback 成功。
+    let (status, body) = send("ag-mixed-route", "bad payload").await?;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("fallback ok"), "{body}");
+    assert_eq!(ag_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        gateway
+            .route_policy_state
+            .target_status(&crate::router::target_key(&ag1.id, ag_model))
+            .state,
+        crate::router::TargetRuntimeState::Available
+    );
+    assert_eq!(
+        gateway
+            .route_policy_state
+            .target_status(&crate::router::target_key(&ag2.id, ag_model))
+            .state,
+        crate::router::TargetRuntimeState::Available
+    );
+
+    // 2) 后续相同请求进来：直接跳过全部 antigravity，命中 fallback（ag_hits 仍为 1）。
+    let (status, body) = send("ag-mixed-route", "bad payload").await?;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("fallback ok"), "{body}");
+    assert_eq!(ag_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(fallback_hits.load(Ordering::SeqCst), 2);
+
+    // 3) 不同请求内容仍可正常路由到 ag-1（因为 ag-1 未被冷却且指纹不同）。
+    let (status, body) = send("ag-mixed-route", "good payload").await?;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("ag ok"), "{body}");
+    assert_eq!(ag_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(fallback_hits.load(Ordering::SeqCst), 2);
+
+    // 4) ag-only route 首次坏请求：仅打 ag-1 一次，跳过 ag-2，不冷却，返回 400。
+    let (status, body) = send("ag-only-route", "bad payload only-ag").await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("upstream_invalid_request"), "{body}");
+    assert_eq!(ag_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        gateway
+            .route_policy_state
+            .target_status(&crate::router::target_key(&ag1.id, ag_model))
+            .state,
+        crate::router::TargetRuntimeState::Available
+    );
+
+    // 5) ag-only route 后续相同请求：零上游请求，直接返回 400 invalid_request。
+    let (status, body) = send("ag-only-route", "bad payload only-ag").await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("invalid_request"), "{body}");
+    assert_eq!(ag_hits.load(Ordering::SeqCst), 3);
+
+    let observed = with_real_time_limit(server.task).await???;
+    assert_eq!(observed.len(), 5);
+    gateway.shutdown().await;
+    Ok(())
+}

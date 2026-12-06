@@ -87,6 +87,9 @@ impl RuntimeError {
             ErrorKind::Upstream(_) if kind.account_hold_signal().is_some() => {
                 "vendor account requires manual intervention"
             }
+            ErrorKind::Upstream(_) if kind.is_vendor_invalid_request() => {
+                "vendor rejected request as invalid"
+            }
             ErrorKind::Upstream(_) => "vendor upstream request failed",
             ErrorKind::Trapped => "vendor plugin execution failed",
             ErrorKind::Cancelled => "vendor operation was cancelled",
@@ -154,6 +157,13 @@ impl RuntimeError {
         match self {
             Self::Plugin { kind, .. } => kind.account_hold_signal(),
             _ => None,
+        }
+    }
+
+    pub fn is_vendor_invalid_request(&self) -> bool {
+        match self {
+            Self::Plugin { kind, .. } => kind.is_vendor_invalid_request(),
+            _ => false,
         }
     }
 }

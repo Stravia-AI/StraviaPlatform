@@ -107,6 +107,7 @@ fn warn(operation: &'static str, domain: &str) {
         "generation" | "generation.materialized" => "generation",
         "pricing" => "pricing",
         "affinity" => "affinity",
+        "vendor_rejection" => "vendor_rejection",
         "generation.catalog" => "generation_catalog",
         "provider_allowance" => "provider_allowance",
         "credential_mappings" => "credential_mappings",

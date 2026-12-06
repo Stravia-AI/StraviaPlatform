@@ -228,6 +228,7 @@ pub struct RoutePolicyState {
     worker_release_version: Arc<std::sync::atomic::AtomicU64>,
     runtime_cache: RuntimeCache,
     pricing_namespace: Arc<str>,
+    vendor_rejections: super::vendor_rejection::VendorRejectionCache,
 }
 
 /// Failure and cooldown bookkeeping for one target. Entries are never removed, so the
@@ -397,6 +398,8 @@ impl Default for RoutePolicyState {
 
 impl RoutePolicyState {
     pub(crate) fn new(runtime_cache: RuntimeCache) -> Self {
+        let vendor_rejections =
+            super::vendor_rejection::VendorRejectionCache::new(runtime_cache.clone());
         Self {
             origin: Instant::now(),
             inner: Arc::new(Mutex::new(RoutePolicyStateInner::default())),
@@ -404,6 +407,7 @@ impl RoutePolicyState {
             worker_release_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             runtime_cache,
             pricing_namespace: uuid::Uuid::new_v4().to_string().into(),
+            vendor_rejections,
         }
     }
 
@@ -420,6 +424,29 @@ impl RoutePolicyState {
         self.worker_release_version
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.worker_release_notify.notify_waiters();
+    }
+
+    pub(crate) async fn rejected_vendors(
+        &self,
+        principal: &stravia_runtime_contract::Principal,
+        route_id: &str,
+        request: &AiRequest,
+    ) -> HashSet<String> {
+        self.vendor_rejections
+            .rejected_vendors(principal, route_id, request)
+            .await
+    }
+
+    pub(crate) async fn record_vendor_rejection(
+        &self,
+        principal: &stravia_runtime_contract::Principal,
+        route_id: &str,
+        request: &AiRequest,
+        vendor: &str,
+    ) {
+        self.vendor_rejections
+            .record_rejection(principal, route_id, request, vendor)
+            .await;
     }
 
     pub fn now_ms(&self) -> u64 {

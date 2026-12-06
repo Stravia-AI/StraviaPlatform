@@ -54,6 +54,9 @@ pub(crate) enum SelectionError {
     AccountHeld,
     /// A fixed Media routing plan excluded every candidate Target.
     MediaPlanExhausted,
+    /// Every eligible Target belongs to a provider vendor that already rejected
+    /// this exact request as invalid.
+    VendorRequestRejected,
 }
 
 impl SelectionError {
@@ -76,6 +79,10 @@ impl SelectionError {
             Self::MediaPlanExhausted => ModelTurnError::new(
                 "input_modality_unsupported",
                 "No eligible Target remains for the fixed Media routing plan",
+            ),
+            Self::VendorRequestRejected => ModelTurnError::new(
+                "invalid_request",
+                "Request was rejected as invalid by all eligible provider vendors",
             ),
         }
     }
@@ -209,9 +216,72 @@ impl RouteSelector {
         if let Some(plan) = media_plan {
             policy.retain(|target| plan.target_keys.contains(&selected_target_key(target)));
         }
+        let rejected_vendors = self
+            .policy_state
+            .rejected_vendors(principal, &route.id, request)
+            .await;
+        let vendor_by_provider = if rejected_vendors.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            self.provider_vendor_map(route).await?
+        };
+        if !rejected_vendors.is_empty() {
+            policy.retain(|target| {
+                target
+                    .provider_id()
+                    .and_then(|provider_id| vendor_by_provider.get(provider_id.as_str()))
+                    .and_then(Option::as_deref)
+                    .is_none_or(|vendor| !rejected_vendors.contains(vendor))
+            });
+        }
         if policy.is_empty() {
+            if !rejected_vendors.is_empty() {
+                let mut any_vendor_rejected = false;
+                let mut any_non_rejected = false;
+                for target in route.targets.iter().filter(|target| {
+                    let key = persisted_target_key(target);
+                    target.enabled
+                        && eligible.contains(&key)
+                        && media_plan.is_none_or(|plan| plan.target_keys.contains(&key))
+                }) {
+                    let rejected = target
+                        .provider_id()
+                        .and_then(|provider_id| vendor_by_provider.get(provider_id.as_str()))
+                        .and_then(Option::as_deref)
+                        .is_some_and(|vendor| rejected_vendors.contains(vendor));
+                    if rejected {
+                        any_vendor_rejected = true;
+                    } else {
+                        any_non_rejected = true;
+                    }
+                }
+                if any_vendor_rejected && !any_non_rejected {
+                    return Err(SelectionError::VendorRequestRejected);
+                }
+            }
+            let remaining_eligible = if rejected_vendors.is_empty() {
+                eligible
+            } else {
+                route
+                    .targets
+                    .iter()
+                    .filter(|target| {
+                        let key = persisted_target_key(target);
+                        target.enabled
+                            && eligible.contains(&key)
+                            && target
+                                .provider_id()
+                                .and_then(|provider_id| {
+                                    vendor_by_provider.get(provider_id.as_str())
+                                })
+                                .and_then(Option::as_deref)
+                                .is_none_or(|vendor| !rejected_vendors.contains(vendor))
+                    })
+                    .map(persisted_target_key)
+                    .collect()
+            };
             let error = self
-                .empty_selection_error(route, &eligible, &snapshot)
+                .empty_selection_error(route, &remaining_eligible, &snapshot)
                 .await
                 .map_err(SelectionError::SchedulingEvidence)?;
             return Err(match error {
@@ -222,6 +292,71 @@ impl RouteSelector {
             });
         }
         Ok(policy)
+    }
+
+    async fn provider_vendor_map(
+        &self,
+        route: &RouteConfig,
+    ) -> Result<std::collections::HashMap<String, Option<String>>, SelectionError> {
+        let mut vendors = std::collections::HashMap::new();
+        for target in route.targets.iter().filter(|target| target.enabled) {
+            let Some(provider_id) = target.provider_id() else {
+                continue;
+            };
+            let provider_id = provider_id.as_str();
+            if vendors.contains_key(provider_id) {
+                continue;
+            }
+            let vendor = self
+                .storage
+                .providers()
+                .get(provider_id)
+                .await
+                .map_err(SelectionError::SchedulingEvidence)?
+                .and_then(|provider| {
+                    super::vendor_rejection::normalize_vendor(provider.vendor.as_deref())
+                });
+            vendors.insert(provider_id.to_owned(), vendor);
+        }
+        Ok(vendors)
+    }
+
+    async fn retain_non_excluded_vendors(
+        &self,
+        policy: &mut RouteAttemptPolicy,
+        excluded_vendors: &HashSet<String>,
+    ) {
+        if excluded_vendors.is_empty() {
+            return;
+        }
+        let mut vendor_by_provider = HashMap::new();
+        let provider_ids: Vec<String> = policy
+            .candidates()
+            .filter_map(|candidate| candidate.provider_id().map(|id| id.to_string()))
+            .collect();
+        for provider_id in provider_ids {
+            if vendor_by_provider.contains_key(&provider_id) {
+                continue;
+            }
+            let vendor = self
+                .storage
+                .providers()
+                .get(&provider_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|provider| {
+                    super::vendor_rejection::normalize_vendor(provider.vendor.as_deref())
+                });
+            vendor_by_provider.insert(provider_id, vendor);
+        }
+        policy.retain(|candidate| {
+            candidate
+                .provider_id()
+                .and_then(|provider_id| vendor_by_provider.get(provider_id.as_str()))
+                .and_then(Option::as_deref)
+                .is_none_or(|vendor| !excluded_vendors.contains(vendor))
+        });
     }
 
     /// Assemble scheduling for an operation that has no generation history,
@@ -309,6 +444,7 @@ impl RouteSelector {
         estimated_input_tokens: u64,
         parent_target: &crate::router::GenerationParentTarget,
         excluded: &HashSet<String>,
+        excluded_vendors: &HashSet<String>,
         cancellation: &CancellationToken,
         deadline: &Deadline,
     ) -> Result<RouteAttemptPolicy, ModelTurnError> {
@@ -356,6 +492,8 @@ impl RouteSelector {
                 )
                 .await
                 .map_err(SelectionError::into_model_error)?;
+            self.retain_non_excluded_vendors(&mut policy, excluded_vendors)
+                .await;
             policy.retain_eligible(excluded);
             if policy.is_empty() {
                 return Err(SelectionError::NoEligibleTarget.into_model_error());
@@ -473,6 +611,7 @@ impl RouteSelector {
         requires_image: bool,
         observer: Option<&RunObserver>,
         excluded: &HashSet<String>,
+        excluded_vendors: &HashSet<String>,
         cancellation: &CancellationToken,
         deadline: &Deadline,
     ) -> Result<RouteAttemptPolicy, ModelTurnError> {
@@ -518,6 +657,8 @@ impl RouteSelector {
                 )
                 .await
                 .map_err(SelectionError::into_model_error)?;
+            self.retain_non_excluded_vendors(&mut policy, excluded_vendors)
+                .await;
             policy.retain_eligible(excluded);
             if policy.is_empty() {
                 return Err(SelectionError::NoEligibleTarget.into_model_error());
@@ -3584,6 +3725,7 @@ mod tests {
                 false,
                 None,
                 &HashSet::new(),
+                &HashSet::new(),
                 &CancellationToken::new(),
                 &Deadline::from_now(Duration::from_secs(30)),
             )
@@ -3639,6 +3781,7 @@ mod tests {
                     false,
                     None,
                     &HashSet::new(),
+                    &HashSet::new(),
                     &CancellationToken::new(),
                     &Deadline::from_now(Duration::from_secs(10)),
                 )
@@ -3673,6 +3816,7 @@ mod tests {
                     0,
                     false,
                     None,
+                    &HashSet::new(),
                     &HashSet::new(),
                     &CancellationToken::new(),
                     &Deadline::from_now(Duration::from_secs(10)),
@@ -3757,6 +3901,7 @@ mod tests {
                 false,
                 None,
                 &HashSet::new(),
+                &HashSet::new(),
                 &CancellationToken::new(),
                 &Deadline::from_now(Duration::from_secs(10)),
             )
@@ -3788,6 +3933,7 @@ mod tests {
                 0,
                 false,
                 None,
+                &HashSet::new(),
                 &HashSet::new(),
                 &CancellationToken::new(),
                 &Deadline::from_now(Duration::from_secs(10)),
@@ -3853,6 +3999,7 @@ mod tests {
                     false,
                     None,
                     &HashSet::new(),
+                    &HashSet::new(),
                     &cancel1_clone,
                     &Deadline::from_now(Duration::from_secs(10)),
                 )
@@ -3871,6 +4018,7 @@ mod tests {
                 0,
                 false,
                 None,
+                &HashSet::new(),
                 &HashSet::new(),
                 &CancellationToken::new(),
                 &Deadline::from_now(Duration::from_secs(10)),
@@ -3898,6 +4046,7 @@ mod tests {
                 false,
                 None,
                 &HashSet::new(),
+                &HashSet::new(),
                 &CancellationToken::new(),
                 &Deadline::from_now(Duration::from_secs(10)),
             )
@@ -3918,6 +4067,7 @@ mod tests {
                 0,
                 false,
                 None,
+                &HashSet::new(),
                 &HashSet::new(),
                 &CancellationToken::new(),
                 &Deadline::from_now(Duration::from_millis(15)),
@@ -3968,6 +4118,7 @@ mod tests {
                 false,
                 None,
                 &HashSet::new(),
+                &HashSet::new(),
                 &CancellationToken::new(),
                 &Deadline::from_now(Duration::from_secs(10)),
             )
@@ -4002,6 +4153,7 @@ mod tests {
                 false,
                 None,
                 &HashSet::new(),
+                &HashSet::new(),
                 &CancellationToken::new(),
                 &Deadline::from_now(Duration::from_secs(10)),
             )
@@ -4010,5 +4162,152 @@ mod tests {
             .expect("explicit max_queue_wait_ms=0 must fail immediately");
         assert_eq!(err5.code, "worker_slot_busy");
         assert!(started.elapsed() < Duration::from_millis(50));
+    }
+
+    #[tokio::test]
+    async fn selector_excludes_rejected_vendor_family_for_exact_request_only() {
+        use crate::config::GatewayConfig;
+        use crate::db::models::{CreateProvider, ProviderCredentialInput, ProviderSourceInput};
+        use crate::provider_models::CreateManualProviderModel;
+
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let gateway = crate::Gateway::from_storage(
+            GatewayConfig {
+                data_dir: data_dir.path().to_path_buf(),
+                ..GatewayConfig::default()
+            },
+            Arc::new(MemoryStorage::new(Vec::new(), Vec::new(), Vec::new())),
+        )
+        .await
+        .expect("gateway");
+
+        let mut provider_ids = Vec::new();
+        for (name, vendor, protocol) in [
+            ("openai-1", "openai", "openai-compatible"),
+            ("openai-2", "openai", "openai-compatible"),
+            ("fallback-1", "custom", "openai-compatible"),
+        ] {
+            let provider = gateway
+                .admin()
+                .create_provider(CreateProvider {
+                    name: Some(name.into()),
+                    source: ProviderSourceInput::Custom {
+                        vendor: vendor.into(),
+                        channel: "default".into(),
+                        protocol: Some(protocol.into()),
+                        base_url: "http://127.0.0.1:9".into(),
+                        models_source: None,
+                        static_models: None,
+                    },
+                    credential: ProviderCredentialInput::None,
+                    vendor_options: Default::default(),
+                    proxy_mode: "none".into(),
+                })
+                .await
+                .expect("provider");
+            gateway
+                .admin()
+                .create_manual_provider_model(
+                    &provider.id,
+                    "model",
+                    CreateManualProviderModel {
+                        template_id: None,
+                        metadata: serde_json::json!({
+                            "id": "model",
+                            "modalities": {"input": ["text"], "output": ["text"]}
+                        }),
+                    },
+                )
+                .await
+                .expect("manual model");
+            provider_ids.push(provider.id);
+        }
+
+        let selector = RouteSelector::new(
+            gateway.storage.clone(),
+            CacheAffinity::default(),
+            no_continuation(),
+            gateway.route_policy_state.clone(),
+            gateway.custom_currency.clone(),
+        );
+        let owner = principal();
+        let bad_req = AiRequest::new("route", vec![user_item("rejected payload")]);
+        let other_req = AiRequest::new("route", vec![user_item("different payload")]);
+
+        let mixed_route = route(vec![
+            target(&provider_ids[0], 10),
+            target(&provider_ids[1], 10),
+            target(&provider_ids[2], 1),
+        ]);
+        let ag_only_route = route(vec![
+            target(&provider_ids[0], 10),
+            target(&provider_ids[1], 10),
+        ]);
+
+        gateway
+            .route_policy_state
+            .record_vendor_rejection(&owner, &mixed_route.id, &bad_req, "openai")
+            .await;
+
+        // 相同精确请求跳过全部 antigravity provider，直接路由到非同类 fallback。
+        let mut policy = selector
+            .select(
+                &owner,
+                &mixed_route,
+                &bad_req,
+                None,
+                None,
+                100,
+                &CooldownAttempts::default(),
+                &crate::router::GenerationParentTarget::Unresolved,
+            )
+            .await
+            .expect("mixed route should fall back to non-rejected vendor");
+        let candidates: Vec<String> = policy
+            .candidates()
+            .filter_map(|candidate| candidate.provider_id().map(|id| id.to_string()))
+            .collect();
+        assert_eq!(candidates, vec![provider_ids[2].clone()]);
+        assert_eq!(
+            policy
+                .next_healthy()
+                .and_then(|t| t.provider_id().map(|id| id.to_string())),
+            Some(provider_ids[2].clone())
+        );
+
+        // 仅含 antigravity 的路由对相同精确请求直接返回 VendorRequestRejected。
+        let err = selector
+            .select(
+                &owner,
+                &ag_only_route,
+                &bad_req,
+                None,
+                None,
+                100,
+                &CooldownAttempts::default(),
+                &crate::router::GenerationParentTarget::Unresolved,
+            )
+            .await
+            .err()
+            .expect("all-antigravity route should reject repeat");
+        assert!(matches!(err, SelectionError::VendorRequestRejected));
+
+        // 不同请求内容不受影响，仍可选中 antigravity。
+        let mut other_policy = selector
+            .select(
+                &owner,
+                &ag_only_route,
+                &other_req,
+                None,
+                None,
+                100,
+                &CooldownAttempts::default(),
+                &crate::router::GenerationParentTarget::Unresolved,
+            )
+            .await
+            .expect("different request should still route to antigravity");
+        assert!(other_policy.next_healthy().is_some());
+
+        gateway.shutdown().await;
     }
 }

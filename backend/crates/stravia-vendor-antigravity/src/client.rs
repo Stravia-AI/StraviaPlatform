@@ -748,14 +748,18 @@ pub(crate) fn upstream_error(status: u16, headers: &Fields, body: &[u8]) -> Plug
         .map(|value| parse_google_rpc_details(&value))
         .unwrap_or_default();
     let retry_after = error.kind.retry_after().or(details.retry_delay);
+    if status == 429 && retry_after.is_none() {
+        // 既无 HTTP Retry-After 也无 Google RetryInfo/quotaResetDelay 的 429：
+        // 按同类 Provider 非法请求处理，由宿主跳过同 vendor 目标、不计重试/冷却并缓存该请求指纹。
+        error.kind = ErrorKind::upstream_vendor_invalid_request();
+        return error;
+    }
     let kind = if status == 429 {
         let quota_reason = details.reason.as_deref().is_some_and(|reason| {
             reason.eq_ignore_ascii_case("QUOTA_EXHAUSTED")
                 || reason.eq_ignore_ascii_case("INSUFFICIENT_G1_CREDITS_BALANCE")
         });
-        // 明确配额耗尽，或既无 HTTP Retry-After 也无 Google RetryInfo/quotaResetDelay 的 429：
-        // 交由宿主按 QuotaExceeded 直接切目标或返回错误，避免在同一目标上盲目退避重试。
-        if quota_reason || retry_after.is_none() {
+        if quota_reason {
             AiErrorKind::QuotaExceeded
         } else {
             base_kind
@@ -904,26 +908,70 @@ mod tests {
     }
 
     #[test]
-    fn upstream_error_429_without_retry_info_is_quota_exceeded() {
+    fn upstream_error_429_without_retry_info_is_vendor_invalid_request() {
         let headers = Fields::new();
+        for body in [
+            json!({
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "rate limited",
+                    "details": [{
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "RATE_LIMIT_EXCEEDED"
+                    }]
+                }
+            }),
+            json!({
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "Resource has been exhausted (e.g. check quota)."
+                }
+            }),
+            json!({
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "quota exhausted without reset delay",
+                    "details": [{
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "QUOTA_EXHAUSTED"
+                    }]
+                }
+            }),
+        ] {
+            let body = serde_json::to_vec(&body).unwrap();
+            let error = upstream_error(429, &headers, &body);
+            assert!(error.kind.is_vendor_invalid_request());
+            assert!(error.kind.is_upstream_failure());
+            assert_eq!(
+                error.kind.model_error_kind(),
+                Some(AiErrorKind::InvalidRequest)
+            );
+            assert_eq!(error.kind.retry_after(), None);
+        }
+    }
+
+    #[test]
+    fn upstream_error_429_with_http_retry_after_header_stays_rate_limit() {
+        let mut headers = Fields::new();
+        headers.append("Retry-After", b"12".to_vec());
         let body = serde_json::to_vec(&json!({
             "error": {
                 "code": 429,
                 "status": "RESOURCE_EXHAUSTED",
-                "message": "rate limited",
-                "details": [{
-                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                    "reason": "RATE_LIMIT_EXCEEDED"
-                }]
+                "message": "Resource has been exhausted (e.g. check quota)."
             }
         }))
         .unwrap();
         let error = upstream_error(429, &headers, &body);
+        assert!(!error.kind.is_vendor_invalid_request());
         assert_eq!(
             error.kind.model_error_kind(),
-            Some(AiErrorKind::QuotaExceeded)
+            Some(AiErrorKind::RateLimitError)
         );
-        assert_eq!(error.kind.retry_after(), None);
+        assert_eq!(error.kind.retry_after(), Some(Duration::from_secs(12)));
     }
 
     #[test]

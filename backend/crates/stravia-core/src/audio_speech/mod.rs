@@ -1184,6 +1184,7 @@ impl AudioSpeechService {
                     false,
                     observer.as_ref(),
                     &excluded,
+                    &HashSet::new(),
                     &cancellation,
                     &deadline,
                 )
@@ -1390,6 +1391,7 @@ impl AudioSpeechService {
                     false,
                     observer.as_ref(),
                     &excluded,
+                    &HashSet::new(),
                     &cancellation,
                     &deadline,
                 )
