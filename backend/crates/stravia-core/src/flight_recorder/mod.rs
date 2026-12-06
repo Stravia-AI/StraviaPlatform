@@ -27,7 +27,7 @@ pub use checkpoints::{
     StreamEventReconciliation,
 };
 pub use crash::{CrashRecord, install_panic_hook};
-pub use ring_tracing::{RingLogEntry, RingTracingLayer};
+pub use ring_tracing::{RingLogEntry, RingTracingFilter, RingTracingLayer};
 pub use storage::{PinnedManifest, PromotionReason, TraceOwner};
 
 pub(crate) use checkpoints::{

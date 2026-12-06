@@ -16,7 +16,12 @@ use tracing::{
     span::{Attributes, Id, Record},
     subscriber::Interest,
 };
-use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
+use tracing_subscriber::{
+    Layer,
+    filter::Filtered,
+    layer::{Context, Filter},
+    registry::LookupSpan,
+};
 
 use super::redaction::scrub_diagnostic_text;
 
@@ -228,11 +233,30 @@ where
 /// 挂载到 `tracing_subscriber::Registry` 的非阻塞内存环形日志层。
 pub struct RingTracingLayer;
 
-impl<S> Layer<S> for RingTracingLayer
+/// `RingTracingLayer` 的逐层过滤器（per-layer `Filter`）。
+///
+/// 必须通过 `.with_filter(RingTracingFilter)`（或 [`RingTracingLayer::filtered`]）挂载，
+/// 而不能写成 `Layer::enabled`：在 `tracing_subscriber` 中未包装 `Filter` 的 `Layer::enabled`
+/// 会对同栈的 `stdout` / 文件日志层生效（按 AND 短路），反而屏蔽无 `run_id` 的普通业务日志；
+/// 逐层 `Filter` 按 OR 合并兴趣，既保留全部 `stdout`/文件输出，又防止全局退化为 `TRACE`
+/// 激活 `cranelift_codegen` 等第三方依赖的逐条 `log::trace!`。
+pub struct RingTracingFilter;
+
+impl RingTracingLayer {
+    /// 返回绑定逐层过滤器的 `RingTracingLayer`，可直接 `.with(...)` 挂载到 `Registry`。
+    pub fn filtered<S>() -> Filtered<Self, RingTracingFilter, S>
+    where
+        S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+    {
+        Self.with_filter(RingTracingFilter)
+    }
+}
+
+impl<S> Filter<S> for RingTracingFilter
 where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
 {
-    fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
+    fn callsite_enabled(&self, metadata: &'static Metadata<'static>) -> Interest {
         let target = metadata.target();
         if is_excluded_target(target) {
             return Interest::never();
@@ -260,7 +284,7 @@ where
         }
     }
 
-    fn enabled(&self, metadata: &Metadata<'_>, ctx: Context<'_, S>) -> bool {
+    fn enabled(&self, metadata: &Metadata<'_>, ctx: &Context<'_, S>) -> bool {
         let target = metadata.target();
         if is_excluded_target(target) {
             return false;
@@ -278,13 +302,18 @@ where
         if !is_stravia_target(target) {
             return false;
         }
-        has_context_id_field(metadata) || span_scope_has_context_ids(&ctx)
+        has_context_id_field(metadata) || span_scope_has_context_ids(ctx)
     }
 
     fn max_level_hint(&self) -> Option<LevelFilter> {
         Some(LevelFilter::DEBUG)
     }
+}
 
+impl<S> Layer<S> for RingTracingLayer
+where
+    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+{
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         let meta = attrs.metadata();
         let target = meta.target();
@@ -489,11 +518,35 @@ mod tests {
     }
 
     #[test]
-    fn ring_tracing_layer_filters_external_low_level_events_and_keeps_context_and_warnings() {
+    fn ring_tracing_layer_filters_external_low_level_events_and_preserves_sibling_layers() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
         use tracing::Subscriber as _;
-        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::{EnvFilter, layer::SubscriberExt};
 
-        let subscriber = tracing_subscriber::registry().with(RingTracingLayer);
+        struct CountingLayer {
+            stravia_server_info: Arc<AtomicUsize>,
+        }
+        impl<S: Subscriber> Layer<S> for CountingLayer {
+            fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+                if event.metadata().target() == "stravia_server"
+                    && *event.metadata().level() == Level::INFO
+                {
+                    self.stravia_server_info.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let stravia_server_info = Arc::new(AtomicUsize::new(0));
+        let sibling = CountingLayer {
+            stravia_server_info: Arc::clone(&stravia_server_info),
+        }
+        .with_filter(EnvFilter::new("stravia=info,tower_http=info"));
+        let subscriber = tracing_subscriber::registry()
+            .with(RingTracingLayer::filtered())
+            .with(sibling);
         assert_eq!(subscriber.max_level_hint(), Some(LevelFilter::DEBUG));
         let dispatch = tracing::Dispatch::new(subscriber);
         let run_id = format!(
@@ -506,6 +559,7 @@ mod tests {
             tracing::debug!(target: "cranelift_codegen::ir", "debug noise");
             tracing::info!(target: "cranelift_codegen::ir", "info noise");
             tracing::warn!(target: "cranelift_codegen::ir", "external warning {}", run_id);
+            tracing::info!(target: "stravia_server", "Stravia Server listening address=127.0.0.1:0");
 
             let span = tracing::info_span!(
                 target: "stravia_core::test",
@@ -517,6 +571,11 @@ mod tests {
             tracing::debug!(target: "cranelift_codegen::ir", "external debug inside span");
         });
 
+        assert_eq!(
+            stravia_server_info.load(Ordering::Relaxed),
+            1,
+            "RingTracingLayer per-layer filter must not suppress sibling EnvFilter layers"
+        );
         let snap = snapshot_for_error(
             Some(&run_id),
             None,

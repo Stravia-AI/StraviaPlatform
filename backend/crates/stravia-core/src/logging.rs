@@ -74,7 +74,7 @@ pub fn init_runtime_logging(
         .with_max_level_hint(tracing::level_filters::LevelFilter::INFO),
     );
     let registry = tracing_subscriber::registry()
-        .with(crate::flight_recorder::RingTracingLayer)
+        .with(crate::flight_recorder::RingTracingLayer::filtered())
         .with(perf_layer)
         .with(stdout_layer);
     let installed = match file_layer {
