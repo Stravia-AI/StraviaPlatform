@@ -783,8 +783,15 @@ def test_retention_setting_and_debug_cleanup_do_not_reset_usage(usage_env):
     _route, key = _create_route(env, "usage-debug-lifecycle")
     status, body = _proxy(env, key, "usage-debug-lifecycle", [{"role": "user", "content": "known"}])
     assert status == 200, body
-    before = {view: stats(env, view) for view in ("overview", "models", "providers", "api-keys")}
-    assert before["overview"]["total_requests"] == 1
+    before = _wait_for(
+        "initial usage stats before retention changes",
+        lambda: (
+            lambda views: views
+            if views["overview"]["total_requests"] == 1
+            and views["overview"]["terminal_request_count"] == 1
+            else None
+        )({view: stats(env, view) for view in ("overview", "models", "providers", "api-keys")}),
+    )
     assert_split(before["overview"], terminal=1, failed=0, upstream=1, errors=0)
     assert before["overview"]["total_output_tokens"] == 7
     status, body = http_request("GET", f"{env['admin']}/api/v1/observations/debug", headers=env["auth"])

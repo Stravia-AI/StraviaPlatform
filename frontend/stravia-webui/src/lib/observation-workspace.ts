@@ -1424,6 +1424,17 @@ export class ObservationWorkspaceController {
       this.#rangeVersion += 1
       const version = this.#rangeVersion
       this.#resetRefreshState()
+      // 隐藏页签在重置期间不会被重查：清空其旧行，避免清空历史后残留过期 DOM（保留当前选中详情待下方校验）。
+      if (this.#activeTab !== 'client-errors') {
+        this.#clientErrorList.items = []
+        this.#clientErrorList.total = 0
+        this.#clientErrorList.cursor = undefined
+      }
+      if (this.#activeTab !== 'upstream-errors') {
+        this.#upstreamErrorList.items = []
+        this.#upstreamErrorList.total = 0
+        this.#upstreamErrorList.cursor = undefined
+      }
       this.#resetRecoveryPending = true
       this.#closeLiveScope()
       const selection = this.#selectionVersion
@@ -1461,7 +1472,14 @@ export class ObservationWorkspaceController {
                 (item) => this.#api.clientError(item.kind, item.id),
                 true,
                 true,
-              )
+              ).catch((error: unknown) => {
+                if (error && typeof error === 'object' && 'status' in error && error.status === 404) {
+                  this.#clientErrorList.clearSelection()
+                  this.#publish()
+                  return
+                }
+                throw error
+              })
             : Promise.resolve(),
           upstreamError
             ? this.#loadErrorDetail(
@@ -1470,7 +1488,14 @@ export class ObservationWorkspaceController {
                 (item) => this.#api.upstreamError(item.id),
                 true,
                 true,
-              )
+              ).catch((error: unknown) => {
+                if (error && typeof error === 'object' && 'status' in error && error.status === 404) {
+                  this.#upstreamErrorList.clearSelection()
+                  this.#publish()
+                  return
+                }
+                throw error
+              })
             : Promise.resolve(),
         ])
         if (version !== this.#rangeVersion) return

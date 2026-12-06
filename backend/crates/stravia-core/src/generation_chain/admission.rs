@@ -907,8 +907,7 @@ async fn warm_soft_lineage_from_store(
         if output_len == 0 || output_len > materialized.client_items.len() {
             continue;
         }
-        let Some(admission_id) = materialized.effective_state.prompt_admission_id.as_deref()
-        else {
+        let Some(admission_id) = materialized.effective_state.prompt_admission_id.as_deref() else {
             continue;
         };
         let admission = match admissions.get(principal_key, admission_id).await {

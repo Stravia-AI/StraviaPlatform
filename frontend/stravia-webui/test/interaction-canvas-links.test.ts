@@ -175,7 +175,12 @@ describe('canvas links', () => {
 
     expect(canvasLinks([source, confirmedChild, inferredChild])).toEqual([
       { id: 'confirmed-source-child-confirmed', source: 'source', target: 'child-confirmed', kind: 'confirmed' },
-      { id: 'inferred-child-confirmed-child-inferred', source: 'child-confirmed', target: 'child-inferred', kind: 'inferred' },
+      {
+        id: 'inferred-child-confirmed-child-inferred',
+        source: 'child-confirmed',
+        target: 'child-inferred',
+        kind: 'inferred',
+      },
     ])
   })
 

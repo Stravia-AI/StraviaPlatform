@@ -651,11 +651,7 @@ export const admin = {
     clearHistory: () => request<ClearHistoryResult>('DELETE', '/observations/history'),
     issueBundleTicket: (kind: BundleResourceKind, id: string, throughSequence?: number) => {
       const segment =
-        kind === 'rejected_request'
-          ? 'rejections'
-          : kind === 'platform_op'
-            ? 'platform-errors'
-            : 'interactions'
+        kind === 'rejected_request' ? 'rejections' : kind === 'platform_op' ? 'platform-errors' : 'interactions'
       return request<DownloadTicket>(
         'POST',
         `/observations/${segment}/${encodeURIComponent(id)}/debug-bundle-tickets`,

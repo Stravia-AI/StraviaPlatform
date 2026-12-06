@@ -565,28 +565,28 @@ def test_hit_events_carry_placeholder_markers_for_every_run(admin_env: dict[str,
                     pair for interaction in _route_interactions(env, route)
                     for pair in hit_events(env, interaction["id"])
                 ]
-                return events if {run["debug_enabled"] for run, _ in events} == {False, True} else None
+                return events if len({run["id"] for run, _ in events}) >= 2 else None
 
-            events = _wait_for("hit events from a plain and a Debug Run", debug_run_events)
+            events = _wait_for("hit events from both discovery Runs", debug_run_events)
+            assert all(run["debug_enabled"] for run, _ in events)
             markers: set[str] = set()
             for _run, event in events:
                 for discovery in event["payload"]["discoveries"]:
                     assert REFERENCE.fullmatch(discovery["marker"]), discovery
                     markers.add(discovery["marker"])
             assert markers <= references
-            # Debug 关闭后的复用同样记录占位符。
-            set_debug(env, False)
+            # 复用同样记录占位符。
             status, response = _proxy(env, key, model, [{"role": "user", "content": SECRET}])
             assert status == 200, response
 
-            def plain_reuse() -> bool | None:
+            def reuse_recorded() -> bool | None:
                 return any(
-                    not run["debug_enabled"] and event["kind"] == "credential_mappings_reused"
+                    run["debug_enabled"] and event["kind"] == "credential_mappings_reused"
                     for interaction in _route_interactions(env, route)
                     for run, event in hit_events(env, interaction["id"])
                 ) or None
 
-            _wait_for("a reuse event from a plain Run", plain_reuse)
+            _wait_for("a reuse event from a Run", reuse_recorded)
             for interaction in _route_interactions(env, route):
                 for run, event in hit_events(env, interaction["id"]):
                     assert all(REFERENCE.fullmatch(item["marker"]) for item in event["payload"]["discoveries"]), (run, event)

@@ -650,13 +650,14 @@ async fn abnormal_websocket_termination_has_no_phantom_received_close() {
     assert!(!records.iter().any(|record| {
         record["direction"] == "upstream_response" && record["message_type"] == "close"
     }));
-    assert!(
-        records
-            .iter()
-            .filter(|record| record["run_id"] == "ws-capture-run")
-            .all(|record| record["model_turn_id"] == "ws-model-turn"
-                && record["attempt_id"] == "ws-attempt")
-    );
+    let wire_records: Vec<_> = records
+        .iter()
+        .filter(|record| record["layer"] == "wire" && record["run_id"] == "ws-capture-run")
+        .collect();
+    assert!(!wire_records.is_empty());
+    assert!(wire_records.iter().all(|record| {
+        record["model_turn_id"] == "ws-model-turn" && record["attempt_id"] == "ws-attempt"
+    }));
     observation.shutdown().await;
 }
 

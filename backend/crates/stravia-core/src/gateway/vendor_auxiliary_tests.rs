@@ -4364,7 +4364,7 @@ async fn grok_allowance_maps_plan_usage_and_spend_limit_to_supported_kinds() -> 
     }
 
     fn write_varint(out: &mut Vec<u8>, field: u32, value: u64) {
-        encode_varint(out, ((field as u64) << 3) | 0);
+        encode_varint(out, (field as u64) << 3);
         encode_varint(out, value);
     }
 

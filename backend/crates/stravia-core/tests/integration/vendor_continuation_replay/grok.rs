@@ -860,9 +860,11 @@ fn decode_proto_requested_model(bytes: &[u8]) -> (String, bool, Vec<(String, Str
 #[tokio::test]
 async fn grok_discovers_filtered_models_with_parameters_and_forwards_effort() -> anyhow::Result<()>
 {
+    type RequestedModel = (String, bool, Vec<(String, String)>);
+
     #[derive(Clone, Default)]
     struct Capture {
-        run_requested: Arc<Mutex<Vec<(String, bool, Vec<(String, String)>)>>>,
+        run_requested: Arc<Mutex<Vec<RequestedModel>>>,
         stream_run_scoped_fields: Arc<Mutex<Vec<u32>>>,
         invocations: Arc<Mutex<std::collections::HashMap<String, Arc<tokio::sync::Notify>>>>,
     }

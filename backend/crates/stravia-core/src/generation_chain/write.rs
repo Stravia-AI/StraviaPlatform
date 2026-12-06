@@ -441,31 +441,29 @@ impl GenerationChainWrite {
             )
             .map_err(PersistError::Store)?,
         };
-        let soft_lineage_record = match (
-            self.admitted_history_epoch,
-            self.prompt_admission.as_ref(),
-        ) {
-            (Some(history_epoch), Some(admission)) => {
-                super::soft_lineage::SoftLineageIndex::capture_delivered(
-                    &self.admission_input.items,
-                    &staged.response.items,
-                )
-                .map(|window| {
-                    (
-                        window,
-                        super::soft_lineage::SoftLineageEntry {
-                            history_epoch,
-                            conversation_id: admission.conversation_id.clone(),
-                            conversation_created_at_ms: admission.conversation_created_at_ms,
-                            atomic_checkpoint_id: staged.effective_state.atomic_checkpoint_id,
-                            virtual_window: self.virtual_window,
-                            logical_turn: self.logical_turn,
-                        },
+        let soft_lineage_record =
+            match (self.admitted_history_epoch, self.prompt_admission.as_ref()) {
+                (Some(history_epoch), Some(admission)) => {
+                    super::soft_lineage::SoftLineageIndex::capture_delivered(
+                        &self.admission_input.items,
+                        &staged.response.items,
                     )
-                })
-            }
-            _ => None,
-        };
+                    .map(|window| {
+                        (
+                            window,
+                            super::soft_lineage::SoftLineageEntry {
+                                history_epoch,
+                                conversation_id: admission.conversation_id.clone(),
+                                conversation_created_at_ms: admission.conversation_created_at_ms,
+                                atomic_checkpoint_id: staged.effective_state.atomic_checkpoint_id,
+                                virtual_window: self.virtual_window,
+                                logical_turn: self.logical_turn,
+                            },
+                        )
+                    })
+                }
+                _ => None,
+            };
         let result = self
             .chain
             .store

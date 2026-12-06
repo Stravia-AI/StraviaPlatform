@@ -417,6 +417,26 @@ async function installObservationFixture(
     }
   }
 
+  await page.route('**/api/v1/performance/recording', async (route) => {
+    const request = route.request()
+    if (request.method() === 'PUT') {
+      const body = request.postDataJSON() as { enabled: boolean }
+      debugWrites.push({ enabled: body.enabled, confirmed: true })
+      debugEnabled = body.enabled
+    }
+    await route.fulfill({
+      json: {
+        data: {
+          enabled: debugEnabled,
+          started_at: debugEnabled ? Date.now() : null,
+          expires_at: debugEnabled ? Date.now() + 900_000 : null,
+          remaining_ms: debugEnabled ? 900_000 : 0,
+          max_duration_secs: 900,
+        },
+      },
+    })
+  })
+
   await page.route('**/api/v1/observations/**', async (route) => {
     const request = route.request()
     const url = new URL(request.url())
@@ -483,25 +503,6 @@ async function installObservationFixture(
             pinned_error_count: 0,
             partial_trace_count: 0,
             retention_days: 7,
-          },
-        },
-      })
-      return
-    }
-    if (path === '/performance/recording') {
-      if (request.method() === 'PUT') {
-        const body = request.postDataJSON() as { enabled: boolean }
-        debugWrites.push({ enabled: body.enabled, confirmed: true })
-        debugEnabled = body.enabled
-      }
-      await route.fulfill({
-        json: {
-          data: {
-            enabled: debugEnabled,
-            started_at: debugEnabled ? Date.now() : null,
-            expires_at: debugEnabled ? Date.now() + 900_000 : null,
-            remaining_ms: debugEnabled ? 900_000 : 0,
-            max_duration_secs: 900,
           },
         },
       })

@@ -1247,7 +1247,7 @@ def test_tool_loop_concurrent_branches_and_new_user_group_at_interaction_seam(
     assert len(loop_detail["runs"]) == 4
     assert loop_detail["input_text"] == "observation-tool-loop"
     assert "debug_events" not in loop_detail
-    assert all(not run["debug_enabled"] and "debug_events" not in run for run in loop_detail["runs"])
+    assert all(run["debug_enabled"] and "debug_events" not in run for run in loop_detail["runs"])
     ordinary_events = [event for run in loop_detail["runs"] for event in run["events"]]
     assert sorted(
         event["payload"]["input"]["round"]

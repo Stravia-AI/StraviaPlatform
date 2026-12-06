@@ -1037,7 +1037,12 @@ async fn cross_generation_root_children_inherit_parent_root_id_and_parent_link_k
         name: "read_file".into(),
         input: Some(json!({"path": "Cargo.toml"})),
     });
-    run1.observe_client_completion(&run1_input, &[tool_call.clone()], past - 5_000, true);
+    run1.observe_client_completion(
+        &run1_input,
+        std::slice::from_ref(&tool_call),
+        past - 5_000,
+        true,
+    );
     run1.finish(RunOutcome {
         client_output_committed: true,
         delivery: None,

@@ -76,12 +76,12 @@ pub async fn models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Respo
 async fn load_catalog_models(
     gw: &Gateway,
     headers: &HeaderMap,
-) -> Result<(Vec<ConnectClientModel>, bool), Response> {
+) -> Result<(Vec<ConnectClientModel>, bool), Box<Response>> {
     let credential = ClientCredential::from_inference_headers(headers);
     let access = Security::new(gw.storage.auth())
         .model_catalog_access(&credential)
         .await
-        .map_err(|error| error.render(None))?;
+        .map_err(|error| Box::new(error.render(None)))?;
 
     let mut routes = gw
         .model_cache
@@ -100,7 +100,7 @@ async fn load_catalog_models(
     RouteModule::new(gw)
         .project_client_capabilities(&mut routes)
         .await
-        .map_err(|error| GatewayError::internal(error).render(None))?;
+        .map_err(|error| Box::new(GatewayError::internal(error).render(None)))?;
     routes.sort_by(|left, right| {
         left.effective_display_name()
             .cmp(right.effective_display_name())
@@ -123,7 +123,7 @@ async fn load_catalog_models(
 pub async fn codex_models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Response {
     let (models, media_understanding) = match load_catalog_models(&gw, &headers).await {
         Ok(loaded) => loaded,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     Json(codex_catalog(&models, media_understanding)).into_response()
 }
@@ -136,7 +136,7 @@ pub async fn codex_models_list(State(gw): State<Gateway>, headers: HeaderMap) ->
 pub async fn antigravity_models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Response {
     let (models, media_understanding) = match load_catalog_models(&gw, &headers).await {
         Ok(loaded) => loaded,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     Json(antigravity_catalog(&models, media_understanding)).into_response()
 }

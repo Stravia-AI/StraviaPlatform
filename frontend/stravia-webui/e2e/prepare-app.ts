@@ -415,22 +415,12 @@ export async function prepareApp(page: Page): Promise<void> {
     }
     if (path === '/performance/recording') {
       await route.fulfill({
-        json: {
-          data: {
-            enabled: false,
-            started_at: null,
-            expires_at: null,
-            remaining_ms: 0,
-            max_duration_secs: 900,
-          },
-        },
+        json: { data: { enabled: false, started_at: null, expires_at: null, remaining_ms: 0, max_duration_secs: 900 } },
       })
       return
     }
     if (path === '/observations/platform-errors') {
-      await route.fulfill({
-        json: { data: { items: [], total: 0, next_cursor: null } },
-      })
+      await route.fulfill({ json: { data: { items: [], total: 0, next_cursor: null } } })
       return
     }
     if (path === '/observations/events') {

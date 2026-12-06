@@ -346,7 +346,7 @@ def test_observation_decodes_exact_large_unicode_upstream_content(
     assert "".join(event["payload"]["text"] for event in content_events) == text
     _, _, archive = download_observation_bundle(conversation.env, detail)
     records = observation_bundle_events(archive)
-    assert {event["direction"] for event in records} == {
+    assert {event["direction"] for event in records if event.get("layer") == "wire"} == {
         "client_to_platform", "upstream_request", "upstream_response", "platform_to_client",
     }
 
@@ -462,7 +462,7 @@ def test_client_visible_content_is_preserved_in_observation_artifacts(
     assert trace is not None
     client_head = next(
         record for record in records
-        if record["direction"] == "client_to_platform" and record["headers"]
+        if record.get("direction") == "client_to_platform" and record.get("headers")
     )
     assert client_head["headers"]["authorization"].startswith("<REDACTED:authorization:len=")
     for event in records:

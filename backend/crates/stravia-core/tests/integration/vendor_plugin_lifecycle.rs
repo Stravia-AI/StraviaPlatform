@@ -955,28 +955,29 @@ async fn vendor_network_wire_and_observations_only_mask_authorization() -> anyho
                     .is_some_and(|url| url.ends_with("/infer"))
         })
         .expect("actual Wasm HTTP request wire record");
+    assert_eq!(request["schema_version"], 4);
     let headers = request["headers"]
-        .as_array()
-        .expect("ordered request fields");
+        .as_object()
+        .expect("captured request headers object");
     let header = |name: &str| {
-        let mut matching = headers.iter().filter(|field| {
-            field["name"]
-                .as_str()
-                .is_some_and(|field_name| field_name.eq_ignore_ascii_case(name))
-        });
-        let field = matching.next().expect("captured request field");
+        let mut matching = headers
+            .iter()
+            .filter(|(field_name, _)| field_name.eq_ignore_ascii_case(name));
+        let (_, value) = matching.next().expect("captured request field");
         assert!(matching.next().is_none(), "unexpected duplicate {name}");
-        &field["bytes"]
+        value
     };
-    assert_eq!(
-        header("authorization"),
-        &serde_json::json!(b"***".as_slice())
+    let authorization = header("authorization")
+        .as_str()
+        .expect("redacted authorization header");
+    assert!(
+        authorization.starts_with("<REDACTED:authorization:len="),
+        "unexpected authorization redaction: {authorization}"
     );
-    assert_eq!(header("x-license"), &serde_json::json!(LICENSE.as_bytes()));
-    assert_eq!(
-        header("x-plugin-state"),
-        &serde_json::json!(PRIVATE_STATE.as_bytes())
-    );
+    assert!(!authorization.contains(LICENSE));
+    assert!(!authorization.contains(PRIVATE_STATE));
+    assert_eq!(header("x-license"), &serde_json::json!(LICENSE));
+    assert_eq!(header("x-plugin-state"), &serde_json::json!(PRIVATE_STATE));
     let request_body = wire_payload_bytes(request)?;
     assert!(
         request_body

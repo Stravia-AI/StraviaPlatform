@@ -349,17 +349,19 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
     0067 为 media_derivatives 增加 profile_key 列并将主键扩展为 (principal, source_artifact_id, profile_key)；
     0068 刷新统计源视图、回填 api_key 统计检查点并新增独立模型分布窄桶表、视图与触发器；
     0069 为模型分布窄桶表与检查点表增加 Token 汇总列并刷新源视图、函数与触发器；
-    0070 新增 provider_account_holds 表。
+    0070 新增 provider_account_holds 表；
+    0071 新增 turn_nodes 前缀投影局部索引。
     """
     if server.dsn is not None:
         import psycopg
 
         with psycopg.connect(server.dsn) as connection:
             versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, 71)], versions
+            assert versions == [(v,) for v in range(51, 72)], versions
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
+            connection.execute("DROP INDEX turn_nodes_prefix_projection_idx")
             connection.execute("DROP TABLE provider_account_holds")
             connection.execute("DROP TRIGGER stats_model_breakdown_turn_insert ON model_turn_observations")
             connection.execute("DROP TRIGGER stats_model_breakdown_turn_update ON model_turn_observations")
@@ -440,7 +442,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 "ALTER TABLE vendor_plugins ADD CONSTRAINT vendor_plugins_source_check"
                 " CHECK (source IN ('builtin', 'local'))"
             )
-            connection.execute("DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 70")
+            connection.execute("DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 71")
             [(latest,)] = connection.execute("SELECT MAX(version) FROM _sqlx_migrations").fetchall()
     else:
         # 0012 定义的 Target 表正是 0054 之前的形态；复用其建表、复制和约束。
@@ -448,13 +450,14 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
         target_schema = migration[migration.index("CREATE TABLE model_backends_new"):migration.index("-- RPM")]
         with closing(sqlite3.connect(server.data_dir / "db" / "gateway.db")) as connection, connection:
             versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, 71)], versions
+            assert versions == [(v,) for v in range(51, 72)], versions
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
             connection.executescript(target_schema)
             connection.executescript(
-                "DROP TABLE provider_account_holds;"
+                "DROP INDEX turn_nodes_prefix_projection_idx;"
+                " DROP TABLE provider_account_holds;"
                 " DROP TRIGGER stats_model_breakdown_turn_insert;"
                 " DROP TRIGGER stats_model_breakdown_turn_update;"
                 " DROP TRIGGER stats_model_breakdown_turn_reclaim;"
@@ -558,7 +561,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 " INSERT INTO vendor_plugins_old SELECT vendor_id, version, source, descriptor, digest,"
                 " revision, data_epoch, installed_at FROM vendor_plugins;"
                 " DROP TABLE vendor_plugins; ALTER TABLE vendor_plugins_old RENAME TO vendor_plugins;"
-                " DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 70;"
+                " DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 71;"
             )
             [(latest,)] = connection.execute("SELECT MAX(version) FROM _sqlx_migrations").fetchall()
     assert latest == 50, latest

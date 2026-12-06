@@ -1532,6 +1532,26 @@ impl RecorderWorker {
                     created_at,
                     state,
                 } => {
+                    let storage_ok = if self.rolling_dir.is_dir() {
+                        true
+                    } else {
+                        // 目录被外部移除或阻塞时丢弃旧 FD，避免继续写入孤立 inode 并静默丢失快照。
+                        self.active_bucket = None;
+                        match fs::create_dir_all(&self.rolling_dir) {
+                            Ok(()) => true,
+                            Err(error) => {
+                                tracing::debug!(%error, "flight recorder rolling dir unavailable");
+                                false
+                            }
+                        }
+                    };
+                    let (status, reasons) = if storage_ok {
+                        ("running".to_owned(), Vec::new())
+                    } else {
+                        state.stopped.store(true, Ordering::Release);
+                        state.reasons.insert(REASON_STORAGE_ERROR.to_owned());
+                        ("partial".to_owned(), vec![REASON_STORAGE_ERROR.to_owned()])
+                    };
                     self.active_states.insert(trace_id.clone(), state);
                     self.trace_principals
                         .insert(trace_id.clone(), principal.clone());
@@ -1544,8 +1564,8 @@ impl RecorderWorker {
                         buckets: BTreeSet::new(),
                         bytes_written: 0,
                         event_count: 0,
-                        status: "running".to_owned(),
-                        reasons: Vec::new(),
+                        status,
+                        reasons,
                         content_refs: Vec::new(),
                     };
                     self.index.write().insert_rolling(meta);

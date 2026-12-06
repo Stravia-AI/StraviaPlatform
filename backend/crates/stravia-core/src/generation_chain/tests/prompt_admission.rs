@@ -1115,7 +1115,8 @@ async fn soft_lineage_recovers_conversation_and_atomic_checkpoint_without_forgin
 }
 
 #[tokio::test]
-async fn soft_lineage_recovers_conversation_without_atomic_state_across_restart_and_keeps_session_affinity_stable() {
+async fn soft_lineage_recovers_conversation_without_atomic_state_across_restart_and_keeps_session_affinity_stable()
+ {
     // 1. Non-atomic chain: compaction still preserves client_conversation_id & increments window.
     let pool = crate::test_support::migrated_sqlite_pool().await.unwrap();
     let storage = crate::storage::SqliteStorage::from_pool(pool.clone());
