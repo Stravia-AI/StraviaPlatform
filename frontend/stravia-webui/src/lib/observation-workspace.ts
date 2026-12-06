@@ -39,7 +39,7 @@ export interface ObservationWorkspacePersistedState {
   modelFilter: string
   apiKeyFilter: string
   statusFilter: string
-  minTokenStop: number
+  minRunStop: number
   clientErrorTypeFilter: ClientErrorType | 'all'
   upstreamErrorOutcomeFilter: UpstreamErrorOutcome | 'all'
   durationMs: number
@@ -54,10 +54,8 @@ export const OBSERVATION_BATCH_SIZE = 12
 export const OBSERVATION_MAX_WINDOW_MS = 86_400_000
 export const OBSERVATION_DEFAULT_WINDOW_MS = 10 * 60_000
 export const OBSERVATION_PRESET_MINUTES = [5, 10, 30, 60, 240, 720, 1440]
-export const OBSERVATION_MIN_TOKEN_STOPS = [
-  0, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000, 100_000, 200_000, 500_000, 1_000_000,
-]
-export const OBSERVATION_DEFAULT_MIN_TOKEN_STOP = 4
+export const OBSERVATION_MIN_RUN_STOPS = [1, 2, 3, 4, 5, 10, 20, 50, 100]
+export const OBSERVATION_DEFAULT_MIN_RUN_STOP = 1
 const ERROR_BATCH_SIZE = 30
 export const OBSERVATION_REFRESH_WINDOW_MS = 100
 
@@ -132,8 +130,8 @@ export interface ObservationWorkspaceSnapshot {
   modelFilter: string
   apiKeyFilter: string
   statusFilter: string
-  minTokenStop: number
-  minTokensFilter: number
+  minRunStop: number
+  minRunsFilter: number
   activeFilterCount: number
   canvasRoots: ForestRoot[]
   latestInteraction?: InteractionSummary
@@ -296,7 +294,7 @@ export class ObservationWorkspaceController {
   #statusFilter = 'all'
   #clientErrorTypeFilter: ClientErrorType | 'all' = 'all'
   #upstreamErrorOutcomeFilter: UpstreamErrorOutcome | 'all' = 'all'
-  #minTokenStop = OBSERVATION_DEFAULT_MIN_TOKEN_STOP
+  #minRunStop = OBSERVATION_DEFAULT_MIN_RUN_STOP
 
   #roots: ForestRoot[] = []
   // 画布派生只在 roots / reveal 集合换引用时重建；时钟、连接状态与选中正文不触发全图重算。
@@ -384,7 +382,7 @@ export class ObservationWorkspaceController {
       modelFilter: this.#modelFilter,
       apiKeyFilter: this.#apiKeyFilter,
       statusFilter: this.#statusFilter,
-      minTokenStop: this.#minTokenStop,
+      minRunStop: this.#minRunStop,
       clientErrorTypeFilter: this.#clientErrorTypeFilter,
       upstreamErrorOutcomeFilter: this.#upstreamErrorOutcomeFilter,
       durationMs: this.#durationMs,
@@ -406,12 +404,12 @@ export class ObservationWorkspaceController {
     if (typeof state.apiKeyFilter === 'string') this.#apiKeyFilter = state.apiKeyFilter
     if (typeof state.statusFilter === 'string') this.#statusFilter = state.statusFilter
     if (
-      typeof state.minTokenStop === 'number' &&
-      Number.isInteger(state.minTokenStop) &&
-      state.minTokenStop >= 0 &&
-      state.minTokenStop < OBSERVATION_MIN_TOKEN_STOPS.length
+      typeof state.minRunStop === 'number' &&
+      Number.isInteger(state.minRunStop) &&
+      state.minRunStop >= 0 &&
+      state.minRunStop < OBSERVATION_MIN_RUN_STOPS.length
     ) {
-      this.#minTokenStop = state.minTokenStop
+      this.#minRunStop = state.minRunStop
     }
     if (typeof state.clientErrorTypeFilter === 'string') {
       this.#clientErrorTypeFilter = state.clientErrorTypeFilter
@@ -601,8 +599,8 @@ export class ObservationWorkspaceController {
     this.#statusFilter = 'all'
     this.#clientErrorTypeFilter = 'all'
     this.#upstreamErrorOutcomeFilter = 'all'
-    // 滑到 0 才显示被默认 10k 阈值隐藏的小链路。
-    this.#minTokenStop = 0
+    // 滑到 0（全部）才显示被默认 2 轮次阈值隐藏的单轮链路。
+    this.#minRunStop = 0
     this.#publish()
   }
 
@@ -631,8 +629,8 @@ export class ObservationWorkspaceController {
     this.#publish()
   }
 
-  setMinTokenStop(value: number): void {
-    this.#minTokenStop = value
+  setMinRunStop(value: number): void {
+    this.#minRunStop = value
     this.#publish()
   }
 
@@ -1031,12 +1029,12 @@ export class ObservationWorkspaceController {
     return !this.#customRange && this.#windowIndex === 0
   }
 
-  #minTokens(): number {
-    return OBSERVATION_MIN_TOKEN_STOPS[this.#minTokenStop] ?? 0
+  #minRuns(): number {
+    return OBSERVATION_MIN_RUN_STOPS[this.#minRunStop] ?? 1
   }
 
   #query(): ForestQuery {
-    const minTokens = this.#minTokens()
+    const minRuns = this.#minRuns()
     return {
       live_window: this.#liveWindow,
       start_at: this.#windowStart,
@@ -1047,7 +1045,7 @@ export class ObservationWorkspaceController {
       model: this.#modelFilter === 'all' ? undefined : this.#modelFilter,
       api_key: this.#apiKeyFilter === 'all' ? undefined : this.#apiKeyFilter,
       status: this.#statusFilter === 'all' ? undefined : this.#statusFilter,
-      min_tokens: this.#activeTab === 'interactions' && minTokens > 0 ? minTokens : undefined,
+      min_runs: this.#activeTab === 'interactions' && minRuns > 1 ? minRuns : undefined,
     }
   }
 
@@ -1727,7 +1725,7 @@ export class ObservationWorkspaceController {
   }
 
   #snapshot(): ObservationWorkspaceSnapshot {
-    const minTokensFilter = this.#minTokens()
+    const minRunsFilter = this.#minRuns()
     return {
       windowStart: this.#windowStart,
       windowEnd: this.#windowEnd,
@@ -1740,8 +1738,8 @@ export class ObservationWorkspaceController {
       modelFilter: this.#modelFilter,
       apiKeyFilter: this.#apiKeyFilter,
       statusFilter: this.#statusFilter,
-      minTokenStop: this.#minTokenStop,
-      minTokensFilter,
+      minRunStop: this.#minRunStop,
+      minRunsFilter,
       activeFilterCount:
         [
           this.#providerFilter,
@@ -1751,7 +1749,7 @@ export class ObservationWorkspaceController {
           ...(this.#activeTab === 'interactions' ? [this.#statusFilter] : []),
           ...(this.#activeTab === 'client-errors' ? [this.#clientErrorTypeFilter] : []),
           ...(this.#activeTab === 'upstream-errors' ? [this.#upstreamErrorOutcomeFilter] : []),
-        ].filter((value) => value !== 'all').length + Number(this.#activeTab === 'interactions' && minTokensFilter > 0),
+        ].filter((value) => value !== 'all').length + Number(this.#activeTab === 'interactions' && minRunsFilter > 1),
       canvasRoots: this.#canvasView().canvasRoots,
       latestInteraction: this.#latestInteraction(),
       selectedPath: this.#selectedPath(),

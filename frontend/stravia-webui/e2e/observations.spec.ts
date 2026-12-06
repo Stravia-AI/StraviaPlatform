@@ -1617,21 +1617,22 @@ test.describe('Interaction Observation canvas', () => {
     expect(await viewportTransform()).toBe(initialTransform)
   })
 
-  test('hides chains below the default token total and can show all', async ({ page }) => {
+  test('hides chains below the default round count and can show all', async ({ page }) => {
     await page.emulateMedia({ colorScheme: 'dark' })
     const fixture = await installObservationFixture(page)
     await page.goto('/logs')
-    await expect.poll(() => fixture.forestRequests.at(-1)?.searchParams.get('min_tokens')).toBe('10000')
+    await expect.poll(() => fixture.forestRequests.at(-1)?.searchParams.get('min_runs')).toBe('2')
     await page.getByRole('button', { name: 'Filters' }).click()
-    const slider = page.getByRole('slider', { name: 'Minimum tokens per chain' })
+    const slider = page.getByRole('slider', { name: 'Minimum rounds' })
     await expect(slider).toBeVisible()
     const track = page.locator('[data-slot="slider-track"]')
     await expect(track).toBeVisible()
     await expect(page.locator('[data-slot="slider-range"]')).toBeVisible()
-    await expect(slider).toHaveAttribute('aria-valuenow', '4')
+    await expect(slider).toHaveAttribute('aria-valuenow', '1')
+    await expect(page.getByText('2', { exact: true })).toBeVisible()
     await slider.press('ArrowRight')
-    await expect(slider).toHaveAttribute('aria-valuenow', '5')
-    await expect(page.getByText('20K', { exact: true })).toBeVisible()
+    await expect(slider).toHaveAttribute('aria-valuenow', '2')
+    await expect(page.getByText('3', { exact: true })).toBeVisible()
     await page.emulateMedia({ colorScheme: 'light' })
     await expect(track).toBeVisible()
     await track.click({ position: { x: 1, y: 2 } })
@@ -1639,7 +1640,7 @@ test.describe('Interaction Observation canvas', () => {
     await page.getByRole('button', { name: 'Clear filters' }).click()
     await expect(slider).toHaveAttribute('aria-valuenow', '0')
     await page.getByRole('button', { name: 'Apply filters' }).click()
-    await expect.poll(() => fixture.forestRequests.at(-1)?.searchParams.has('min_tokens')).toBe(false)
+    await expect.poll(() => fixture.forestRequests.at(-1)?.searchParams.has('min_runs')).toBe(false)
   })
 
   test('keeps a historical root updated through summaries and exposes its migration when inspected', async ({

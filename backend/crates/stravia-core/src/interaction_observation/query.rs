@@ -50,30 +50,18 @@ const ROOT_ID_BATCH: usize = 900;
 const DAY_MS: i64 = 86_400_000;
 const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 200;
-// 已确认部分合计逐 attempt 净输入与输出；未知操作数不贡献净输入。
-// 不另计 reasoning；估算只补充仍在运行且尚无 usage 报告的 Model Turn，
-// 每轮一次，不能因 Target 重试重复累计或冒充确认用量。
-// 只聚合 `scope_roots` 中的候选根，避免 count/page/matched 各自扫描全部历史。
-const ROOT_TOKEN_TOTAL_SQL: &str = concat!(
-    "SELECT tokens.root_id,CAST(SUM(tokens.token_count) AS BIGINT) AS token_total FROM (",
-    "SELECT m.root_id,",
-    "COALESCE(CASE WHEN a.input_tokens IS NOT NULL AND (a.cache_read_tokens IS NOT NULL OR COALESCE(a.route_purpose,(SELECT mt.route_purpose FROM model_turn_observations mt WHERE mt.id=a.model_turn_id LIMIT 1),(SELECT mdl.purpose FROM models mdl WHERE mdl.id=(SELECT mt2.route_id FROM model_turn_observations mt2 WHERE mt2.id=a.model_turn_id LIMIT 1) LIMIT 1),'inference')<>'inference') ",
-    "THEN CASE WHEN a.input_tokens>COALESCE(a.cache_read_tokens,0) THEN a.input_tokens-COALESCE(a.cache_read_tokens,0) ELSE 0 END END,0)",
-    "+COALESCE(a.output_tokens,0) AS token_count ",
-    "FROM interaction_observations m JOIN target_attempt_observations a ON a.interaction_id=m.id ",
+// 统计候选根 DAG 内的全部 Inference Run 数量（含子孙交互），
+// 仅聚合 `scope_roots` 中的候选根，避免 count/page/matched 各自扫描全部历史。
+const ROOT_RUN_COUNT_SQL: &str = concat!(
+    "SELECT m.root_id,CAST(COUNT(r.id) AS BIGINT) AS run_count ",
+    "FROM interaction_observations m ",
+    "JOIN inference_run_observations r ON r.interaction_id=m.id ",
     "WHERE m.root_id IN (SELECT root_id FROM scope_roots) ",
-    "UNION ALL ",
-    "SELECT m.root_id,t.estimated_input_tokens AS token_count ",
-    "FROM interaction_observations m JOIN model_turn_observations t ON t.interaction_id=m.id ",
-    "WHERE t.status='running' AND t.estimated_input_tokens IS NOT NULL ",
-    "AND NOT EXISTS (SELECT 1 FROM target_attempt_observations a ",
-    "WHERE a.model_turn_id=t.id AND a.usage_recorded=TRUE) ",
-    "AND m.root_id IN (SELECT root_id FROM scope_roots)",
-    ") tokens GROUP BY tokens.root_id"
+    "GROUP BY m.root_id"
 );
-// SQLite 的复合 SELECT 默认上限 500；显式 root changes/detail 的 Token
-// 判定按 400 分批，避免 UNION ALL 候选根触顶，同时远低于绑定变量上限。
-const TOKEN_ROOT_CHUNK: usize = 400;
+// SQLite 的复合 SELECT 默认上限 500；显式 root changes/detail 与批量主体查询
+// 按 400 分批，避免 UNION ALL 候选根触顶，同时远低于绑定变量上限。
+const ROOT_QUERY_CHUNK: usize = 400;
 // 直接从当前窗口的 attempts 派生累计与覆盖信息，旧版持久化的 NULL 汇总无需回填。
 const INTERACTION_SELECT: &str = "SELECT i.id,i.root_id,i.parent_interaction_id,i.generation_root_id,i.first_route_id,i.first_model_display_name,i.status,i.started_at,i.last_active_at,
 CAST(SUM(CASE WHEN a.input_tokens IS NOT NULL AND (a.cache_read_tokens IS NOT NULL OR COALESCE(a.route_purpose,(SELECT mdl.purpose FROM models mdl WHERE mdl.id=r.route_id LIMIT 1),'inference')<>'inference') THEN CASE WHEN a.input_tokens>COALESCE(a.cache_read_tokens,0) THEN a.input_tokens-COALESCE(a.cache_read_tokens,0) ELSE 0 END END) AS BIGINT) input_tokens,
@@ -245,7 +233,7 @@ struct RootChangesRead {
 }
 
 macro_rules! root_changes_reader {
-    ($name:ident, $pool:ty, $roots:ident, $members:ident, $matching:ident, $tokens:ident, $flags:ident, $context:ident, $isolation:expr) => {
+    ($name:ident, $pool:ty, $roots:ident, $members:ident, $matching:ident, $run_counts:ident, $flags:ident, $context:ident, $isolation:expr) => {
         async fn $name(
             pool: &$pool,
             query: &RootChangesQuery,
@@ -304,14 +292,14 @@ macro_rules! root_changes_reader {
                 events: Vec::new(),
                 root_rows,
             };
-            // forest 的分页根已通过 Token 阈值；显式 root changes/detail 仍需
+            // forest 的分页根已通过轮次阈值；显式 root changes/detail 仍需
             // 用同一份局部聚合判定 matched，但成员本身必须全部返回。
             for chunk in root_ids.chunks(ROOT_ID_BATCH) {
                 read.rows.extend($members(&mut *tx, chunk).await?);
             }
-            if let Some(min_tokens) = filters.min_tokens.filter(|value| !forest && *value > 0) {
-                let totals = $tokens(&mut *tx, &root_ids).await?;
-                root_ids.retain(|root_id| totals.get(root_id).copied().unwrap_or(0) >= min_tokens);
+            if let Some(min_runs) = filters.min_runs.filter(|value| !forest && *value > 1) {
+                let counts = $run_counts(&mut *tx, &root_ids).await?;
+                root_ids.retain(|root_id| counts.get(root_id).copied().unwrap_or(0) >= min_runs);
             }
             for chunk in root_ids.chunks(ROOT_ID_BATCH) {
                 read.matched
@@ -399,7 +387,7 @@ root_changes_reader!(
     forest_roots_sqlite,
     interactions_for_roots_sqlite,
     matching_in_roots_sqlite,
-    root_token_totals_sqlite,
+    root_run_counts_sqlite,
     debug_flags_sqlite,
     context_events_sqlite,
     None::<&str>
@@ -410,7 +398,7 @@ root_changes_reader!(
     forest_roots_postgres,
     interactions_for_roots_postgres,
     matching_in_roots_postgres,
-    root_token_totals_postgres,
+    root_run_counts_postgres,
     debug_flags_postgres,
     context_events_postgres,
     Some("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -1787,7 +1775,7 @@ impl ObservationStore {
         ids: &[String],
     ) -> anyhow::Result<std::collections::HashMap<String, String>> {
         let mut principals = std::collections::HashMap::with_capacity(ids.len());
-        for chunk in ids.chunks(TOKEN_ROOT_CHUNK) {
+        for chunk in ids.chunks(ROOT_QUERY_CHUNK) {
             let rows: Vec<(String, String)> = match self {
                 Self::Sqlite(pool, _) => {
                     let mut query = QueryBuilder::<sqlx::Sqlite>::new(
@@ -2224,10 +2212,10 @@ async fn forest_roots_sqlite(
     bounded_end: bool,
     limit: i64,
 ) -> anyhow::Result<(i64, Vec<(String, i64)>)> {
-    let Some(min_tokens) = q.min_tokens.filter(|value| *value > 0) else {
+    let Some(min_runs) = q.min_runs.filter(|value| *value > 1) else {
         return forest_roots_unfiltered_sqlite(connection, q, start, end, bounded_end, limit).await;
     };
-    // 先按完整根窗口和根级筛选选候选，再只对候选根聚合整根历史用量。
+    // 先按完整根窗口和根级筛选选候选，再只对候选根统计整根轮次数。
     let mut b = QueryBuilder::<sqlx::Sqlite>::new(
         "WITH scope_roots AS (SELECT i.root_id,MAX(i.last_active_at) latest FROM interaction_observations i WHERE 1=1",
     );
@@ -2237,10 +2225,10 @@ async fn forest_roots_sqlite(
     if bounded_end {
         b.push(" AND MAX(i.last_active_at)<").push_bind(end);
     }
-    b.push("), token_totals AS (")
-        .push(ROOT_TOKEN_TOTAL_SQL)
-        .push("), eligible_roots AS (SELECT c.root_id,c.latest FROM scope_roots c LEFT JOIN token_totals t ON t.root_id=c.root_id WHERE COALESCE(t.token_total,0)>=")
-        .push_bind(min_tokens)
+    b.push("), run_counts AS (")
+        .push(ROOT_RUN_COUNT_SQL)
+        .push("), eligible_roots AS (SELECT c.root_id,c.latest FROM scope_roots c LEFT JOIN run_counts rc ON rc.root_id=c.root_id WHERE COALESCE(rc.run_count,0)>=")
+        .push_bind(min_runs)
         .push(") SELECT p.root_id,p.latest,c.total FROM (SELECT COUNT(*) AS total FROM eligible_roots) c LEFT JOIN (SELECT root_id,latest FROM eligible_roots WHERE TRUE");
     if let Some(cursor) = &q.cursor {
         b.push(" AND root_id>").push_bind(cursor);
@@ -2308,7 +2296,7 @@ async fn forest_roots_postgres(
     bounded_end: bool,
     limit: i64,
 ) -> anyhow::Result<(i64, Vec<(String, i64)>)> {
-    let Some(min_tokens) = q.min_tokens.filter(|value| *value > 0) else {
+    let Some(min_runs) = q.min_runs.filter(|value| *value > 1) else {
         return forest_roots_unfiltered_postgres(connection, q, start, end, bounded_end, limit)
             .await;
     };
@@ -2321,10 +2309,10 @@ async fn forest_roots_postgres(
     if bounded_end {
         b.push(" AND MAX(i.last_active_at)<").push_bind(end);
     }
-    b.push("), token_totals AS (")
-        .push(ROOT_TOKEN_TOTAL_SQL)
-        .push("), eligible_roots AS (SELECT c.root_id,c.latest FROM scope_roots c LEFT JOIN token_totals t ON t.root_id=c.root_id WHERE COALESCE(t.token_total,0)>=")
-        .push_bind(min_tokens)
+    b.push("), run_counts AS (")
+        .push(ROOT_RUN_COUNT_SQL)
+        .push("), eligible_roots AS (SELECT c.root_id,c.latest FROM scope_roots c LEFT JOIN run_counts rc ON rc.root_id=c.root_id WHERE COALESCE(rc.run_count,0)>=")
+        .push_bind(min_runs)
         .push(") SELECT p.root_id,p.latest,c.total FROM (SELECT COUNT(*) AS total FROM eligible_roots) c LEFT JOIN (SELECT root_id,latest FROM eligible_roots WHERE TRUE");
     if let Some(cursor) = &q.cursor {
         b.push(" AND root_id>").push_bind(cursor);
@@ -2385,12 +2373,12 @@ async fn forest_roots_unfiltered_postgres(
     ))
 }
 
-async fn root_token_totals_sqlite(
+async fn root_run_counts_sqlite(
     connection: &mut sqlx::SqliteConnection<'_>,
     ids: &[String],
 ) -> anyhow::Result<std::collections::HashMap<String, i64>> {
-    let mut totals = std::collections::HashMap::new();
-    for chunk in ids.chunks(TOKEN_ROOT_CHUNK) {
+    let mut counts = std::collections::HashMap::new();
+    for chunk in ids.chunks(ROOT_QUERY_CHUNK) {
         let mut b = QueryBuilder::<sqlx::Sqlite>::new(
             "WITH scope_roots(root_id) AS (SELECT DISTINCT root_id FROM (",
         );
@@ -2401,18 +2389,18 @@ async fn root_token_totals_sqlite(
                 .push_bind_unseparated(id)
                 .push_unseparated(" AS TEXT) AS root_id");
         }
-        b.push(") requested) ").push(ROOT_TOKEN_TOTAL_SQL);
+        b.push(") requested) ").push(ROOT_RUN_COUNT_SQL);
         let rows: Vec<(String, i64)> = b.build_query_as().fetch_all(&mut *connection).await?;
-        totals.extend(rows);
+        counts.extend(rows);
     }
-    Ok(totals)
+    Ok(counts)
 }
-async fn root_token_totals_postgres(
+async fn root_run_counts_postgres(
     connection: &mut sqlx::PgConnection<'_>,
     ids: &[String],
 ) -> anyhow::Result<std::collections::HashMap<String, i64>> {
-    let mut totals = std::collections::HashMap::new();
-    for chunk in ids.chunks(TOKEN_ROOT_CHUNK) {
+    let mut counts = std::collections::HashMap::new();
+    for chunk in ids.chunks(ROOT_QUERY_CHUNK) {
         let mut b = QueryBuilder::<sqlx::Postgres>::new(
             "WITH scope_roots(root_id) AS (SELECT DISTINCT root_id FROM (",
         );
@@ -2423,11 +2411,11 @@ async fn root_token_totals_postgres(
                 .push_bind_unseparated(id)
                 .push_unseparated(" AS TEXT) AS root_id");
         }
-        b.push(") requested) ").push(ROOT_TOKEN_TOTAL_SQL);
+        b.push(") requested) ").push(ROOT_RUN_COUNT_SQL);
         let rows: Vec<(String, i64)> = b.build_query_as().fetch_all(&mut *connection).await?;
-        totals.extend(rows);
+        counts.extend(rows);
     }
-    Ok(totals)
+    Ok(counts)
 }
 
 async fn interactions_for_roots_sqlite(
@@ -3766,103 +3754,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forest_estimate_includes_instructions_and_tool_definitions() -> anyhow::Result<()> {
-        use stravia_runtime_contract::protocol::ir::{
-            AiItem, AiRequest, MessageContent, Role, ToolSpec,
-        };
-
-        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
-        let store = ObservationStore::Sqlite(
-            pool,
-            crate::flight_recorder::FlightRecorderEngine::degraded(),
-        );
-        let request = AiRequest::new(
-            "swe-2",
-            vec![AiItem {
-                role: Role::User,
-                content: MessageContent::Text("hello".to_owned().into()),
-                tool_calls: None,
-                tool_call_id: None,
-                meta: None,
-            }],
-        );
-        let mut instructions = request.clone();
-        instructions.instructions = Some("system guidance ".repeat(6_000));
-        let mut tools = request.clone();
-        tools.tools = Some(vec![ToolSpec {
-            name: "lookup".into(),
-            description: Some("tool guidance ".repeat(3_000)),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "parameter guidance ".repeat(3_000)
-                    }
-                }
-            }),
-            strict: None,
-            defer_loading: None,
-        }]);
-        for (id, request) in [
-            ("short", request),
-            ("instructions", instructions),
-            ("tools", tools),
-        ] {
-            admit_chain_node(&store, id, id, None, 1).await?;
-            store
-                .persist_run_event(
-                    id,
-                    id,
-                    &RunEvent::ModelTurnStarted {
-                        retention_detached: false,
-                        model_turn_id: id.into(),
-                        route_id: "route".into(),
-                        route_purpose: None,
-                        model_display_name: None,
-                        estimated_input_tokens: Some(
-                            crate::router::selection::estimate_uncached_input_tokens(&request)
-                                .try_into()?,
-                        ),
-                    },
-                    2,
-                )
-                .await?;
-        }
-        let query = ForestQuery {
-            start_at: Some(0),
-            end_at: Some(DAY_MS),
-            ..Default::default()
-        };
-        assert_eq!(store.query_forest(query.clone()).await?.root_total, 3);
-        let filtered = store
-            .query_forest(ForestQuery {
-                min_tokens: Some(20_000),
-                ..query
-            })
-            .await?;
-        let ids: Vec<_> = filtered.roots.iter().map(|root| root.id.as_str()).collect();
-        assert_eq!(ids, ["instructions", "tools"]);
-        assert_eq!(filtered.root_total, 2);
-        assert!(filtered.roots.iter().all(|root| {
-            root.interactions
-                .iter()
-                .all(|interaction| interaction.matched && interaction.usage.input_tokens.is_none())
-        }));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn forest_pending_input_estimate_sqlite() -> anyhow::Result<()> {
-        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
-        pending_input_estimate_scenario(&ObservationStore::Sqlite(
-            pool,
-            crate::flight_recorder::FlightRecorderEngine::degraded(),
-        ))
-        .await
-    }
-
-    #[tokio::test]
     async fn management_net_input_requires_known_cache_sqlite() -> anyhow::Result<()> {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         management_known_input_scenario(&ObservationStore::Sqlite(
@@ -3951,13 +3842,12 @@ mod tests {
                 ForestQuery {
                     start_at: Some(0),
                     end_at: Some(DAY_MS),
-                    min_tokens: Some(13000),
                     ..Default::default()
                 },
             )
             .await?
             .unwrap();
-        assert!(!snapshot.interaction.matched);
+        assert!(snapshot.interaction.matched);
         assert_eq!(snapshot.interaction.usage.input_tokens, None);
         let coverage = snapshot.interaction.usage.coverage.unwrap();
         assert_eq!(coverage.missing_input_tokens, 1);
@@ -3979,57 +3869,34 @@ mod tests {
         assert_eq!(runs[0].delivery_completed_at, Some(13916));
         assert_eq!(runs[0].finished_at, Some(14000));
 
-        for (id, cache_read, boundary) in
-            [("cached-threshold", 9000, 50), ("net-threshold", 40, 110)]
-        {
+        for (id, cache_read, expected_input) in [("cached-net", 9000, 0), ("partial-net", 40, 60)] {
             admit_chain_node(store, id, id, None, 4).await?;
             confirm_displayed_tokens(store, id, 100, 50, cache_read, 9000, 5).await?;
-            for (threshold, matched) in [(boundary, true), (boundary + 1, false)] {
-                let filters = ForestQuery {
-                    start_at: Some(0),
-                    end_at: Some(DAY_MS),
-                    min_tokens: Some(threshold),
-                    ..Default::default()
-                };
-                let snapshot = store
-                    .get_interaction_summary(id, filters.clone())
-                    .await?
-                    .unwrap();
-                assert_eq!(snapshot.interaction.matched, matched);
-                assert_eq!(snapshot.interaction.usage.input_tokens, Some(boundary - 50));
-                let forest = store.query_forest(filters.clone()).await?;
-                assert_eq!(forest.roots.iter().any(|root| root.id == id), matched);
-                let changes = store
-                    .query_root_changes(RootChangesQuery {
-                        filters,
-                        roots: vec![RootChangesBaseline {
-                            root_id: id.into(),
-                            after_sequence: 0,
-                            known_interactions: Vec::new(),
-                        }],
-                    })
-                    .await?;
-                assert!(!changes.reset_required);
-                assert_eq!(changes.root_total, forest.root_total);
-                if matched {
-                    assert!(changes.changes[0].interactions[0].matched);
-                } else {
-                    assert_eq!(changes.changes[0].removal_reason.as_deref(), Some("filter"));
-                }
-            }
+            let snapshot = store
+                .get_interaction_summary(
+                    id,
+                    ForestQuery {
+                        start_at: Some(0),
+                        end_at: Some(DAY_MS),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .unwrap();
+            assert_eq!(snapshot.interaction.usage.input_tokens, Some(expected_input));
         }
         Ok(())
     }
 
     #[tokio::test]
-    async fn forest_pending_input_estimate_postgres_when_configured() -> anyhow::Result<()> {
+    async fn forest_run_filter_postgres_when_configured() -> anyhow::Result<()> {
         let Ok(url) = std::env::var("DB_URL") else {
             eprintln!("跳过 PostgreSQL 动态验证：未显式设置 DB_URL");
             return Ok(());
         };
         let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
             &url,
-            "stravia_obs_estimate_test",
+            "stravia_obs_run_filter_test",
             8,
         )
         .await?;
@@ -4043,176 +3910,16 @@ mod tests {
                 )?,
             );
             cleared_snapshot_scenario(&store).await?;
-            pending_input_estimate_scenario(&store).await?;
             root_changes_scenario(&store).await?;
             batched_debug_scenario(&store).await?;
             management_known_input_scenario(&store).await?;
-            outside_window_token_scenario(&store).await?;
+            outside_window_run_scenario(&store).await?;
             combined_filter_scenario(&store).await
         }
         .await;
         let cleanup = isolated.close().await;
         result?;
         cleanup?;
-        Ok(())
-    }
-
-    async fn pending_input_estimate_scenario(store: &ObservationStore) -> anyhow::Result<()> {
-        admit_chain_node(store, "chain", "chain", None, 1).await?;
-        confirm_displayed_tokens(store, "chain", 4_000, 0, 0, 0, 2).await?;
-        admit_chain_node(store, "child", "chain", Some("chain"), 3).await?;
-        admit_chain_node(store, "pending", "pending", None, 3).await?;
-        admit_chain_node(store, "legacy", "legacy", None, 3).await?;
-        for (id, estimate) in [
-            ("child", Some(6_000)),
-            ("pending", Some(12_000)),
-            ("legacy", None),
-        ] {
-            store
-                .persist_run_event(
-                    id,
-                    id,
-                    &RunEvent::ModelTurnStarted {
-                        retention_detached: false,
-                        model_turn_id: id.into(),
-                        route_id: "route".into(),
-                        route_purpose: None,
-                        model_display_name: None,
-                        estimated_input_tokens: estimate,
-                    },
-                    4,
-                )
-                .await?;
-        }
-        let query = ForestQuery {
-            start_at: Some(0),
-            end_at: Some(DAY_MS),
-            min_tokens: Some(10_000),
-            limit: Some(1),
-            ..Default::default()
-        };
-        let first = store.query_forest(query.clone()).await?;
-        assert_eq!(first.root_total, 2);
-        assert_eq!(first.roots[0].id, "chain");
-        let second = store
-            .query_forest(ForestQuery {
-                cursor: first.next_cursor,
-                ..query.clone()
-            })
-            .await?;
-        assert_eq!(second.roots[0].id, "pending");
-        assert!(second.next_cursor.is_none());
-        let pending = store
-            .get_interaction_summary("pending", query.clone())
-            .await?
-            .expect("pending interaction");
-        assert!(pending.root.interactions[0].matched);
-        assert_eq!(pending.root.interactions[0].usage.input_tokens, None);
-
-        // 一个 Model Turn 的重试不能把输入估算加两遍。
-        for attempt_id in ["pending-a", "pending-retry"] {
-            store
-                .persist_run_event(
-                    "pending",
-                    "pending",
-                    &RunEvent::TargetAttemptStarted {
-                        model_turn_id: "pending".into(),
-                        attempt_id: attempt_id.into(),
-                        target_id: "target".into(),
-                        backend_kind: crate::db::identity::BackendKind::Provider,
-                        provider_id: Some("provider".into()),
-                        provider_name: Some("provider".into()),
-                        worker_id: None,
-                        worker_name: None,
-                        engine_id: None,
-                        route_purpose: None,
-                        upstream_model: "model".into(),
-                        protocol: "responses".into(),
-                        upstream_url: "http://localhost".into(),
-                        cost_basis: None,
-                    },
-                    5,
-                )
-                .await?;
-        }
-        assert_eq!(store.query_forest(query.clone()).await?.root_total, 2);
-        assert_eq!(
-            store
-                .query_forest(ForestQuery {
-                    min_tokens: Some(20_000),
-                    ..query.clone()
-                })
-                .await?
-                .root_total,
-            0
-        );
-
-        // 明确报告零也必须替换估算；无需等待 Model Turn 或 Run 结束。
-        store
-            .persist_run_event(
-                "pending",
-                "pending",
-                &RunEvent::UsageConfirmed {
-                    model_turn_id: "pending".into(),
-                    attempt_id: "pending-a".into(),
-                    usage: ConfirmedUsage {
-                        input_tokens: Some(0),
-                        output_tokens: Some(0),
-                        cache_read_tokens: Some(0),
-                        cache_write_tokens: Some(0),
-                        ..Default::default()
-                    },
-                },
-                6,
-            )
-            .await?;
-        let page = store.query_forest(query.clone()).await?;
-        assert_eq!(page.root_total, 1);
-        assert_eq!(page.roots[0].id, "chain");
-        let pending = store
-            .get_interaction_summary("pending", query.clone())
-            .await?
-            .expect("pending interaction remains readable");
-        assert!(!pending.root.interactions[0].matched);
-        assert_eq!(pending.root.interactions[0].usage.input_tokens, Some(0));
-
-        // 终态未报告用量不能永久保留临时估算。
-        store
-            .persist_run_event(
-                "child",
-                "child",
-                &RunEvent::ModelTurnFinished {
-                    retention_detached: false,
-                    model_turn_id: "child".into(),
-                    status: "failed".into(),
-                },
-                7,
-            )
-            .await?;
-        assert_eq!(store.query_forest(query.clone()).await?.root_total, 0);
-
-        // 后续真实用量达到阈值时重新匹配，不依赖最初估算。
-        store
-            .persist_run_event(
-                "pending",
-                "pending",
-                &RunEvent::UsageConfirmed {
-                    model_turn_id: "pending".into(),
-                    attempt_id: "pending-retry".into(),
-                    usage: ConfirmedUsage {
-                        input_tokens: Some(10_000),
-                        output_tokens: Some(0),
-                        cache_read_tokens: Some(0),
-                        cache_write_tokens: Some(0),
-                        ..Default::default()
-                    },
-                },
-                8,
-            )
-            .await?;
-        let page = store.query_forest(query).await?;
-        assert_eq!(page.root_total, 1);
-        assert_eq!(page.roots[0].id, "pending");
         Ok(())
     }
 
@@ -4537,7 +4244,7 @@ mod tests {
         let page = store
             .query_root_changes(RootChangesQuery {
                 filters: ForestQuery {
-                    min_tokens: Some(5_000),
+                    min_runs: Some(2),
                     ..filters
                 },
                 roots: vec![nonmatching],
@@ -4567,7 +4274,7 @@ mod tests {
                 filters: ForestQuery {
                     start_at: Some(0),
                     end_at: Some(DAY_MS),
-                    min_tokens: Some(i64::MAX),
+                    min_runs: Some(i64::MAX),
                     ..Default::default()
                 },
                 roots: vec![RootChangesBaseline {
@@ -4732,20 +4439,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forest_hides_roots_below_chain_token_total() -> anyhow::Result<()> {
+    async fn forest_hides_roots_below_chain_run_count() -> anyhow::Result<()> {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
             crate::flight_recorder::FlightRecorderEngine::degraded(),
         );
-        admit_chain_node(&store, "small", "small", None, 1).await?;
-        confirm_displayed_tokens(&store, "small", 1_000, 1_000, 0, 0, 2).await?;
-        admit_chain_node(&store, "large", "large", None, 1).await?;
-        confirm_displayed_tokens(&store, "large", 9_000, 2_000, 0, 0, 2).await?;
+        // 仅 1 轮（R1）的单节点链路
+        admit_chain_node(&store, "single", "single", None, 1).await?;
+        // 单交互内续接出 R2（2 轮）
+        admit_chain_node(&store, "continued", "continued", None, 1).await?;
+        admit_chain_run(
+            &store,
+            "continued",
+            "continued-r2",
+            "continued",
+            Some("continued"),
+            2,
+            false,
+        )
+        .await?;
+        // 跨父子交互的 2 轮链路
         admit_chain_node(&store, "split", "split", None, 1).await?;
-        confirm_displayed_tokens(&store, "split", 3_000, 2_000, 0, 0, 2).await?;
         admit_chain_node(&store, "split-child", "split", Some("split"), 3).await?;
-        confirm_displayed_tokens(&store, "split-child", 4_000, 2_000, 0, 0, 4).await?;
 
         let window = ForestQuery {
             start_at: Some(0),
@@ -4757,13 +4473,13 @@ mod tests {
 
         let filtered = store
             .query_forest(ForestQuery {
-                min_tokens: Some(10_000),
+                min_runs: Some(2),
                 ..window.clone()
             })
             .await?;
         let mut ids: Vec<_> = filtered.roots.iter().map(|root| root.id.as_str()).collect();
         ids.sort_unstable();
-        assert_eq!(ids, ["large", "split"]);
+        assert_eq!(ids, ["continued", "split"]);
         assert_eq!(filtered.root_total, 2);
         let split = filtered
             .roots
@@ -4774,29 +4490,49 @@ mod tests {
 
         let stricter = store
             .query_forest(ForestQuery {
-                min_tokens: Some(12_000),
+                min_runs: Some(3),
                 ..window.clone()
             })
             .await?;
         assert!(stricter.roots.is_empty());
         assert_eq!(stricter.root_total, 0);
 
+        // 出现 R3 后达到 3 轮阈值
+        admit_chain_run(
+            &store,
+            "continued",
+            "continued-r3",
+            "continued",
+            Some("continued-r2"),
+            4,
+            false,
+        )
+        .await?;
+        let three_rounds = store
+            .query_forest(ForestQuery {
+                min_runs: Some(3),
+                ..window.clone()
+            })
+            .await?;
+        assert_eq!(three_rounds.root_total, 1);
+        assert_eq!(three_rounds.roots[0].id, "continued");
+
         let snapshot = store
             .get_interaction_summary(
-                "small",
+                "single",
                 ForestQuery {
-                    min_tokens: Some(10_000),
+                    min_runs: Some(2),
                     ..window
                 },
             )
             .await?
-            .expect("small root still readable");
+            .expect("single root still readable");
         assert!(snapshot.root.interactions.iter().all(|item| !item.matched));
         Ok(())
     }
 
     #[tokio::test]
-    async fn forest_chain_token_filter_paginates_and_counts_over_all_matching_roots()
+    async fn forest_chain_run_filter_paginates_and_counts_over_all_matching_roots()
     -> anyhow::Result<()> {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
@@ -4805,17 +4541,16 @@ mod tests {
         );
         for index in 0..3 {
             let id = format!("root-{index}");
+            let r2 = format!("root-{index}-r2");
             admit_chain_node(&store, &id, &id, None, 1).await?;
-            confirm_displayed_tokens(&store, &id, 20_000, 0, 0, 0, 2).await?;
+            admit_chain_run(&store, &id, &r2, &id, Some(&id), 2, false).await?;
         }
-        admit_chain_node(&store, "root-tiny", "root-tiny", None, 1).await?;
-        confirm_displayed_tokens(&store, "root-tiny", 10, 0, 0, 0, 2).await?;
-        admit_chain_node(&store, "root-empty", "root-empty", None, 1).await?;
+        admit_chain_node(&store, "root-single", "root-single", None, 1).await?;
 
         let base = ForestQuery {
             start_at: Some(0),
             end_at: Some(DAY_MS),
-            min_tokens: Some(10_000),
+            min_runs: Some(2),
             ..Default::default()
         };
         let first = store
@@ -4841,20 +4576,22 @@ mod tests {
         assert_eq!(second.root_total, 3);
         assert_eq!(second.next_cursor, None);
 
-        // min_tokens=0 不拼接聚合：没有任何 attempt 的 root-empty 必须仍在结果中。
-        let disabled = store
-            .query_forest(ForestQuery {
-                min_tokens: Some(0),
-                ..base
-            })
-            .await?;
-        assert_eq!(disabled.root_total, 5);
-        assert!(
-            disabled
-                .roots
-                .iter()
-                .any(|root| root.id == "root-empty" && root.interactions.len() == 1)
-        );
+        // min_runs=1 或 0 不拼接轮次聚合：单轮链路 root-single 必须仍在结果中。
+        for disabled_threshold in [0, 1] {
+            let disabled = store
+                .query_forest(ForestQuery {
+                    min_runs: Some(disabled_threshold),
+                    ..base.clone()
+                })
+                .await?;
+            assert_eq!(disabled.root_total, 4);
+            assert!(
+                disabled
+                    .roots
+                    .iter()
+                    .any(|root| root.id == "root-single" && root.interactions.len() == 1)
+            );
+        }
         Ok(())
     }
 
@@ -5023,32 +4760,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chain_token_filter_includes_root_history_outside_window() -> anyhow::Result<()> {
+    async fn chain_run_filter_includes_root_history_outside_window() -> anyhow::Result<()> {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
-        outside_window_token_scenario(&ObservationStore::Sqlite(
+        outside_window_run_scenario(&ObservationStore::Sqlite(
             pool,
             crate::flight_recorder::FlightRecorderEngine::degraded(),
         ))
         .await
     }
 
-    async fn outside_window_token_scenario(store: &ObservationStore) -> anyhow::Result<()> {
+    async fn outside_window_run_scenario(store: &ObservationStore) -> anyhow::Result<()> {
         admit_chain_node(store, "history-child", "history-root", None, 9_950).await?;
-        store
-            .persist_run_event(
-                "history-child",
-                "history-child",
-                &RunEvent::ModelTurnStarted {
-                    retention_detached: false,
-                    model_turn_id: "history-child-turn".into(),
-                    route_id: "route".into(),
-                    route_purpose: None,
-                    model_display_name: None,
-                    estimated_input_tokens: Some(9_000),
-                },
-                9_951,
-            )
-            .await?;
         admit_chain_node(
             store,
             "history-parent",
@@ -5057,12 +4779,11 @@ mod tests {
             10_050,
         )
         .await?;
-        confirm_displayed_tokens(store, "history-parent", 1_000, 0, 0, 0, 10_051).await?;
 
         let filters = ForestQuery {
             start_at: Some(10_000),
             end_at: Some(10_200),
-            min_tokens: Some(10_000),
+            min_runs: Some(2),
             ..Default::default()
         };
         let page = store.query_forest(filters.clone()).await?;
@@ -5072,7 +4793,7 @@ mod tests {
             .iter()
             .find(|root| root.id == "history-root")
             .expect("root active in window");
-        assert_eq!(root.last_active_at, 10_051);
+        assert_eq!(root.last_active_at, 10_050);
         assert_eq!(root.interactions.len(), 2);
         assert!(root.interactions.iter().all(|item| item.matched));
 
@@ -5080,7 +4801,7 @@ mod tests {
             .get_interaction_summary("history-parent", filters.clone())
             .await?
             .expect("history detail");
-        assert_eq!(snapshot.root.last_active_at, 10_051);
+        assert_eq!(snapshot.root.last_active_at, 10_050);
         assert_eq!(snapshot.root.interactions.len(), 2);
         assert!(snapshot.root.interactions.iter().all(|item| item.matched));
 
@@ -5100,7 +4821,7 @@ mod tests {
         assert_eq!(changes.changes[0].interactions.len(), 2);
 
         let stricter = ForestQuery {
-            min_tokens: Some(10_001),
+            min_runs: Some(3),
             ..filters
         };
         assert_eq!(store.query_forest(stricter.clone()).await?.root_total, 0);
@@ -5126,8 +4847,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chain_token_filter_combines_root_member_filters_and_pagination() -> anyhow::Result<()>
-    {
+    async fn chain_run_filter_combines_root_member_filters_and_pagination() -> anyhow::Result<()> {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         combined_filter_scenario(&ObservationStore::Sqlite(
             pool,
@@ -5260,10 +4980,75 @@ mod tests {
         )
         .await?;
 
+        admit_chain_run_profile(
+            store,
+            ChainRunProfile {
+                id: "combo-2-a",
+                run_id: "combo-2-r2",
+                root_id: "combo-2",
+                parent: Some("combo-2-a"),
+                now: 20_032,
+                debug_enabled: false,
+                api_key_name: Some("alpha"),
+                route_id: "route-a",
+                model_display_name: Some("model-a"),
+            },
+        )
+        .await?;
+        // 仅 1 轮的单节点链：即便命中全部成员过滤，仍应被 min_runs=2 排除。
+        admit_chain_run_profile(
+            store,
+            ChainRunProfile {
+                id: "combo-single",
+                run_id: "combo-single",
+                root_id: "combo-single",
+                parent: None,
+                now: 20_035,
+                debug_enabled: false,
+                api_key_name: Some("alpha"),
+                route_id: "route-a",
+                model_display_name: Some("model-a"),
+            },
+        )
+        .await?;
+        confirm_tokens_profile(
+            store,
+            TokenProfile {
+                id: "combo-single",
+                route_id: "route-a",
+                model_display_name: Some("model-a"),
+                provider_id: "provider-a",
+                provider_name: "provider-a",
+                input: 15_000,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                at: 20_036,
+            },
+        )
+        .await?;
+        store
+            .finish_run(
+                "combo-single",
+                "combo-single",
+                &RunOutcome {
+                    status: "completed".into(),
+                    terminal_reason: None,
+                    delivery: None,
+                    client_output_committed: false,
+                    delivery_completed_at: None,
+                    generation_node_id: None,
+                    generation_root_id: None,
+                },
+                20_037,
+                false,
+            )
+            .await?;
+
         let base = ForestQuery {
             start_at: Some(20_000),
             end_at: Some(20_100),
-            min_tokens: Some(10_000),
+            min_runs: Some(2),
             ..Default::default()
         };
         let first = store

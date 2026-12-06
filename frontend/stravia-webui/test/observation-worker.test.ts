@@ -338,9 +338,10 @@ describe('observation timeline, activities, and event summary worker integration
       now: () => 1_700_000_000_000,
     })
 
-    controller.restoreState({ workerFilter: 'w-gpu-1', minTokenStop: 0 })
+    controller.restoreState({ workerFilter: 'w-gpu-1', minRunStop: 0 })
     await controller.start()
     expect(forestQueries.at(-1)?.worker).toBe('w-gpu-1')
+    expect(forestQueries.at(-1)?.min_runs).toBeUndefined()
     expect(latestSnapshot).toEqual({ workerFilter: 'w-gpu-1', activeFilterCount: 1 })
 
     await controller.tabChanged('upstream-errors')

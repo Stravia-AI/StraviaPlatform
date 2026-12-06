@@ -295,7 +295,7 @@ def main() -> None:
                     with urlopen(Request(base + "/api/v1/observations/debug", data=b'{"enabled":true,"confirmed":true}',
                                          headers=env["auth"] | {"Content-Type": "application/json"}, method="PUT")) as response:
                         response.read()
-                    filters = {"anchor_at": int(time.time() * 1000) + 60000, "window_index": 0, "min_tokens": 0}
+                    filters = {"anchor_at": int(time.time() * 1000) + 60000, "window_index": 0, "min_runs": 1}
                     forest_path = "/api/v1/observations/interactions?" + urlencode(filters)
                     history = None
                     if scenario == "deep-root":

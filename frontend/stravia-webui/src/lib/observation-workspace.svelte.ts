@@ -24,9 +24,9 @@ import type {
 
 export {
   isValidObservationRange,
-  OBSERVATION_DEFAULT_MIN_TOKEN_STOP,
+  OBSERVATION_DEFAULT_MIN_RUN_STOP,
   OBSERVATION_MAX_WINDOW_MS,
-  OBSERVATION_MIN_TOKEN_STOPS,
+  OBSERVATION_MIN_RUN_STOPS,
   OBSERVATION_PRESET_MINUTES,
   OBSERVATION_TABS,
 } from '#lib/observation-workspace.js'
@@ -54,8 +54,8 @@ export class ObservationWorkspace {
   modelFilter = $state('all')
   apiKeyFilter = $state('all')
   statusFilter = $state('all')
-  minTokenStop = $state(0)
-  minTokensFilter = $state(0)
+  minRunStop = $state(0)
+  minRunsFilter = $state(1)
   activeFilterCount = $state(0)
   canvasRoots = $state.raw<ForestRoot[]>([])
   latestInteraction = $state.raw<InteractionSummary>()
@@ -138,7 +138,7 @@ export class ObservationWorkspace {
   setModelFilter = (value: string): void => this.#controller.setModelFilter(value)
   setApiKeyFilter = (value: string): void => this.#controller.setApiKeyFilter(value)
   setStatusFilter = (value: string): void => this.#controller.setStatusFilter(value)
-  setMinTokenStop = (value: number): void => this.#controller.setMinTokenStop(value)
+  setMinRunStop = (value: number): void => this.#controller.setMinRunStop(value)
   setClientErrorTypeFilter = (value: ClientErrorType | 'all'): void => this.#controller.setClientErrorTypeFilter(value)
   setUpstreamErrorOutcomeFilter = (value: UpstreamErrorOutcome | 'all'): void =>
     this.#controller.setUpstreamErrorOutcomeFilter(value)
@@ -175,8 +175,8 @@ export class ObservationWorkspace {
     this.modelFilter = snapshot.modelFilter
     this.apiKeyFilter = snapshot.apiKeyFilter
     this.statusFilter = snapshot.statusFilter
-    this.minTokenStop = snapshot.minTokenStop
-    this.minTokensFilter = snapshot.minTokensFilter
+    this.minRunStop = snapshot.minRunStop
+    this.minRunsFilter = snapshot.minRunsFilter
     this.activeFilterCount = snapshot.activeFilterCount
     this.canvasRoots = snapshot.canvasRoots
     this.latestInteraction = snapshot.latestInteraction

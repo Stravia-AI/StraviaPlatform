@@ -165,7 +165,7 @@ export interface ForestQuery {
   model?: string
   api_key?: string
   status?: string
-  min_tokens?: number
+  min_runs?: number
 }
 
 export interface ObservationOutputPreview {
