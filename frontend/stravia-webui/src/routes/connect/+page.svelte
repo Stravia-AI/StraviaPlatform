@@ -31,6 +31,7 @@ import {
   apiKeyReadOnlyReason,
   buildCode,
   CLI_TOOLS,
+  cliToolSupportsWebSearchNotice,
   defineClientModel,
   eligibleConnectKeys,
   maskApiKey,
@@ -184,7 +185,7 @@ const selectedCliKey = $derived(
 )
 const cliModels = $derived(selectedCliKey ? models.filter((model) => apiKeyAllowsModel(selectedCliKey, model.id)) : [])
 const selectedTool = $derived(CLI_TOOLS.find((tool) => tool.id === cliToolId) ?? CLI_TOOLS[0])
-const needsWebSearchConfig = $derived(cliToolId === 'codex-cli' || cliToolId === 'antigravity')
+const needsWebSearchConfig = $derived(cliToolSupportsWebSearchNotice(cliToolId))
 const webSearchQuery = createQuery(() => ({
   queryKey: ['web-search-config'],
   queryFn: admin.webSearch.config.get,
@@ -483,6 +484,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
 
               <ConnectClientNotices
                 toolId={cliToolId}
+                toolName={selectedTool.name}
                 {host}
                 apiKey={selectedCliKey}
                 {webSearchStatus}

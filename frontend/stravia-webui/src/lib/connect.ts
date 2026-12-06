@@ -121,6 +121,10 @@ export function apiKeyHasWebSearch(
   return key.transparent_injection_enabled && key.transparent_injections.includes('web_search')
 }
 
+export function cliToolSupportsWebSearchNotice(toolId: CliToolId): boolean {
+  return toolId === 'codex-cli' || toolId === 'claude-code' || toolId === 'antigravity'
+}
+
 export type ConnectWebSearchNoticeState =
   'ready' | 'missing_both' | 'missing_platform' | 'missing_key' | 'loading' | 'unknown'
 

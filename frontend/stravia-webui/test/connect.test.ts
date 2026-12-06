@@ -5,6 +5,7 @@ import {
   apiKeyAllowsModel,
   apiKeyHasWebSearch,
   buildCode,
+  cliToolSupportsWebSearchNotice,
   connectWebSearchNoticeState,
   defineClientModel,
   isNonLoopbackHttpUrl,
@@ -114,5 +115,10 @@ describe('Connect clients', () => {
     expect(connectWebSearchNoticeState('unavailable', withoutGrant)).toBe('missing_key')
     expect(connectWebSearchNoticeState('unavailable', withGrant)).toBe('unknown')
     expect(connectWebSearchNoticeState('unavailable', undefined)).toBe('unknown')
+
+    expect(cliToolSupportsWebSearchNotice('codex-cli')).toBe(true)
+    expect(cliToolSupportsWebSearchNotice('claude-code')).toBe(true)
+    expect(cliToolSupportsWebSearchNotice('antigravity')).toBe(true)
+    expect(cliToolSupportsWebSearchNotice('opencode')).toBe(false)
   })
 })

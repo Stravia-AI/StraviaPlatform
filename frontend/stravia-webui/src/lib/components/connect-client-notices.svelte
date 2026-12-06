@@ -3,7 +3,12 @@ import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 
 import type { CapabilityStatus } from '#lib/capability-status.js'
-import { connectWebSearchNoticeState, isNonLoopbackHttpUrl, type CliToolId } from '#lib/connect.js'
+import {
+  cliToolSupportsWebSearchNotice,
+  connectWebSearchNoticeState,
+  isNonLoopbackHttpUrl,
+  type CliToolId,
+} from '#lib/connect.js'
 import type { ApiKey } from '#lib/types.js'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
@@ -14,16 +19,17 @@ const CODEX_DISABLE_WEB_SEARCH_LINE = 'web_search = "disabled"'
 
 interface Props {
   toolId: CliToolId
+  toolName: string
   host: string
   apiKey: ApiKey | undefined
   webSearchStatus: CapabilityStatus
   onNavigate: () => void
 }
 
-let { toolId, host, apiKey, webSearchStatus, onNavigate }: Props = $props()
+let { toolId, toolName, host, apiKey, webSearchStatus, onNavigate }: Props = $props()
 
 const showAntigravityHttpsWarning = $derived(toolId === 'antigravity' && isNonLoopbackHttpUrl(host))
-const supportsWebSearchNotice = $derived(toolId === 'codex-cli' || toolId === 'antigravity')
+const supportsWebSearchNotice = $derived(cliToolSupportsWebSearchNotice(toolId))
 const searchState = $derived(supportsWebSearchNotice ? connectWebSearchNoticeState(webSearchStatus, apiKey) : undefined)
 const isWarningState = $derived(
   searchState === 'missing_both' || searchState === 'missing_platform' || searchState === 'missing_key',
@@ -37,7 +43,7 @@ const webSearchTitle = $derived.by(() => {
   if (!isWarningState) return m.connect_web_search_requirements_title()
   return toolId === 'codex-cli'
     ? m.connect_codex_web_search_not_ready_title()
-    : m.connect_antigravity_web_search_not_ready_title()
+    : m.connect_client_web_search_not_ready_title()
 })
 
 const webSearchDescription = $derived.by(() => {
@@ -47,10 +53,10 @@ const webSearchDescription = $derived.by(() => {
     if (searchState === 'missing_key') return m.connect_codex_web_search_missing_key()
     return m.connect_codex_web_search_unknown()
   }
-  if (searchState === 'missing_both') return m.connect_antigravity_web_search_missing_both()
-  if (searchState === 'missing_platform') return m.connect_antigravity_web_search_missing_platform()
-  if (searchState === 'missing_key') return m.connect_antigravity_web_search_missing_key()
-  return m.connect_antigravity_web_search_unknown()
+  if (searchState === 'missing_both') return m.connect_client_web_search_missing_both({ client: toolName })
+  if (searchState === 'missing_platform') return m.connect_client_web_search_missing_platform({ client: toolName })
+  if (searchState === 'missing_key') return m.connect_client_web_search_missing_key({ client: toolName })
+  return m.connect_client_web_search_unknown({ client: toolName })
 })
 </script>
 

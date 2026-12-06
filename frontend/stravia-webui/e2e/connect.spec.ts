@@ -466,6 +466,23 @@ test('Antigravity surfaces non-loopback HTTP warning and web search notice in th
   await expect(notices.getByText('Web search is ready for this API Key.')).toBeVisible()
   await expect(notices.getByText('Web search is not ready')).toHaveCount(0)
 
+  // 切换到 Claude Code：同样展示联网搜索状态，但不出现非回环 HTTP 告警或 Codex 禁用项。
+  await page.locator('#cli-tool').click()
+  await page.getByRole('option', { name: 'Claude Code', exact: true }).click()
+  await expect(notices.getByText('HTTPS required for non-local address')).toHaveCount(0)
+  await expect(notices.getByText('web_search = "disabled"')).toHaveCount(0)
+  await expect(notices.getByText('Web search is ready for this API Key.')).toBeVisible()
+
+  await page.locator('#cli-key').click()
+  await page.getByRole('option', { name: /NoSearch/ }).click()
+  await expect(
+    notices.getByText('To use web search in Claude Code, grant web search permission to this API Key.'),
+  ).toBeVisible()
+  await expect(notices.getByRole('link', { name: 'Edit key permissions', exact: true })).toHaveAttribute(
+    'href',
+    /\/api-keys\/NoSearch$/,
+  )
+
   // 切换到其他客户端（OpenCode）：该提示槽位完全隐藏。
   await page.locator('#cli-tool').click()
   await page.getByRole('option', { name: 'OpenCode', exact: true }).click()
