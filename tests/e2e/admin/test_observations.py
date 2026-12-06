@@ -1761,9 +1761,10 @@ def test_debug_snapshot_preserves_content_masks_authorization_and_clears_history
         record for record in records
         if record["direction"] == "client_to_platform" and record["headers"]
     )
-    assert client_head["headers"]["authorization"] == "***"
-    assert client_head["headers"]["x-api-key"] == "***"
-    assert client_head["headers"]["x-goog-api-key"] == "***"
+    assert client_head["headers"]["authorization"].startswith("<REDACTED:authorization:len=")
+    assert client_head["headers"]["x-api-key"].startswith("<REDACTED:x_api_key:len=")
+    assert client_head["headers"]["x-goog-api-key"].startswith("<REDACTED:x_goog_api_key:len=")
+    assert api_key not in client_head["headers"]["authorization"]
     assert client_head["headers"]["cookie"] == f"session={sentinel}"
     assert "debug payload" in json.dumps(
         [event["payload"] for event in records if event.get("layer") == "wire"]

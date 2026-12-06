@@ -313,6 +313,7 @@ impl InteractionObservation {
             finalization,
             rejection_id: None,
             websocket,
+            unknown_field_paths: Vec::new(),
         }
     }
     /// 历史检索直接查询观察库；按后端分派，调用方无需处理「两者皆无」。
@@ -829,6 +830,7 @@ pub(crate) struct IngressObserver {
     finalization: Option<writer::WriterPermit>,
     rejection_id: Option<String>,
     websocket: bool,
+    unknown_field_paths: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -836,38 +838,20 @@ pub(crate) struct IngressCapture {
     trace: FlightTraceHandle,
 }
 
-pub(crate) fn wire_headers_value(headers: &axum::http::HeaderMap) -> serde_json::Value {
-    let mut encoded = serde_json::Map::new();
-    for (name, value) in headers {
-        let value = std::str::from_utf8(value.as_bytes())
-            .map(|value| serde_json::Value::String(value.to_owned()))
-            .unwrap_or_else(|_| {
-                serde_json::json!({
-                    "encoding": "base64",
-                    "data": base64::Engine::encode(
-                        &base64::engine::general_purpose::STANDARD, value.as_bytes(),
-                    ),
-                })
-            });
-        match encoded.entry(name.as_str().to_owned()) {
-            serde_json::map::Entry::Vacant(entry) => {
-                entry.insert(value);
-            }
-            serde_json::map::Entry::Occupied(mut entry) => match entry.get_mut() {
-                serde_json::Value::Array(values) => values.push(value),
-                existing => {
-                    let first = std::mem::replace(existing, serde_json::Value::Null);
-                    *existing = serde_json::Value::Array(vec![first, value]);
-                }
-            },
-        }
+pub(crate) fn wire_headers_pairs(headers: &axum::http::HeaderMap) -> WireHeaders {
+    if headers.is_empty() {
+        return WireHeaders::Empty;
     }
-    serde_json::Value::Object(encoded)
+    let pairs = headers
+        .iter()
+        .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
+        .collect();
+    WireHeaders::Pairs(pairs)
 }
 
-pub(crate) fn wire_headers_value_for_async(headers: &axum::http::HeaderMap) -> serde_json::Value {
-    let mut encoded = wire_headers_value(headers);
-    crate::flight_recorder::redact_headers_json(&mut encoded);
+pub(crate) fn wire_headers_pairs_for_async(headers: &axum::http::HeaderMap) -> WireHeaders {
+    let mut encoded = wire_headers_pairs(headers);
+    encoded.redact_in_place();
     encoded
 }
 
@@ -892,6 +876,10 @@ impl IngressObserver {
     pub(crate) fn set_authenticated_source(&mut self, key_id: &str, key_name: &str) {
         self.metadata.api_key_id = Some(key_id.to_owned());
         self.metadata.api_key_name = Some(key_name.to_owned());
+    }
+
+    pub(crate) fn set_unknown_field_paths(&mut self, paths: Vec<String>) {
+        self.unknown_field_paths = paths;
     }
 
     pub(crate) fn is_websocket(&self) -> bool {
@@ -979,6 +967,10 @@ impl IngressObserver {
             pending_user_input: Mutex::new(None),
             pending_tool_results: Mutex::new(Vec::new()),
             active_thinking: Mutex::new(std::collections::BTreeMap::new()),
+            stream_reconciliation: Mutex::new(
+                crate::flight_recorder::StreamEventReconciliation::default(),
+            ),
+            lossy_warnings: Mutex::new(Vec::new()),
             protected,
         };
         // 先保留准入、收据、终态与最终清理的容量，再遍历正文准备准入证据。
@@ -1001,7 +993,7 @@ impl IngressObserver {
                 None,
                 DecisionCheckpoint::IngressParse {
                     protocol: start.ingress_protocol.clone(),
-                    unknown_field_paths: Vec::new(),
+                    unknown_field_paths: std::mem::take(&mut self.unknown_field_paths),
                     validation_error_path: None,
                     validation_error_code: None,
                 },
@@ -1065,8 +1057,8 @@ impl IngressObserver {
                     None,
                     DecisionCheckpoint::IngressParse {
                         protocol: start.protocol.clone(),
-                        unknown_field_paths: Vec::new(),
-                        validation_error_path: None,
+                        unknown_field_paths: std::mem::take(&mut self.unknown_field_paths),
+                        validation_error_path: Some(outcome.stage.clone()),
                         validation_error_code: Some(outcome.code.clone()),
                     },
                 );
@@ -1177,6 +1169,8 @@ struct RunObserverInner {
     pending_user_input: Mutex<Option<Vec<String>>>,
     pending_tool_results: Mutex<Vec<RunEvent>>,
     active_thinking: Mutex<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
+    stream_reconciliation: Mutex<crate::flight_recorder::StreamEventReconciliation>,
+    lossy_warnings: Mutex<Vec<crate::flight_recorder::LossyWarning>>,
     protected: redaction::ProtectedSecrets,
 }
 impl RunObserver {
@@ -1229,6 +1223,106 @@ impl RunObserver {
         // extracting at publish time while avoiding an extra request owner.
         let units = redaction::user_input_units(input);
         *self.inner.pending_user_input.lock() = units;
+        // 同时为当前请求窗口中所有 >= 512B 的历史文本/系统提示词/工具结果与 Artifact 引用登记摘要，
+        // 供飞行记录器在无 DB 查询的前提下执行 `$stravia_content_ref` / `$stravia_artifact_ref` 零拷贝去重。
+        self.register_items_content_digests(input);
+    }
+
+    /// 扫描规范 IR 条目中的大文本/JSON 内容块与 Artifact 引用，向当前 Trace 登记摘要。
+    pub(crate) fn register_items_content_digests(
+        &self,
+        items: &[stravia_runtime_contract::protocol::ir::AiItem],
+    ) {
+        use stravia_runtime_contract::protocol::ir::content::ContentFormat;
+        use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent};
+
+        let Some(trace) = &self.inner.trace else {
+            return;
+        };
+        let min_bytes = crate::flight_recorder::frame::CONTENT_REF_MIN_BYTES;
+        let mut digests = Vec::new();
+        let mut artifacts = Vec::new();
+        for item in items {
+            match &item.content {
+                MessageContent::Text(text) => {
+                    if text.len() >= min_bytes {
+                        digests.push(crate::content_store::content_digest(
+                            ContentFormat::Text,
+                            text.as_bytes(),
+                        ));
+                    }
+                }
+                MessageContent::Blocks(blocks) => {
+                    for block in blocks {
+                        match block {
+                            ContentBlock::Text { text, .. } if text.len() >= min_bytes => {
+                                digests.push(crate::content_store::content_digest(
+                                    ContentFormat::Text,
+                                    text.as_bytes(),
+                                ));
+                            }
+                            ContentBlock::ToolResult { content, .. } => {
+                                if let Some(s) = content.as_str()
+                                    && s.len() >= min_bytes
+                                {
+                                    digests.push(crate::content_store::content_digest(
+                                        ContentFormat::Text,
+                                        s.as_bytes(),
+                                    ));
+                                } else if let Ok(compact) = serde_json::to_vec(content)
+                                    && compact.len() >= min_bytes
+                                {
+                                    digests.push(crate::content_store::content_digest(
+                                        ContentFormat::Json,
+                                        &compact,
+                                    ));
+                                }
+                            }
+                            ContentBlock::ToolUse { input, .. } => {
+                                if let Ok(compact) = serde_json::to_vec(input)
+                                    && compact.len() >= min_bytes
+                                {
+                                    digests.push(crate::content_store::content_digest(
+                                        ContentFormat::Json,
+                                        &compact,
+                                    ));
+                                }
+                            }
+                            ContentBlock::Image {
+                                source:
+                                    stravia_runtime_contract::protocol::ir::MediaSource::Url(url),
+                                ..
+                            }
+                            | ContentBlock::Document {
+                                source:
+                                    stravia_runtime_contract::protocol::ir::DocumentSource::Url(url),
+                                ..
+                            }
+                            | ContentBlock::Audio {
+                                source:
+                                    stravia_runtime_contract::protocol::ir::MediaSource::Url(url),
+                                ..
+                            } if url.starts_with("stravia-artifact://") => {
+                                artifacts.push((
+                                    crate::content_store::content_digest(
+                                        ContentFormat::Text,
+                                        url.as_bytes(),
+                                    ),
+                                    url.clone(),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if !digests.is_empty() {
+            trace.register_known_content_digests(digests);
+        }
+        if !artifacts.is_empty() {
+            trace.register_known_artifacts(artifacts);
+        }
     }
 
     /// 客户端返回先留在内存，和用户输入共用凭据映射完成后的发布边界。
@@ -1604,7 +1698,24 @@ impl RunObserver {
             self.send_tool_results(vec![event], occurred_at);
             return;
         }
-        if matches!(event, RunEvent::Wire { .. }) {
+        if let RunEvent::Wire {
+            direction,
+            message_type,
+            ..
+        } = &event
+        {
+            if matches!(
+                direction.as_str(),
+                "upstream_to_platform" | "upstream_response"
+            ) {
+                let mut rec = self.inner.stream_reconciliation.lock();
+                *rec.upstream_counts.entry(message_type.clone()).or_insert(0) += 1;
+            } else if direction == "platform_to_client" {
+                let mut rec = self.inner.stream_reconciliation.lock();
+                *rec.client_projected_counts
+                    .entry(message_type.clone())
+                    .or_insert(0) += 1;
+            }
             if let Some(trace) = &self.inner.trace {
                 // Wire Debug applies its Authorization-only policy inside the Trace queue.
                 // Ordinary Observation redaction must not rewrite raw wire content first.
@@ -1621,6 +1732,78 @@ impl RunObserver {
                 record_trace_at(trace, Some(&self.inner.run_id), None, event, sequence);
             }
             return;
+        }
+        match &event {
+            RunEvent::ClientVisibleContent { .. } => {
+                let mut rec = self.inner.stream_reconciliation.lock();
+                *rec.canonical_counts
+                    .entry("visible_content".to_owned())
+                    .or_insert(0) += 1;
+            }
+            RunEvent::ClientVisibleContentDelta { .. } => {
+                let mut rec = self.inner.stream_reconciliation.lock();
+                *rec.canonical_counts
+                    .entry("visible_delta".to_owned())
+                    .or_insert(0) += 1;
+            }
+            RunEvent::ModelThinkingDelta { .. } => {
+                let mut rec = self.inner.stream_reconciliation.lock();
+                *rec.canonical_counts
+                    .entry("thinking_delta".to_owned())
+                    .or_insert(0) += 1;
+            }
+            RunEvent::PlatformToolStarted { .. } => {
+                let mut rec = self.inner.stream_reconciliation.lock();
+                *rec.canonical_counts
+                    .entry("platform_tool".to_owned())
+                    .or_insert(0) += 1;
+            }
+            RunEvent::CredentialMappingsCreated { discoveries, .. } if !discoveries.is_empty() => {
+                let mut counts: std::collections::BTreeMap<String, u64> =
+                    std::collections::BTreeMap::new();
+                for discovery in discoveries {
+                    for rule_id in &discovery.rule_ids {
+                        *counts.entry(rule_id.clone()).or_insert(0) += 1;
+                    }
+                }
+                if !counts.is_empty() {
+                    let redaction_rule_hits = counts
+                        .into_iter()
+                        .map(|(rule_id, replacement_count)| {
+                            crate::flight_recorder::RedactionRuleHit {
+                                rule_id,
+                                replacement_count,
+                            }
+                        })
+                        .collect();
+                    self.record_checkpoint(DecisionCheckpoint::HookAndRedaction {
+                        hooks: Vec::new(),
+                        redaction_rule_hits,
+                    });
+                }
+            }
+            RunEvent::RequestFailed { error } => {
+                if matches!(
+                    error.code.as_deref(),
+                    Some("protocol_lossy_rejected" | "STRAVIA_PROTOCOL_LOSSY_REJECTED")
+                ) {
+                    self.inner
+                        .lossy_warnings
+                        .lock()
+                        .push(crate::flight_recorder::LossyWarning {
+                            field_path: error
+                                .upstream_code
+                                .clone()
+                                .unwrap_or_else(|| "/".to_owned()),
+                            action: "rejected".to_owned(),
+                            reason: error
+                                .message
+                                .clone()
+                                .unwrap_or_else(|| "protocol_lossy_rejected".to_owned()),
+                        });
+                }
+            }
+            _ => {}
         }
         if let RunEvent::RequestFailed { error } = &event {
             *self.inner.failure.lock() = Some(error.clone());
@@ -1746,13 +1929,18 @@ impl RunObserver {
         let mut generation_commit_fences = self.inner.generation_commit_fences.lock();
         if !self.inner.terminal.swap(true, Ordering::AcqRel) {
             if let Some(trace) = &self.inner.trace {
+                let lossy_warnings = std::mem::take(&mut *self.inner.lossy_warnings.lock());
+                let reconciliation = std::mem::take(&mut *self.inner.stream_reconciliation.lock());
+                let has_reconciliation = !reconciliation.upstream_counts.is_empty()
+                    || !reconciliation.canonical_counts.is_empty()
+                    || !reconciliation.client_projected_counts.is_empty();
                 trace.record_checkpoint(
                     None,
                     None,
                     DecisionCheckpoint::ProtocolAndProjection {
                         stage: outcome.status.clone(),
-                        lossy_warnings: Vec::new(),
-                        stream_event_reconciliation: None,
+                        lossy_warnings,
+                        stream_event_reconciliation: has_reconciliation.then_some(reconciliation),
                     },
                 );
                 trace.record_checkpoint(
@@ -2098,11 +2286,6 @@ fn record_trace_observed_at(
         WirePayload::Base64(bytes) => ("base64", WirePayload::Base64(bytes)),
         other => ("json", other),
     };
-    let wire_headers = if headers.is_null() {
-        WireHeaders::Empty
-    } else {
-        WireHeaders::Json(headers)
-    };
     let _ = trace.record_at(
         RawTraceEvent::Wire {
             sequence,
@@ -2117,7 +2300,7 @@ fn record_trace_observed_at(
             message_type,
             status_code,
             url,
-            headers: wire_headers,
+            headers,
             payload_encoding,
             payload,
             redactions: Vec::new(),
@@ -2222,10 +2405,19 @@ mod snapshot_tests {
             axum::http::HeaderValue::from_static("session=boundary-secret"),
         );
 
-        let encoded = wire_headers_value_for_async(&headers);
-        assert_eq!(encoded["authorization"], "***");
-        assert_eq!(encoded["x-api-key"], "***");
-        assert_eq!(encoded["x-goog-api-key"], "***");
+        let encoded = wire_headers_pairs_for_async(&headers).to_export_value();
+        let auth = encoded["authorization"].as_str().unwrap();
+        let api_key = encoded["x-api-key"].as_str().unwrap();
+        let goog_key = encoded["x-goog-api-key"].as_str().unwrap();
+        assert!(auth.starts_with("<REDACTED:authorization:len="), "{auth}");
+        assert!(api_key.starts_with("<REDACTED:x_api_key:len="), "{api_key}");
+        assert!(
+            goog_key.starts_with("<REDACTED:x_goog_api_key:len="),
+            "{goog_key}"
+        );
+        assert!(!auth.contains("boundary-secret"));
+        assert!(!api_key.contains("api-key-secret"));
+        assert!(!goog_key.contains("google-key-secret"));
         assert_eq!(encoded["cookie"], "session=boundary-secret");
     }
 
@@ -2247,7 +2439,7 @@ mod snapshot_tests {
         );
 
         assert_eq!(
-            wire_headers_value(&headers)["x-opaque"],
+            wire_headers_pairs(&headers).to_export_value()["x-opaque"],
             serde_json::json!([
                 {"encoding": "base64", "data": "/w=="},
                 "plain",
@@ -2287,7 +2479,7 @@ mod snapshot_tests {
                     attempt_id: None,
                     status_code: Some(200),
                     url: None,
-                    headers: Value::Null,
+                    headers: WireHeaders::Empty,
                     payload: WirePayload::Bytes(bytes::Bytes::copy_from_slice(body)),
                 },
                 index as i64 + 1,
@@ -4590,7 +4782,7 @@ mod snapshot_tests {
             attempt_id: None,
             status_code: Some(200),
             url: None,
-            headers: Value::Null,
+            headers: crate::flight_recorder::WireHeaders::Empty,
             payload: serde_json::json!({"marker": "incomplete-prefix"}).into(),
         });
         observation.flush().await?;
@@ -4634,7 +4826,7 @@ mod snapshot_tests {
                 attempt_id: None,
                 status_code: Some(200),
                 url: None,
-                headers: Value::Null,
+                headers: crate::flight_recorder::WireHeaders::Empty,
                 payload: serde_json::json!({"marker":marker}).into(),
             });
             observation.flush().await?;

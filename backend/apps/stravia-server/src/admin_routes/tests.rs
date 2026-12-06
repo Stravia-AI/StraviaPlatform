@@ -408,7 +408,7 @@ async fn performance_export_requires_admin_and_clears_session_after_debug_is_dis
     let disabled = app
         .clone()
         .oneshot(
-            Request::put("/api/v1/observations/debug")
+            Request::put("/api/v1/performance/recording")
                 .header("authorization", format!("Bearer {}", tokens.access_token))
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"enabled":false}"#))?,
@@ -431,6 +431,79 @@ async fn performance_export_requires_admin_and_clears_session_after_debug_is_dis
     assert_eq!(metrics.status(), StatusCode::OK);
     let metrics = String::from_utf8(to_bytes(metrics.into_body(), usize::MAX).await?.to_vec())?;
     assert!(metrics.contains("operation=\"test.admin_export\""));
+    gateway.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn platform_errors_and_debug_routes_enforce_auth_and_contract() -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
+    let data_dir = tempfile::tempdir()?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await?;
+    let auth = AdminAuth::new(gateway.storage.clone());
+    auth.ensure_native_admin().await?;
+    let app = desktop_admin_router(gateway.clone(), auth.clone());
+    let tokens = auth.login_native().await?;
+
+    // 未鉴权访问平台错误列表必须返回 401。
+    let denied = app
+        .clone()
+        .oneshot(Request::get("/api/v1/observations/platform-errors").body(Body::empty())?)
+        .await?;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+    // 鉴权后可查询常驻飞行记录器状态。
+    let debug_state = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/observations/debug")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(debug_state.status(), StatusCode::OK);
+    let debug_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(debug_state.into_body(), usize::MAX).await?)?;
+    assert_eq!(debug_json["data"]["always_on"], true);
+
+    // 平台错误列表与过滤参数可正常响应，未知 op_id 返回 404。
+    let list = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/observations/platform-errors?domain=mcp")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(list.status(), StatusCode::OK);
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(list.into_body(), usize::MAX).await?)?;
+    assert!(list_json["data"]["items"].is_array());
+
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/observations/platform-errors/nonexistent-op")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // 清空调试数据端点正常工作。
+    let cleared = app
+        .oneshot(
+            Request::delete("/api/v1/observations/debug")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(cleared.status(), StatusCode::OK);
+
     gateway.shutdown().await;
     Ok(())
 }

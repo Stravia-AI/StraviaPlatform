@@ -259,6 +259,22 @@ def test_credential_audit_reads_ordered_and_legacy_headers():
     assert checks["native_header_count"] == 1
 
 
+def test_credential_audit_accepts_deterministic_redacted_placeholders():
+    expected = credential_fixture()[2]
+    checks = _credential_wire(expected, [
+        {"direction": "client_to_platform", "headers": {
+            "authorization": "<REDACTED:authorization:len=24:fp=1a2b3c4d>",
+        }},
+        {"direction": "platform_to_upstream", "headers": {
+            "authorization": "<REDACTED:authorization:len=31:fp=deadbeef>",
+            "x-api-key": "<REDACTED:api_key:len=18:fp=01234567>",
+        }},
+    ], {"client_to_platform": b"", "platform_to_upstream": b""})
+    assert checks["client_authorization_masked"]
+    assert checks["upstream_authorization_masked"]
+    assert checks["native_credentials_preserved"]
+
+
 def test_credential_evidence_accepts_placeholder_markers_without_debug():
     args = credential_fixture()
     for discovery, reference in zip(args[1]["events"][0]["payload"]["discoveries"], args[2]["references"], strict=True):

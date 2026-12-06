@@ -861,25 +861,35 @@ fn execute_inner(
                                         candidate.provider_id(),
                                         candidate.model()
                                     );
+                                    let is_disabled = !candidate.enabled;
                                     let is_excluded = excluded.iter().any(|k| {
                                         k.contains(candidate.provider_id().as_str())
                                             && k.contains(candidate.model().as_str())
                                     });
+                                    let exclusion_reason = if is_disabled {
+                                        Some("target_disabled".to_owned())
+                                    } else if is_excluded {
+                                        Some("excluded_after_failure".to_owned())
+                                    } else {
+                                        None
+                                    };
                                     crate::flight_recorder::RoutingCandidateDecision {
                                         target_id,
                                         provider_id: Some(candidate.provider_id().to_string()),
                                         model_id: Some(candidate.model().to_string()),
-                                        eligible: !is_excluded,
-                                        exclusion_reason: is_excluded
-                                            .then(|| "excluded_after_failure".to_owned()),
+                                        eligible: !is_disabled && !is_excluded,
+                                        exclusion_reason,
                                     }
                                 })
                                 .collect();
                             observer.record_checkpoint(
                                 crate::flight_recorder::DecisionCheckpoint::RoutingSelection {
                                     route_id: route.model_id.to_string(),
-                                    strategy: None,
-                                    affinity_hit: None,
+                                    strategy: Some(route.balance.clone()),
+                                    affinity_hit: prepared
+                                        .websocket_affinity
+                                        .as_ref()
+                                        .map(|_| "session_affinity".to_owned()),
                                     candidates,
                                     selected_target_id: Some(format!(
                                         "{}:{}",

@@ -7,9 +7,16 @@ pub(super) async fn submit(
     snapshot: &ProviderAllowanceSnapshot,
     expected: ProviderCredentialVersion,
     completed_at: i64,
+    op: Option<&crate::flight_recorder::PlatformOpHandle>,
 ) {
-    if let Err(error) = submit_inner(admin, snapshot, expected, completed_at).await {
+    if let Err(error) = submit_inner(admin, snapshot, expected, completed_at, op).await {
         tracing::warn!(provider_id = %snapshot.provider_id, error = ?error, "provider allowance suspension write failed");
+        if let Some(op) = op {
+            let mut details = std::collections::BTreeMap::new();
+            details.insert("provider_id".into(), snapshot.provider_id.clone());
+            details.insert("error".into(), error.to_string());
+            op.record_step("allowance_suspension", "write_failed", details);
+        }
     }
 }
 
@@ -18,6 +25,7 @@ async fn submit_inner(
     snapshot: &ProviderAllowanceSnapshot,
     expected: ProviderCredentialVersion,
     completed_at: i64,
+    op: Option<&crate::flight_recorder::PlatformOpHandle>,
 ) -> anyhow::Result<()> {
     let store = admin.gw.storage.providers();
     let guards = store.guarded_allowance_keys(&snapshot.provider_id).await?;
@@ -25,6 +33,15 @@ async fn submit_inner(
         .iter()
         .any(|key| !snapshot.allowances.iter().any(|item| &item.key == key))
     {
+        if let Some(op) = op {
+            let mut details = std::collections::BTreeMap::new();
+            details.insert("guarded_keys".into(), guards.join(","));
+            op.record_step(
+                "allowance_suspension",
+                "skipped_missing_guarded_key",
+                details,
+            );
+        }
         return Ok(());
     }
     let previous = store.allowance_suspension(&snapshot.provider_id).await?;
@@ -51,12 +68,35 @@ async fn submit_inner(
         earliest_reset_at: exhausted.iter().filter_map(|item| item.reset_at).min(),
         evidence_completed_at: completed_at,
     };
-    if store
+    let written = store
         .write_allowance_suspension(&snapshot.provider_id, expected, &state, &guards)
-        .await?
-        && previous.as_ref().is_some_and(|state| state.suspended) != suspended
-    {
+        .await?;
+    let changed = written && previous.as_ref().is_some_and(|state| state.suspended) != suspended;
+    if changed {
         tracing::info!(provider_id = %snapshot.provider_id, suspended, "provider allowance suspension changed");
+    }
+    if let Some(op) = op
+        && (!guards.is_empty() || changed)
+    {
+        let mut details = std::collections::BTreeMap::new();
+        details.insert("suspended".into(), suspended.to_string());
+        details.insert("changed".into(), changed.to_string());
+        details.insert("guarded_keys".into(), guards.join(","));
+        if !state.triggered_keys.is_empty() {
+            details.insert("triggered_keys".into(), state.triggered_keys.join(","));
+        }
+        let outcome = if suspended {
+            if changed {
+                "suspended"
+            } else {
+                "still_suspended"
+            }
+        } else if changed {
+            "resumed"
+        } else {
+            "active"
+        };
+        op.record_step("allowance_suspension", outcome, details);
     }
     Ok(())
 }

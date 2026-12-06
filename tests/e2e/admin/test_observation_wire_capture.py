@@ -198,11 +198,10 @@ def test_upstream_wire_capture_matches_received_ordered_fields(admin_env: dict[s
         _, _, archive = download_observation_bundle(admin_env, detail)
         records = observation_bundle_events(archive)
         head = next(record for record in records if record.get("direction") == "upstream_request" and record.get("headers"))
-        assert head["schema_version"] == 3
-        assert head["headers"] == [
-            {"name": name, "bytes": list(("***" if name.lower() == "authorization" else value).encode("latin-1"))}
-            for name, value in fields
-        ]
+        assert head["schema_version"] == 4
+        assert head["headers"]["authorization"].startswith("<REDACTED:authorization:len=")
+        assert "upstream-secret" not in head["headers"]["authorization"]
+        assert "accept" not in head["headers"]
     finally:
         server.shutdown()
         server.server_close()
@@ -266,11 +265,11 @@ def test_manual_wasm_preserves_interleaved_headers_on_upstream_wire(
         _, _, archive = download_observation_bundle(admin_env, detail)
         records = observation_bundle_events(archive)
         head = next(record for record in records if record.get("direction") == "upstream_request" and record.get("headers"))
-        assert head["schema_version"] == 3
-        assert head["headers"] == [
-            {"name": name, "bytes": list(("***" if name.lower() == "authorization" else value).encode("latin-1"))}
-            for name, value in fields
-        ]
+        assert head["schema_version"] == 4
+        assert head["headers"]["authorization"].startswith("<REDACTED:authorization:len=")
+        assert "wire-manual-credential" not in head["headers"]["authorization"]
+        assert head["headers"]["x-wire-between"] == "middle"
+        assert head["headers"]["x-wire-duplicate"] == ["first", {"encoding": "base64", "data": "gP8="}]
     finally:
         server.shutdown()
         server.server_close()
@@ -465,7 +464,7 @@ def test_client_visible_content_is_preserved_in_observation_artifacts(
         record for record in records
         if record["direction"] == "client_to_platform" and record["headers"]
     )
-    assert client_head["headers"]["authorization"] == "***"
+    assert client_head["headers"]["authorization"].startswith("<REDACTED:authorization:len=")
     for event in records:
         if event.get("transport") != "sse" or not isinstance(event.get("payload"), str):
             continue

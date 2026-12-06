@@ -143,7 +143,7 @@ async fn observe_inference_ingress(
             attempt_id: None,
             status_code: None,
             url: Some(redacted_uri.clone()),
-            headers: crate::interaction_observation::wire_headers_value(request.headers()),
+            headers: crate::interaction_observation::wire_headers_pairs(request.headers()),
             payload: serde_json::Value::Null.into(),
         });
         if let Some(capture) = observer.capture() {
@@ -196,7 +196,7 @@ impl CapturedBodyStream {
                 attempt_id: None,
                 status_code: None,
                 url: None,
-                headers: serde_json::Value::Null,
+                headers: crate::flight_recorder::WireHeaders::Empty,
                 payload: crate::interaction_observation::WirePayload::Bytes(captured),
             });
         }

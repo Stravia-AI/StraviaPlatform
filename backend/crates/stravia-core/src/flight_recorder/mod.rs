@@ -31,11 +31,12 @@ pub use ring_tracing::{RingLogEntry, RingTracingLayer};
 pub use storage::{PinnedManifest, PromotionReason, TraceOwner};
 
 pub(crate) use checkpoints::{
-    ErrorFingerprintInput, compute_error_fingerprint, extract_troubleshooting_headers,
+    ErrorFingerprintInput, compute_error_fingerprint, diff_json_pointer_paths,
+    extract_troubleshooting_headers,
 };
 pub(crate) use crash::ActiveOpGuard;
 pub(crate) use frame::{RawTraceEvent, WireHeaders};
-pub(crate) use redaction::{RedactionMode, redact_headers_json};
+pub(crate) use redaction::RedactionMode;
 pub(crate) use sink::{OperationSink, OperationWireEvent};
 pub(crate) use storage::{
     FlightRecorderEngine, FlightTraceHandle, FlightTraceSnapshot, PinRequest,
@@ -210,6 +211,36 @@ impl PlatformOpHandle {
 
     pub(crate) fn op_id(&self) -> &str {
         &self.op_id
+    }
+
+    pub(crate) fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    pub(crate) fn to_linked_ref(&self, reason: impl Into<String>) -> LinkedPlatformOpRef {
+        LinkedPlatformOpRef {
+            op_id: self.op_id.clone(),
+            domain: self.domain.clone(),
+            subject_id: self.subject_id.clone(),
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn record_step(
+        &self,
+        step: impl Into<String>,
+        outcome: impl Into<String>,
+        details: std::collections::BTreeMap<String, String>,
+    ) {
+        self.trace.record_checkpoint(
+            None,
+            None,
+            DecisionCheckpoint::PlatformStep {
+                step: step.into(),
+                outcome: outcome.into(),
+                details,
+            },
+        );
     }
 
     pub(crate) fn set_vendor_context(
@@ -767,6 +798,169 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(engine.for_run("run-int-keep").is_some());
         assert!(engine.for_run("run-int-deleted").is_none());
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn embedded_base64_and_large_content_ref_skeleton_fastcdc_round_trip_after_pin() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = FlightRecorderEngine::new(dir.path().to_path_buf(), 7).unwrap();
+        let t0: i64 = 1_700_000_000_000;
+
+        let system_prompt = "Shared coding system prompt block for FastCDC+ContentRef. ".repeat(30);
+        let prompt_digest =
+            crate::content_store::content_digest(ContentFormat::Text, system_prompt.as_bytes());
+        let prompt_digest_hex = crate::interaction_observation::hex(&prompt_digest);
+
+        let mut img_bytes = vec![0u8; 8 * 1024];
+        for (i, b) in img_bytes.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(197) ^ (i >> 2).wrapping_mul(131)) & 0xff) as u8;
+        }
+        let data_uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&img_bytes)
+        );
+        // 超过 FASTCDC_MIN_INPUT (4 KiB) 的非共享骨架载荷，确保触发 ContentRefBody::CasChunks + embedded_cas_chunks 组合路径。
+        let large_skeleton_field = "skeleton_chunk_text_".repeat(320);
+        let expected_body = serde_json::json!({
+            "model": "gpt-5",
+            "system": system_prompt,
+            "image": data_uri,
+            "extra_context": large_skeleton_field,
+        });
+
+        let trace = engine.create_trace(
+            TraceOwner::InferenceRun {
+                interaction_id: Some("int-media".into()),
+                run_id: "run-media".into(),
+            },
+            "principal-media".into(),
+            RedactionMode::Standard,
+            t0,
+        );
+        trace.register_known_content_digests([prompt_digest]);
+        trace.record_at(
+            RawTraceEvent::Wire {
+                sequence: 1,
+                recorded_at: t0 + 10,
+                run_id: Some("run-media".into()),
+                rejection_id: None,
+                model_turn_id: None,
+                attempt_id: None,
+                direction: "client_to_platform".into(),
+                transport: "http".into(),
+                protocol: "openai_compatible".into(),
+                message_type: "body".into(),
+                status_code: None,
+                url: None,
+                headers: WireHeaders::Pairs(vec![
+                    (
+                        "authorization".into(),
+                        b"Bearer top-secret-token-12345".to_vec(),
+                    ),
+                    ("x-custom".into(), b"keep-me".to_vec()),
+                ]),
+                payload_encoding: "json",
+                payload: crate::interaction_observation::WirePayload::Json(expected_body.clone()),
+                redactions: Vec::new(),
+            },
+            t0 + 10,
+        );
+        let _ = trace.finish_at(t0 + 20).await;
+
+        // 固化并淘汰 Rolling 桶，确认 embedded_cas_chunks 与 CasChunks 骨架全部迁移至 pinned/cas/ 并无损还原！
+        engine
+            .pin_trace(PinRequest {
+                trace_id: trace.trace_id().to_owned(),
+                owner: TraceOwner::InferenceRun {
+                    interaction_id: Some("int-media".into()),
+                    run_id: "run-media".into(),
+                },
+                reason: PromotionReason::FailedRequest,
+                pinned_at: t0 + 30,
+                expires_at: None,
+                runtime_snapshot: RuntimeSnapshot::current(),
+                error_fingerprint: None,
+                error_chain: Vec::new(),
+                linked_ops: Vec::new(),
+                linked_run_id: None,
+                subject_name: None,
+                summary_message: Some("media pin test".into()),
+                http_status: Some(500),
+                error_code: Some("upstream_500".into()),
+                failed_attempt_ids: None,
+                unprotected_contents: HashMap::new(),
+                predecessor_trace_ids: Vec::new(),
+                provider_id_hint: None,
+            })
+            .await
+            .unwrap();
+        let _ = engine.sweep_rolling(t0 + 2 * 60 * 60 * 1000).await.unwrap();
+
+        let snap = engine.snapshot(trace.trace_id(), i64::MAX).await.unwrap();
+        let mut records = Vec::new();
+        materialize_snapshot_records(
+            &snap,
+            |digest, format| {
+                if digest == prompt_digest_hex && format == ContentFormat::Text {
+                    Ok(Some(system_prompt.as_bytes().to_vec()))
+                } else {
+                    Ok(None)
+                }
+            },
+            |record| {
+                records.push(record);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["payload"], expected_body);
+        let auth = records[0]["headers"]["authorization"].as_str().unwrap();
+        assert!(auth.starts_with("<REDACTED:authorization:len="), "{auth}");
+        assert!(!auth.contains("top-secret-token-12345"));
+        assert_eq!(records[0]["headers"]["x-custom"], "keep-me");
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn platform_op_record_step_persists_in_pinned_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = FlightRecorderEngine::new(dir.path().to_path_buf(), 7).unwrap();
+        let op = PlatformOpHandle::start(
+            engine.clone(),
+            "provider_allowance",
+            Some("prov-guard".into()),
+            Some("Provider Guard".into()),
+            7,
+        );
+        let mut details = std::collections::BTreeMap::new();
+        details.insert("suspended".into(), "true".into());
+        details.insert("guarded_keys".into(), "daily_tokens".into());
+        op.record_step("allowance_suspension", "suspended", details);
+        let linked = op.to_linked_ref("allowance_check");
+        assert_eq!(linked.domain, "provider_allowance");
+        assert_eq!(linked.subject_id.as_deref(), Some("prov-guard"));
+        op.finish_error(
+            "allowance_exhausted",
+            "daily quota reached",
+            Some(429),
+            true,
+        )
+        .await;
+
+        let detail = engine
+            .get_platform_error(op.op_id())
+            .expect("pinned platform error detail");
+        assert!(detail.checkpoints.iter().any(|cp| matches!(
+            cp,
+            DecisionCheckpoint::PlatformStep { step, outcome, .. }
+                if step == "allowance_suspension" && outcome == "suspended"
+        )));
 
         engine.shutdown().await;
     }

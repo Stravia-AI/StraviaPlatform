@@ -303,7 +303,7 @@ impl WebSocketRunDelivery {
             attempt_id: None,
             status_code: None,
             url: None,
-            headers: serde_json::Value::Null,
+            headers: crate::flight_recorder::WireHeaders::Empty,
             payload: serde_json::Value::String(text.to_owned()).into(),
         });
     }
@@ -1084,7 +1084,7 @@ impl Stream for ObservedDeliveryStream {
                     attempt_id: None,
                     status_code: Some(self.status_code),
                     url: None,
-                    headers: serde_json::Value::Null,
+                    headers: crate::flight_recorder::WireHeaders::Empty,
                     payload: crate::interaction_observation::WirePayload::Bytes(bytes.clone()),
                 });
                 Poll::Ready(Some(Ok(bytes)))
@@ -1135,7 +1135,7 @@ fn wrap_observed_delivery(
 ) -> Response {
     let status_code = response.status().as_u16();
     observer.record_debug(|| {
-        let headers = crate::interaction_observation::wire_headers_value(response.headers());
+        let headers = crate::interaction_observation::wire_headers_pairs(response.headers());
         RunEvent::Wire {
             direction: "platform_to_client".into(),
             transport: "http".into(),

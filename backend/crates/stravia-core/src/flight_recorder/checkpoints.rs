@@ -265,7 +265,6 @@ pub(crate) fn extract_troubleshooting_headers<'a>(
 }
 
 /// 比较改写前后的两棵 JSON 值，只提取发生变动的 JSON Pointer 路径（最多 64 条，不含明文内容）。
-#[cfg(test)]
 pub(crate) fn diff_json_pointer_paths(
     before: &serde_json::Value,
     after: &serde_json::Value,
@@ -275,7 +274,6 @@ pub(crate) fn diff_json_pointer_paths(
     paths
 }
 
-#[cfg(test)]
 fn diff_json_inner(
     before: &serde_json::Value,
     after: &serde_json::Value,
@@ -326,7 +324,6 @@ fn diff_json_inner(
     }
 }
 
-#[cfg(test)]
 fn escape_json_pointer(token: &str) -> String {
     token.replace('~', "~0").replace('/', "~1")
 }

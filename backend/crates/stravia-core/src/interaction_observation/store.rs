@@ -6809,7 +6809,7 @@ mod tests {
             attempt_id: None,
             status_code: None,
             url: None,
-            headers: Value::Null,
+            headers: crate::flight_recorder::WireHeaders::Empty,
             payload: Value::Null.into(),
         };
         let empty_credentials = || RunEvent::CredentialMappingsCreated {

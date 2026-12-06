@@ -1,6 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery } from '@tanstack/svelte-query'
+import { renderSnippet } from '@tanstack/svelte-table'
 import DownloadIcon from '@lucide/svelte/icons/download'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 import XIcon from '@lucide/svelte/icons/x'
@@ -8,6 +9,7 @@ import { toast } from 'svelte-sonner'
 
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { formatBytes, formatLogTime } from '#lib/format.js'
 import { navigateToBundle } from '#lib/observation-stream.js'
 import type { PlatformErrorSummary } from '#lib/types.js'
@@ -15,6 +17,12 @@ import RequestFailure from '#lib/components/request-failure.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
+import {
+  DataTable,
+  createDataTableColumnHelper,
+  type DataTableRow,
+  type DataTableRowPointerEvent,
+} from '#lib/components/ui/data-table/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 import * as Sheet from '#lib/components/ui/sheet/index.js'
@@ -160,9 +168,80 @@ async function downloadBundle(opId: string): Promise<void> {
 function selectRow(row: PlatformErrorSummary): void {
   selectedOpId = row.id
 }
+
+const labels = $derived(getDataTableLabels())
+const helper = createDataTableColumnHelper<PlatformErrorSummary>()
+
+const subjectLabel = (row: PlatformErrorSummary): string => row.subject_name ?? row.subject_id ?? '—'
+const summaryLabel = (row: PlatformErrorSummary): string => row.message ?? row.error_code ?? '—'
+
+const columns = helper.columns([
+  helper.accessor('pinned_at', {
+    header: () => m.observation_platform_error_pinned_at(),
+    cell: ({ row }) => renderSnippet(pinnedTimeCell, row.original),
+    size: 149,
+    enableSorting: false,
+    meta: { width: 'compact', cellClass: 'font-technical text-xs tabular-nums' },
+  }),
+  helper.accessor('domain', {
+    header: () => m.observation_platform_error_domain(),
+    cell: ({ row }) => renderSnippet(domainCell, row.original),
+    size: 136,
+    enableSorting: false,
+    meta: { width: 'compact' },
+  }),
+  helper.accessor(subjectLabel, {
+    id: 'subject',
+    header: () => m.observation_platform_error_subject(),
+    size: 140,
+    enableSorting: false,
+    cell: ({ row }) => renderSnippet(clippedCell, subjectLabel(row.original)),
+    meta: { width: 'compact', cellClass: 'max-w-0 font-technical text-xs' },
+  }),
+  helper.accessor(summaryLabel, {
+    id: 'summary',
+    header: () => m.observation_platform_error_summary(),
+    size: 240,
+    enableSorting: false,
+    cell: ({ row }) => renderSnippet(summaryCell, row.original),
+    meta: { width: 'fill', cellClass: 'max-w-0' },
+  }),
+])
 </script>
 
-<div class="flex h-full flex-col gap-3 p-4">
+{#snippet clippedCell(value: string)}
+  <span class="block truncate" title={value}>{value}</span>
+{/snippet}
+
+{#snippet pinnedTimeCell(row: PlatformErrorSummary)}
+  <button
+    type="button"
+    class="text-start underline-offset-4 hover:underline"
+    onclick={(event) => {
+      event.stopPropagation()
+      selectRow(row)
+    }}>
+    {formatLogTime(row.pinned_at)}
+  </button>
+{/snippet}
+
+{#snippet domainCell(row: PlatformErrorSummary)}
+  <Badge variant="outline" class="text-xs">{domainLabel(row.domain)}</Badge>
+{/snippet}
+
+{#snippet summaryCell(row: PlatformErrorSummary)}
+  <div class="flex min-w-0 items-center gap-1.5">
+    {#if row.http_status}
+      <Badge variant="destructive" class="shrink-0 font-technical text-xs">{row.http_status}</Badge>
+    {/if}
+    {#if row.error_code}
+      <span class="shrink-0 font-technical text-xs text-muted-foreground">{row.error_code}</span>
+    {/if}
+    <span class="truncate" title={row.message ?? row.error_code ?? undefined}>{row.message ?? '—'}</span>
+  </div>
+{/snippet}
+
+<div class="flex h-full min-h-0 flex-col gap-3 p-4">
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex flex-wrap items-center gap-2">
       <Select.Root
@@ -233,49 +312,63 @@ function selectRow(row: PlatformErrorSummary): void {
       </Empty.Root>
     </div>
   {:else}
-    <div class="flex-1 overflow-auto">
-      <table class="w-full border-collapse text-left text-xs" aria-label={m.observation_platform_errors()}>
-        <thead class="sticky top-0 border-b border-border bg-background text-muted-foreground">
-          <tr>
-            <th class="px-3 py-2 font-medium">{m.observation_platform_error_pinned_at()}</th>
-            <th class="px-3 py-2 font-medium">{m.observation_platform_error_domain()}</th>
-            <th class="px-3 py-2 font-medium">{m.observation_platform_error_subject()}</th>
-            <th class="px-3 py-2 font-medium">{m.observation_platform_error_summary()}</th>
-          </tr>
-        </thead>
-        <tbody class="divide-y divide-border">
-          {#each visibleItems as row (row.id)}
-            <tr class="hover:bg-muted/40">
-              <td class="whitespace-nowrap px-3 py-2 font-technical tabular-nums text-muted-foreground">
-                {formatLogTime(row.pinned_at)}
-              </td>
-              <td class="whitespace-nowrap px-3 py-2">
-                <Badge variant="outline" class="text-xs">{domainLabel(row.domain)}</Badge>
-              </td>
-              <td class="whitespace-nowrap px-3 py-2 font-technical">
-                {row.subject_name ?? row.subject_id ?? '—'}
-              </td>
-              <td class="max-w-0 truncate px-3 py-2">
-                <button
-                  type="button"
-                  class="flex w-full items-center gap-1.5 truncate text-left hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  onclick={() => selectRow(row)}>
-                  {#if row.http_status}
-                    <Badge variant="destructive" class="font-technical text-xs">{row.http_status}</Badge>
-                  {/if}
-                  {#if row.error_code}
-                    <span class="font-technical text-muted-foreground">{row.error_code}</span>
-                  {/if}
-                  <span class="truncate">{row.message ?? '—'}</span>
-                </button>
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
+    <div class="platform-error-table">
+      <div class="desktop-table">
+        <DataTable
+          data={visibleItems}
+          {columns}
+          {labels}
+          loading={listQuery.isFetching && visibleItems.length === 0}
+          ariaLabel={m.observation_platform_errors()}
+          getRowId={(row: PlatformErrorSummary) => row.id}
+          class="isolate flex-1"
+          workbench
+          stickyHeader
+          selectionMode="single"
+          selectOnRowClick={false}
+          onRowSelect={(row: DataTableRow<PlatformErrorSummary>) => selectRow(row.original)}
+          onRowClick={({ row }: DataTableRowPointerEvent<PlatformErrorSummary>) => selectRow(row.original)} />
+      </div>
+      <!-- 窄工作区：先操作域与时间，再展示错误摘要与主体／大小事实。 -->
+      <ul
+        class="mobile-list"
+        aria-label={m.observation_platform_errors()}
+        aria-busy={(listQuery.isFetching && visibleItems.length === 0) || undefined}>
+        {#each visibleItems as row (row.id)}
+          <!-- 行本身只响应指针；键盘用户通过行内时间按钮打开详情，避免在按钮内嵌套按钮。 -->
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+          <li class="platform-error-row" onclick={() => selectRow(row)}>
+            <div class="row-head">
+              {@render domainCell(row)}
+              <div class="row-head-meta">
+                {#if row.http_status}
+                  <Badge variant="destructive" class="font-technical text-xs">{row.http_status}</Badge>
+                {/if}
+                {@render pinnedTimeCell(row)}
+              </div>
+            </div>
+            <p class="row-summary">{summaryLabel(row)}</p>
+            <dl class="row-facts">
+              <dt>{m.observation_platform_error_subject()}</dt>
+              <dd class="font-technical">{subjectLabel(row)}</dd>
+              {#if row.error_code}
+                <dt>{m.observation_platform_error_summary()}</dt>
+                <dd class="font-technical">{row.error_code}</dd>
+              {/if}
+              <dt>{m.observation_platform_error_size()}</dt>
+              <dd class="font-technical tabular-nums">{formatBytes(row.bytes_written)}</dd>
+            </dl>
+          </li>
+        {/each}
+      </ul>
       {#if nextCursor}
-        <div class="flex justify-center py-3">
-          <Button variant="outline" size="sm" disabled={loadingMore} aria-busy={loadingMore} onclick={() => void loadMore()}>
+        <div class="flex shrink-0 justify-center border-t border-border py-3">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={loadingMore}
+            aria-busy={loadingMore}
+            onclick={() => void loadMore()}>
             {#if loadingMore}<Spinner class="size-3.5" />{/if}
             {m.observation_platform_error_load_more()}
           </Button>
@@ -406,3 +499,97 @@ function selectRow(row: PlatformErrorSummary): void {
     {/if}
   </Sheet.Content>
 </Sheet.Root>
+
+<style>
+.platform-error-table {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.desktop-table {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.mobile-list {
+  display: none;
+  min-height: 0;
+  flex: 1;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+}
+.platform-error-row {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.35rem;
+  border-bottom: 1px solid var(--border);
+  padding: 0.85rem 0.75rem;
+  cursor: pointer;
+}
+.platform-error-row:hover,
+.platform-error-row:focus-visible {
+  background: color-mix(in oklab, var(--muted) 45%, var(--background));
+}
+.platform-error-row:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.row-head {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem 0.75rem;
+}
+.row-head-meta {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.4rem;
+  margin-inline-start: auto;
+}
+.row-head :global(button) {
+  flex: none;
+  font-family: var(--font-technical);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground);
+}
+.row-summary {
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+.row-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.15rem 0.75rem;
+  margin: 0;
+  font-size: 0.75rem;
+}
+.row-facts dt {
+  color: var(--muted-foreground);
+}
+.row-facts dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* 按所在工作区宽度切换，与 client-error-table / route-mobile-list 断点一致。 */
+@container route-page (max-width: 52rem) {
+  .desktop-table {
+    display: none;
+  }
+  .mobile-list {
+    display: block;
+  }
+}
+</style>

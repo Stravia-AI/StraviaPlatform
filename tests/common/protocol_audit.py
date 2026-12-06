@@ -16,6 +16,7 @@ import base64
 import hashlib
 import io
 import json
+import re
 import time
 import zipfile
 from collections import Counter
@@ -189,12 +190,20 @@ def _header_values(headers: Any, name: str) -> list[Any]:
     return values
 
 
+def _is_masked_header_value(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    if value == "***":
+        return True
+    return bool(re.fullmatch(r"<REDACTED:[a-z0-9_]+:len=\d+:fp=[0-9a-f]{8}>", value))
+
+
 def _credential_wire(expected: dict, events: list[dict], bodies: dict) -> dict:
     """Summarize actual archive bytes without retaining secrets or references."""
     def authorization(direction: str) -> bool:
         values = [value for event in events if event.get("direction") == direction
                   for value in _header_values(event.get("headers"), "authorization")]
-        return bool(values) and all(value == "***" for value in values)
+        return bool(values) and all(_is_masked_header_value(value) for value in values)
 
     secrets = expected.get("secrets", ())
     native_headers = [
@@ -207,7 +216,7 @@ def _credential_wire(expected: dict, events: list[dict], bodies: dict) -> dict:
         "client_authorization_masked": authorization("client_to_platform"),
         "upstream_authorization_masked": authorization("platform_to_upstream"),
         "native_credentials_preserved": (
-            all(value == "***" for value in native_headers)
+            all(_is_masked_header_value(value) for value in native_headers)
             and all(value == "benchmark-only" for value in native_query)
         ),
         "native_header_count": len(native_headers),
