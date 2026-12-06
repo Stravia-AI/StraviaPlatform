@@ -753,6 +753,7 @@ fn execute_inner(
             );
         let mut last_error: Option<AttemptFailure> = None;
         let mut excluded = std::collections::HashSet::new();
+        let mut excluded_vendors = std::collections::HashSet::<String>::new();
         'targets: loop {
             if input.cancellation.is_cancelled() {
                 return Err(interruption_error(&input.deadline));
@@ -764,6 +765,7 @@ fn execute_inner(
                 &lineage,
                 routing_estimate,
                 &excluded,
+                &excluded_vendors,
             )
             .await
             {
@@ -772,7 +774,7 @@ fn execute_inner(
                     if last_error.is_some()
                         && matches!(
                             error.code.as_str(),
-                            "model_unavailable" | "provider_unavailable"
+                            "model_unavailable" | "provider_unavailable" | "invalid_request"
                         ) =>
                 {
                     break;
@@ -999,6 +1001,27 @@ fn execute_inner(
                     }
                     return Err(failure.finish(input.observer.as_ref()));
                 }
+                if failure.vendor_invalid_request {
+                    // Vendor 明确将该请求判定为对同类 Provider 非法：不计入重试/冷却，
+                    // 跳过当前请求内所有同 vendor 目标，并缓存该精确请求指纹供后续请求排除。
+                    attempts.skip_current();
+                    if let Some(vendor) =
+                        provider_vendor(gateway, target.provider_id().as_str()).await
+                    {
+                        excluded_vendors.insert(vendor.clone());
+                        gateway
+                            .route_policy_state
+                            .record_vendor_rejection(
+                                &input.principal,
+                                &route.id,
+                                &input.request,
+                                &vendor,
+                            )
+                            .await;
+                    }
+                    last_error = Some(failure);
+                    break;
+                }
                 let Some(kind) = failure_kind(&failure) else {
                     record_upstream_failure(&attempts, &target, &failure);
                     return Err(failure.finish(input.observer.as_ref()));
@@ -1096,6 +1119,7 @@ async fn select_with_rpm(
     lineage: &crate::generation_chain::SealedTurnLineage,
     routing_estimate: u64,
     excluded: &std::collections::HashSet<String>,
+    excluded_vendors: &std::collections::HashSet<String>,
 ) -> Result<crate::router::RouteAttemptPolicy, ModelTurnError> {
     let admission = &executor.gateway.rpm_admission;
     loop {
@@ -1144,8 +1168,15 @@ async fn select_with_rpm(
                     super::allowance_suspended_error()
                 }
                 crate::router::SelectionError::AccountHeld => super::account_held_error(),
+                crate::router::SelectionError::VendorRequestRejected => ModelTurnError::new(
+                    "invalid_request",
+                    "Request was rejected as invalid by all eligible provider vendors",
+                ),
             })?;
         drop(routes);
+        if !excluded_vendors.is_empty() {
+            retain_non_excluded_vendors(&executor.gateway, &mut policy, excluded_vendors).await;
+        }
         let wait = admission.filter_candidates(&mut policy, &input.root_request, excluded);
         if let Some((next, preferred)) = wait {
             // 排队等待可能持续很久：此前缓冲的 Turn 开始先落盘，等待期间 Turn 即可读。
@@ -1305,6 +1336,7 @@ struct AttemptFailure {
     retry_after: Option<Duration>,
     transport_failure: Option<TransportFailure>,
     account_hold: Option<stravia_vendor_sdk::AccountHoldSignal>,
+    vendor_invalid_request: bool,
 }
 
 impl AttemptFailure {
@@ -1329,6 +1361,7 @@ impl AttemptFailure {
             retry_after: None,
             transport_failure: None,
             account_hold: None,
+            vendor_invalid_request: false,
         }
     }
 
@@ -1352,6 +1385,7 @@ impl AttemptFailure {
             retry_after,
             transport_failure: None,
             account_hold: None,
+            vendor_invalid_request: false,
         }
     }
 
@@ -1362,6 +1396,16 @@ impl AttemptFailure {
 
     fn with_account_hold(mut self, signal: stravia_vendor_sdk::AccountHoldSignal) -> Self {
         self.account_hold = Some(signal);
+        self
+    }
+
+    fn with_vendor_invalid_request(mut self) -> Self {
+        self.vendor_invalid_request = true;
+        self
+    }
+
+    fn with_client_status(mut self, status: Option<u16>) -> Self {
+        self.error.upstream_status = status.filter(|status| *status >= 400);
         self
     }
 
@@ -1389,6 +1433,7 @@ impl AttemptFailure {
             retry_after: None,
             transport_failure: None,
             account_hold: None,
+            vendor_invalid_request: false,
         }
     }
 
@@ -2793,6 +2838,7 @@ async fn finish_vendor_failure(
     if lifecycle.committed()
         && failure.is_upstream()
         && failure.error.code != "deadline_exceeded"
+        && !failure.vendor_invalid_request
         && !request_level_failure(&failure)
     {
         policy.record_failure(target, failure.retry_after);
@@ -2831,6 +2877,18 @@ fn classify_vendor_error(error: anyhow::Error) -> AttemptFailure {
                 .with_status(error.upstream_status())
                 .with_diagnostic_message(error.diagnostic_message().map(str::to_owned))
                 .with_account_hold(signal);
+            }
+            if error.is_vendor_invalid_request() {
+                return AttemptFailure::upstream(
+                    stravia_runtime_contract::protocol::ir::AiErrorKind::InvalidRequest,
+                    error.upstream_status(),
+                    "upstream_invalid_request",
+                    "Vendor rejected request as invalid",
+                    None,
+                )
+                .with_client_status(Some(400))
+                .with_diagnostic_message(error.diagnostic_message().map(str::to_owned))
+                .with_vendor_invalid_request();
             }
             if error.is_upstream_failure() {
                 return classify_upstream_failure(
@@ -2923,6 +2981,18 @@ fn classify_vendor_kind(
         .with_status(upstream_status)
         .with_diagnostic_message(diagnostic_message)
         .with_account_hold(signal);
+    }
+    if kind.is_vendor_invalid_request() {
+        return AttemptFailure::upstream(
+            stravia_runtime_contract::protocol::ir::AiErrorKind::InvalidRequest,
+            upstream_status,
+            "upstream_invalid_request",
+            "Vendor rejected request as invalid",
+            None,
+        )
+        .with_client_status(Some(400))
+        .with_diagnostic_message(diagnostic_message)
+        .with_vendor_invalid_request();
     }
     let model_error_kind = kind.model_error_kind();
     let retry_after = kind.retry_after();
@@ -3022,6 +3092,44 @@ fn stream_delta_failure(delta: &AiStreamDelta, preserve_upstream_error: bool) ->
     }
 }
 
+async fn provider_vendor(gateway: &Gateway, provider_id: &str) -> Option<String> {
+    gateway
+        .storage
+        .providers()
+        .get(provider_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|provider| {
+            crate::router::vendor_rejection::normalize_vendor(provider.vendor.as_deref())
+        })
+}
+
+async fn retain_non_excluded_vendors(
+    gateway: &Gateway,
+    policy: &mut RouteAttemptPolicy,
+    excluded_vendors: &std::collections::HashSet<String>,
+) {
+    let mut vendor_by_provider = std::collections::HashMap::new();
+    let provider_ids: Vec<String> = policy
+        .candidates()
+        .map(|candidate| candidate.provider_id().to_string())
+        .collect();
+    for provider_id in provider_ids {
+        if vendor_by_provider.contains_key(&provider_id) {
+            continue;
+        }
+        let vendor = provider_vendor(gateway, &provider_id).await;
+        vendor_by_provider.insert(provider_id, vendor);
+    }
+    policy.retain(|candidate| {
+        vendor_by_provider
+            .get(candidate.provider_id().as_str())
+            .and_then(Option::as_deref)
+            .is_none_or(|vendor| !excluded_vendors.contains(vendor))
+    });
+}
+
 /// Records an upstream failure on an early-return path that never reaches
 /// `RouteAttemptPolicy::record_failure`. Local preparation/validation failures
 /// are excluded; dropping/skipping the policy only releases their reservation.
@@ -3030,7 +3138,7 @@ fn record_upstream_failure(
     target: &SelectedTarget,
     failure: &AttemptFailure,
 ) {
-    if failure.is_upstream() && !request_level_failure(failure) {
+    if failure.is_upstream() && !failure.vendor_invalid_request && !request_level_failure(failure) {
         attempts.state().record_failure_with_retry_after(
             target,
             attempts.current_epoch(),

@@ -235,6 +235,7 @@ impl Gateway {
         let mut last_error: Option<RouteFailure> = None;
         let mut vendor_leases: BTreeMap<String, PreparedVendorExecution> = BTreeMap::new();
         let mut excluded = std::collections::HashSet::new();
+        let mut excluded_vendors = std::collections::HashSet::<String>::new();
         'targets: loop {
             let mut policy = loop {
                 let version = self.rpm_admission.version();
@@ -260,10 +261,43 @@ impl Gateway {
                 let mut policy = match selection {
                     Ok(policy) => policy,
                     Err(
-                        SelectionError::NoEligibleTarget | SelectionError::MixedAllowanceExclusions,
+                        SelectionError::NoEligibleTarget
+                        | SelectionError::MixedAllowanceExclusions
+                        | SelectionError::VendorRequestRejected,
                     ) if last_error.is_some() => break 'targets,
                     Err(error) => return Err(selection_error(error)),
                 };
+                if !excluded_vendors.is_empty() {
+                    let mut vendor_by_provider = std::collections::HashMap::new();
+                    let provider_ids: Vec<String> = policy
+                        .candidates()
+                        .map(|candidate| candidate.provider_id().to_string())
+                        .collect();
+                    for provider_id in provider_ids {
+                        if vendor_by_provider.contains_key(&provider_id) {
+                            continue;
+                        }
+                        let vendor = self
+                            .storage
+                            .providers()
+                            .get(&provider_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|provider| {
+                                crate::router::vendor_rejection::normalize_vendor(
+                                    provider.vendor.as_deref(),
+                                )
+                            });
+                        vendor_by_provider.insert(provider_id, vendor);
+                    }
+                    policy.retain(|candidate| {
+                        vendor_by_provider
+                            .get(candidate.provider_id().as_str())
+                            .and_then(Option::as_deref)
+                            .is_none_or(|vendor| !excluded_vendors.contains(vendor))
+                    });
+                }
                 let wait = self.rpm_admission.filter_candidates(
                     &mut policy,
                     &context.root_request,
@@ -588,6 +622,26 @@ impl Gateway {
                             None,
                             Some(&diagnostic),
                         );
+                        if failure.vendor_invalid_request {
+                            policy.skip_current();
+                            if let Some(vendor) = self
+                                .storage
+                                .providers()
+                                .get(target.provider_id().as_str())
+                                .await
+                                .ok()
+                                .flatten()
+                                .and_then(|provider| {
+                                    crate::router::vendor_rejection::normalize_vendor(
+                                        provider.vendor.as_deref(),
+                                    )
+                                })
+                            {
+                                excluded_vendors.insert(vendor);
+                            }
+                            last_error = Some(failure);
+                            break;
+                        }
                         let Some(kind) = failure.retry_kind.clone() else {
                             return Err(failure.error);
                         };
@@ -809,6 +863,7 @@ struct RouteFailure {
     code: &'static str,
     /// 上游请求是否已经发出。取消、未发送的本地失败不得计入上游错误。
     upstream_started: bool,
+    vendor_invalid_request: bool,
 }
 
 impl RouteFailure {
@@ -825,6 +880,17 @@ impl RouteFailure {
                 retry_after: None,
                 code: "provider_account_held",
                 upstream_started: true,
+                vendor_invalid_request: false,
+            };
+        }
+        if runtime.is_some_and(RuntimeError::is_vendor_invalid_request) {
+            return Self {
+                error,
+                retry_kind: Some(AiErrorKind::InvalidRequest),
+                retry_after: None,
+                code: "upstream_invalid_request",
+                upstream_started: true,
+                vendor_invalid_request: true,
             };
         }
         let retry_kind = runtime
@@ -875,6 +941,7 @@ impl RouteFailure {
             retry_after,
             code,
             upstream_started,
+            vendor_invalid_request: false,
         }
     }
 
@@ -1033,5 +1100,8 @@ fn selection_error(error: SelectionError) -> anyhow::Error {
         }
         SelectionError::AccountHeld => anyhow::Error::new(super::account_held_error()),
         SelectionError::MediaPlanExhausted => anyhow::anyhow!("Route has no eligible Target"),
+        SelectionError::VendorRequestRejected => {
+            anyhow::anyhow!("Request was rejected as invalid by all eligible provider vendors")
+        }
     }
 }

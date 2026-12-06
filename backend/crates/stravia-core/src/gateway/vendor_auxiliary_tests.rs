@@ -583,6 +583,15 @@ async fn synthetic_oauth_provider(
     vendor: &str,
     expired: bool,
 ) -> anyhow::Result<crate::db::models::Provider> {
+    synthetic_oauth_provider_named(gateway, vendor, &format!("synthetic {vendor}"), expired).await
+}
+
+async fn synthetic_oauth_provider_named(
+    gateway: &Gateway,
+    vendor: &str,
+    name: &str,
+    expired: bool,
+) -> anyhow::Result<crate::db::models::Provider> {
     let (channel, protocol, base_url) = match vendor {
         "antigravity" => (
             "oauth",
@@ -653,7 +662,7 @@ async fn synthetic_oauth_provider(
         .create_provider_with_oauth_session(
             &session.session_id,
             CreateProvider {
-                name: Some(format!("synthetic {vendor}")),
+                name: Some(name.to_owned()),
                 source: ProviderSourceInput::Custom {
                     vendor: vendor.into(),
                     channel: channel.into(),

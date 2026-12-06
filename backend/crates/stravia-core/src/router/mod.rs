@@ -3,6 +3,7 @@ pub(crate) mod continuation;
 mod matcher;
 pub(crate) mod selection;
 pub mod selector;
+pub(crate) mod vendor_rejection;
 
 pub(crate) use continuation::{
     ContinuationLookup, ContinuationTarget, GenerationParentTarget, clear_previous_response_id,

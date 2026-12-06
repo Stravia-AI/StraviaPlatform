@@ -40,6 +40,9 @@ pub(crate) enum SelectionError {
     AccountHeld,
     /// A fixed Media routing plan excluded every candidate Target.
     MediaPlanExhausted,
+    /// Every eligible Target belongs to a provider vendor that already rejected
+    /// this exact request as invalid.
+    VendorRequestRejected,
 }
 
 #[derive(Clone)]
@@ -146,9 +149,67 @@ impl RouteSelector {
         if let Some(plan) = media_plan {
             policy.retain(|target| plan.target_keys.contains(&selected_target_key(target)));
         }
+        let rejected_vendors = self
+            .policy_state
+            .rejected_vendors(principal, &route.id, request)
+            .await;
+        let vendor_by_provider = if rejected_vendors.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            self.provider_vendor_map(route).await?
+        };
+        if !rejected_vendors.is_empty() {
+            policy.retain(|target| {
+                vendor_by_provider
+                    .get(target.provider_id().as_str())
+                    .and_then(Option::as_deref)
+                    .is_none_or(|vendor| !rejected_vendors.contains(vendor))
+            });
+        }
         if policy.is_empty() {
+            if !rejected_vendors.is_empty() {
+                let mut any_vendor_rejected = false;
+                let mut any_non_rejected = false;
+                for target in route.targets.iter().filter(|target| {
+                    let key = target_key(target.provider_id().as_str(), target.model().as_str());
+                    target.enabled
+                        && eligible.contains(&key)
+                        && media_plan.is_none_or(|plan| plan.target_keys.contains(&key))
+                }) {
+                    let rejected = vendor_by_provider
+                        .get(target.provider_id().as_str())
+                        .and_then(Option::as_deref)
+                        .is_some_and(|vendor| rejected_vendors.contains(vendor));
+                    if rejected {
+                        any_vendor_rejected = true;
+                    } else {
+                        any_non_rejected = true;
+                    }
+                }
+                if any_vendor_rejected && !any_non_rejected {
+                    return Err(SelectionError::VendorRequestRejected);
+                }
+            }
+            let remaining_eligible = if rejected_vendors.is_empty() {
+                eligible
+            } else {
+                route
+                    .targets
+                    .iter()
+                    .filter(|target| {
+                        let key = target_key(target.provider_id().as_str(), target.model().as_str());
+                        target.enabled
+                            && eligible.contains(&key)
+                            && vendor_by_provider
+                                .get(target.provider_id().as_str())
+                                .and_then(Option::as_deref)
+                                .is_none_or(|vendor| !rejected_vendors.contains(vendor))
+                    })
+                    .map(|target| target_key(target.provider_id().as_str(), target.model().as_str()))
+                    .collect()
+            };
             let error = self
-                .empty_selection_error(route, &eligible, &snapshot)
+                .empty_selection_error(route, &remaining_eligible, &snapshot)
                 .await
                 .map_err(SelectionError::SchedulingEvidence)?;
             return Err(match error {
@@ -159,6 +220,30 @@ impl RouteSelector {
             });
         }
         Ok(policy)
+    }
+
+    async fn provider_vendor_map(
+        &self,
+        route: &RouteConfig,
+    ) -> Result<std::collections::HashMap<String, Option<String>>, SelectionError> {
+        let mut vendors = std::collections::HashMap::new();
+        for target in route.targets.iter().filter(|target| target.enabled) {
+            let provider_id = target.provider_id().as_str();
+            if vendors.contains_key(provider_id) {
+                continue;
+            }
+            let vendor = self
+                .storage
+                .providers()
+                .get(provider_id)
+                .await
+                .map_err(SelectionError::SchedulingEvidence)?
+                .and_then(|provider| {
+                    super::vendor_rejection::normalize_vendor(provider.vendor.as_deref())
+                });
+            vendors.insert(provider_id.to_owned(), vendor);
+        }
+        Ok(vendors)
     }
 
     /// Assemble scheduling for an operation that has no generation history,
@@ -2071,6 +2156,151 @@ mod tests {
             .await
             .expect("snapshot after delete");
         assert_eq!(costs(snapshot), Some((None, None)));
+
+        gateway.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn selector_excludes_rejected_vendor_family_for_exact_request_only() {
+        use crate::config::GatewayConfig;
+        use crate::db::models::{CreateProvider, ProviderCredentialInput, ProviderSourceInput};
+        use crate::provider_models::CreateManualProviderModel;
+
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let gateway = crate::Gateway::from_storage(
+            GatewayConfig {
+                data_dir: data_dir.path().to_path_buf(),
+                ..GatewayConfig::default()
+            },
+            Arc::new(MemoryStorage::new(Vec::new(), Vec::new(), Vec::new())),
+        )
+        .await
+        .expect("gateway");
+
+        let mut provider_ids = Vec::new();
+        for (name, vendor, protocol) in [
+            ("openai-1", "openai", "openai-compatible"),
+            ("openai-2", "openai", "openai-compatible"),
+            ("fallback-1", "custom", "openai-compatible"),
+        ] {
+            let provider = gateway
+                .admin()
+                .create_provider(CreateProvider {
+                    name: Some(name.into()),
+                    source: ProviderSourceInput::Custom {
+                        vendor: vendor.into(),
+                        channel: "default".into(),
+                        protocol: Some(protocol.into()),
+                        base_url: "http://127.0.0.1:9".into(),
+                        models_source: None,
+                        static_models: None,
+                    },
+                    credential: ProviderCredentialInput::None,
+                    vendor_options: Default::default(),
+                    proxy_mode: "none".into(),
+                })
+                .await
+                .expect("provider");
+            gateway
+                .admin()
+                .create_manual_provider_model(
+                    &provider.id,
+                    "model",
+                    CreateManualProviderModel {
+                        template_id: None,
+                        metadata: serde_json::json!({
+                            "id": "model",
+                            "modalities": {"input": ["text"], "output": ["text"]}
+                        }),
+                    },
+                )
+                .await
+                .expect("manual model");
+            provider_ids.push(provider.id);
+        }
+
+        let selector = RouteSelector::new(
+            gateway.storage.clone(),
+            CacheAffinity::default(),
+            no_continuation(),
+            gateway.route_policy_state.clone(),
+            gateway.custom_currency.clone(),
+        );
+        let owner = principal();
+        let bad_req = AiRequest::new("route", vec![user_item("rejected payload")]);
+        let other_req = AiRequest::new("route", vec![user_item("different payload")]);
+
+        let mixed_route = route(vec![
+            target(&provider_ids[0], 10),
+            target(&provider_ids[1], 10),
+            target(&provider_ids[2], 1),
+        ]);
+        let ag_only_route = route(vec![
+            target(&provider_ids[0], 10),
+            target(&provider_ids[1], 10),
+        ]);
+
+        gateway
+            .route_policy_state
+            .record_vendor_rejection(&owner, &mixed_route.id, &bad_req, "openai")
+            .await;
+
+        // 相同精确请求跳过全部 antigravity provider，直接路由到非同类 fallback。
+        let mut policy = selector
+            .select(
+                &owner,
+                &mixed_route,
+                &bad_req,
+                None,
+                None,
+                100,
+                &CooldownAttempts::default(),
+                &crate::router::GenerationParentTarget::Unresolved,
+            )
+            .await
+            .expect("mixed route should fall back to non-rejected vendor");
+        let candidates: Vec<String> = policy
+            .candidates()
+            .map(|candidate| candidate.provider_id().to_string())
+            .collect();
+        assert_eq!(candidates, vec![provider_ids[2].clone()]);
+        assert_eq!(
+            policy.next_healthy().map(|t| t.provider_id().to_string()),
+            Some(provider_ids[2].clone())
+        );
+
+        // 仅含 antigravity 的路由对相同精确请求直接返回 VendorRequestRejected。
+        let err = selector
+            .select(
+                &owner,
+                &ag_only_route,
+                &bad_req,
+                None,
+                None,
+                100,
+                &CooldownAttempts::default(),
+                &crate::router::GenerationParentTarget::Unresolved,
+            )
+            .await
+            .err()
+            .expect("all-antigravity route should reject repeat");
+        assert!(matches!(err, SelectionError::VendorRequestRejected));
+
+        // 不同请求内容不受影响，仍可选中 antigravity。
+        let mut other_policy = selector
+            .select(
+                &owner,
+                &ag_only_route,
+                &other_req,
+                None,
+                None,
+                100,
+                &CooldownAttempts::default(),
+                &crate::router::GenerationParentTarget::Unresolved,
+            )
+            .await
+            .expect("different request should still route to antigravity");
+        assert!(other_policy.next_healthy().is_some());
 
         gateway.shutdown().await;
     }

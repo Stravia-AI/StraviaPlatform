@@ -1917,6 +1917,7 @@ impl RunObserver {
                                 | "compaction_target_mismatch"
                                 | "invalid_compaction_state"
                                 | "vendor_request_invalid"
+                                | "invalid_request"
                                 | "compaction_conflict"
                                 | "protocol_lossy_rejected"
                                 | "STRAVIA_PROTOCOL_LOSSY_REJECTED"

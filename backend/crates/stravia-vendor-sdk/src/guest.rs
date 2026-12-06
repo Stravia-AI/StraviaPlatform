@@ -15,6 +15,7 @@ pub use crate::bindings::stravia::vendor::types::{
 };
 
 const ACCOUNT_HOLD_SIGNAL_PREFIX: &str = "account_hold:v1:";
+const VENDOR_INVALID_REQUEST_TAG: &str = "vendor_invalid_request";
 const MAX_ACCOUNT_HOLD_SIGNAL_LEN: usize = 10 * 1024;
 const MAX_ACCOUNT_HOLD_URL_LEN: usize = 4096;
 
@@ -222,6 +223,30 @@ impl ErrorKind {
         })
     }
 
+    /// Upstream failure indicating the vendor rejected this request as invalid
+    /// for the vendor family as a whole (not an account/target health failure).
+    /// Carried across the WIT boundary via `model-error-kind::other(string)`.
+    pub fn upstream_vendor_invalid_request() -> Self {
+        Self::Upstream(UpstreamFailure {
+            model_error_kind: Some(ModelErrorKind::Other(
+                VENDOR_INVALID_REQUEST_TAG.to_owned(),
+            )),
+            retry_after_milliseconds: None,
+            transport_failure: None,
+        })
+    }
+
+    pub fn is_vendor_invalid_request(&self) -> bool {
+        matches!(
+            self,
+            Self::Upstream(failure)
+                if matches!(
+                    failure.model_error_kind.as_ref(),
+                    Some(ModelErrorKind::Other(tag)) if tag == VENDOR_INVALID_REQUEST_TAG
+                )
+        )
+    }
+
     pub fn account_hold_signal(&self) -> Option<AccountHoldSignal> {
         match self {
             Self::Upstream(failure) => failure
@@ -234,7 +259,14 @@ impl ErrorKind {
 
     pub fn model_error_kind(&self) -> Option<stravia_protocol_contract::protocol::ir::AiErrorKind> {
         match self {
-            Self::Upstream(failure) => failure.model_error_kind.as_ref().map(Into::into),
+            Self::Upstream(failure) => failure.model_error_kind.as_ref().map(|kind| {
+                if matches!(kind, ModelErrorKind::Other(tag) if tag == VENDOR_INVALID_REQUEST_TAG)
+                {
+                    stravia_protocol_contract::protocol::ir::AiErrorKind::InvalidRequest
+                } else {
+                    kind.into()
+                }
+            }),
             _ => None,
         }
     }
@@ -1749,5 +1781,24 @@ mod profile_admission_tests {
         let error = admit_provider::<MultiProfileGuest>(Operation::Infer, &snapshot("gamma"))
             .expect_err("unknown profile must be rejected");
         assert!(matches!(error.kind, ErrorKind::Unsupported));
+    }
+
+    #[test]
+    fn upstream_vendor_invalid_request_roundtrips_signal_and_kind() {
+        let kind = ErrorKind::upstream_vendor_invalid_request();
+        assert!(kind.is_vendor_invalid_request());
+        assert!(kind.is_upstream_failure());
+        assert_eq!(
+            kind.model_error_kind(),
+            Some(stravia_protocol_contract::protocol::ir::AiErrorKind::InvalidRequest)
+        );
+        assert_eq!(kind.retry_after(), None);
+        assert!(kind.account_hold_signal().is_none());
+
+        let normal_invalid = ErrorKind::upstream(
+            Some(stravia_protocol_contract::protocol::ir::AiErrorKind::InvalidRequest),
+            None,
+        );
+        assert!(!normal_invalid.is_vendor_invalid_request());
     }
 }

@@ -191,6 +191,7 @@ pub(super) fn model_turn_error_status(
         | "compaction_target_mismatch"
         | "invalid_compaction_state"
         | "vendor_request_invalid"
+        | "upstream_invalid_request"
         | "compaction_conflict"
         | "tool_namespace_collision"
         | "invalid_request" => StatusCode::BAD_REQUEST,

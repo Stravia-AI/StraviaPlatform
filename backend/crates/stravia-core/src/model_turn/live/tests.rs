@@ -700,3 +700,22 @@ fn resource_exhausted_plugin_error_preserves_diagnostic_message() {
         Some("request JSON exceeds host codec request size limit")
     );
 }
+
+#[test]
+fn vendor_invalid_request_preserves_upstream_429_diagnostic_and_maps_client_400() {
+    let runtime_error = stravia_vendor_runtime::RuntimeError::from_guest(
+        stravia_vendor_sdk::ErrorKind::upstream_vendor_invalid_request(),
+        "Resource has been exhausted (e.g. check quota).".into(),
+        Some(429),
+    );
+    let failure = super::classify_vendor_error(runtime_error.into());
+    assert!(failure.vendor_invalid_request);
+    assert!(failure.is_upstream());
+    assert_eq!(failure.error.code, "upstream_invalid_request");
+    assert_eq!(failure.error.upstream_status, Some(400));
+    assert_eq!(failure.diagnostic.status_code, Some(429));
+    assert_eq!(
+        failure.diagnostic.message.as_deref(),
+        Some("Resource has been exhausted (e.g. check quota).")
+    );
+}

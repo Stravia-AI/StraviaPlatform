@@ -170,6 +170,7 @@ pub struct RoutePolicyState {
     inner: Arc<Mutex<RoutePolicyStateInner>>,
     runtime_cache: RuntimeCache,
     pricing_namespace: Arc<str>,
+    vendor_rejections: super::vendor_rejection::VendorRejectionCache,
 }
 
 /// Failure and cooldown bookkeeping for one target. Entries are never removed, so the
@@ -324,12 +325,38 @@ impl Default for RoutePolicyState {
 
 impl RoutePolicyState {
     pub(crate) fn new(runtime_cache: RuntimeCache) -> Self {
+        let vendor_rejections =
+            super::vendor_rejection::VendorRejectionCache::new(runtime_cache.clone());
         Self {
             origin: Instant::now(),
             inner: Arc::new(Mutex::new(RoutePolicyStateInner::default())),
             runtime_cache,
             pricing_namespace: uuid::Uuid::new_v4().to_string().into(),
+            vendor_rejections,
         }
+    }
+
+    pub(crate) async fn rejected_vendors(
+        &self,
+        principal: &stravia_runtime_contract::Principal,
+        route_id: &str,
+        request: &AiRequest,
+    ) -> HashSet<String> {
+        self.vendor_rejections
+            .rejected_vendors(principal, route_id, request)
+            .await
+    }
+
+    pub(crate) async fn record_vendor_rejection(
+        &self,
+        principal: &stravia_runtime_contract::Principal,
+        route_id: &str,
+        request: &AiRequest,
+        vendor: &str,
+    ) {
+        self.vendor_rejections
+            .record_rejection(principal, route_id, request, vendor)
+            .await;
     }
 
     pub fn now_ms(&self) -> u64 {

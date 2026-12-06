@@ -35,7 +35,7 @@ impl CacheClass {
             "credential_mappings" => Self::CredentialMappings,
             "generation.materialized" => Self::Materialized,
             "generation.catalog" => Self::Catalog,
-            "affinity" => Self::Affinity,
+            "affinity" | "vendor_rejection" => Self::Affinity,
             _ => Self::Opportunistic,
         }
     }
