@@ -594,6 +594,7 @@ async fn synthetic_oauth_provider(
             "open-responses",
             "https://chatgpt.com/backend-api/codex",
         ),
+        "xai-grok" => ("grok", "cursor-run-inference-v1", "https://api2.cursor.sh"),
         _ => anyhow::bail!("undeclared synthetic OAuth vendor"),
     };
     let session = gateway
@@ -1857,7 +1858,10 @@ async fn codex_oauth_refresh_preserves_cached_allowance_and_reconnect_clears_inv
     let observed = with_real_time_limit(server.task).await???;
     assert_eq!(observed.len(), 4);
     assert_eq!(observed[0].path, "/backend-api/wham/usage");
-    assert_eq!(observed[1].path, "/backend-api/wham/rate-limit-reset-credits");
+    assert_eq!(
+        observed[1].path,
+        "/backend-api/wham/rate-limit-reset-credits"
+    );
     assert_eq!(observed[2].path, "/oauth/token");
     assert_eq!(observed[3].path, "/oauth/token");
     Ok(())
@@ -4331,6 +4335,201 @@ async fn model_sync_recovers_missing_model_when_route_keeps_stale_overridden_eff
             }
         ))
     );
+
+    gateway.shutdown().await;
+    server.task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn grok_allowance_maps_plan_usage_and_spend_limit_to_supported_kinds() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::admin::provider_allowance::{
+        ProviderAllowanceBillingKind, ProviderAllowanceBillingPeriod,
+    };
+
+    fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn write_varint(out: &mut Vec<u8>, field: u32, value: u64) {
+        encode_varint(out, ((field as u64) << 3) | 0);
+        encode_varint(out, value);
+    }
+
+    fn write_f64(out: &mut Vec<u8>, field: u32, value: f64) {
+        encode_varint(out, ((field as u64) << 3) | 1);
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_bytes(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
+        encode_varint(out, ((field as u64) << 3) | 2);
+        encode_varint(out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+
+    // 复现真实抓取的 Free 套餐响应（仅有 total_percent_used=0.5，无 limit/spend_limit）
+    // 以及 Pro 套餐含 plan_usage 金额与 spend_limit_usage 的完整响应。
+    let free_usage = {
+        let mut plan_usage = Vec::new();
+        write_varint(&mut plan_usage, 1, 1);
+        write_varint(&mut plan_usage, 3, 1);
+        write_f64(&mut plan_usage, 14, 0.5);
+
+        let mut spend_limit = Vec::new();
+        write_varint(&mut spend_limit, 5, 0);
+
+        let mut body = Vec::new();
+        write_varint(&mut body, 1, 1_796_468_010_497);
+        write_varint(&mut body, 2, 1_799_146_410_497);
+        write_bytes(&mut body, 3, &plan_usage);
+        write_bytes(&mut body, 4, &spend_limit);
+        body
+    };
+    let free_plan_info = {
+        let mut inner = Vec::new();
+        write_bytes(&mut inner, 1, b"Free");
+        write_bytes(&mut inner, 3, b"Free");
+        write_varint(&mut inner, 4, 1_799_146_410_497);
+        let mut body = Vec::new();
+        write_bytes(&mut body, 1, &inner);
+        body
+    };
+
+    let pro_usage = {
+        let mut plan_usage = Vec::new();
+        write_varint(&mut plan_usage, 1, 500);
+        write_varint(&mut plan_usage, 2, 500);
+        write_varint(&mut plan_usage, 4, 1500);
+        write_varint(&mut plan_usage, 5, 2000);
+        write_f64(&mut plan_usage, 14, 25.0);
+
+        let mut spend_limit = Vec::new();
+        write_varint(&mut spend_limit, 5, 5000);
+        write_varint(&mut spend_limit, 6, 1250);
+        write_varint(&mut spend_limit, 7, 3750);
+
+        let mut body = Vec::new();
+        write_varint(&mut body, 1, 1_796_468_010_497);
+        write_varint(&mut body, 2, 1_799_146_410_497);
+        write_bytes(&mut body, 3, &plan_usage);
+        write_bytes(&mut body, 4, &spend_limit);
+        write_varint(&mut body, 6, 1);
+        body
+    };
+    let pro_plan_info = {
+        let mut inner = Vec::new();
+        write_bytes(&mut inner, 1, b"Pro");
+        write_varint(&mut inner, 2, 2000);
+        write_bytes(&mut inner, 3, b"$20/mo");
+        write_varint(&mut inner, 4, 1_799_146_410_497);
+        let mut body = Vec::new();
+        write_bytes(&mut body, 1, &inner);
+        body
+    };
+
+    let usage_calls = Arc::new(AtomicUsize::new(0));
+    let plan_calls = Arc::new(AtomicUsize::new(0));
+    let usage_calls_handler = Arc::clone(&usage_calls);
+    let plan_calls_handler = Arc::clone(&plan_calls);
+    let server = local_tls_server(4, move |request| match request.path.as_str() {
+        "/aiserver.v1.DashboardService/GetCurrentPeriodUsage" => {
+            if usage_calls_handler.fetch_add(1, Ordering::SeqCst) == 0 {
+                LocalResponse::protobuf(free_usage.clone())
+            } else {
+                LocalResponse::protobuf(pro_usage.clone())
+            }
+        }
+        "/aiserver.v1.DashboardService/GetPlanInfo" => {
+            if plan_calls_handler.fetch_add(1, Ordering::SeqCst) == 0 {
+                LocalResponse::protobuf(free_plan_info.clone())
+            } else {
+                LocalResponse::protobuf(pro_plan_info.clone())
+            }
+        }
+        other => panic!("unexpected Cursor dashboard request: {other}"),
+    })
+    .await?;
+
+    let (_directory, gateway) = gateway_for(&server, &["xai-grok"]).await?;
+    let provider = synthetic_oauth_provider(&gateway, "xai-grok", false).await?;
+
+    let free_snapshot =
+        with_real_time_limit(gateway.admin().refresh_provider_allowance(&provider.id))
+            .await??
+            .expect("xai-grok supports allowance");
+    assert_eq!(
+        free_snapshot.status,
+        ProviderAllowanceStatus::Fresh,
+        "unexpected error: {:?}",
+        free_snapshot.error
+    );
+    assert_eq!(free_snapshot.error, None);
+    assert_eq!(free_snapshot.plan_label.as_deref(), Some("Free"));
+    assert_eq!(free_snapshot.billing, None);
+    assert_eq!(free_snapshot.allowances.len(), 1);
+    let free_cycle = &free_snapshot.allowances[0];
+    assert_eq!(free_cycle.key, "billing_cycle");
+    assert_eq!(free_cycle.kind, AllowanceKind::QuotaWindow);
+    assert_eq!(free_cycle.used_percent, Some(0.5));
+    assert_eq!(free_cycle.window_seconds, Some(2_678_400));
+    assert_eq!(free_cycle.reset_at, Some(1_799_146_410_497));
+    assert_eq!(free_cycle.condition, Some(AllowanceCondition::Normal));
+
+    let pro_snapshot =
+        with_real_time_limit(gateway.admin().refresh_provider_allowance(&provider.id))
+            .await??
+            .expect("xai-grok supports allowance");
+    assert_eq!(
+        pro_snapshot.status,
+        ProviderAllowanceStatus::Fresh,
+        "unexpected error: {:?}",
+        pro_snapshot.error
+    );
+    assert_eq!(pro_snapshot.error, None);
+    assert_eq!(pro_snapshot.plan_label.as_deref(), Some("Pro"));
+    let billing = pro_snapshot.billing.expect("Pro subscription billing");
+    assert_eq!(billing.kind, ProviderAllowanceBillingKind::Subscription);
+    assert_eq!(billing.period, Some(ProviderAllowanceBillingPeriod::Month));
+    let price = billing.price.expect("Pro price");
+    assert_eq!(price.amount, "20");
+    assert_eq!(price.currency, "USD");
+    assert_eq!(pro_snapshot.allowances.len(), 2);
+
+    let pro_cycle = pro_snapshot
+        .allowances
+        .iter()
+        .find(|item| item.key == "billing_cycle")
+        .expect("billing_cycle item");
+    assert_eq!(pro_cycle.kind, AllowanceKind::QuotaWindow);
+    assert_eq!(pro_cycle.used.as_ref().map(|a| a.value), Some(5.0));
+    assert_eq!(pro_cycle.remaining.as_ref().map(|a| a.value), Some(15.0));
+    assert_eq!(pro_cycle.limit.as_ref().map(|a| a.value), Some(20.0));
+    assert_eq!(pro_cycle.used_percent, Some(25.0));
+    assert_eq!(pro_cycle.window_seconds, Some(2_678_400));
+
+    let extra = pro_snapshot
+        .allowances
+        .iter()
+        .find(|item| item.key == "extra_usage")
+        .expect("extra_usage item");
+    assert_eq!(extra.kind, AllowanceKind::Balance);
+    assert_eq!(extra.used.as_ref().map(|a| a.value), Some(12.5));
+    assert_eq!(extra.remaining.as_ref().map(|a| a.value), Some(37.5));
+    assert_eq!(extra.limit.as_ref().map(|a| a.value), Some(50.0));
+    assert_eq!(extra.used_percent, Some(25.0));
+    assert_eq!(extra.condition, Some(AllowanceCondition::Normal));
 
     gateway.shutdown().await;
     server.task.await??;
