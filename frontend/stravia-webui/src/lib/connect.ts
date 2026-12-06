@@ -16,6 +16,7 @@ export type CliToolId =
   | 'deepseek-harness'
   | 'pi'
   | 'omp'
+  | 'antigravity'
 
 export interface ClaudeModelMappings {
   defaultModel: string
@@ -88,6 +89,12 @@ export const CLI_TOOLS: ReadonlyArray<{
   },
   { id: 'pi', name: 'Pi', protocol: 'open-responses', description: m.connect_tool_pi_description },
   { id: 'omp', name: 'OMP', protocol: 'open-responses', description: m.connect_tool_omp_description },
+  {
+    id: 'antigravity',
+    name: 'Antigravity / agy CLI',
+    protocol: 'openai-compatible',
+    description: m.connect_tool_antigravity_description,
+  },
 ]
 
 export function defineClientModel(model: Route): ClientModelDefinition {

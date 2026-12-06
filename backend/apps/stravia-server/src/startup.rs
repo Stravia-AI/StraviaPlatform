@@ -319,6 +319,7 @@ mod tests {
             "/api/v1/setup/claim",
             "/v1/responses",
             "/codex/models",
+            "/antigravity/models",
             "/mcp",
         ] {
             let response = client
