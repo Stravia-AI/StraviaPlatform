@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer, type ViteDevServer } from 'vite'
 import { parseBackendPort, resolveAvailableBackendPort } from '../scripts/dev-server-port.ts'
-import config from '../vite.config'
+import config, { stripLegacyFontFallbacks } from '../vite.config'
 
 const originalPort = process.env.STRAVIA_PORT
 
@@ -133,5 +133,29 @@ describe('Vite development proxy', () => {
     expect(await resolveAvailableBackendPort('127.0.0.1', freePort)).toBe(freePort)
     expect(() => parseBackendPort('0')).toThrow('STRAVIA_PORT must be an integer between 1 and 65535')
     expect(() => parseBackendPort('abc')).toThrow('STRAVIA_PORT must be an integer between 1 and 65535')
+  })
+})
+
+describe('stripLegacyFontFallbacks', () => {
+  test('drops woff and truetype fallbacks from KaTeX and IBM Plex when woff2 is present', () => {
+    const css = [
+      `@font-face{font-family:KaTeX_AMS;src:url(fonts/KaTeX_AMS-Regular.woff2) format("woff2"),url(fonts/KaTeX_AMS-Regular.woff) format("woff"),url(fonts/KaTeX_AMS-Regular.ttf) format("truetype")}`,
+      `@font-face { font-family: 'IBM Plex Sans'; font-weight: 400; src: url(./files/ibm-plex-sans-latin-400-normal.woff2) format('woff2'), url(./files/ibm-plex-sans-latin-400-normal.woff) format('woff'); }`,
+    ].join('\n')
+
+    const result = stripLegacyFontFallbacks(css)
+    expect(result).toContain('url(fonts/KaTeX_AMS-Regular.woff2) format("woff2")')
+    expect(result).toContain("url(./files/ibm-plex-sans-latin-400-normal.woff2) format('woff2')")
+    expect(result).not.toContain('.woff)')
+    expect(result).not.toContain('.ttf)')
+    expect(result).not.toContain('truetype')
+  })
+
+  test('preserves unrelated fonts and rules without a woff2 source', () => {
+    const unrelated = `@font-face { font-family: 'OtherFont'; src: url(a.woff2) format('woff2'), url(a.woff) format('woff'); }`
+    const noWoff2 = `@font-face { font-family: 'IBM Plex Mono'; src: url(a.woff) format('woff'), url(a.ttf) format('truetype'); }`
+
+    expect(stripLegacyFontFallbacks(unrelated)).toBe(unrelated)
+    expect(stripLegacyFontFallbacks(noWoff2)).toBe(noWoff2)
   })
 })

@@ -11,15 +11,18 @@ Produces the same release artifacts as native macOS Tauri bundling:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import plistlib
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import zlib
 from pathlib import Path
 
 REQUIRED_ENTITLEMENT = "com.apple.security.cs.allow-unsigned-executable-memory"
@@ -27,6 +30,23 @@ ARCH_FILE_MARKERS = {
     "arm64": ("Mach-O 64-bit", "arm64"),
     "x86_64": ("Mach-O 64-bit", "x86_64"),
 }
+
+UDIF_SECTOR_SIZE = 512
+UDIF_CHUNK_SECTORS = 2048  # 1 MiB per zlib chunk (matches hdiutil UDZO)
+UDIF_CHUNK_BYTES = UDIF_SECTOR_SIZE * UDIF_CHUNK_SECTORS
+UDIF_CHECKSUM_TYPE_CRC32 = 2
+UDIF_CHECKSUM_SIZE_BITS = 32
+UDIF_CHUNK_RAW = 0x00000001
+UDIF_CHUNK_ZLIB = 0x80000005
+UDIF_CHUNK_TERM = 0xFFFFFFFF
+UDIF_ENTIRE_DEVICE_DESCRIPTOR = 0xFFFFFFFE
+UDIF_FLAG_FLATTENED = 1
+UDIF_IMAGE_VARIANT_DEVICE = 1
+UDIF_KOLY_VERSION = 4
+UDIF_KOLY_SIZE = 512
+UDIF_MISH_VERSION = 1
+UDIF_BUFFERS_NEEDED = UDIF_CHUNK_SECTORS + 8
+UDIF_WHOLE_DISK_NAME = "whole disk (unknown partition : 0)"
 
 
 def verify_macho_architecture(binary: Path, expected_arch: str) -> None:
@@ -172,6 +192,142 @@ def sign_updater_archive(archive_path: Path, tauri_cli_version: str) -> Path:
     return sig_path
 
 
+def _pack_udif_checksum(crc32_value: int) -> bytes:
+    return struct.pack(
+        ">III124s",
+        UDIF_CHECKSUM_TYPE_CRC32,
+        UDIF_CHECKSUM_SIZE_BITS,
+        crc32_value & 0xFFFFFFFF,
+        b"",
+    )
+
+
+def convert_raw_image_to_udzo_dmg(
+    raw_image: Path,
+    output_dmg: Path,
+    *,
+    compression_level: int = 9,
+) -> None:
+    """Wrap a raw whole-disk image (e.g., genisoimage output) in a standard
+    zlib-compressed Apple UDIF (UDZO) .dmg container."""
+    raw_size = raw_image.stat().st_size
+    if raw_size == 0:
+        raise ValueError(f"Cannot build UDZO DMG from empty image: {raw_image}")
+
+    output_dmg.parent.mkdir(parents=True, exist_ok=True)
+    runs: list[tuple[int, int, int, int, int, int]] = []
+    sector_cursor = 0
+    data_offset = 0
+    raw_crc = 0
+    data_fork_crc = 0
+
+    with raw_image.open("rb") as src, output_dmg.open("wb") as dst:
+        while True:
+            chunk = src.read(UDIF_CHUNK_BYTES)
+            if not chunk:
+                break
+            remainder = len(chunk) % UDIF_SECTOR_SIZE
+            if remainder:
+                chunk += b"\x00" * (UDIF_SECTOR_SIZE - remainder)
+
+            sector_count = len(chunk) // UDIF_SECTOR_SIZE
+            raw_crc = zlib.crc32(chunk, raw_crc)
+
+            compressed = zlib.compress(chunk, level=compression_level)
+            if len(compressed) < len(chunk):
+                payload = compressed
+                chunk_type = UDIF_CHUNK_ZLIB
+            else:
+                payload = chunk
+                chunk_type = UDIF_CHUNK_RAW
+
+            dst.write(payload)
+            data_fork_crc = zlib.crc32(payload, data_fork_crc)
+            runs.append((chunk_type, 0, sector_cursor, sector_count, data_offset, len(payload)))
+            sector_cursor += sector_count
+            data_offset += len(payload)
+
+        runs.append((UDIF_CHUNK_TERM, 0, sector_cursor, 0, data_offset, 0))
+
+        total_sectors = sector_cursor
+        data_fork_length = data_offset
+        raw_crc &= 0xFFFFFFFF
+        data_fork_crc &= 0xFFFFFFFF
+
+        blkx_header = struct.pack(
+            ">4sIQQQII24s",
+            b"mish",
+            UDIF_MISH_VERSION,
+            0,
+            total_sectors,
+            0,
+            UDIF_BUFFERS_NEEDED,
+            UDIF_ENTIRE_DEVICE_DESCRIPTOR,
+            b"",
+        )
+        blkx_bytes = b"".join(
+            [
+                blkx_header,
+                _pack_udif_checksum(raw_crc),
+                struct.pack(">I", len(runs)),
+                *(struct.pack(">IIQQQQ", *run) for run in runs),
+            ]
+        )
+
+        xml_plist = plistlib.dumps(
+            {
+                "resource-fork": {
+                    "blkx": [
+                        {
+                            "Attributes": "0x0050",
+                            "CFName": UDIF_WHOLE_DISK_NAME,
+                            "Data": blkx_bytes,
+                            "ID": "0",
+                            "Name": UDIF_WHOLE_DISK_NAME,
+                        }
+                    ],
+                    "plst": [],
+                }
+            },
+            fmt=plistlib.FMT_XML,
+            sort_keys=True,
+        )
+        xml_offset = data_fork_length
+        dst.write(xml_plist)
+
+        master_crc = zlib.crc32(struct.pack(">I", raw_crc)) & 0xFFFFFFFF
+        segment_id = hashlib.sha256(
+            struct.pack(">QQII", total_sectors, data_fork_length, raw_crc, data_fork_crc)
+        ).digest()[:16]
+
+        koly = b"".join(
+            [
+                struct.pack(
+                    ">4sIIIQQQQQII16s",
+                    b"koly",
+                    UDIF_KOLY_VERSION,
+                    UDIF_KOLY_SIZE,
+                    UDIF_FLAG_FLATTENED,
+                    0,
+                    0,
+                    data_fork_length,
+                    0,
+                    0,
+                    1,
+                    1,
+                    segment_id,
+                ),
+                _pack_udif_checksum(data_fork_crc),
+                struct.pack(">QQ120s", xml_offset, len(xml_plist), b""),
+                _pack_udif_checksum(master_crc),
+                struct.pack(">IQ12s", UDIF_IMAGE_VARIANT_DEVICE, total_sectors, b""),
+            ]
+        )
+        if len(koly) != UDIF_KOLY_SIZE:
+            raise AssertionError(f"Expected 512-byte koly trailer, got {len(koly)} bytes")
+        dst.write(koly)
+
+
 def create_dmg(app_dir: Path, output_dmg: Path, volume_name: str) -> None:
     genisoimage = shutil.which("genisoimage") or shutil.which("mkisofs")
     if not genisoimage:
@@ -179,7 +335,10 @@ def create_dmg(app_dir: Path, output_dmg: Path, volume_name: str) -> None:
 
     output_dmg.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as dmg_stage:
-        stage = Path(dmg_stage)
+        work = Path(dmg_stage)
+        stage = work / "root"
+        stage.mkdir()
+        raw_iso = work / "raw.iso"
         shutil.copytree(app_dir, stage / app_dir.name, symlinks=True)
         os.symlink("/Applications", stage / "Applications")
         subprocess.run(
@@ -193,13 +352,14 @@ def create_dmg(app_dir: Path, output_dmg: Path, volume_name: str) -> None:
                 "-apple",
                 "-no-pad",
                 "-o",
-                str(output_dmg),
+                str(raw_iso),
                 str(stage),
             ],
             check=True,
         )
-    if not output_dmg.is_file() or output_dmg.stat().st_size == 0:
-        raise SystemExit(f"Failed to create non-empty DMG: {output_dmg}")
+        convert_raw_image_to_udzo_dmg(raw_iso, output_dmg)
+    if not output_dmg.is_file() or output_dmg.stat().st_size <= UDIF_KOLY_SIZE:
+        raise SystemExit(f"Failed to create non-empty UDZO DMG: {output_dmg}")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

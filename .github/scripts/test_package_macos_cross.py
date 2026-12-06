@@ -1,9 +1,12 @@
 import importlib.util
 import json
+import os
 import plistlib
+import struct
 import tarfile
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -69,6 +72,150 @@ class PackageMacosCrossTests(unittest.TestCase):
                 self.assertIn("Stravia.app/Contents/MacOS/stravia-desktop", tar.getnames())
                 self.assertIn("Stravia.app/Contents/Info.plist", tar.getnames())
                 self.assertIn("Stravia.app/Contents/Resources/icon.icns", tar.getnames())
+
+    def test_convert_raw_image_to_udzo_dmg_roundtrip_and_checksums(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw_path = root / "raw.iso"
+            dmg_path = root / "out/stravia.dmg"
+
+            # Chunk 1 (1 MiB): highly compressible -> UDIF_CHUNK_ZLIB.
+            # Chunk 2 (1 MiB): incompressible random bytes -> UDIF_CHUNK_RAW fallback.
+            # Chunk 3 (700 bytes, non-512-aligned): padded to 1024 bytes -> UDIF_CHUNK_ZLIB.
+            chunk1 = b"Stravia macOS DMG payload\n" * (packager.UDIF_CHUNK_BYTES // 26)
+            chunk1 = chunk1.ljust(packager.UDIF_CHUNK_BYTES, b"\x00")
+            chunk2 = os.urandom(packager.UDIF_CHUNK_BYTES)
+            chunk3 = b"tail-sector-" * 58 + b"abcd"  # 700 bytes
+            raw_bytes = chunk1 + chunk2 + chunk3
+            expected_padded = raw_bytes + b"\x00" * (
+                packager.UDIF_SECTOR_SIZE - (len(raw_bytes) % packager.UDIF_SECTOR_SIZE)
+            )
+            raw_path.write_bytes(raw_bytes)
+
+            packager.convert_raw_image_to_udzo_dmg(raw_path, dmg_path)
+            dmg_bytes = dmg_path.read_bytes()
+            self.assertLess(len(dmg_bytes), len(raw_bytes))
+
+            koly = dmg_bytes[-512:]
+            (
+                sig,
+                version,
+                header_size,
+                flags,
+                running_offset,
+                data_offset,
+                data_length,
+                rsrc_offset,
+                rsrc_length,
+                seg_num,
+                seg_count,
+                seg_id,
+            ) = struct.unpack_from(">4sIIIQQQQQII16s", koly, 0)
+            self.assertEqual(sig, b"koly")
+            self.assertEqual(version, 4)
+            self.assertEqual(header_size, 512)
+            self.assertEqual(flags, 1)
+            self.assertEqual((running_offset, data_offset, rsrc_offset, rsrc_length), (0, 0, 0, 0))
+            self.assertEqual((seg_num, seg_count), (1, 1))
+            self.assertNotEqual(seg_id, b"\x00" * 16)
+
+            df_type, df_size, df_crc = struct.unpack_from(">III", koly, 80)
+            self.assertEqual((df_type, df_size), (2, 32))
+            self.assertEqual(df_crc, zlib.crc32(dmg_bytes[:data_length]) & 0xFFFFFFFF)
+
+            xml_offset, xml_length = struct.unpack_from(">QQ", koly, 216)
+            self.assertEqual(xml_offset, data_length)
+            self.assertEqual(xml_offset + xml_length + 512, len(dmg_bytes))
+
+            master_type, master_size, master_crc = struct.unpack_from(">III", koly, 352)
+            image_variant, sector_count = struct.unpack_from(">IQ", koly, 488)
+            self.assertEqual((master_type, master_size), (2, 32))
+            self.assertEqual(image_variant, 1)
+            self.assertEqual(sector_count, len(expected_padded) // 512)
+
+            plist = plistlib.loads(dmg_bytes[xml_offset : xml_offset + xml_length])
+            blkx_entries = plist["resource-fork"]["blkx"]
+            self.assertEqual(len(blkx_entries), 1)
+            mish = blkx_entries[0]["Data"]
+            (
+                mish_sig,
+                mish_ver,
+                first_sector,
+                mish_sectors,
+                mish_data_offset,
+                buffers_needed,
+                descriptor,
+            ) = struct.unpack_from(">4sIQQQII", mish, 0)
+            self.assertEqual(mish_sig, b"mish")
+            self.assertEqual(mish_ver, 1)
+            self.assertEqual(first_sector, 0)
+            self.assertEqual(mish_sectors, sector_count)
+            self.assertEqual(mish_data_offset, 0)
+            self.assertGreaterEqual(buffers_needed, packager.UDIF_CHUNK_SECTORS)
+            self.assertEqual(descriptor, packager.UDIF_ENTIRE_DEVICE_DESCRIPTOR)
+
+            blkx_csum_type, blkx_csum_size, blkx_crc = struct.unpack_from(">III", mish, 64)
+            self.assertEqual((blkx_csum_type, blkx_csum_size), (2, 32))
+            self.assertEqual(blkx_crc, zlib.crc32(expected_padded) & 0xFFFFFFFF)
+            self.assertEqual(master_crc, zlib.crc32(struct.pack(">I", blkx_crc)) & 0xFFFFFFFF)
+
+            (run_count,) = struct.unpack_from(">I", mish, 200)
+            self.assertEqual(run_count, 4)  # 3 data chunks + terminator
+            reconstructed = bytearray()
+            chunk_types: list[int] = []
+            for idx in range(run_count):
+                ctype, _comment, _sstart, scount, coff, clen = struct.unpack_from(
+                    ">IIQQQQ", mish, 204 + idx * 40
+                )
+                chunk_types.append(ctype)
+                if ctype == packager.UDIF_CHUNK_ZLIB:
+                    reconstructed.extend(zlib.decompress(dmg_bytes[coff : coff + clen]))
+                elif ctype == packager.UDIF_CHUNK_RAW:
+                    reconstructed.extend(dmg_bytes[coff : coff + clen])
+                elif ctype == packager.UDIF_CHUNK_TERM:
+                    self.assertEqual((scount, clen), (0, 0))
+                else:
+                    self.fail(f"Unexpected chunk type: {ctype:#x}")
+
+            self.assertEqual(
+                chunk_types,
+                [
+                    packager.UDIF_CHUNK_ZLIB,
+                    packager.UDIF_CHUNK_RAW,
+                    packager.UDIF_CHUNK_ZLIB,
+                    packager.UDIF_CHUNK_TERM,
+                ],
+            )
+            self.assertEqual(bytes(reconstructed), expected_padded)
+
+    def test_create_dmg_compresses_genisoimage_output_to_udzo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / "Stravia.app"
+            (app_dir / "Contents/MacOS").mkdir(parents=True)
+            (app_dir / "Contents/MacOS/stravia-desktop").write_bytes(b"A" * 8192)
+            out_dmg = root / "out/Stravia.dmg"
+            fake_iso = b"ISO9660-PAYLOAD-" * 4096  # 64 KiB
+
+            def fake_run(cmd: list[str], *, check: bool) -> None:
+                self.assertTrue(check)
+                out_idx = cmd.index("-o") + 1
+                iso_target = Path(cmd[out_idx])
+                stage_dir = Path(cmd[-1])
+                self.assertNotEqual(iso_target, out_dmg)
+                self.assertTrue((stage_dir / "Stravia.app").is_dir())
+                self.assertTrue((stage_dir / "Applications").is_symlink())
+                iso_target.write_bytes(fake_iso)
+
+            with (
+                patch.object(packager.shutil, "which", return_value="/usr/bin/genisoimage"),
+                patch.object(packager.subprocess, "run", side_effect=fake_run),
+            ):
+                packager.create_dmg(app_dir, out_dmg, volume_name="Stravia")
+
+            dmg_bytes = out_dmg.read_bytes()
+            self.assertEqual(dmg_bytes[-512:-508], b"koly")
+            self.assertLess(len(dmg_bytes), len(fake_iso))
 
 
 if __name__ == "__main__":
