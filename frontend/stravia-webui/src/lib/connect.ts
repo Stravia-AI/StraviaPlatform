@@ -1,4 +1,5 @@
 import * as m from '#lib/paraglide/messages.js'
+import type { CapabilityStatus } from '#lib/capability-status.js'
 import { effectiveModelDisplayName } from '#lib/logical-model.js'
 import type { ApiKey, Route, RoutePurpose, ThinkingLevel } from '#lib/types.js'
 
@@ -112,6 +113,55 @@ export function defineClientModel(model: Route): ClientModelDefinition {
 
 export function apiKeyAllowsModel(key: Pick<ApiKey, 'allow_all_models' | 'model_ids'>, modelId: string): boolean {
   return key.allow_all_models || key.model_ids.includes(modelId)
+}
+
+export function apiKeyHasWebSearch(
+  key: Pick<ApiKey, 'transparent_injection_enabled' | 'transparent_injections'>,
+): boolean {
+  return key.transparent_injection_enabled && key.transparent_injections.includes('web_search')
+}
+
+export function cliToolSupportsWebSearchNotice(toolId: CliToolId): boolean {
+  return toolId === 'codex-cli' || toolId === 'claude-code' || toolId === 'antigravity'
+}
+
+export type ConnectWebSearchNoticeState =
+  'ready' | 'missing_both' | 'missing_platform' | 'missing_key' | 'loading' | 'unknown'
+
+export function connectWebSearchNoticeState(
+  webSearchStatus: CapabilityStatus,
+  apiKey: Pick<ApiKey, 'transparent_injection_enabled' | 'transparent_injections'> | undefined,
+): ConnectWebSearchNoticeState {
+  const keyHasWebSearch = apiKey ? apiKeyHasWebSearch(apiKey) : undefined
+  if (webSearchStatus === 'enabled') {
+    if (keyHasWebSearch === true) return 'ready'
+    if (keyHasWebSearch === false) return 'missing_key'
+    return 'unknown'
+  }
+  if (webSearchStatus === 'disabled') {
+    if (keyHasWebSearch === false) return 'missing_both'
+    return 'missing_platform'
+  }
+  if (keyHasWebSearch === false) return 'missing_key'
+  if (webSearchStatus === 'loading') return 'loading'
+  return 'unknown'
+}
+
+export function isNonLoopbackHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'http:') return false
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    if (hostname === 'localhost' || hostname.endsWith('.localhost')) return false
+    if (hostname === '::1' || hostname === '0:0:0:0:0:0:0:1') return false
+    if (/^127(?:\.\d{1,3}){3}$/.test(hostname)) {
+      const octets = hostname.split('.').map(Number)
+      if (octets.every((octet) => octet >= 0 && octet <= 255)) return false
+    }
+    return true
+  } catch {
+    return false
+  }
 }
 
 export function apiKeyExpiryTime(expiresAt: ApiKey['expires_at']): number {

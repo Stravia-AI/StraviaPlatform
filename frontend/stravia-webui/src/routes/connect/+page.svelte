@@ -17,6 +17,7 @@ import TerminalSquareIcon from '@lucide/svelte/icons/terminal-square'
 import { toast } from 'svelte-sonner'
 
 import { admin, capabilitiesQueryOptions, isTauri, proxyBase } from '#lib/admin-client.js'
+import { capabilityStatus } from '#lib/capability-status.js'
 import { getConnectSetup } from '#lib/connect-setup.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { copyText } from '#lib/clipboard.js'
@@ -30,6 +31,7 @@ import {
   apiKeyReadOnlyReason,
   buildCode,
   CLI_TOOLS,
+  cliToolSupportsWebSearchNotice,
   defineClientModel,
   eligibleConnectKeys,
   maskApiKey,
@@ -39,6 +41,7 @@ import {
   type ConnectClientApplyRequest,
   type GatewayProtocol,
 } from '#lib/connect.js'
+import ConnectClientNotices from '#lib/components/connect-client-notices.svelte'
 import ConnectControlRow from '#lib/components/connect-control-row.svelte'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
@@ -182,6 +185,13 @@ const selectedCliKey = $derived(
 )
 const cliModels = $derived(selectedCliKey ? models.filter((model) => apiKeyAllowsModel(selectedCliKey, model.id)) : [])
 const selectedTool = $derived(CLI_TOOLS.find((tool) => tool.id === cliToolId) ?? CLI_TOOLS[0])
+const needsWebSearchConfig = $derived(cliToolSupportsWebSearchNotice(cliToolId))
+const webSearchQuery = createQuery(() => ({
+  queryKey: ['web-search-config'],
+  queryFn: admin.webSearch.config.get,
+  enabled: needsWebSearchConfig,
+}))
+const webSearchStatus = $derived(capabilityStatus(webSearchQuery, (config) => config.enabled))
 const codeApiKey = $derived(selectedCodeKey?.key ?? emptyKey)
 const clientConfigModels = $derived(cliModels.map(defineClientModel))
 const claudeMappings = $derived.by((): ClaudeModelMappings | undefined => {
@@ -320,7 +330,7 @@ function retryResources(): void {
   void Promise.all([modelsQuery.refetch(), keysQuery.refetch(), proxyQuery.refetch()])
 }
 
-function manageResource(path: '/models' | '/api-keys', createKey = false): void {
+function saveConnectDraft(createKey = false): void {
   setup.draft = {
     tab,
     codeLanguage,
@@ -334,6 +344,10 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
     mcpSnippetFormat,
   }
   setup.createKey = createKey
+}
+
+function manageResource(path: '/models' | '/api-keys', createKey = false): void {
+  saveConnectDraft(createKey)
   void goto(resolve(path))
 }
 </script>
@@ -467,6 +481,14 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                   {/each}
                 {/if}
               </Field.FieldGroup>
+
+              <ConnectClientNotices
+                toolId={cliToolId}
+                toolName={selectedTool.name}
+                {host}
+                apiKey={selectedCliKey}
+                {webSearchStatus}
+                onNavigate={() => saveConnectDraft(false)} />
             </section>
 
             <section class="flex min-h-0 min-w-0 flex-col" aria-labelledby="cli-output-title">

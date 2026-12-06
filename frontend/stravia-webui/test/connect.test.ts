@@ -1,6 +1,16 @@
 import { describe, expect, test } from 'bun:test'
 
-import { CLI_TOOLS, apiKeyAllowsModel, buildCode, defineClientModel, maskApiKey } from '../src/lib/connect'
+import {
+  CLI_TOOLS,
+  apiKeyAllowsModel,
+  apiKeyHasWebSearch,
+  buildCode,
+  cliToolSupportsWebSearchNotice,
+  connectWebSearchNoticeState,
+  defineClientModel,
+  isNonLoopbackHttpUrl,
+  maskApiKey,
+} from '../src/lib/connect'
 import type { Route } from '../src/lib/types'
 
 describe('Connect clients', () => {
@@ -60,5 +70,55 @@ describe('Connect clients', () => {
     const unnamed = { ...route, id: 'unnamed', model_id: 'custom/unnamed', display_name: null } satisfies Route
 
     expect(defineClientModel(unnamed).displayName).toBe('custom/unnamed')
+  })
+
+  test('detects non-loopback plain HTTP gateway URLs for Antigravity', () => {
+    expect(isNonLoopbackHttpUrl('http://localhost:8080')).toBe(false)
+    expect(isNonLoopbackHttpUrl('http://api.localhost:8080')).toBe(false)
+    expect(isNonLoopbackHttpUrl('http://127.0.0.1:8080')).toBe(false)
+    expect(isNonLoopbackHttpUrl('http://127.0.1.1:8080')).toBe(false)
+    expect(isNonLoopbackHttpUrl('http://[::1]:8080')).toBe(false)
+    expect(isNonLoopbackHttpUrl('https://gateway.example.com')).toBe(false)
+    expect(isNonLoopbackHttpUrl('https://192.168.1.20:8080')).toBe(false)
+    expect(isNonLoopbackHttpUrl('not-a-url')).toBe(false)
+
+    expect(isNonLoopbackHttpUrl('http://192.168.1.20:8080')).toBe(true)
+    expect(isNonLoopbackHttpUrl('http://gateway.example.com')).toBe(true)
+    expect(isNonLoopbackHttpUrl('http://0.0.0.0:8080')).toBe(true)
+  })
+
+  test('derives web search notice states from platform status and API key grant', () => {
+    const granted = { transparent_injection_enabled: true, transparent_injections: ['web_search'] as const }
+    const denied = { transparent_injection_enabled: true, transparent_injections: [] as const }
+    const injectionOff = { transparent_injection_enabled: false, transparent_injections: ['web_search'] as const }
+
+    expect(apiKeyHasWebSearch({ ...granted, transparent_injections: [...granted.transparent_injections] })).toBe(true)
+    expect(
+      apiKeyHasWebSearch({ ...injectionOff, transparent_injections: [...injectionOff.transparent_injections] }),
+    ).toBe(false)
+
+    const withGrant = { ...granted, transparent_injections: [...granted.transparent_injections] }
+    const withoutGrant = { ...denied, transparent_injections: [...denied.transparent_injections] }
+
+    expect(connectWebSearchNoticeState('enabled', withGrant)).toBe('ready')
+    expect(connectWebSearchNoticeState('enabled', withoutGrant)).toBe('missing_key')
+    expect(connectWebSearchNoticeState('enabled', undefined)).toBe('unknown')
+
+    expect(connectWebSearchNoticeState('disabled', withGrant)).toBe('missing_platform')
+    expect(connectWebSearchNoticeState('disabled', withoutGrant)).toBe('missing_both')
+    expect(connectWebSearchNoticeState('disabled', undefined)).toBe('missing_platform')
+
+    expect(connectWebSearchNoticeState('loading', withoutGrant)).toBe('missing_key')
+    expect(connectWebSearchNoticeState('loading', withGrant)).toBe('loading')
+    expect(connectWebSearchNoticeState('loading', undefined)).toBe('loading')
+
+    expect(connectWebSearchNoticeState('unavailable', withoutGrant)).toBe('missing_key')
+    expect(connectWebSearchNoticeState('unavailable', withGrant)).toBe('unknown')
+    expect(connectWebSearchNoticeState('unavailable', undefined)).toBe('unknown')
+
+    expect(cliToolSupportsWebSearchNotice('codex-cli')).toBe(true)
+    expect(cliToolSupportsWebSearchNotice('claude-code')).toBe(true)
+    expect(cliToolSupportsWebSearchNotice('antigravity')).toBe(true)
+    expect(cliToolSupportsWebSearchNotice('opencode')).toBe(false)
   })
 })

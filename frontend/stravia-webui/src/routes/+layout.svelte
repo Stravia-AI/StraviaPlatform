@@ -51,7 +51,7 @@ setModelChanges({
   show: (providerId) => modelChanges?.show(providerId),
   reveal: (recordId) => modelChanges?.reveal(recordId),
 })
-const isSetupResource = $derived(/^\/(providers|models|api-keys)(\/|$)/.test(page.url.pathname))
+const isSetupResource = $derived(/^\/(providers|models|api-keys|web-search)(\/|$)/.test(page.url.pathname))
 
 afterNavigate(({ from, shallow, type }) => {
   if (shallow && type === 'goto') return
@@ -375,6 +375,7 @@ onMount(() => {
                 onclick={() => {
                   void queryClient.invalidateQueries({ queryKey: ['models'] })
                   void queryClient.invalidateQueries({ queryKey: ['api-keys'] })
+                  void queryClient.invalidateQueries({ queryKey: ['web-search-config'] })
                 }}>
                 {m.connect_continue_setup()}
               </Button>
