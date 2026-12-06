@@ -446,6 +446,10 @@ pub(super) struct MaterializedGeneration {
     /// `history_unit_count(client_items)`，物化时与 context fingerprint 同遍算出，
     /// 供候选匹配直接引用，避免每次命中前重复投影整段历史。
     pub(super) client_item_units: usize,
+    /// 末尾节点 `client_output` 在 `client_items` 尾部的条数，供重启后
+    /// `SoftLineageIndex` 冷重建精确切分输入与已交付输出。
+    #[serde(default)]
+    pub(super) last_client_output_len: usize,
     /// 严格短于当前头节点 `client_items.len()` 的祖先节点 ID；
     /// 当 `compaction_source` 命中头节点缓存且匹配成功时，可直接跳过这些不可能胜出或触发冲突的祖先。
     #[serde(default)]
@@ -476,6 +480,7 @@ impl MaterializedGeneration {
             media_turn_messages,
             client_history,
             client_item_units: _,
+            last_client_output_len: _,
             shorter_ancestor_ids,
             payload_version: _,
             expires_at: _,
@@ -1029,8 +1034,15 @@ impl GenerationChainStore {
             client_request: &client_request,
             leading_control_items,
         };
-        // Session 命中时 controls 索引读取是浪费：先核验 session 层，全部
-        // 候选不匹配才查 controls。
+        let projection = stravia_runtime_contract::turn_chain::ReusablePrefixProjectionQuery {
+            version: stravia_runtime_contract::turn_chain::REUSABLE_PREFIX_PROJECTION_VERSION,
+            controls_fingerprint: controls_fingerprint.clone(),
+            context_fingerprints: context_fingerprints.clone(),
+        };
+        let session_namespace = format!("{GENERATION_PREFIX_NAMESPACE}session");
+        let mut verified_session_ids = std::collections::HashSet::new();
+        // Session 命中时 controls / 跨会话投影读取是浪费：先核验同 session 层，
+        // 全部候选不匹配才回退 controls 与跨 session 投影层（例如会话 fork）。
         if let Some(session_fingerprint) = session_fingerprint.as_ref() {
             let fingerprints = context_fingerprints
                 .iter()
@@ -1042,19 +1054,16 @@ impl GenerationChainStore {
                     principal,
                     TurnNodeKind::Response,
                     &ReusablePrefixQuery {
-                        namespace: format!("{GENERATION_PREFIX_NAMESPACE}session"),
+                        namespace: session_namespace.clone(),
                         fingerprints,
-                        projection: Some(stravia_runtime_contract::turn_chain::ReusablePrefixProjectionQuery {
-                            version: stravia_runtime_contract::turn_chain::REUSABLE_PREFIX_PROJECTION_VERSION,
-                            controls_fingerprint: controls_fingerprint.clone(),
-                            context_fingerprints: context_fingerprints.clone(),
-                        }),
+                        projection: Some(projection.clone()),
                     },
                 )
                 .await
                 .map_err(|error| error.to_string())?;
             candidate_count += candidates.len() as u64;
             tracing::Span::current().record("candidate_count", candidate_count);
+            verified_session_ids.extend(candidates.iter().map(|c| c.node_id.clone()));
             if let Some(prefix) = self
                 .verify_prefix_candidates(principal, &context, candidates, request, workspace)
                 .await?
@@ -1063,27 +1072,61 @@ impl GenerationChainStore {
             }
         }
 
-        let candidates = self
+        let mut candidates = self
             .turn_chain
             .find_reusable_prefixes(
                 principal,
                 TurnNodeKind::Response,
                 &ReusablePrefixQuery {
                     namespace: format!("{}{}", GENERATION_PREFIX_NAMESPACE, controls_fingerprint),
-                    projection: Some(stravia_runtime_contract::turn_chain::ReusablePrefixProjectionQuery {
-                        version: stravia_runtime_contract::turn_chain::REUSABLE_PREFIX_PROJECTION_VERSION,
-                        controls_fingerprint: controls_fingerprint.clone(),
-                        context_fingerprints: context_fingerprints.clone(),
-                    }),
+                    projection: Some(projection.clone()),
                     fingerprints: context_fingerprints,
                 },
             )
             .await
             .map_err(|error| error.to_string())?;
+        let cross_session = self
+            .turn_chain
+            .find_reusable_prefixes_by_projection(
+                principal,
+                TurnNodeKind::Response,
+                &session_namespace,
+                &projection,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if !cross_session.is_empty() {
+            let mut seen: std::collections::HashSet<TurnNodeId> = verified_session_ids;
+            seen.extend(candidates.iter().map(|c| c.node_id.clone()));
+            for candidate in cross_session {
+                if seen.insert(candidate.node_id.clone()) {
+                    candidates.push(candidate);
+                }
+            }
+            candidates.sort_by(|left, right| {
+                right
+                    .item_count
+                    .cmp(&left.item_count)
+                    .then_with(|| right.completed_at.cmp(&left.completed_at))
+                    .then_with(|| right.node_id.as_str().cmp(left.node_id.as_str()))
+            });
+        }
         candidate_count += candidates.len() as u64;
         tracing::Span::current().record("candidate_count", candidate_count);
         self.verify_prefix_candidates(principal, &context, candidates, request, workspace)
             .await
+    }
+
+    pub(super) async fn list_recent_response_ids(
+        &self,
+        principal: &Principal,
+        since_created_at: i64,
+        limit: usize,
+    ) -> Result<Vec<TurnNodeId>, String> {
+        self.turn_chain
+            .list_recent_turn_ids(principal, TurnNodeKind::Response, since_created_at, limit)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// 索引命中只证明指纹相等：units、controls 与前缀投影逐项复核一致才算

@@ -965,10 +965,23 @@ impl ObservationStore {
                 let sequence = first;
                 let follow_up_sequences: Vec<i64> =
                     (first + 1..=first + i64::try_from(admission.follow_ups.len())?).collect();
+                let parent_root_id: Option<String> = match admission.parent_interaction_id {
+                    Some(parent_id) => sqlx::query_scalar(
+                        "SELECT root_id FROM interaction_observations WHERE id=?",
+                    )
+                    .bind(parent_id)
+                    .fetch_optional(&mut *tx)
+                    .await?,
+                    None => None,
+                };
+                let root_id = parent_root_id
+                    .as_deref()
+                    .or(admission.generation_root_id)
+                    .unwrap_or(admission.interaction_id);
                 sqlx::query("INSERT OR IGNORE INTO interaction_observations (id,principal,api_key_id,api_key_name,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,last_event_sequence) VALUES (?,?,?,?,?,?,?,?,?,?,'running',?,?,?)")
                     .bind(admission.interaction_id).bind(&admission.start.principal).bind(&admission.start.api_key_id).bind(&admission.start.api_key_name)
                     .bind(admission.generation_root_id).bind(admission.parent_interaction_id)
-                    .bind(admission.generation_root_id.unwrap_or(admission.interaction_id)).bind(&admission.start.id)
+                    .bind(root_id).bind(&admission.start.id)
                     .bind(&admission.start.route_id).bind(&admission.start.model_display_name).bind(admission.now).bind(admission.now).bind(sequence).execute(&mut *tx).await?;
                 sqlx::query("UPDATE interaction_observations SET status='running',last_active_at=MAX(last_active_at,?),last_event_sequence=? WHERE id=?").bind(admission.now).bind(sequence).bind(admission.interaction_id).execute(&mut *tx).await?;
                 sqlx::query("INSERT INTO inference_run_observations (id,interaction_id,parent_run_id,generation_parent_id,ingress_protocol,route_id,model_display_name,status,debug_enabled,started_at,last_active_at,last_event_sequence,request_model,inferred_retry,grouping_reason,diagnostic_source_run_id,has_new_user) VALUES (?,?,?,?,?,?,?,'running',?,?,?,?,?,?,?,?,?)")
@@ -1052,10 +1065,23 @@ impl ObservationStore {
                 .await?;
                 let sequence = sequences.remove(0);
                 let follow_up_sequences = sequences;
+                let parent_root_id: Option<String> = match admission.parent_interaction_id {
+                    Some(parent_id) => sqlx::query_scalar(
+                        "SELECT root_id FROM interaction_observations WHERE id=$1",
+                    )
+                    .bind(parent_id)
+                    .fetch_optional(&mut *tx)
+                    .await?,
+                    None => None,
+                };
+                let root_id = parent_root_id
+                    .as_deref()
+                    .or(admission.generation_root_id)
+                    .unwrap_or(admission.interaction_id);
                 sqlx::query("INSERT INTO interaction_observations (id,principal,api_key_id,api_key_name,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,last_event_sequence) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'running',$11,$12,$13) ON CONFLICT (id) DO NOTHING")
                     .bind(admission.interaction_id).bind(&admission.start.principal).bind(&admission.start.api_key_id).bind(&admission.start.api_key_name)
                     .bind(admission.generation_root_id).bind(admission.parent_interaction_id)
-                    .bind(admission.generation_root_id.unwrap_or(admission.interaction_id)).bind(&admission.start.id)
+                    .bind(root_id).bind(&admission.start.id)
                     .bind(&admission.start.route_id).bind(&admission.start.model_display_name).bind(admission.now).bind(admission.now).bind(sequence).execute(&mut *tx).await?;
                 sqlx::query("UPDATE interaction_observations SET status='running',last_active_at=GREATEST(last_active_at,$1),last_event_sequence=$2 WHERE id=$3").bind(admission.now).bind(sequence).bind(admission.interaction_id).execute(&mut *tx).await?;
                 sqlx::query("INSERT INTO inference_run_observations (id,interaction_id,parent_run_id,generation_parent_id,ingress_protocol,route_id,model_display_name,status,debug_enabled,started_at,last_active_at,last_event_sequence,request_model,inferred_retry,grouping_reason,diagnostic_source_run_id,has_new_user) VALUES ($1,$2,$3,$4,$5,$6,$7,'running',$8,$9,$10,$11,$12,$13,$14,$15,$16)")

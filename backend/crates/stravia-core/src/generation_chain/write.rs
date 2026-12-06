@@ -442,11 +442,10 @@ impl GenerationChainWrite {
             .map_err(PersistError::Store)?,
         };
         let soft_lineage_record = match (
-            staged.effective_state.atomic_checkpoint_id,
             self.admitted_history_epoch,
             self.prompt_admission.as_ref(),
         ) {
-            (Some(checkpoint_id), Some(history_epoch), Some(admission)) => {
+            (Some(history_epoch), Some(admission)) => {
                 super::soft_lineage::SoftLineageIndex::capture_delivered(
                     &self.admission_input.items,
                     &staged.response.items,
@@ -458,7 +457,7 @@ impl GenerationChainWrite {
                             history_epoch,
                             conversation_id: admission.conversation_id.clone(),
                             conversation_created_at_ms: admission.conversation_created_at_ms,
-                            atomic_checkpoint_id: checkpoint_id,
+                            atomic_checkpoint_id: staged.effective_state.atomic_checkpoint_id,
                             virtual_window: self.virtual_window,
                             logical_turn: self.logical_turn,
                         },

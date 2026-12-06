@@ -968,6 +968,10 @@ impl SealedTurnLineage {
         self.generation_root_id.as_deref()
     }
 
+    pub(crate) fn client_conversation(&self) -> Option<&ClientConversation> {
+        self.client_conversation.as_ref()
+    }
+
     pub(crate) fn user_prompt_metadata(&self) -> Option<UserPromptMetadata> {
         let facts = self.user_prompt.as_ref()?;
         let conversation = self.client_conversation.as_ref()?;
@@ -1015,8 +1019,8 @@ impl SealedTurnLineage {
     }
 
     /// Writes all lineage-owned vendor metadata keys plus `"session_affinity"`
-    /// (derived from `generation_root_id`). Transport-specific keys remain in
-    /// `model_turn/live.rs`.
+    /// (preferring `client_conversation_id`, falling back to `generation_root_id`).
+    /// Transport-specific keys remain in `model_turn/live.rs`.
     pub(crate) fn project_vendor_metadata(
         &self,
         metadata: &mut BTreeMap<String, serde_json::Value>,
@@ -1078,14 +1082,19 @@ impl SealedTurnLineage {
                 serde_json::Value::from(conversation.created_at_ms),
             );
         }
-        // 上游会话亲和键只由本地链路根派生，不取客户端自报的 session：同一链路
-        // 各轮与压缩共享同一键，上游据此把前缀缓存留在同一节点。与传输复用键
-        // 分开：后者可跨同一客户端会话的多个链路根；两者均按主体与 Target 隔离。
-        if let Some(root_id) = self.generation_root_id.as_deref() {
+        // 上游会话亲和键优先由跨压缩稳定的 client_conversation_id 派生，缺省时再回退
+        // generation_root_id，不取客户端自报的 session：同一对话各轮与压缩共享同一键，
+        // 上游据此把前缀缓存留在同一节点。与传输复用键分开；两者均按主体与 Target 隔离。
+        if let Some(stable_key) = self
+            .client_conversation
+            .as_ref()
+            .map(|conversation| conversation.id.as_str())
+            .or(self.generation_root_id.as_deref())
+        {
             metadata.insert(
                 "session_affinity".into(),
                 serde_json::Value::String(crate::model_turn::generation_session_affinity(
-                    principal, target_key, root_id,
+                    principal, target_key, stable_key,
                 )),
             );
         }

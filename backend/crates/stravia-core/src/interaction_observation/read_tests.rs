@@ -974,6 +974,271 @@ async fn output_summary_includes_all_visible_blocks_in_order(
     Ok(())
 }
 
+async fn cross_generation_root_children_inherit_parent_root_id_and_parent_link_kind(
+    observation: &InteractionObservation,
+) -> anyhow::Result<()> {
+    use stravia_runtime_contract::protocol::ir::{ContentBlock, ToolCall};
+
+    let past = writer::now() - 10_000;
+    let tool_call = AiItem {
+        role: Role::Assistant,
+        content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+            id: "call-compact-1".into(),
+            name: "read_file".into(),
+            input: json!({"path": "Cargo.toml"}),
+            cache_control: None,
+        }]),
+        tool_calls: Some(vec![ToolCall {
+            id: "call-compact-1".into(),
+            name: "read_file".into(),
+            arguments: "{\"path\":\"Cargo.toml\"}".into(),
+        }]),
+        tool_call_id: None,
+        meta: None,
+    };
+    let tool_result = AiItem {
+        role: Role::Tool,
+        content: MessageContent::Text(Arc::new("[package]\nname = \"stravia-core\"".into())),
+        tool_calls: None,
+        tool_call_id: Some("call-compact-1".into()),
+        meta: None,
+    };
+
+    // 1. Root interaction A starts under gen-root-1 and emits a tool call.
+    let run1_input = vec![user_item("inspect crate")];
+    let run1 = observation
+        .observe_ingress(IngressStart {
+            id: "cross-root-run-1".into(),
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            protocol: "responses".into(),
+        })
+        .admit(
+            RunStart {
+                id: "cross-root-run-1".into(),
+                principal: "cross-root-principal".into(),
+                api_key_id: None,
+                api_key_name: None,
+                route_id: "route-a".into(),
+                model_display_name: None,
+                ingress_protocol: "responses".into(),
+            },
+            AdmissionFacts {
+                client_request: Arc::new(AiRequest::new("model", run1_input.clone())),
+                has_new_user: true,
+                has_matching_pending_tool_result: false,
+                generation_root_id: Some("gen-root-1".into()),
+                generation_parent_id: None,
+            },
+        );
+    record_turn(&run1, "turn-a1", "att-a1", "Reading Cargo.toml...");
+    run1.record(RunEvent::ClientToolHandoff {
+        tool_id: "call-compact-1".into(),
+        name: "read_file".into(),
+        input: Some(json!({"path": "Cargo.toml"})),
+    });
+    run1.observe_client_completion(&run1_input, &[tool_call.clone()], past - 5_000, true);
+    run1.finish(RunOutcome {
+        client_output_committed: true,
+        delivery: None,
+        delivery_completed_at: Some(past - 5_000),
+        status: "waiting_client".into(),
+        terminal_reason: None,
+        generation_node_id: Some("gen-node-1".into()),
+        generation_root_id: Some("gen-root-1".into()),
+    });
+    observation.flush().await?;
+
+    // 2. Client compacts inside interaction A during tool continuation -> new gen-root-2.
+    let run2_items = vec![
+        user_item("[Compacted summary of earlier turns inside interaction A]"),
+        tool_call,
+        tool_result,
+    ];
+    let run2 = observation
+        .observe_ingress(IngressStart {
+            id: "cross-root-run-2".into(),
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            protocol: "responses".into(),
+        })
+        .admit(
+            RunStart {
+                id: "cross-root-run-2".into(),
+                principal: "cross-root-principal".into(),
+                api_key_id: None,
+                api_key_name: None,
+                route_id: "route-a".into(),
+                model_display_name: None,
+                ingress_protocol: "responses".into(),
+            },
+            AdmissionFacts {
+                client_request: Arc::new(AiRequest::new("model", run2_items)),
+                has_new_user: false,
+                has_matching_pending_tool_result: true,
+                generation_root_id: Some("gen-root-2".into()),
+                generation_parent_id: None,
+            },
+        );
+    record_turn(
+        &run2,
+        "turn-a2",
+        "att-a2",
+        "I inspected Cargo.toml and confirmed workspace metadata after compaction.",
+    );
+    run2.finish(RunOutcome {
+        client_output_committed: true,
+        delivery: None,
+        delivery_completed_at: Some(past),
+        status: "completed".into(),
+        terminal_reason: None,
+        generation_node_id: Some("gen-node-2".into()),
+        generation_root_id: Some("gen-root-2".into()),
+    });
+    observation.flush().await?;
+
+    // 3. Confirmed child interaction B hangs off gen-node-2 (which belongs to gen-root-2 != gen-root-1).
+    let b_user = "Please describe the entire interaction observation root_id and generation_root_id separation in full detail, including how client compaction creates a new generation root without breaking causal forest membership or history recall links.";
+    let b_answer = "Interaction observation root_id anchors the causal interaction tree across compactions and retained-tail links while generation_root_id preserves the exact execution chain root without forging parent edges or rewriting historical records.";
+    let b_input = vec![user_item(b_user)];
+    let b_output = vec![AiItem::output_text(b_answer)];
+    let run3 = observation
+        .observe_ingress(IngressStart {
+            id: "cross-root-run-3".into(),
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            protocol: "responses".into(),
+        })
+        .admit(
+            RunStart {
+                id: "cross-root-run-3".into(),
+                principal: "cross-root-principal".into(),
+                api_key_id: None,
+                api_key_name: None,
+                route_id: "route-b".into(),
+                model_display_name: None,
+                ingress_protocol: "responses".into(),
+            },
+            AdmissionFacts {
+                client_request: Arc::new(AiRequest::new("model", b_input.clone())),
+                has_new_user: true,
+                has_matching_pending_tool_result: false,
+                generation_root_id: Some("gen-root-2".into()),
+                generation_parent_id: Some("gen-node-2".into()),
+            },
+        );
+    record_turn(&run3, "turn-b1", "att-b1", b_answer);
+    run3.observe_client_completion(&b_input, &b_output, past, false);
+    run3.finish(RunOutcome {
+        client_output_committed: true,
+        delivery: None,
+        delivery_completed_at: Some(past),
+        status: "completed".into(),
+        terminal_reason: None,
+        generation_node_id: Some("gen-node-3".into()),
+        generation_root_id: Some("gen-root-2".into()),
+    });
+    observation.flush().await?;
+
+    // 4. Inferred child interaction C has no generation_parent_id (gen-root-3) and links via retained_tail_linked.
+    let run4 = observation
+        .observe_ingress(IngressStart {
+            id: "cross-root-run-4".into(),
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            protocol: "responses".into(),
+        })
+        .admit(
+            RunStart {
+                id: "cross-root-run-4".into(),
+                principal: "cross-root-principal".into(),
+                api_key_id: None,
+                api_key_name: None,
+                route_id: "route-c".into(),
+                model_display_name: None,
+                ingress_protocol: "responses".into(),
+            },
+            AdmissionFacts {
+                client_request: Arc::new(AiRequest::new(
+                    "model",
+                    vec![
+                        user_item(b_user),
+                        AiItem::output_text(b_answer),
+                        user_item("Now summarize the WebUI rendering contract."),
+                    ],
+                )),
+                has_new_user: true,
+                has_matching_pending_tool_result: false,
+                generation_root_id: Some("gen-root-3".into()),
+                generation_parent_id: None,
+            },
+        );
+    record_turn(&run4, "turn-c1", "att-c1", "WebUI uses parent_link_kind.");
+    run4.finish(RunOutcome {
+        client_output_committed: true,
+        delivery: None,
+        delivery_completed_at: Some(writer::now()),
+        status: "completed".into(),
+        terminal_reason: None,
+        generation_node_id: Some("gen-node-4".into()),
+        generation_root_id: Some("gen-root-3".into()),
+    });
+    observation.flush().await?;
+
+    let forest = observation.query_forest(ForestQuery::default()).await?;
+    assert_eq!(
+        forest.roots.len(),
+        1,
+        "all cross-generation-root children must stay in one ForestRoot"
+    );
+    assert_eq!(forest.roots[0].id, "gen-root-1");
+    assert_eq!(forest.roots[0].interactions.len(), 3);
+
+    let a = summary_by_route(&forest, "route-a");
+    let b = summary_by_route(&forest, "route-b");
+    let c = summary_by_route(&forest, "route-c");
+
+    assert_eq!(a.root_id, "gen-root-1");
+    assert_eq!(a.parent_interaction_id, None);
+    assert_eq!(a.parent_link_kind, None);
+
+    assert_eq!(b.root_id, "gen-root-1");
+    assert_eq!(b.parent_interaction_id.as_deref(), Some(a.id.as_str()));
+    assert_eq!(b.generation_root_id.as_deref(), Some("gen-root-2"));
+    assert_eq!(b.parent_link_kind, Some(ParentLinkKind::Confirmed));
+
+    assert_eq!(c.root_id, "gen-root-1");
+    assert_eq!(c.parent_interaction_id.as_deref(), Some(b.id.as_str()));
+    assert_eq!(c.generation_root_id.as_deref(), Some("gen-root-3"));
+    assert_eq!(c.parent_link_kind, Some(ParentLinkKind::Inferred));
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_cross_generation_root_children_inherit_parent_root_id_and_parent_link_kind()
+-> anyhow::Result<()> {
+    let fixture = Fixture::sqlite().await?;
+    let result = cross_generation_root_children_inherit_parent_root_id_and_parent_link_kind(
+        &fixture.observation,
+    )
+    .await;
+    fixture.close().await?;
+    result
+}
+
+#[tokio::test]
+#[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
+async fn postgres_cross_generation_root_children_inherit_parent_root_id_and_parent_link_kind()
+-> anyhow::Result<()> {
+    let fixture = Fixture::postgres().await?;
+    let result = cross_generation_root_children_inherit_parent_root_id_and_parent_link_kind(
+        &fixture.observation,
+    )
+    .await;
+    fixture.close().await?;
+    result
+}
+
 #[tokio::test]
 async fn sqlite_read_contract() -> anyhow::Result<()> {
     let fixture = Fixture::sqlite().await?;
