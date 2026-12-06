@@ -2905,6 +2905,7 @@ async fn materialization_cache_does_not_outlive_the_retention_window() {
         media_turn_messages: materialized.media_turn_messages.clone(),
         client_history: materialized.client_history.clone(),
         client_item_units: materialized.client_item_units,
+        last_client_output_len: materialized.last_client_output_len,
         shorter_ancestor_ids: materialized.shorter_ancestor_ids.clone(),
         payload_version: materialized.payload_version,
         expires_at: std::time::Instant::now(),
@@ -3650,6 +3651,96 @@ async fn controls_prefix_wins_when_same_session_candidate_does_not_match() {
             user_message("next"),
         ]
     ));
+}
+
+#[tokio::test]
+async fn forked_session_discovers_prior_session_prefix_and_isolates_principals() {
+    let chain = GenerationChain::from_turn_chain(
+        Arc::new(crate::turn_chain::test_store().await),
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::history_retention::HistoryRetention::for_tests(),
+    );
+    let owner = principal("fork-owner");
+
+    // Original session persists turn 1 under the :session namespace.
+    let mut initial = responses_request(vec![user_message("original question")]);
+    initial.instructions = Some("shared instructions".into());
+    initial.parameters.session.id = Some("session-a".into());
+    let mut root = chain
+        .begin(owner.clone(), initial)
+        .await
+        .expect("begin session-a root");
+    let mut first_response = AiResponse::new("upstream-a", "model");
+    first_response.push_output_text("original answer");
+    root.stage(&mut first_response, &generation_source(), None);
+    root.persist().await.expect("persist session-a root");
+
+    // Forked session-b replays the exact prefix and controls with a new session.id:
+    // cross-session projection fallback must discover session-a's node as parent.
+    let mut forked_request = responses_request(vec![
+        user_message("original question"),
+        AiItem::output_text("original answer"),
+        user_message("forked follow-up"),
+    ]);
+    forked_request.instructions = Some("shared instructions".into());
+    forked_request.parameters.session.id = Some("session-b".into());
+    let mut forked = chain
+        .begin(owner.clone(), forked_request)
+        .await
+        .expect("begin forked session-b");
+    assert_eq!(forked.parent.parent_id.as_deref(), Some(root.id()));
+    assert_eq!(forked.request_delta.items.len(), 1);
+    let mut second_response = AiResponse::new("upstream-b", "model");
+    second_response.push_output_text("forked answer");
+    forked.stage(&mut second_response, &generation_source(), None);
+    forked.persist().await.expect("persist session-b node");
+
+    // Subsequent turn in session-b continues directly from session-b's node.
+    let mut follow_up = responses_request(vec![
+        user_message("original question"),
+        AiItem::output_text("original answer"),
+        user_message("forked follow-up"),
+        AiItem::output_text("forked answer"),
+        user_message("next in session-b"),
+    ]);
+    follow_up.instructions = Some("shared instructions".into());
+    follow_up.parameters.session.id = Some("session-b".into());
+    let continued = chain
+        .begin(owner.clone(), follow_up)
+        .await
+        .expect("begin session-b continuation");
+    assert_eq!(continued.parent.parent_id.as_deref(), Some(forked.id()));
+    assert_eq!(continued.request_delta.items.len(), 1);
+
+    // Different principal with identical prefix and controls must stay isolated.
+    let other_owner = principal("fork-other-owner");
+    let mut cross_principal = responses_request(vec![
+        user_message("original question"),
+        AiItem::output_text("original answer"),
+        user_message("unauthorized fork"),
+    ]);
+    cross_principal.instructions = Some("shared instructions".into());
+    cross_principal.parameters.session.id = Some("session-c".into());
+    let isolated = chain
+        .begin(other_owner, cross_principal)
+        .await
+        .expect("begin other principal");
+    assert!(isolated.parent.parent_id.is_none());
+
+    // Modified controls under the same principal must NOT match session-a.
+    let mut changed_controls = responses_request(vec![
+        user_message("original question"),
+        AiItem::output_text("original answer"),
+        user_message("changed controls fork"),
+    ]);
+    changed_controls.instructions = Some("different instructions".into());
+    changed_controls.parameters.session.id = Some("session-d".into());
+    let rejected = chain
+        .begin(owner, changed_controls)
+        .await
+        .expect("begin changed controls");
+    assert!(rejected.parent.parent_id.is_none());
 }
 
 #[tokio::test]

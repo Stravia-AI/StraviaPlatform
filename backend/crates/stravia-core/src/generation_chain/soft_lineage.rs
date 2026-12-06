@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::borrow::Borrow;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -7,14 +8,15 @@ use stravia_runtime_contract::protocol::ir::AiItem;
 use super::{LogicalTurn, VirtualWindow};
 use crate::history_tail::{MAX_CANDIDATES, TailIndex, Window};
 
-const SOFT_LINEAGE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+pub(super) const SOFT_LINEAGE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+const MAX_WARMED_PRINCIPALS: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub(super) struct SoftLineageEntry {
     pub(super) history_epoch: i64,
     pub(super) conversation_id: String,
     pub(super) conversation_created_at_ms: i64,
-    pub(super) atomic_checkpoint_id: uuid::Uuid,
+    pub(super) atomic_checkpoint_id: Option<uuid::Uuid>,
     pub(super) virtual_window: Option<VirtualWindow>,
     pub(super) logical_turn: Option<LogicalTurn>,
 }
@@ -30,6 +32,7 @@ pub(super) struct SoftLineageMatch {
 struct SoftLineageState {
     tail: TailIndex,
     entries: HashMap<String, SoftLineageEntry>,
+    warmed_principals: HashSet<(String, i64)>,
 }
 
 /// 同 Principal、同 `history_epoch` 内的有界软血缘索引，复用 `history_tail` 的
@@ -41,11 +44,37 @@ pub(super) struct SoftLineageIndex {
 }
 
 impl SoftLineageIndex {
-    pub(super) fn capture_delivered(input: &[AiItem], output: &[AiItem]) -> Option<Window> {
+    pub(super) fn capture_delivered<I, O>(input: &[I], output: &[O]) -> Option<Window>
+    where
+        I: Borrow<AiItem>,
+        O: Borrow<AiItem>,
+    {
         if output.is_empty() {
             return None;
         }
         Window::capture_delivered(input, output)
+    }
+
+    pub(super) fn has_run(&self, generation_id: &str) -> bool {
+        self.inner.lock().tail.has_run(generation_id)
+    }
+
+    pub(super) fn needs_cold_warm(&self, principal: &str, history_epoch: i64) -> bool {
+        let guard = self.inner.lock();
+        !guard
+            .warmed_principals
+            .iter()
+            .any(|(p, epoch)| *epoch == history_epoch && p == principal)
+    }
+
+    pub(super) fn mark_cold_warmed(&self, principal: &str, history_epoch: i64) {
+        let mut guard = self.inner.lock();
+        if guard.warmed_principals.len() >= MAX_WARMED_PRINCIPALS {
+            guard.warmed_principals.clear();
+        }
+        guard
+            .warmed_principals
+            .insert((principal.to_owned(), history_epoch));
     }
 
     pub(super) fn insert_delivered(
@@ -77,6 +106,7 @@ impl SoftLineageIndex {
         items: &[AiItem],
         history_epoch: i64,
         now_ms: i64,
+        require_atomic: bool,
     ) -> Option<SoftLineageMatch> {
         let input = Window::capture(items)?;
         let mut guard = self.inner.lock();
@@ -84,6 +114,10 @@ impl SoftLineageIndex {
         state.tail.sweep(now_ms);
         let tail = &state.tail;
         state.entries.retain(|id, _| tail.has_run(id));
+        let eligible = |entry: &SoftLineageEntry| {
+            entry.history_epoch == history_epoch
+                && (!require_atomic || entry.atomic_checkpoint_id.is_some())
+        };
 
         // 1. 当前末尾未完成工具调用续接：每个工具调用 ID 必须唯一收敛到同一源节点。
         if let Some(tool_ids) = input.current_tail_tool_ids() {
@@ -94,12 +128,7 @@ impl SoftLineageIndex {
                     .tail
                     .pending_runs(tool_id, principal, now_ms)
                     .into_iter()
-                    .filter(|(run, _)| {
-                        state
-                            .entries
-                            .get(run)
-                            .is_some_and(|entry| entry.history_epoch == history_epoch)
-                    });
+                    .filter(|(run, _)| state.entries.get(run).is_some_and(eligible));
                 let Some((run, _)) = matches.next() else {
                     valid = false;
                     break;
@@ -132,11 +161,7 @@ impl SoftLineageIndex {
         // 2. 保留尾段最长后缀强匹配（如客户端压缩保留最近对话，或前段被改写/删图）。
         let mut candidates = Vec::new();
         for run_id in state.tail.fingerprint_runs(&input, principal) {
-            if state
-                .entries
-                .get(&run_id)
-                .is_none_or(|entry| entry.history_epoch != history_epoch)
-            {
+            if !state.entries.get(&run_id).is_some_and(eligible) {
                 continue;
             }
             if let Some(window) = state.tail.window(&run_id) {
@@ -181,12 +206,7 @@ impl SoftLineageIndex {
                 .tail
                 .marker_runs(reference, principal, now_ms)
                 .into_iter()
-                .filter(|(run, _)| {
-                    state
-                        .entries
-                        .get(run)
-                        .is_some_and(|entry| entry.history_epoch == history_epoch)
-                });
+                .filter(|(run, _)| state.entries.get(run).is_some_and(eligible));
             let (run, _) = matches.next()?;
             if matches.next().is_some() {
                 return None;
@@ -256,7 +276,7 @@ mod tests {
         }
     }
 
-    fn sample_entry(epoch: i64, ckpt: uuid::Uuid) -> SoftLineageEntry {
+    fn sample_entry(epoch: i64, ckpt: Option<uuid::Uuid>) -> SoftLineageEntry {
         SoftLineageEntry {
             conversation_id: "conv-1".into(),
             conversation_created_at_ms: 1_000,
@@ -300,7 +320,7 @@ mod tests {
             "principal-a",
             "gen-1".into(),
             window,
-            sample_entry(1, ckpt),
+            sample_entry(1, Some(ckpt)),
             10_000,
         );
 
@@ -324,24 +344,24 @@ mod tests {
             ),
         ];
         let matched = index
-            .match_request("principal-a", &compacted_next, 1, 12_000)
+            .match_request("principal-a", &compacted_next, 1, 12_000, true)
             .expect("compacted continuation must soft-match same principal & epoch");
         assert_eq!(matched.entry.conversation_id, "conv-1");
-        assert_eq!(matched.entry.atomic_checkpoint_id, ckpt);
+        assert_eq!(matched.entry.atomic_checkpoint_id, Some(ckpt));
         assert!(!matched.via_tool_continuation);
         assert!(matched.user_after_match);
 
         // Cross-principal must NEVER match.
         assert!(
             index
-                .match_request("principal-b", &compacted_next, 1, 12_000)
+                .match_request("principal-b", &compacted_next, 1, 12_000, true)
                 .is_none()
         );
 
         // Stale history_epoch must NEVER match.
         assert!(
             index
-                .match_request("principal-a", &compacted_next, 2, 12_000)
+                .match_request("principal-a", &compacted_next, 2, 12_000, true)
                 .is_none()
         );
 
@@ -349,7 +369,7 @@ mod tests {
         let pure_replay = compacted_next[..compacted_next.len() - 1].to_vec();
         assert!(
             index
-                .match_request("principal-a", &pure_replay, 1, 12_000)
+                .match_request("principal-a", &pure_replay, 1, 12_000, true)
                 .is_none()
         );
     }
@@ -365,7 +385,7 @@ mod tests {
             "principal-a",
             "gen-tool".into(),
             window,
-            sample_entry(1, ckpt),
+            sample_entry(1, Some(ckpt)),
             20_000,
         );
 
@@ -376,17 +396,17 @@ mod tests {
             tool_result("call-abc-1", "[package]\nname = \"stravia-core\""),
         ];
         let m1 = index
-            .match_request("principal-a", &tool_only, 1, 21_000)
+            .match_request("principal-a", &tool_only, 1, 21_000, true)
             .expect("tool continuation must match");
         assert!(m1.via_tool_continuation);
         assert!(!m1.user_after_match);
-        assert_eq!(m1.entry.atomic_checkpoint_id, ckpt);
+        assert_eq!(m1.entry.atomic_checkpoint_id, Some(ckpt));
 
         // Tool result + trailing user turn -> user_after_match=true (admission starts new logical turn).
         let mut with_user = tool_only;
         with_user.push(text(Role::User, "Also check workspace members."));
         let m2 = index
-            .match_request("principal-a", &with_user, 1, 22_000)
+            .match_request("principal-a", &with_user, 1, 22_000, true)
             .expect("tool continuation with trailing user must still recover lineage");
         assert!(m2.via_tool_continuation);
         assert!(m2.user_after_match);
@@ -410,7 +430,7 @@ mod tests {
             "principal-a",
             "gen-marker".into(),
             window,
-            sample_entry(1, ckpt),
+            sample_entry(1, Some(ckpt)),
             30_000,
         );
 
@@ -423,11 +443,11 @@ mod tests {
             text(Role::User, "hello\n\n<studio_task_plan_context>"),
         ];
         let matched = index
-            .match_request("principal-a", &next, 1, 31_000)
+            .match_request("principal-a", &next, 1, 31_000, true)
             .expect("delivered marker must recover soft lineage");
         assert!(!matched.via_tool_continuation);
         assert!(matched.user_after_match);
-        assert_eq!(matched.entry.atomic_checkpoint_id, ckpt);
+        assert_eq!(matched.entry.atomic_checkpoint_id, Some(ckpt));
 
         // Tampered assistant text with copied marker must fail closed.
         let tampered = vec![
@@ -440,24 +460,24 @@ mod tests {
         ];
         assert!(
             index
-                .match_request("principal-a", &tampered, 1, 31_000)
+                .match_request("principal-a", &tampered, 1, 31_000, true)
                 .is_none()
         );
 
         // Principal, epoch, and pure-replay guards still hold.
         assert!(
             index
-                .match_request("principal-b", &next, 1, 31_000)
+                .match_request("principal-b", &next, 1, 31_000, true)
                 .is_none()
         );
         assert!(
             index
-                .match_request("principal-a", &next, 2, 31_000)
+                .match_request("principal-a", &next, 2, 31_000, true)
                 .is_none()
         );
         assert!(
             index
-                .match_request("principal-a", &next[..2], 1, 31_000)
+                .match_request("principal-a", &next[..2], 1, 31_000, true)
                 .is_none()
         );
     }

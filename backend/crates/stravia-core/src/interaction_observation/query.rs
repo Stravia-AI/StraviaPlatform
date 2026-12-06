@@ -90,7 +90,8 @@ COUNT(a.id)-COUNT(a.reasoning_tokens) missing_reasoning_tokens,
 i.observation_gap,i.last_event_sequence,
 CAST(MAX(CASE WHEN r.status='failed' AND r.finished_at IS NOT NULL AND (r.failure_json IS NOT NULL OR COALESCE(r.terminal_reason,'') NOT IN ('cancelled','client_disconnected','websocket_delivery_dropped','request_aborted')) THEN 1 ELSE 0 END) AS BIGINT) failed_request,
 CAST(MAX(CASE WHEN r.client_output_committed THEN 1 ELSE 0 END) AS BIGINT) client_output_delivered,
-CASE WHEN SUM(CASE WHEN r.debug_enabled THEN 1 ELSE 0 END)=0 THEN 'none' ELSE 'partial' END debug_status FROM interaction_observations i JOIN inference_run_observations r ON r.interaction_id=i.id LEFT JOIN target_attempt_observations a ON a.run_id=r.id ";
+CASE WHEN SUM(CASE WHEN r.debug_enabled THEN 1 ELSE 0 END)=0 THEN 'none' ELSE 'partial' END debug_status,
+MAX(CASE WHEN r.id=i.root_run_id THEN r.grouping_reason END) root_grouping_reason FROM interaction_observations i JOIN inference_run_observations r ON r.interaction_id=i.id LEFT JOIN target_attempt_observations a ON a.run_id=r.id ";
 // PostgreSQL promotes SUM(BIGINT) to NUMERIC; keep the public usage contract i64.
 const RUN_SELECT: &str = "SELECT r.id,r.parent_run_id,r.generation_node_id,r.generation_parent_id,r.route_id,r.model_display_name,r.ingress_protocol,r.status,r.terminal_reason,r.user_interrupted,r.debug_enabled,r.client_output_committed,r.started_at,r.finished_at,r.delivery_completed_at,
 CAST(SUM(CASE WHEN a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN CASE WHEN a.input_tokens>a.cache_read_tokens THEN a.input_tokens-a.cache_read_tokens ELSE 0 END END) AS BIGINT) input_tokens,
@@ -201,6 +202,7 @@ struct InteractionRow {
     observation_gap: bool,
     last_event_sequence: i64,
     debug_status: String,
+    root_grouping_reason: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -3122,11 +3124,19 @@ fn summary(
     input: ContentSummary,
     output: ContentSummary,
 ) -> InteractionSummary {
+    let parent_link_kind = r.parent_interaction_id.as_ref().map(|_| {
+        if r.root_grouping_reason.as_deref() == Some("retained_tail_linked") {
+            ParentLinkKind::Inferred
+        } else {
+            ParentLinkKind::Confirmed
+        }
+    });
     InteractionSummary {
         context_events: Vec::new(),
         id: r.id,
         root_id: r.root_id,
         parent_interaction_id: r.parent_interaction_id,
+        parent_link_kind,
         generation_root_id: r.generation_root_id,
         first_route_id: r.first_route_id,
         first_model_display_name: r.first_model_display_name,

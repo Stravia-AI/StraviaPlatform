@@ -200,6 +200,7 @@ export interface InteractionSummary {
   id: string
   root_id: string
   parent_interaction_id: string | null
+  parent_link_kind?: 'confirmed' | 'inferred' | null
   generation_root_id: string | null
   first_route_id: string
   first_model_display_name: string | null

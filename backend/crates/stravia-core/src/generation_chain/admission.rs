@@ -401,21 +401,48 @@ impl GenerationChainWrite {
                 count_user_turns(delta)?,
             )
         };
+        let require_atomic = self.chain.atomic_state.is_some();
         let soft_lineage = if !isolated
             && !has_proven_parent
             && parent.is_none()
             && !ambiguous_prefix
             && !explicit
             && self.parent.compaction_input_range.is_none()
-            && self.chain.atomic_state.is_some()
             && !self.admission_input.items.iter().any(AiItem::is_compaction)
         {
-            self.chain.soft_lineage.match_request(
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            match self.chain.soft_lineage.match_request(
                 &principal,
                 &self.admission_input.items,
                 history_epoch,
-                chrono::Utc::now().timestamp_millis(),
-            )
+                now_ms,
+                require_atomic,
+            ) {
+                Some(matched) => Some(matched),
+                None if self
+                    .chain
+                    .soft_lineage
+                    .needs_cold_warm(&principal, history_epoch) =>
+                {
+                    warm_soft_lineage_from_store(
+                        &self.chain,
+                        store.as_ref(),
+                        &self.principal,
+                        &principal,
+                        history_epoch,
+                        now_ms,
+                    )
+                    .await;
+                    self.chain.soft_lineage.match_request(
+                        &principal,
+                        &self.admission_input.items,
+                        history_epoch,
+                        now_ms,
+                        require_atomic,
+                    )
+                }
+                None => None,
+            }
         } else {
             None
         };
@@ -551,6 +578,70 @@ impl GenerationChainWrite {
                 created_at_ms,
             })
         };
+        let compaction_conversation: Option<(String, i64)> = if soft_lineage.is_none()
+            && base_metadata.is_none()
+            && parent.is_none()
+            && let Some(boundary) = self
+                .pending_window_boundary
+                .as_ref()
+                .filter(|_| !prefix_covers_boundary)
+        {
+            if let Some(meta) = boundary
+                .user_prompt_metadata
+                .as_ref()
+                .filter(|_| !require_atomic || boundary.atomic_checkpoint_id.is_some())
+            {
+                Some((
+                    meta.client_conversation_id.clone(),
+                    meta.client_conversation_created_at_ms,
+                ))
+            } else if let Some(source_id) = boundary.source_generation_id.as_deref() {
+                let source_node = stravia_runtime_contract::turn_chain::TurnNodeId::new(source_id);
+                match self
+                    .chain
+                    .store
+                    .materialize_generation(&self.principal, &source_node)
+                    .await
+                {
+                    Ok(materialized) => {
+                        if let Some(adm_id) =
+                            materialized.effective_state.prompt_admission_id.as_deref()
+                        {
+                            match store.get(&principal, adm_id).await {
+                                Ok(Some(entry))
+                                    if !require_atomic || entry.atomic_lineage_created =>
+                                {
+                                    Some((entry.conversation_id, entry.conversation_created_at_ms))
+                                }
+                                Ok(_) => None,
+                                Err(error) => {
+                                    tracing::debug!(
+                                        error = %error,
+                                        source_generation_id = source_id,
+                                        "failed to load compaction source prompt admission"
+                                    );
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            error = %error,
+                            source_generation_id = source_id,
+                            "failed to materialize compaction source for conversation inheritance"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let (conversation_id, conversation_created_at_ms) = if let Some(soft) =
             soft_lineage.as_ref()
         {
@@ -575,6 +666,7 @@ impl GenerationChainWrite {
                         )
                     })
                 })
+                .or(compaction_conversation)
                 .or_else(|| inherited_turn.map(|turn| (turn.id.to_string(), turn.created_at_ms)))
                 .unwrap_or_else(|| (id.clone(), created_at_ms))
         };
@@ -594,7 +686,7 @@ impl GenerationChainWrite {
         let mut parent_guard = None;
         let mut parent_checkpoint = soft_lineage
             .as_ref()
-            .map(|soft| soft.entry.atomic_checkpoint_id)
+            .and_then(|soft| soft.entry.atomic_checkpoint_id)
             .or(self.parent.parent_atomic_checkpoint_id);
         if let Some(state) = &self.chain.atomic_state
             && parent_checkpoint.is_none()
@@ -767,4 +859,111 @@ impl GenerationChainWrite {
         self.virtual_window = Some(window);
         Ok(())
     }
+}
+
+const SOFT_LINEAGE_COLD_MAX_NODES: usize = 64;
+const SOFT_LINEAGE_COLD_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+async fn warm_soft_lineage_from_store(
+    chain: &GenerationChain,
+    admissions: &dyn crate::storage::PromptAdmissionStore,
+    owner: &Principal,
+    principal_key: &str,
+    history_epoch: i64,
+    now_ms: i64,
+) {
+    let since = now_ms.saturating_sub(super::soft_lineage::SOFT_LINEAGE_TTL_MS);
+    let recent_ids = match chain
+        .store
+        .list_recent_response_ids(owner, since, SOFT_LINEAGE_COLD_MAX_NODES)
+        .await
+    {
+        Ok(ids) => ids,
+        Err(error) => {
+            tracing::debug!(
+                error = %error,
+                "failed to list recent response turns for soft-lineage cold warm"
+            );
+            return;
+        }
+    };
+    let mut loaded_bytes = 0usize;
+    for node_id in recent_ids {
+        if chain.soft_lineage.has_run(node_id.as_str()) {
+            continue;
+        }
+        let materialized = match chain.store.materialize_generation(owner, &node_id).await {
+            Ok(materialized) => materialized,
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    turn_id = node_id.as_str(),
+                    "skipping unavailable turn during soft-lineage cold warm"
+                );
+                continue;
+            }
+        };
+        let output_len = materialized.last_client_output_len;
+        if output_len == 0 || output_len > materialized.client_items.len() {
+            continue;
+        }
+        let Some(admission_id) = materialized.effective_state.prompt_admission_id.as_deref()
+        else {
+            continue;
+        };
+        let admission = match admissions.get(principal_key, admission_id).await {
+            Ok(Some(admission)) => admission,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    admission_id,
+                    "failed to load prompt admission during soft-lineage cold warm"
+                );
+                continue;
+            }
+        };
+        let split = materialized.client_items.len() - output_len;
+        let input = &materialized.client_items[..split];
+        let output = &materialized.client_items[split..];
+        let Some(window) = super::soft_lineage::SoftLineageIndex::capture_delivered(input, output)
+        else {
+            continue;
+        };
+        loaded_bytes = loaded_bytes.saturating_add(window.bytes());
+        let virtual_window = materialized.effective_state.virtual_window.or_else(|| {
+            Some(VirtualWindow {
+                id: admission.context_window_id?,
+                index: admission.context_window_index?,
+            })
+        });
+        let logical_turn = materialized.effective_state.logical_turn.or_else(|| {
+            let id = uuid::Uuid::parse_str(&admission.logical_turn_id).ok()?;
+            Some(LogicalTurn {
+                id,
+                created_at_ms: admission.logical_turn_created_at_ms,
+            })
+        });
+        let entry = super::soft_lineage::SoftLineageEntry {
+            history_epoch,
+            conversation_id: admission.conversation_id,
+            conversation_created_at_ms: admission.conversation_created_at_ms,
+            atomic_checkpoint_id: materialized.effective_state.atomic_checkpoint_id,
+            virtual_window,
+            logical_turn,
+        };
+        chain.soft_lineage.insert_delivered(
+            principal_key,
+            node_id.as_str().to_owned(),
+            window,
+            entry,
+            now_ms,
+        );
+        if loaded_bytes >= SOFT_LINEAGE_COLD_MAX_BYTES {
+            break;
+        }
+    }
+    chain
+        .soft_lineage
+        .mark_cold_warmed(principal_key, history_epoch);
 }

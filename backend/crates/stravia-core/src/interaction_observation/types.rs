@@ -963,6 +963,13 @@ pub(crate) struct VisibleContent {
     pub(crate) digest: crate::content_store::ContentDigest,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParentLinkKind {
+    Confirmed,
+    Inferred,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InteractionSummary {
     /// Durable diagnostic/native metadata, never an execution parent override.
@@ -971,6 +978,10 @@ pub struct InteractionSummary {
     pub id: String,
     pub root_id: String,
     pub parent_interaction_id: Option<String>,
+    /// Backend-authoritative link kind for `parent_interaction_id` so UI does not
+    /// infer edge semantics from `generation_root_id` equality across compactions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_link_kind: Option<ParentLinkKind>,
     pub generation_root_id: Option<String>,
     pub first_route_id: String,
     pub first_model_display_name: Option<String>,

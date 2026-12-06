@@ -359,6 +359,7 @@ fn materialize_generation_replay<'a>(
     let mut effective_items = Vec::new();
     let mut processed_input_items = 0;
     let mut client_items = Vec::new();
+    let mut last_client_output_len = 0;
     let mut media_turn_messages = Vec::new();
     let mut node_client_lens: Vec<(String, usize)> = Vec::new();
     let mut last = None;
@@ -398,7 +399,8 @@ fn materialize_generation_replay<'a>(
                 }
             }
         }
-        fold_client_history_view(&mut client_items, &mut persisted);
+        let input_end = fold_client_history_view(&mut client_items, &mut persisted);
+        last_client_output_len = client_items.len().saturating_sub(input_end);
         node_client_lens.push((id.to_string(), client_items.len()));
         let output_start = effective_items.len();
         // 预热只保存输入；首次真实生成仍须执行这些输入的 Request Hook。
@@ -480,6 +482,7 @@ fn materialize_generation_replay<'a>(
         processed_input_items,
         client_items,
         client_item_units,
+        last_client_output_len,
         shorter_ancestor_ids,
         effective_request,
         effective_system,
@@ -655,6 +658,7 @@ pub(super) fn materialize_replay_nodes(
     let mut effective_items = Vec::new();
     let mut processed_input_items = 0;
     let mut client_items = Vec::new();
+    let mut last_client_output_len = 0;
     let mut media_turn_messages = Vec::new();
     let mut node_client_lens: Vec<(String, usize)> = Vec::new();
     let mut last_head: Option<ReplayedHeadMetadata> = None;
@@ -817,6 +821,7 @@ pub(super) fn materialize_replay_nodes(
                 }
             };
             apply_history_input(&mut client_items, replace, input);
+            last_client_output_len = output.len();
             apply_history_input(&mut client_items, false, Cow::Owned(output));
             node_client_lens.push((id.to_string(), client_items.len()));
         }
@@ -892,6 +897,7 @@ pub(super) fn materialize_replay_nodes(
         processed_input_items,
         client_items,
         client_item_units,
+        last_client_output_len,
         shorter_ancestor_ids,
         effective_request,
         effective_system,

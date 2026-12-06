@@ -163,6 +163,22 @@ describe('canvas links', () => {
     ])
   })
 
+  test('respects backend parent_link_kind when confirmed child crosses generation root after compaction', () => {
+    const source = interaction('source', null, 10)
+    const confirmedChild = interaction('child-confirmed', 'source', 20, [inferred('source')])
+    confirmedChild.generation_root_id = 'compacted-generation-root'
+    confirmedChild.parent_link_kind = 'confirmed'
+
+    const inferredChild = interaction('child-inferred', 'child-confirmed', 30, [inferred('child-confirmed')])
+    inferredChild.generation_root_id = 'forked-generation-root'
+    inferredChild.parent_link_kind = 'inferred'
+
+    expect(canvasLinks([source, confirmedChild, inferredChild])).toEqual([
+      { id: 'confirmed-source-child-confirmed', source: 'source', target: 'child-confirmed', kind: 'confirmed' },
+      { id: 'inferred-child-confirmed-child-inferred', source: 'child-confirmed', target: 'child-inferred', kind: 'inferred' },
+    ])
+  })
+
   test('legacy records without tail events fall back to the latest intermediate turn', () => {
     const root = interaction('root', null, 10)
     const mid = interaction('mid', null, 20, [inferred('root')])

@@ -1779,6 +1779,126 @@ async fn assert_deleting_retention_contract(store: &SqlTurnChainStore) {
     );
 }
 
+async fn assert_projection_lookup_and_recent_ids_contract(store: &SqlTurnChainStore) {
+    let owner = principal("proj-owner");
+    let other = principal("proj-other");
+    let now = 1_700_000_000_000_i64;
+    for (id, p, ns, controls, context, count, completed_at) in [
+        (
+            "proj-short",
+            &owner,
+            "generation:session-a",
+            "ctrl-1",
+            "ctx-2",
+            2_u32,
+            now - 2_000,
+        ),
+        (
+            "proj-long",
+            &owner,
+            "generation:session-a",
+            "ctrl-1",
+            "ctx-4",
+            4_u32,
+            now - 1_000,
+        ),
+        (
+            "proj-other-owner",
+            &other,
+            "generation:session-a",
+            "ctrl-1",
+            "ctx-4",
+            4_u32,
+            now,
+        ),
+        (
+            "proj-other-ctrl",
+            &owner,
+            "generation:session-a",
+            "ctrl-2",
+            "ctx-4",
+            4_u32,
+            now,
+        ),
+    ] {
+        store
+            .commit(TurnCommit {
+                atomic_checkpoint_id: None,
+                id: TurnNodeId::new(id),
+                kind: TurnNodeKind::Response,
+                parent_id: None,
+                principal: p.clone(),
+                payload_version: 1,
+                payload: serde_json::json!({"response": id}),
+                marker_references: Vec::new(),
+                redaction_references: Vec::new(),
+                compaction_record_ids: Vec::new(),
+                reusable_prefix: Some(ReusablePrefixMetadata {
+                    namespace: ns.into(),
+                    fingerprint: format!("fp-{id}"),
+                    item_count: count,
+                    completed_at,
+                    projection: Some(ReusablePrefixProjection {
+                        version: REUSABLE_PREFIX_PROJECTION_VERSION,
+                        controls_fingerprint: controls.into(),
+                        context_fingerprint: context.into(),
+                    }),
+                }),
+            })
+            .await
+            .expect("commit projection fixture");
+    }
+
+    let query = ReusablePrefixProjectionQuery {
+        version: REUSABLE_PREFIX_PROJECTION_VERSION,
+        controls_fingerprint: "ctrl-1".into(),
+        context_fingerprints: vec![("ctx-2".into(), 2), ("ctx-4".into(), 4)],
+    };
+    let hits = store
+        .find_reusable_prefixes_by_projection(
+            &owner,
+            TurnNodeKind::Response,
+            "generation:session-a",
+            &query,
+        )
+        .await
+        .expect("projection lookup");
+    let hit_ids: Vec<&str> = hits.iter().map(|h| h.node_id.as_str()).collect();
+    assert_eq!(hit_ids, vec!["proj-long", "proj-short"]);
+
+    let unknown_version_hits = store
+        .find_reusable_prefixes_by_projection(
+            &owner,
+            TurnNodeKind::Response,
+            "generation:session-a",
+            &ReusablePrefixProjectionQuery {
+                version: REUSABLE_PREFIX_PROJECTION_VERSION + 1,
+                controls_fingerprint: "ctrl-1".into(),
+                context_fingerprints: vec![("ctx-4".into(), 4)],
+            },
+        )
+        .await
+        .expect("unknown projection version lookup");
+    assert!(unknown_version_hits.is_empty());
+
+    let recent = store
+        .list_recent_turn_ids(&owner, TurnNodeKind::Response, 0, 10)
+        .await
+        .expect("list_recent_turn_ids");
+    let recent_ids: Vec<&str> = recent.iter().map(|id| id.as_str()).collect();
+    assert_eq!(recent_ids.len(), 3);
+    assert!(recent_ids.contains(&"proj-short"));
+    assert!(recent_ids.contains(&"proj-long"));
+    assert!(recent_ids.contains(&"proj-other-ctrl"));
+    assert!(!recent_ids.contains(&"proj-other-owner"));
+}
+
+#[tokio::test]
+async fn sqlite_projection_lookup_and_recent_ids_contract() {
+    let store = crate::turn_chain::test_store().await;
+    assert_projection_lookup_and_recent_ids_contract(&store).await;
+}
+
 #[tokio::test]
 async fn postgres_reusable_prefix_store_contract_when_configured() {
     let Some(url) = std::env::var("DB_URL")
@@ -1797,6 +1917,7 @@ async fn postgres_reusable_prefix_store_contract_when_configured() {
     );
     assert_prefix_rebuild_decodes_shared_ancestors_once(&store).await;
     assert_reusable_prefix_store_contract(Arc::new(store.clone())).await;
+    assert_projection_lookup_and_recent_ids_contract(&store).await;
     assert_request_context_contract(&store).await;
     assert_cached_prefix_keeps_the_head_expiry(&store).await;
     assert_expired_query_cutoff_proof_falls_back_to_current_facts(&store).await;

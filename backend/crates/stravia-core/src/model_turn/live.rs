@@ -1695,6 +1695,7 @@ async fn prepare_attempt(
         target_key.as_str(),
         session_affinity
             .as_deref()
+            .or_else(|| lineage.client_conversation().map(|c| c.id.as_str()))
             .or(lineage.generation_root_id())
             .unwrap_or(model_turn_id),
     ));

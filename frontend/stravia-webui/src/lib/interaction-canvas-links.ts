@@ -215,8 +215,14 @@ export class CanvasLinkIndex {
         }
       }
       if (inferred.includes(confirmed)) {
+        if (interaction.parent_link_kind === 'confirmed') {
+          return { id: confirmed, kind: 'confirmed' }
+        }
+        if (interaction.parent_link_kind === 'inferred') {
+          return { id: confirmed, kind: 'inferred' }
+        }
         const generationRoot = interaction.generation_root_id
-        // 同一 Generation Chain 的尾部匹配是补充诊断；只有跨根来源才画推断边。
+        // 兼容旧响应：无 parent_link_kind 时退回同一 Generation Chain 判断。
         return {
           id: confirmed,
           kind:
@@ -225,7 +231,7 @@ export class CanvasLinkIndex {
               : 'inferred',
         }
       }
-      return { id: confirmed, kind: 'confirmed' }
+      return { id: confirmed, kind: interaction.parent_link_kind === 'inferred' ? 'inferred' : 'confirmed' }
     }
     if (native[0]) return { id: native[0], kind: 'native' }
     if (inferred[0]) return { id: inferred[0], kind: 'inferred' }
