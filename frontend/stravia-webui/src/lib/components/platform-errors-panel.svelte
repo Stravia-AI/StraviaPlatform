@@ -1,4 +1,5 @@
 <script lang="ts">
+import { untrack } from 'svelte'
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery } from '@tanstack/svelte-query'
 import { renderSnippet } from '@tanstack/svelte-table'
@@ -73,27 +74,28 @@ let {
   initialSubjectId = null,
   startAt,
   endAt,
+  live = false,
+  durationMs,
+  active = true,
 }: {
   initialOpId?: string | null
   initialDomain?: string | null
   initialSubjectId?: string | null
   startAt?: number
   endAt?: number
+  live?: boolean
+  durationMs?: number
+  active?: boolean
 } = $props()
 
-let domainFilter = $state<string>('all')
+let domainFilter = $derived<string>(
+  initialDomain && DOMAINS.includes(initialDomain as (typeof DOMAINS)[number]) ? initialDomain : 'all',
+)
 let subjectFilter = $derived<string | null>(initialSubjectId ?? null)
-let extraItems = $state<PlatformErrorSummary[]>([])
-let extraNextCursor = $state<string | null | undefined>(undefined)
+let extraPage = $state<{ scopeKey: string; items: PlatformErrorSummary[]; nextCursor: string | null } | null>(null)
 let loadingMore = $state(false)
 let selectedOpId = $state<string | null>(null)
 let downloading = $state(false)
-
-$effect(() => {
-  if (initialDomain && DOMAINS.includes(initialDomain as (typeof DOMAINS)[number])) {
-    domainFilter = initialDomain
-  }
-})
 
 $effect(() => {
   if (initialOpId) {
@@ -101,44 +103,82 @@ $effect(() => {
   }
 })
 
-const listQuery = createQuery(() => ({
-  queryKey: ['platform-errors', domainFilter, subjectFilter, startAt, endAt],
-  queryFn: () => {
-    extraItems = []
-    extraNextCursor = undefined
-    return admin.observations.platformErrors({
-      domain: domainFilter === 'all' ? undefined : domainFilter,
-      subject_id: subjectFilter ?? undefined,
-      start_at: startAt,
-      end_at: endAt,
-      limit: 100,
-    })
-  },
-}))
+// 实时模式下窗口每 1s 随页面时钟滑动，queryKey 按窗口模式与时长稳定，避免每秒重建查询闪现骨架屏；
+// 查询实际执行时再读取当前边界，且实时窗口不传上界 end_at。
+const listQueryKey = $derived(
+  live
+    ? (['platform-errors', domainFilter, subjectFilter, 'live', durationMs ?? null] as const)
+    : (['platform-errors', domainFilter, subjectFilter, 'fixed', startAt ?? null, endAt ?? null] as const),
+)
+const listScopeKey = $derived(listQueryKey.join('\0'))
+
+function currentWindowBounds(): { start_at?: number; end_at?: number } {
+  return live ? { start_at: startAt } : { start_at: startAt, end_at: endAt }
+}
+
+const listQuery = createQuery(() => {
+  const queryKey = listQueryKey
+  return {
+    queryKey,
+    enabled: active,
+    staleTime: 0,
+    queryFn: async ({ queryKey: key }) => {
+      const [, domain, subject] = key
+      const page = await admin.observations.platformErrors({
+        domain: domain === 'all' ? undefined : domain,
+        subject_id: subject ?? undefined,
+        ...currentWindowBounds(),
+        limit: 100,
+      })
+      if (extraPage?.scopeKey === key.join('\0')) {
+        extraPage = null
+      }
+      return page
+    },
+  }
+})
 
 const visibleItems = $derived.by(() => {
   const base = listQuery.data?.items ?? []
-  if (extraItems.length === 0) return base
+  if (!extraPage || extraPage.scopeKey !== listScopeKey || extraPage.items.length === 0) return base
   const seen = new Set(base.map((item) => item.id))
-  return [...base, ...extraItems.filter((item) => !seen.has(item.id))]
+  return [...base, ...extraPage.items.filter((item) => !seen.has(item.id))]
 })
 
-const nextCursor = $derived(extraNextCursor !== undefined ? extraNextCursor : (listQuery.data?.next_cursor ?? null))
+const nextCursor = $derived(
+  extraPage?.scopeKey === listScopeKey ? extraPage.nextCursor : (listQuery.data?.next_cursor ?? null),
+)
+
+// 实时窗口滑动使已展示条目滑出左边界时，静默重查一次以移除过期条目（保留当前列表，不闪骨架屏）。
+$effect(() => {
+  if (!active || !live || startAt === undefined) return
+  const items = untrack(() => visibleItems)
+  if (
+    items.length > 0 &&
+    !untrack(() => listQuery.isFetching) &&
+    !untrack(() => listQuery.isError) &&
+    items.some((item) => item.pinned_at < startAt)
+  ) {
+    void listQuery.refetch()
+  }
+})
 
 async function loadMore(): Promise<void> {
   if (loadingMore || !nextCursor) return
+  const scopeKey = listScopeKey
+  const cursor = nextCursor
   loadingMore = true
   try {
     const page = await admin.observations.platformErrors({
       domain: domainFilter === 'all' ? undefined : domainFilter,
       subject_id: subjectFilter ?? undefined,
-      start_at: startAt,
-      end_at: endAt,
-      cursor: nextCursor,
+      ...currentWindowBounds(),
+      cursor,
       limit: 100,
     })
-    extraItems = [...extraItems, ...page.items]
-    extraNextCursor = page.next_cursor ?? null
+    if (scopeKey !== listScopeKey) return
+    const previous = extraPage?.scopeKey === scopeKey ? extraPage.items : []
+    extraPage = { scopeKey, items: [...previous, ...page.items], nextCursor: page.next_cursor ?? null }
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
   } finally {
@@ -472,19 +512,30 @@ const columns = helper.columns([
       {#if detail.checkpoints.length}
         <section class="space-y-2">
           <h3 class="text-xs font-medium text-muted-foreground">{m.observation_platform_error_checkpoints()}</h3>
-          <pre class="max-h-48 overflow-auto rounded-md border border-border bg-muted/20 p-2.5 font-technical text-[11px]">{JSON.stringify(detail.checkpoints, null, 2)}</pre>
+          <pre
+            class="max-h-48 overflow-auto rounded-md border border-border bg-muted/20 p-2.5 font-technical text-[11px]">{JSON.stringify(
+              detail.checkpoints,
+              null,
+              2,
+            )}</pre>
         </section>
       {/if}
 
       <section class="space-y-2">
         <h3 class="text-xs font-medium text-muted-foreground">{m.observation_platform_error_runtime()}</h3>
-        <pre class="overflow-x-auto rounded-md border border-border bg-muted/20 p-2.5 font-technical text-[11px]">{JSON.stringify(detail.runtime_snapshot, null, 2)}</pre>
+        <pre
+          class="overflow-x-auto rounded-md border border-border bg-muted/20 p-2.5 font-technical text-[11px]">{JSON.stringify(
+            detail.runtime_snapshot,
+            null,
+            2,
+          )}</pre>
       </section>
 
       {#if detail.tracing_window.length}
         <section class="space-y-2">
           <h3 class="text-xs font-medium text-muted-foreground">{m.observation_platform_error_logs()}</h3>
-          <div class="max-h-60 overflow-auto rounded-md border border-border bg-muted/20 p-2 font-technical text-[11px]">
+          <div
+            class="max-h-60 overflow-auto rounded-md border border-border bg-muted/20 p-2 font-technical text-[11px]">
             {#each detail.tracing_window as entry, index (index)}
               <div class="py-0.5">
                 <span class="text-muted-foreground">{formatLogTime(entry.timestamp_ms)}</span>

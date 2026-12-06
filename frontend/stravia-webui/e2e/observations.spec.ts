@@ -508,9 +508,7 @@ async function installObservationFixture(
       return
     }
     if (path === '/observations/platform-errors') {
-      await route.fulfill({
-        json: { data: { items: [], total: 0, next_cursor: null } },
-      })
+      await route.fulfill({ json: { data: { items: [], total: 0, next_cursor: null } } })
       return
     }
 
@@ -5376,5 +5374,114 @@ test.describe('Interaction Observation canvas', () => {
     const mobileList = page.getByRole('list', { name: 'Platform errors', exact: true })
     await expect(mobileList).toBeVisible()
     await expect(mobileList).toContainText('upstream MCP search failed')
+  })
+
+  test('platform errors stay stable across live clock ticks, refresh without flashing skeletons, and track window changes', async ({
+    page,
+  }) => {
+    await installObservationFixture(page)
+    await page.clock.pauseAt(startedAt + 300_000)
+
+    const initialPinnedAt = startedAt + 10_000
+    const initialSummary = {
+      id: 'op-live-001',
+      domain: 'provider_allowance',
+      subject_id: 'grok-1',
+      subject_name: 'xAI Grok',
+      pinned_at: initialPinnedAt,
+      error_code: 'InvalidResponse',
+      http_status: null,
+      message: 'unsupported allowance kind `plan`',
+      error_fingerprint: 'b'.repeat(64),
+      bytes_written: 4403,
+    }
+    let items = [initialSummary]
+    const requests: URL[] = []
+    let releaseNext: (() => void) | null = null
+    let holdNext = false
+
+    await page.route('**/api/v1/observations/platform-errors**', async (route) => {
+      const url = new URL(route.request().url())
+      requests.push(url)
+      if (holdNext) {
+        holdNext = false
+        const gate = Promise.withResolvers<void>()
+        releaseNext = gate.resolve
+        await gate.promise
+      }
+      const startParam = url.searchParams.get('start_at')
+      const endParam = url.searchParams.get('end_at')
+      const startMs = startParam ? Number(startParam) : null
+      const endMs = endParam ? Number(endParam) : null
+      const filtered = items.filter((item) => {
+        if (startMs !== null && item.pinned_at < startMs) return false
+        if (endMs !== null && item.pinned_at >= endMs) return false
+        return true
+      })
+      await route.fulfill({ json: { data: { items: filtered, total: filtered.length, next_cursor: null } } })
+    })
+
+    await page.goto('/logs?tab=platform-errors')
+    const table = page.getByRole('table', { name: 'Platform errors', exact: true })
+    const loadingSkeleton = page.getByLabel('Loading platform errors…', { exact: true })
+    await expect(table).toBeVisible()
+    await expect(table).toContainText('unsupported allowance kind `plan`')
+    expect(requests).toHaveLength(1)
+
+    // 实时模式每 1 秒推进时钟时，不得重新请求或闪现骨架屏。
+    const rangeButton = page.getByRole('button', { name: 'Choose date and time range', exact: true })
+    const beforeRangeText = await rangeButton.textContent()
+    for (let tick = 0; tick < 3; tick++) {
+      await page.clock.runFor(1_000)
+      await expect(loadingSkeleton).toHaveCount(0)
+      await expect(table).toBeVisible()
+    }
+    expect(await rangeButton.textContent()).not.toBe(beforeRangeText)
+    expect(requests).toHaveLength(1)
+    expect(requests[0].searchParams.get('end_at')).toBeNull()
+
+    // 工具栏刷新锚点在实时模式下应静默刷新（保留列表、不闪骨架屏）并带出新增错误。
+    const freshPinnedAt = startedAt + 302_500
+    items = [
+      { ...initialSummary, id: 'op-live-002', pinned_at: freshPinnedAt, message: 'fresh allowance sampling error' },
+      initialSummary,
+    ]
+    holdNext = true
+    await page.getByRole('button', { name: 'Refresh and pin the latest time range', exact: true }).click()
+    await expect.poll(() => requests.length).toBe(2)
+    await expect(loadingSkeleton).toHaveCount(0)
+    await expect(table).toBeVisible()
+    releaseNext?.()
+    await expect(table).toContainText('fresh allowance sampling error')
+
+    // 当已展示条目滑出实时窗口左边界时，仅在过期后静默重查一次且不闪骨架屏。
+    holdNext = true
+    await page.clock.setSystemTime(initialPinnedAt + 600_000 + 1_000)
+    await page.clock.runFor(1_000)
+    await expect.poll(() => requests.length).toBe(3)
+    await expect(loadingSkeleton).toHaveCount(0)
+    await expect(table).toBeVisible()
+    releaseNext?.()
+    await expect(table).not.toContainText('unsupported allowance kind `plan`')
+    await expect(table).toContainText('fresh allowance sampling error')
+
+    // 切到历史窗口应携带固定 start_at / end_at；再切回实时窗口应恢复实时模式。
+    await page.getByRole('button', { name: 'Older', exact: true }).click()
+    await expect.poll(() => requests.length).toBe(4)
+    expect(requests[3].searchParams.get('start_at')).not.toBeNull()
+    expect(requests[3].searchParams.get('end_at')).not.toBeNull()
+
+    // 离开平台错误页签后，更改预设窗口不应在后台继续查询平台错误；切回后才按新窗口查询。
+    await page.getByRole('button', { name: 'Newer', exact: true }).click()
+    await expect.poll(() => requests.length).toBe(5)
+    await page.getByRole('tab', { name: 'Interaction Chains', exact: true }).click()
+    await page.clock.runFor(2_000)
+    await page.getByRole('button', { name: 'Older', exact: true }).click()
+    await page.clock.runFor(1_000)
+    expect(requests).toHaveLength(5)
+
+    await page.getByRole('tab', { name: 'Platform errors', exact: true }).click()
+    await expect.poll(() => requests.length).toBe(6)
+    await page.clock.resume()
   })
 })
