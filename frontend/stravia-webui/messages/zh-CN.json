@@ -1899,6 +1899,7 @@
   "connect_tool_deepseek_harness_description": "DeepSeek AI 开源 AI 工具框架",
   "connect_tool_omp_description": "Oh My Pi 可扩展 AI 编程工具",
   "connect_tool_pi_description": "极简可扩展终端编程工具",
+  "connect_tool_antigravity_description": "同时适用于 Antigravity 客户端与 agy CLI（共用 ~/.gemini/config/config.json），通过 /antigravity/models 使用实时模型列表，无需静态模型清单。非本机地址必须使用 HTTPS（Antigravity 仅对回环地址允许明文 HTTP）。",
   "common_sse": "SSE",
   "common_json": "JSON",
   "common_input_abbreviation": "IN",

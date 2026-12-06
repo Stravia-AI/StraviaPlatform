@@ -4,10 +4,11 @@ import { CLI_TOOLS, apiKeyAllowsModel, buildCode, defineClientModel, maskApiKey 
 import type { Route } from '../src/lib/types'
 
 describe('Connect clients', () => {
-  test('uses Open Responses for every non-Claude Connect Client', () => {
+  test('uses the expected gateway protocol for each Connect Client', () => {
     expect(CLI_TOOLS.find((tool) => tool.id === 'claude-code')?.protocol).toBe('anthropic-messages')
+    expect(CLI_TOOLS.find((tool) => tool.id === 'antigravity')?.protocol).toBe('openai-compatible')
     for (const tool of CLI_TOOLS) {
-      if (tool.id === 'claude-code') continue
+      if (tool.id === 'claude-code' || tool.id === 'antigravity') continue
       expect(tool.protocol).toBe('open-responses')
     }
   })

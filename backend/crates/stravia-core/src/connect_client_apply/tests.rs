@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use super::{
     ConnectClientApplyInput, ConnectClientApplyPlan, ConnectClientId, ConnectClientModel,
-    codex_catalog, plan_connect_client_apply, preview_connect_client_apply,
+    antigravity_catalog, codex_catalog, plan_connect_client_apply, preview_connect_client_apply,
 };
 
 pub(super) fn model(id: &str, display_name: &str) -> ConnectClientModel {
@@ -61,6 +61,8 @@ fn web_search_routes_are_excluded_from_client_bindings() {
     assert!(!plan.preview.contains("search-only"));
     let catalog = codex_catalog(&input.models, false);
     assert!(!catalog.to_string().contains("search-only"));
+    let antigravity = antigravity_catalog(&input.models, false);
+    assert!(!antigravity.to_string().contains("search-only"));
     input.models.retain(|model| model.model_id == "search-only");
     assert_eq!(
         preview_connect_client_apply(&input).unwrap_err().code,

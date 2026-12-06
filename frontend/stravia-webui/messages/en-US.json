@@ -1908,6 +1908,7 @@
   "connect_tool_deepseek_harness_description": "Open-source AI harness by DeepSeek AI",
   "connect_tool_omp_description": "Extensible AI coding harness by Oh My Pi",
   "connect_tool_pi_description": "Minimal extensible terminal coding harness",
+  "connect_tool_antigravity_description": "Applies to both the Antigravity client and agy CLI (sharing ~/.gemini/config/config.json) and uses a live model list via /antigravity/models, with no static model list needed. Non-local gateway URLs must use HTTPS (Antigravity only allows plain HTTP on loopback addresses).",
   "common_sse": "SSE",
   "common_json": "JSON",
   "common_input_abbreviation": "IN",

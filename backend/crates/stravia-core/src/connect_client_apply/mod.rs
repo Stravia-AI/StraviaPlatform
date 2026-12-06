@@ -1,5 +1,6 @@
 //! Pure planning for incremental Connect Client Global Config updates.
 
+mod antigravity;
 mod claude;
 mod codex;
 mod deepseek_harness;
@@ -20,6 +21,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+pub use antigravity::antigravity_catalog;
 pub use codex::codex_catalog;
 use support::{ConfigPaths, error};
 
@@ -37,6 +39,7 @@ pub enum ConnectClientId {
     DeepseekHarness,
     Pi,
     Omp,
+    Antigravity,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -180,5 +183,6 @@ fn plan_client_config(
         ConnectClientId::DeepseekHarness => deepseek_harness::plan(input, &paths, existing_files),
         ConnectClientId::Pi => pi::plan(input, &paths, existing_files),
         ConnectClientId::Omp => omp::plan(input, &paths, existing_files),
+        ConnectClientId::Antigravity => antigravity::plan(input, &paths, existing_files),
     }
 }
