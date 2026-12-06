@@ -13,6 +13,7 @@ mod credential_mapping_upgrade;
 pub mod data_paths;
 pub mod db;
 pub mod error;
+pub mod flight_recorder;
 mod gateway;
 pub(crate) mod generation_chain;
 pub mod history_marker;

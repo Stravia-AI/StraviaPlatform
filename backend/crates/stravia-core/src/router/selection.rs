@@ -50,6 +50,8 @@ pub(crate) enum SelectionError {
     /// Allowance suspension mixed with other eligibility exclusions.
     MixedAllowanceExclusions,
     AllowanceSuspended,
+    /// ADR-0111: every eligible Target is excluded solely by provider account holds.
+    AccountHeld,
     /// A fixed Media routing plan excluded every candidate Target.
     MediaPlanExhausted,
 }
@@ -70,6 +72,7 @@ impl SelectionError {
             }
             Self::MixedAllowanceExclusions => crate::model_turn::mixed_allowance_exclusions_error(),
             Self::AllowanceSuspended => crate::model_turn::allowance_suspended_error(),
+            Self::AccountHeld => crate::model_turn::account_held_error(),
             Self::MediaPlanExhausted => ModelTurnError::new(
                 "input_modality_unsupported",
                 "No eligible Target remains for the fixed Media routing plan",
@@ -938,22 +941,47 @@ impl RouteSelector {
     ) -> anyhow::Result<SelectionError> {
         let mut any_paused = false;
         let mut any_unpaused = false;
+        let mut any_held = false;
+        let mut all_only_held = true;
         for target in route
             .targets
             .iter()
             .filter(|target| target.enabled && eligible.contains(&persisted_target_key(target)))
         {
             let Some((provider_id, model)) = target.destination.as_provider() else {
+                all_only_held = false;
                 any_unpaused = true;
                 if any_paused {
                     return Ok(SelectionError::MixedAllowanceExclusions);
                 }
                 continue;
             };
-            if !snapshot
-                .allowance_suspended_providers
-                .contains(provider_id.as_str())
-            {
+            let provider_id = provider_id.as_str();
+            let is_paused = snapshot.allowance_suspended_providers.contains(provider_id);
+            let is_held = snapshot.account_held_providers.contains(provider_id);
+            let is_invalid = snapshot.credential_invalid_providers.contains(provider_id);
+            let is_cooling = self
+                .policy_state
+                .target_status(&target_key(provider_id, model.as_str()))
+                .cooldown_remaining_ms
+                .is_some();
+            let is_enabled = self
+                .storage
+                .providers()
+                .get(provider_id)
+                .await?
+                .is_some_and(|provider| provider.is_enabled);
+
+            if is_held {
+                any_held = true;
+                if is_paused || is_invalid || is_cooling || !is_enabled {
+                    all_only_held = false;
+                }
+            } else {
+                all_only_held = false;
+            }
+
+            if !is_paused {
                 if any_paused {
                     return Ok(SelectionError::MixedAllowanceExclusions);
                 }
@@ -961,27 +989,14 @@ impl RouteSelector {
                 continue;
             }
             any_paused = true;
-            if any_unpaused
-                || snapshot
-                    .credential_invalid_providers
-                    .contains(provider_id.as_str())
-                || self
-                    .policy_state
-                    .target_status(&target_key(provider_id.as_str(), model.as_str()))
-                    .cooldown_remaining_ms
-                    .is_some()
-                || !self
-                    .storage
-                    .providers()
-                    .get(provider_id.as_str())
-                    .await?
-                    .is_some_and(|provider| provider.is_enabled)
-            {
+            if any_unpaused || is_held || is_invalid || is_cooling || !is_enabled {
                 return Ok(SelectionError::MixedAllowanceExclusions);
             }
         }
         Ok(if any_paused {
             SelectionError::AllowanceSuspended
+        } else if any_held && all_only_held {
+            SelectionError::AccountHeld
         } else {
             SelectionError::NoEligibleTarget
         })
@@ -1003,14 +1018,17 @@ impl RouteSelector {
             });
         }
         let providers = self.storage.providers();
-        let (credential_invalid_providers, allowance_suspended_providers) = tokio::try_join!(
-            providers.credential_invalid_provider_ids(),
-            providers.allowance_suspended_provider_ids(),
-        )?;
+        let (credential_invalid_providers, allowance_suspended_providers, account_held_providers) =
+            tokio::try_join!(
+                providers.credential_invalid_provider_ids(),
+                providers.allowance_suspended_provider_ids(),
+                providers.account_held_provider_ids(),
+            )?;
         let mut snapshot = RouteSchedulingSnapshot {
             targets: usage.targets,
             credential_invalid_providers,
             allowance_suspended_providers,
+            account_held_providers,
             worker_targets: HashMap::new(),
         };
         for target in targets {

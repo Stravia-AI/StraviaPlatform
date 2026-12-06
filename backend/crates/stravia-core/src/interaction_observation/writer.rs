@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicI64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -28,8 +28,7 @@ pub(super) struct AdmitPayload {
     pub occurred_at: i64,
     pub metadata: super::RequestMetadata,
     pub debug_enabled: bool,
-    pub trace: Option<super::trace::TraceHandle>,
-    pub discarded_trace: Option<super::trace::TraceHandle>,
+    pub trace: Option<crate::flight_recorder::FlightTraceHandle>,
     pub interaction_id: tokio::sync::watch::Sender<Option<String>>,
 }
 
@@ -267,9 +266,6 @@ pub(super) const LIVE_COALESCE_BYTES: usize = 16 * 1024;
 
 pub(super) enum WriterCommand {
     ClearTail,
-    ClearDebug {
-        response: oneshot::Sender<anyhow::Result<()>>,
-    },
     ClientDisconnected {
         runs: Vec<String>,
         occurred_at: i64,
@@ -331,7 +327,7 @@ pub(super) enum WriterCommand {
     Finalize {
         run_id: Option<String>,
         rejection_id: Option<String>,
-        trace: Option<super::trace::TraceHandle>,
+        trace: Option<crate::flight_recorder::FlightTraceHandle>,
         pending_finish: Option<(RunOutcome, i64, bool)>,
         gap: bool,
         occurred_at: i64,
@@ -591,7 +587,7 @@ fn event_bytes(event: &RunEvent) -> usize {
                 + optional_len(model_turn_id)
                 + optional_len(attempt_id)
                 + optional_len(url)
-                + json_bytes(headers)
+                + headers.approx_byte_len()
                 + match payload {
                     super::WirePayload::Json(value) => json_bytes(value),
                     super::WirePayload::Bytes(bytes) | super::WirePayload::Base64(bytes) => {
@@ -618,11 +614,7 @@ fn outcome_bytes(outcome: &RunOutcome) -> usize {
 impl WriterCommand {
     fn logical_bytes(&self) -> usize {
         let payload = match self {
-            Self::ClearTail
-            | Self::ClearDebug { .. }
-            | Self::Purge { .. }
-            | Self::Barrier(_)
-            | Self::Shutdown(_) => 0,
+            Self::ClearTail | Self::Purge { .. } | Self::Barrier(_) | Self::Shutdown(_) => 0,
             Self::ClientDisconnected { runs, .. } => runs.iter().map(String::len).sum(),
             Self::ClientToolResults { run_id, events, .. } => {
                 run_id.len() + events.iter().map(event_bytes).sum::<usize>()
@@ -700,7 +692,6 @@ impl WriterCommand {
 fn command_kind(command: Option<&WriterCommand>) -> &'static str {
     match command {
         Some(WriterCommand::ClearTail) => "clear_tail",
-        Some(WriterCommand::ClearDebug { .. }) => "clear_debug",
         Some(WriterCommand::ClientDisconnected { .. }) => "client_disconnected",
         Some(WriterCommand::ClientToolResults { .. }) => "client_tool_results",
         Some(WriterCommand::UserInput { .. }) => "user_input",
@@ -728,13 +719,11 @@ fn metadata_bytes(metadata: &super::RequestMetadata) -> usize {
 
 pub(super) struct WriterDeps {
     pub store: ObservationStore,
-    pub debug_trace_index: Arc<super::manifest_index::DebugTraceIndex>,
+    pub flight_recorder: crate::flight_recorder::FlightRecorderEngine,
     pub retention: crate::history_retention::HistoryRetention,
     pub updates: broadcast::Sender<ObservationUpdate>,
     pub trace_sequence: Arc<AtomicI64>,
-    pub traces: super::trace::TraceManager,
-    pub active_traces: Arc<Mutex<HashMap<String, super::trace::TraceHandle>>>,
-    pub partial_trace_count: Arc<AtomicU64>,
+    pub active_traces: Arc<Mutex<HashMap<String, crate::flight_recorder::FlightTraceHandle>>>,
     pub live: Arc<super::live::LiveState>,
     pub generation_chains: crate::generation_chain::GenerationChain,
 }
@@ -747,8 +736,6 @@ pub(super) struct PurgeProgress {
 
 struct WriterContext<'a> {
     store: &'a ObservationStore,
-    debug_trace_index: &'a super::manifest_index::DebugTraceIndex,
-    retention: &'a crate::history_retention::HistoryRetention,
     updates: &'a broadcast::Sender<ObservationUpdate>,
     trace_sequence: &'a AtomicI64,
     live: &'a super::live::LiveState,
@@ -842,8 +829,7 @@ const SQLITE_BATCH_MAX_HOLD: Duration = Duration::from_millis(4);
 fn is_batchable_command(command: &WriterCommand) -> bool {
     !matches!(
         command,
-        WriterCommand::ClearDebug { .. }
-            | WriterCommand::Purge { .. }
+        WriterCommand::Purge { .. }
             | WriterCommand::FlushInteraction { .. }
             | WriterCommand::Barrier(_)
             | WriterCommand::Shutdown(_)
@@ -860,27 +846,30 @@ struct BatchPostCommit {
     actions: Vec<DeferredTraceAction>,
 }
 
+struct PendingPromotion {
+    owner: crate::flight_recorder::TraceOwner,
+    reason: crate::flight_recorder::PromotionReason,
+    failed_attempt_ids: Option<HashSet<String>>,
+    domain: String,
+    protocol: String,
+    subject_name: String,
+    summary: String,
+    error_code: Option<String>,
+    http_status: Option<u16>,
+    terminal_reason: Option<String>,
+    occurred_at: i64,
+}
+
 enum DeferredTraceAction {
-    AdmitManifest {
-        run_id: String,
-        trace: super::trace::TraceHandle,
-        now: i64,
-        expires: i64,
-    },
-    FinishManifest {
-        run_id: String,
-        trace: super::trace::TraceHandle,
-        at: i64,
-        expires: i64,
+    FlushTrace {
+        trace: crate::flight_recorder::FlightTraceHandle,
     },
     FinalizeTrace {
         run_id: Option<String>,
-        rejection_id: Option<String>,
-        trace: super::trace::TraceHandle,
-        at: i64,
-        expires: i64,
+        interaction_id: Option<String>,
+        trace: crate::flight_recorder::FlightTraceHandle,
+        promotion: Option<Box<PendingPromotion>>,
     },
-    DiscardTrace(super::trace::TraceHandle),
 }
 
 tokio::task_local! {
@@ -902,134 +891,141 @@ fn emit_live(live: &super::live::LiveState, update: ObservationUpdate) {
     live.emit(update.expect("live update"));
 }
 
-#[allow(clippy::too_many_arguments)]
+async fn finalize_and_maybe_pin(
+    store: &ObservationStore,
+    flight_recorder: &crate::flight_recorder::FlightRecorderEngine,
+    active_traces: &Mutex<HashMap<String, crate::flight_recorder::FlightTraceHandle>>,
+    run_id: Option<String>,
+    interaction_id: Option<String>,
+    trace: crate::flight_recorder::FlightTraceHandle,
+    promotion: Option<PendingPromotion>,
+) {
+    let _manifest = trace.finish().await;
+    if let Some(promo) = promotion {
+        let trace_id = trace.trace_id().to_owned();
+        // Content Store 固化保护检查：凡未被当前 interaction 的 DB 行保护的摘要，回填到 pinned/cas。
+        let mut unprotected_contents = HashMap::new();
+        let content_refs = flight_recorder.content_refs_of(&trace_id).await;
+        if !content_refs.is_empty() {
+            let mut raw_digests = Vec::new();
+            let mut hex_by_raw: Vec<([u8; 32], String)> = Vec::new();
+            for content_ref in &content_refs {
+                if let Some(raw) = super::bundle::decode_hex_32(&content_ref.digest_hex) {
+                    raw_digests.push(raw);
+                    hex_by_raw.push((raw, content_ref.digest_hex.clone()));
+                }
+            }
+            if !raw_digests.is_empty() {
+                let protected = match interaction_id.as_deref() {
+                    Some(iid) => match store
+                        .content_digests_protected_by_interaction(iid, &raw_digests)
+                        .await
+                    {
+                        Ok(set) => set,
+                        Err(error) => {
+                            tracing::warn!(%trace_id, interaction_id = %iid, %error, "failed to check protected content digests; treating all as unprotected");
+                            HashSet::new()
+                        }
+                    },
+                    None => HashSet::new(),
+                };
+                let missing_raw: Vec<[u8; 32]> = hex_by_raw
+                    .into_iter()
+                    .filter(|(_, hex)| !protected.contains(hex))
+                    .map(|(raw, _)| raw)
+                    .collect();
+                if !missing_raw.is_empty() {
+                    match store.resolve_contents_by_digests(&missing_raw).await {
+                        Ok(resolved) => unprotected_contents = resolved,
+                        Err(error) => {
+                            tracing::warn!(%trace_id, %error, "content ref backfill during pin failed");
+                        }
+                    }
+                }
+            }
+        }
+        let predecessor_trace_ids =
+            if promo.reason == crate::flight_recorder::PromotionReason::FailedRequest {
+                interaction_id
+                    .as_deref()
+                    .map(|iid| flight_recorder.recent_predecessor_traces(iid, &trace_id))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+        let error_fingerprint = crate::flight_recorder::compute_error_fingerprint(
+            &crate::flight_recorder::ErrorFingerprintInput {
+                stage: promo.reason.as_str(),
+                error_code: promo.error_code.as_deref().unwrap_or(""),
+                domain_or_vendor: &promo.domain,
+                protocol: &promo.protocol,
+                http_status: promo.http_status,
+                upstream_error_type: promo.terminal_reason.as_deref().unwrap_or(""),
+            },
+        );
+        let linked_ops = trace.linked_ops();
+        let req = crate::flight_recorder::PinRequest {
+            trace_id: trace_id.clone(),
+            owner: promo.owner,
+            reason: promo.reason,
+            pinned_at: promo.occurred_at,
+            expires_at: None,
+            runtime_snapshot: crate::flight_recorder::RuntimeSnapshot::current(),
+            error_fingerprint: Some(error_fingerprint),
+            error_chain: Vec::new(),
+            linked_ops,
+            linked_run_id: run_id.clone(),
+            subject_name: Some(promo.subject_name),
+            summary_message: Some(promo.summary),
+            http_status: promo.http_status,
+            error_code: promo.error_code,
+            failed_attempt_ids: promo.failed_attempt_ids,
+            unprotected_contents,
+            predecessor_trace_ids,
+            provider_id_hint: None,
+        };
+        if let Err(error) = flight_recorder.pin_trace(req).await {
+            tracing::warn!(%trace_id, %error, "flight recorder error promotion failed");
+        }
+    }
+    if let Some(run_id) = run_id {
+        active_traces.lock().remove(&run_id);
+    }
+}
+
 async fn run_deferred_trace_actions(
     actions: Vec<DeferredTraceAction>,
-    debug_trace_index: &super::manifest_index::DebugTraceIndex,
-    traces: &super::trace::TraceManager,
-    active_traces: &Mutex<HashMap<String, super::trace::TraceHandle>>,
-    persisted_manifests: &mut HashMap<String, TraceManifest>,
-    partial_trace_count: &std::sync::atomic::AtomicU64,
+    store: &ObservationStore,
+    flight_recorder: &crate::flight_recorder::FlightRecorderEngine,
+    active_traces: &Mutex<HashMap<String, crate::flight_recorder::FlightTraceHandle>>,
 ) {
     if actions.is_empty() {
         return;
     }
-    let mut terminal_runs = HashSet::new();
-    let mut finalized_runs = HashSet::new();
-    for action in &actions {
-        match action {
-            DeferredTraceAction::FinishManifest { run_id, .. } => {
-                terminal_runs.insert(run_id.clone());
-            }
-            DeferredTraceAction::FinalizeTrace {
-                run_id: Some(run_id),
-                ..
-            } => {
-                terminal_runs.insert(run_id.clone());
-                finalized_runs.insert(run_id.clone());
-            }
-            _ => {}
-        }
-    }
     for action in actions {
         match action {
-            DeferredTraceAction::AdmitManifest {
-                run_id,
-                trace,
-                now,
-                expires,
-            } => {
-                if terminal_runs.contains(&run_id) {
-                    continue;
-                }
-                let manifest = trace.manifest();
-                match debug_trace_index
-                    .save_manifest(Some(&run_id), None, &manifest, now, expires, false)
-                    .await
-                {
-                    Ok(()) => {
-                        persisted_manifests.insert(run_id, manifest);
-                    }
-                    Err(error) => {
-                        trace.mark_observation_gap();
-                        tracing::warn!(%run_id, %error, "trace manifest persistence failed");
-                    }
-                }
-            }
-            DeferredTraceAction::FinishManifest {
-                run_id,
-                trace,
-                at,
-                expires,
-            } => {
-                if finalized_runs.contains(&run_id) {
-                    continue;
-                }
+            DeferredTraceAction::FlushTrace { trace } => {
                 if let Err(error) = trace.flush().await {
                     trace.mark_observation_gap();
-                    tracing::warn!(%run_id, %error, "run trace flush failed");
-                }
-                let manifest = trace.manifest();
-                match debug_trace_index
-                    .save_manifest(Some(&run_id), None, &manifest, at, expires, true)
-                    .await
-                {
-                    Ok(()) => {
-                        persisted_manifests.insert(run_id, manifest);
-                    }
-                    Err(error) => {
-                        trace.mark_observation_gap();
-                        tracing::warn!(%run_id, %error, "terminal trace manifest persistence failed");
-                    }
+                    tracing::warn!(trace_id = trace.trace_id(), %error, "run trace flush failed");
                 }
             }
             DeferredTraceAction::FinalizeTrace {
                 run_id,
-                rejection_id,
+                interaction_id,
                 trace,
-                at,
-                expires,
+                promotion,
             } => {
-                let manifest = trace.finish().await;
-                let persisted_partial = manifest.status == "partial"
-                    && !manifest
-                        .reasons
-                        .iter()
-                        .any(|reason| reason == "debug_data_cleared");
-                if !run_id.as_ref().is_some_and(|run_id| {
-                    persisted_manifests
-                        .get(run_id)
-                        .is_some_and(|previous| manifests_match(previous, &manifest))
-                }) && let Err(error) = debug_trace_index
-                    .save_manifest(
-                        run_id.as_deref(),
-                        rejection_id.as_deref(),
-                        &manifest,
-                        at,
-                        expires,
-                        true,
-                    )
-                    .await
-                {
-                    tracing::warn!(trace_id=%manifest.trace_id,%error,"trace manifest persistence failed");
-                }
-                if let Some(run_id) = run_id {
-                    let mut active = active_traces.lock();
-                    active.remove(&run_id);
-                    if persisted_partial {
-                        partial_trace_count.fetch_add(1, Ordering::AcqRel);
-                    }
-                    drop(active);
-                    persisted_manifests.remove(&run_id);
-                } else if persisted_partial {
-                    partial_trace_count.fetch_add(1, Ordering::AcqRel);
-                }
-            }
-            DeferredTraceAction::DiscardTrace(trace) => {
-                let manifest = trace.finish().await;
-                if let Err(error) = traces.delete(&manifest.trace_id).await {
-                    tracing::warn!(trace_id=%manifest.trace_id,%error,"unadmitted trace cleanup failed");
-                }
+                finalize_and_maybe_pin(
+                    store,
+                    flight_recorder,
+                    active_traces,
+                    run_id,
+                    interaction_id,
+                    trace,
+                    promotion.map(|p| *p),
+                )
+                .await;
             }
         }
     }
@@ -1038,13 +1034,11 @@ async fn run_deferred_trace_actions(
 pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<()>) {
     let WriterDeps {
         store,
-        debug_trace_index,
+        flight_recorder,
         retention,
         updates,
         trace_sequence,
-        traces,
         active_traces,
-        partial_trace_count,
         live,
         generation_chains,
     } = deps;
@@ -1072,7 +1066,10 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
         };
         let mut terminal_facts: HashMap<String, (Option<DeliveryOutcome>, bool)> = HashMap::new();
         let mut replayed_tool_results = HashSet::new();
-        let mut persisted_manifests: HashMap<String, TraceManifest> = HashMap::new();
+        let mut failed_attempts_by_run: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut run_has_gap: HashSet<String> = HashSet::new();
+        let mut run_terminal_meta: HashMap<String, (String, bool, Option<String>)> = HashMap::new();
+        let mut rejected_outcomes: HashMap<String, (RejectedOutcome, String)> = HashMap::new();
         let mut interval = tokio::time::interval(Duration::from_millis(100));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut deferred = None;
@@ -1090,8 +1087,6 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
         };
         let context = WriterContext {
             store: &store,
-            debug_trace_index: &debug_trace_index,
-            retention: &retention,
             updates: &updates,
             trace_sequence: trace_sequence.as_ref(),
             live: live.as_ref(),
@@ -1136,11 +1131,9 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         attribution.sweep(now());
                         if maintenance.elapsed() < Duration::from_secs(2) { continue; }
                         maintenance = tokio::time::Instant::now();
-                        flush_active_manifests(
-                            &context,
+                        flush_active_traces(
                             &attribution,
                             &active_traces,
-                            &mut persisted_manifests,
                             None,
                         )
                         .await;
@@ -1543,9 +1536,18 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         RunEvent::TargetAttemptFinished {
                             model_turn_id,
                             attempt_id,
+                            status,
                             usage,
                             ..
-                        } => (model_turn_id.clone(), Some(attempt_id.clone()), usage.clone()),
+                        } => {
+                            if status != "completed" {
+                                failed_attempts_by_run
+                                    .entry(run_id.clone())
+                                    .or_default()
+                                    .insert(attempt_id.clone());
+                            }
+                            (model_turn_id.clone(), Some(attempt_id.clone()), usage.clone())
+                        }
                         _ => unreachable!("guarded target attempt finish"),
                     };
                     phases.finishes.insert(run_id.clone(), PendingTurnFinish {
@@ -1570,26 +1572,6 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
             }
             match command {
                 Some(WriterCommand::ClearTail) => attribution.clear_tail(),
-                Some(WriterCommand::ClearDebug { response }) => {
-                    for trace in active_traces.lock().values() {
-                        trace.mark_partial("debug_data_cleared", true);
-                    }
-                    let result = async {
-                        traces.delete_all().await?;
-                        let ids = debug_trace_index.mark_all_debug_tombstones().await?;
-                        debug_trace_index.delete_manifests(&ids).await?;
-                        partial_trace_count.store(0, Ordering::Release);
-                        persisted_manifests.clear();
-                        Ok(())
-                    }
-                    .await;
-                    if result.is_ok() {
-                        let _ = updates.send(ObservationUpdate::ResetRequired {
-                            snapshot_sequence: trace_sequence.load(Ordering::Acquire),
-                        });
-                    }
-                    let _ = response.send(result);
-                }
                 Some(WriterCommand::ClientDisconnected { runs, occurred_at }) => {
                     commit_buffered_completions(
                         &context,
@@ -1723,10 +1705,9 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         failures.gaps.retain(|interaction, _| !removed.contains(interaction));
                         pending_text
                             .retain(|run| attribution.interaction_for_run(run).is_some());
-                        persisted_manifests
-                            .retain(|run, _| attribution.interaction_for_run(run).is_some());
                         if expired_before.is_none() {
                             attribution.clear_tail();
+                            store.remove_orphan_manifests().await?;
                         }
                         if !has_more && expired_before.is_some() {
                             store.remove_orphan_manifests().await?;
@@ -1798,7 +1779,6 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         metadata,
                         debug_enabled,
                         trace,
-                        discarded_trace,
                         interaction_id,
                     } = *payload;
                     let now = occurred_at;
@@ -1889,39 +1869,22 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                 attribution.cache_received_input(start.id.clone(), input, expires);
                             }
                             if let Some(trace) = trace {
-                                if in_sqlite_batch {
-                                    let _ = BATCH_POST_COMMIT.try_with(|cell| {
-                                        cell.borrow_mut().actions.push(
-                                            DeferredTraceAction::AdmitManifest {
-                                                run_id: start.id.clone(),
-                                                trace,
-                                                now,
-                                                expires,
-                                            },
-                                        );
-                                    });
-                                } else {
-                                    let manifest = trace.manifest();
-                                    match debug_trace_index
-                                        .save_manifest(
-                                            Some(&start.id),
-                                            None,
-                                            &manifest,
-                                            now,
-                                            expires,
-                                            false,
-                                        )
-                                        .await
-                                    {
-                                        Ok(()) => {
-                                            persisted_manifests.insert(start.id.clone(), manifest);
-                                        }
-                                        Err(error) => {
-                                            trace.mark_observation_gap();
-                                            tracing::warn!(run_id=%start.id,%error,"trace manifest persistence failed");
-                                        }
-                                    }
-                                }
+                                trace.update_owner(
+                                    crate::flight_recorder::TraceOwner::InferenceRun {
+                                        interaction_id: Some(decision.interaction_id.clone()),
+                                        run_id: start.id.clone(),
+                                    },
+                                );
+                                trace.record_checkpoint(
+                                    None,
+                                    None,
+                                    crate::flight_recorder::DecisionCheckpoint::Attribution {
+                                        matched_rule: decision.grouping_reason.to_owned(),
+                                        parent_run_id: decision.parent_run_id.clone(),
+                                        interaction_id: Some(decision.interaction_id.clone()),
+                                        rejected_candidates: Vec::new(),
+                                    },
+                                );
                             }
                             publish(&updates, &trace_sequence, admitted.event);
                             for event in admitted.follow_ups {
@@ -1940,20 +1903,6 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                             replayed_tool_results.remove(&start.id);
                             failures.incomplete_usage = true;
                             tracing::warn!(run_id=%start.id, %error, "observation admission persistence failed")
-                        }
-                    }
-                    if let Some(trace) = discarded_trace {
-                        if in_sqlite_batch {
-                            let _ = BATCH_POST_COMMIT.try_with(|cell| {
-                                cell.borrow_mut()
-                                    .actions
-                                    .push(DeferredTraceAction::DiscardTrace(trace));
-                            });
-                        } else {
-                            let manifest = trace.finish().await;
-                            if let Err(error) = traces.delete(&manifest.trace_id).await {
-                                tracing::warn!(trace_id=%manifest.trace_id,%error,"unadmitted trace cleanup failed");
-                            }
                         }
                     }
                 }
@@ -2140,6 +2089,9 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                             .then_some(*occurred_at),
                                     });
                             }
+                            RunEvent::ObservationGap { .. } => {
+                                run_has_gap.insert(run_id.clone());
+                            }
                             _ => {}
                         }
                     }
@@ -2197,48 +2149,25 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                             outcome.delivery = delivery;
                         }
                     }
+                    run_terminal_meta.insert(
+                        run_id.clone(),
+                        (
+                            outcome.status.clone(),
+                            rejected_before_target,
+                            outcome.terminal_reason.clone(),
+                        ),
+                    );
                     let trace = active_traces.lock().get(&run_id).cloned();
                     if let Some(trace) = trace {
                         if in_sqlite_batch {
-                            let at = finished_at;
-                            let expires = retention.deadline(at);
                             let _ = BATCH_POST_COMMIT.try_with(|cell| {
-                                cell.borrow_mut().actions.push(
-                                    DeferredTraceAction::FinishManifest {
-                                        run_id: run_id.clone(),
-                                        trace,
-                                        at,
-                                        expires,
-                                    },
-                                );
+                                cell.borrow_mut()
+                                    .actions
+                                    .push(DeferredTraceAction::FlushTrace { trace });
                             });
-                        } else {
-                            // 客户端终态不代表后台执行结束；最后一个 Observer 的 Finalize 才关闭抓包。
-                            if let Err(error) = trace.flush().await {
-                                trace.mark_observation_gap();
-                                tracing::warn!(%run_id, %error, "run trace flush failed");
-                            }
-                            let manifest = trace.manifest();
-                            let at = finished_at;
-                            match debug_trace_index
-                                .save_manifest(
-                                    Some(&run_id),
-                                    None,
-                                    &manifest,
-                                    at,
-                                    retention.deadline(at),
-                                    true,
-                                )
-                                .await
-                            {
-                                Ok(()) => {
-                                    persisted_manifests.insert(run_id.clone(), manifest);
-                                }
-                                Err(error) => {
-                                    trace.mark_observation_gap();
-                                    tracing::warn!(%run_id, %error, "terminal trace manifest persistence failed");
-                                }
-                            }
+                        } else if let Err(error) = trace.flush().await {
+                            trace.mark_observation_gap();
+                            tracing::warn!(%run_id, %error, "run trace flush failed");
                         }
                     }
                     persist_finish(
@@ -2265,6 +2194,10 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                     duration_ms,
                     occurred_at,
                 }) => {
+                    rejected_outcomes.insert(
+                        ingress.id.clone(),
+                        (outcome.clone(), ingress.protocol.clone()),
+                    );
                     let at = occurred_at;
                     match store
                         .reject(super::store::Rejection {
@@ -2295,13 +2228,16 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                     gap,
                     occurred_at,
                 }) => {
+                    let mut final_meta = pending_finish.as_ref().map(|(o, _, r)| {
+                        (o.status.clone(), *r, o.terminal_reason.clone())
+                    });
                     if let Some(run_id) = run_id.as_deref() {
                         commit_buffered_phases(
                             &context,
                             &attribution,
                             &mut failures,
                             &mut phases,
-                                |buffered| buffered == run_id,
+                            |buffered| buffered == run_id,
                             occurred_at,
                         )
                         .await;
@@ -2317,6 +2253,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         }
                         replayed_tool_results.remove(run_id);
                         if gap {
+                            run_has_gap.insert(run_id.to_owned());
                             if let Some(trace) = &trace {
                                 trace.mark_partial("writer_overflow", false);
                             }
@@ -2326,12 +2263,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                     reason: "writer_overflow".into(),
                                 };
                                 match store
-                                    .persist_run_event(
-                                        interaction,
-                                        run_id,
-                                        &event,
-                                        at,
-                                    )
+                                    .persist_run_event(interaction, run_id, &event, at)
                                     .await
                                 {
                                     Ok(Some(event)) => {
@@ -2345,33 +2277,9 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                 }
                             }
                         }
-                        if !in_sqlite_batch
-                            && pending_finish.is_some()
-                            && let Some(trace) = &trace
+                        if let Some((mut outcome, finished_at, rejected_before_target)) =
+                            pending_finish
                         {
-                            let manifest = trace.finish().await;
-                            let at = occurred_at;
-                            match debug_trace_index
-                                .save_manifest(
-                                    Some(run_id),
-                                    None,
-                                    &manifest,
-                                    at,
-                                    retention.deadline(at),
-                                    true,
-                                )
-                                .await
-                            {
-                                Ok(()) => {
-                                    persisted_manifests.insert(run_id.to_owned(), manifest);
-                                }
-                                Err(error) => {
-                                    trace.mark_observation_gap();
-                                    tracing::warn!(%run_id, %error, "terminal trace manifest persistence failed");
-                                }
-                            }
-                        }
-                        if let Some((mut outcome, finished_at, rejected_before_target)) = pending_finish {
                             if let Some((delivery, committed)) = terminal_facts.remove(run_id) {
                                 outcome.client_output_committed |= committed;
                                 if outcome.delivery.is_none() {
@@ -2393,16 +2301,14 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                             )
                             .await;
                         }
+                        if final_meta.is_none() {
+                            final_meta = run_terminal_meta.remove(run_id);
+                        } else {
+                            run_terminal_meta.remove(run_id);
+                        }
                         if let Some(interaction) = attribution.interaction_for_run(run_id) {
                             let at = occurred_at;
-                            match store
-                                .finalize_activity(
-                                    interaction,
-                                    run_id,
-                                    at,
-                                )
-                                .await
-                            {
+                            match store.finalize_activity(interaction, run_id, at).await {
                                 Ok(Some(event)) => publish(&updates, &trace_sequence, event),
                                 Ok(None) => {}
                                 Err(error) => {
@@ -2412,70 +2318,147 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                             }
                         }
                     }
-                    let mut persisted_partial = false;
+                    let interaction_id = run_id
+                        .as_deref()
+                        .and_then(|id| attribution.interaction_for_run(id))
+                        .map(str::to_owned);
+                    let failed_attempts = run_id
+                        .as_deref()
+                        .and_then(|id| failed_attempts_by_run.remove(id))
+                        .unwrap_or_default();
+                    let had_gap = gap
+                        || run_id
+                            .as_deref()
+                            .is_some_and(|id| run_has_gap.remove(id));
+                    let promotion = if let Some(rej_id) = rejection_id.as_deref() {
+                        let (rej_outcome, protocol) = rejected_outcomes
+                            .remove(rej_id)
+                            .unwrap_or_else(|| {
+                                (
+                                    RejectedOutcome {
+                                        stage: "rejected".into(),
+                                        code: "rejected".into(),
+                                        status_code: 400,
+                                        failure: None,
+                                    },
+                                    "unknown".into(),
+                                )
+                            });
+                        let summary = rej_outcome
+                            .failure
+                            .as_ref()
+                            .and_then(|f| f.message.clone())
+                            .unwrap_or_else(|| rej_outcome.code.clone());
+                        Some(PendingPromotion {
+                            owner: crate::flight_recorder::TraceOwner::RejectedRequest {
+                                rejection_id: rej_id.to_owned(),
+                            },
+                            reason: crate::flight_recorder::PromotionReason::RejectedRequest,
+                            failed_attempt_ids: None,
+                            domain: "rejected_request".into(),
+                            protocol: protocol.clone(),
+                            subject_name: protocol,
+                            summary,
+                            error_code: Some(rej_outcome.code),
+                            http_status: Some(rej_outcome.status_code),
+                            terminal_reason: Some(rej_outcome.stage),
+                            occurred_at,
+                        })
+                    } else if let Some(run_id) = &run_id {
+                        let (status, rejected_before_target, terminal_reason) =
+                            final_meta.unwrap_or_else(|| ("completed".into(), false, None));
+                        let owner = crate::flight_recorder::TraceOwner::InferenceRun {
+                            interaction_id: interaction_id.clone(),
+                            run_id: run_id.clone(),
+                        };
+                        if status == "failed" || rejected_before_target {
+                            Some(PendingPromotion {
+                                owner,
+                                reason: crate::flight_recorder::PromotionReason::FailedRequest,
+                                failed_attempt_ids: None,
+                                domain: "inference_run".into(),
+                                protocol: String::new(),
+                                subject_name: interaction_id
+                                    .clone()
+                                    .unwrap_or_else(|| run_id.clone()),
+                                summary: terminal_reason
+                                    .clone()
+                                    .unwrap_or_else(|| "inference run failed".into()),
+                                error_code: terminal_reason.clone(),
+                                http_status: None,
+                                terminal_reason,
+                                occurred_at,
+                            })
+                        } else if had_gap {
+                            Some(PendingPromotion {
+                                owner,
+                                reason: crate::flight_recorder::PromotionReason::ObservationGap,
+                                failed_attempt_ids: None,
+                                domain: "inference_run".into(),
+                                protocol: String::new(),
+                                subject_name: interaction_id
+                                    .clone()
+                                    .unwrap_or_else(|| run_id.clone()),
+                                summary: "observation gap recorded".into(),
+                                error_code: Some("observation_gap".into()),
+                                http_status: None,
+                                terminal_reason,
+                                occurred_at,
+                            })
+                        } else if !failed_attempts.is_empty() {
+                            Some(PendingPromotion {
+                                owner,
+                                reason: crate::flight_recorder::PromotionReason::RecoveredRequest,
+                                failed_attempt_ids: Some(failed_attempts),
+                                domain: "inference_run".into(),
+                                protocol: String::new(),
+                                subject_name: interaction_id
+                                    .clone()
+                                    .unwrap_or_else(|| run_id.clone()),
+                                summary: "recovered after failed target attempt".into(),
+                                error_code: Some("recovered_request".into()),
+                                http_status: None,
+                                terminal_reason,
+                                occurred_at,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let mut deferred_finalize_trace = false;
                     if let Some(trace) = trace {
                         if in_sqlite_batch {
                             deferred_finalize_trace = true;
-                            let at = occurred_at;
-                            let expires = retention.deadline(at);
                             let _ = BATCH_POST_COMMIT.try_with(|cell| {
                                 cell.borrow_mut().actions.push(
                                     DeferredTraceAction::FinalizeTrace {
                                         run_id: run_id.clone(),
-                                        rejection_id,
+                                        interaction_id,
                                         trace,
-                                        at,
-                                        expires,
+                                        promotion: promotion.map(Box::new),
                                     },
                                 );
                             });
                         } else {
-                            // Producer capture already entered Trace's own queue; finish drains it
-                            // before publishing the terminal durable manifest boundary.
-                            let manifest = trace.finish().await;
-                            let at = occurred_at;
-                            let expiry = retention.deadline(at);
-                            // The index retains terminal manifests in memory even when
-                            // the durable write fails, so the finalized partial count
-                            // covers indexed failures as well as persisted manifests.
-                            persisted_partial = manifest.status == "partial"
-                                && !manifest
-                                    .reasons
-                                    .iter()
-                                    .any(|reason| reason == "debug_data_cleared");
-                            if !run_id.as_ref().is_some_and(|run_id| {
-                                persisted_manifests
-                                    .get(run_id)
-                                    .is_some_and(|previous| manifests_match(previous, &manifest))
-                            }) && let Err(error) = debug_trace_index
-                                .save_manifest(
-                                    run_id.as_deref(),
-                                    rejection_id.as_deref(),
-                                    &manifest,
-                                    at,
-                                    expiry,
-                                    true,
-                                )
-                                .await
-                            {
-                                tracing::warn!(trace_id=%manifest.trace_id,%error,"trace manifest persistence failed");
-                            }
+                            finalize_and_maybe_pin(
+                                &store,
+                                &flight_recorder,
+                                &active_traces,
+                                run_id.clone(),
+                                interaction_id,
+                                trace,
+                                promotion,
+                            )
+                            .await;
                         }
                     }
                     if let Some(run_id) = run_id {
                         terminal_facts.remove(&run_id);
                         if !deferred_finalize_trace {
-                            let mut active = active_traces.lock();
-                            active.remove(&run_id);
-                            if persisted_partial {
-                                partial_trace_count.fetch_add(1, Ordering::AcqRel);
-                            }
-                            drop(active);
-                            persisted_manifests.remove(&run_id);
+                            active_traces.lock().remove(&run_id);
                         }
-                    } else if persisted_partial {
-                        partial_trace_count.fetch_add(1, Ordering::AcqRel);
                     }
                 }
                 Some(WriterCommand::FlushInteraction {
@@ -2510,11 +2493,9 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         |buffered| attribution.interaction_for_run(buffered) == Some(interaction_id.as_str()),
                     )
                     .await;
-                    flush_active_manifests(
-                        &context,
+                    flush_active_traces(
                         &attribution,
                         &active_traces,
-                        &mut persisted_manifests,
                         Some(&interaction_id),
                     )
                     .await;
@@ -2539,14 +2520,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                     )
                     .await;
                     // 读己之写屏障不绕过正文限频；新订阅从当前镜像读取。
-                    flush_active_manifests(
-                        &context,
-                        &attribution,
-                        &active_traces,
-                        &mut persisted_manifests,
-                        None,
-                    )
-                    .await;
+                    flush_active_traces(&attribution, &active_traces, None).await;
                     let _ = done.send(ensure_usage_complete(failures.incomplete_usage || gap_projection_failed));
                 }
                 Some(WriterCommand::Shutdown(done)) => {
@@ -2610,11 +2584,9 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         }
                         run_deferred_trace_actions(
                             post.actions,
-                            &debug_trace_index,
-                            &traces,
+                            &store,
+                            &flight_recorder,
                             &active_traces,
-                            &mut persisted_manifests,
-                            &partial_trace_count,
                         )
                         .await;
                     }
@@ -2633,7 +2605,6 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                             } = action
                             {
                                 active_traces.lock().remove(&run_id);
-                                persisted_manifests.remove(&run_id);
                             }
                         }
                         for (interaction_id, at) in post.touched_interactions {
@@ -2673,11 +2644,9 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
     )
 }
 
-async fn flush_active_manifests(
-    context: &WriterContext<'_>,
+async fn flush_active_traces(
     attribution: &RunAttribution<ObservationEvidence>,
-    active_traces: &Mutex<HashMap<String, super::trace::TraceHandle>>,
-    persisted: &mut HashMap<String, TraceManifest>,
+    active_traces: &Mutex<HashMap<String, crate::flight_recorder::FlightTraceHandle>>,
     only_interaction: Option<&str>,
 ) {
     let active: Vec<_> = active_traces
@@ -2694,38 +2663,6 @@ async fn flush_active_manifests(
         }
         if trace.flush().await.is_err() {
             trace.mark_observation_gap();
-        }
-        // Finish 已保存终态；维护不能将它重新发布为未完成捕获。
-        if trace.is_finished() {
-            continue;
-        }
-        let manifest = trace.manifest();
-        if persisted
-            .get(&run_id)
-            .is_some_and(|previous| manifests_match(previous, &manifest))
-        {
-            continue;
-        }
-        let at = now();
-        match context
-            .debug_trace_index
-            .save_manifest(
-                Some(&run_id),
-                None,
-                &manifest,
-                at,
-                context.retention.deadline(at),
-                false,
-            )
-            .await
-        {
-            Ok(()) => {
-                persisted.insert(run_id, manifest);
-            }
-            Err(error) => {
-                trace.mark_observation_gap();
-                tracing::warn!(%run_id,%error,"active trace manifest persistence failed");
-            }
         }
     }
 }
@@ -2965,13 +2902,6 @@ fn publish(
     let event = event.expect("observation event");
     trace_sequence.fetch_max(event.sequence, Ordering::AcqRel);
     let _ = updates.send(ObservationUpdate::Event(event));
-}
-
-fn manifests_match(left: &TraceManifest, right: &TraceManifest) -> bool {
-    left.status == right.status
-        && left.bytes_written == right.bytes_written
-        && left.event_count == right.event_count
-        && left.reasons == right.reasons
 }
 
 fn affects_usage(event: &RunEvent) -> bool {

@@ -10,7 +10,9 @@ import type {
 } from './types'
 import { createUuid } from './uuid'
 
-const REFRESH_INTERVAL = 180_000
+// 列表接口为纯本地缓存读：空闲时按 60s 低频同步后台 30m 采样结果，后台刷新进行中时按 2s 短轮询收敛。
+const TARGETS_PASSIVE_SYNC_INTERVAL = 60_000
+const TARGETS_REFRESHING_SYNC_INTERVAL = 2_000
 const CREDENTIAL_INVALID_MESSAGE = 'Credential invalid; allowance fetching is paused until the credential is updated.'
 const providersKey = ['providers'] as const
 const targetsKey = ['provider-allowances'] as const
@@ -21,7 +23,7 @@ type AllowanceProvider = Pick<Provider, 'id' | 'credential_status'>
 export interface ProviderAllowanceReadApi {
   providers(): Promise<AllowanceProvider[]>
   list(): Promise<ProviderAllowanceTarget[]>
-  get(id: string): Promise<ProviderAllowanceSnapshot>
+  get(id: string): Promise<ProviderAllowanceSnapshot | null>
   refresh(id: string): Promise<ProviderAllowanceSnapshot>
   replaceGuards(id: string, keys: string[]): Promise<ProviderAllowanceGuardUpdate>
   reset(id: string, request: ProviderAllowanceResetRequest): Promise<ProviderAllowanceResetResult>
@@ -31,6 +33,7 @@ export interface ProviderAllowanceReadEntry {
   target: ProviderAllowanceTarget
   snapshot?: ProviderAllowanceSnapshot
   pending: boolean
+  unchecked: boolean
   failed: boolean
   refreshing: boolean
   credentialInvalid: boolean
@@ -55,8 +58,9 @@ export interface ProviderAllowanceReadSnapshot {
   refreshingAll: boolean
 }
 
-export type ProviderAllowanceRefreshOutcome =
-  { status: 'refreshed' } | { status: 'failed'; error: unknown } | { status: 'ignored' }
+type ProviderAllowanceRefreshFailure = { status: 'failed'; error: unknown } | { status: 'ignored' }
+
+export type ProviderAllowanceRefreshOutcome = { status: 'refreshed' } | ProviderAllowanceRefreshFailure
 
 export type ProviderAllowanceResetControllerOutcome =
   | { status: 'completed'; outcome: ProviderAllowanceResetOutcome; refreshError?: unknown }
@@ -76,6 +80,26 @@ function invalidSnapshot(snapshot: ProviderAllowanceSnapshot | undefined): boole
   return snapshot?.error?.category === 'authentication' && snapshot.error.message === CREDENTIAL_INVALID_MESSAGE
 }
 
+function snapshotFetchedMs(snapshot?: ProviderAllowanceSnapshot): number | undefined {
+  if (!snapshot?.fetched_at) return undefined
+  const parsed = Date.parse(snapshot.fetched_at)
+  return Number.isNaN(parsed) ? undefined : parsed
+}
+
+function preferTargetSnapshot(
+  targetSnapshot: ProviderAllowanceSnapshot,
+  observerSnapshot: ProviderAllowanceSnapshot,
+  targetUpdatedAt: number,
+  observerUpdatedAt: number,
+): boolean {
+  const targetMs = snapshotFetchedMs(targetSnapshot)
+  const observerMs = snapshotFetchedMs(observerSnapshot)
+  if (targetMs === undefined) {
+    return observerMs === undefined && targetUpdatedAt > observerUpdatedAt
+  }
+  return observerMs === undefined || targetMs > observerMs
+}
+
 /**
  * 额度页的读取与写回协调。QueryClient 是唯一查询缓存；observer、读取代际和
  * 操作互斥都留在这里，页面无需知道取消查询、凭据证据或缓存发布顺序。
@@ -84,7 +108,7 @@ export class ProviderAllowanceReadController {
   readonly #deps: ProviderAllowanceReadDeps
   readonly #providers: QueryObserver<AllowanceProvider[]>
   readonly #targets: QueryObserver<ProviderAllowanceTarget[]>
-  readonly #snapshots = new Map<string, QueryObserver<ProviderAllowanceSnapshot>>()
+  readonly #snapshots = new Map<string, QueryObserver<ProviderAllowanceSnapshot | null>>()
   readonly #discoveredInvalidAt = new Map<string, number>()
   readonly #readEpochs = new Map<string, number>()
   readonly #guardReadEpochs = new Map<string, number>()
@@ -110,7 +134,7 @@ export class ProviderAllowanceReadController {
           ? providers
           : (deps.client.getQueryData<AllowanceProvider[]>(providersKey) ?? providers)
       },
-      refetchInterval: REFRESH_INTERVAL,
+      refetchInterval: TARGETS_PASSIVE_SYNC_INTERVAL,
       enabled: false,
     })
     this.#targets = new QueryObserver<ProviderAllowanceTarget[]>(deps.client, {
@@ -130,7 +154,10 @@ export class ProviderAllowanceReadController {
         }
         return targets
       },
-      refetchInterval: REFRESH_INTERVAL,
+      refetchInterval: (query) =>
+        query.state.data?.some((target) => target.refreshing)
+          ? TARGETS_REFRESHING_SYNC_INTERVAL
+          : TARGETS_PASSIVE_SYNC_INTERVAL,
       enabled: false,
     })
   }
@@ -142,19 +169,48 @@ export class ProviderAllowanceReadController {
       const id = target.provider_id
       const result = this.#snapshots.get(id)?.getCurrentResult()
       const invalid = this.#credentialInvalid(id)
-      const cached = result?.data ?? target.snapshot
-      const snapshot = invalid && cached?.status === 'fresh' ? { ...cached, status: 'stale' as const } : cached
+      const observerSnapshot = result?.data ?? undefined
+      const targetSnapshot = target.snapshot
+      const cached =
+        observerSnapshot && targetSnapshot
+          ? preferTargetSnapshot(targetSnapshot, observerSnapshot, targets.dataUpdatedAt, result?.dataUpdatedAt ?? 0)
+            ? targetSnapshot
+            : observerSnapshot
+          : (observerSnapshot ?? targetSnapshot)
+      const baseSnapshot = invalid && cached?.status === 'fresh' ? { ...cached, status: 'stale' as const } : cached
+      const hasHoldField = 'account_hold' in target || (baseSnapshot != null && 'account_hold' in baseSnapshot)
+      const targetNewerThanObserver = targets.dataUpdatedAt > (result?.dataUpdatedAt ?? 0)
+      const effectiveAccountHold =
+        'account_hold' in target && (targetNewerThanObserver || !baseSnapshot || !('account_hold' in baseSnapshot))
+          ? (target.account_hold ?? null)
+          : (baseSnapshot?.account_hold ?? target.account_hold ?? null)
+      const snapshot =
+        baseSnapshot && hasHoldField && (baseSnapshot.account_hold ?? null) !== effectiveAccountHold
+          ? { ...baseSnapshot, account_hold: effectiveAccountHold }
+          : baseSnapshot
       const failed = snapshot == null && Boolean(result?.isError)
+      const held = effectiveAccountHold != null
+      const settledObserver =
+        result != null &&
+        result.dataUpdatedAt >= targets.dataUpdatedAt &&
+        result.data !== undefined &&
+        !result.isFetching
       const refreshing =
         !invalid &&
-        (this.#refreshingProviders.has(id) ||
-          Boolean(result?.isFetching) ||
-          (target.refreshing && (!result?.data || result.dataUpdatedAt < targets.dataUpdatedAt)))
+        (this.#refreshingProviders.has(id) || Boolean(result?.isFetching) || (target.refreshing && !settledObserver))
       return {
-        // 单项读取只更新自己的query；写targets会重置其180秒轮询计时。
-        target: snapshot ? { ...target, snapshot, suspension: snapshot.suspension, refreshing } : target,
+        target: snapshot
+          ? {
+              ...target,
+              snapshot,
+              suspension: snapshot.suspension,
+              ...(hasHoldField ? { account_hold: effectiveAccountHold } : {}),
+              refreshing,
+            }
+          : { ...target, refreshing },
         snapshot,
-        pending: snapshot == null && !failed && !invalid,
+        pending: snapshot == null && refreshing && !failed && !invalid,
+        unchecked: snapshot == null && !refreshing && !failed && !invalid && !held,
         failed,
         refreshing,
         credentialInvalid: invalid,
@@ -225,7 +281,9 @@ export class ProviderAllowanceReadController {
     await this.#snapshots.get(id)?.refetch()
   }
 
-  async refreshProvider(id: string): Promise<ProviderAllowanceRefreshOutcome> {
+  async refreshProvider(
+    id: string,
+  ): Promise<{ status: 'refreshed'; snapshot: ProviderAllowanceSnapshot } | ProviderAllowanceRefreshFailure> {
     if (
       !this.#started ||
       this.#disposed ||
@@ -239,10 +297,11 @@ export class ProviderAllowanceReadController {
     this.#refreshingProviders.add(id)
     this.#changed()
     try {
-      this.#publish(await this.#deps.api.refresh(id))
+      const snapshot = await this.#deps.api.refresh(id)
+      this.#publish(snapshot)
       this.#refreshErrors.delete(id)
       await this.#refreshMetadata()
-      return this.#disposed ? { status: 'ignored' } : { status: 'refreshed' }
+      return this.#disposed ? { status: 'ignored' } : { status: 'refreshed', snapshot }
     } catch (error) {
       return this.#disposed ? { status: 'ignored' } : { status: 'failed', error }
     } finally {
@@ -511,34 +570,37 @@ export class ProviderAllowanceReadController {
       for (const target of targets) {
         const id = target.provider_id
         const invalid = this.#credentialInvalid(id)
+        const held = 'account_hold' in target ? target.account_hold : target.snapshot?.account_hold
+        // 仅等待健康账号正在进行的后台刷新；账号需要验证时，只在用户操作后重试。
         const enabled =
           !this.#providers.getCurrentResult().isPending &&
           !invalid &&
+          !held &&
+          target.snapshot?.error?.category !== 'verification_required' &&
           !this.#savingGuards.has(id) &&
-          !this.#resettingProviders.has(id)
-        const interval = invalid ? false : REFRESH_INTERVAL
+          !this.#resettingProviders.has(id) &&
+          target.refreshing
         let observer = this.#snapshots.get(id)
         if (!observer) {
-          observer = new QueryObserver<ProviderAllowanceSnapshot>(this.#deps.client, {
+          observer = new QueryObserver<ProviderAllowanceSnapshot | null>(this.#deps.client, {
             queryKey: snapshotKey(id),
             queryFn: async () => {
               const epoch = this.#readEpochs.get(id) ?? 0
               const snapshot = await this.#deps.api.get(id)
               if (this.#disposed || epoch !== (this.#readEpochs.get(id) ?? 0)) {
-                return this.#deps.client.getQueryData<ProviderAllowanceSnapshot>(snapshotKey(id)) ?? snapshot
+                return this.#deps.client.getQueryData<ProviderAllowanceSnapshot | null>(snapshotKey(id)) ?? snapshot
               }
-              this.#remember(snapshot)
+              if (snapshot) this.#remember(snapshot)
               return snapshot
             },
-            initialData: target.snapshot,
             enabled,
-            refetchInterval: interval,
+            refetchInterval: false,
             retry: (failureCount) => !this.#credentialInvalid(id) && failureCount < 3,
           })
           this.#snapshots.set(id, observer)
           observer.subscribe(() => this.#changed())
-        } else if (observer.options.enabled !== enabled || observer.options.refetchInterval !== interval) {
-          observer.setOptions({ ...observer.options, enabled, refetchInterval: interval })
+        } else if (observer.options.enabled !== enabled) {
+          observer.setOptions({ ...observer.options, enabled })
         }
       }
     } finally {

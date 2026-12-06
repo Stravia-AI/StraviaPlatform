@@ -1,23 +1,28 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
+use serde_json::{Map, Value, json};
 use stravia_runtime_contract::model_turn::{CanonicalEvent, ModelTurnError};
 use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest, MessageContent, Role};
 use stravia_runtime_contract::{Deadline, Principal};
+use stravia_vendor_sdk::{ConfigField, ConfigFieldKind, ConfigGroupGeneratorPlaceholder};
 
 use super::config::resolve_active_route;
 use super::{
-    ConversationTitleInput, ConversationTitleResult, PlatformLlmError, PlatformLlmTask,
-    PlatformLlmTaskSpec,
+    ConversationTitleInput, ConversationTitleResult, GenerateProviderConfigGroupInput,
+    GenerateProviderConfigGroupResult, PlatformLlmError, PlatformLlmTask, PlatformLlmTaskSpec,
 };
 use crate::Gateway;
 use crate::model_turn::{ModelTurnAuthorization, TurnInput};
 
 const TITLE_TIMEOUT: Duration = Duration::from_secs(30);
+const CONFIG_GROUP_TIMEOUT: Duration = Duration::from_secs(45);
 const TITLE_INPUT_CHAR_LIMIT: usize = 1500;
 const TITLE_OUTPUT_CHAR_LIMIT: usize = 80;
 const TITLE_OUTPUT_WORD_LIMIT: usize = 12;
+const CURRENT_VALUE_CHAR_LIMIT: usize = 512;
 
 fn title_language_instruction(locale: Option<&str>) -> String {
     let Some(locale) = locale.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -155,6 +160,49 @@ impl PlatformLlmTask {
                     timeout: TITLE_TIMEOUT,
                 })
             }
+            PlatformLlmTask::GenerateProviderConfigGroup {
+                prompt,
+                field_schema_json,
+                current_values_json,
+                entropy_seed,
+                locale,
+                thinking_level,
+            } => {
+                let prompt = prompt.trim();
+                if prompt.is_empty() {
+                    return Err(PlatformLlmError::new(
+                        "platform_llm_input_invalid",
+                        "generator prompt cannot be empty",
+                    ));
+                }
+                let locale_hint = locale
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|tag| format!("\nAdmin UI locale: {tag}"))
+                    .unwrap_or_default();
+                let instructions = format!(
+                    "You generate unique, rule-compliant configuration JSON for a Stravia provider plugin.\n\
+Output ONLY a single valid JSON object (no markdown fences, no commentary, no extra keys) containing every required key from the target field schema.\n\
+Strictly satisfy every field's single-line/multiline rule, max_length, and regex pattern.\n\
+Include every literal in the field's required_placeholders verbatim (even if existing values already show expanded text).\n\n\
+Plugin generator instructions:\n{prompt}"
+                );
+                let mut input = format!(
+                    "Uniqueness seed (use this to invent a brand-new, non-repeating identity/profile): {entropy_seed}{locale_hint}\n\nTarget field schema:\n{field_schema_json}"
+                );
+                if let Some(current) = current_values_json.as_deref() {
+                    input.push_str("\n\nExisting values (generate meaningfully different values from these):\n");
+                    input.push_str(current);
+                }
+                Ok(PlatformLlmTaskSpec {
+                    instructions,
+                    input,
+                    max_tokens: None,
+                    thinking_level: *thinking_level,
+                    timeout: CONFIG_GROUP_TIMEOUT,
+                })
+            }
         }
     }
 }
@@ -174,6 +222,21 @@ fn map_model_turn_error(error: ModelTurnError) -> PlatformLlmError {
 pub async fn execute_text_task(
     gateway: &Gateway,
     principal: Principal,
+    spec: PlatformLlmTaskSpec,
+) -> Result<String, PlatformLlmError> {
+    execute_text_task_with_authorization(
+        gateway,
+        principal,
+        ModelTurnAuthorization::CapabilityGrant,
+        spec,
+    )
+    .await
+}
+
+async fn execute_text_task_with_authorization(
+    gateway: &Gateway,
+    principal: Principal,
+    authorization: ModelTurnAuthorization,
     spec: PlatformLlmTaskSpec,
 ) -> Result<String, PlatformLlmError> {
     let route = resolve_active_route(gateway).await?;
@@ -198,7 +261,7 @@ pub async fn execute_text_task(
     }
 
     let mut turn_input = TurnInput::new(principal, request);
-    turn_input.authorization = ModelTurnAuthorization::CapabilityGrant;
+    turn_input.authorization = authorization;
     let deadline = Deadline::from_now(spec.timeout);
     turn_input.deadline = deadline.clone();
 
@@ -280,4 +343,363 @@ pub async fn generate_conversation_title(
         );
     }
     Ok(ConversationTitleResult { title })
+}
+
+fn strip_code_fences(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let after_lang = rest.find('\n').map(|idx| &rest[idx + 1..]).unwrap_or(rest);
+    after_lang
+        .trim_end()
+        .strip_suffix("```")
+        .map(str::trim)
+        .unwrap_or_else(|| after_lang.trim())
+}
+
+fn extract_json_object(raw: &str) -> Option<Map<String, Value>> {
+    let candidate = strip_code_fences(raw);
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(candidate) {
+        return Some(map);
+    }
+    let mut search_from = 0usize;
+    while let Some(rel_start) = candidate[search_from..].find('{') {
+        let start = search_from + rel_start;
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (offset, ch) in candidate[start..].char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let slice = &candidate[start..=start + offset];
+                        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(slice) {
+                            return Some(map);
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        search_from = start + 1;
+    }
+    None
+}
+
+fn next_placeholder_entropy() -> u64 {
+    let (hi, lo) = uuid::Uuid::new_v4().as_u64_pair();
+    hi ^ lo
+}
+
+fn write_randomized_placeholder_list(
+    out: &mut String,
+    items: &[String],
+    separators: &[String],
+    entropy: &mut impl FnMut() -> u64,
+) {
+    let separator = &separators[(entropy() % separators.len() as u64) as usize];
+    let mut order: Vec<&str> = items.iter().map(String::as_str).collect();
+    for end in (1..order.len()).rev() {
+        let swap_idx = (entropy() % (end as u64 + 1)) as usize;
+        order.swap(end, swap_idx);
+    }
+    for (index, item) in order.into_iter().enumerate() {
+        if index != 0 {
+            out.push_str(separator);
+        }
+        out.push_str(item);
+    }
+}
+
+fn expand_field_placeholders(
+    field_key: &str,
+    cleaned: &str,
+    placeholders: &[&ConfigGroupGeneratorPlaceholder],
+    entropy: &mut impl FnMut() -> u64,
+) -> Result<String, PlatformLlmError> {
+    for placeholder in placeholders {
+        if placeholder.token.is_empty()
+            || placeholder.items.is_empty()
+            || placeholder.separators.is_empty()
+        {
+            return Err(PlatformLlmError::new(
+                "platform_llm_input_invalid",
+                format!("invalid generator placeholder configuration on `{field_key}`"),
+            ));
+        }
+        if !cleaned.contains(placeholder.token.as_str()) {
+            return Err(PlatformLlmError::new(
+                "platform_llm_execution_failed",
+                format!(
+                    "Platform LLM value for `{field_key}` is missing required placeholder `{}`",
+                    placeholder.token
+                ),
+            ));
+        }
+    }
+    let mut current = cleaned.to_owned();
+    for placeholder in placeholders {
+        let mut expanded = String::with_capacity(current.len());
+        let mut parts = current.split(placeholder.token.as_str());
+        if let Some(prefix) = parts.next() {
+            expanded.push_str(prefix);
+        }
+        for part in parts {
+            write_randomized_placeholder_list(
+                &mut expanded,
+                &placeholder.items,
+                &placeholder.separators,
+                entropy,
+            );
+            expanded.push_str(part);
+        }
+        current = expanded;
+    }
+    Ok(current)
+}
+
+pub(crate) fn validate_generated_group_values(
+    fields: &[&ConfigField],
+    placeholders: &[ConfigGroupGeneratorPlaceholder],
+    raw: &str,
+) -> Result<BTreeMap<String, Value>, PlatformLlmError> {
+    validate_generated_group_values_with_entropy(
+        fields,
+        placeholders,
+        raw,
+        next_placeholder_entropy,
+    )
+}
+
+pub(crate) fn validate_generated_group_values_with_entropy(
+    fields: &[&ConfigField],
+    placeholders: &[ConfigGroupGeneratorPlaceholder],
+    raw: &str,
+    mut entropy: impl FnMut() -> u64,
+) -> Result<BTreeMap<String, Value>, PlatformLlmError> {
+    let object = extract_json_object(raw).ok_or_else(|| {
+        PlatformLlmError::new(
+            "platform_llm_execution_failed",
+            "Platform LLM did not return a valid JSON object",
+        )
+    })?;
+    let mut values = BTreeMap::new();
+    for field in fields {
+        let ConfigFieldKind::String { multiline } = field.kind else {
+            continue;
+        };
+        let Some(raw_val) = object.get(&field.key).and_then(Value::as_str) else {
+            return Err(PlatformLlmError::new(
+                "platform_llm_execution_failed",
+                format!(
+                    "Platform LLM response is missing string field `{}`",
+                    field.key
+                ),
+            ));
+        };
+        let cleaned = raw_val.trim();
+        if cleaned.is_empty() {
+            return Err(PlatformLlmError::new(
+                "platform_llm_execution_failed",
+                format!("Platform LLM returned empty value for `{}`", field.key),
+            ));
+        }
+        if cleaned.contains('\0') || (!multiline && cleaned.contains(['\r', '\n'])) {
+            return Err(PlatformLlmError::new(
+                "platform_llm_execution_failed",
+                format!(
+                    "Platform LLM returned invalid line breaks for `{}`",
+                    field.key
+                ),
+            ));
+        }
+        let field_placeholders: Vec<&ConfigGroupGeneratorPlaceholder> = placeholders
+            .iter()
+            .filter(|placeholder| placeholder.field == field.key)
+            .collect();
+        let expanded =
+            expand_field_placeholders(&field.key, cleaned, &field_placeholders, &mut entropy)?;
+        if expanded.contains('\0') || (!multiline && expanded.contains(['\r', '\n'])) {
+            return Err(PlatformLlmError::new(
+                "platform_llm_execution_failed",
+                format!(
+                    "Platform LLM returned invalid line breaks for `{}`",
+                    field.key
+                ),
+            ));
+        }
+        if let Some(max_length) = field.max_length
+            && expanded.chars().count() > max_length as usize
+        {
+            return Err(PlatformLlmError::new(
+                "platform_llm_execution_failed",
+                format!(
+                    "Platform LLM value for `{}` exceeds max length {max_length}",
+                    field.key
+                ),
+            ));
+        }
+        if let Some(pattern) = &field.pattern {
+            let regex = regex::Regex::new(pattern).map_err(|error| {
+                PlatformLlmError::new(
+                    "platform_llm_input_invalid",
+                    format!("invalid pattern on `{}`: {error}", field.key),
+                )
+            })?;
+            if !regex.is_match(&expanded) {
+                return Err(PlatformLlmError::new(
+                    "platform_llm_execution_failed",
+                    format!(
+                        "Platform LLM value for `{}` does not match required format",
+                        field.key
+                    ),
+                ));
+            }
+        }
+        values.insert(field.key.clone(), Value::String(expanded));
+    }
+    Ok(values)
+}
+
+pub async fn generate_provider_config_group(
+    gateway: &Gateway,
+    input: GenerateProviderConfigGroupInput,
+) -> Result<GenerateProviderConfigGroupResult, PlatformLlmError> {
+    let vendor_id = input.vendor_id.trim();
+    let group_id = input.group_id.trim();
+    if vendor_id.is_empty() || group_id.is_empty() {
+        return Err(PlatformLlmError::new(
+            "platform_llm_input_invalid",
+            "vendor_id and group_id cannot be empty",
+        ));
+    }
+
+    let descriptor = gateway.vendor_plugins.descriptor(vendor_id).map_err(|_| {
+        PlatformLlmError::new(
+            "platform_llm_input_invalid",
+            format!("unknown vendor `{vendor_id}`"),
+        )
+    })?;
+    let group = descriptor
+        .config_groups
+        .iter()
+        .find(|candidate| candidate.id == group_id)
+        .ok_or_else(|| {
+            PlatformLlmError::new(
+                "platform_llm_input_invalid",
+                format!("unknown config group `{group_id}` for vendor `{vendor_id}`"),
+            )
+        })?;
+    let generator = group.generator.as_ref().ok_or_else(|| {
+        PlatformLlmError::new(
+            "platform_llm_input_invalid",
+            format!("config group `{group_id}` does not support auto-generation"),
+        )
+    })?;
+
+    let target_fields: Vec<&ConfigField> = descriptor
+        .config_fields
+        .iter()
+        .filter(|field| {
+            field.group.as_deref() == Some(group_id)
+                && !field.secret
+                && matches!(field.kind, ConfigFieldKind::String { .. })
+        })
+        .collect();
+    if target_fields.is_empty() {
+        return Err(PlatformLlmError::new(
+            "platform_llm_input_invalid",
+            format!("config group `{group_id}` has no generatable fields"),
+        ));
+    }
+
+    let schema_items: Vec<Value> = target_fields
+        .iter()
+        .map(|field| {
+            let multiline = matches!(field.kind, ConfigFieldKind::String { multiline: true });
+            let required_placeholders: Vec<&str> = generator
+                .placeholders
+                .iter()
+                .filter(|placeholder| placeholder.field == field.key)
+                .map(|placeholder| placeholder.token.as_str())
+                .collect();
+            json!({
+                "key": field.key,
+                "label": field.label.english_text(),
+                "description": field.description.as_ref().map(|d| d.english_text()),
+                "multiline": multiline,
+                "max_length": field.max_length,
+                "pattern": field.pattern,
+                "required_placeholders": required_placeholders,
+            })
+        })
+        .collect();
+    let field_schema_json = serde_json::to_string_pretty(&schema_items).map_err(|error| {
+        PlatformLlmError::new(
+            "platform_llm_execution_failed",
+            format!("failed to serialize field schema: {error}"),
+        )
+    })?;
+
+    let filtered_current: BTreeMap<&str, String> = target_fields
+        .iter()
+        .filter_map(|field| {
+            let text = input
+                .current_values
+                .get(&field.key)
+                .and_then(Value::as_str)
+                .map(|value| truncate_chars(value, CURRENT_VALUE_CHAR_LIMIT))
+                .filter(|value| !value.is_empty())?;
+            Some((field.key.as_str(), text))
+        })
+        .collect();
+    let current_values_json = if filtered_current.is_empty() {
+        None
+    } else {
+        serde_json::to_string_pretty(&filtered_current).ok()
+    };
+
+    let task = PlatformLlmTask::GenerateProviderConfigGroup {
+        prompt: generator.prompt.clone(),
+        field_schema_json,
+        current_values_json,
+        entropy_seed: uuid::Uuid::new_v4().to_string(),
+        locale: input.locale,
+        thinking_level: input.thinking_level,
+    };
+    let spec = task.to_spec()?;
+    let raw = execute_text_task_with_authorization(
+        gateway,
+        Principal::new("platform-admin"),
+        ModelTurnAuthorization::AdminInternal,
+        spec,
+    )
+    .await
+    .inspect_err(|error| {
+        tracing::warn!(
+            vendor_id,
+            group_id,
+            code = error.code,
+            error = %error.message,
+            "platform LLM provider config group generation failed"
+        );
+    })?;
+
+    let values = validate_generated_group_values(&target_fields, &generator.placeholders, &raw)?;
+    Ok(GenerateProviderConfigGroupResult { values })
 }

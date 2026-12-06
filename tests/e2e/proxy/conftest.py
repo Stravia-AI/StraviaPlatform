@@ -332,13 +332,6 @@ def stravia_proxy_base(
             api_key, route_ids = _configure_proxy_routes(
                 admin_base, session.auth_headers(), replay_cluster, replay_models
             )
-            status, body = http_request(
-                "PUT",
-                f"{admin_base}/api/v1/observations/debug",
-                payload={"enabled": True, "confirmed": True},
-                headers=session.auth_headers(),
-            )
-            assert status == 200, f"enable replay Debug capture failed: {status} {body}"
             wait_until_ready(f"{base}/v1/chat/completions")
             yield {
                 "base": base,

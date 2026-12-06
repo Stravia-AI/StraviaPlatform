@@ -628,6 +628,7 @@ mod tests {
             id: id.into(),
             root_id: "root".into(),
             parent_interaction_id: None,
+            parent_link_kind: None,
             generation_root_id: None,
             first_route_id: "route".into(),
             first_model_display_name: None,

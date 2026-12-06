@@ -40,13 +40,14 @@ pub async fn handler(
             );
         }
     };
-    let observer = observation::begin(
+    let mut observer = observation::begin(
         &gw,
         &ctx,
         "POST",
         "/v1/chat/completions",
         OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
     );
+    observation::record_unknown_fields(&mut observer, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1, &body);
     let flat_headers: std::collections::HashMap<String, String> = headers
         .iter()
         .filter_map(|(k, v)| {

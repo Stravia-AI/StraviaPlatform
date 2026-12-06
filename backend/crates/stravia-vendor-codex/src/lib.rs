@@ -49,6 +49,7 @@ pub fn descriptor() -> VendorDescriptor {
         Capability::ConfigValidation,
     ]);
     VendorDescriptor {
+        supports_tool_feedback: false,
         egress_shapes: Vec::new(),
         vendor_id: VENDOR_ID.into(),
         version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
@@ -117,6 +118,7 @@ pub fn descriptor() -> VendorDescriptor {
             config_groups: vec![ConfigGroup {
                 id: "advanced".into(),
                 label: crate::messages::advanced(),
+                generator: None,
             }],
             config_fields: vec![
                 ConfigField {
@@ -790,6 +792,11 @@ pub(crate) fn ensure_success(
             message: "Codex rejected protected reasoning replay".into(),
             upstream_status: Some(status),
         });
+    }
+    if let Some(account_hold) =
+        stravia_vendor_common::account_hold::classify_openai_account_hold(status, &body)
+    {
+        return Err(account_hold);
     }
     let mut error = common::upstream_error(status, &headers, &body);
     error.message = format!("{label} failed: {}", error.message);

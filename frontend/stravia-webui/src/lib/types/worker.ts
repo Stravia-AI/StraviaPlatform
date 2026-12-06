@@ -166,7 +166,7 @@ export interface ProtocolVersion {
   minor: number
 }
 
-export interface RuntimeSnapshot {
+export interface WorkerRuntimeSnapshot {
   worker_software_version: string
   protocol_version: ProtocolVersion | string
   supported_features: string[]
@@ -237,7 +237,7 @@ export interface WorkerDetailView {
   worker_software_version?: string | null
   node_policy: NodePolicy
   hardware_snapshot?: HardwareSnapshot | null
-  runtime_snapshot?: RuntimeSnapshot | null
+  runtime_snapshot?: WorkerRuntimeSnapshot | null
   capability_slots: CapabilitySlot[]
   available_capabilities: WorkerCapability[]
   telemetry?: TelemetrySnapshot | null

@@ -61,7 +61,7 @@ pub(crate) fn reject(
         attempt_id: None,
         status_code: Some(status_code),
         url: None,
-        headers: crate::interaction_observation::wire_headers_value(response.headers()),
+        headers: crate::interaction_observation::wire_headers_pairs(response.headers()),
         payload: Value::Null.into(),
     });
     let (parts, body) = response.into_parts();
@@ -77,7 +77,7 @@ pub(crate) fn reject(
                 attempt_id: None,
                 status_code: Some(status_code),
                 url: None,
-                headers: Value::Null,
+                headers: crate::flight_recorder::WireHeaders::Empty,
                 payload: crate::interaction_observation::WirePayload::Bytes(bytes.clone()),
             }),
             Err(_) => observer.record(RunEvent::ObservationGap {
@@ -87,6 +87,136 @@ pub(crate) fn reject(
         result
     });
     Response::from_parts(parts, Body::from_stream(stream))
+}
+
+/// 检查入站 JSON 顶层未知/扩展字段路径（只记录 JSON Pointer 键名，不复制任何值），供白盒 `IngressParse` 检查点使用。
+pub(crate) fn record_unknown_fields(
+    observer: &mut IngressObserver,
+    endpoint: stravia_runtime_contract::protocol::ids::ProtocolEndpoint,
+    body: &Value,
+) {
+    use stravia_runtime_contract::protocol::ids::Protocol;
+
+    let Some(map) = body.as_object() else {
+        return;
+    };
+    let known: &[&str] = match endpoint.protocol {
+        Protocol::OpenAICompatible => &[
+            "model",
+            "messages",
+            "stream",
+            "stream_options",
+            "temperature",
+            "top_p",
+            "max_tokens",
+            "max_completion_tokens",
+            "stop",
+            "presence_penalty",
+            "frequency_penalty",
+            "logit_bias",
+            "logprobs",
+            "top_logprobs",
+            "n",
+            "seed",
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+            "response_format",
+            "reasoning_effort",
+            "reasoning",
+            "user",
+            "metadata",
+            "store",
+            "service_tier",
+            "modalities",
+            "audio",
+            "prediction",
+            "web_search_options",
+            "verbosity",
+            "prompt_cache_key",
+            "prompt_cache_retention",
+        ],
+        Protocol::AnthropicMessages => &[
+            "model",
+            "messages",
+            "system",
+            "max_tokens",
+            "stream",
+            "temperature",
+            "top_p",
+            "top_k",
+            "stop_sequences",
+            "tools",
+            "tool_choice",
+            "thinking",
+            "metadata",
+            "service_tier",
+            "output_config",
+            "context_management",
+            "container",
+            "mcp_servers",
+        ],
+        Protocol::GoogleGemini => &[
+            "contents",
+            "systemInstruction",
+            "system_instruction",
+            "generationConfig",
+            "generation_config",
+            "safetySettings",
+            "safety_settings",
+            "tools",
+            "toolConfig",
+            "tool_config",
+            "cachedContent",
+            "cached_content",
+            "labels",
+        ],
+        _ => &[
+            // Open Responses
+            "model",
+            "input",
+            "instructions",
+            "previous_response_id",
+            "conversation",
+            "stream",
+            "stream_options",
+            "temperature",
+            "top_p",
+            "top_logprobs",
+            "max_output_tokens",
+            "max_tool_calls",
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+            "reasoning",
+            "text",
+            "truncation",
+            "store",
+            "background",
+            "metadata",
+            "include",
+            "user",
+            "service_tier",
+            "prompt_cache_key",
+            "prompt_cache_retention",
+            "safety_identifier",
+            "context_management",
+            "prompt",
+        ],
+    };
+    let mut paths = Vec::new();
+    for key in map.keys() {
+        if !known.contains(&key.as_str()) {
+            let escaped = key.replace('~', "~0").replace('/', "~1");
+            paths.push(format!("/{escaped}"));
+            if paths.len() >= 32 {
+                break;
+            }
+        }
+    }
+    if !paths.is_empty() {
+        observer.set_unknown_field_paths(paths);
+    }
 }
 
 pub(crate) fn take_rejection_observer(response: &mut Response) -> Option<IngressObserver> {

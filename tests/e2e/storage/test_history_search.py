@@ -347,17 +347,109 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
     0065 幂等升级 PostgreSQL 释放触发器为语句级，SQLite 为空操作；
     0066 为 api_keys 增加 allow_all_models 列并刷新 SQLite 布尔触发器；
     0067 为 media_derivatives 增加 profile_key 列并将主键扩展为 (principal, source_artifact_id, profile_key)；
-    0068 刷新统计源视图、回填 api_key 统计检查点并新增独立模型分布窄桶表、视图与触发器。
+    0068 刷新统计源视图、回填 api_key 统计检查点并新增独立模型分布窄桶表、视图与触发器；
+    0069 为模型分布窄桶表与检查点表增加 Token 汇总列并刷新源视图、函数与触发器；
+    0070 新增 provider_account_holds 表；
+    0071 新增 turn_nodes 前缀投影局部索引；
+    0072 新增 worker 基础表、扩展 models.purpose、model_backends 与 target_attempt_observations 并为 stats_usage_* 增量加列；
+    0073 为 turn/attempt 增加 route_purpose 列并增加 tps_excluded_attempt_count；
+    0074 新增 worker_telemetry_buckets 表。
     """
+    migrations_dir = Path(__file__).resolve().parents[3] / "backend/crates/stravia-core/migrations"
     if server.dsn is not None:
         import psycopg
 
+        pg_0036 = (migrations_dir / "postgres/0036_request_recovery.sql").read_text()
+        pg_stats_v50 = pg_0036[pg_0036.index("CREATE VIEW stats_usage_turn_source AS"):].replace(
+            "DROP VIEW stats_usage_",
+            "DROP VIEW IF EXISTS stats_usage_",
+        )
+        pg_0025 = (migrations_dir / "postgres/0025_stats_usage_update_guards.sql").read_text()
+        pg_turn_update_trigger = pg_0025[
+            pg_0025.index("CREATE TRIGGER stats_usage_turn_update"):pg_0025.index("DROP TRIGGER stats_usage_attempt_change")
+        ]
+        pg_attempt_update_trigger = pg_0025[
+            pg_0025.index("CREATE TRIGGER stats_usage_attempt_update"):pg_0025.index("DROP TRIGGER stats_usage_run_change")
+        ]
         with psycopg.connect(server.dsn) as connection:
             versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, 69)], versions
+            assert versions == [(v,) for v in range(51, 75)], versions
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
+            connection.execute("DROP TABLE worker_telemetry_buckets")
+            connection.execute("DROP TRIGGER stats_usage_turn_update ON model_turn_observations")
+            connection.execute("DROP TRIGGER stats_usage_attempt_update ON target_attempt_observations")
+            connection.execute("DROP TRIGGER stats_usage_delta ON stats_usage_checkpoints")
+            connection.execute("DROP TRIGGER stats_usage_debit ON stats_usage_checkpoints")
+            connection.execute(
+                "DROP VIEW stats_usage_turn_source, stats_usage_attempt_source,"
+                " stats_usage_run_source, stats_usage_rejection_source, stats_usage_run_recovery_source"
+            )
+            connection.execute("DROP INDEX idx_target_attempts_worker_started")
+            connection.execute("ALTER TABLE model_turn_observations DROP COLUMN route_purpose")
+            connection.execute(
+                "ALTER TABLE target_attempt_observations"
+                " DROP CONSTRAINT target_attempt_observations_backend_identity_contract,"
+                " DROP CONSTRAINT target_attempt_observations_audio_duration_ms_check,"
+                " DROP CONSTRAINT target_attempt_observations_input_characters_check,"
+                " DROP CONSTRAINT target_attempt_observations_image_count_check,"
+                " DROP CONSTRAINT target_attempt_observations_backend_kind_check,"
+                " DROP COLUMN route_purpose,"
+                " DROP COLUMN audio_duration_ms,"
+                " DROP COLUMN input_characters,"
+                " DROP COLUMN image_count,"
+                " DROP COLUMN engine_id,"
+                " DROP COLUMN worker_name,"
+                " DROP COLUMN worker_id,"
+                " DROP COLUMN backend_kind,"
+                " ALTER COLUMN provider_id SET NOT NULL,"
+                " ALTER COLUMN provider_name SET NOT NULL"
+            )
+            connection.execute(
+                "ALTER TABLE stats_usage_buckets"
+                " DROP COLUMN tps_excluded_attempt_count,"
+                " DROP COLUMN audio_duration_known_count,"
+                " DROP COLUMN audio_duration_ms_sum,"
+                " DROP COLUMN input_characters_sum,"
+                " DROP COLUMN image_count_sum"
+            )
+            connection.execute(
+                "ALTER TABLE stats_usage_checkpoints"
+                " DROP COLUMN tps_excluded_attempt_count,"
+                " DROP COLUMN audio_duration_known_count,"
+                " DROP COLUMN audio_duration_ms_sum,"
+                " DROP COLUMN input_characters_sum,"
+                " DROP COLUMN image_count_sum"
+            )
+            connection.execute(pg_stats_v50)
+            connection.execute(pg_turn_update_trigger)
+            connection.execute(pg_attempt_update_trigger)
+            connection.execute("DROP INDEX idx_model_backends_worker")
+            connection.execute(
+                "ALTER TABLE model_backends"
+                " DROP CONSTRAINT model_backends_destination_contract,"
+                " DROP CONSTRAINT model_backends_max_queue_wait_ms_check,"
+                " DROP CONSTRAINT model_backends_backend_kind_check,"
+                " DROP COLUMN max_queue_wait_ms,"
+                " DROP COLUMN worker_engine_id,"
+                " DROP COLUMN worker_id,"
+                " DROP COLUMN backend_kind,"
+                " ALTER COLUMN provider_id SET NOT NULL"
+            )
+            connection.execute("ALTER TABLE model_backends DROP CONSTRAINT model_backends_provider_id_fkey")
+            connection.execute(
+                "ALTER TABLE model_backends ADD CONSTRAINT model_backends_provider_id_fkey"
+                " FOREIGN KEY (provider_id) REFERENCES providers(id) ON DELETE CASCADE"
+            )
+            connection.execute(
+                "DROP TABLE audio_transcript_derivatives, worker_model_download_jobs,"
+                " worker_model_license_acceptances, worker_engine_spec_caches,"
+                " worker_transfer_grants, worker_models, worker_enrollment_tokens,"
+                " worker_credentials, workers"
+            )
+            connection.execute("DROP INDEX turn_nodes_prefix_projection_idx")
+            connection.execute("DROP TABLE provider_account_holds")
             connection.execute("DROP TRIGGER stats_model_breakdown_turn_insert ON model_turn_observations")
             connection.execute("DROP TRIGGER stats_model_breakdown_turn_update ON model_turn_observations")
             connection.execute("DROP TRIGGER stats_model_breakdown_turn_reclaim ON model_turn_observations")
@@ -437,21 +529,55 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 "ALTER TABLE vendor_plugins ADD CONSTRAINT vendor_plugins_source_check"
                 " CHECK (source IN ('builtin', 'local'))"
             )
-            connection.execute("DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 68")
+            connection.execute("DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 74")
             [(latest,)] = connection.execute("SELECT MAX(version) FROM _sqlx_migrations").fetchall()
     else:
         # 0012 定义的 Target 表正是 0054 之前的形态；复用其建表、复制和约束。
-        migration = (Path(__file__).resolve().parents[3] / "backend/crates/stravia-core/migrations/sqlite/0012_remove_provider_only_targets.sql").read_text()
+        migration = (migrations_dir / "sqlite/0012_remove_provider_only_targets.sql").read_text()
         target_schema = migration[migration.index("CREATE TABLE model_backends_new"):migration.index("-- RPM")]
+        sqlite_0036 = (migrations_dir / "sqlite/0036_request_recovery.sql").read_text()
+        sqlite_stats_v50 = sqlite_0036[sqlite_0036.index("CREATE VIEW stats_usage_turn_source AS"):]
         with closing(sqlite3.connect(server.data_dir / "db" / "gateway.db")) as connection, connection:
             versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, 69)], versions
+            assert versions == [(v,) for v in range(51, 75)], versions
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
             connection.executescript(target_schema)
             connection.executescript(
-                "DROP TRIGGER stats_model_breakdown_turn_insert;"
+                "DROP TABLE worker_telemetry_buckets;"
+                " DROP TABLE audio_transcript_derivatives;"
+                " DROP TABLE worker_model_download_jobs;"
+                " DROP TABLE worker_model_license_acceptances;"
+                " DROP TABLE worker_engine_spec_caches;"
+                " DROP TABLE worker_transfer_grants;"
+                " DROP TABLE worker_models;"
+                " DROP TABLE worker_enrollment_tokens;"
+                " DROP TABLE worker_credentials;"
+                " DROP TABLE workers;"
+                " DROP TRIGGER IF EXISTS stats_usage_credit;"
+                " DROP TRIGGER IF EXISTS stats_usage_debit;"
+                " DROP TRIGGER IF EXISTS stats_usage_delta;"
+                " DROP TRIGGER IF EXISTS stats_usage_turn_insert;"
+                " DROP TRIGGER IF EXISTS stats_usage_turn_update;"
+                " DROP TRIGGER IF EXISTS stats_usage_turn_reclaim;"
+                " DROP TRIGGER IF EXISTS stats_usage_attempt_insert;"
+                " DROP TRIGGER IF EXISTS stats_usage_attempt_update;"
+                " DROP TRIGGER IF EXISTS stats_usage_attempt_reclaim;"
+                " DROP TRIGGER IF EXISTS stats_usage_run_insert;"
+                " DROP TRIGGER IF EXISTS stats_usage_run_update;"
+                " DROP TRIGGER IF EXISTS stats_usage_run_reclaim;"
+                " DROP TRIGGER IF EXISTS stats_usage_rejection_insert;"
+                " DROP TRIGGER IF EXISTS stats_usage_rejection_update;"
+                " DROP TRIGGER IF EXISTS stats_usage_rejection_reclaim;"
+                " DROP VIEW IF EXISTS stats_usage_turn_source;"
+                " DROP VIEW IF EXISTS stats_usage_attempt_source;"
+                " DROP VIEW IF EXISTS stats_usage_run_source;"
+                " DROP VIEW IF EXISTS stats_usage_rejection_source;"
+                " DROP VIEW IF EXISTS stats_usage_run_recovery_source;"
+                " DROP INDEX turn_nodes_prefix_projection_idx;"
+                " DROP TABLE provider_account_holds;"
+                " DROP TRIGGER stats_model_breakdown_turn_insert;"
                 " DROP TRIGGER stats_model_breakdown_turn_update;"
                 " DROP TRIGGER stats_model_breakdown_turn_reclaim;"
                 " DROP TRIGGER stats_model_breakdown_attempt_insert;"
@@ -461,6 +587,62 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 " DROP VIEW stats_model_breakdown_attempt_source;"
                 " DROP TABLE stats_model_breakdown_checkpoints;"
                 " DROP TABLE stats_model_breakdown_buckets;"
+                " ALTER TABLE model_turn_observations DROP COLUMN route_purpose;"
+                " CREATE TABLE target_attempt_observations_old ("
+                " id TEXT PRIMARY KEY,"
+                " model_turn_id TEXT NOT NULL REFERENCES model_turn_observations(id) ON DELETE CASCADE,"
+                " run_id TEXT NOT NULL REFERENCES inference_run_observations(id) ON DELETE CASCADE,"
+                " interaction_id TEXT NOT NULL REFERENCES interaction_observations(id) ON DELETE CASCADE,"
+                " target_id TEXT NOT NULL, provider_id TEXT NOT NULL, provider_name TEXT NOT NULL,"
+                " upstream_model TEXT NOT NULL, protocol TEXT NOT NULL,"
+                " status TEXT NOT NULL, status_code INTEGER, error_code TEXT,"
+                " started_at INTEGER NOT NULL, finished_at INTEGER, duration_ms INTEGER, first_token_ms INTEGER,"
+                " input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,"
+                " cache_write_tokens INTEGER, reasoning_tokens INTEGER,"
+                " usage_recorded INTEGER NOT NULL DEFAULT 0,"
+                " last_event_sequence INTEGER NOT NULL,"
+                " error_source TEXT, error_message TEXT, upstream_error_code TEXT,"
+                " cost_basis TEXT, cost_usd_nanos INTEGER, cost_custom_nanos INTEGER,"
+                " billing_state TEXT, billing_usd_nanos INTEGER, billing_custom_nanos INTEGER"
+                ");"
+                " INSERT INTO target_attempt_observations_old ("
+                " id, model_turn_id, run_id, interaction_id, target_id, provider_id, provider_name,"
+                " upstream_model, protocol, status, status_code, error_code, started_at, finished_at,"
+                " duration_ms, first_token_ms, input_tokens, output_tokens, cache_read_tokens,"
+                " cache_write_tokens, reasoning_tokens, usage_recorded, last_event_sequence,"
+                " error_source, error_message, upstream_error_code, cost_basis, cost_usd_nanos,"
+                " cost_custom_nanos, billing_state, billing_usd_nanos, billing_custom_nanos"
+                ") SELECT"
+                " id, model_turn_id, run_id, interaction_id, target_id, provider_id, provider_name,"
+                " upstream_model, protocol, status, status_code, error_code, started_at, finished_at,"
+                " duration_ms, first_token_ms, input_tokens, output_tokens, cache_read_tokens,"
+                " cache_write_tokens, reasoning_tokens, usage_recorded, last_event_sequence,"
+                " error_source, error_message, upstream_error_code, cost_basis, cost_usd_nanos,"
+                " cost_custom_nanos, billing_state, billing_usd_nanos, billing_custom_nanos"
+                " FROM target_attempt_observations;"
+                " DROP TABLE target_attempt_observations;"
+                " ALTER TABLE target_attempt_observations_old RENAME TO target_attempt_observations;"
+                " CREATE INDEX target_attempts_analytics_idx"
+                " ON target_attempt_observations(started_at, provider_id, upstream_model, target_id, status);"
+                " CREATE INDEX target_attempts_interaction_idx ON target_attempt_observations(interaction_id);"
+                " CREATE INDEX target_attempts_run_status_idx ON target_attempt_observations(run_id, status);"
+                " CREATE INDEX target_attempts_turn_idx ON target_attempt_observations(model_turn_id, started_at, id);"
+                " CREATE INDEX target_attempts_upstream_error_window_idx"
+                " ON target_attempt_observations (started_at DESC, id)"
+                " WHERE status='failed' AND error_source='upstream';"
+                " ALTER TABLE stats_usage_buckets DROP COLUMN tps_excluded_attempt_count;"
+                " ALTER TABLE stats_usage_buckets DROP COLUMN audio_duration_known_count;"
+                " ALTER TABLE stats_usage_buckets DROP COLUMN audio_duration_ms_sum;"
+                " ALTER TABLE stats_usage_buckets DROP COLUMN input_characters_sum;"
+                " ALTER TABLE stats_usage_buckets DROP COLUMN image_count_sum;"
+                " ALTER TABLE stats_usage_checkpoints DROP COLUMN tps_excluded_attempt_count;"
+                " ALTER TABLE stats_usage_checkpoints DROP COLUMN audio_duration_known_count;"
+                " ALTER TABLE stats_usage_checkpoints DROP COLUMN audio_duration_ms_sum;"
+                " ALTER TABLE stats_usage_checkpoints DROP COLUMN input_characters_sum;"
+                " ALTER TABLE stats_usage_checkpoints DROP COLUMN image_count_sum;"
+                + sqlite_stats_v50
+            )
+            connection.executescript(
                 " DROP TABLE media_derivatives;"
                 " CREATE TABLE media_derivatives ("
                 " principal TEXT NOT NULL,"
@@ -554,7 +736,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 " INSERT INTO vendor_plugins_old SELECT vendor_id, version, source, descriptor, digest,"
                 " revision, data_epoch, installed_at FROM vendor_plugins;"
                 " DROP TABLE vendor_plugins; ALTER TABLE vendor_plugins_old RENAME TO vendor_plugins;"
-                " DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 68;"
+                " DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 74;"
             )
             [(latest,)] = connection.execute("SELECT MAX(version) FROM _sqlx_migrations").fetchall()
     assert latest == 50, latest

@@ -9,7 +9,11 @@ impl AdminService {
         &self,
         component: Vec<u8>,
     ) -> anyhow::Result<crate::plugin::PluginPreview> {
-        self.gw
+        let op = self
+            .gw
+            .start_platform_op("plugin_lifecycle", None, Some("preview".into()));
+        let result = self
+            .gw
             .vendor_plugins
             .preview(
                 &self.gw,
@@ -30,7 +34,15 @@ impl AdminService {
                     serde_json::json!({}),
                 ),
                 _ => error,
-            })
+            });
+        match &result {
+            Ok(_) => op.finish_ok().await,
+            Err(error) => {
+                op.finish_error("plugin_preview_failed", error.to_string(), None, false)
+                    .await;
+            }
+        }
+        result
     }
 
     pub async fn preview_vendor_plugin_import(
@@ -53,14 +65,43 @@ impl AdminService {
         &self,
         input: crate::plugin::ConfirmPluginUpdate,
     ) -> anyhow::Result<crate::plugin::PluginSummary> {
-        self.gw.vendor_plugins.confirm(&self.gw, input).await
+        let op = self
+            .gw
+            .start_platform_op("plugin_lifecycle", None, Some("confirm".into()));
+        let result = self.gw.vendor_plugins.confirm(&self.gw, input).await;
+        match &result {
+            Ok(summary) => {
+                op.set_vendor_context(Some(summary.vendor_id.clone()), None, None);
+                op.finish_ok().await;
+                self.trigger_vendor_allowance_refreshes_background(&summary.vendor_id)
+                    .await;
+            }
+            Err(error) => {
+                op.finish_error("plugin_confirm_failed", error.to_string(), None, false)
+                    .await;
+            }
+        }
+        result
     }
 
     pub async fn preview_builtin_vendor_plugin(
         &self,
         vendor_id: &str,
     ) -> anyhow::Result<crate::plugin::PluginPreview> {
-        self.gw.vendor_plugins.restore(&self.gw, vendor_id).await
+        let op = self.gw.start_platform_op(
+            "plugin_lifecycle",
+            Some(vendor_id.to_owned()),
+            Some("restore_builtin".into()),
+        );
+        let result = self.gw.vendor_plugins.restore(&self.gw, vendor_id).await;
+        match &result {
+            Ok(_) => op.finish_ok().await,
+            Err(error) => {
+                op.finish_error("plugin_restore_failed", error.to_string(), None, false)
+                    .await;
+            }
+        }
+        result
     }
 
     /// 卸载指定 Vendor 的专属插件，即使当前组件无法加载也可执行。
@@ -69,7 +110,20 @@ impl AdminService {
     /// 凭据、路由、历史、插件私有数据和产物文件。空 ID、`base`、未安装的插件，
     /// 以及任务排空或存储失败均返回错误；取消不能保证上游停止执行或计费。
     pub async fn uninstall_vendor_plugin(&self, vendor_id: &str) -> anyhow::Result<()> {
-        self.gw.vendor_plugins.uninstall(&self.gw, vendor_id).await
+        let op = self.gw.start_platform_op(
+            "plugin_lifecycle",
+            Some(vendor_id.to_owned()),
+            Some("uninstall".into()),
+        );
+        let result = self.gw.vendor_plugins.uninstall(&self.gw, vendor_id).await;
+        match &result {
+            Ok(()) => op.finish_ok().await,
+            Err(error) => {
+                op.finish_error("plugin_uninstall_failed", error.to_string(), None, false)
+                    .await;
+            }
+        }
+        result
     }
 
     /// 返回当前已安装且可加载的 Provider profile；未知或不可用的 supplier 返回错误。

@@ -2064,6 +2064,8 @@ jobs:
             patch_crate = pkg.patchCrate.outPath;
             bun_deps = pkg.bunDeps.outPath;
             cargo_vendor = pkg.cargoDeps.outPath;
+            vendor_rust_deps = pkg.vendorCargoArtifacts.outPath;
+            vendor_plugins = pkg.vendorPlugins.outPath;
             rust_deps = pkg.cargoArtifacts.outPath;
           }')"
           PATHS_JSON="${paths_json}" node -e '
@@ -2112,6 +2114,20 @@ jobs:
           restore-keys: |
             nix-cargo-vendor-v2-
 
+      - name: Restore Nix vendor-rust-deps local cache
+        id: nix-vendor-rust-deps-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/nix-cache/vendor-rust-deps
+          key: nix-vendor-rust-deps-v1-${{ steps.nix-keys.outputs.key_vendor_rust_deps }}
+
+      - name: Restore Nix vendor-plugins local cache
+        id: nix-vendor-plugins-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/nix-cache/vendor-plugins
+          key: nix-vendor-plugins-v1-${{ steps.nix-keys.outputs.key_vendor_plugins }}
+
       - name: Restore Nix rust-deps local cache
         id: nix-rust-deps-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -2132,6 +2148,8 @@ jobs:
             "${NIX_CACHE_ROOT}/patch-crate" \
             "${NIX_CACHE_ROOT}/bun-deps" \
             "${NIX_CACHE_ROOT}/cargo-vendor" \
+            "${NIX_CACHE_ROOT}/vendor-rust-deps" \
+            "${NIX_CACHE_ROOT}/vendor-plugins" \
             "${NIX_CACHE_ROOT}/rust-deps")"
           nix_args=(--no-link --print-out-paths)
           if [[ -n "${extra_subs}" ]]; then
@@ -2191,11 +2209,15 @@ jobs:
           HIT_PATCH_CRATE: ${{ steps.nix-patch-crate-cache.outputs.cache-hit }}
           HIT_BUN_DEPS: ${{ steps.nix-bun-deps-cache.outputs.cache-hit }}
           HIT_CARGO_VENDOR: ${{ steps.nix-cargo-vendor-cache.outputs.cache-hit }}
+          HIT_VENDOR_RUST_DEPS: ${{ steps.nix-vendor-rust-deps-cache.outputs.cache-hit }}
+          HIT_VENDOR_PLUGINS: ${{ steps.nix-vendor-plugins-cache.outputs.cache-hit }}
           HIT_RUST_DEPS: ${{ steps.nix-rust-deps-cache.outputs.cache-hit }}
           PATH_BUN2NIX: ${{ steps.nix-keys.outputs.path_bun2nix }}
           PATH_PATCH_CRATE: ${{ steps.nix-keys.outputs.path_patch_crate }}
           PATH_BUN_DEPS: ${{ steps.nix-keys.outputs.path_bun_deps }}
           PATH_CARGO_VENDOR: ${{ steps.nix-keys.outputs.path_cargo_vendor }}
+          PATH_VENDOR_RUST_DEPS: ${{ steps.nix-keys.outputs.path_vendor_rust_deps }}
+          PATH_VENDOR_PLUGINS: ${{ steps.nix-keys.outputs.path_vendor_plugins }}
           PATH_RUST_DEPS: ${{ steps.nix-keys.outputs.path_rust_deps }}
         run: |
           set -euo pipefail
@@ -2214,6 +2236,8 @@ jobs:
           export_layer "${HIT_PATCH_CRATE}" save_patch_crate "${NIX_CACHE_ROOT}/patch-crate" "${PATH_PATCH_CRATE}"
           export_layer "${HIT_BUN_DEPS}" save_bun_deps "${NIX_CACHE_ROOT}/bun-deps" "${PATH_BUN_DEPS}"
           export_layer "${HIT_CARGO_VENDOR}" save_cargo_vendor "${NIX_CACHE_ROOT}/cargo-vendor" "${PATH_CARGO_VENDOR}"
+          export_layer "${HIT_VENDOR_RUST_DEPS}" save_vendor_rust_deps "${NIX_CACHE_ROOT}/vendor-rust-deps" "${PATH_VENDOR_RUST_DEPS}"
+          export_layer "${HIT_VENDOR_PLUGINS}" save_vendor_plugins "${NIX_CACHE_ROOT}/vendor-plugins" "${PATH_VENDOR_PLUGINS}"
           export_layer "${HIT_RUST_DEPS}" save_rust_deps "${NIX_CACHE_ROOT}/rust-deps" "${PATH_RUST_DEPS}"
 
       - name: Save Nix bun2nix local cache
@@ -2247,6 +2271,22 @@ jobs:
         with:
           path: ${{ runner.temp }}/nix-cache/cargo-vendor
           key: nix-cargo-vendor-v2-${{ steps.nix-keys.outputs.key_cargo_vendor }}
+
+      - name: Save Nix vendor-rust-deps local cache
+        if: ${{ !cancelled() && steps.export-nix-caches.outputs.save_vendor_rust_deps == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nix-cache/vendor-rust-deps
+          key: nix-vendor-rust-deps-v1-${{ steps.nix-keys.outputs.key_vendor_rust_deps }}
+
+      - name: Save Nix vendor-plugins local cache
+        if: ${{ !cancelled() && steps.export-nix-caches.outputs.save_vendor_plugins == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nix-cache/vendor-plugins
+          key: nix-vendor-plugins-v1-${{ steps.nix-keys.outputs.key_vendor_plugins }}
 
       - name: Save Nix rust-deps local cache
         if: ${{ !cancelled() && steps.export-nix-caches.outputs.save_rust_deps == 'true' }}

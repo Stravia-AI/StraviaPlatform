@@ -104,11 +104,10 @@ async fn reset_reports_business_failure_and_invalidates_cached_allowance() -> an
         reset.await??.outcome,
         ProviderAllowanceResetOutcome::Cooldown
     );
-    let gw = gateway.clone();
-    let provider_id = id.clone();
-    let read = tokio::spawn(async move { gw.admin().get_provider_allowance(&provider_id).await });
-    respond_read(&mut upstream, allowance("0", Some(1))).await;
-    let snapshot = read.await??.expect("fresh allowance after reset");
+    // 重置后缓存被立即失效，纯读 GET 不发起上游请求并返回 None。
+    assert!(gateway.admin().get_provider_allowance(&id).await?.is_none());
+    upstream.assert_no_request();
+    let snapshot = refresh_allowance(&gateway, &mut upstream, &id, allowance("0", Some(1))).await?;
     assert_eq!(snapshot.resets.unwrap().remaining, 1);
     Ok(())
 }

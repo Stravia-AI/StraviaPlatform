@@ -7,6 +7,7 @@ mod configuration;
 mod interface;
 
 pub use check::ProviderConnectionCheckInput;
+pub(super) use check::probe_saved_connection;
 use configuration::{
     NormalizedConfiguration, require_descriptor, resolved_permissions,
     validate_configuration_fields, validate_persisted_configuration_fields,
@@ -508,6 +509,10 @@ impl AdminService {
         );
         let _permit = operation.write_permit().await?;
         let provider = self.gw.storage.providers().create(record).await?;
+        drop(_permit);
+        drop(_configuration);
+        self.trigger_provider_allowance_refresh_background(&provider.id)
+            .await;
         Ok(provider)
     }
 

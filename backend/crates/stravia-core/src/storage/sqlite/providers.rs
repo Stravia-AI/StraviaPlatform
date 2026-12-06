@@ -147,6 +147,28 @@ impl ProviderStore for SqliteProviderStore {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        if reset_credential_status {
+            let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let now_micros = chrono::Utc::now().timestamp_micros();
+            sqlx::query(
+                "UPDATE provider_account_holds
+                 SET held = FALSE,
+                     reason = NULL,
+                     source_operation = NULL,
+                     account_label = NULL,
+                     action_url = NULL,
+                     learn_more_url = NULL,
+                     held_at = NULL,
+                     updated_at = ?,
+                     cleared_at_micros = MAX(cleared_at_micros, evidence_at_micros, ?)
+                 WHERE provider_id = ?",
+            )
+            .bind(&now_iso)
+            .bind(now_micros)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         self.get(id).await?.context("provider missing after update")
     }
@@ -281,6 +303,28 @@ impl ProviderStore for SqliteProviderStore {
         .bind(expected.oauth_status_version.unwrap_or(0))
         .execute(&mut *tx)
         .await?;
+        if updated.rows_affected() == 1 && result.success && result.credentials_verified {
+            let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let now_micros = chrono::Utc::now().timestamp_micros();
+            sqlx::query(
+                "UPDATE provider_account_holds
+                 SET held = FALSE,
+                     reason = NULL,
+                     source_operation = NULL,
+                     account_label = NULL,
+                     action_url = NULL,
+                     learn_more_url = NULL,
+                     held_at = NULL,
+                     updated_at = ?,
+                     cleared_at_micros = MAX(cleared_at_micros, evidence_at_micros, ?)
+                 WHERE provider_id = ?",
+            )
+            .bind(&now_iso)
+            .bind(now_micros)
+            .bind(provider_id)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok(updated.rows_affected() == 1)
     }
@@ -365,6 +409,202 @@ impl ProviderStore for SqliteProviderStore {
     ) -> anyhow::Result<std::collections::HashSet<String>> {
         Ok(sqlx::query_scalar::<_, String>(
             "SELECT provider_id FROM provider_allowance_suspensions WHERE suspended = TRUE",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .collect())
+    }
+
+    async fn record_account_hold(
+        &self,
+        id: &str,
+        evidence: &crate::db::models::ProviderAccountHoldEvidence,
+    ) -> anyhow::Result<bool> {
+        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut tx = self.pool.begin_write().await?;
+        let result = sqlx::query(
+            "INSERT INTO provider_account_holds (
+                 provider_id, held, reason, source_operation, account_label,
+                 action_url, learn_more_url, held_at, updated_at,
+                 evidence_revision, evidence_oauth_connection_id,
+                 evidence_at_micros, cleared_at_micros
+             )
+             SELECT ?, TRUE, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0
+             FROM providers
+             WHERE id = ? AND revision = ?
+               AND ((? IS NULL AND NOT EXISTS (
+                       SELECT 1 FROM provider_oauth_credentials WHERE provider_id = providers.id))
+                    OR (? IS NOT NULL AND EXISTS (
+                       SELECT 1 FROM provider_oauth_credentials
+                       WHERE provider_id = providers.id AND connection_id = ?)))
+             ON CONFLICT (provider_id) DO UPDATE SET
+                 held = TRUE,
+                 reason = excluded.reason,
+                 source_operation = excluded.source_operation,
+                 account_label = COALESCE(excluded.account_label, provider_account_holds.account_label),
+                 action_url = COALESCE(
+                     excluded.action_url,
+                     CASE WHEN provider_account_holds.held AND provider_account_holds.reason = excluded.reason
+                          THEN provider_account_holds.action_url
+                          ELSE NULL END
+                 ),
+                 learn_more_url = COALESCE(
+                     excluded.learn_more_url,
+                     CASE WHEN provider_account_holds.held AND provider_account_holds.reason = excluded.reason
+                          THEN provider_account_holds.learn_more_url
+                          ELSE NULL END
+                 ),
+                 held_at = CASE WHEN provider_account_holds.held
+                                THEN COALESCE(provider_account_holds.held_at, excluded.held_at)
+                                ELSE excluded.held_at END,
+                 updated_at = excluded.updated_at,
+                 evidence_revision = excluded.evidence_revision,
+                 evidence_oauth_connection_id = excluded.evidence_oauth_connection_id,
+                 evidence_at_micros = excluded.evidence_at_micros
+             WHERE excluded.evidence_at_micros > provider_account_holds.cleared_at_micros
+               AND excluded.evidence_at_micros >= provider_account_holds.evidence_at_micros",
+        )
+        .bind(id)
+        .bind(evidence.reason.as_str())
+        .bind(&evidence.source_operation)
+        .bind(&evidence.account_label)
+        .bind(&evidence.action_url)
+        .bind(&evidence.learn_more_url)
+        .bind(&now_iso)
+        .bind(&now_iso)
+        .bind(evidence.provider_revision)
+        .bind(&evidence.oauth_connection_id)
+        .bind(evidence.started_at_micros)
+        .bind(id)
+        .bind(evidence.provider_revision)
+        .bind(&evidence.oauth_connection_id)
+        .bind(&evidence.oauth_connection_id)
+        .bind(evidence.oauth_connection_id.as_deref().unwrap_or(""))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn clear_account_hold(&self, id: &str, cleared_at_micros: i64) -> anyhow::Result<bool> {
+        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut tx = self.pool.begin_write().await?;
+        let was_held: bool = sqlx::query_scalar::<_, bool>(
+            "SELECT held FROM provider_account_holds WHERE provider_id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(false);
+        sqlx::query(
+            "INSERT INTO provider_account_holds (
+                 provider_id, held, reason, source_operation, account_label,
+                 action_url, learn_more_url, held_at, updated_at,
+                 evidence_revision, evidence_oauth_connection_id,
+                 evidence_at_micros, cleared_at_micros
+             )
+             SELECT id, FALSE, NULL, NULL, NULL, NULL, NULL, NULL, ?, revision, NULL, 0, ?
+             FROM providers WHERE id = ?
+             ON CONFLICT (provider_id) DO UPDATE SET
+                 held = FALSE,
+                 reason = NULL,
+                 source_operation = NULL,
+                 account_label = NULL,
+                 action_url = NULL,
+                 learn_more_url = NULL,
+                 held_at = NULL,
+                 updated_at = excluded.updated_at,
+                 cleared_at_micros = MAX(
+                     provider_account_holds.cleared_at_micros,
+                     provider_account_holds.evidence_at_micros,
+                     excluded.cleared_at_micros
+                 )",
+        )
+        .bind(&now_iso)
+        .bind(cleared_at_micros)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(was_held)
+    }
+
+    async fn account_hold(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<crate::db::models::ProviderAccountHoldState>> {
+        let row = sqlx::query_as::<
+            _,
+            (
+                bool,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                String,
+                i64,
+                Option<String>,
+                i64,
+                i64,
+            ),
+        >(
+            "SELECT held, reason, source_operation, account_label, action_url, learn_more_url,
+                    held_at, updated_at, evidence_revision, evidence_oauth_connection_id,
+                    evidence_at_micros, cleared_at_micros
+             FROM provider_account_holds
+             WHERE provider_id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(
+            |(
+                held,
+                reason,
+                source_operation,
+                account_label,
+                action_url,
+                learn_more_url,
+                held_at,
+                updated_at,
+                evidence_revision,
+                evidence_oauth_connection_id,
+                evidence_at_micros,
+                cleared_at_micros,
+            )| {
+                let parsed_reason = match reason.as_deref() {
+                    Some(raw) => Some(
+                        stravia_vendor_sdk::AccountHoldReason::parse(raw).ok_or_else(|| {
+                            anyhow::anyhow!("invalid provider account hold reason `{raw}`")
+                        })?,
+                    ),
+                    None => None,
+                };
+                Ok(crate::db::models::ProviderAccountHoldState {
+                    held,
+                    reason: parsed_reason,
+                    source_operation,
+                    account_label,
+                    action_url,
+                    learn_more_url,
+                    held_at,
+                    updated_at,
+                    evidence_revision,
+                    evidence_oauth_connection_id,
+                    evidence_at_micros,
+                    cleared_at_micros,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    async fn account_held_provider_ids(&self) -> anyhow::Result<std::collections::HashSet<String>> {
+        Ok(sqlx::query_scalar::<_, String>(
+            "SELECT provider_id FROM provider_account_holds WHERE held = TRUE",
         )
         .fetch_all(&self.pool)
         .await?

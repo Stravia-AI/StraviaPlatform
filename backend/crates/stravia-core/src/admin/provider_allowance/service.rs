@@ -19,11 +19,13 @@ use super::{
     Allowance, AllowanceAmount, AllowanceCondition, AllowanceKind, ExhaustionForecast,
     ExhaustionForecastStatus, ModelAllowance, ProviderAllowanceBilling,
     ProviderAllowanceBillingKind, ProviderAllowanceBillingPeriod, ProviderAllowanceBillingPrice,
-    ProviderAllowanceError, ProviderAllowanceErrorCategory, ProviderAllowanceSnapshot,
-    ProviderAllowanceStatus, ProviderAllowanceTarget,
+    ProviderAllowanceError, ProviderAllowanceErrorCategory, ProviderAllowanceLookup,
+    ProviderAllowanceSnapshot, ProviderAllowanceStatus, ProviderAllowanceTarget,
+    ProviderAllowanceVerification, ProviderAllowanceVerificationKind,
 };
 
-const SUCCESS_TTL: Duration = Duration::from_secs(180);
+// 后台周期采样时跳过近 5 分钟内刚成功采样过的 Provider，避免与手动刷新或刚完成的事件刷新重复打上游。
+const BACKGROUND_RESAMPLE_DEDUP_AGE: Duration = Duration::from_secs(5 * 60);
 const SNAPSHOT_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const CACHE_DOMAIN: &str = "provider_allowance";
 pub(crate) const SAMPLE_INTERVAL: Duration = Duration::from_secs(30 * 60);
@@ -33,8 +35,22 @@ const MAX_PARALLEL_REFRESHES: usize = 4;
 // 9999-12-31T00:00:00Z and later are upstream "never resets" placeholders.
 const NO_RESET_SENTINEL_MILLIS: i64 = 253_402_214_400_000;
 
+#[derive(Clone)]
+pub(in crate::admin) struct AllowanceProbeOutcome {
+    pub snapshot: ProviderAllowanceSnapshot,
+    pub fresh_links: Option<(Option<String>, Option<String>)>,
+}
+
 type SharedFetch =
-    Shared<BoxFuture<'static, Result<Option<ProviderAllowanceSnapshot>, Arc<anyhow::Error>>>>;
+    Shared<BoxFuture<'static, Result<Option<AllowanceProbeOutcome>, Arc<anyhow::Error>>>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AllowanceFetchPurpose {
+    Sample,
+    Refresh,
+    GuardSave,
+    AccountVerification,
+}
 
 struct InflightAllowanceFetch {
     fetch: SharedFetch,
@@ -72,6 +88,10 @@ impl ProviderAllowanceState {
             .clone()
     }
 
+    async fn evict(&self, identity: &str) {
+        self.inner.cache.remove(CACHE_DOMAIN, identity).await;
+    }
+
     async fn cached(&self, identity: &str) -> Option<Arc<CacheEntry>> {
         let entry: Arc<CacheEntry> = self.inner.cache.get(CACHE_DOMAIN, identity).await?;
         if entry
@@ -87,17 +107,27 @@ impl ProviderAllowanceState {
         u64::try_from(self.inner.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn is_fresh(&self, entry: &CacheEntry) -> bool {
+    fn is_recently_sampled(&self, entry: &CacheEntry) -> bool {
         entry.successful_at_millis.is_some_and(|successful_at| {
             self.elapsed_millis()
                 .checked_sub(successful_at)
-                .is_some_and(|elapsed| elapsed < SUCCESS_TTL.as_millis() as u64)
+                .is_some_and(|elapsed| elapsed < BACKGROUND_RESAMPLE_DEDUP_AGE.as_millis() as u64)
         })
     }
 
     async fn cache_snapshot(
         &self,
         identity: &str,
+        snapshot: ProviderAllowanceSnapshot,
+    ) -> ProviderAllowanceSnapshot {
+        self.cache_snapshot_with_previous_identity(identity, None, snapshot)
+            .await
+    }
+
+    async fn cache_snapshot_with_previous_identity(
+        &self,
+        identity: &str,
+        previous_identity: Option<&str>,
         mut snapshot: ProviderAllowanceSnapshot,
     ) -> ProviderAllowanceSnapshot {
         let now = self.elapsed_millis();
@@ -108,8 +138,16 @@ impl ProviderAllowanceState {
         } else if snapshot.status == ProviderAllowanceStatus::Stale {
             // Read the raw entry, not `cached`: a refresh may have held the
             // previous snapshot while its absolute retention deadline elapsed.
-            let previous: Option<Arc<CacheEntry>> =
+            // When an in-flight OAuth token refresh rotated `identity` on the
+            // same connection, fall back to `previous_identity` so last-good
+            // retention carries over without extending its deadline.
+            let mut previous: Option<Arc<CacheEntry>> =
                 self.inner.cache.get(CACHE_DOMAIN, identity).await;
+            if previous.is_none()
+                && let Some(prev_id) = previous_identity.filter(|prev| *prev != identity)
+            {
+                previous = self.inner.cache.get(CACHE_DOMAIN, prev_id).await;
+            }
             let expires_at = previous
                 .as_ref()
                 .and_then(|entry| entry.last_good_expires_at_millis);
@@ -228,10 +266,13 @@ impl CacheEntry {
                     .sum::<usize>()
             })
             + snapshot.fetched_at.as_ref().map_or(0, String::len)
-            + snapshot
-                .error
-                .as_ref()
-                .map_or(0, |error| error.message.len())
+            + snapshot.error.as_ref().map_or(0, |error| {
+                error.message.len()
+                    + error.verification.as_ref().map_or(0, |verification| {
+                        verification.url.as_ref().map_or(0, String::len)
+                            + verification.learn_more_url.as_ref().map_or(0, String::len)
+                    })
+            })
             + snapshot
                 .allowances
                 .iter()
@@ -369,7 +410,11 @@ impl AdminService {
             _ => anyhow::bail!("vendor returned a non-allowance result"),
         };
         // Apply the same response validation as an ordinary fresh snapshot.
-        map_allowance_response(&latest, response.clone())?;
+        let snapshot = map_allowance_response(&latest, None, response.clone())?;
+        anyhow::ensure!(
+            snapshot.status == ProviderAllowanceStatus::Fresh,
+            "provider allowance is unavailable for reset"
+        );
         let resets = response
             .resets
             .ok_or_else(|| anyhow::anyhow!("provider does not support allowance resets"))?;
@@ -547,13 +592,30 @@ impl AdminService {
                 suspended = false,
                 "provider allowance suspension changed"
             );
+            let op = self.gw.start_platform_op(
+                "provider_allowance",
+                Some(provider_id.to_owned()),
+                Some(provider.name.clone()),
+            );
+            let mut details = std::collections::BTreeMap::new();
+            details.insert("guarded_keys".into(), keys.join(","));
+            details.insert("suspended".into(), "false".into());
+            op.record_step("allowance_guard_updated", "suspension_cleared", details);
+            op.finish_ok().await;
         }
         let state = &self.gw.provider_allowance_state;
         let previous = state.cached(&identity).await;
         let mut snapshot = previous.as_ref().map(|entry| entry.snapshot.clone());
         let refreshing = provider.is_enabled && !provider.credential_invalid();
         if refreshing {
-            let fetch = register_allowance_fetch(self, &provider, identity, previous, true).await;
+            let fetch = register_allowance_fetch(
+                self,
+                &provider,
+                identity,
+                previous,
+                AllowanceFetchPurpose::GuardSave,
+            )
+            .await;
             spawn_registered_allowance_fetch(self, &provider.id, fetch);
         } else if provider.credential_invalid() {
             snapshot = Some(invalid_credential_snapshot(self, &provider, &identity).await);
@@ -565,11 +627,17 @@ impl AdminService {
         Ok(Some(super::ProviderAllowanceGuardUpdate { keys, target }))
     }
     pub async fn list_provider_allowances(&self) -> anyhow::Result<Vec<ProviderAllowanceSnapshot>> {
-        list_provider_allowances(self, false).await
+        list_provider_allowances(self).await
     }
 
-    /// Non-blocking list: returns each eligible provider's identity plus its
-    /// cached snapshot and starts a coalesced Wasm allowance read when stale.
+    /// 供后台定时采样器使用：对尚未缓存或上次成功采样超过 5 分钟的有效 Provider 并发拉取额度。
+    pub async fn sample_provider_allowances_due(&self) -> anyhow::Result<()> {
+        let _ = list_provider_allowances(self).await?;
+        Ok(())
+    }
+
+    /// 非阻塞纯读列表：返回每个支持额度的已启用 Provider 的缓存快照及当前是否有后台刷新在进行，
+    /// 绝不因列表读取主动发起上游请求。
     pub async fn list_provider_allowance_targets(
         &self,
     ) -> anyhow::Result<Vec<ProviderAllowanceTarget>> {
@@ -590,7 +658,6 @@ impl AdminService {
             }
             let state = &self.gw.provider_allowance_state;
             let previous = state.cached(&identity).await;
-            let fresh = previous.as_ref().is_some_and(|entry| state.is_fresh(entry));
             let mut snapshot = previous.as_ref().map(|entry| entry.snapshot.clone());
             if let Some(snapshot) = snapshot.as_mut() {
                 super::suspension::decorate(self, snapshot).await?;
@@ -606,47 +673,211 @@ impl AdminService {
                 .lock()
                 .await
                 .contains_key(&inflight_key);
-            if fresh || pending {
-                targets.push(allowance_target(self, &provider, snapshot, pending).await?);
-            } else {
-                let fetch =
-                    register_allowance_fetch(self, &provider, identity, previous, false).await;
-                spawn_registered_allowance_fetch(self, &provider.id, fetch);
-                targets.push(allowance_target(self, &provider, snapshot, true).await?);
+            if snapshot.is_none()
+                && !pending
+                && let Some(hold) = self.get_provider_account_hold(&provider.id).await?
+            {
+                snapshot = Some(account_held_snapshot(self, &provider, &identity, hold).await);
             }
+            targets.push(allowance_target(self, &provider, snapshot, pending).await?);
         }
         Ok(targets)
     }
 
-    /// Waits for a registered refresh, including a guard-save refresh, before
-    /// considering the TTL cache. A completed refresh is reused without a new read.
+    /// 纯读查询单个 Provider 额度：
+    /// - 若已有进行中的刷新（如启动检测、后台采样、护栏保存或手动刷新），复用并等待该次结果；
+    /// - 否则若缓存中有快照（7 天保留期内），直接返回并附带最新护栏/暂停状态；
+    /// - 若无缓存且无进行中刷新，返回 `Uncached`，绝不主动发起新的上游请求。
+    pub async fn lookup_provider_allowance(
+        &self,
+        provider_id: &str,
+    ) -> anyhow::Result<ProviderAllowanceLookup> {
+        let Some(provider) = self.gw.storage.providers().get(provider_id).await? else {
+            return Ok(ProviderAllowanceLookup::Unavailable);
+        };
+        if !eligible_allowance_provider(self, &provider) {
+            return Ok(ProviderAllowanceLookup::Unavailable);
+        }
+        let identity = provider_identity(self, &provider).await?;
+        if !provider.is_enabled {
+            let mut snapshot = self
+                .gw
+                .provider_allowance_state
+                .cached(&identity)
+                .await
+                .map(|entry| {
+                    let mut snapshot = entry.snapshot.clone();
+                    snapshot.status = ProviderAllowanceStatus::Stale;
+                    snapshot
+                })
+                .unwrap_or_else(|| {
+                    error_snapshot(
+                        &provider,
+                        ProviderAllowanceError {
+                            category: ProviderAllowanceErrorCategory::UpstreamUnavailable,
+                            message: "Provider disabled; allowance fetching is paused.".into(),
+                            verification: None,
+                        },
+                    )
+                });
+            super::suspension::decorate(self, &mut snapshot).await?;
+            return Ok(ProviderAllowanceLookup::Snapshot(Box::new(snapshot)));
+        }
+        if provider.credential_invalid() {
+            return Ok(ProviderAllowanceLookup::Snapshot(Box::new(
+                invalid_credential_snapshot(self, &provider, &identity).await,
+            )));
+        }
+        let state = &self.gw.provider_allowance_state;
+        let inflight_key = format!("{}:{identity}", provider.id);
+        let pending = state
+            .inner
+            .inflight
+            .lock()
+            .await
+            .get(&inflight_key)
+            .map(|entry| entry.fetch.clone());
+        if let Some(shared_fetch) = pending {
+            let result = shared_fetch.await.map_err(|error| {
+                anyhow::anyhow!("provider allowance revalidation failed: {error:#}")
+            })?;
+            if let Some(current) = self.gw.storage.providers().get(&provider.id).await?
+                && eligible_allowance_provider(self, &current)
+                && current.credential_invalid()
+            {
+                let identity = provider_identity(self, &current).await?;
+                return Ok(ProviderAllowanceLookup::Snapshot(Box::new(
+                    invalid_credential_snapshot(self, &current, &identity).await,
+                )));
+            }
+            return match result {
+                Some(mut outcome) => {
+                    super::suspension::decorate(self, &mut outcome.snapshot).await?;
+                    Ok(ProviderAllowanceLookup::Snapshot(Box::new(
+                        outcome.snapshot,
+                    )))
+                }
+                None => Ok(ProviderAllowanceLookup::Unavailable),
+            };
+        }
+        let Some(entry) = state.cached(&identity).await else {
+            if let Some(hold) = self.get_provider_account_hold(&provider.id).await? {
+                return Ok(ProviderAllowanceLookup::Snapshot(Box::new(
+                    account_held_snapshot(self, &provider, &identity, hold).await,
+                )));
+            }
+            return Ok(ProviderAllowanceLookup::Uncached);
+        };
+        let mut snapshot = entry.snapshot.clone();
+        super::suspension::decorate(self, &mut snapshot).await?;
+        Ok(ProviderAllowanceLookup::Snapshot(Box::new(snapshot)))
+    }
+
+    pub(crate) fn supports_provider_allowance(&self, provider: &Provider) -> bool {
+        eligible_allowance_provider(self, provider)
+    }
+
+    pub(crate) async fn clear_cached_provider_allowance(&self, provider_id: &str) {
+        let Ok(Some(provider)) = self.gw.storage.providers().get(provider_id).await else {
+            return;
+        };
+        let Ok(identity) = provider_identity(self, &provider).await else {
+            return;
+        };
+        self.gw.provider_allowance_state.evict(&identity).await;
+    }
+
+    /// 便捷封装：等待进行中的刷新或返回缓存快照；不支持额度或尚未缓存时返回 `Ok(None)`。
     pub async fn get_provider_allowance(
         &self,
         provider_id: &str,
     ) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
-        provider_allowance(self, provider_id, false).await
+        match self.lookup_provider_allowance(provider_id).await? {
+            ProviderAllowanceLookup::Snapshot(snapshot) => Ok(Some(*snapshot)),
+            ProviderAllowanceLookup::Unavailable | ProviderAllowanceLookup::Uncached => Ok(None),
+        }
     }
 
     pub async fn refresh_provider_allowance(
         &self,
         provider_id: &str,
     ) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
-        provider_allowance(self, provider_id, true).await
+        fetch_provider_allowance(self, provider_id, AllowanceFetchPurpose::Refresh).await
     }
-}
 
-async fn provider_allowance(
-    admin: &AdminService,
-    provider_id: &str,
-    force: bool,
-) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
-    let Some(provider) = admin.gw.storage.providers().get(provider_id).await? else {
-        return Ok(None);
-    };
-    if !eligible_allowance_provider(admin, &provider) {
-        return Ok(None);
+    pub(in crate::admin) async fn probe_provider_allowance(
+        &self,
+        provider_id: &str,
+    ) -> anyhow::Result<Option<AllowanceProbeOutcome>> {
+        fetch_provider_allowance_outcome(
+            self,
+            provider_id,
+            AllowanceFetchPurpose::AccountVerification,
+        )
+        .await
     }
-    fetch_provider_allowance(admin, provider, force).await
+
+    /// 在开启 `allowance_background_refresh` 时，为单个支持额度的已启用 Provider 异步触发一次后台采样。
+    pub(crate) async fn trigger_provider_allowance_refresh_background(&self, provider_id: &str) {
+        if !self.gw.config.allowance_background_refresh {
+            return;
+        }
+        let Ok(Some(provider)) = self.gw.storage.providers().get(provider_id).await else {
+            return;
+        };
+        if !provider.is_enabled
+            || provider.credential_invalid()
+            || !eligible_allowance_provider(self, &provider)
+            || self
+                .get_provider_account_hold(&provider.id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return;
+        }
+        let Ok(identity) = provider_identity(self, &provider).await else {
+            return;
+        };
+        let state = &self.gw.provider_allowance_state;
+        let inflight_key = format!("{}:{identity}", provider.id);
+        if state
+            .inner
+            .inflight
+            .lock()
+            .await
+            .contains_key(&inflight_key)
+        {
+            return;
+        }
+        let previous = state.cached(&identity).await;
+        let fetch = register_allowance_fetch(
+            self,
+            &provider,
+            identity,
+            previous,
+            AllowanceFetchPurpose::Sample,
+        )
+        .await;
+        spawn_registered_allowance_fetch(self, &provider.id, fetch);
+    }
+
+    /// 插件安装或升级后，为该 Vendor 下支持额度的已启用 Provider 异步触发后台采样。
+    pub(crate) async fn trigger_vendor_allowance_refreshes_background(&self, vendor_id: &str) {
+        if !self.gw.config.allowance_background_refresh {
+            return;
+        }
+        let Ok(providers) = eligible_allowance_providers(self).await else {
+            return;
+        };
+        for provider in providers {
+            if provider.vendor.as_deref().map(str::trim) == Some(vendor_id) {
+                self.trigger_provider_allowance_refresh_background(&provider.id)
+                    .await;
+            }
+        }
+    }
 }
 
 async fn eligible_allowance_providers(admin: &AdminService) -> anyhow::Result<Vec<Provider>> {
@@ -697,9 +928,11 @@ async fn allowance_target(
     let suspension = admin
         .get_provider_allowance_suspension(&provider.id)
         .await?;
+    let account_hold = admin.get_provider_account_hold(&provider.id).await?;
     Ok(ProviderAllowanceTarget {
         guard_supported: true,
         suspension,
+        account_hold,
         provider_id: provider.id.clone(),
         provider_name: provider.name.clone(),
         catalog_provider_id: provider_type_id(provider),
@@ -711,47 +944,66 @@ async fn allowance_target(
 
 async fn list_provider_allowances(
     admin: &AdminService,
-    force: bool,
 ) -> anyhow::Result<Vec<ProviderAllowanceSnapshot>> {
     let providers = eligible_allowance_providers(admin).await?;
-    let results = stream::iter(providers.into_iter().map(|provider| {
+    let mut results = stream::iter(providers.into_iter().map(|provider| {
         let admin = admin.clone();
         async move {
-            let provider_for_error = provider.clone();
-            match fetch_provider_allowance(&admin, provider, force).await {
+            match fetch_provider_allowance(&admin, &provider.id, AllowanceFetchPurpose::Sample)
+                .await
+            {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     tracing::error!(
-                        provider_id = %provider_for_error.id,
+                        provider_id = %provider.id,
                         error = %error,
                         "failed to revalidate provider allowance state"
                     );
                     let mut snapshot = error_snapshot(
-                        &provider_for_error,
+                        &provider,
                         safe_error(error_category(&error)),
                     );
                     if let Err(error) = super::suspension::decorate(&admin, &mut snapshot).await {
-                        tracing::warn!(provider_id = %provider_for_error.id, error = ?error, "provider allowance suspension decoration failed");
+                        tracing::warn!(provider_id = %provider.id, error = ?error, "provider allowance suspension decoration failed");
                     }
                     Some(snapshot)
                 }
             }
         }
     }))
-    .buffered(MAX_PARALLEL_REFRESHES)
+    .buffer_unordered(MAX_PARALLEL_REFRESHES)
     .collect::<Vec<_>>()
-    .await;
-    Ok(results.into_iter().flatten().collect())
+    .await
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    results.sort_by(|left, right| {
+        left.provider_name
+            .cmp(&right.provider_name)
+            .then_with(|| left.provider_id.cmp(&right.provider_id))
+    });
+    Ok(results)
 }
 
 async fn fetch_provider_allowance(
     admin: &AdminService,
-    provider: Provider,
-    force: bool,
+    provider_id: &str,
+    purpose: AllowanceFetchPurpose,
 ) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
-    // Background tasks may hold a provider captured before its credential was
-    // rejected. Always consult persisted health before cache or inflight reuse.
-    let Some(provider) = admin.gw.storage.providers().get(&provider.id).await? else {
+    Ok(
+        fetch_provider_allowance_outcome(admin, provider_id, purpose)
+            .await?
+            .map(|outcome| outcome.snapshot),
+    )
+}
+
+async fn fetch_provider_allowance_outcome(
+    admin: &AdminService,
+    provider_id: &str,
+    purpose: AllowanceFetchPurpose,
+) -> anyhow::Result<Option<AllowanceProbeOutcome>> {
+    // Always consult persisted health before cache or in-flight reuse.
+    let Some(provider) = admin.gw.storage.providers().get(provider_id).await? else {
         return Ok(None);
     };
     if !eligible_allowance_provider(admin, &provider) {
@@ -775,39 +1027,91 @@ async fn fetch_provider_allowance(
                     ProviderAllowanceError {
                         category: ProviderAllowanceErrorCategory::UpstreamUnavailable,
                         message: "Provider disabled; allowance fetching is paused.".into(),
+                        verification: None,
                     },
                 )
             });
         super::suspension::decorate(admin, &mut snapshot).await?;
-        return Ok(Some(snapshot));
+        if purpose != AllowanceFetchPurpose::Sample {
+            // A disabled Provider did not perform an upstream read. Keep cached
+            // allowance data but do not offer cached verification links as fresh.
+            if let Some(verification) = snapshot
+                .error
+                .as_mut()
+                .and_then(|error| error.verification.as_mut())
+            {
+                verification.url = None;
+                verification.learn_more_url = None;
+            }
+            if let Some(hold) = &mut snapshot.account_hold {
+                hold.action_url = None;
+                hold.learn_more_url = None;
+            }
+        }
+        return Ok(Some(AllowanceProbeOutcome {
+            snapshot,
+            fresh_links: None,
+        }));
     }
     if provider.credential_invalid() {
-        return Ok(Some(
-            invalid_credential_snapshot(admin, &provider, &identity).await,
-        ));
+        return Ok(Some(AllowanceProbeOutcome {
+            snapshot: invalid_credential_snapshot(admin, &provider, &identity).await,
+            fresh_links: None,
+        }));
+    }
+    let persisted_hold = admin.get_provider_account_hold(&provider.id).await?;
+    if purpose == AllowanceFetchPurpose::Sample
+        && let Some(hold) = persisted_hold
+    {
+        return Ok(Some(AllowanceProbeOutcome {
+            snapshot: account_held_snapshot(admin, &provider, &identity, hold).await,
+            fresh_links: None,
+        }));
     }
     let state = &admin.gw.provider_allowance_state;
-    let inflight_key = format!("{}:{identity}", provider.id);
-    let pending = state
-        .inner
-        .inflight
-        .lock()
-        .await
-        .get(&inflight_key)
-        .map(|entry| entry.fetch.clone());
+    let pending = if purpose == AllowanceFetchPurpose::Sample {
+        let inflight_key = format!("{}:{identity}", provider.id);
+        state
+            .inner
+            .inflight
+            .lock()
+            .await
+            .get(&inflight_key)
+            .map(|entry| entry.fetch.clone())
+    } else {
+        None
+    };
     let shared_fetch = if let Some(fetch) = pending {
         fetch
     } else {
         let previous = state.cached(&identity).await;
-        if !force
+        if purpose == AllowanceFetchPurpose::Sample
             && let Some(entry) = previous.as_ref()
-            && state.is_fresh(entry)
+            && state.is_recently_sampled(entry)
         {
             let mut snapshot = entry.snapshot.clone();
             super::suspension::decorate(admin, &mut snapshot).await?;
-            return Ok(Some(snapshot));
+            return Ok(Some(AllowanceProbeOutcome {
+                snapshot,
+                fresh_links: None,
+            }));
         }
-        register_allowance_fetch(admin, &provider, identity, previous, false).await
+        // The allowance page uses explicit refresh to request a replacement
+        // verification link as well as for ordinary quota reads. Upgrade even
+        // when no snapshot is cached yet if the provider already has an active
+        // account hold in storage.
+        let purpose = if purpose == AllowanceFetchPurpose::Refresh
+            && (persisted_hold.is_some()
+                || previous
+                    .as_ref()
+                    .and_then(|entry| entry.snapshot.error.as_ref())
+                    .is_some_and(|error| error.verification.is_some()))
+        {
+            AllowanceFetchPurpose::AccountVerification
+        } else {
+            purpose
+        };
+        register_allowance_fetch(admin, &provider, identity, previous, purpose).await
     };
 
     let result = shared_fetch
@@ -818,14 +1122,15 @@ async fn fetch_provider_allowance(
         && current.credential_invalid()
     {
         let identity = provider_identity(admin, &current).await?;
-        return Ok(Some(
-            invalid_credential_snapshot(admin, &current, &identity).await,
-        ));
+        return Ok(Some(AllowanceProbeOutcome {
+            snapshot: invalid_credential_snapshot(admin, &current, &identity).await,
+            fresh_links: None,
+        }));
     }
     match result {
-        Ok(Some(mut snapshot)) => {
-            super::suspension::decorate(admin, &mut snapshot).await?;
-            Ok(Some(snapshot))
+        Ok(Some(mut outcome)) => {
+            super::suspension::decorate(admin, &mut outcome.snapshot).await?;
+            Ok(Some(outcome))
         }
         other => other,
     }
@@ -836,7 +1141,7 @@ async fn register_allowance_fetch(
     provider: &Provider,
     identity: String,
     previous: Option<Arc<CacheEntry>>,
-    needs_guard_evidence: bool,
+    purpose: AllowanceFetchPurpose,
 ) -> SharedFetch {
     let inflight_key = format!("{}:{identity}", provider.id);
     {
@@ -847,14 +1152,16 @@ async fn register_allowance_fetch(
             .inflight
             .lock()
             .await;
-        if let Some(entry) = inflight.get(&inflight_key)
-            && (!needs_guard_evidence || entry.accepts_guard_changes)
-        {
+        if let Some(entry) = inflight.get(&inflight_key).filter(|entry| match purpose {
+            AllowanceFetchPurpose::GuardSave => entry.accepts_guard_changes,
+            // An in-flight read may already have obtained its verification link.
+            AllowanceFetchPurpose::AccountVerification => false,
+            AllowanceFetchPurpose::Sample | AllowanceFetchPurpose::Refresh => true,
+        }) {
             entry.fetch.clone()
         } else {
-            // The older read already observed guard keys. Queue a new forced
-            // read behind its publication so its cache tail cannot overwrite
-            // the evidence produced for this save; the caller never waits here.
+            // Serialize a new read behind older publication so the old cache
+            // tail cannot overwrite the evidence from this request.
             let publication_barrier = inflight.get(&inflight_key).map(|entry| entry.fetch.clone());
             let fetch_identity = Arc::new(());
             let identity_for_cleanup = fetch_identity.clone();
@@ -864,12 +1171,14 @@ async fn register_allowance_fetch(
             let provider_id = provider.id.clone();
             let inflight_key_for_future = inflight_key.clone();
             let fetch = async move {
+                let mut previous = previous;
                 if let Some(barrier) = publication_barrier {
                     let _ = barrier.await;
+                    previous = state.cached(&identity_for_future).await;
                 }
                 let operation_lock = state.operation_lock(&provider_id).await;
                 let _operation_guard = operation_lock.lock().await;
-                let result: anyhow::Result<Option<ProviderAllowanceSnapshot>> = async {
+                let result: anyhow::Result<Option<AllowanceProbeOutcome>> = async {
                     let Some(current) = admin.gw.storage.providers().get(&provider_id).await?
                     else {
                         return Ok(None);
@@ -877,25 +1186,53 @@ async fn register_allowance_fetch(
                     if eligible_allowance_provider(&admin, &current) && current.credential_invalid()
                     {
                         let identity = provider_identity(&admin, &current).await?;
-                        return Ok(Some(
-                            invalid_credential_snapshot(&admin, &current, &identity).await,
-                        ));
+                        return Ok(Some(AllowanceProbeOutcome {
+                            snapshot: invalid_credential_snapshot(&admin, &current, &identity)
+                                .await,
+                            fresh_links: None,
+                        }));
                     }
+                    let current_oauth = if current.auth_mode.trim() == "oauth" {
+                        admin
+                            .gw
+                            .storage
+                            .oauth_credentials()
+                            .get(&provider_id)
+                            .await?
+                    } else {
+                        None
+                    };
+                    let configuration_digest = provider_configuration_digest(&admin, &current)?;
+                    let current_identity = provider_identity_with_oauth(
+                        configuration_digest.clone(),
+                        current_oauth.as_ref(),
+                    );
                     if !current.is_enabled
                         || !eligible_allowance_provider(&admin, &current)
-                        || provider_identity(&admin, &current).await? != identity_for_future
+                        || current_identity != identity_for_future
                     {
                         return Ok(None);
                     }
 
                     // Refresh may change OAuth secrets, but never the provider
                     // configuration or the admitted plugin descriptor.
-                    let configuration_fingerprint =
-                        provider_configuration_digest(&admin, &current)?.finalize();
-                    let context = VendorCallContext::new(
+                    let configuration_fingerprint = configuration_digest.finalize();
+                    let initial_provider_revision = current.revision;
+                    let initial_oauth_connection_id = current_oauth
+                        .as_ref()
+                        .map(|credential| credential.connection_id.clone());
+                    let op = admin.gw.start_platform_op(
+                        "provider_allowance",
+                        Some(provider_id.clone()),
+                        Some(current.name.clone()),
+                    );
+                    op.set_vendor_context(current.vendor.clone(), None, None);
+                    let mut context = VendorCallContext::new(
                         stravia_runtime_contract::CancellationToken::new(),
                         stravia_runtime_contract::Deadline::fixed(Instant::now() + REQUEST_TIMEOUT),
                     );
+                    context.operation_sink = Some(std::sync::Arc::new(op.clone()));
+                    let fetch_started_at = chrono::Utc::now().timestamp_micros();
                     let prepared = admin
                         .gw
                         .prepare_vendor_execution(
@@ -914,9 +1251,13 @@ async fn register_allowance_fetch(
                             };
                             if latest.credential_invalid() {
                                 let identity = provider_identity(&admin, &latest).await?;
-                                return Ok(Some(
-                                    invalid_credential_snapshot(&admin, &latest, &identity).await,
-                                ));
+                                return Ok(Some(AllowanceProbeOutcome {
+                                    snapshot: invalid_credential_snapshot(
+                                        &admin, &latest, &identity,
+                                    )
+                                    .await,
+                                    fresh_links: None,
+                                }));
                             }
                             admin
                                 .gw
@@ -933,71 +1274,151 @@ async fn register_allowance_fetch(
                     };
 
                     let completed_at = chrono::Utc::now().timestamp_micros();
-                    let (mut snapshot, publication, evidence_version, oauth_connection_id) =
-                        match execution {
-                            Ok(execution) => {
-                                let version = execution.credential_version.ok_or_else(|| {
-                                    anyhow::anyhow!(
-                                        "persisted allowance execution has no credential version"
-                                    )
-                                })?;
-                                let response = match execution.output {
-                                    stravia_vendor_sdk::OperationOutput::Allowance(response) => {
-                                        response
-                                    }
-                                    _ => anyhow::bail!("vendor returned a non-allowance result"),
-                                };
-                                let mapped = map_allowance_response(&current, response)
-                                    .unwrap_or_else(|error| {
-                                        tracing::warn!(
-                                            provider_id = %provider_id,
-                                            error = %error,
-                                            "vendor allowance result was invalid"
-                                        );
+                    let (
+                        mut snapshot,
+                        publication,
+                        evidence_version,
+                        oauth_connection_id,
+                        fresh_links,
+                        op_already_finished,
+                    ) = match execution {
+                        Ok(execution) => {
+                            let version = execution.credential_version.ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "persisted allowance execution has no credential version"
+                                )
+                            })?;
+                            let response = match execution.output {
+                                stravia_vendor_sdk::OperationOutput::Allowance(response) => {
+                                    response
+                                }
+                                _ => anyhow::bail!("vendor returned a non-allowance result"),
+                            };
+                            let (mapped, parse_error) = match map_allowance_response(
+                                &current,
+                                previous.as_ref().map(|entry| &entry.snapshot),
+                                response,
+                            ) {
+                                Ok(snapshot) => (snapshot, None),
+                                Err(error) => {
+                                    tracing::warn!(
+                                        provider_id = %provider_id,
+                                        error = %error,
+                                        "vendor allowance result was invalid"
+                                    );
+                                    let message = error.to_string();
+                                    (
                                         stale_or_error_snapshot(
                                             &current,
                                             previous.as_ref().map(|entry| &entry.snapshot),
                                             safe_error(
                                                 ProviderAllowanceErrorCategory::InvalidResponse,
                                             ),
-                                        )
-                                    });
-                                (
-                                    mapped,
-                                    Some(execution.publication),
-                                    Some(version),
-                                    execution.oauth_connection_id,
-                                )
-                            }
-                            Err(error) => {
-                                if matches!(
-                                    error.downcast_ref::<stravia_vendor_runtime::RuntimeError>(),
-                                    Some(stravia_vendor_runtime::RuntimeError::Cancelled)
-                                ) || error.to_string().contains("vendor operation was cancelled")
-                                {
-                                    return Err(error);
+                                        ),
+                                        Some(message),
+                                    )
                                 }
-                                (
-                                    stale_or_error_snapshot(
-                                        &current,
-                                        previous.as_ref().map(|entry| &entry.snapshot),
-                                        safe_error(error_category(&error)),
-                                    ),
-                                    None,
-                                    None,
-                                    None,
-                                )
+                            };
+                            let op_already_finished = if let Some(message) = parse_error {
+                                op.finish_error("InvalidResponse".to_owned(), message, None, true)
+                                    .await;
+                                true
+                            } else {
+                                false
+                            };
+                            let fresh_links = mapped
+                                .error
+                                .as_ref()
+                                .filter(|error| {
+                                    error.category
+                                        == ProviderAllowanceErrorCategory::VerificationRequired
+                                })
+                                .and_then(|error| error.verification.as_ref())
+                                .map(|verification| {
+                                    (
+                                        verification.url.clone(),
+                                        verification.learn_more_url.clone(),
+                                    )
+                                });
+                            (
+                                mapped,
+                                Some(execution.publication),
+                                Some(version),
+                                execution.oauth_connection_id,
+                                fresh_links,
+                                op_already_finished,
+                            )
+                        }
+                        Err(error) => {
+                            if matches!(
+                                error.downcast_ref::<stravia_vendor_runtime::RuntimeError>(),
+                                Some(stravia_vendor_runtime::RuntimeError::Cancelled)
+                            ) || error.to_string().contains("vendor operation was cancelled")
+                            {
+                                op.finish_ok().await;
+                                return Err(error);
                             }
-                        };
+                            let category = error_category(&error);
+                            let account_hold_signal = error
+                                .downcast_ref::<stravia_vendor_runtime::RuntimeError>()
+                                .and_then(
+                                    stravia_vendor_runtime::RuntimeError::account_hold_signal,
+                                );
+                            let upstream_status = error
+                                .downcast_ref::<stravia_vendor_runtime::RuntimeError>()
+                                .and_then(|runtime_error| runtime_error.upstream_status());
+                            op.finish_error(
+                                format!("{category:?}"),
+                                error.to_string(),
+                                upstream_status,
+                                true,
+                            )
+                            .await;
+                            tracing::warn!(
+                                provider_id = %provider_id,
+                                category = ?category,
+                                upstream_status = ?upstream_status,
+                                error = %error,
+                                "provider allowance fetch failed"
+                            );
+                            let fresh_links = account_hold_signal.as_ref().map(|signal| {
+                                (
+                                    signal.action_url.as_deref().and_then(
+                                        crate::admin::provider_account_hold::validate_account_hold_url,
+                                    ),
+                                    signal.learn_more_url.as_deref().and_then(
+                                        crate::admin::provider_account_hold::validate_account_hold_url,
+                                    ),
+                                )
+                            });
+                            let allowance_error = account_hold_signal
+                                .as_ref()
+                                .map(account_hold_allowance_error)
+                                .unwrap_or_else(|| safe_error(category));
+                            (
+                                stale_or_error_snapshot(
+                                    &current,
+                                    previous.as_ref().map(|entry| &entry.snapshot),
+                                    allowance_error,
+                                ),
+                                None,
+                                None,
+                                None,
+                                fresh_links,
+                                true,
+                            )
+                        }
+                    };
 
                     let Some(latest) = admin.gw.storage.providers().get(&provider_id).await? else {
                         return Ok(None);
                     };
                     if eligible_allowance_provider(&admin, &latest) && latest.credential_invalid() {
                         let identity = provider_identity(&admin, &latest).await?;
-                        return Ok(Some(
-                            invalid_credential_snapshot(&admin, &latest, &identity).await,
-                        ));
+                        return Ok(Some(AllowanceProbeOutcome {
+                            snapshot: invalid_credential_snapshot(&admin, &latest, &identity).await,
+                            fresh_links: None,
+                        }));
                     }
                     if !latest.is_enabled || !eligible_allowance_provider(&admin, &latest) {
                         return Ok(None);
@@ -1016,10 +1437,18 @@ async fn register_allowance_fetch(
                         };
                         identity
                     } else {
-                        let identity = provider_identity(&admin, &latest).await?;
-                        if identity != identity_for_future {
+                        let Some(identity) = failed_execution_identity(
+                            &admin,
+                            &latest,
+                            configuration_fingerprint.as_slice(),
+                            initial_provider_revision,
+                            initial_oauth_connection_id.as_deref(),
+                            &identity_for_future,
+                        )
+                        .await?
+                        else {
                             return Ok(None);
-                        }
+                        };
                         identity
                     };
 
@@ -1049,12 +1478,28 @@ async fn register_allowance_fetch(
                         )
                         .await?
                     } else {
-                        Some(provider_identity(&admin, &latest).await?)
+                        failed_execution_identity(
+                            &admin,
+                            &latest,
+                            configuration_fingerprint.as_slice(),
+                            initial_provider_revision,
+                            initial_oauth_connection_id.as_deref(),
+                            &identity_for_future,
+                        )
+                        .await?
                     };
                     if fenced_identity.as_deref() != Some(publication_identity.as_str()) {
                         return Ok(None);
                     }
                     if snapshot.status == ProviderAllowanceStatus::Fresh {
+                        if let Err(error) = admin.gw.clear_provider_account_hold(&provider_id).await
+                        {
+                            tracing::warn!(
+                                provider_id = %provider_id,
+                                error = ?error,
+                                "failed to clear provider account hold after fresh allowance fetch"
+                            );
+                        }
                         if let Some(version) = evidence_version {
                             // Close admission before submit reads persisted keys.
                             // A later save must receive its own evidence, while
@@ -1066,8 +1511,14 @@ async fn register_allowance_fetch(
                                 entry.accepts_guard_changes = false;
                             }
                             drop(inflight);
-                            super::suspension::submit(&admin, &snapshot, version, completed_at)
-                                .await;
+                            super::suspension::submit(
+                                &admin,
+                                &snapshot,
+                                version,
+                                completed_at,
+                                (!op_already_finished).then_some(&op),
+                            )
+                            .await;
                             state.notify_changed();
                         }
                         if let Err(error) = admin
@@ -1095,10 +1546,55 @@ async fn register_allowance_fetch(
                                 "provider allowance forecast load failed"
                             );
                         }
+                    } else if let Some(verification) = snapshot
+                        .error
+                        .as_ref()
+                        .filter(|error| {
+                            error.category == ProviderAllowanceErrorCategory::VerificationRequired
+                        })
+                        .and_then(|error| error.verification.as_ref())
+                        && let Some(version) = evidence_version
+                    {
+                        let reason = match verification.kind {
+                            ProviderAllowanceVerificationKind::Verify => {
+                                stravia_vendor_sdk::AccountHoldReason::VerificationRequired
+                            }
+                            ProviderAllowanceVerificationKind::Appeal => {
+                                stravia_vendor_sdk::AccountHoldReason::AppealRequired
+                            }
+                        };
+                        admin
+                            .gw
+                            .record_provider_account_hold(
+                                &provider_id,
+                                crate::db::models::ProviderAccountHoldEvidence {
+                                    provider_revision: version.provider_revision,
+                                    oauth_connection_id: oauth_connection_id.clone(),
+                                    started_at_micros: fetch_started_at,
+                                    reason,
+                                    source_operation: "allowance".into(),
+                                    account_label: snapshot.account_label.clone(),
+                                    action_url: verification.url.clone(),
+                                    learn_more_url: verification.learn_more_url.clone(),
+                                },
+                            )
+                            .await;
+                    }
+                    if !op_already_finished {
+                        op.finish_ok().await;
                     }
 
-                    snapshot = state.cache_snapshot(&publication_identity, snapshot).await;
-                    Ok(Some(snapshot))
+                    snapshot = state
+                        .cache_snapshot_with_previous_identity(
+                            &publication_identity,
+                            Some(&identity_for_future),
+                            snapshot,
+                        )
+                        .await;
+                    Ok(Some(AllowanceProbeOutcome {
+                        snapshot,
+                        fresh_links,
+                    }))
                 }
                 .await;
                 let mut inflight = state.inner.inflight.lock().await;
@@ -1153,11 +1649,83 @@ async fn invalid_credential_snapshot(
             message:
                 "Credential invalid; allowance fetching is paused until the credential is updated."
                     .into(),
+            verification: None,
         },
     );
     snapshot = state.cache_snapshot(identity, snapshot).await;
     if let Err(error) = super::suspension::decorate(admin, &mut snapshot).await {
         tracing::warn!(provider_id = %provider.id, error = ?error, "provider allowance suspension decoration failed");
+    }
+    snapshot
+}
+
+fn account_hold_allowance_error(
+    signal: &stravia_vendor_sdk::AccountHoldSignal,
+) -> ProviderAllowanceError {
+    match signal.reason {
+        stravia_vendor_sdk::AccountHoldReason::VerificationRequired => ProviderAllowanceError {
+            category: ProviderAllowanceErrorCategory::VerificationRequired,
+            message: verification_error_message(ProviderAllowanceVerificationKind::Verify).into(),
+            verification: Some(ProviderAllowanceVerification {
+                kind: ProviderAllowanceVerificationKind::Verify,
+                url: signal
+                    .action_url
+                    .as_deref()
+                    .and_then(|url| validate_verification_url(url).ok()),
+                learn_more_url: signal
+                    .learn_more_url
+                    .as_deref()
+                    .and_then(|url| validate_verification_url(url).ok()),
+            }),
+        },
+        stravia_vendor_sdk::AccountHoldReason::AppealRequired => ProviderAllowanceError {
+            category: ProviderAllowanceErrorCategory::VerificationRequired,
+            message: verification_error_message(ProviderAllowanceVerificationKind::Appeal).into(),
+            verification: Some(ProviderAllowanceVerification {
+                kind: ProviderAllowanceVerificationKind::Appeal,
+                url: signal
+                    .action_url
+                    .as_deref()
+                    .and_then(|url| validate_verification_url(url).ok()),
+                learn_more_url: signal
+                    .learn_more_url
+                    .as_deref()
+                    .and_then(|url| validate_verification_url(url).ok()),
+            }),
+        },
+        stravia_vendor_sdk::AccountHoldReason::AccountSuspended => ProviderAllowanceError {
+            category: ProviderAllowanceErrorCategory::UpstreamUnavailable,
+            message:
+                "Account is suspended; routing and allowance polling are paused until resolved or manually reset."
+                    .into(),
+            verification: None,
+        },
+    }
+}
+
+async fn account_held_snapshot(
+    admin: &AdminService,
+    provider: &Provider,
+    identity: &str,
+    hold: crate::db::models::ProviderAccountHold,
+) -> ProviderAllowanceSnapshot {
+    let state = &admin.gw.provider_allowance_state;
+    let previous = state.cached(identity).await;
+    let signal = stravia_vendor_sdk::AccountHoldSignal::with_urls(
+        hold.reason,
+        hold.action_url.clone(),
+        hold.learn_more_url.clone(),
+    );
+    let mut snapshot = stale_or_error_snapshot(
+        provider,
+        previous.as_ref().map(|entry| &entry.snapshot),
+        account_hold_allowance_error(&signal),
+    );
+    if snapshot.account_label.is_none() {
+        snapshot.account_label = hold.account_label.clone();
+    }
+    if let Err(error) = super::suspension::decorate(admin, &mut snapshot).await {
+        tracing::warn!(provider_id = %provider.id, error = ?error, "provider allowance hold decoration failed");
     }
     snapshot
 }
@@ -1194,6 +1762,9 @@ fn provider_configuration_digest(
     Ok(digest)
 }
 
+/// OAuth 额度缓存键绑定到稳定连接身份（`connection_id` 等，重新授权会生成新 `connection_id`），
+/// 不包含会周期性轮换的 `access_token`、`refresh_token`、`expires_at` 及含原始令牌的 `meta`，
+/// 避免后台或推理路径自动续期令现有额度缓存失效并把页面打回「尚未检测」。
 fn provider_identity_with_oauth(
     mut digest: Sha256,
     credential: Option<&OAuthCredential>,
@@ -1201,12 +1772,10 @@ fn provider_identity_with_oauth(
     if let Some(credential) = credential {
         for value in [
             credential.connection_id.as_str(),
-            credential.access_token.as_str(),
-            credential.refresh_token.as_deref().unwrap_or_default(),
-            credential.expires_at.as_deref().unwrap_or_default(),
+            credential.driver_key.as_str(),
+            credential.scheme.as_str(),
             credential.resource_url.as_deref().unwrap_or_default(),
             credential.subject_id.as_deref().unwrap_or_default(),
-            credential.meta.as_str(),
         ] {
             digest.update(value.as_bytes());
             digest.update([0]);
@@ -1272,10 +1841,114 @@ async fn successful_execution_identity(
     )))
 }
 
+/// 在额度请求失败时校验 Provider 配置、版本与 OAuth 连接身份是否仍一致：
+/// 允许同一连接在本次刷新期间完成 OAuth 令牌续期，避免因 access token 变化
+/// 误把失败结果丢弃为 `Ok(None)`（404）；但若连接被重新授权或配置已变更则仍丢弃。
+async fn failed_execution_identity(
+    admin: &AdminService,
+    provider: &Provider,
+    configuration_fingerprint: &[u8],
+    expected_revision: i64,
+    expected_oauth_connection_id: Option<&str>,
+    expected_identity: &str,
+) -> anyhow::Result<Option<String>> {
+    let digest = provider_configuration_digest(admin, provider)?;
+    if digest.clone().finalize().as_slice() != configuration_fingerprint
+        || provider.revision != expected_revision
+    {
+        return Ok(None);
+    }
+    if provider.auth_mode.trim() == "oauth" {
+        let credential = admin
+            .gw
+            .storage
+            .oauth_credentials()
+            .get(&provider.id)
+            .await?;
+        if credential
+            .as_ref()
+            .map(|credential| credential.connection_id.as_str())
+            != expected_oauth_connection_id
+        {
+            return Ok(None);
+        }
+        return Ok(Some(provider_identity_with_oauth(
+            digest,
+            credential.as_ref(),
+        )));
+    }
+    let identity = provider_identity_with_oauth(digest, None);
+    if identity != expected_identity {
+        return Ok(None);
+    }
+    Ok(Some(identity))
+}
+
+fn validate_verification_url(raw: &str) -> anyhow::Result<String> {
+    crate::admin::provider_account_hold::validate_account_hold_url(raw).ok_or_else(|| {
+        anyhow::anyhow!(
+            "vendor verification URL must be an absolute HTTP(S) URL without credentials"
+        )
+    })
+}
+
+fn verification_error_message(kind: ProviderAllowanceVerificationKind) -> &'static str {
+    match kind {
+        ProviderAllowanceVerificationKind::Verify => {
+            "Account verification is required before allowances can be fetched."
+        }
+        ProviderAllowanceVerificationKind::Appeal => {
+            "Account review or appeal is required before allowances can be fetched."
+        }
+    }
+}
+
 fn map_allowance_response(
     provider: &Provider,
+    previous: Option<&ProviderAllowanceSnapshot>,
     response: stravia_vendor_sdk::AllowanceResponse,
 ) -> anyhow::Result<ProviderAllowanceSnapshot> {
+    if let Some(verification) = response.verification {
+        anyhow::ensure!(
+            response.allowances.is_empty() && response.models.is_empty(),
+            "verification allowance response cannot include allowance items"
+        );
+        let kind = match verification.kind {
+            stravia_vendor_sdk::AllowanceVerificationKind::Verify => {
+                ProviderAllowanceVerificationKind::Verify
+            }
+            stravia_vendor_sdk::AllowanceVerificationKind::Appeal => {
+                ProviderAllowanceVerificationKind::Appeal
+            }
+        };
+        let url = verification
+            .url
+            .as_deref()
+            .map(validate_verification_url)
+            .transpose()?;
+        let learn_more_url = verification
+            .learn_more_url
+            .as_deref()
+            .map(validate_verification_url)
+            .transpose()?;
+        let error = ProviderAllowanceError {
+            category: ProviderAllowanceErrorCategory::VerificationRequired,
+            message: verification_error_message(kind).into(),
+            verification: Some(ProviderAllowanceVerification {
+                kind,
+                url,
+                learn_more_url,
+            }),
+        };
+        let mut snapshot = stale_or_error_snapshot(provider, previous, error);
+        if snapshot.account_label.is_none() {
+            snapshot.account_label = trimmed_label(response.account_label);
+        }
+        if snapshot.plan_label.is_none() {
+            snapshot.plan_label = trimmed_label(response.plan_label);
+        }
+        return Ok(snapshot);
+    }
     let allowances = response
         .allowances
         .into_iter()
@@ -1339,6 +2012,7 @@ fn map_allowance_response(
         guard_supported: true,
         missing_guarded_keys: Vec::new(),
         suspension: None,
+        account_hold: None,
         provider_id: provider.id.clone(),
         provider_name: provider.name.clone(),
         catalog_provider_id: provider_type_id(provider),
@@ -1760,6 +2434,9 @@ fn safe_error(category: ProviderAllowanceErrorCategory) -> ProviderAllowanceErro
         ProviderAllowanceErrorCategory::Authentication => {
             "Authentication failed. Reconnect this provider or update its credential."
         }
+        ProviderAllowanceErrorCategory::VerificationRequired => {
+            "Account verification is required before allowances can be fetched."
+        }
         ProviderAllowanceErrorCategory::RateLimited => {
             "The allowance service is rate limited. Try again later."
         }
@@ -1776,6 +2453,7 @@ fn safe_error(category: ProviderAllowanceErrorCategory) -> ProviderAllowanceErro
     ProviderAllowanceError {
         category,
         message: message.into(),
+        verification: None,
     }
 }
 
@@ -1784,6 +2462,7 @@ fn error_snapshot(provider: &Provider, error: ProviderAllowanceError) -> Provide
         guard_supported: true,
         missing_guarded_keys: Vec::new(),
         suspension: None,
+        account_hold: None,
         provider_id: provider.id.clone(),
         provider_name: provider.name.clone(),
         catalog_provider_id: provider_type_id(provider),
@@ -1812,6 +2491,7 @@ fn stale_or_error_snapshot(
         guard_supported: true,
         missing_guarded_keys: Vec::new(),
         suspension: None,
+        account_hold: None,
         provider_id: provider.id.clone(),
         provider_name: provider.name.clone(),
         catalog_provider_id: provider_type_id(provider),
@@ -1887,6 +2567,7 @@ mod tests {
             guard_supported: true,
             missing_guarded_keys: Vec::new(),
             suspension: None,
+            account_hold: None,
         }
     }
 
@@ -1904,7 +2585,7 @@ mod tests {
             .await
             .expect("shared snapshot");
         assert_eq!(cached.snapshot, snapshot);
-        assert!(clone.is_fresh(&cached));
+        assert!(clone.is_recently_sampled(&cached));
         assert!(clone.cached("new-credential-identity-hash").await.is_none());
         assert!(clone.cached("new-channel-identity-hash").await.is_none());
     }
@@ -1966,11 +2647,114 @@ mod tests {
         state.cache_snapshot("identity-hash", fresh.clone()).await;
         let recovered = state.cached("identity-hash").await.expect("new success");
         assert_eq!(recovered.snapshot, fresh);
-        assert!(state.is_fresh(&recovered));
+        assert!(state.is_recently_sampled(&recovered));
     }
 
     #[tokio::test]
-    async fn failed_refresh_keeps_last_good_values_but_is_not_fresh() {
+    async fn cache_snapshot_carries_stale_retention_across_rotated_identity_without_extending_deadline()
+     {
+        let mut state = ProviderAllowanceState::new(RuntimeCache::tinyufo(1024 * 1024));
+        let fresh = cached_snapshot(ProviderAllowanceStatus::Fresh);
+        state
+            .cache_snapshot("old-token-identity", fresh.clone())
+            .await;
+        Arc::get_mut(&mut state.inner)
+            .expect("sole state owner")
+            .started_at = Instant::now() - SNAPSHOT_RETENTION / 2;
+        let mut stale = fresh.clone();
+        stale.status = ProviderAllowanceStatus::Stale;
+        stale.error = Some(safe_error(
+            ProviderAllowanceErrorCategory::UpstreamUnavailable,
+        ));
+
+        let carried = state
+            .cache_snapshot_with_previous_identity(
+                "new-token-identity",
+                Some("old-token-identity"),
+                stale.clone(),
+            )
+            .await;
+        assert_eq!(carried, stale);
+        let cached = state
+            .cached("new-token-identity")
+            .await
+            .expect("stale snapshot carried across rotated token identity");
+        assert_eq!(cached.snapshot, stale);
+        assert!(!state.is_recently_sampled(&cached));
+
+        Arc::get_mut(&mut state.inner)
+            .expect("sole state owner")
+            .started_at = Instant::now() - SNAPSHOT_RETENTION - Duration::from_secs(1);
+        assert!(
+            state.cached("new-token-identity").await.is_none(),
+            "carried stale snapshot must not extend original last-good retention"
+        );
+    }
+
+    #[test]
+    fn oauth_identity_is_stable_across_token_refresh_and_changes_on_reauthorization() {
+        let base_digest = || {
+            let mut digest = Sha256::new();
+            digest.update(b"provider-config");
+            digest
+        };
+        let initial = OAuthCredential {
+            provider_id: "provider-1".into(),
+            connection_id: "conn-1".into(),
+            driver_key: "antigravity".into(),
+            scheme: "oauth_auth_code_pkce".into(),
+            access_token: "access-1".into(),
+            refresh_token: Some("refresh-1".into()),
+            expires_at: Some("2026-12-05T10:00:00Z".into()),
+            resource_url: Some("https://api.example.test".into()),
+            subject_id: Some("sub-1".into()),
+            scopes: r#"["openid"]"#.into(),
+            meta: r#"{"access_token":"access-1","expires_in":3600}"#.into(),
+            status: "connected".into(),
+            status_version: 1,
+            last_error: None,
+            last_refresh_at: None,
+            created_at: "2026-12-05T09:00:00Z".into(),
+            updated_at: "2026-12-05T09:00:00Z".into(),
+        };
+        let refreshed = OAuthCredential {
+            access_token: "access-2".into(),
+            refresh_token: Some("refresh-2".into()),
+            expires_at: Some("2026-12-05T11:00:00Z".into()),
+            meta: r#"{"access_token":"access-2","refresh_token":"refresh-2","expires_in":3600}"#
+                .into(),
+            status_version: 3,
+            last_refresh_at: Some("2026-12-05T10:00:00Z".into()),
+            updated_at: "2026-12-05T10:00:00Z".into(),
+            ..initial.clone()
+        };
+        let reauthorized = OAuthCredential {
+            connection_id: "conn-2".into(),
+            ..refreshed.clone()
+        };
+        let different_subject = OAuthCredential {
+            subject_id: Some("sub-2".into()),
+            ..initial.clone()
+        };
+
+        let initial_id = provider_identity_with_oauth(base_digest(), Some(&initial));
+        let refreshed_id = provider_identity_with_oauth(base_digest(), Some(&refreshed));
+        let reauthorized_id = provider_identity_with_oauth(base_digest(), Some(&reauthorized));
+        let different_subject_id =
+            provider_identity_with_oauth(base_digest(), Some(&different_subject));
+        let disconnected_id = provider_identity_with_oauth(base_digest(), None);
+
+        assert_eq!(
+            initial_id, refreshed_id,
+            "OAuth token/meta rotation on the same connection must keep the cache identity"
+        );
+        assert_ne!(initial_id, reauthorized_id);
+        assert_ne!(initial_id, different_subject_id);
+        assert_ne!(initial_id, disconnected_id);
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_keeps_last_good_values_but_is_not_recently_sampled() {
         let state = ProviderAllowanceState::new(RuntimeCache::tinyufo(1024 * 1024));
         let fresh = cached_snapshot(ProviderAllowanceStatus::Fresh);
         state.cache_snapshot("identity-hash", fresh.clone()).await;
@@ -1988,11 +2772,11 @@ mod tests {
         assert_eq!(cached.snapshot, stale);
         assert_eq!(cached.snapshot.allowances, fresh.allowances);
         assert_eq!(cached.snapshot.fetched_at, fresh.fetched_at);
-        assert!(!state.is_fresh(&cached));
+        assert!(!state.is_recently_sampled(&cached));
         let encoded = serde_json::to_vec(cached.as_ref()).expect("cache wire value");
         let decoded: CacheEntry = serde_json::from_slice(&encoded).expect("cache wire round trip");
         assert_eq!(decoded.snapshot, stale);
-        assert!(!state.is_fresh(&decoded));
+        assert!(!state.is_recently_sampled(&decoded));
     }
 
     fn sdk_amount(value: &str, currency: Option<&str>) -> stravia_vendor_sdk::AllowanceAmount {
@@ -2082,6 +2866,7 @@ mod tests {
             guard_supported: true,
             missing_guarded_keys: Vec::new(),
             suspension: None,
+            account_hold: None,
             provider_id: "provider".into(),
             provider_name: "Provider".into(),
             catalog_provider_id: "vendor".into(),
@@ -2237,5 +3022,132 @@ mod tests {
             map_billing(sdk_billing(AllowanceBillingKind::Usage, None, None)).expect("billing");
         assert_eq!(billing.kind, ProviderAllowanceBillingKind::Usage);
         assert!(billing.period.is_none() && billing.price.is_none());
+    }
+
+    #[test]
+    fn verification_allowance_response_maps_to_error_or_stale_with_validated_urls() {
+        use stravia_vendor_sdk::{
+            AllowanceResponse, AllowanceVerification, AllowanceVerificationKind,
+        };
+        let provider = provider_with(None, Some("antigravity"));
+        let response = AllowanceResponse {
+            resets: None,
+            reset_result: None,
+            allowances: Vec::new(),
+            models: Vec::new(),
+            plan_label: Some("  Google AI Pro ".into()),
+            account_label: Some(" user@example.test ".into()),
+            billing: None,
+            verification: Some(AllowanceVerification {
+                kind: AllowanceVerificationKind::Verify,
+                url: Some(" https://accounts.google.com/v3/signin/continue?plt=abc ".into()),
+                learn_more_url: Some("https://support.google.com/accounts?p=al_alert".into()),
+            }),
+        };
+
+        let snapshot = map_allowance_response(&provider, None, response.clone()).expect("mapped");
+        assert_eq!(snapshot.status, ProviderAllowanceStatus::Error);
+        assert_eq!(snapshot.account_label.as_deref(), Some("user@example.test"));
+        assert_eq!(snapshot.plan_label.as_deref(), Some("Google AI Pro"));
+        let error = snapshot.error.as_ref().expect("verification error");
+        assert_eq!(
+            error.category,
+            ProviderAllowanceErrorCategory::VerificationRequired
+        );
+        assert_eq!(
+            error.verification,
+            Some(ProviderAllowanceVerification {
+                kind: ProviderAllowanceVerificationKind::Verify,
+                url: Some("https://accounts.google.com/v3/signin/continue?plt=abc".into()),
+                learn_more_url: Some("https://support.google.com/accounts?p=al_alert".into()),
+            })
+        );
+
+        // When a previous fresh snapshot exists, keep stale allowances alongside the verification error.
+        let previous = cached_snapshot(ProviderAllowanceStatus::Fresh);
+        let stale = map_allowance_response(&provider, Some(&previous), response).expect("stale");
+        assert_eq!(stale.status, ProviderAllowanceStatus::Stale);
+        assert_eq!(stale.allowances, previous.allowances);
+        assert_eq!(stale.account_label.as_deref(), Some("user@example.test"));
+        assert_eq!(
+            stale.error.as_ref().map(|e| e.category),
+            Some(ProviderAllowanceErrorCategory::VerificationRequired)
+        );
+    }
+
+    #[test]
+    fn verification_allowance_response_allows_missing_url_and_rejects_unsafe_urls() {
+        use stravia_vendor_sdk::{
+            AllowanceResponse, AllowanceVerification, AllowanceVerificationKind,
+        };
+        let provider = provider_with(None, Some("antigravity"));
+
+        let missing_url = AllowanceResponse {
+            resets: None,
+            reset_result: None,
+            allowances: Vec::new(),
+            models: Vec::new(),
+            plan_label: None,
+            account_label: None,
+            billing: None,
+            verification: Some(AllowanceVerification {
+                kind: AllowanceVerificationKind::Appeal,
+                url: None,
+                learn_more_url: None,
+            }),
+        };
+        let mapped = map_allowance_response(&provider, None, missing_url).expect("appeal");
+        assert_eq!(
+            mapped
+                .error
+                .as_ref()
+                .and_then(|e| e.verification.as_ref())
+                .map(|v| (v.kind, v.url.as_deref())),
+            Some((ProviderAllowanceVerificationKind::Appeal, None))
+        );
+
+        for bad_url in [
+            "javascript:alert(1)",
+            "ftp://accounts.google.com/verify",
+            "https://user:pass@accounts.google.com/verify",
+            "   ",
+            "/relative/path",
+        ] {
+            let bad = AllowanceResponse {
+                resets: None,
+                reset_result: None,
+                allowances: Vec::new(),
+                models: Vec::new(),
+                plan_label: None,
+                account_label: None,
+                billing: None,
+                verification: Some(AllowanceVerification {
+                    kind: AllowanceVerificationKind::Verify,
+                    url: Some(bad_url.into()),
+                    learn_more_url: None,
+                }),
+            };
+            assert!(
+                map_allowance_response(&provider, None, bad).is_err(),
+                "expected rejection for {bad_url}"
+            );
+        }
+
+        // Reject verification responses that also try to smuggle allowance items.
+        let mixed = AllowanceResponse {
+            resets: None,
+            reset_result: None,
+            allowances: vec![sdk_item("USD")],
+            models: Vec::new(),
+            plan_label: None,
+            account_label: None,
+            billing: None,
+            verification: Some(AllowanceVerification {
+                kind: AllowanceVerificationKind::Verify,
+                url: Some("https://accounts.google.com/verify".into()),
+                learn_more_url: None,
+            }),
+        };
+        assert!(map_allowance_response(&provider, None, mixed).is_err());
     }
 }

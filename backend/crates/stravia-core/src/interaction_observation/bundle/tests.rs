@@ -242,7 +242,6 @@ async fn platform_tool_remote_bytes_and_header_redaction_survive_bundle_export()
     use std::io::Read;
 
     let (_directory, pool, observation) = fixture().await?;
-    observation.set_debug_enabled(true);
     let run = admit(&observation, "platform-http", None);
     let request_body = br#"{"Authorization":"body-value-is-not-a-header"}"#;
     let response_body = [0, 255, 128, 13, 10];
@@ -326,7 +325,12 @@ async fn platform_tool_remote_bytes_and_header_redaction_survive_bundle_export()
         .collect::<Vec<_>>();
     assert_eq!(incoming, response_body);
     assert!(records.iter().any(|record| {
-        record["status_code"] == 503 && record["headers"]["authorization"] == "***"
+        record["status_code"] == 503
+            && record["headers"]["authorization"]
+                .as_str()
+                .is_some_and(|v| {
+                    v.starts_with("<REDACTED:authorization:len=") && !v.contains("secret")
+                })
     }));
     assert!(
         records

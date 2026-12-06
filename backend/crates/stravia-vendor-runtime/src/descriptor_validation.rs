@@ -79,6 +79,12 @@ pub enum DescriptorError {
     DuplicateConfigGroup(String),
     #[error("config field references unknown group `{0}`")]
     UnknownConfigGroup(String),
+    #[error("config group `{0}` generator has empty or oversized prompt")]
+    InvalidConfigGroupGeneratorPrompt(String),
+    #[error("config group `{0}` generator requires at least one non-secret string field")]
+    ConfigGroupGeneratorWithoutTargetFields(String),
+    #[error("config group `{0}` generator declares an invalid placeholder specification")]
+    InvalidConfigGroupGeneratorPlaceholder(String),
     #[error("duplicate config field key")]
     DuplicateConfigField,
     #[error("config field key must not be empty")]
@@ -341,6 +347,57 @@ pub fn validate_provider(provider: &ProviderDescriptor) -> Result<(), Descriptor
         if !group_ids.insert(group.id.as_str()) {
             return Err(DescriptorError::DuplicateConfigGroup(group.id.clone()));
         }
+        if let Some(generator) = &group.generator {
+            let trimmed = generator.prompt.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 8192 {
+                return Err(DescriptorError::InvalidConfigGroupGeneratorPrompt(
+                    group.id.clone(),
+                ));
+            }
+            let has_target_field = provider.config_fields.iter().any(|field| {
+                field.group.as_deref() == Some(group.id.as_str())
+                    && !field.secret
+                    && matches!(field.kind, ConfigFieldKind::String { .. })
+            });
+            if !has_target_field {
+                return Err(DescriptorError::ConfigGroupGeneratorWithoutTargetFields(
+                    group.id.clone(),
+                ));
+            }
+            let mut seen_placeholders = BTreeSet::new();
+            for placeholder in &generator.placeholders {
+                let Some(target) = provider.config_fields.iter().find(|field| {
+                    field.key == placeholder.field
+                        && field.group.as_deref() == Some(group.id.as_str())
+                        && !field.secret
+                        && matches!(field.kind, ConfigFieldKind::String { .. })
+                }) else {
+                    return Err(DescriptorError::InvalidConfigGroupGeneratorPlaceholder(
+                        group.id.clone(),
+                    ));
+                };
+                let multiline = matches!(target.kind, ConfigFieldKind::String { multiline: true });
+                let valid_segment = |value: &str| {
+                    !value.is_empty()
+                        && !value.contains('\0')
+                        && (multiline || !value.contains(['\r', '\n']))
+                };
+                if placeholder.token.is_empty()
+                    || placeholder.token != placeholder.token.trim()
+                    || placeholder.token.contains(['\r', '\n', '\0'])
+                    || !seen_placeholders
+                        .insert((placeholder.field.as_str(), placeholder.token.as_str()))
+                    || placeholder.items.is_empty()
+                    || placeholder.separators.is_empty()
+                    || !placeholder.items.iter().all(|item| valid_segment(item))
+                    || !placeholder.separators.iter().all(|sep| valid_segment(sep))
+                {
+                    return Err(DescriptorError::InvalidConfigGroupGeneratorPlaceholder(
+                        group.id.clone(),
+                    ));
+                }
+            }
+        }
     }
     let field_keys: BTreeSet<&str> = provider
         .config_fields
@@ -517,6 +574,7 @@ mod tests {
             canonical_format_version: 1,
             kind,
             providers,
+            supports_tool_feedback: false,
             egress_shapes: Vec::new(),
         }
     }
@@ -885,6 +943,7 @@ mod tests {
         valid.config_groups.push(ConfigGroup {
             id: "account".into(),
             label: LocalizedText::english("Account"),
+            generator: None,
         });
         valid.config_fields.push(ConfigField {
             key: "token".into(),
@@ -909,6 +968,7 @@ mod tests {
         valid.config_groups.push(ConfigGroup {
             id: "account".into(),
             label: LocalizedText::english("Another account"),
+            generator: None,
         });
         assert_eq!(
             validate_descriptor(&manifest("base", VendorKind::Fallback, vec![valid.clone()])),
@@ -925,6 +985,96 @@ mod tests {
         assert_eq!(
             validate_descriptor(&manifest("base", VendorKind::Fallback, vec![valid])),
             Err(DescriptorError::UnknownConfigGroup("missing".into()))
+        );
+    }
+
+    #[test]
+    fn config_group_generator_placeholders_must_target_group_fields_with_valid_items() {
+        let mut valid = provider("alpha");
+        valid.config_fields.push(ConfigField {
+            key: "prompt".into(),
+            label: LocalizedText::english("Prompt"),
+            description: None,
+            kind: ConfigFieldKind::String { multiline: false },
+            required: false,
+            default_json: None,
+            group: Some("profile".into()),
+            secret: false,
+            min: None,
+            max: None,
+            max_length: None,
+            pattern: None,
+            visible_when: None,
+        });
+        valid.config_groups.push(ConfigGroup {
+            id: "profile".into(),
+            label: LocalizedText::english("Profile"),
+            generator: Some(stravia_vendor_sdk::ConfigGroupGenerator {
+                label: LocalizedText::english("Generate"),
+                description: None,
+                prompt: "Generate a profile".into(),
+                placeholders: vec![stravia_vendor_sdk::ConfigGroupGeneratorPlaceholder {
+                    field: "prompt".into(),
+                    token: "{{tools}}".into(),
+                    items: vec!["read_file".into(), "edit_file".into()],
+                    separators: vec![", ".into(), " | ".into()],
+                }],
+            }),
+        });
+        assert!(
+            validate_descriptor(&manifest("base", VendorKind::Fallback, vec![valid.clone()]))
+                .is_ok()
+        );
+
+        let mut bad_field = valid.clone();
+        bad_field.config_groups[0]
+            .generator
+            .as_mut()
+            .unwrap()
+            .placeholders[0]
+            .field = "missing".into();
+        assert_eq!(
+            validate_descriptor(&manifest("base", VendorKind::Fallback, vec![bad_field])),
+            Err(DescriptorError::InvalidConfigGroupGeneratorPlaceholder(
+                "profile".into()
+            ))
+        );
+
+        let mut empty_separators = valid.clone();
+        empty_separators.config_groups[0]
+            .generator
+            .as_mut()
+            .unwrap()
+            .placeholders[0]
+            .separators
+            .clear();
+        assert_eq!(
+            validate_descriptor(&manifest(
+                "base",
+                VendorKind::Fallback,
+                vec![empty_separators]
+            )),
+            Err(DescriptorError::InvalidConfigGroupGeneratorPlaceholder(
+                "profile".into()
+            ))
+        );
+
+        let mut newline_in_single_line = valid.clone();
+        newline_in_single_line.config_groups[0]
+            .generator
+            .as_mut()
+            .unwrap()
+            .placeholders[0]
+            .separators = vec!["\n".into()];
+        assert_eq!(
+            validate_descriptor(&manifest(
+                "base",
+                VendorKind::Fallback,
+                vec![newline_in_single_line]
+            )),
+            Err(DescriptorError::InvalidConfigGroupGeneratorPlaceholder(
+                "profile".into()
+            ))
         );
     }
 }

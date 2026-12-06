@@ -159,7 +159,23 @@ function requestGate() {
 test('keeps confirmed guards and open details when an older account read finishes after saving', async ({ page }) => {
   await page.clock.install()
   const snapshots = structuredClone([freshSnapshot])
-  await mockAllowances(page, snapshots)
+  let targetRefreshing = false
+  await page.route('**/api/v1/provider-allowances', async (route) => {
+    await route.fulfill({
+      json: {
+        data: snapshots.map((snapshot) => ({
+          provider_id: snapshot.provider_id,
+          guard_supported: snapshot.guard_supported,
+          suspension: snapshot.suspension,
+          provider_name: snapshot.provider_name,
+          catalog_provider_id: snapshot.catalog_provider_id,
+          channel: snapshot.channel,
+          snapshot,
+          refreshing: targetRefreshing,
+        })),
+      },
+    })
+  })
   const readStarted = requestGate()
   const releaseRead = requestGate()
   const readFinished = requestGate()
@@ -193,7 +209,9 @@ test('keeps confirmed guards and open details when an older account read finishe
         json: { data: { keys, target: { ...snapshots[0], snapshot: snapshots[0], refreshing: true } } },
       })
     })
-    await page.clock.fastForward(180_001)
+    // 后台刷新进行中时，被动 60s 列表同步发现 refreshing: true 并挂起 GET /{id} 汇合。
+    targetRefreshing = true
+    await page.clock.fastForward(60_001)
     await readStarted.promise
     await weekly.click()
     await expect(weekly).toBeChecked()
@@ -533,15 +551,15 @@ test('pauses invalid credentials without blocking healthy providers and resumes 
   await page.getByRole('button', { name: 'Refresh all' }).click()
   await expect.poll(() => requests.filter((request) => request === `POST ${staleSnapshot.provider_id}`).length).toBe(2)
   const readsBeforePoll = { providers: providerReads, targets: targetReads }
-  await page.clock.fastForward(180_001)
+  await page.clock.fastForward(60_001)
   await expect.poll(() => providerReads).toBeGreaterThan(readsBeforePoll.providers)
   await expect.poll(() => targetReads).toBeGreaterThan(readsBeforePoll.targets)
   expect(requests.filter((request) => request.endsWith(freshSnapshot.provider_id))).toEqual([])
 
   credentialStatus = 'ok'
-  await page.clock.fastForward(180_001)
+  await page.clock.fastForward(60_001)
   await expect(invalidRefresh).toBeEnabled()
-  await expect.poll(() => requests).toContain(`GET ${freshSnapshot.provider_id}`)
+  expect(requests.filter((request) => request === `GET ${freshSnapshot.provider_id}`)).toEqual([])
   await invalidRefresh.click()
   await expect.poll(() => requests).toContain(`POST ${freshSnapshot.provider_id}`)
   await expect(invalid.getByTestId(`allowance-credential-invalid-${freshSnapshot.provider_id}`)).toHaveCount(0)
@@ -585,7 +603,7 @@ test('pauses immediately when a snapshot reports persisted credential invalidati
   expect(posts.filter((path) => path.includes(freshSnapshot.provider_id))).toHaveLength(1)
   snapshots[0] = freshSnapshot
   credentialStatus = 'ok'
-  await page.clock.fastForward(180_001)
+  await page.clock.fastForward(60_001)
   await expect(refresh).toBeEnabled()
   await refresh.click()
   await expect.poll(() => posts.filter((path) => path.includes(freshSnapshot.provider_id)).length).toBe(2)
@@ -1357,4 +1375,316 @@ test('keeps the matrix and side panels usable on a narrow Chinese viewport', asy
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   )
   expect(overflow).toBeLessThanOrEqual(0)
+})
+
+test('renders unchecked idle providers without firing GET /{id} and populates on manual refresh', async ({ page }) => {
+  await mockAllowances(page, [freshSnapshot])
+  const gets: string[] = []
+  let refreshed = false
+  await page.route('**/api/v1/provider-allowances', async (route) => {
+    await route.fulfill({
+      json: {
+        data: [
+          {
+            provider_id: freshSnapshot.provider_id,
+            guard_supported: freshSnapshot.guard_supported,
+            suspension: freshSnapshot.suspension,
+            provider_name: freshSnapshot.provider_name,
+            catalog_provider_id: freshSnapshot.catalog_provider_id,
+            channel: freshSnapshot.channel,
+            snapshot: refreshed ? freshSnapshot : undefined,
+            refreshing: false,
+          },
+        ],
+      },
+    })
+  })
+  await page.route('**/api/v1/provider-allowances/provider-alpha', async (route) => {
+    gets.push(route.request().url())
+    await route.fulfill({ json: { data: refreshed ? freshSnapshot : null } })
+  })
+  await page.route('**/api/v1/provider-allowances/provider-alpha/refresh', async (route) => {
+    refreshed = true
+    await route.fulfill({ json: { data: freshSnapshot } })
+  })
+
+  await page.goto('/allowances')
+  const provider = page.getByTestId('allowance-provider-provider-alpha')
+  await expect(provider.getByTestId('allowance-unchecked-provider-alpha')).toHaveText('Not checked yet')
+  expect(gets).toEqual([])
+  await provider.getByRole('button', { name: 'Refresh Alpha account' }).click()
+  await expect(provider.getByText('Weekly window', { exact: true })).toBeVisible()
+  await expect(provider.getByTestId('allowance-unchecked-provider-alpha')).toHaveCount(0)
+})
+
+test('legacy verification fetches a fresh link for every action', async ({ context, page }) => {
+  const actionUrl = (token: number) => `https://accounts.example.test/signin/continue?token=${token}`
+  const learnMoreUrl = (token: number) => `https://support.example.test/accounts/answer/${token}`
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  await context.route('https://accounts.example.test/**', (route) => route.fulfill({ body: 'Verify account' }))
+  await context.route('https://support.example.test/**', (route) => route.fulfill({ body: 'Verification help' }))
+
+  const hold = {
+    reason: 'verification_required',
+    action_url: actionUrl(0),
+    held_at: '2026-09-01T12:00:00Z',
+    updated_at: '2026-09-01T12:00:00Z',
+  }
+  const makeSnapshot = (token: number, held = false): AllowanceFixture => ({
+    ...(held ? { account_hold: hold } : {}),
+    guard_supported: false,
+    missing_guarded_keys: [],
+    suspension: null,
+    provider_id: 'provider-verify',
+    provider_name: 'Antigravity Primary',
+    catalog_provider_id: 'google-antigravity',
+    channel: 'antigravity',
+    account_label: 'csp85123@gmail.com',
+    status: 'error',
+    allowances: [],
+    models: [],
+    error: {
+      category: 'verification_required',
+      message: 'Account verification required',
+      verification: { kind: 'verify', url: actionUrl(token), learn_more_url: learnMoreUrl(token) },
+    },
+  })
+
+  const cachedSnapshot = makeSnapshot(0)
+  let probes = 0
+  let refreshes = 0
+  await page.route('**/api/v1/provider-allowances**', async (route) => {
+    const request = route.request()
+    const path = new URL(request.url()).pathname
+    if (request.method() === 'POST' && path.endsWith('/provider-verify/refresh')) {
+      refreshes += 1
+      await route.fulfill({ json: { data: makeSnapshot(refreshes, refreshes >= 6) } })
+      return
+    }
+    if (path.endsWith('/provider-verify')) {
+      probes += 1
+      await route.fulfill({ json: { data: cachedSnapshot } })
+      return
+    }
+    const snapshot = refreshes >= 6 ? makeSnapshot(0, true) : cachedSnapshot
+    await route.fulfill({
+      json: {
+        data: [
+          {
+            provider_id: snapshot.provider_id,
+            guard_supported: snapshot.guard_supported,
+            suspension: snapshot.suspension,
+            provider_name: snapshot.provider_name,
+            catalog_provider_id: snapshot.catalog_provider_id,
+            channel: snapshot.channel,
+            snapshot,
+            refreshing: false,
+          },
+        ],
+      },
+    })
+  })
+
+  await page.goto('/allowances')
+  const provider = page.getByTestId('allowance-provider-provider-verify')
+  const alert = provider.getByTestId('allowance-verification-provider-verify')
+  await expect(provider.getByText('Verification required', { exact: true })).toBeVisible()
+  await expect(provider.getByText('Unavailable', { exact: true })).toHaveCount(0)
+  await expect(alert).toHaveCount(0)
+
+  await provider.getByRole('button', { name: 'Antigravity Primary allowance details' }).click()
+  await expect(alert).toBeVisible()
+  await expect(alert.getByText('Account verification required')).toBeVisible()
+  await expect(alert.getByText('csp85123@gmail.com')).toBeVisible()
+  await expect(provider.getByTestId('allowance-account-provider-verify')).toHaveText('csp85123@gmail.com')
+
+  const linkInput = alert.getByLabel('Verification link', { exact: true })
+  await expect(linkInput).toHaveCount(0)
+  await expect(alert.locator('a[href*="accounts.example.test"], a[href*="support.example.test"]')).toHaveCount(0)
+  const more = alert.getByTestId('account-hold-more')
+  await more.click()
+  await expect(page.getByText('Copy link', { exact: true })).toBeVisible()
+  expect(refreshes).toBe(0)
+  expect(probes).toBe(0)
+  await page.keyboard.press('Escape')
+
+  await alert.getByTestId('account-hold-refresh').click()
+  await expect(linkInput).toHaveCount(0)
+  await expect(alert.getByTestId('account-hold-feedback')).toBeVisible()
+  expect(context.pages()).toEqual([page])
+
+  const verifyPopupPromise = context.waitForEvent('page')
+  await alert.getByTestId('account-hold-action-link').click()
+  const verifyPopup = await verifyPopupPromise
+  await expect(verifyPopup).toHaveURL(actionUrl(2))
+  await verifyPopup.close()
+
+  await more.click()
+  await page.getByText('Copy link', { exact: true }).click()
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(actionUrl(3))
+
+  await more.click()
+  await page.getByText('View link', { exact: true }).click()
+  await expect(linkInput).toHaveValue(actionUrl(4))
+  await expect(linkInput).toHaveAttribute('readonly', '')
+
+  const helpPopupPromise = context.waitForEvent('page')
+  await more.click()
+  await page.getByText('Learn more', { exact: true }).click()
+  const helpPopup = await helpPopupPromise
+  await expect(helpPopup).toHaveURL(learnMoreUrl(5))
+  await helpPopup.close()
+  expect(probes).toBe(0)
+
+  // A fresh response can establish a hold; the returned URL stays visible in the new panel.
+  await more.click()
+  await page.getByText('View link', { exact: true }).click()
+  const holdPanel = provider.getByTestId('allowance-account-hold-provider-verify')
+  await expect(holdPanel.getByLabel('Verification link', { exact: true })).toHaveValue(actionUrl(6))
+  expect(context.pages()).toEqual([page])
+})
+
+test('legacy appeal retries missing links and request errors, then recovers without navigation', async ({
+  context,
+  page,
+}) => {
+  const cachedUrl = 'https://accounts.example.test/appeal?case=cached'
+  const freshUrl = 'https://accounts.example.test/appeal?case=fresh'
+  const providerId = 'provider-appeal'
+  const snapshot = (url?: string): AllowanceFixture => ({
+    ...staleSnapshot,
+    provider_id: providerId,
+    provider_name: 'Appeal Account',
+    account_label: 'appeal@example.test',
+    error: {
+      category: 'verification_required',
+      message: 'Account appeal required',
+      verification: { kind: 'appeal', url },
+    },
+  })
+  let recovered = false
+  const recoveredSnapshot = { ...freshSnapshot, provider_id: providerId, provider_name: 'Appeal Account' }
+  await page.route('**/api/v1/provider-allowances', async (route) => {
+    const current = recovered ? recoveredSnapshot : snapshot(cachedUrl)
+    await route.fulfill({ json: { data: [{ ...current, snapshot: current, refreshing: false }] } })
+  })
+  let refreshes = 0
+  await page.route(`**/api/v1/provider-allowances/${providerId}/refresh`, async (route) => {
+    switch (++refreshes) {
+      case 1:
+        await route.fulfill({ json: { data: snapshot('file:///tmp/invalid-appeal-link') } })
+        break
+      case 2:
+        await route.fulfill({
+          status: 500,
+          json: { error: 'failed to refresh provider allowance', code: 'PROVIDER_ALLOWANCE_REFRESH_FAILED' },
+        })
+        break
+      case 3:
+        await route.fulfill({ json: { data: snapshot(freshUrl) } })
+        break
+      default:
+        recovered = true
+        await route.fulfill({ json: { data: recoveredSnapshot } })
+    }
+  })
+
+  await page.goto('/allowances')
+  const row = page.getByTestId(`allowance-provider-${providerId}`)
+  const alert = row.getByTestId(`allowance-verification-${providerId}`)
+  await expect(row.getByText('Stale', { exact: true })).toBeVisible()
+  await expect(row.getByText('Weekly window', { exact: true })).toBeVisible()
+  await expect(alert).toHaveCount(0)
+
+  await row.getByRole('button', { name: 'Appeal Account allowance details' }).click()
+  await expect(alert).toContainText('Showing the last successful result because this refresh failed.')
+  await expect(alert.getByText('Account appeal required')).toBeVisible()
+  await expect(alert.getByText('appeal@example.test')).toBeVisible()
+  await expect(alert.getByTestId('account-hold-action-link')).toHaveAccessibleName('Open appeal link')
+
+  const refresh = alert.getByTestId('account-hold-refresh')
+  const more = alert.getByTestId('account-hold-more')
+  const feedback = alert.getByTestId('account-hold-feedback')
+  const linkInput = alert.getByLabel('Appeal link', { exact: true })
+  await more.click()
+  await page.getByText('View link', { exact: true }).click()
+  await expect(feedback).toBeVisible()
+  await expect(linkInput).toHaveCount(0)
+
+  await refresh.click()
+  await expect(feedback).toContainText('Provider allowances could not be refreshed.')
+  await expect(linkInput).toHaveCount(0)
+
+  await more.click()
+  await page.getByText('View link', { exact: true }).click()
+  await expect(linkInput).toHaveValue(freshUrl)
+  await expect(feedback).toHaveCount(0)
+
+  await refresh.click()
+  await expect(alert).toHaveCount(0)
+  await expect(row.getByText('Stale', { exact: true })).toHaveCount(0)
+  expect(context.pages()).toEqual([page])
+})
+
+test('verification alert stays readable without overflow on a 320px Chinese viewport and falls back on clipboard denial', async ({
+  page,
+}) => {
+  const longUrl =
+    'https://accounts.example.test/signin/continue?plt=AKgnsbtVeryLongVerificationTokenParameterForNarrowViewportCheck0123456789'
+  await page.setViewportSize({ width: 320, height: 720 })
+  await page.addInitScript(() => {
+    localStorage.setItem('stravia-locale', 'zh-CN')
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: () => Promise.reject(new Error('denied')) } })
+  })
+  await mockAllowances(page, [
+    {
+      guard_supported: false,
+      missing_guarded_keys: [],
+      suspension: null,
+      provider_id: 'provider-narrow-verify',
+      provider_name: 'Google Antigravity',
+      catalog_provider_id: 'google-antigravity',
+      channel: 'antigravity',
+      account_label: 'very-long-account-name-for-verification@example.test',
+      status: 'error',
+      allowances: [],
+      models: [],
+      error: {
+        category: 'verification_required',
+        message: 'Account verification required',
+        verification: {
+          kind: 'verify',
+          url: longUrl,
+          learn_more_url: 'https://support.example.test/accounts/answer/40039',
+        },
+      },
+    },
+  ])
+
+  await page.goto('/allowances')
+  const row = page.getByTestId('allowance-provider-provider-narrow-verify')
+  const alert = row.getByTestId('allowance-verification-provider-narrow-verify')
+  await expect(row.getByText('需要验证', { exact: true })).toBeVisible()
+  await expect(alert).toHaveCount(0)
+
+  const overflowCollapsed = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  )
+  expect(overflowCollapsed).toBeLessThanOrEqual(0)
+
+  await row.getByRole('button', { name: 'Google Antigravity 额度详情' }).click()
+  await expect(alert.getByText('账号需要身份验证')).toBeVisible()
+  await expect(alert.getByText('对应账号')).toBeVisible()
+  await expect(alert.getByText('very-long-account-name-for-verification@example.test')).toBeVisible()
+
+  // 复制失败时提示错误并展示本次取得的链接，供手动复制。
+  await alert.getByTestId('account-hold-more').click()
+  await page.getByText('复制链接', { exact: true }).click()
+  await expect(alert.getByTestId('account-hold-feedback')).toContainText('无法复制到剪贴板。')
+  await expect(alert.getByLabel('验证链接', { exact: true })).toHaveValue(longUrl)
+
+  const overflowExpanded = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  )
+  expect(overflowExpanded).toBeLessThanOrEqual(0)
 })

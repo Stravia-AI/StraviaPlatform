@@ -12,6 +12,7 @@ import type {
 export type TargetUnavailableReason =
   | 'provider_disabled'
   | 'credential_invalid'
+  | 'account_held'
   | 'allowance_suspended'
   | 'worker_disabled'
   | 'worker_offline'
@@ -24,7 +25,7 @@ export type PreferredDestination =
 /**
  * 模型列表「请求目标」列的结构化摘要。
  *
- * 只使用已加载的 Provider / Worker 状态判断可用性；冷却与半开探测需要逐个模型轮询，
+ * 只使用已加载的 Provider（启用状态、凭据失效、账号挂起与额度暂停）与 Worker 状态判断可用性；冷却与半开探测需要逐个模型轮询，
  * 留给模型编辑器展示。层按已启用 Target 的 priority 降序编号，层数不设上限。
  */
 export interface RouteDestinationSummary {
@@ -59,6 +60,7 @@ function unavailableReason(
   if (!provider) return 'backend_missing'
   if (!provider.is_enabled) return 'provider_disabled'
   if (provider.credential_status === 'invalid') return 'credential_invalid'
+  if (provider.account_hold) return 'account_held'
   if (provider.allowance_suspension) return 'allowance_suspended'
   return null
 }
@@ -76,6 +78,7 @@ export function summarizeRouteDestinations(
   const unavailableReasons: Record<TargetUnavailableReason, number> = {
     provider_disabled: 0,
     credential_invalid: 0,
+    account_held: 0,
     allowance_suspended: 0,
     worker_disabled: 0,
     worker_offline: 0,
@@ -158,6 +161,7 @@ export function formatRouteDestinations(summary: RouteDestinationSummary): Route
   if (!preferred) {
     const {
       credential_invalid,
+      account_held,
       provider_disabled,
       allowance_suspended,
       worker_disabled,
@@ -167,6 +171,9 @@ export function formatRouteDestinations(summary: RouteDestinationSummary): Route
     const details: RouteDestinationText['details'] = []
     if (credential_invalid > 0) {
       details.push({ text: m.models_destinations_credential_invalid({ count: credential_invalid }), tone: 'muted' })
+    }
+    if (account_held > 0) {
+      details.push({ text: m.models_destinations_account_held({ count: account_held }), tone: 'muted' })
     }
     if (provider_disabled > 0) {
       details.push({ text: m.models_destinations_provider_disabled({ count: provider_disabled }), tone: 'muted' })

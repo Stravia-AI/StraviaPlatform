@@ -23,9 +23,12 @@ import type {
   ConversationTitleInput,
   ConversationTitleResult,
   CustomCurrency,
+  GenerateProviderConfigGroupInput,
+  GenerateProviderConfigGroupResult,
   PlatformLlmConfigView,
   UpdatePlatformLlmConfig,
   NewProviderCostPlan,
+  ProviderAccountHoldResumeResult,
   ProviderCostPlan,
   CredentialRuleCatalog,
   CredentialMatch,
@@ -71,6 +74,10 @@ import type {
   ObservationContentsPage,
   ObservationContentsResponse,
   DebugState,
+  PerformanceRecordingState,
+  PlatformErrorDetail,
+  PlatformErrorPage,
+  PlatformErrorQuery,
   ClearHistoryResult,
   DownloadTicket,
   BundleResourceKind,
@@ -486,6 +493,10 @@ export const admin = {
     test: (id: string, input: ProviderConnectionCheckInput = {}) =>
       request<ProviderConnectionCheckResult>('POST', `/providers/${encodeURIComponent(id)}/test`, input),
     testModels: (id: string) => request<string[]>('GET', `/providers/${encodeURIComponent(id)}/test-models`),
+    resumeAccountHold: (id: string, force = false) =>
+      request<ProviderAccountHoldResumeResult>('POST', `/providers/${encodeURIComponent(id)}/account-hold/resume`, {
+        force,
+      }),
     capabilityDrifts: () => request<ImageCapabilityDrift[]>('GET', '/providers/image-capability-drifts'),
     costPlans: (id: string) => request<ProviderCostPlan[]>('GET', `/providers/${encodeURIComponent(id)}/cost-plans`),
     appendCostPlan: (id: string, input: NewProviderCostPlan) =>
@@ -830,17 +841,39 @@ export const admin = {
       return { status: 'modified', etag: response.headers.get('ETag'), contents: page.contents }
     },
     debug: () => request<DebugState>('GET', '/observations/debug'),
-    setDebug: (enabled: boolean) => request<DebugState>('PUT', '/observations/debug', { enabled, confirmed: enabled }),
     clearDebug: () => request<DebugState>('DELETE', '/observations/debug'),
-    clearHistory: () => request<ClearHistoryResult>('DELETE', '/observations/history'),
-    issueBundleTicket: (kind: BundleResourceKind, id: string, throughSequence?: number) =>
-      request<DownloadTicket>(
-        'POST',
-        `/observations/${kind === 'rejected_request' ? 'rejections' : 'interactions'}/${encodeURIComponent(id)}/debug-bundle-tickets`,
-        throughSequence == null ? {} : { through_sequence: throughSequence },
+    platformErrors: (query?: PlatformErrorQuery) =>
+      request<PlatformErrorPage>(
+        'GET',
+        `/observations/platform-errors${queryString({
+          domain: query?.domain,
+          subject_id: query?.subject_id,
+          start_at: query?.start_at,
+          end_at: query?.end_at,
+          cursor: query?.cursor,
+          limit: query?.limit,
+        })}`,
       ),
+    platformError: (opId: string) =>
+      request<PlatformErrorDetail>('GET', `/observations/platform-errors/${encodeURIComponent(opId)}`),
+    clearHistory: () => request<ClearHistoryResult>('DELETE', '/observations/history'),
+    issueBundleTicket: (kind: BundleResourceKind, id: string, throughSequence?: number) => {
+      const segment =
+        kind === 'rejected_request' ? 'rejections' : kind === 'platform_op' ? 'platform-errors' : 'interactions'
+      return request<DownloadTicket>(
+        'POST',
+        `/observations/${segment}/${encodeURIComponent(id)}/debug-bundle-tickets`,
+        throughSequence == null ? {} : { through_sequence: throughSequence },
+      )
+    },
   },
   performance: {
+    recordingState: () => request<PerformanceRecordingState>('GET', '/performance/recording'),
+    setRecording: (enabled: boolean, durationSecs?: number) =>
+      request<PerformanceRecordingState>('PUT', '/performance/recording', {
+        enabled,
+        ...(durationSecs != null ? { duration_secs: durationSecs } : {}),
+      }),
     export: async (): Promise<Blob> => {
       const response = await authenticatedFetch('/performance/export')
       if (!response.ok) await decodeAdmin(response)
@@ -864,7 +897,7 @@ export const admin = {
   allowances: {
     list: () => request<ProviderAllowanceTarget[]>('GET', '/provider-allowances'),
     get: (providerId: string) =>
-      request<ProviderAllowanceSnapshot>('GET', `/provider-allowances/${encodeURIComponent(providerId)}`),
+      request<ProviderAllowanceSnapshot | null>('GET', `/provider-allowances/${encodeURIComponent(providerId)}`),
     refresh: (providerId: string) =>
       request<ProviderAllowanceSnapshot>('POST', `/provider-allowances/${encodeURIComponent(providerId)}/refresh`),
     reset: (providerId: string, input: ProviderAllowanceResetRequest) =>
@@ -935,6 +968,8 @@ export const admin = {
     update: (data: UpdatePlatformLlmConfig) => request<PlatformLlmConfigView>('PUT', '/platform-llm', data),
     generateConversationTitle: (data: ConversationTitleInput) =>
       request<ConversationTitleResult>('POST', '/platform-llm/conversation-title', data),
+    generateProviderConfigGroup: (data: GenerateProviderConfigGroupInput) =>
+      request<GenerateProviderConfigGroupResult>('POST', '/platform-llm/provider-config-group', data),
   },
   capabilities: { get: () => request<CapabilitiesResponse>('GET', '/capabilities') },
 }

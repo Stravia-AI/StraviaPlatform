@@ -310,6 +310,7 @@ async function testConnection(): Promise<void> {
           </Field.Field>
           {#if descriptor && channel}
             <ProviderConfigFields
+              vendorId={descriptor.provider_id}
               fields={configFields}
               configGroups={descriptor.config_groups}
               protocol={provider.protocol}

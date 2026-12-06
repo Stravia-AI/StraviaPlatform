@@ -131,21 +131,21 @@ async function expectCoverage(page: Page, selectedStart: number, end: number, re
       bucket: Number(el.getAttribute('data-activity-bucket')),
       overflows: el.scrollWidth > el.clientWidth + 1,
     }))
-    expect(plan.start).toBeLessThanOrEqual(selectedStart)
+    expect(plan.start).toBe(selectedStart)
     expect(plan.end).toBe(end)
     expect(plan.bucket % QUARTER).toBe(0)
     expect(plan.overflows).toBe(false)
     const starts = await cells.evaluateAll((els) => els.map((el) => Number(el.getAttribute('data-start'))))
     expect(starts.length).toBeLessThanOrEqual(512)
     expect(starts).toEqual(
-      Array.from({ length: (end - plan.start) / plan.bucket }, (_, i) => plan.start + i * plan.bucket),
+      Array.from({ length: Math.ceil((end - selectedStart) / plan.bucket) }, (_, i) => selectedStart + i * plan.bucket),
     )
-    expect(starts.at(-1)! + plan.bucket).toBe(end)
+    expect(starts.at(-1)! + plan.bucket).toBeGreaterThanOrEqual(end)
     expect(
       requests.some(
         (url) =>
           url.pathname.endsWith('/series') &&
-          Number(url.searchParams.get('start_at')) === plan.start &&
+          Number(url.searchParams.get('start_at')) === selectedStart &&
           Number(url.searchParams.get('end_at')) === end &&
           Number(url.searchParams.get('bucket')) * 1000 === plan.bucket,
       ),
@@ -154,21 +154,27 @@ async function expectCoverage(page: Page, selectedStart: number, end: number, re
   return { wrapper, cells }
 }
 
-test('presets retain base grain while real history fills the available width', async ({ page }) => {
+test('presets stay strictly inside the selected window, using bars for few buckets and dense grids for longer spans', async ({
+  page,
+}) => {
   await prepareApp(page)
   const requests = await stubStats(page)
   await page.setViewportSize({ width: 1600, height: 900 })
   await page.goto('/stats')
-  for (const [label, hours, bucket] of [
-    ['Last 6h', 6, QUARTER],
-    ['Last 24h', 24, HOUR],
-    ['Last 3d', 72, 6 * HOUR],
-    ['Last 7d', 168, 24 * HOUR],
+  const activityRegion = page.getByRole('region', { name: 'Token activity', exact: true })
+  for (const [label, hours, bucket, mode] of [
+    ['Last 6h', 6, QUARTER, 'bar'],
+    ['Last 24h', 24, QUARTER, 'grid'],
+    ['Last 3d', 72, 2 * QUARTER, 'grid'],
+    ['Last 7d', 168, HOUR, 'grid'],
+    ['Last 90d', 2160, 8 * HOUR, 'grid'],
   ] as const) {
     await page.locator('[data-slot="select-trigger"]').click()
     await page.getByRole('option', { name: label, exact: true }).click()
     const { wrapper } = await expectCoverage(page, END - hours * HOUR, END, requests)
     await expect(wrapper).toHaveAttribute('data-activity-bucket', String(bucket))
+    await expect(wrapper).toHaveAttribute('data-activity-mode', mode)
+    await expect(activityRegion.locator('.token-activity-ramp')).toHaveCount(mode === 'grid' ? 1 : 0)
     const latency = page.getByLabel('Latency and speed chart', { exact: true })
     await expect(latency).toBeVisible()
     await expect(async () => {
@@ -181,18 +187,17 @@ test('presets retain base grain while real history fills the available width', a
   }
 })
 
-test('historical peak is the top level across the whole grid, missing buckets are zero and null stays unknown', async ({
+test('grid scopes strictly to the selected window, highlighting in-range peaks while keeping missing zero and null unknown', async ({
   page,
 }) => {
   await prepareApp(page)
   const requests = await stubStats(page)
   await page.setViewportSize({ width: 1600, height: 900 })
   await page.goto('/stats')
-  await page.locator('[data-slot="select-trigger"]').click()
-  await page.getByRole('option', { name: 'Last 6h', exact: true }).click()
-  const selectedStart = END - 6 * HOUR
-  const { wrapper } = await expectCoverage(page, selectedStart, END, requests)
-  expect(Number(await wrapper.getAttribute('data-activity-start'))).toBeLessThan(PEAK)
+
+  // 默认 24h 窗口包含 PEAK（9h 前）、MISSING 与 UNKNOWN，且不渲染早于 24h 的格子。
+  const dayStart = END - 24 * HOUR
+  await expectCoverage(page, dayStart, END, requests)
   const peak = page.locator(`.token-activity-cell[data-start="${PEAK}"]`)
   await expect(peak).toHaveAttribute('aria-label', /1M tokens$/)
   await expect(peak).toHaveAttribute('data-intensity', '1')
@@ -204,6 +209,19 @@ test('historical peak is the top level across the whole grid, missing buckets ar
     'aria-label',
     /token usage unknown$/,
   )
+  const openTooltip = page.locator('[data-slot="tooltip-content"][data-state$="open"]')
+  await newest.hover()
+  await expect(openTooltip).toContainText('100 tokens')
+  await expect(openTooltip).toContainText('08:00')
+  await page.locator(`.token-activity-cell[data-start="${UNKNOWN}"]`).hover()
+  await expect(openTooltip).toContainText('token usage unknown')
+
+  // 切到 Last 6h 后，9h 前的 PEAK 不再出现（绝不越界向左补历史）。
+  await page.locator('[data-slot="select-trigger"]').click()
+  await page.getByRole('option', { name: 'Last 6h', exact: true }).click()
+  const selectedStart = END - 6 * HOUR
+  await expectCoverage(page, selectedStart, END, requests)
+  await expect(peak).toHaveCount(0)
   for (const endpoint of ['overview', 'models', 'providers', 'api-keys']) {
     expect(
       requests.some(
@@ -223,27 +241,36 @@ test('historical peak is the top level across the whole grid, missing buckets ar
         Number(url.searchParams.get('end_at')) === END,
     ),
   ).toBe(true)
-  const openTooltip = page.locator('[data-slot="tooltip-content"][data-state$="open"]')
-  await newest.hover()
-  await expect(openTooltip).toContainText('100 tokens')
-  await expect(openTooltip).toContainText('08:00')
-  await page.locator(`.token-activity-cell[data-start="${UNKNOWN}"]`).hover()
-  await expect(openTooltip).toContainText('token usage unknown')
 })
 
-test('widening the viewport queries and renders more earlier history', async ({ page }) => {
+test('widening the viewport keeps the exact selected window and refines multi-day grids without adding earlier history', async ({
+  page,
+}) => {
   await prepareApp(page)
   const requests = await stubStats(page)
-  // Both widths use the 12-column composition (workspace >= 80rem), so the activity column grows with the viewport.
   await page.setViewportSize({ width: 1600, height: 900 })
   await page.goto('/stats')
+  // 24h 已达后端最细 15m 粒度：加宽窗口仍严格停在 24h 内（96 格），绝不补更早历史。
   const { wrapper, cells } = await expectCoverage(page, END - 24 * HOUR, END, requests)
-  const before = Number(await wrapper.getAttribute('data-activity-start'))
-  const count = await cells.count()
+  expect(Number(await wrapper.getAttribute('data-activity-start'))).toBe(END - 24 * HOUR)
+  expect(await cells.count()).toBe(96)
   await page.setViewportSize({ width: 2560, height: 900 })
-  await expect.poll(async () => Number(await wrapper.getAttribute('data-activity-start'))).toBeLessThan(before)
   await expectCoverage(page, END - 24 * HOUR, END, requests)
-  expect(await cells.count()).toBeGreaterThan(count)
+  expect(Number(await wrapper.getAttribute('data-activity-start'))).toBe(END - 24 * HOUR)
+  expect(await cells.count()).toBe(96)
+
+  // 切回 1600px 并选择 Last 7d（1h 粒度 168 格），再拉宽到 2560px 时自动细化到 30m（336 格）且仍严守 7d 窗口。
+  await page.setViewportSize({ width: 1600, height: 900 })
+  await page.locator('[data-slot="select-trigger"]').click()
+  await page.getByRole('option', { name: 'Last 7d', exact: true }).click()
+  await expectCoverage(page, END - 168 * HOUR, END, requests)
+  await expect(wrapper).toHaveAttribute('data-activity-bucket', String(HOUR))
+  expect(await cells.count()).toBe(168)
+
+  await page.setViewportSize({ width: 2560, height: 900 })
+  await expectCoverage(page, END - 168 * HOUR, END, requests)
+  await expect(wrapper).toHaveAttribute('data-activity-bucket', String(2 * QUARTER))
+  expect(await cells.count()).toBe(336)
 })
 
 test('narrow screens coarsen a long custom range without truncating or horizontal scrolling', async ({ page }) => {
@@ -441,20 +468,23 @@ test.describe('usage workspace layout', () => {
     const boxes = await usageBoxes(page)
     expect(Math.round(boxes.page.width)).toBe(120 * rem)
 
-    // Activity history and the latency plot are the widest analyses, with unchanged 10rem plots.
+    // Activity and latency split the 12-column band evenly (6:6) with aligned 10rem plots and header legend.
     const activityBox = (await wrapper.boundingBox())!
     const latencyBox = (await latencyChart.boundingBox())!
-    expect(activityBox.width).toBeGreaterThan(60 * rem)
-    expect(latencyBox.width).toBeGreaterThan(30 * rem)
+    expect(activityBox.width).toBeGreaterThan(50 * rem)
+    expect(latencyBox.width).toBeGreaterThan(50 * rem)
+    expect(Math.abs(activityBox.width - latencyBox.width)).toBeLessThanOrEqual(2)
     expect(Math.abs(activityBox.height - 10 * rem)).toBeLessThanOrEqual(1)
     expect(Math.abs(latencyBox.height - 10 * rem)).toBeLessThanOrEqual(1)
     expect(Math.abs(activityBox.y - latencyBox.y)).toBeLessThanOrEqual(1)
     expect(Math.abs(activityBox.y + activityBox.height - latencyBox.y - latencyBox.height)).toBeLessThanOrEqual(1)
+    const activityLegendBox = (await boxes.region('Token activity').locator('.token-activity-ramp').boundingBox())!
+    expect(activityLegendBox.y + activityLegendBox.height).toBeLessThanOrEqual(activityBox.y)
     const cellSize = await wrapper
       .locator('.token-activity-cell')
       .first()
       .evaluate((el) => el.getBoundingClientRect().width)
-    expect(cellSize).toBeLessThanOrEqual(16)
+    expect(cellSize).toBeLessThanOrEqual(22)
 
     // Breakdown donuts stay 10-12rem; the request success trend takes the width instead.
     for (const [name, label] of [
@@ -471,8 +501,8 @@ test.describe('usage workspace layout', () => {
     await expect(availabilityChart).toBeVisible()
     expect(Math.abs((await availabilityChart.boundingBox())!.height - 10 * rem)).toBeLessThanOrEqual(1)
     expect(boxes.availability.width).toBeGreaterThan(boxes.breakdown.width * 2)
-    expect(boxes.breakdown.width).toBeLessThanOrEqual(24 * rem)
-    expect(boxes.models.width).toBeLessThanOrEqual(24 * rem)
+    expect(boxes.breakdown.width).toBeLessThanOrEqual(22 * rem)
+    expect(boxes.models.width).toBeLessThanOrEqual(28 * rem)
 
     await expect(async () => {
       const headers = await keyTable

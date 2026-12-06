@@ -569,7 +569,7 @@ pub async fn execute_gateway_transcription(
         attempt_id: None,
         status_code: None,
         url: Some("/v1/audio/transcriptions".into()),
-        headers: redacted_headers,
+        headers: crate::flight_recorder::WireHeaders::from_json_value(redacted_headers),
         payload: serde_json::Value::Null.into(),
     });
 
@@ -583,7 +583,7 @@ pub async fn execute_gateway_transcription(
         attempt_id: None,
         status_code: None,
         url: None,
-        headers: serde_json::Value::Null,
+        headers: crate::flight_recorder::WireHeaders::Empty,
         payload: redacted_body.into(),
     });
 

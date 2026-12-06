@@ -403,6 +403,12 @@ pub(crate) fn parse_config(payload: &Value) -> ParsedConfig {
             else {
                 continue;
             };
+            if exp
+                .as_object()
+                .is_some_and(|obj| is_orchestrator_experience(name, obj))
+            {
+                continue;
+            }
             parsed.experience_map.insert(name.into(), name.into());
             if let Some(model_id) = exp
                 .pointer("/model/modelId")
@@ -576,6 +582,12 @@ pub(crate) fn build_request_body(
                 let mut cloned = value.clone();
                 if key == "generationConfig" {
                     enforce_thinking_mutual_exclusion(&mut cloned);
+                    // 对齐 CLI 1.5.24 aicode 抓包：generationConfig 显式保留 responseMimeType（默认空串）。
+                    if let Some(gen_cfg) = cloned.as_object_mut() {
+                        gen_cfg
+                            .entry("responseMimeType")
+                            .or_insert_with(|| Value::String(String::new()));
+                    }
                 }
                 out.insert(key.into(), cloned);
             }
@@ -607,6 +619,7 @@ fn enforce_thinking_mutual_exclusion(gen_config: &mut Value) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn infer(
     host: &GuestHost,
     provider: &ProviderSnapshot,
@@ -614,6 +627,7 @@ pub(crate) fn infer(
     body: &Value,
     labels: &Value,
     forced: bool,
+    tool_name_map: Option<&crate::acp::ToolNameMap>,
     state: &mut RouteState,
 ) -> Result<InferOutcome, PluginError> {
     let experience = resolve_experience(state, model).to_owned();
@@ -664,10 +678,37 @@ pub(crate) fn infer(
             }
             return Err(client::upstream_error(status, &resp_headers, &err_bytes));
         }
-        let (decoded, terminal_deltas) = crate::wire::read_inference_response(host, response)?;
+        let (decoded, terminal_deltas) =
+            crate::wire::read_inference_response(host, response, tool_name_map)?;
         return Ok(InferOutcome::Completed(Box::new(decoded), terminal_deltas));
     }
     unreachable!("bounded AICode inference loop always returns within two attempts")
+}
+
+fn is_orchestrator_experience(name: &str, exp: &serde_json::Map<String, Value>) -> bool {
+    if selector::is_orchestrator_id(name) {
+        return true;
+    }
+    if let Some(model) = exp.get("model").and_then(Value::as_object) {
+        if model
+            .get("modelId")
+            .and_then(Value::as_str)
+            .is_some_and(selector::is_orchestrator_id)
+        {
+            return true;
+        }
+        if model
+            .get("displayName")
+            .and_then(Value::as_str)
+            .is_some_and(selector::is_orchestrator_display_name)
+        {
+            return true;
+        }
+    }
+    exp.get("surfaceConfig")
+        .and_then(|surface| surface.get("modelExperiments"))
+        .and_then(|exps| exps.get(selector::PLAN_EXECUTE_CONFIG_EXPERIMENT))
+        .is_some_and(selector::is_plan_execute_experiment)
 }
 
 /// Maps `GET /v1alpha:fetchConfig` (`availableExperiences` + `agySurfaceConfig`) into
@@ -719,6 +760,9 @@ pub(crate) fn discover_from_config(payload: &Value) -> Option<DiscoverResponse> 
         let Some(exp) = by_name.get(name) else {
             continue;
         };
+        if is_orchestrator_experience(name, exp) {
+            continue;
+        }
         let metadata = experience_metadata(exp);
         let slug = selector::user_facing_slug(name);
         let (family, effort) = selector::family_and_effort(slug);
@@ -794,6 +838,9 @@ pub(crate) fn discover_from_config(payload: &Value) -> Option<DiscoverResponse> 
         let Some(exp) = by_name.get(name) else {
             continue;
         };
+        if is_orchestrator_experience(name, exp) {
+            continue;
+        }
         if let Some(model) = models.iter_mut().find(|m| m.id == name) {
             if !model.capabilities.iter().any(|c| c == "media_image") {
                 model.capabilities.push("media_image".into());
@@ -825,6 +872,9 @@ pub(crate) fn discover_from_config(payload: &Value) -> Option<DiscoverResponse> 
         let Some(exp) = by_name.get(name) else {
             continue;
         };
+        if is_orchestrator_experience(name, exp) {
+            continue;
+        }
         let search_meta = json!({"model_id": name});
         if let Some(model) = models.iter_mut().find(|m| m.id == name) {
             if !model.capabilities.iter().any(|c| c == "search") {
@@ -887,20 +937,32 @@ fn experience_metadata(exp: &serde_json::Map<String, Value>) -> BTreeMap<String,
         "modalities".into(),
         json!({"input": input, "output": ["text"]}),
     );
+    let output_limit = model
+        .and_then(|m| m.get("outputTokenLimit"))
+        .and_then(Value::as_i64)
+        .and_then(|n| i32::try_from(n).ok())
+        .filter(|&n| n > 0);
+    if let Some(output_limit) = output_limit {
+        metadata.insert("maxOutputTokens".into(), json!(output_limit));
+    }
     if let Some(limit) = model
         .and_then(|m| m.get("inputTokenLimit"))
         .and_then(Value::as_i64)
         .filter(|&n| n > 0)
     {
-        metadata.insert("limit".into(), json!({"context": limit}));
-    }
-    if let Some(output_limit) = model
-        .and_then(|m| m.get("outputTokenLimit"))
-        .and_then(Value::as_i64)
-        .and_then(|n| i32::try_from(n).ok())
-        .filter(|&n| n > 0)
-    {
-        metadata.insert("maxOutputTokens".into(), json!(output_limit));
+        let experiments: BTreeMap<&str, &Value> = exp
+            .get("surfaceConfig")
+            .and_then(|sc| sc.get("modelExperiments"))
+            .and_then(Value::as_object)
+            .map(|map| map.iter().map(|(k, v)| (k.as_str(), v)).collect())
+            .unwrap_or_default();
+        let compaction_context = crate::catalog::resolve_compaction_context_limit(
+            limit,
+            output_limit.map(i64::from),
+            metadata.get("apiProvider"),
+            &experiments,
+        );
+        metadata.insert("limit".into(), json!({"context": compaction_context}));
     }
     if let Some(supports) = model
         .and_then(|m| m.get("supportsThinking"))
@@ -989,6 +1051,7 @@ mod tests {
             req["generationConfig"]["thinkingConfig"],
             json!({"includeThoughts": true, "thinkingLevel": "MEDIUM"})
         );
+        assert_eq!(req["generationConfig"]["responseMimeType"], "");
         assert!(req.get("project").is_none());
         assert!(req.get("request").is_none());
     }
@@ -1051,6 +1114,8 @@ mod tests {
             model.metadata["reasoning_efforts"],
             json!(["medium", "high"])
         );
+        // 1_048_576 - max(65_536, 40_000) = 983_040 → capped at agy's 256_000 compaction threshold.
+        assert_eq!(model.metadata["limit"], json!({"context": 256_000}));
     }
 
     #[test]
@@ -1131,5 +1196,168 @@ mod tests {
             Some("g1-ultra-tier")
         );
         assert!(!is_insufficient_scope(403, tier_body));
+    }
+
+    #[test]
+    fn filters_orchestrator_experiences_from_aicode_config() {
+        let cfg = json!({
+            "availableExperiences": [
+                {
+                    "name": "gemini-pro-orchestrator",
+                    "model": {
+                        "modelId": "gemini-4-carbon",
+                        "displayName": "Orchestrator"
+                    }
+                },
+                {
+                    "name": "gemini-pro-orchestrator-neon",
+                    "model": {
+                        "modelId": "gemini-pro-orchestrator-neon",
+                        "displayName": "Orchestrator (Neon)"
+                    }
+                },
+                {
+                    "name": "gemini-pro-coordinator",
+                    "model": {
+                        "modelId": "gemini-pro-coordinator",
+                        "displayName": "Coordinator"
+                    }
+                },
+                {
+                    "name": "gemini-flash-worker-agy",
+                    "model": {
+                        "modelId": "gemini-4-hydrogen",
+                        "displayName": "Gemini 4 Hydrogen (Orchestrator)"
+                    }
+                },
+                {
+                    "name": "exp-plan-exec",
+                    "model": {
+                        "modelId": "gemini-4-experimental",
+                        "displayName": "Gemini Experimental"
+                    },
+                    "surfaceConfig": {
+                        "modelExperiments": {
+                            "plan-execute-config": {
+                                "stringValue": "{\"executionModel\": \"MODEL_PLACEHOLDER_M669\"}"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "gemini-4-carbon-high",
+                    "model": {
+                        "modelId": "gemini-4-carbon",
+                        "displayName": "Gemini 4 Carbon (High)"
+                    }
+                },
+                {
+                    "name": "gemini-3.8-flash-medium",
+                    "model": {
+                        "modelId": "gemini-3.8-flash",
+                        "displayName": "Gemini 3.8 Flash (Medium)"
+                    }
+                }
+            ],
+            "agySurfaceConfig": {
+                "agentExperiences": {
+                    "experienceNames": [
+                        "gemini-pro-orchestrator",
+                        "gemini-pro-orchestrator-neon",
+                        "gemini-flash-worker-agy",
+                        "exp-plan-exec",
+                        "gemini-4-carbon-high",
+                        "gemini-3.8-flash-medium"
+                    ],
+                    "defaultExperienceName": "gemini-pro-orchestrator"
+                },
+                "imageGenerationExperiences": {
+                    "experienceNames": ["gemini-pro-orchestrator"]
+                },
+                "webSearchExperiences": {
+                    "experienceNames": ["gemini-pro-coordinator"]
+                }
+            }
+        });
+
+        let parsed = parse_config(&cfg);
+        assert!(
+            !parsed
+                .experience_map
+                .contains_key("gemini-pro-orchestrator")
+        );
+        assert!(!parsed.experience_map.contains_key("exp-plan-exec"));
+        assert_eq!(
+            parsed
+                .experience_map
+                .get("gemini-4-carbon")
+                .map(String::as_str),
+            Some("gemini-4-carbon-high")
+        );
+
+        let discovered = discover_from_config(&cfg).unwrap();
+        let ids: Vec<&str> = discovered.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["gemini-3.8-flash", "gemini-4-carbon"]);
+    }
+
+    #[test]
+    fn discover_from_config_lifts_limit_context_from_surface_model_experiments() {
+        let cfg = json!({
+            "availableExperiences": [
+                {
+                    "name": "claude-opus-5-5-high",
+                    "model": {
+                        "modelId": "claude-opus-5-5",
+                        "displayName": "Claude Opus 5.5 (High)",
+                        "inputTokenLimit": 1000000,
+                        "outputTokenLimit": 128000
+                    },
+                    "surfaceConfig": {
+                        "modelExperiments": {
+                            "CASCADE_USE_EXPERIMENT_CHECKPOINTER": {
+                                "stringValue": "{\"enabled\":true,\"max_token_limit\":\"256000\"}"
+                            },
+                            "CASCADE_USE_EXPERIMENT_CHECKPOINTER/claude-1m_840k": {
+                                "stringValue": "{\"enabled\":true,\"max_token_limit\":\"840000\"}"
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "gemini-3-flash",
+                    "model": {
+                        "modelId": "gemini-3-flash",
+                        "displayName": "Gemini 3 Flash",
+                        "inputTokenLimit": 1048576,
+                        "outputTokenLimit": 65536
+                    },
+                    "surfaceConfig": {
+                        "modelExperiments": {
+                            "CASCADE_USE_EXPERIMENT_CHECKPOINTER": {
+                                "stringValue": "{\"enabled\":true,\"max_token_limit\":\"128000\"}"
+                            }
+                        }
+                    }
+                }
+            ],
+            "agySurfaceConfig": {
+                "agentExperiences": {
+                    "experienceNames": ["claude-opus-5-5-high", "gemini-3-flash"]
+                }
+            }
+        });
+        let discovered = discover_from_config(&cfg).unwrap();
+        let opus = discovered
+            .models
+            .iter()
+            .find(|m| m.id == "claude-opus-5-5")
+            .unwrap();
+        assert_eq!(opus.metadata["limit"], json!({"context": 840_000}));
+        let flash = discovered
+            .models
+            .iter()
+            .find(|m| m.id == "gemini-3-flash")
+            .unwrap();
+        assert_eq!(flash.metadata["limit"], json!({"context": 128_000}));
     }
 }

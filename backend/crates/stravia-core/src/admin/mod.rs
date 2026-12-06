@@ -32,6 +32,7 @@ mod observation_masking;
 mod observation_test_support;
 #[cfg(feature = "test-support")]
 pub use observation_test_support::SeededInteraction;
+pub mod provider_account_hold;
 pub mod provider_allowance;
 mod provider_connection;
 pub(crate) mod routes;
@@ -43,6 +44,9 @@ pub mod worker_components;
 pub mod worker_models;
 pub mod workers;
 
+pub use crate::flight_recorder::{
+    PlatformErrorDetail, PlatformErrorPage, PlatformErrorQuery, PlatformErrorSummary,
+};
 pub use crate::interaction_observation::CredentialVisibility;
 pub use crate::interaction_observation::{
     BundleRequest, BundleResourceKind, BundleStream, ClearHistoryResult, ClientErrorDetail,
@@ -59,6 +63,7 @@ pub use crate::interaction_observation::{
     UpstreamErrorDetail, UpstreamErrorPage, UpstreamErrorQuery, UpstreamErrorSummary,
     UsageCoverage,
 };
+pub use crate::performance::PerformanceRecordingState;
 pub use money::{ProviderCostPlanInput, provider_cost_plan_value};
 pub use provider_connection::{
     ProviderConfigurationPreview, ProviderConfigurationPreviewInput, ProviderConnectionCheckInput,

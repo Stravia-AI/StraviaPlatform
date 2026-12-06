@@ -881,7 +881,7 @@ pub(crate) enum RunEvent {
         attempt_id: Option<String>,
         status_code: Option<u16>,
         url: Option<String>,
-        headers: Value,
+        headers: crate::flight_recorder::WireHeaders,
         payload: WirePayload,
     },
     ObservationGap {
@@ -1092,6 +1092,13 @@ pub(crate) struct VisibleContent {
     pub(crate) digest: crate::content_store::ContentDigest,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParentLinkKind {
+    Confirmed,
+    Inferred,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InteractionSummary {
     /// Durable diagnostic/native metadata, never an execution parent override.
@@ -1100,6 +1107,10 @@ pub struct InteractionSummary {
     pub id: String,
     pub root_id: String,
     pub parent_interaction_id: Option<String>,
+    /// Backend-authoritative link kind for `parent_interaction_id` so UI does not
+    /// infer edge semantics from `generation_root_id` equality across compactions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_link_kind: Option<ParentLinkKind>,
     pub generation_root_id: Option<String>,
     pub first_route_id: String,
     pub first_model_display_name: Option<String>,
@@ -1211,6 +1222,8 @@ pub struct RunDetail {
     pub usage: ConfirmedUsage,
     pub events: Vec<ObservationEvent>,
     pub trace: Option<TraceManifest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_ops: Vec<crate::flight_recorder::LinkedPlatformOpRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1290,8 +1303,12 @@ pub struct RejectionDetail {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DebugState {
-    pub enabled: bool,
+    pub always_on: bool,
+    pub rolling_window_secs: u64,
+    pub rolling_bytes: u64,
+    pub pinned_bytes: u64,
     pub retained_bytes: u64,
+    pub pinned_error_count: u64,
     pub partial_trace_count: u64,
     pub retention_days: u32,
 }
@@ -1308,6 +1325,7 @@ pub struct ClearHistoryResult {
 pub enum BundleResourceKind {
     Interaction,
     RejectedRequest,
+    PlatformOp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

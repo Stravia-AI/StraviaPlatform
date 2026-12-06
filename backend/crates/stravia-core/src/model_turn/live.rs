@@ -705,17 +705,21 @@ fn execute_inner(
             let cache = gateway.model_cache.read().await;
             match input.authorization {
                 ModelTurnAuthorization::RouteBinding => cache.resolve(&input.request.model),
-                ModelTurnAuthorization::CapabilityGrant => cache
-                    .models
-                    .iter()
-                    .find(|route| route.id.as_str() == input.request.model.as_str()),
+                ModelTurnAuthorization::CapabilityGrant | ModelTurnAuthorization::AdminInternal => {
+                    cache
+                        .models
+                        .iter()
+                        .find(|route| route.id.as_str() == input.request.model.as_str())
+                }
             }
             .cloned()
         }
         .ok_or_else(|| ModelTurnError::new("model_not_found", "Model is unavailable"))?;
 
-        if input.authorization == ModelTurnAuthorization::CapabilityGrant
-            && stravia_media::contains_images(&input.request)
+        if matches!(
+            input.authorization,
+            ModelTurnAuthorization::CapabilityGrant | ModelTurnAuthorization::AdminInternal
+        ) && stravia_media::contains_images(&input.request)
             && !stravia_protocol_codec::codec::open_responses::hosted_image_generation_requested(
                 &input.request,
             )
@@ -739,6 +743,10 @@ fn execute_inner(
                     .authorize_principal_capability(&input.principal)
                     .await
             }
+            ModelTurnAuthorization::AdminInternal => Ok(crate::proxy::security::ModelAccessGrant {
+                api_key_id: None,
+                api_key_name: None,
+            }),
         }
         .map_err(model_turn_gateway_error)?;
 
@@ -852,6 +860,51 @@ fn execute_inner(
                             input.deadline.clone(),
                             upstream_state,
                         );
+                        if let Some(observer) = input.observer.as_ref() {
+                            let candidates = route
+                                .targets
+                                .iter()
+                                .map(|candidate| {
+                                    let target_id =
+                                        crate::router::selector::persisted_target_key(candidate);
+                                    let is_disabled = !candidate.enabled;
+                                    let is_excluded = excluded.contains(&target_id);
+                                    let exclusion_reason = if is_disabled {
+                                        Some("target_disabled".to_owned())
+                                    } else if is_excluded {
+                                        Some("excluded_after_failure".to_owned())
+                                    } else {
+                                        None
+                                    };
+                                    crate::flight_recorder::RoutingCandidateDecision {
+                                        target_id,
+                                        provider_id: candidate
+                                            .provider_id()
+                                            .map(ToString::to_string),
+                                        model_id: Some(candidate.model_str().to_owned()),
+                                        eligible: !is_disabled && !is_excluded,
+                                        exclusion_reason,
+                                    }
+                                })
+                                .collect();
+                            observer.record_checkpoint(
+                                crate::flight_recorder::DecisionCheckpoint::RoutingSelection {
+                                    route_id: route.model_id.to_string(),
+                                    strategy: Some(route.balance.clone()),
+                                    affinity_hit: prepared
+                                        .websocket_affinity
+                                        .as_ref()
+                                        .map(|_| "session_affinity".to_owned()),
+                                    candidates,
+                                    selected_target_id: Some(
+                                        crate::router::selector::selected_target_key(&target),
+                                    ),
+                                    failover_reason: last_error
+                                        .as_ref()
+                                        .map(|prev| prev.error.code.clone()),
+                                },
+                            );
+                        }
                         begin_attempt(
                             gateway,
                             &route,
@@ -878,7 +931,23 @@ fn execute_inner(
                         attempts.accept_current();
                         return Ok(turn);
                     }
-                    Err(failure) => failure,
+                    Err(failure) => {
+                        if let Some(observer) = input.observer.as_ref() {
+                            observer.record_error_cause(crate::flight_recorder::ErrorCause {
+                                layer: "routing".into(),
+                                component: crate::router::selector::selected_target_key(&target),
+                                plugin_id: None,
+                                plugin_digest: None,
+                                code: failure.error.code.clone(),
+                                kind: "attempt_failure".into(),
+                                retryable: true,
+                                http_status: failure.error.upstream_status,
+                                upstream_code: None,
+                                message: failure.error.message.clone(),
+                            });
+                        }
+                        failure
+                    }
                 };
                 if failure.error.code == "target_rpm_busy" {
                     attempts.release_unsent_exception();
@@ -1122,6 +1191,8 @@ struct PreparedAttempt {
     /// ADR-0073：最近一次实际执行的连接凭据代际；重试会重取快照，必须与
     /// 被拒的那次执行一致，不能复用首个 lease 的版本。
     attempt_credential_version: Option<crate::db::models::ProviderCredentialVersion>,
+    /// ADR-0111：最近一次实际执行的账号挂起条件写上下文。
+    attempt_account_hold: Option<AttemptAccountHoldContext>,
     response_continuation_available: Arc<AtomicBool>,
     first_token_timed_out: Option<Arc<AtomicBool>>,
     upstream_state: Arc<AtomicU8>,
@@ -1132,6 +1203,43 @@ struct PreparedAttempt {
     sent: Arc<AtomicBool>,
 }
 
+#[derive(Clone)]
+struct AttemptAccountHoldContext {
+    provider_revision: i64,
+    oauth_connection_id: Option<String>,
+    started_at_micros: i64,
+    source_operation: &'static str,
+    account_label: Option<String>,
+}
+
+impl AttemptAccountHoldContext {
+    fn from_execution(execution: &PreparedVendorExecution) -> Self {
+        Self {
+            provider_revision: execution.credential_version().provider_revision,
+            oauth_connection_id: execution.oauth_connection_id().map(str::to_owned),
+            started_at_micros: execution.started_at_micros(),
+            source_operation: execution.operation_name(),
+            account_label: execution.account_label_hint(),
+        }
+    }
+
+    fn to_evidence(
+        &self,
+        signal: &stravia_vendor_sdk::AccountHoldSignal,
+    ) -> crate::db::models::ProviderAccountHoldEvidence {
+        crate::db::models::ProviderAccountHoldEvidence {
+            provider_revision: self.provider_revision,
+            oauth_connection_id: self.oauth_connection_id.clone(),
+            started_at_micros: self.started_at_micros,
+            reason: signal.reason,
+            source_operation: self.source_operation.to_owned(),
+            account_label: self.account_label.clone(),
+            action_url: signal.action_url.clone(),
+            learn_more_url: signal.learn_more_url.clone(),
+        }
+    }
+}
+
 struct AttemptFailure {
     error: Box<ModelTurnError>,
     diagnostic: Box<crate::interaction_observation::FailureDiagnostic>,
@@ -1140,6 +1248,7 @@ struct AttemptFailure {
     try_next_target: bool,
     retry_after: Option<Duration>,
     transport_failure: Option<TransportFailure>,
+    account_hold: Option<stravia_vendor_sdk::AccountHoldSignal>,
 }
 
 impl AttemptFailure {
@@ -1163,6 +1272,7 @@ impl AttemptFailure {
             try_next_target: true,
             retry_after: None,
             transport_failure: None,
+            account_hold: None,
         }
     }
 
@@ -1185,11 +1295,17 @@ impl AttemptFailure {
             try_next_target: false,
             retry_after,
             transport_failure: None,
+            account_hold: None,
         }
     }
 
     fn with_transport_failure(mut self, transport_failure: Option<TransportFailure>) -> Self {
         self.transport_failure = transport_failure;
+        self
+    }
+
+    fn with_account_hold(mut self, signal: stravia_vendor_sdk::AccountHoldSignal) -> Self {
+        self.account_hold = Some(signal);
         self
     }
 
@@ -1216,6 +1332,7 @@ impl AttemptFailure {
             try_next_target: false,
             retry_after: None,
             transport_failure: None,
+            account_hold: None,
         }
     }
 
@@ -1595,10 +1712,29 @@ async fn prepare_attempt(
         target_key.as_str(),
         session_affinity
             .as_deref()
+            .or_else(|| lineage.client_conversation().map(|c| c.id.as_str()))
             .or(lineage.generation_root_id())
             .unwrap_or(model_turn_id),
     ));
     let mut metadata = BTreeMap::new();
+    if let Some(alias) = input.tool_feedback_alias.as_deref()
+        && !compact
+        && execution.supports_tool_feedback()
+        && !provider_request
+            .tools
+            .iter()
+            .flatten()
+            .any(|tool| tool.name == alias)
+        && !continuation_fallback
+            .iter()
+            .flat_map(|r| r.tools.iter().flatten())
+            .any(|tool| tool.name == alias)
+    {
+        metadata.insert(
+            stravia_vendor_sdk::tool_feedback::OPTION.into(),
+            alias.into(),
+        );
+    }
     lineage.project_vendor_metadata(&mut metadata, &input.principal, target_key.as_str());
     metadata.insert(
         "transport_affinity".into(),
@@ -1699,6 +1835,7 @@ async fn prepare_attempt(
         execution: Some(execution.clone()),
         pinned_execution: execution.clone(),
         attempt_credential_version: Some(execution.credential_version()),
+        attempt_account_hold: Some(AttemptAccountHoldContext::from_execution(&execution)),
         response_continuation_available,
         first_token_timed_out: None,
         upstream_state: Arc::new(AtomicU8::new(UPSTREAM_NOT_STARTED)),
@@ -1959,6 +2096,9 @@ async fn begin_attempt(
             .as_ref()
             .unwrap_or(&prepared.request),
     );
+    let tool_feedback_enabled = prepared
+        .metadata
+        .contains_key(stravia_vendor_sdk::tool_feedback::OPTION);
     let target_identity = TargetIdentity {
         actual_model: prepared.actual_model.clone(),
         provider_id: prepared.route.provider_id.clone(),
@@ -2087,6 +2227,7 @@ async fn begin_attempt(
         Ok(Ok(ready)) => {
             driver.deadline_guard = Some(deadline_guard);
             Ok(ModelTurn {
+                tool_feedback_enabled,
                 model_turn_id,
                 provider_request: effective_request,
                 route: route_context,
@@ -2173,7 +2314,8 @@ async fn drive_vendor_attempt(
                     worker_cost: None,
                     cost_basis: prepared.cost_basis,
                     billing: prepared.billing.clone(),
-                    api_key_id: Some(prepared.api_key_id.clone()),
+                    api_key_id: (prepared.authorization != ModelTurnAuthorization::AdminInternal)
+                        .then(|| prepared.api_key_id.clone()),
                     currency: gateway.custom_currency_snapshot(),
                     route_purpose: prepared.route_purpose,
                 },
@@ -2258,6 +2400,7 @@ async fn drive_vendor_attempt(
                             terminal_output,
                             failure_observer.as_ref(),
                             prepared.attempt_credential_version,
+                            prepared.attempt_account_hold.as_ref(),
                             prepared
                                 .model_turn_registration
                                 .as_deref()
@@ -2286,6 +2429,7 @@ async fn drive_vendor_attempt(
                         terminal_output,
                         failure_observer.as_ref(),
                         prepared.attempt_credential_version,
+                        prepared.attempt_account_hold.as_ref(),
                         prepared
                             .model_turn_registration
                             .as_deref()
@@ -2377,6 +2521,7 @@ async fn drive_vendor_attempt(
                     terminal_output,
                     failure_observer.as_ref(),
                     prepared.attempt_credential_version,
+                    prepared.attempt_account_hold.as_ref(),
                     prepared
                         .model_turn_registration
                         .as_deref()
@@ -2411,6 +2556,7 @@ async fn drive_vendor_attempt(
                     &prepared.pinned_execution,
                     operation_cancellation.clone(),
                     deadline.clone(),
+                    failure_observer.as_ref(),
                 );
                 let refreshed = tokio::select! {
                     biased;
@@ -2442,6 +2588,7 @@ async fn drive_vendor_attempt(
                     terminal_output,
                     failure_observer.as_ref(),
                     prepared.attempt_credential_version,
+                    prepared.attempt_account_hold.as_ref(),
                     prepared
                         .model_turn_registration
                         .as_deref()
@@ -2487,6 +2634,7 @@ async fn drive_vendor_attempt(
                     terminal_output,
                     failure_observer.as_ref(),
                     prepared.attempt_credential_version,
+                    prepared.attempt_account_hold.as_ref(),
                     prepared
                         .model_turn_registration
                         .as_deref()
@@ -2565,16 +2713,25 @@ async fn finish_vendor_failure(
     terminal_output: tokio::sync::mpsc::OwnedPermit<VendorPublishedResult>,
     observer: Option<&crate::interaction_observation::RunObserver>,
     credential_version: Option<crate::db::models::ProviderCredentialVersion>,
+    account_hold_context: Option<&AttemptAccountHoldContext>,
     atomic_lease: Option<&crate::plugin::atomic_lease::AtomicLeaseGuard>,
 ) {
-    // ADR-0073：上游确认的凭据拒绝 → 持久化 Provider 失效。OAuth 恢复路径
-    // 在此之前已尝试刷新；走到这里的拒绝即恢复耗尽后的终态。条件写失败只
-    // 记 warn，不改变本失败的既有处理。
-    if failure.error.code == "provider_auth_error"
+    // ADR-0111：上游确定性账号受限/需验证证据 → 持久化账号挂起，不走凭据失效。
+    if let Some(signal) = failure.account_hold.as_ref()
+        && let Some(context) = account_hold_context
+        && let Some(provider_id) = target.provider_id()
+    {
+        gateway
+            .record_provider_account_hold(provider_id.as_str(), context.to_evidence(signal))
+            .await;
+    } else if failure.error.code == "provider_auth_error"
         && failure.is_upstream()
         && let Some(version) = credential_version
         && let Some(provider_id) = target.provider_id()
     {
+        // ADR-0073：上游确认的凭据拒绝 → 持久化 Provider 失效。OAuth 恢复路径
+        // 在此之前已尝试刷新；走到这里的拒绝即恢复耗尽后的终态。条件写失败只
+        // 记 warn，不改变本失败的既有处理。
         gateway
             .mark_provider_credential_invalid(provider_id.as_str(), version)
             .await;
@@ -2615,6 +2772,18 @@ async fn finish_vendor_failure(
 fn classify_vendor_error(error: anyhow::Error) -> AttemptFailure {
     match error.downcast::<RuntimeError>() {
         Ok(error) => {
+            if let Some(signal) = error.account_hold_signal() {
+                return AttemptFailure::upstream(
+                    stravia_runtime_contract::protocol::ir::AiErrorKind::AuthorizationError,
+                    error.upstream_status(),
+                    "provider_account_held",
+                    "Provider account requires manual intervention",
+                    None,
+                )
+                .with_status(error.upstream_status())
+                .with_diagnostic_message(error.diagnostic_message().map(str::to_owned))
+                .with_account_hold(signal);
+            }
             if error.is_upstream_failure() {
                 return classify_upstream_failure(
                     error.model_error_kind(),
@@ -2695,6 +2864,18 @@ fn classify_vendor_kind(
     upstream_status: Option<u16>,
     diagnostic_message: Option<String>,
 ) -> AttemptFailure {
+    if let Some(signal) = kind.account_hold_signal() {
+        return AttemptFailure::upstream(
+            stravia_runtime_contract::protocol::ir::AiErrorKind::AuthorizationError,
+            upstream_status,
+            "provider_account_held",
+            "Provider account requires manual intervention",
+            None,
+        )
+        .with_status(upstream_status)
+        .with_diagnostic_message(diagnostic_message)
+        .with_account_hold(signal);
+    }
     let model_error_kind = kind.model_error_kind();
     let retry_after = kind.retry_after();
     let transport_failure = kind.transport_failure();

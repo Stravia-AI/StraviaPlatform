@@ -63,15 +63,21 @@ impl DiscoveredModels {
 pub(super) async fn discover_provider_models(
     gw: &Gateway,
     provider_id: &str,
+    operation_sink: Option<std::sync::Arc<dyn crate::flight_recorder::OperationSink>>,
 ) -> Result<DiscoveredModels, RouteModelDiscoveryError> {
     let cancellation = gw.lifecycle.cancellation.clone();
     let deadline = stravia_runtime_contract::Deadline::fixed_after(DISCOVERY_TIMEOUT);
+    let make_context = || {
+        let mut ctx = VendorCallContext::new(cancellation.clone(), deadline.clone());
+        ctx.operation_sink = operation_sink.clone();
+        ctx
+    };
     let mut prepared = gw
         .prepare_vendor_execution(
             provider_id,
             None,
             stravia_vendor_sdk::Operation::Discover,
-            &VendorCallContext::new(cancellation.clone(), deadline.clone()),
+            &make_context(),
         )
         .await
         .map_err(|error| RouteModelDiscoveryError::setup(provider_id, error))?;
@@ -109,7 +115,7 @@ pub(super) async fn discover_provider_models(
                 VendorRequest::Discover(stravia_vendor_sdk::DiscoverRequest {
                     cursor: cursor.clone(),
                 }),
-                &VendorCallContext::new(cancellation.clone(), deadline.clone()),
+                &make_context(),
             )
             .await
         {
@@ -132,7 +138,7 @@ pub(super) async fn discover_provider_models(
                     provider_id,
                     None,
                     stravia_vendor_sdk::Operation::Discover,
-                    &VendorCallContext::new(cancellation.clone(), deadline.clone()),
+                    &make_context(),
                 )
                 .await
                 .map_err(|error| RouteModelDiscoveryError::setup(provider_id, error))?;

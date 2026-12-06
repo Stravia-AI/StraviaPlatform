@@ -15,6 +15,7 @@ pub struct MarketplaceView {
     pub sources: Vec<PluginSourceSummary>,
     pub entries: Vec<MarketplaceEntry>,
     pub update_count: usize,
+    pub refreshing: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -155,6 +156,10 @@ pub(super) fn compatibility(release: &CatalogRelease) -> Option<String> {
 impl PluginMarketplace {
     pub async fn view(&self, gw: &Gateway) -> Result<MarketplaceView, MarketError> {
         let mut sources = self.store.list_sources().await.map_err(storage_error)?;
+        for source in &mut sources {
+            source.refreshing = self.is_source_refreshing(&source.id);
+        }
+        let refreshing = sources.iter().any(|source| source.refreshing);
         let installed = gw.vendor_plugins.list(gw).await.map_err(storage_error)?;
         let installed: HashMap<_, _> = installed
             .into_iter()
@@ -332,6 +337,7 @@ impl PluginMarketplace {
             sources,
             entries,
             update_count,
+            refreshing,
         })
     }
 }

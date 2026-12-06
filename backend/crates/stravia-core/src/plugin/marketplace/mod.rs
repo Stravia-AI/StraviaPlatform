@@ -15,11 +15,12 @@ use crate::{
         distribution::{self, CatalogRelease},
     },
 };
-use client::{MarketClient, Repository};
+use client::{MarketClient, MarketSession, Release, ReleaseAsset, Repository};
+use futures::{StreamExt, stream};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -28,8 +29,18 @@ use tokio::sync::Semaphore;
 const CATALOG: &str = "stravia-plugin-catalog.json";
 const SIGNATURE: &str = "stravia-plugin-catalog.json.minisig";
 const PUBLIC_KEY: &str = "stravia-plugin-catalog.pub";
+pub const OFFICIAL_SOURCE_ID: &str = "1350654373";
 const OFFICIAL_ID: u64 = 1350654373;
 const PREVIEW_TTL: i64 = 15 * 60;
+const MAX_CACHED_CATALOGS: usize = 100;
+const MAX_CONCURRENT_CATALOG_FETCHES: usize = 8;
+const MAX_CONCURRENT_SOURCE_REFRESHES: usize = 4;
+pub(crate) const SUCCESS_CACHE_TTL_SECS: i64 = 60 * 60;
+pub(crate) const FAILURE_RETRY_DELAY_SECS: i64 = 15 * 60;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MarketError {
@@ -102,6 +113,8 @@ pub struct PluginSourceSummary {
     pub checked_at: Option<i64>,
     pub succeeded_at: Option<i64>,
     pub error: Option<MarketError>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub refreshing: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CachedCatalog {
@@ -112,6 +125,20 @@ pub struct CachedCatalog {
     pub prerelease: bool,
     pub catalog: Vec<u8>,
     pub signature: String,
+    #[serde(default)]
+    pub catalog_asset_id: Option<u64>,
+    #[serde(default)]
+    pub signature_asset_id: Option<u64>,
+    #[serde(default)]
+    pub public_key_asset_id: Option<u64>,
+    #[serde(default)]
+    pub public_key_size: Option<u64>,
+    #[serde(default)]
+    pub catalog_updated_at: Option<String>,
+    #[serde(default)]
+    pub signature_updated_at: Option<String>,
+    #[serde(default)]
+    pub public_key_updated_at: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SourcePreview {
@@ -141,7 +168,38 @@ pub struct PluginMarketplace {
     install_sessions: Mutex<HashMap<String, (String, i64)>>,
     previews: Mutex<HashMap<String, PendingSource>>,
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    active_refreshes: Arc<Mutex<HashMap<String, usize>>>,
 }
+
+struct ActiveRefreshGuard {
+    active: Arc<Mutex<HashMap<String, usize>>>,
+    source_id: String,
+}
+
+impl ActiveRefreshGuard {
+    fn acquire(active: &Arc<Mutex<HashMap<String, usize>>>, source_id: &str) -> Self {
+        let mut guard = active.lock();
+        *guard.entry(source_id.to_owned()).or_insert(0) += 1;
+        Self {
+            active: Arc::clone(active),
+            source_id: source_id.to_owned(),
+        }
+    }
+}
+
+impl Drop for ActiveRefreshGuard {
+    fn drop(&mut self) {
+        let mut guard = self.active.lock();
+        if let Some(count) = guard.get_mut(&self.source_id) {
+            if *count <= 1 {
+                guard.remove(&self.source_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 impl PluginMarketplace {
     pub fn new(store: Arc<PluginStore>, client: MarketClient) -> Self {
         Self {
@@ -151,7 +209,46 @@ impl PluginMarketplace {
             install_sessions: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
             refresh_locks: Mutex::new(HashMap::new()),
+            active_refreshes: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn is_source_refreshing(&self, source_id: &str) -> bool {
+        self.active_refreshes
+            .lock()
+            .get(source_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    /// 异步触发单个源的后台刷新（遵循 `marketplace_background_refresh` 开关），不阻塞调用方。
+    pub fn spawn_source_refresh(self: &Arc<Self>, gw: &Gateway, source_id: String) {
+        if !gw.config.marketplace_background_refresh {
+            return;
+        }
+        let marketplace = Arc::clone(self);
+        let cancel = gw.lifecycle.cancellation.clone();
+        gw.lifecycle.spawn(async move {
+            let source = match marketplace.store.get_source(&source_id).await {
+                Ok(Some(source)) if source.enabled => source,
+                Ok(_) => return,
+                Err(error) => {
+                    tracing::warn!(%source_id, %error, "Failed to load plugin source for background refresh");
+                    return;
+                }
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                result = marketplace.refresh_source(source) => {
+                    if let Err(error) = result
+                        && error.code != "source_changed"
+                    {
+                        tracing::warn!(%source_id, %error, "Background plugin source refresh failed");
+                    }
+                }
+            }
+        });
     }
     pub async fn initialize_official(&self, include_prerelease: bool) -> Result<(), MarketError> {
         let id = OFFICIAL_ID.to_string();
@@ -175,6 +272,7 @@ impl PluginMarketplace {
             checked_at: None,
             succeeded_at: None,
             error: None,
+            refreshing: false,
         });
         if expected.is_some() && source.fingerprint != fingerprint {
             source.trust_revision += 1;
@@ -235,102 +333,102 @@ impl PluginMarketplace {
         Ok(())
     }
     pub async fn list_sources(&self) -> Result<Vec<PluginSourceSummary>, MarketError> {
-        self.store.list_sources().await.map_err(storage_error)
+        let mut sources = self.store.list_sources().await.map_err(storage_error)?;
+        for source in &mut sources {
+            source.refreshing = self.is_source_refreshing(&source.id);
+        }
+        Ok(sources)
     }
+
     async fn fetch_preview(
         &self,
         url: &str,
         expected: Option<&str>,
         previous: Option<String>,
     ) -> Result<SourcePreview, MarketError> {
-        let repo = self.client.resolve_repository(url).await?;
-        let mut found = None;
+        let session = self.client.open_session().await?;
+        let repo = session.resolve_repository(url).await?;
+        let mut candidates = Vec::new();
         for page in 1..=10 {
-            let releases = self.client.releases(&repo, page).await?;
+            let releases = session.releases(&repo, page).await?;
             let last = releases.len() < 100;
             for release in releases.into_iter().filter(|r| !r.draft) {
-                if !release.assets.iter().any(|a| a.name == CATALOG) {
-                    continue;
-                }
-                let key = self
-                    .client
-                    .asset(&repo, &release, PUBLIC_KEY, 4096, None)
-                    .await?;
-                let key = String::from_utf8(key)
-                    .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
-                let fingerprint = distribution::public_key_fingerprint(&key)
-                    .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
-                if found.is_none()
-                    && expected.is_some_and(|s| !s.trim().eq_ignore_ascii_case(&fingerprint))
-                {
-                    return Err(MarketError::new(
-                        "signature_invalid",
-                        "Public key fingerprint does not match the supplied fingerprint",
-                    ));
-                }
-                if found
-                    .as_ref()
-                    .is_some_and(|p: &SourcePreview| p.fingerprint != fingerprint)
-                {
-                    continue;
-                }
-                let bytes = self
-                    .client
-                    .asset(&repo, &release, CATALOG, 256 * 1024, None)
-                    .await?;
-                let sig = self
-                    .client
-                    .asset(&repo, &release, SIGNATURE, 4096, None)
-                    .await?;
-                let sig = String::from_utf8(sig)
-                    .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
-                let catalog = distribution::verify_catalog(&bytes, &sig, &key)
-                    .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
-                if catalog.repository_id != repo.id || catalog.release_tag != release.tag {
-                    return Err(MarketError::new(
-                        "source_identity_changed",
-                        "Catalog repository or release does not match",
-                    ));
-                }
-                if let Some(existing) = &mut found {
-                    let existing: &mut SourcePreview = existing;
-                    if existing.fingerprint != fingerprint {
-                        continue;
-                    }
-                    if existing.releases.len() + catalog.releases.len() > 1000 {
-                        return Err(MarketError::new(
-                            "resource_limit",
-                            "Source preview contains too many releases",
-                        ));
-                    }
-                    existing.releases.extend(catalog.releases);
-                } else {
-                    found = Some(SourcePreview {
-                        preview_id: uuid::Uuid::new_v4().to_string(),
-                        id: repo.id.to_string(),
-                        repository_id: repo.id,
-                        repository: repo.name.clone(),
-                        url: repo.url.clone(),
-                        public_key: key,
-                        fingerprint,
-                        mirrored: repo.mirrored,
-                        releases: catalog.releases,
-                        previous_fingerprint: previous.clone(),
-                    });
+                if release.assets.iter().any(|a| a.name == CATALOG) {
+                    candidates.push(release);
                 }
             }
             if last {
                 break;
             }
         }
-        found.ok_or_else(|| {
-            MarketError::new(
+        let Some(first) = candidates.first() else {
+            return Err(MarketError::new(
                 "not_cataloged",
                 format!(
                     "This repository has not published a plugin catalog: {}/releases",
                     repo.url
                 ),
-            )
+            ));
+        };
+        let first_key = session.asset(&repo, first, PUBLIC_KEY, 4096, None).await?;
+        let first_key = String::from_utf8(first_key)
+            .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+        let fingerprint = distribution::public_key_fingerprint(&first_key)
+            .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+        if expected.is_some_and(|s| !s.trim().eq_ignore_ascii_case(&fingerprint)) {
+            return Err(MarketError::new(
+                "signature_invalid",
+                "Public key fingerprint does not match the supplied fingerprint",
+            ));
+        }
+
+        let (first_bytes, first_sig) = tokio::try_join!(
+            session.asset(&repo, first, CATALOG, 256 * 1024, None),
+            session.asset(&repo, first, SIGNATURE, 4096, None),
+        )?;
+        let first_sig = String::from_utf8(first_sig)
+            .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+        let first_catalog = distribution::verify_catalog(&first_bytes, &first_sig, &first_key)
+            .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+        if first_catalog.repository_id != repo.id || first_catalog.release_tag != first.tag {
+            return Err(MarketError::new(
+                "source_identity_changed",
+                "Catalog repository or release does not match",
+            ));
+        }
+        let mut all_releases = first_catalog.releases;
+        let tail = candidates.into_iter().skip(1).collect::<Vec<_>>();
+        let session_ref = &session;
+        let repo_ref = &repo;
+        let fingerprint_ref = &fingerprint;
+        let mut fetched = stream::iter(tail)
+            .map(|release| async move {
+                fetch_preview_release(session_ref, repo_ref, release, fingerprint_ref).await
+            })
+            .buffered(MAX_CONCURRENT_CATALOG_FETCHES);
+        while let Some(result) = fetched.next().await {
+            if let Some(catalog_releases) = result? {
+                if all_releases.len() + catalog_releases.len() > 1000 {
+                    return Err(MarketError::new(
+                        "resource_limit",
+                        "Source preview contains too many releases",
+                    ));
+                }
+                all_releases.extend(catalog_releases);
+            }
+        }
+        drop(fetched);
+        Ok(SourcePreview {
+            preview_id: uuid::Uuid::new_v4().to_string(),
+            id: repo.id.to_string(),
+            repository_id: repo.id,
+            repository: repo.name,
+            url: repo.url,
+            public_key: first_key,
+            fingerprint,
+            mirrored: repo.mirrored,
+            releases: all_releases,
+            previous_fingerprint: previous,
         })
     }
     fn save_preview(
@@ -501,6 +599,7 @@ impl PluginMarketplace {
                 checked_at: None,
                 succeeded_at: None,
                 error: None,
+                refreshing: false,
             }
         };
         self.store
@@ -563,8 +662,11 @@ impl PluginMarketplace {
         if let Some(v) = enabled {
             source.enabled = v;
         }
-        if let Some(v) = include_prerelease {
+        if let Some(v) = include_prerelease
+            && source.include_prerelease != v
+        {
             source.include_prerelease = v;
+            source.succeeded_at = None;
         }
         self.store
             .put_source(&source, Some(&expected))
@@ -595,7 +697,7 @@ impl PluginMarketplace {
         gw: &Gateway,
         id: Option<&str>,
     ) -> Result<MarketplaceView, MarketError> {
-        let sources = self.list_sources().await?;
+        let sources = self.store.list_sources().await.map_err(storage_error)?;
         if let Some(id) = id {
             let source = sources
                 .iter()
@@ -608,34 +710,38 @@ impl PluginMarketplace {
                     .unwrap_or_else(|| MarketError::new("source_disabled", "Source is disabled")));
             }
         }
-        let mut failure = None;
-        for source in sources
+        let targets = sources
             .into_iter()
             .filter(|s| s.enabled && id.is_none_or(|id| id == s.id))
-        {
-            let source_id = source.id.clone();
-            if let Err(error) = self.refresh_source(source).await
-                && error.code != "source_changed"
-            {
-                tracing::warn!(%source_id, %error, "Failed to refresh plugin source");
-                failure.get_or_insert(error);
-            }
-        }
-        if let Some(error) = failure {
-            return Err(error);
-        }
+            .collect::<Vec<_>>();
+        self.refresh_sources(targets).await?;
         self.view(gw).await
     }
+
     pub async fn refresh_due(&self, _gw: &Gateway) -> Result<(), MarketError> {
-        let mut failure = None;
-        for source in self
+        let current_ts = now();
+        let targets = self
+            .store
             .list_sources()
-            .await?
+            .await
+            .map_err(storage_error)?
             .into_iter()
-            .filter(|s| s.enabled && s.succeeded_at.is_none_or(|t| now() - t >= 86400))
-        {
-            let source_id = source.id.clone();
-            if let Err(error) = self.refresh_source(source).await
+            .filter(|s| source_is_due(s, current_ts))
+            .collect::<Vec<_>>();
+        self.refresh_sources(targets).await
+    }
+
+    async fn refresh_sources(&self, targets: Vec<PluginSourceSummary>) -> Result<(), MarketError> {
+        let mut failure = None;
+        let mut stream = stream::iter(targets)
+            .map(|source| async move {
+                let source_id = source.id.clone();
+                let result = self.refresh_source(source).await;
+                (source_id, result)
+            })
+            .buffered(MAX_CONCURRENT_SOURCE_REFRESHES);
+        while let Some((source_id, result)) = stream.next().await {
+            if let Err(error) = result
                 && error.code != "source_changed"
             {
                 tracing::warn!(%source_id, %error, "Failed to refresh plugin source");
@@ -647,7 +753,9 @@ impl PluginMarketplace {
         }
         Ok(())
     }
+
     async fn refresh_source(&self, source: PluginSourceSummary) -> Result<(), MarketError> {
+        let _active_guard = ActiveRefreshGuard::acquire(&self.active_refreshes, &source.id);
         let lock = {
             self.refresh_locks
                 .lock()
@@ -735,8 +843,8 @@ impl PluginMarketplace {
         &self,
         source: &PluginSourceSummary,
     ) -> Result<(Repository, Vec<CachedCatalog>, bool), MarketError> {
-        let repo = self
-            .client
+        let session = self.client.open_session().await?;
+        let repo = session
             .resolve_existing_repository(&source.url, source.repository_id)
             .await?;
         if repo.id != source.repository_id {
@@ -745,11 +853,20 @@ impl PluginMarketplace {
                 "Repository identity changed",
             ));
         }
-        let mut catalogs = Vec::new();
+
+        let existing_by_id: HashMap<u64, CachedCatalog> = self
+            .store
+            .list_catalogs(&source.id)
+            .await
+            .map_err(storage_error)?
+            .into_iter()
+            .map(|catalog| (catalog.release_id, catalog))
+            .collect();
+
+        let mut candidates = Vec::new();
         let mut incomplete = false;
-        let mut checked_key = false;
-        for page in 1..=10 {
-            let releases = self.client.releases(&repo, page).await?;
+        'pages: for page in 1..=10 {
+            let releases = session.releases(&repo, page).await?;
             let count = releases.len();
             for release in releases
                 .into_iter()
@@ -758,80 +875,11 @@ impl PluginMarketplace {
                 if !release.assets.iter().any(|a| a.name == CATALOG) {
                     continue;
                 }
-                let key = self
-                    .client
-                    .asset(&repo, &release, PUBLIC_KEY, 4096, None)
-                    .await?;
-                let key = String::from_utf8(key)
-                    .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
-                let fingerprint = distribution::public_key_fingerprint(&key)
-                    .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
-                if !checked_key && fingerprint != source.fingerprint {
-                    self.store
-                        .mark_source_key_changed(
-                            &source.id,
-                            source.trust_revision,
-                            &source.fingerprint,
-                            &fingerprint,
-                        )
-                        .await
-                        .map_err(refresh_storage_error)?;
-                    return Err(MarketError::new(
-                        "key_changed",
-                        format!(
-                            "Publisher key changed: {} -> {}",
-                            source.fingerprint, fingerprint
-                        ),
-                    ));
-                }
-                checked_key = true;
-                if fingerprint != source.fingerprint {
-                    continue;
-                }
-                let bytes = self
-                    .client
-                    .asset(&repo, &release, CATALOG, 256 * 1024, None)
-                    .await?;
-                let sig = String::from_utf8(
-                    self.client
-                        .asset(&repo, &release, SIGNATURE, 4096, None)
-                        .await?,
-                )
-                .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
-                let catalog = distribution::verify_catalog(&bytes, &sig, &source.public_key)
-                    .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
-                if catalog.repository_id != source.repository_id
-                    || catalog.release_tag != release.tag
-                {
-                    return Err(MarketError::new(
-                        "source_identity_changed",
-                        "Catalog identity mismatch",
-                    ));
-                }
-                for item in &catalog.releases {
-                    self.store
-                        .record_seen_digest(
-                            &source.id,
-                            &item.vendor_id,
-                            &item.version,
-                            &item.component.sha256,
-                        )
-                        .await
-                        .map_err(storage_error)?;
-                }
-                if catalogs.len() < 100 {
-                    catalogs.push(CachedCatalog {
-                        source_id: source.id.clone(),
-                        release_id: release.id,
-                        release_tag: release.tag,
-                        release_url: release.url,
-                        prerelease: release.prerelease,
-                        catalog: bytes,
-                        signature: sig,
-                    });
-                } else {
+                if candidates.len() >= MAX_CACHED_CATALOGS {
                     incomplete = true;
+                    break 'pages;
                 }
+                candidates.push(release);
             }
             if count < 100 {
                 break;
@@ -840,12 +888,342 @@ impl PluginMarketplace {
                 incomplete = true;
             }
         }
-        if !checked_key {
+
+        let Some(first_release) = candidates.first() else {
             return Err(MarketError::new(
                 "not_cataloged",
                 format!("No plugin catalogs published: {}/releases", repo.url),
             ));
+        };
+
+        // 始终向网络校验最新一个 catalog release 的公钥，确保密钥轮换不会被增量缓存掩盖。
+        let first_key = session
+            .asset(&repo, first_release, PUBLIC_KEY, 4096, None)
+            .await?;
+        let first_key = String::from_utf8(first_key)
+            .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+        let first_fingerprint = distribution::public_key_fingerprint(&first_key)
+            .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+        if first_fingerprint != source.fingerprint {
+            self.store
+                .mark_source_key_changed(
+                    &source.id,
+                    source.trust_revision,
+                    &source.fingerprint,
+                    &first_fingerprint,
+                )
+                .await
+                .map_err(refresh_storage_error)?;
+            return Err(MarketError::new(
+                "key_changed",
+                format!(
+                    "Publisher key changed: {} -> {}",
+                    source.fingerprint, first_fingerprint
+                ),
+            ));
         }
+
+        enum CandidateWork {
+            Reused(ResolvedCatalog),
+            Fetch {
+                release: Release,
+                key_verified: bool,
+            },
+        }
+
+        let work = candidates
+            .into_iter()
+            .enumerate()
+            .map(|(index, release)| {
+                if let Some(resolved) = try_reuse_cached_catalog(source, &release, &existing_by_id)
+                {
+                    CandidateWork::Reused(resolved)
+                } else {
+                    CandidateWork::Fetch {
+                        release,
+                        key_verified: index == 0,
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let session_ref = &session;
+        let repo_ref = &repo;
+        let mut results = stream::iter(work)
+            .map(|item| async move {
+                match item {
+                    CandidateWork::Reused(resolved) => Ok(Some(resolved)),
+                    CandidateWork::Fetch {
+                        release,
+                        key_verified,
+                    } => {
+                        fetch_catalog_release(session_ref, repo_ref, source, release, key_verified)
+                            .await
+                    }
+                }
+            })
+            .buffered(MAX_CONCURRENT_CATALOG_FETCHES);
+
+        let mut catalogs = Vec::new();
+        let mut seen_digests = Vec::new();
+        let mut seen_tuples = HashSet::new();
+        while let Some(item) = results.next().await {
+            if let Some((cached, digests)) = item? {
+                for tuple in digests {
+                    if seen_tuples.insert(tuple.clone()) {
+                        seen_digests.push(tuple);
+                    }
+                }
+                catalogs.push(*cached);
+            }
+        }
+        drop(results);
+
+        self.store
+            .record_seen_digests(&source.id, &seen_digests)
+            .await
+            .map_err(storage_error)?;
+
         Ok((repo, catalogs, incomplete))
     }
+}
+
+pub(crate) fn source_is_due(source: &PluginSourceSummary, current_ts: i64) -> bool {
+    if !source.enabled {
+        return false;
+    }
+    if source
+        .error
+        .as_ref()
+        .is_some_and(|error| error.code == "key_changed")
+    {
+        return false;
+    }
+    let stale_success = source
+        .succeeded_at
+        .is_none_or(|t| current_ts.saturating_sub(t) >= SUCCESS_CACHE_TTL_SECS);
+    let past_failure_backoff = source.error.is_none()
+        || source
+            .checked_at
+            .is_none_or(|t| current_ts.saturating_sub(t) >= FAILURE_RETRY_DELAY_SECS);
+    stale_success && past_failure_backoff
+}
+
+fn unique_asset<'a>(release: &'a Release, name: &str) -> Option<&'a ReleaseAsset> {
+    let mut matching = release.assets.iter().filter(|a| a.name == name);
+    let asset = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    Some(asset)
+}
+
+fn asset_within_limit(release: &Release, name: &str, limit: usize) -> bool {
+    unique_asset(release, name).is_some_and(|asset| asset.size <= limit as u64)
+}
+
+type SeenDigest = (String, String, String);
+type ResolvedCatalog = (Box<CachedCatalog>, Vec<SeenDigest>);
+
+fn try_reuse_cached_catalog(
+    source: &PluginSourceSummary,
+    release: &Release,
+    existing_by_id: &HashMap<u64, CachedCatalog>,
+) -> Option<ResolvedCatalog> {
+    let cached = existing_by_id.get(&release.id)?;
+    if cached.release_tag != release.tag || cached.prerelease != release.prerelease {
+        return None;
+    }
+    let catalog_asset = unique_asset(release, CATALOG)?;
+    let sig_asset = unique_asset(release, SIGNATURE)?;
+    let key_asset = unique_asset(release, PUBLIC_KEY)?;
+    if catalog_asset.id == 0 || sig_asset.id == 0 || key_asset.id == 0 {
+        return None;
+    }
+    if catalog_asset.size > 256 * 1024 || sig_asset.size > 4096 || key_asset.size > 4096 {
+        return None;
+    }
+    if cached.catalog_asset_id != Some(catalog_asset.id)
+        || cached.signature_asset_id != Some(sig_asset.id)
+        || cached.public_key_asset_id != Some(key_asset.id)
+        || cached.catalog.len() as u64 != catalog_asset.size
+        || cached.signature.len() as u64 != sig_asset.size
+        || cached.public_key_size != Some(key_asset.size)
+        || cached.catalog_updated_at != catalog_asset.updated_at
+        || cached.signature_updated_at != sig_asset.updated_at
+        || cached.public_key_updated_at != key_asset.updated_at
+    {
+        return None;
+    }
+    let verified =
+        distribution::verify_catalog(&cached.catalog, &cached.signature, &source.public_key)
+            .ok()?;
+    if verified.repository_id != source.repository_id || verified.release_tag != release.tag {
+        return None;
+    }
+    let digests = verified
+        .releases
+        .iter()
+        .map(|item| {
+            (
+                item.vendor_id.clone(),
+                item.version.clone(),
+                item.component.sha256.clone(),
+            )
+        })
+        .collect();
+    let mut reused = cached.clone();
+    reused.release_url = release.url.clone();
+    Some((Box::new(reused), digests))
+}
+
+async fn fetch_catalog_release(
+    session: &MarketSession<'_>,
+    repo: &Repository,
+    source: &PluginSourceSummary,
+    release: Release,
+    key_verified: bool,
+) -> Result<Option<ResolvedCatalog>, MarketError> {
+    let (bytes, sig_bytes) = if key_verified {
+        tokio::try_join!(
+            session.asset(repo, &release, CATALOG, 256 * 1024, None),
+            session.asset(repo, &release, SIGNATURE, 4096, None),
+        )?
+    } else if asset_within_limit(&release, PUBLIC_KEY, 4096)
+        && asset_within_limit(&release, CATALOG, 256 * 1024)
+        && asset_within_limit(&release, SIGNATURE, 4096)
+    {
+        let (key_bytes, catalog_bytes, sig_bytes) = tokio::try_join!(
+            session.asset(repo, &release, PUBLIC_KEY, 4096, None),
+            session.asset(repo, &release, CATALOG, 256 * 1024, None),
+            session.asset(repo, &release, SIGNATURE, 4096, None),
+        )?;
+        let key = String::from_utf8(key_bytes)
+            .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+        let fingerprint = distribution::public_key_fingerprint(&key)
+            .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+        if fingerprint != source.fingerprint {
+            return Ok(None);
+        }
+        (catalog_bytes, sig_bytes)
+    } else {
+        let key_bytes = session
+            .asset(repo, &release, PUBLIC_KEY, 4096, None)
+            .await?;
+        let key = String::from_utf8(key_bytes)
+            .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+        let fingerprint = distribution::public_key_fingerprint(&key)
+            .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+        if fingerprint != source.fingerprint {
+            return Ok(None);
+        }
+        tokio::try_join!(
+            session.asset(repo, &release, CATALOG, 256 * 1024, None),
+            session.asset(repo, &release, SIGNATURE, 4096, None),
+        )?
+    };
+
+    let sig = String::from_utf8(sig_bytes)
+        .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+    let catalog = distribution::verify_catalog(&bytes, &sig, &source.public_key)
+        .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+    if catalog.repository_id != source.repository_id || catalog.release_tag != release.tag {
+        return Err(MarketError::new(
+            "source_identity_changed",
+            "Catalog identity mismatch",
+        ));
+    }
+
+    let digests = catalog
+        .releases
+        .iter()
+        .map(|item| {
+            (
+                item.vendor_id.clone(),
+                item.version.clone(),
+                item.component.sha256.clone(),
+            )
+        })
+        .collect();
+    let catalog_asset_id = unique_asset(&release, CATALOG).map(|a| a.id);
+    let catalog_updated_at = unique_asset(&release, CATALOG).and_then(|a| a.updated_at.clone());
+    let signature_asset_id = unique_asset(&release, SIGNATURE).map(|a| a.id);
+    let signature_updated_at = unique_asset(&release, SIGNATURE).and_then(|a| a.updated_at.clone());
+    let public_key_asset_id = unique_asset(&release, PUBLIC_KEY).map(|a| a.id);
+    let public_key_size = unique_asset(&release, PUBLIC_KEY).map(|a| a.size);
+    let public_key_updated_at =
+        unique_asset(&release, PUBLIC_KEY).and_then(|a| a.updated_at.clone());
+
+    Ok(Some((
+        Box::new(CachedCatalog {
+            source_id: source.id.clone(),
+            release_id: release.id,
+            release_tag: release.tag,
+            release_url: release.url,
+            prerelease: release.prerelease,
+            catalog: bytes,
+            signature: sig,
+            catalog_asset_id,
+            signature_asset_id,
+            public_key_asset_id,
+            public_key_size,
+            catalog_updated_at,
+            signature_updated_at,
+            public_key_updated_at,
+        }),
+        digests,
+    )))
+}
+
+async fn fetch_preview_release(
+    session: &MarketSession<'_>,
+    repo: &Repository,
+    release: Release,
+    expected_fingerprint: &str,
+) -> Result<Option<Vec<CatalogRelease>>, MarketError> {
+    let (key, bytes, sig_bytes) = if asset_within_limit(&release, PUBLIC_KEY, 4096)
+        && asset_within_limit(&release, CATALOG, 256 * 1024)
+        && asset_within_limit(&release, SIGNATURE, 4096)
+    {
+        let (key_bytes, catalog_bytes, sig_bytes) = tokio::try_join!(
+            session.asset(repo, &release, PUBLIC_KEY, 4096, None),
+            session.asset(repo, &release, CATALOG, 256 * 1024, None),
+            session.asset(repo, &release, SIGNATURE, 4096, None),
+        )?;
+        let key = String::from_utf8(key_bytes)
+            .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+        let fingerprint = distribution::public_key_fingerprint(&key)
+            .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+        if fingerprint != expected_fingerprint {
+            return Ok(None);
+        }
+        (key, catalog_bytes, sig_bytes)
+    } else {
+        let key_bytes = session
+            .asset(repo, &release, PUBLIC_KEY, 4096, None)
+            .await?;
+        let key = String::from_utf8(key_bytes)
+            .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+        let fingerprint = distribution::public_key_fingerprint(&key)
+            .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+        if fingerprint != expected_fingerprint {
+            return Ok(None);
+        }
+        let (catalog_bytes, sig_bytes) = tokio::try_join!(
+            session.asset(repo, &release, CATALOG, 256 * 1024, None),
+            session.asset(repo, &release, SIGNATURE, 4096, None),
+        )?;
+        (key, catalog_bytes, sig_bytes)
+    };
+    let sig = String::from_utf8(sig_bytes)
+        .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+    let catalog = distribution::verify_catalog(&bytes, &sig, &key)
+        .map_err(|e| MarketError::new("signature_invalid", e.to_string()))?;
+    if catalog.repository_id != repo.id || catalog.release_tag != release.tag {
+        return Err(MarketError::new(
+            "source_identity_changed",
+            "Catalog repository or release does not match",
+        ));
+    }
+    Ok(Some(catalog.releases))
 }

@@ -1388,6 +1388,129 @@ impl TurnChainStore for SqlTurnChainStore {
             .collect()
     }
 
+    #[tracing::instrument(
+        target = "stravia::perf",
+        name = "turn_chain.find_reusable_prefixes_by_projection",
+        skip_all,
+        fields(candidate_count = 0_u64)
+    )]
+    async fn find_reusable_prefixes_by_projection(
+        &self,
+        principal: &Principal,
+        kind: TurnNodeKind,
+        namespace: &str,
+        projection: &stravia_runtime_contract::turn_chain::ReusablePrefixProjectionQuery,
+    ) -> Result<Vec<ReusablePrefixCandidate>, TurnUnavailable> {
+        if projection.version != REUSABLE_PREFIX_PROJECTION_VERSION
+            || projection.context_fingerprints.is_empty()
+        {
+            return Ok(Vec::new());
+        }
+        let principal = principal.continuation_key();
+        macro_rules! select {
+            ($pool:expr, $db:ty, $values:literal) => {{
+                let mut builder = sqlx::QueryBuilder::<$db>::new(
+                    "SELECT n.id,n.prefix_item_count,n.prefix_completed_at FROM turn_nodes n \
+                     WHERE n.scope_id=(SELECT id FROM content_scopes WHERE principal=",
+                );
+                builder
+                    .push_bind(&principal)
+                    .push(") AND n.kind=")
+                    .push_bind(kind.as_str())
+                    .push(" AND n.prefix_projection_version=")
+                    .push_bind(i64::from(projection.version))
+                    .push(" AND n.prefix_controls_fingerprint=")
+                    .push_bind(&projection.controls_fingerprint)
+                    .push(" AND (n.prefix_context_fingerprint,n.prefix_item_count) IN (")
+                    .push($values);
+                for (index, (fingerprint, count)) in
+                    projection.context_fingerprints.iter().enumerate()
+                {
+                    if index > 0 {
+                        builder.push(",");
+                    }
+                    builder
+                        .push("(")
+                        .push_bind(fingerprint)
+                        .push(",")
+                        .push_bind(i64::from(*count))
+                        .push(")");
+                }
+                builder
+                    .push(") AND n.prefix_namespace=")
+                    .push_bind(namespace)
+                    .push(" AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting)")
+                    .push(" ORDER BY n.prefix_item_count DESC,n.prefix_completed_at DESC,n.id DESC");
+                builder
+                    .build_query_as::<(String, i64, i64)>()
+                    .fetch_all($pool)
+                    .await
+            }};
+        }
+        let rows = match &self.backend {
+            Backend::Sqlite(pool) => select!(pool, sqlx::Sqlite, "VALUES "),
+            Backend::Postgres(pool) => select!(pool, sqlx::Postgres, ""),
+        }
+        .map_err(storage)?;
+        tracing::Span::current().record("candidate_count", rows.len() as u64);
+        rows.into_iter()
+            .map(|(id, count, completed_at)| {
+                Ok(ReusablePrefixCandidate {
+                    node_id: TurnNodeId::new(id),
+                    item_count: u32::try_from(count).map_err(storage)?,
+                    completed_at,
+                })
+            })
+            .collect()
+    }
+
+    async fn list_recent_turn_ids(
+        &self,
+        principal: &Principal,
+        kind: TurnNodeKind,
+        since_created_at: i64,
+        limit: usize,
+    ) -> Result<Vec<TurnNodeId>, TurnUnavailable> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let principal = principal.continuation_key();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows: Vec<String> = match &self.backend {
+            Backend::Sqlite(pool) => sqlx::query_scalar(
+                "SELECT n.id FROM turn_nodes n \
+                 WHERE n.scope_id=(SELECT id FROM content_scopes WHERE principal=?) \
+                   AND n.kind=? \
+                   AND n.created_at>=? \
+                   AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting) \
+                 ORDER BY n.created_at DESC,n.node_pk DESC LIMIT ?",
+            )
+            .bind(&principal)
+            .bind(kind.as_str())
+            .bind(since_created_at)
+            .bind(limit)
+            .fetch_all(pool)
+            .await
+            .map_err(storage)?,
+            Backend::Postgres(pool) => sqlx::query_scalar(
+                "SELECT n.id FROM turn_nodes n \
+                 WHERE n.scope_id=(SELECT id FROM content_scopes WHERE principal=$1) \
+                   AND n.kind=$2 \
+                   AND n.created_at>=$3 \
+                   AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting) \
+                 ORDER BY n.created_at DESC,n.node_pk DESC LIMIT $4",
+            )
+            .bind(&principal)
+            .bind(kind.as_str())
+            .bind(since_created_at)
+            .bind(limit)
+            .fetch_all(pool)
+            .await
+            .map_err(storage)?,
+        };
+        Ok(rows.into_iter().map(TurnNodeId::new).collect())
+    }
+
     async fn rebuild_prefixes(
         &self,
         namespace_prefix: &str,

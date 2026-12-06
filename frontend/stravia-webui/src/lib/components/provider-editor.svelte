@@ -431,6 +431,7 @@ function saveProvider(): void {
               </Field.Field>
             {/if}
             <ProviderConfigFields
+              vendorId={selectedOption.metadata.provider_id}
               fields={configFields}
               configGroups={selectedOption.metadata.config_groups}
               protocol={draft.fields.protocol || selectedOption.channel.protocol || ''}

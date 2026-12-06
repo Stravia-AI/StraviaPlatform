@@ -11,7 +11,8 @@ use serde::Deserialize;
 use stravia_core::Gateway;
 use stravia_core::admin::{
     BundleRequest, BundleResourceKind, ClientErrorQuery, ForestQuery, InteractionEventsQuery,
-    ObservationQueryError, ObservationUpdate, RejectionQuery, RootChangesQuery, UpstreamErrorQuery,
+    ObservationQueryError, ObservationUpdate, PlatformErrorQuery, RejectionQuery, RootChangesQuery,
+    UpstreamErrorQuery,
 };
 
 #[derive(Debug, Deserialize)]
@@ -23,13 +24,6 @@ pub(super) struct EventQuery {
 #[derive(Debug, Deserialize)]
 pub(super) struct ContentQuery {
     ids: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct DebugUpdate {
-    enabled: bool,
-    #[serde(default)]
-    confirmed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -279,31 +273,50 @@ pub(super) async fn observation_debug(State(gateway): State<Gateway>) -> Respons
     Json(serde_json::json!({ "data": gateway.admin().observation_debug() })).into_response()
 }
 
-pub(super) async fn update_observation_debug(
-    State(gateway): State<Gateway>,
-    Json(update): Json<DebugUpdate>,
-) -> Response {
-    if update.enabled && !update.confirmed {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "debug_confirmation_required",
-                "code": "debug_confirmation_required",
-            })),
-        )
-            .into_response();
-    }
-    Json(serde_json::json!({
-        "data": gateway.admin().set_observation_debug(update.enabled)
-    }))
-    .into_response()
-}
-
 pub(super) async fn clear_observation_debug(State(gateway): State<Gateway>) -> Response {
     match gateway.admin().clear_observation_debug().await {
         Ok(data) => Json(serde_json::json!({ "data": data })).into_response(),
         Err(_) => observation_unavailable(),
     }
+}
+
+pub(super) async fn platform_error_list(
+    State(gateway): State<Gateway>,
+    Query(query): Query<PlatformErrorQuery>,
+) -> Response {
+    Json(serde_json::json!({ "data": gateway.admin().observation_platform_errors(query) }))
+        .into_response()
+}
+
+pub(super) async fn platform_error_detail(
+    State(gateway): State<Gateway>,
+    Path(id): Path<String>,
+) -> Response {
+    match gateway.admin().observation_platform_error(&id) {
+        Some(detail) => Json(serde_json::json!({ "data": detail })).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": "platform_error_not_found",
+                "code": "platform_error_not_found",
+            })),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn issue_platform_error_bundle_ticket(
+    State(gateway): State<Gateway>,
+    Path(id): Path<String>,
+    Json(input): Json<BundleTicketInput>,
+) -> Response {
+    issue_bundle_ticket(
+        gateway,
+        BundleResourceKind::PlatformOp,
+        id,
+        input.through_sequence,
+    )
+    .await
 }
 
 pub(super) async fn clear_observation_history(State(gateway): State<Gateway>) -> Response {

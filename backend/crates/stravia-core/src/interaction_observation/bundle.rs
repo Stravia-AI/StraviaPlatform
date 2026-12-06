@@ -14,12 +14,14 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use super::store::ObservationStore;
-use super::trace::{TraceHandle, TraceManager, TraceSnapshot};
 use super::types::{
     BundleRequest, BundleResourceKind, BundleStream, ConfirmedUsage, DownloadTicket,
     ObservationEvent, TraceManifest,
 };
 use super::writer::{WriterCommand, WriterSender};
+use crate::flight_recorder::{
+    FlightRecorderEngine, FlightTraceHandle, FlightTraceSnapshot, materialize_snapshot_records,
+};
 
 const BUNDLE_SCHEMA_VERSION: u32 = 1;
 const TICKET_TTL: Duration = Duration::from_secs(60);
@@ -35,6 +37,7 @@ struct BundleSnapshot {
     resource_status: String,
     summary: Value,
     runs: Vec<BundleRunSnapshot>,
+    resolved_contents: HashMap<String, Vec<u8>>,
 }
 
 struct BundleRunSnapshot {
@@ -43,7 +46,7 @@ struct BundleRunSnapshot {
     trace_status: String,
     bytes_written: u64,
     reasons: Vec<String>,
-    trace: Option<TraceSnapshot>,
+    trace: Option<FlightTraceSnapshot>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,8 +64,8 @@ impl std::error::Error for TicketUnavailable {}
 pub(super) struct BundleExport {
     store: ObservationStore,
     writer: WriterSender,
-    traces: TraceManager,
-    active_traces: Arc<Mutex<HashMap<String, TraceHandle>>>,
+    flight_recorder: FlightRecorderEngine,
+    active_traces: Arc<Mutex<HashMap<String, FlightTraceHandle>>>,
     tickets: Arc<Mutex<HashMap<String, TicketEntry>>>,
 }
 
@@ -75,13 +78,13 @@ impl BundleExport {
     pub(super) fn new(
         store: ObservationStore,
         writer: WriterSender,
-        traces: TraceManager,
-        active_traces: Arc<Mutex<HashMap<String, TraceHandle>>>,
+        flight_recorder: FlightRecorderEngine,
+        active_traces: Arc<Mutex<HashMap<String, FlightTraceHandle>>>,
     ) -> Self {
         Self {
             store,
             writer,
-            traces,
+            flight_recorder,
             active_traces,
             tickets: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -145,6 +148,7 @@ impl BundleExport {
                     resource_status: projection.status,
                     summary,
                     runs,
+                    resolved_contents: HashMap::new(),
                 }
             }
             BundleResourceKind::RejectedRequest => {
@@ -179,9 +183,51 @@ impl BundleExport {
                     resource_status: "rejected".into(),
                     summary,
                     runs: vec![capture],
+                    resolved_contents: HashMap::new(),
+                }
+            }
+            BundleResourceKind::PlatformOp => {
+                let manifest = self
+                    .flight_recorder
+                    .for_platform_op(&request.resource_id)
+                    .ok_or_else(|| anyhow::anyhow!("platform error not found"))?;
+                let trace = match self
+                    .flight_recorder
+                    .snapshot(&manifest.trace_id, i64::MAX)
+                    .await
+                {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(error) => {
+                        tracing::warn!(%error, op_id = %request.resource_id, trace_id = %manifest.trace_id, "failed to load platform op trace snapshot for bundle export");
+                        None
+                    }
+                };
+                let detail = manifest
+                    .to_platform_error_detail()
+                    .ok_or_else(|| anyhow::anyhow!("platform error detail unavailable"))?;
+                let summary = serde_json::to_value(&detail)?;
+                let capture = BundleRunSnapshot {
+                    run_id: request.resource_id.clone(),
+                    debug_enabled: true,
+                    trace_status: manifest.status.clone(),
+                    bytes_written: trace.as_ref().map_or(manifest.bytes_written, |t| t.bytes),
+                    reasons: manifest.reasons.clone(),
+                    trace,
+                };
+                BundleSnapshot {
+                    kind: BundleResourceKind::PlatformOp,
+                    resource_id: request.resource_id,
+                    exported_at,
+                    through_sequence: through,
+                    resource_status: "failed".into(),
+                    summary,
+                    runs: vec![capture],
+                    resolved_contents: HashMap::new(),
                 }
             }
         };
+        // 批量无损回填所有 `$stravia_content_ref` 对应的数据库正文内容。
+        snapshot.resolved_contents = self.resolve_snapshot_content_refs(&snapshot).await?;
         self.describe_legacy_media(&mut snapshot).await?;
         self.remove_expired();
         let expires_at = snapshot
@@ -210,6 +256,30 @@ impl BundleExport {
             expires_at,
             through_sequence,
         })
+    }
+
+    async fn resolve_snapshot_content_refs(
+        &self,
+        snapshot: &BundleSnapshot,
+    ) -> anyhow::Result<HashMap<String, Vec<u8>>> {
+        let mut raw_digests = Vec::new();
+        let mut seen = HashSet::new();
+        for run in &snapshot.runs {
+            let Some(trace) = &run.trace else { continue };
+            for frame in &trace.frames {
+                for content_ref in frame.content_refs() {
+                    if seen.insert(content_ref.digest_hex.clone())
+                        && let Some(bytes) = decode_hex_32(&content_ref.digest_hex)
+                    {
+                        raw_digests.push(bytes);
+                    }
+                }
+            }
+        }
+        if raw_digests.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.store.resolve_contents_by_digests(&raw_digests).await
     }
 
     pub(super) fn consume(&self, ticket: &str) -> Result<BundleStream, TicketUnavailable> {
@@ -243,7 +313,10 @@ impl BundleExport {
             let trace = handle.snapshot(through).await;
             (Some(manifest), Some(trace))
         } else if let Some(manifest) = manifest {
-            let trace = self.traces.snapshot(&manifest.trace_id, through).await;
+            let trace = self
+                .flight_recorder
+                .snapshot(&manifest.trace_id, through)
+                .await;
             (Some(manifest), Some(trace))
         } else {
             (None, None)
@@ -256,16 +329,7 @@ impl BundleExport {
             }
         });
         let (trace_status, reasons) = manifest.map_or_else(
-            || {
-                (
-                    "none".into(),
-                    if !active_run && debug_enabled {
-                        vec!["trace_missing".into()]
-                    } else {
-                        Vec::new()
-                    },
-                )
-            },
+            || ("none".into(), Vec::new()),
             |manifest| (manifest.status, manifest.reasons),
         );
         BundleRunSnapshot {
@@ -287,15 +351,18 @@ impl BundleExport {
         if traces.is_empty() {
             return Ok(());
         }
+        let resolved_contents = snapshot.resolved_contents.clone();
         let references = tokio::task::spawn_blocking(move || {
             let mut references = BTreeSet::new();
             for trace in traces {
-                for segment in trace.segments {
-                    super::trace_storage::visit(&segment.path, segment.bytes, |record| {
+                materialize_snapshot_records(
+                    &trace,
+                    |digest, _| Ok(resolved_contents.get(digest).cloned()),
+                    |record| {
                         collect_captured_artifacts(&record, &mut references);
                         Ok(())
-                    })?;
-                }
+                    },
+                )?;
             }
             Ok::<_, io::Error>(references)
         })
@@ -590,6 +657,7 @@ fn write_bundle(writer: ChunkWriter, snapshot: BundleSnapshot) -> io::Result<()>
     let summary_name = match &snapshot.kind {
         BundleResourceKind::Interaction => "interaction.json",
         BundleResourceKind::RejectedRequest => "rejected-request.json",
+        BundleResourceKind::PlatformOp => "platform-error.json",
     };
     write_json_entry(&mut zip, summary_name, &snapshot.summary, options)?;
     write_bytes_entry(&mut zip, "README.txt", README.as_bytes(), options)?;
@@ -604,10 +672,12 @@ fn write_bundle(writer: ChunkWriter, snapshot: BundleSnapshot) -> io::Result<()>
                 index + 1,
                 safe_archive_component(&run.run_id)
             ),
-            BundleResourceKind::RejectedRequest => "trace/events.jsonl".to_owned(),
+            BundleResourceKind::RejectedRequest | BundleResourceKind::PlatformOp => {
+                "trace/events.jsonl".to_owned()
+            }
         };
         zip.start_file(path, options).map_err(zip_error)?;
-        write_trace(&mut zip, trace)?;
+        write_trace(&mut zip, trace, &snapshot.resolved_contents)?;
     }
 
     let mut writer = zip.finish().map_err(zip_error)?.into_inner();
@@ -637,16 +707,40 @@ fn write_bytes_entry<W: Write>(
 
 fn write_trace<W: Write>(
     zip: &mut ZipWriter<zip::write::StreamWriter<W>>,
-    snapshot: &TraceSnapshot,
+    snapshot: &FlightTraceSnapshot,
+    resolved_contents: &HashMap<String, Vec<u8>>,
 ) -> io::Result<()> {
-    // 存储引用只属于磁盘表示；导出恢复完整记录，wire 字符串不重新解释。
-    for segment in &snapshot.segments {
-        super::trace_storage::visit(&segment.path, segment.bytes, |record| {
+    // 存储引用与流式归并块只属于磁盘表示；导出时 100% 无损还原为完整记录流。
+    materialize_snapshot_records(
+        snapshot,
+        |digest, _| Ok(resolved_contents.get(digest).cloned()),
+        |record| {
             serde_json::to_writer(&mut *zip, &record).map_err(io::Error::other)?;
             zip.write_all(b"\n")
-        })?;
+        },
+    )
+}
+
+pub(crate) fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
+    if hex_str.len() != 64 {
+        return None;
     }
-    Ok(())
+    let mut out = [0u8; 32];
+    for (i, chunk) in hex_str.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[derive(Serialize)]
@@ -707,6 +801,7 @@ impl<'a> BundleManifest<'a> {
             kind: match &snapshot.kind {
                 BundleResourceKind::Interaction => "interaction",
                 BundleResourceKind::RejectedRequest => "rejected_request",
+                BundleResourceKind::PlatformOp => "platform_op",
             },
             resource_id: &snapshot.resource_id,
             exported_at: snapshot.exported_at,

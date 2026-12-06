@@ -98,6 +98,8 @@ export interface ModelStats extends PhysicalMetricsTotals {
   request_count: number
   total_input_tokens: number | null
   total_output_tokens: number | null
+  total_cache_read_tokens?: number | null
+  total_cache_write_tokens?: number | null
   total_reasoning_tokens: number | null
   avg_duration_ms: number | null
   currency: DisplayCurrency

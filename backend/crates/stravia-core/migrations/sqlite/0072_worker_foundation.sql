@@ -1177,7 +1177,15 @@ SELECT
     a.provider_id AS provider_id,
     a.upstream_model AS model_key,
     a.upstream_model AS label,
-    1 AS request_count
+    1 AS request_count,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN CASE WHEN a.input_tokens>a.cache_read_tokens THEN a.input_tokens-a.cache_read_tokens ELSE 0 END ELSE 0 END AS input_tokens_sum,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS input_tokens_known,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN a.output_tokens ELSE 0 END AS output_tokens_sum,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN 1 ELSE 0 END AS output_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN a.cache_read_tokens ELSE 0 END AS cache_read_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_read_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN a.cache_write_tokens ELSE 0 END AS cache_write_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_write_tokens_known
 FROM target_attempt_observations a
 JOIN model_turn_observations t ON t.id = a.model_turn_id
 WHERE (a.status = 'completed' OR (a.status = 'failed' AND a.error_source = 'upstream'))
@@ -1193,7 +1201,15 @@ SELECT
     '' AS provider_id,
     t.route_id AS model_key,
     COALESCE(NULLIF(t.model_display_name, ''), t.route_id) AS label,
-    1 AS request_count
+    1 AS request_count,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN CASE WHEN a.input_tokens>a.cache_read_tokens THEN a.input_tokens-a.cache_read_tokens ELSE 0 END ELSE 0 END AS input_tokens_sum,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS input_tokens_known,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN a.output_tokens ELSE 0 END AS output_tokens_sum,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN 1 ELSE 0 END AS output_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN a.cache_read_tokens ELSE 0 END AS cache_read_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_read_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN a.cache_write_tokens ELSE 0 END AS cache_write_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_write_tokens_known
 FROM target_attempt_observations a
 JOIN model_turn_observations t ON t.id = a.model_turn_id
 WHERE (a.status = 'completed' OR (a.status = 'failed' AND a.error_source = 'upstream'))
@@ -1209,7 +1225,15 @@ SELECT
     a.worker_id AS provider_id,
     a.upstream_model AS model_key,
     a.upstream_model AS label,
-    1 AS request_count
+    1 AS request_count,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN CASE WHEN a.input_tokens>a.cache_read_tokens THEN a.input_tokens-a.cache_read_tokens ELSE 0 END ELSE 0 END AS input_tokens_sum,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS input_tokens_known,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN a.output_tokens ELSE 0 END AS output_tokens_sum,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN 1 ELSE 0 END AS output_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN a.cache_read_tokens ELSE 0 END AS cache_read_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_read_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN a.cache_write_tokens ELSE 0 END AS cache_write_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_write_tokens_known
 FROM target_attempt_observations a
 JOIN model_turn_observations t ON t.id = a.model_turn_id
 WHERE (a.status = 'completed' OR (a.status = 'failed' AND a.error_source = 'upstream'))
@@ -1225,7 +1249,15 @@ SELECT
     '' AS provider_id,
     t.route_id AS model_key,
     COALESCE(NULLIF(t.model_display_name, ''), t.route_id) AS label,
-    1 AS request_count
+    1 AS request_count,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN CASE WHEN a.input_tokens>a.cache_read_tokens THEN a.input_tokens-a.cache_read_tokens ELSE 0 END ELSE 0 END AS input_tokens_sum,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS input_tokens_known,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN a.output_tokens ELSE 0 END AS output_tokens_sum,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN 1 ELSE 0 END AS output_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN a.cache_read_tokens ELSE 0 END AS cache_read_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_read_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN a.cache_write_tokens ELSE 0 END AS cache_write_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_write_tokens_known
 FROM target_attempt_observations a
 JOIN model_turn_observations t ON t.id = a.model_turn_id
 WHERE (a.status = 'completed' OR (a.status = 'failed' AND a.error_source = 'upstream'))
@@ -1241,7 +1273,15 @@ SELECT
     CASE WHEN a.backend_kind = 'worker' THEN a.worker_id ELSE a.provider_id END AS provider_id,
     a.upstream_model AS model_key,
     a.upstream_model AS label,
-    1 AS request_count
+    1 AS request_count,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN CASE WHEN a.input_tokens>a.cache_read_tokens THEN a.input_tokens-a.cache_read_tokens ELSE 0 END ELSE 0 END AS input_tokens_sum,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS input_tokens_known,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN a.output_tokens ELSE 0 END AS output_tokens_sum,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN 1 ELSE 0 END AS output_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN a.cache_read_tokens ELSE 0 END AS cache_read_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_read_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN a.cache_write_tokens ELSE 0 END AS cache_write_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_write_tokens_known
 FROM target_attempt_observations a
 JOIN model_turn_observations t ON t.id = a.model_turn_id
 WHERE (a.status = 'completed' OR (a.status = 'failed' AND a.error_source = 'upstream'))
@@ -1250,7 +1290,32 @@ WHERE (a.status = 'completed' OR (a.status = 'failed' AND a.error_source = 'upst
       OR (a.backend_kind = 'worker' AND a.worker_id IS NOT NULL AND a.worker_id <> '')
   )
   AND a.upstream_model <> ''
-  AND t.api_key_id IS NOT NULL AND t.api_key_id <> '';
+  AND t.api_key_id IS NOT NULL AND t.api_key_id <> ''
+UNION ALL
+SELECT
+    'attempt' AS source_kind,
+    a.id AS source_id,
+    'api_key' AS filter_scope,
+    t.api_key_id AS filter_id,
+    'route' AS model_kind,
+    (t.started_at / 900000) * 900000 AS bucket_start,
+    '' AS provider_id,
+    t.route_id AS model_key,
+    COALESCE(NULLIF(t.model_display_name, ''), t.route_id) AS label,
+    0 AS request_count,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN CASE WHEN a.input_tokens>a.cache_read_tokens THEN a.input_tokens-a.cache_read_tokens ELSE 0 END ELSE 0 END AS input_tokens_sum,
+    CASE WHEN a.status='completed' AND a.input_tokens IS NOT NULL AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS input_tokens_known,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN a.output_tokens ELSE 0 END AS output_tokens_sum,
+    CASE WHEN a.status='completed' AND a.output_tokens IS NOT NULL THEN 1 ELSE 0 END AS output_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN a.cache_read_tokens ELSE 0 END AS cache_read_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_read_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_read_tokens_known,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN a.cache_write_tokens ELSE 0 END AS cache_write_tokens_sum,
+    CASE WHEN a.status='completed' AND a.cache_write_tokens IS NOT NULL THEN 1 ELSE 0 END AS cache_write_tokens_known
+FROM target_attempt_observations a
+JOIN model_turn_observations t ON t.id = a.model_turn_id
+WHERE a.status = 'completed'
+  AND t.api_key_id IS NOT NULL AND t.api_key_id <> ''
+  AND t.route_id <> '';
 
 CREATE VIEW stats_usage_rejection_source AS
 SELECT
@@ -3090,7 +3155,15 @@ WHEN CASE OLD.source_kind
 END
 BEGIN
     UPDATE stats_model_breakdown_buckets
-    SET request_count = request_count - OLD.request_count
+    SET request_count = request_count - OLD.request_count,
+        input_tokens_sum = input_tokens_sum - OLD.input_tokens_sum,
+        input_tokens_known = input_tokens_known - OLD.input_tokens_known,
+        output_tokens_sum = output_tokens_sum - OLD.output_tokens_sum,
+        output_tokens_known = output_tokens_known - OLD.output_tokens_known,
+        cache_read_tokens_sum = cache_read_tokens_sum - OLD.cache_read_tokens_sum,
+        cache_read_tokens_known = cache_read_tokens_known - OLD.cache_read_tokens_known,
+        cache_write_tokens_sum = cache_write_tokens_sum - OLD.cache_write_tokens_sum,
+        cache_write_tokens_known = cache_write_tokens_known - OLD.cache_write_tokens_known
     WHERE filter_scope = OLD.filter_scope
       AND filter_id = OLD.filter_id
       AND model_kind = OLD.model_kind
@@ -3104,7 +3177,11 @@ BEGIN
       AND bucket_start = OLD.bucket_start
       AND provider_id = OLD.provider_id
       AND model_key = OLD.model_key
-      AND request_count <= 0;
+      AND request_count <= 0
+      AND input_tokens_known <= 0
+      AND output_tokens_known <= 0
+      AND cache_read_tokens_known <= 0
+      AND cache_write_tokens_known <= 0;
 END;
 
 CREATE TRIGGER stats_model_breakdown_attempt_insert
@@ -3113,22 +3190,46 @@ WHEN NEW.status = 'completed' OR (NEW.status = 'failed' AND NEW.error_source = '
 BEGIN
     INSERT INTO stats_model_breakdown_checkpoints (
         source_kind, source_id, filter_scope, filter_id, model_kind,
-        bucket_start, provider_id, model_key, label, request_count
+        bucket_start, provider_id, model_key, label, request_count,
+        input_tokens_sum, input_tokens_known,
+        output_tokens_sum, output_tokens_known,
+        cache_read_tokens_sum, cache_read_tokens_known,
+        cache_write_tokens_sum, cache_write_tokens_known
     )
     SELECT
         source_kind, source_id, filter_scope, filter_id, model_kind,
-        bucket_start, provider_id, model_key, label, request_count
+        bucket_start, provider_id, model_key, label, request_count,
+        input_tokens_sum, input_tokens_known,
+        output_tokens_sum, output_tokens_known,
+        cache_read_tokens_sum, cache_read_tokens_known,
+        cache_write_tokens_sum, cache_write_tokens_known
     FROM stats_model_breakdown_attempt_source
     WHERE source_id = NEW.id
     ON CONFLICT (source_kind, source_id, filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
         label = excluded.label,
-        request_count = excluded.request_count
+        request_count = excluded.request_count,
+        input_tokens_sum = excluded.input_tokens_sum,
+        input_tokens_known = excluded.input_tokens_known,
+        output_tokens_sum = excluded.output_tokens_sum,
+        output_tokens_known = excluded.output_tokens_known,
+        cache_read_tokens_sum = excluded.cache_read_tokens_sum,
+        cache_read_tokens_known = excluded.cache_read_tokens_known,
+        cache_write_tokens_sum = excluded.cache_write_tokens_sum,
+        cache_write_tokens_known = excluded.cache_write_tokens_known
     WHERE stats_model_breakdown_checkpoints.label IS NOT excluded.label
-       OR stats_model_breakdown_checkpoints.request_count IS NOT excluded.request_count;
+       OR stats_model_breakdown_checkpoints.request_count IS NOT excluded.request_count
+       OR stats_model_breakdown_checkpoints.input_tokens_sum IS NOT excluded.input_tokens_sum
+       OR stats_model_breakdown_checkpoints.input_tokens_known IS NOT excluded.input_tokens_known
+       OR stats_model_breakdown_checkpoints.output_tokens_sum IS NOT excluded.output_tokens_sum
+       OR stats_model_breakdown_checkpoints.output_tokens_known IS NOT excluded.output_tokens_known
+       OR stats_model_breakdown_checkpoints.cache_read_tokens_sum IS NOT excluded.cache_read_tokens_sum
+       OR stats_model_breakdown_checkpoints.cache_read_tokens_known IS NOT excluded.cache_read_tokens_known
+       OR stats_model_breakdown_checkpoints.cache_write_tokens_sum IS NOT excluded.cache_write_tokens_sum
+       OR stats_model_breakdown_checkpoints.cache_write_tokens_known IS NOT excluded.cache_write_tokens_known;
 END;
 
 CREATE TRIGGER stats_model_breakdown_attempt_update
-AFTER UPDATE OF id, model_turn_id, backend_kind, provider_id, worker_id, upstream_model, status, error_source ON target_attempt_observations
+AFTER UPDATE OF id, model_turn_id, backend_kind, provider_id, worker_id, upstream_model, status, error_source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens ON target_attempt_observations
 WHEN OLD.id IS NOT NEW.id
   OR OLD.model_turn_id IS NOT NEW.model_turn_id
   OR OLD.backend_kind IS NOT NEW.backend_kind
@@ -3137,6 +3238,10 @@ WHEN OLD.id IS NOT NEW.id
   OR OLD.upstream_model IS NOT NEW.upstream_model
   OR OLD.status IS NOT NEW.status
   OR OLD.error_source IS NOT NEW.error_source
+  OR OLD.input_tokens IS NOT NEW.input_tokens
+  OR OLD.output_tokens IS NOT NEW.output_tokens
+  OR OLD.cache_read_tokens IS NOT NEW.cache_read_tokens
+  OR OLD.cache_write_tokens IS NOT NEW.cache_write_tokens
 BEGIN
     DELETE FROM stats_model_breakdown_checkpoints
     WHERE source_kind = 'attempt' AND source_id = OLD.id
@@ -3152,18 +3257,42 @@ BEGIN
       );
     INSERT INTO stats_model_breakdown_checkpoints (
         source_kind, source_id, filter_scope, filter_id, model_kind,
-        bucket_start, provider_id, model_key, label, request_count
+        bucket_start, provider_id, model_key, label, request_count,
+        input_tokens_sum, input_tokens_known,
+        output_tokens_sum, output_tokens_known,
+        cache_read_tokens_sum, cache_read_tokens_known,
+        cache_write_tokens_sum, cache_write_tokens_known
     )
     SELECT
         source_kind, source_id, filter_scope, filter_id, model_kind,
-        bucket_start, provider_id, model_key, label, request_count
+        bucket_start, provider_id, model_key, label, request_count,
+        input_tokens_sum, input_tokens_known,
+        output_tokens_sum, output_tokens_known,
+        cache_read_tokens_sum, cache_read_tokens_known,
+        cache_write_tokens_sum, cache_write_tokens_known
     FROM stats_model_breakdown_attempt_source
     WHERE source_id = NEW.id
     ON CONFLICT (source_kind, source_id, filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key) DO UPDATE SET
         label = excluded.label,
-        request_count = excluded.request_count
+        request_count = excluded.request_count,
+        input_tokens_sum = excluded.input_tokens_sum,
+        input_tokens_known = excluded.input_tokens_known,
+        output_tokens_sum = excluded.output_tokens_sum,
+        output_tokens_known = excluded.output_tokens_known,
+        cache_read_tokens_sum = excluded.cache_read_tokens_sum,
+        cache_read_tokens_known = excluded.cache_read_tokens_known,
+        cache_write_tokens_sum = excluded.cache_write_tokens_sum,
+        cache_write_tokens_known = excluded.cache_write_tokens_known
     WHERE stats_model_breakdown_checkpoints.label IS NOT excluded.label
-       OR stats_model_breakdown_checkpoints.request_count IS NOT excluded.request_count;
+       OR stats_model_breakdown_checkpoints.request_count IS NOT excluded.request_count
+       OR stats_model_breakdown_checkpoints.input_tokens_sum IS NOT excluded.input_tokens_sum
+       OR stats_model_breakdown_checkpoints.input_tokens_known IS NOT excluded.input_tokens_known
+       OR stats_model_breakdown_checkpoints.output_tokens_sum IS NOT excluded.output_tokens_sum
+       OR stats_model_breakdown_checkpoints.output_tokens_known IS NOT excluded.output_tokens_known
+       OR stats_model_breakdown_checkpoints.cache_read_tokens_sum IS NOT excluded.cache_read_tokens_sum
+       OR stats_model_breakdown_checkpoints.cache_read_tokens_known IS NOT excluded.cache_read_tokens_known
+       OR stats_model_breakdown_checkpoints.cache_write_tokens_sum IS NOT excluded.cache_write_tokens_sum
+       OR stats_model_breakdown_checkpoints.cache_write_tokens_known IS NOT excluded.cache_write_tokens_known;
 END;
 
 CREATE TRIGGER stats_model_breakdown_attempt_reclaim

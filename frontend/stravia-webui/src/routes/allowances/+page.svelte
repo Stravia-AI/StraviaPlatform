@@ -25,6 +25,7 @@ import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatDate, formatLogTime, formatMonthDay, formatTime } from '#lib/format.js'
 import { localeState } from '#lib/localization.svelte.js'
+import { verificationLinks } from '#lib/provider-account-hold.js'
 import { formatAllowanceAmount, formatAllowancePercent } from '#lib/provider-allowance-format.js'
 import { ProviderAllowanceRead } from '#lib/provider-allowance-read.svelte.js'
 import type { ProviderAllowanceReadEntry } from '#lib/provider-allowance-read.js'
@@ -41,6 +42,7 @@ import type {
   Allowance,
   AllowanceCondition,
   ModelAllowance,
+  ProviderAccountHold,
   ProviderAllowanceErrorCategory,
   ProviderAllowanceSnapshot,
   ProviderAllowanceStatus,
@@ -58,7 +60,9 @@ import { Switch } from '#lib/components/ui/switch/index.js'
 import * as Table from '#lib/components/ui/table/index.js'
 import * as Tabs from '#lib/components/ui/tabs/index.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
+import AccountHoldBadge from '#lib/components/account-hold-badge.svelte'
 import AllowanceSuspension from '#lib/components/allowance-suspension.svelte'
+import ProviderAccountHoldPanel from '#lib/components/provider-account-hold-panel.svelte'
 import { cn } from '#lib/utils.js'
 import { isPlainObject, parseEnum, parseString, readViewState, writeViewState } from '#lib/view-state-storage.js'
 
@@ -216,8 +220,8 @@ const visibleProviders = $derived.by((): VisibleProvider[] => {
       if (!haystack.includes(query)) return []
     }
     if (catalogFilter !== 'all' && catalogValue(entry.target) !== catalogFilter) return []
-    // Pending providers have no status yet; keep them visible under any filter
-    // since their freshness/condition cannot be evaluated yet.
+    // Providers without a cached snapshot yet (pending, unchecked, or failed) have no status;
+    // keep them visible under freshness/condition filters until data is available.
     if (freshnessFilter !== 'all' && entry.snapshot != null && entry.snapshot.status !== freshnessFilter) return []
     const allowances =
       entry.snapshot == null
@@ -229,9 +233,7 @@ const visibleProviders = $derived.by((): VisibleProvider[] => {
     return [{ ...entry, allowances }]
   })
 })
-const allResolved = $derived(
-  visibleProviders.every((entry) => entry.snapshot != null || entry.failed || entry.credentialInvalid),
-)
+const allResolved = $derived(visibleProviders.every((entry) => !entry.pending))
 const visibleAllowances = $derived(
   visibleProviders.flatMap(({ snapshot, allowances }) =>
     snapshot == null ? [] : allowances.map((allowance) => ({ snapshot, allowance })),
@@ -337,6 +339,25 @@ async function refreshProvider(provider: VisibleProvider): Promise<void> {
   }
 }
 
+async function requestVerificationLinks(provider: VisibleProvider) {
+  const outcome = await reading.refreshProvider(provider.target.provider_id)
+  if (outcome.status === 'failed') throw outcome.error
+  if (outcome.status === 'ignored') return null
+
+  const { snapshot } = outcome
+  if (snapshot.error?.category === 'verification_required') {
+    const verification = snapshot.error.verification
+    return verificationLinks(verification?.url, verification?.learn_more_url)
+  }
+  if (snapshot.error) {
+    return { message: allowanceErrorMessage(snapshot.error.category) }
+  }
+  if (snapshot.status === 'fresh' && !snapshot.account_hold) {
+    toast.success(m.allowances_refreshed_provider({ provider: provider.target.provider_name }))
+  }
+  return null
+}
+
 function resetGrantReason(grant: {
   id: string
   remaining: number
@@ -412,6 +433,27 @@ function statusPresentation(status: ProviderAllowanceStatus): { label: string; v
     case 'error':
       return { label: m.allowances_status_error(), variant: 'destructive' }
   }
+}
+
+function rowStatusPresentation(
+  snapshot: ProviderAllowanceSnapshot,
+  accountHold: ProviderAccountHold | null,
+): { label: string; variant: BadgeVariant; className?: string } | undefined {
+  if (snapshot.status === 'fresh') return undefined
+  if (snapshot.status === 'error') {
+    if (accountHold) return undefined
+    if (snapshot.error?.category === 'verification_required') {
+      return {
+        label:
+          snapshot.error.verification?.kind === 'appeal'
+            ? m.allowances_status_appeal_required()
+            : m.allowances_status_verification_required(),
+        variant: 'outline',
+        className: 'border-warning/40 text-warning',
+      }
+    }
+  }
+  return statusPresentation(snapshot.status)
 }
 
 function conditionLabel(condition: AllowanceCondition | undefined): string {
@@ -588,6 +630,8 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
   switch (category) {
     case 'authentication':
       return m.allowances_error_authentication()
+    case 'verification_required':
+      return m.allowances_error_verification_required()
     case 'rate_limited':
       return m.allowances_error_rate_limited()
     case 'timeout':
@@ -648,11 +692,15 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
         <span class="size-1.5 shrink-0 rotate-45 rounded-[1px] bg-destructive" aria-hidden="true"></span>
         {m.allowances_load_failed()}
       </span>
-      {#if provider.canRetry}
-        <Button variant="outline" size="sm" onclick={() => reading.retryProvider(providerId)}>
+      {#if provider.canRefresh || provider.canRetry}
+        <Button variant="outline" size="sm" onclick={() => void refreshProvider(provider)}>
           {m.common_retry()}
         </Button>
       {/if}
+    </div>
+  {:else if provider.unchecked}
+    <div class="flex min-h-10 items-center" data-testid={`allowance-unchecked-${providerId}`}>
+      <span class="text-sm text-muted-foreground">{m.allowances_not_checked_yet()}</span>
     </div>
   {:else if provider.allowances.length > 0}
     <!-- 每个额度一格：标签与数值同行，细进度条在下。轨道宽度固定且有界（auto-fill 按轨道最大值计列，不用 minmax 区间）：新增宽度容纳更多额度项，不拉长单个进度条 -->
@@ -691,8 +739,11 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
   {/if}
 {/snippet}
 
-{#snippet providerAlerts(provider: VisibleProvider)}
+{#snippet providerInlineAlerts(provider: VisibleProvider)}
   {@const snapshot = provider.snapshot}
+  {@const accountHold = snapshot?.account_hold ?? provider.target.account_hold ?? null}
+  {@const hasVerificationPanel =
+    Boolean(accountHold) || (!provider.credentialInvalid && snapshot?.error?.category === 'verification_required')}
   {#if provider.credentialInvalid}
     <Alert.Root
       variant={snapshot?.status === 'stale' ? 'warning' : 'destructive'}
@@ -710,7 +761,8 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
         </Button>
       </Alert.Description>
     </Alert.Root>
-  {:else if snapshot?.error}
+  {/if}
+  {#if !hasVerificationPanel && !provider.credentialInvalid && snapshot?.error}
     <Alert.Root variant={snapshot.status === 'stale' ? 'warning' : 'destructive'} role="status">
       <Alert.Description>
         {snapshot.status === 'stale' ? `${m.allowances_stale_message()} ` : ''}{allowanceErrorMessage(
@@ -718,6 +770,27 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
         )}
       </Alert.Description>
     </Alert.Root>
+  {/if}
+{/snippet}
+
+{#snippet providerExpandedAlerts(provider: VisibleProvider)}
+  {@const snapshot = provider.snapshot}
+  {@const accountHold = snapshot?.account_hold ?? provider.target.account_hold ?? null}
+  {@const legacyVerification =
+    !accountHold && !provider.credentialInvalid && snapshot?.error?.category === 'verification_required'
+      ? { kind: snapshot.error.verification?.kind ?? 'verify' }
+      : undefined}
+  {#if accountHold || legacyVerification}
+    <ProviderAccountHoldPanel
+      providerId={provider.target.provider_id}
+      providerName={provider.target.provider_name}
+      hold={accountHold ?? undefined}
+      {legacyVerification}
+      requestAllowanceLinks={legacyVerification ? () => requestVerificationLinks(provider) : undefined}
+      disabled={!provider.canRefresh}
+      fallbackAccountLabel={snapshot?.account_label}
+      descriptionPrefix={snapshot?.status === 'stale' ? m.allowances_stale_message() : undefined}
+      testId={`allowance-${accountHold ? 'account-hold' : 'verification'}-${provider.target.provider_id}`} />
   {/if}
   {#if snapshot?.missing_guarded_keys?.length}
     <Alert.Root variant="warning">
@@ -841,13 +914,16 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
   {@const providerId = provider.target.provider_id}
   {@const snapshot = provider.snapshot}
   {@const suspension = snapshot ? snapshot.suspension : provider.target.suspension}
-  {@const presentation = snapshot && snapshot.status !== 'fresh' ? statusPresentation(snapshot.status) : undefined}
+  {@const accountHold = snapshot?.account_hold ?? provider.target.account_hold ?? null}
+  {@const presentation = snapshot ? rowStatusPresentation(snapshot, accountHold) : undefined}
   {@const providerCondition = worstAllowanceCondition(provider.allowances.map(effectiveAllowanceCondition))}
   {@const refreshingProvider = provider.refreshing}
   {@const expanded = expandedProviderIds.has(providerId)}
-  {@const hasAlerts =
-    provider.credentialInvalid ||
-    Boolean(snapshot?.error) ||
+  {@const hasVerificationPanel =
+    Boolean(accountHold) || (!provider.credentialInvalid && snapshot?.error?.category === 'verification_required')}
+  {@const hasInlineAlerts = provider.credentialInvalid || (!hasVerificationPanel && Boolean(snapshot?.error))}
+  {@const hasExpandedAlerts =
+    hasVerificationPanel ||
     Boolean(snapshot?.missing_guarded_keys?.length) ||
     provider.guardError != null ||
     provider.refreshError != null}
@@ -882,10 +958,20 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
                 label={conditionLabel(providerCondition)}
                 tone={conditionStatusTone(providerCondition)} />
             {/if}
+            {#if accountHold}
+              <span class="relative z-10 inline-flex">
+                <AccountHoldBadge
+                  hold={accountHold}
+                  {expanded}
+                  onclick={() => setProviderExpanded(providerId, !expanded)} />
+              </span>
+            {/if}
             {#if suspension}
               <span class="relative z-10 inline-flex"><AllowanceSuspension {suspension} /></span>
             {/if}
-            {#if presentation}<Badge variant={presentation.variant}>{presentation.label}</Badge>{/if}
+            {#if presentation}
+              <Badge variant={presentation.variant} class={presentation.className}>{presentation.label}</Badge>
+            {/if}
             {#if snapshot?.resets != null}
               <span
                 class="text-xs text-muted-foreground tabular-nums"
@@ -911,12 +997,15 @@ function allowanceErrorMessage(category: ProviderAllowanceErrorCategory): string
               aria-label={m.allowances_loading()} />{:else}<RefreshCwIcon />{/if}
         </Button>
       </div>
-      {#if hasAlerts}
-        <div class="grid gap-2 px-2 pb-3 @md:ps-8">{@render providerAlerts(provider)}</div>
+      {#if hasInlineAlerts}
+        <div class="grid gap-2 px-2 pb-3 @md:ps-8">{@render providerInlineAlerts(provider)}</div>
       {/if}
       <!-- Collapsible.Content 收起时仍保留隐藏 DOM；只在展开时渲染详情，避免每行常驻一份明细与开关 -->
       {#if expanded}
         <Collapsible.Content class="border-t bg-muted/10 px-2 pb-2 @md:ps-8">
+          {#if hasExpandedAlerts}
+            <div class="grid gap-2 pt-2.5">{@render providerExpandedAlerts(provider)}</div>
+          {/if}
           <Collapsible.Root>
             {#if snapshot?.account_label || snapshot?.plan_label || snapshot?.resets?.grants.length}
               <div class="flex min-h-10 min-w-0 items-center gap-2">

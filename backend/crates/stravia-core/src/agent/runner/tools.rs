@@ -1,4 +1,17 @@
 use super::*;
+use crate::agent::AgentToolOutput;
+use stravia_runtime_contract::protocol::ir::{
+    AiItemAudience, AiItemProvenance, ToolResultContentKind,
+};
+use stravia_vendor_sdk::tool_feedback::{Feedback, RESULT_META};
+
+enum ToolAction {
+    Feedback(Feedback),
+    Registered {
+        tool: Arc<dyn AgentTool>,
+        arguments: Value,
+    },
+}
 
 fn tool_authorization_error() -> AgentRunError {
     AgentRunError::new(
@@ -21,6 +34,7 @@ pub(super) struct ToolExecutionRequest<'a> {
     pub(super) cancellation: &'a CancellationToken,
     pub(super) deadline: Instant,
     pub(super) calls: Vec<ToolCall>,
+    pub(super) feedback_alias: Option<&'a str>,
     pub(super) parallelism: Option<u32>,
     pub(super) ordinal_offset: u32,
     pub(super) events: &'a mpsc::Sender<AgentEvent>,
@@ -41,15 +55,20 @@ impl AgentRunner {
             cancellation,
             deadline,
             calls,
+            feedback_alias,
             parallelism,
             ordinal_offset,
             events,
         } = request;
-        let authorizer = self.tool_authorizer.clone();
+        let authorizer = self.tool_authorizer.as_ref();
+        let hooks = hooks.as_ref();
+        let is_feedback = |call: &ToolCall| feedback_alias == Some(call.name.as_str());
         let all_parallel_safe = calls.iter().all(|call| {
-            self.tools
-                .resolve_model_name(allowlist, &call.name)
-                .is_some_and(|(_, tool)| tool.parallel_safe())
+            is_feedback(call)
+                || self
+                    .tools
+                    .resolve_model_name(allowlist, &call.name)
+                    .is_some_and(|(_, tool)| tool.parallel_safe())
         });
         let parallelism = if all_parallel_safe {
             parallelism
@@ -60,36 +79,39 @@ impl AgentRunner {
         };
         let executions = calls.into_iter().enumerate().map(|(index, call)| {
             let ordinal = ordinal_offset + index as u32 + 1;
-            let selected = self.tools.resolve_model_name(allowlist, &call.name);
-            let principal = principal.clone();
-            let definition_id = definition_id.clone();
-            let model_id = model_id.to_owned();
-            let turn_id = turn_id.clone();
-            let cancellation = cancellation.clone();
-            let events = events.clone();
-            let hooks = hooks.clone();
-            let authorizer = authorizer.clone();
             async move {
-                let (tool_id, tool) = selected.ok_or_else(|| {
-                    AgentRunError::new(
-                        "tool_not_allowed",
-                        format!("Model requested unavailable Tool {}", call.name),
-                    )
-                })?;
-                send_event(
-                    &events,
-                    AgentEvent::ToolStarted {
-                        tool: tool_id.clone(),
-                        ordinal,
-                    },
-                )
-                .await?;
-                let arguments = serde_json::from_str(&call.arguments).map_err(|error| {
+                let invalid_arguments = |error| {
                     AgentRunError::new(
                         "invalid_tool_arguments",
                         format!("invalid arguments for {}: {error}", call.name),
                     )
-                })?;
+                };
+                let (tool_id, action) = if is_feedback(&call) {
+                    let feedback =
+                        serde_json::from_str(&call.arguments).map_err(invalid_arguments)?;
+                    (None, ToolAction::Feedback(feedback))
+                } else {
+                    let (tool_id, tool) = self
+                        .tools
+                        .resolve_model_name(allowlist, &call.name)
+                        .ok_or_else(|| {
+                            AgentRunError::new(
+                                "tool_not_allowed",
+                                format!("Model requested unavailable Tool {}", call.name),
+                            )
+                        })?;
+                    send_event(
+                        events,
+                        AgentEvent::ToolStarted {
+                            tool: tool_id.clone(),
+                            ordinal,
+                        },
+                    )
+                    .await?;
+                    let arguments =
+                        serde_json::from_str(&call.arguments).map_err(invalid_arguments)?;
+                    (Some(tool_id), ToolAction::Registered { tool, arguments })
+                };
                 if cancellation.is_cancelled() {
                     return Err(tool_cancelled_error());
                 }
@@ -114,9 +136,18 @@ impl AgentRunner {
                         )))
                     }
                     result = async {
+                        let (tool, arguments) = match action {
+                            ToolAction::Feedback(feedback) => {
+                                return Ok(Ok(AgentToolOutput::error(
+                                    feedback.error_content(),
+                                    ToolResultContentKind::Json,
+                                )));
+                            }
+                            ToolAction::Registered { tool, arguments } => (tool, arguments),
+                        };
                         if let Some(authorizer) = authorizer
                             && authorizer
-                                .authorize(&principal, &definition_id, &model_id)
+                                .authorize(principal, definition_id, model_id)
                                 .await
                                 .is_err()
                         {
@@ -127,8 +158,8 @@ impl AgentRunner {
                         let span = tracing::info_span!(target: "stravia::perf", "agent.tool.execute", status = tracing::field::Empty);
                         let output = tool.execute(
                             AgentToolContext {
-                                principal,
-                                turn_id,
+                                principal: principal.clone(),
+                                turn_id: turn_id.clone(),
                                 cancellation: cancellation.clone(),
                                 deadline,
                             },
@@ -139,33 +170,23 @@ impl AgentRunner {
                         Ok(output)
                     } => result,
                 };
-                let result = match result {
-                    Err(error) => return Err(error),
-                    Ok(result) => result,
+                let output = result?.unwrap_or_else(|error| {
+                    AgentToolOutput::error(
+                        serde_json::json!({"code": error.code, "message": error.message}),
+                        ToolResultContentKind::Json,
+                    )
+                });
+                let mut result = PlatformToolResult {
+                    tool_id: ToolId::new(
+                        tool_id.as_ref().map_or(call.name.as_str(), |id| id.id.as_str()),
+                    ),
+                    call_id: call.id.to_string(),
+                    content_kind: output.content_kind,
+                    content: output.content,
+                    is_error: output.is_error,
+                    metadata: serde_json::Map::new(),
                 };
-                let mut result = match result {
-                    Ok(output) => PlatformToolResult {
-                        tool_id: ToolId::new(tool_id.id.clone()),
-                        call_id: call.id.to_string(),
-                        content_kind: output.content_kind,
-                        content: output.content,
-                        is_error: output.is_error,
-                        metadata: serde_json::Map::new(),
-                    },
-                    Err(error) => PlatformToolResult {
-                        tool_id: ToolId::new(tool_id.id.clone()),
-                        call_id: call.id.to_string(),
-                        content_kind:
-                            stravia_runtime_contract::protocol::ir::ToolResultContentKind::Json,
-                        content: serde_json::json!({
-                            "code": error.code,
-                            "message": error.message
-                        }),
-                        is_error: true,
-                        metadata: serde_json::Map::new(),
-                    },
-                };
-                if let Some(hooks) = &hooks {
+                if let Some(hooks) = hooks {
                     let mut hooks = hooks.lock().await;
                     match hooks.on_tool_result(&mut result).await.map_err(|error| {
                         AgentRunError::new("hook_policy_error", error.to_string())
@@ -182,33 +203,44 @@ impl AgentRunner {
                         }
                     }
                 }
-                let content = result.content;
-                let is_error = result.is_error;
-                send_event(
-                    &events,
-                    AgentEvent::ToolFinished {
-                        tool: tool_id,
-                        ordinal,
-                        is_error,
-                    },
-                )
-                .await?;
-                Ok::<_, AgentRunError>((
-                    ordinal,
-                    AiItem {
-                        role: Role::Tool,
-                        content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
-                            tool_use_id: call.id.clone(),
-                            content,
-                            content_kind: Some(result.content_kind),
-                            is_error: Some(is_error),
-                            cache_control: None,
-                        }]),
-                        tool_calls: None,
-                        tool_call_id: Some(call.id),
-                        meta: None,
-                    },
-                ))
+                let mut item = AiItem {
+                    role: Role::Tool,
+                    content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                        tool_use_id: call.id.clone(),
+                        content: result.content,
+                        content_kind: Some(result.content_kind),
+                        is_error: Some(result.is_error),
+                        cache_control: None,
+                    }]),
+                    tool_calls: None,
+                    tool_call_id: Some(call.id),
+                    meta: None,
+                };
+                if let Some(tool_id) = tool_id {
+                    send_event(
+                        events,
+                        AgentEvent::ToolFinished {
+                            tool: tool_id,
+                            ordinal,
+                            is_error: result.is_error,
+                        },
+                    )
+                    .await?;
+                } else {
+                    // Mark only the result; a shared assistant item may contain real calls too.
+                    item.set_graph_metadata(
+                        None,
+                        None,
+                        AiItemProvenance::Platform,
+                        AiItemAudience::Internal,
+                    );
+                    item.meta
+                        .as_mut()
+                        .expect("graph metadata was just set")
+                        .insert_extension(RESULT_META, Value::Bool(true))
+                        .expect("tool feedback key is not reserved");
+                }
+                Ok::<_, AgentRunError>((ordinal, item))
             }
         });
         let outcomes = stream::iter(executions)

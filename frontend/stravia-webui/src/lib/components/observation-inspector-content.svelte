@@ -1,6 +1,7 @@
 <script lang="ts">
 import { tick, type Snippet } from 'svelte'
 import { SvelteSet } from 'svelte/reactivity'
+import { resolve } from '$app/paths'
 import * as m from '#lib/paraglide/messages.js'
 import DownloadIcon from '@lucide/svelte/icons/download'
 import XIcon from '@lucide/svelte/icons/x'
@@ -339,7 +340,7 @@ async function showRunInDiagnostics(runId: string) {
         {/if}
       </div>
       <!-- 记录不完整是判断依据，不随事件流一起折叠。 -->
-      {#if run.trace?.status === 'partial' || (run.debug_enabled && !run.trace)}
+      {#if run.trace?.status === 'partial'}
         <Alert.Root variant="warning" role="status" class="stream-alert">
           <Alert.Description>
             {m.observation_partial_trace({ reasons: run.trace?.reasons.join(', ') || m.observation_trace_missing() })}
@@ -375,6 +376,20 @@ async function showRunInDiagnostics(runId: string) {
                   <div>
                     <dt>{m.observation_parent_run()}</dt>
                     <dd><TechnicalValue value={run.parent_run_id} copyable /></dd>
+                  </div>
+                {/if}
+                {#if run.linked_ops?.length}
+                  <div>
+                    <dt>{m.observation_linked_platform_ops()}</dt>
+                    <dd class="flex flex-wrap gap-1.5">
+                      {#each run.linked_ops as op (op.op_id)}
+                        <a
+                          href={resolve(`/logs?tab=platform-errors&op=${encodeURIComponent(op.op_id)}`)}
+                          class="font-technical text-xs text-primary underline underline-offset-2">
+                          {op.domain} ({op.reason})
+                        </a>
+                      {/each}
+                    </dd>
                   </div>
                 {/if}
               </dl>

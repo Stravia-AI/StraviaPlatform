@@ -82,6 +82,12 @@ const RESPONSE_PAYLOAD_VERSION: u32 = 6;
 #[serde(transparent)]
 pub(super) struct FrozenItem(Arc<AiItem>);
 
+impl std::borrow::Borrow<AiItem> for FrozenItem {
+    fn borrow(&self) -> &AiItem {
+        self.0.as_ref()
+    }
+}
+
 impl FrozenItem {
     pub(super) fn new(item: AiItem) -> Self {
         Self(Arc::new(item))

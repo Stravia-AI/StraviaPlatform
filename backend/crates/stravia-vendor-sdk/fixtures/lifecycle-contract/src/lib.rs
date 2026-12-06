@@ -54,6 +54,7 @@ impl VendorGuest for LifecycleContractVendor {
                 "fallback" => VendorKind::Fallback,
                 value => panic!("unknown fixture Vendor kind: {value}"),
             },
+            supports_tool_feedback: false,
             egress_shapes: Vec::new(),
             providers: vec![ProviderDescriptor {
                 provider_id: build_value("STRAVIA_FIXTURE_PROVIDER_ID", "fixture.lifecycle").into(),
@@ -87,10 +88,12 @@ impl VendorGuest for LifecycleContractVendor {
                     ConfigGroup {
                         id: "execution".into(),
                         label: crate::messages::execution(),
+                        generator: None,
                     },
                     ConfigGroup {
                         id: "typed-settings".into(),
                         label: crate::messages::typed_settings(),
+                        generator: None,
                     },
                 ],
                 config_fields: vec![

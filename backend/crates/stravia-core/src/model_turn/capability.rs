@@ -561,12 +561,24 @@ impl Gateway {
                             }
                             continue 'targets;
                         }
-                        // ADR-0073：上游确认的凭据拒绝按执行快照的凭据代际
-                        // 条件写 Provider 失效；失败只记 warn，不影响重试决策。
+                        // ADR-0111：确定性上游账号受限/需验证证据 → 持久化账号挂起。
                         if let Some(execution) = &prepared
+                            && let Some(signal) = failure
+                                .error
+                                .downcast_ref::<RuntimeError>()
+                                .and_then(RuntimeError::account_hold_signal)
+                        {
+                            self.record_provider_account_hold(
+                                target_provider_id.as_str(),
+                                execution.account_hold_evidence(&signal),
+                            )
+                            .await;
+                        } else if let Some(execution) = &prepared
                             && execution.oauth_connection_id().is_none()
                             && crate::plugin::execution::is_credential_rejection(&failure.error)
                         {
+                            // ADR-0073：上游确认的凭据拒绝按执行快照的凭据代际
+                            // 条件写 Provider 失效；失败只记 warn，不影响重试决策。
                             self.mark_provider_credential_invalid(
                                 target_provider_id.as_str(),
                                 execution.credential_version(),
@@ -671,6 +683,7 @@ impl Gateway {
                 prepared,
                 context.cancellation.clone(),
                 context.deadline.clone(),
+                context.observer.as_ref(),
             )
             .await
             .map_err(|error| RouteFailure::new(error, true))?;
@@ -807,6 +820,18 @@ impl RouteFailure {
     fn new(error: anyhow::Error, upstream_started: bool) -> Self {
         let runtime = error.downcast_ref::<RuntimeError>();
         let upstream_status = runtime.and_then(RuntimeError::upstream_status);
+        if runtime
+            .and_then(RuntimeError::account_hold_signal)
+            .is_some()
+        {
+            return Self {
+                error,
+                retry_kind: Some(AiErrorKind::AuthorizationError),
+                retry_after: None,
+                code: "provider_account_held",
+                upstream_started: true,
+            };
+        }
         let retry_kind = runtime
             .filter(|runtime| upstream_started && runtime.is_upstream_failure())
             .map(|runtime| {

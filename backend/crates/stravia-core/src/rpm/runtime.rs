@@ -495,6 +495,12 @@ impl SendEligibility {
                     .authorize_principal_capability(&self.principal)
                     .await
             }
+            crate::model_turn::ModelTurnAuthorization::AdminInternal => {
+                Ok(crate::proxy::security::ModelAccessGrant {
+                    api_key_id: None,
+                    api_key_name: None,
+                })
+            }
         };
         access.map_err(|error| {
             AdmissionError::Rejected(ModelTurnError::new(error.stable_code(), error.message()))
@@ -514,6 +520,21 @@ impl SendEligibility {
             })?
             .ok_or_else(rejected)?;
         if !provider.is_enabled || provider.credential_status == "invalid" {
+            return Err(rejected());
+        }
+        if self
+            .storage
+            .providers()
+            .account_held_provider_ids()
+            .await
+            .map_err(|error| {
+                AdmissionError::Rejected(ModelTurnError::new(
+                    "provider_unavailable",
+                    error.to_string(),
+                ))
+            })?
+            .contains(provider.id.as_str())
+        {
             return Err(rejected());
         }
         if provider.vendor.as_deref().map(str::trim) != Some(self.admitted_provider_id.as_str()) {

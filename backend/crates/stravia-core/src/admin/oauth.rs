@@ -287,7 +287,20 @@ impl AdminService {
             candidate.provider_id.as_deref(),
             provider,
         )?;
+        let op = self.gw.start_platform_op(
+            "oauth_session",
+            candidate.provider_id.clone(),
+            Some(candidate.vendor_id.clone()),
+        );
+        op.set_vendor_context(Some(candidate.vendor_id.clone()), None, None);
         let cancellation = stravia_runtime_contract::CancellationToken::new();
+        let mut ctx = crate::plugin::VendorCallContext::new(
+            cancellation.clone(),
+            stravia_runtime_contract::Deadline::fixed(
+                std::time::Instant::now() + std::time::Duration::from_secs(120),
+            ),
+        );
+        ctx.operation_sink = Some(std::sync::Arc::new(op.clone()));
         let execution = match self
             .gw
             .execute_vendor_session(
@@ -295,19 +308,18 @@ impl AdminService {
                 crate::plugin::VendorRequest::Auth(stravia_vendor_sdk::AuthRequest {
                     step: stravia_vendor_sdk::AuthStep::RefreshToken { refresh_token },
                 }),
-                crate::plugin::VendorCallContext::new(
-                    cancellation.clone(),
-                    stravia_runtime_contract::Deadline::fixed(
-                        std::time::Instant::now() + std::time::Duration::from_secs(120),
-                    ),
-                ),
+                ctx,
             )
             .await
         {
-            Ok(execution) => execution,
+            Ok(execution) => {
+                op.finish_ok().await;
+                execution
+            }
             Err(error) => {
                 cancellation.cancel();
                 let (code, _) = classify_auth_execution_error(&error);
+                op.finish_error(code, error.to_string(), None, false).await;
                 return Err(coded_error(code, &error.to_string(), serde_json::json!({})));
             }
         };
@@ -359,34 +371,54 @@ impl AdminService {
             provider,
         )?;
         let state = stravia_runtime_contract::identifier::new_id();
-        let (response, publication) =
-            if auth_descriptor.flow == stravia_vendor_sdk::AuthFlow::Manual {
-                (None, None)
-            } else {
-                let execution = self
-                    .gw
-                    .execute_vendor_session(
-                        &scope,
-                        crate::plugin::VendorRequest::Auth(stravia_vendor_sdk::AuthRequest {
-                            step: stravia_vendor_sdk::AuthStep::Start {
-                                redirect_uri: options.redirect_uri.clone(),
-                                state: state.clone(),
-                            },
-                        }),
-                        crate::plugin::VendorCallContext::new(
-                            stravia_runtime_contract::CancellationToken::new(),
-                            stravia_runtime_contract::Deadline::fixed(
-                                std::time::Instant::now() + std::time::Duration::from_secs(120),
-                            ),
-                        ),
-                    )
-                    .await?;
-                let publication = execution.publication.write_fence().await?;
-                let stravia_vendor_sdk::OperationOutput::Auth(response) = execution.output else {
-                    anyhow::bail!("vendor returned the wrong authentication start result")
-                };
-                (Some(response), Some(publication))
+        let (response, publication) = if auth_descriptor.flow
+            == stravia_vendor_sdk::AuthFlow::Manual
+        {
+            (None, None)
+        } else {
+            let op = self.gw.start_platform_op(
+                "oauth_session",
+                candidate.provider_id.clone(),
+                Some(candidate.vendor_id.clone()),
+            );
+            op.set_vendor_context(Some(candidate.vendor_id.clone()), None, None);
+            let mut ctx = crate::plugin::VendorCallContext::new(
+                stravia_runtime_contract::CancellationToken::new(),
+                stravia_runtime_contract::Deadline::fixed(
+                    std::time::Instant::now() + std::time::Duration::from_secs(120),
+                ),
+            );
+            ctx.operation_sink = Some(std::sync::Arc::new(op.clone()));
+            let execution = match self
+                .gw
+                .execute_vendor_session(
+                    &scope,
+                    crate::plugin::VendorRequest::Auth(stravia_vendor_sdk::AuthRequest {
+                        step: stravia_vendor_sdk::AuthStep::Start {
+                            redirect_uri: options.redirect_uri.clone(),
+                            state: state.clone(),
+                        },
+                    }),
+                    ctx,
+                )
+                .await
+            {
+                Ok(execution) => {
+                    op.finish_ok().await;
+                    execution
+                }
+                Err(error) => {
+                    op.finish_error("oauth_session_start_failed", error.to_string(), None, false)
+                        .await;
+                    return Err(error);
+                }
             };
+            let publication = execution.publication.write_fence().await?;
+            let stravia_vendor_sdk::OperationOutput::Auth(response) = execution.output else {
+                anyhow::bail!("vendor returned the wrong authentication start result")
+            };
+            (Some(response), Some(publication))
+        };
         let session = self
             .create_auth_session_record(candidate, auth_descriptor, state, response, scope, options)
             .await?;
@@ -403,23 +435,42 @@ impl AdminService {
             .vendor_runtime
             .clone()
             .ok_or_else(|| anyhow::anyhow!("authentication session runtime is unavailable"))?;
+        let op = self.gw.start_platform_op(
+            "oauth_session",
+            session
+                .provider_id
+                .clone()
+                .or_else(|| Some(session.id.clone())),
+            Some(runtime.scope.vendor_id.clone()),
+        );
+        op.set_vendor_context(Some(runtime.scope.vendor_id.clone()), None, None);
         let mut context = crate::plugin::VendorCallContext::new(
             runtime.cancellation.clone(),
             stravia_runtime_contract::Deadline::fixed(
                 std::time::Instant::now() + std::time::Duration::from_secs(10 * 60),
             ),
         );
+        context.operation_sink = Some(std::sync::Arc::new(op.clone()));
         context.metadata.insert(
             "proxy_mode".into(),
             Value::String(session.proxy_mode.clone()),
         );
-        self.gw
+        let result = self
+            .gw
             .execute_vendor_session(
                 &runtime.scope,
                 crate::plugin::VendorRequest::Auth(stravia_vendor_sdk::AuthRequest { step }),
                 context,
             )
-            .await
+            .await;
+        match &result {
+            Ok(_) => op.finish_ok().await,
+            Err(error) => {
+                op.finish_error("oauth_session_step_failed", error.to_string(), None, false)
+                    .await;
+            }
+        }
+        result
     }
 
     pub async fn get_oauth_session_status(
@@ -896,6 +947,8 @@ impl AdminService {
         };
         drop(write_fence);
         drop(publication);
+        self.trigger_provider_allowance_refresh_background(&provider.id)
+            .await;
         Ok(provider)
     }
 

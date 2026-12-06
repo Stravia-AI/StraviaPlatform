@@ -417,6 +417,26 @@ async function installObservationFixture(
     }
   }
 
+  await page.route('**/api/v1/performance/recording', async (route) => {
+    const request = route.request()
+    if (request.method() === 'PUT') {
+      const body = request.postDataJSON() as { enabled: boolean }
+      debugWrites.push({ enabled: body.enabled, confirmed: true })
+      debugEnabled = body.enabled
+    }
+    await route.fulfill({
+      json: {
+        data: {
+          enabled: debugEnabled,
+          started_at: debugEnabled ? Date.now() : null,
+          expires_at: debugEnabled ? Date.now() + 900_000 : null,
+          remaining_ms: debugEnabled ? 900_000 : 0,
+          max_duration_secs: 900,
+        },
+      },
+    })
+  })
+
   await page.route('**/api/v1/observations/**', async (route) => {
     const request = route.request()
     const url = new URL(request.url())
@@ -472,16 +492,24 @@ async function installObservationFixture(
     }
 
     if (path === '/observations/debug') {
-      if (request.method() === 'PUT') {
-        const body = request.postDataJSON() as { enabled: boolean; confirmed: boolean }
-        debugWrites.push(body)
-        debugEnabled = body.enabled
-      } else if (request.method() === 'DELETE') {
-        debugDeletes.push(Date.now())
-      }
       await route.fulfill({
-        json: { data: { enabled: debugEnabled, retained_bytes: 0, partial_trace_count: 0, retention_days: 7 } },
+        json: {
+          data: {
+            always_on: true,
+            rolling_window_secs: 3600,
+            rolling_bytes: 0,
+            pinned_bytes: 0,
+            retained_bytes: 0,
+            pinned_error_count: 0,
+            partial_trace_count: 0,
+            retention_days: 7,
+          },
+        },
       })
+      return
+    }
+    if (path === '/observations/platform-errors') {
+      await route.fulfill({ json: { data: { items: [], total: 0, next_cursor: null } } })
       return
     }
 
@@ -4948,7 +4976,7 @@ test.describe('Interaction Observation canvas', () => {
     await expect(selectedNode).toBeFocused()
   })
 
-  test('refreshes retained Debug bytes after clearing history', async ({ page }) => {
+  test('refreshes retained flight-recorder bytes after clearing history', async ({ page }) => {
     await installObservationFixture(page)
     let retainedBytes = 1_181_116_006
     await page.route('**/api/v1/observations/**', async (route) => {
@@ -4956,7 +4984,18 @@ test.describe('Interaction Observation canvas', () => {
       const path = new URL(request.url()).pathname.replace('/api/v1', '')
       if (path === '/observations/debug' && request.method() === 'GET') {
         await route.fulfill({
-          json: { data: { enabled: false, retained_bytes: retainedBytes, partial_trace_count: 0, retention_days: 7 } },
+          json: {
+            data: {
+              always_on: true,
+              rolling_window_secs: 3600,
+              rolling_bytes: retainedBytes,
+              pinned_bytes: 0,
+              retained_bytes: retainedBytes,
+              pinned_error_count: 0,
+              partial_trace_count: 0,
+              retention_days: 7,
+            },
+          },
         })
         return
       }
@@ -4970,7 +5009,6 @@ test.describe('Interaction Observation canvas', () => {
 
     await page.goto('/settings?view=advanced')
     const diagnostics = page.getByRole('region', { name: 'Diagnostics' })
-    await expect(diagnostics.getByRole('switch', { name: 'Debug' })).toBeVisible()
     await expect(diagnostics).toContainText('1.1 GiB')
     await page.goto('/logs')
     await page.getByRole('button', { name: 'More actions', exact: true }).click()
@@ -4981,30 +5019,21 @@ test.describe('Interaction Observation canvas', () => {
       .click()
     await expect(page.getByRole('alertdialog', { name: 'Clear history' })).toBeHidden()
     await page.goto('/settings?view=advanced')
-    await expect(diagnostics.getByRole('switch', { name: 'Debug' })).toBeVisible()
     await expect(diagnostics).not.toContainText('GiB')
   })
 
-  test('clears retained Debug data while Debug stays enabled', async ({ page }) => {
+  test('toggles on-demand performance recording independently of always-on flight recorder', async ({ page }) => {
     const fixture = await installObservationFixture(page)
     await page.goto('/settings?view=advanced')
-    await expect(page.getByRole('switch', { name: 'Debug' })).not.toBeChecked()
-    await expect(page.getByRole('button', { name: 'Clear debug data' })).toBeHidden()
+    const recordingSwitch = page.getByRole('switch', { name: 'Performance recording' })
+    await expect(recordingSwitch).not.toBeChecked()
 
-    await page.getByRole('switch', { name: 'Debug' }).click()
-    await page.getByRole('alertdialog', { name: 'Enable Debug' }).getByRole('button', { name: 'Enable Debug' }).click()
-    // 关闭中的 AlertDialog 退出动画期间按钮仍驻留 DOM，按区块收窄以避开同名对话框按钮。
-    const clearButton = page.locator('#diagnostics').getByRole('button', { name: 'Clear debug data' })
-    await expect(clearButton).toBeVisible()
-
-    await clearButton.click()
-    await page
-      .getByRole('alertdialog', { name: 'Clear debug data' })
-      .getByRole('button', { name: 'Clear debug data', exact: true })
-      .click()
-    await expect.poll(() => fixture.debugDeletes.length).toBe(1)
-    await expect(page.getByRole('switch', { name: 'Debug' })).toBeChecked()
-    await expect(clearButton).toBeVisible()
+    await recordingSwitch.click()
+    await expect(recordingSwitch).toBeChecked()
+    expect(fixture.debugWrites).toEqual([{ enabled: true, confirmed: true }])
+    await recordingSwitch.click()
+    await expect(recordingSwitch).not.toBeChecked()
+    expect(fixture.debugWrites.at(-1)).toEqual({ enabled: false, confirmed: true })
   })
 
   test.describe('touch input', () => {
@@ -5077,27 +5106,13 @@ test.describe('Interaction Observation canvas', () => {
       await expect(selectedNode).toBeFocused()
 
       await page.goto('/settings?view=advanced')
-      const debugSwitch = page.getByRole('switch', { name: 'Debug' })
-      await debugSwitch.click()
-      const confirmation = page.getByRole('alertdialog', { name: 'Enable Debug' })
-      await expect(confirmation).toContainText('asks for confirmation each time you enable it.')
-      await confirmation.getByRole('button', { name: 'Cancel' }).click()
-      expect(fixture.debugWrites).toHaveLength(0)
-
-      await debugSwitch.click()
-      await page
-        .getByRole('alertdialog', { name: 'Enable Debug' })
-        .getByRole('button', { name: 'Enable Debug' })
-        .click()
-      await expect(debugSwitch).toBeChecked()
+      const recordingSwitch = page.getByRole('switch', { name: 'Performance recording' })
+      await recordingSwitch.click()
+      await expect(recordingSwitch).toBeChecked()
       expect(fixture.debugWrites).toEqual([{ enabled: true, confirmed: true }])
-      await debugSwitch.click()
-      await expect(debugSwitch).not.toBeChecked()
-      expect(fixture.debugWrites.at(-1)).toEqual({ enabled: false, confirmed: false })
-      await debugSwitch.click()
-      await expect(page.getByRole('alertdialog', { name: 'Enable Debug' })).toBeVisible()
-
-      await page.getByRole('alertdialog', { name: 'Enable Debug' }).getByRole('button', { name: 'Cancel' }).click()
+      await recordingSwitch.click()
+      await expect(recordingSwitch).not.toBeChecked()
+      expect(fixture.debugWrites.at(-1)).toEqual({ enabled: false, confirmed: true })
       await page.goto('/logs')
       await page.locator('.svelte-flow__pane').scrollIntoViewIfNeeded()
       const paneBox = (await page.locator('.svelte-flow__pane').boundingBox())!
@@ -5295,5 +5310,179 @@ test.describe('Interaction Observation canvas', () => {
     await table.getByRole('row').nth(1).hover()
     await page.mouse.wheel(0, 600)
     await expect.poll(() => scroller.evaluate((node) => (node as HTMLElement).scrollTop)).toBeGreaterThan(0)
+  })
+
+  test('renders platform errors in standard DataTable, opens detail sheet, and adapts to mobile list', async ({
+    page,
+  }) => {
+    await installObservationFixture(page)
+    const pinnedAt = startedAt + 5_000
+    const summary = {
+      id: 'op-mcp-001',
+      domain: 'mcp',
+      subject_id: 'web_search',
+      subject_name: 'web_search',
+      pinned_at: pinnedAt,
+      error_code: 'mcp_tool_returned_error',
+      http_status: 502,
+      message: 'upstream MCP search failed',
+      error_fingerprint: 'a'.repeat(64),
+      bytes_written: 4096,
+    }
+    await page.route('**/api/v1/observations/platform-errors**', async (route) => {
+      const url = new URL(route.request().url())
+      if (url.pathname.endsWith('/op-mcp-001')) {
+        await route.fulfill({
+          json: {
+            data: {
+              summary,
+              error_chain: [
+                {
+                  layer: 'platform',
+                  component: 'mcp',
+                  code: 'mcp_tool_returned_error',
+                  kind: 'mcp',
+                  retryable: false,
+                  http_status: 502,
+                  message: 'upstream MCP search failed',
+                },
+              ],
+              checkpoints: [{ checkpoint: 'platform_step', step: 'mcp_call_tool', outcome: 'dispatched' }],
+              runtime_snapshot: { stravia_version: '0.7.11', os: 'linux', arch: 'x86_64' },
+              tracing_window: [],
+            },
+          },
+        })
+        return
+      }
+      await route.fulfill({ json: { data: { items: [summary], next_cursor: null } } })
+    })
+
+    await page.goto('/logs?tab=platform-errors&domain=mcp')
+    const table = page.getByRole('table', { name: 'Platform errors', exact: true })
+    await expect(table).toBeVisible()
+    await expect(table.getByRole('columnheader')).toHaveText(['Pinned at', 'Domain', 'Subject', 'Summary'])
+    await expect(table).toContainText('web_search')
+    await expect(table).toContainText('upstream MCP search failed')
+
+    await table.getByRole('button', { name: logTime(pinnedAt), exact: true }).click()
+    await expect(page.getByText('op-mcp-001', { exact: true })).toBeVisible()
+    await expect(page.getByText('mcp_tool_returned_error').first()).toBeVisible()
+
+    // 窄屏切换到移动端列表
+    await page.keyboard.press('Escape')
+    await page.setViewportSize({ width: 500, height: 844 })
+    const mobileList = page.getByRole('list', { name: 'Platform errors', exact: true })
+    await expect(mobileList).toBeVisible()
+    await expect(mobileList).toContainText('upstream MCP search failed')
+  })
+
+  test('platform errors stay stable across live clock ticks, refresh without flashing skeletons, and track window changes', async ({
+    page,
+  }) => {
+    await installObservationFixture(page)
+    await page.clock.pauseAt(startedAt + 300_000)
+
+    const initialPinnedAt = startedAt + 10_000
+    const initialSummary = {
+      id: 'op-live-001',
+      domain: 'provider_allowance',
+      subject_id: 'grok-1',
+      subject_name: 'xAI Grok',
+      pinned_at: initialPinnedAt,
+      error_code: 'InvalidResponse',
+      http_status: null,
+      message: 'unsupported allowance kind `plan`',
+      error_fingerprint: 'b'.repeat(64),
+      bytes_written: 4403,
+    }
+    let items = [initialSummary]
+    const requests: URL[] = []
+    let releaseNext: (() => void) | null = null
+    let holdNext = false
+
+    await page.route('**/api/v1/observations/platform-errors**', async (route) => {
+      const url = new URL(route.request().url())
+      requests.push(url)
+      if (holdNext) {
+        holdNext = false
+        const gate = Promise.withResolvers<void>()
+        releaseNext = gate.resolve
+        await gate.promise
+      }
+      const startParam = url.searchParams.get('start_at')
+      const endParam = url.searchParams.get('end_at')
+      const startMs = startParam ? Number(startParam) : null
+      const endMs = endParam ? Number(endParam) : null
+      const filtered = items.filter((item) => {
+        if (startMs !== null && item.pinned_at < startMs) return false
+        if (endMs !== null && item.pinned_at >= endMs) return false
+        return true
+      })
+      await route.fulfill({ json: { data: { items: filtered, total: filtered.length, next_cursor: null } } })
+    })
+
+    await page.goto('/logs?tab=platform-errors')
+    const table = page.getByRole('table', { name: 'Platform errors', exact: true })
+    const loadingSkeleton = page.getByLabel('Loading platform errors…', { exact: true })
+    await expect(table).toBeVisible()
+    await expect(table).toContainText('unsupported allowance kind `plan`')
+    expect(requests).toHaveLength(1)
+
+    // 实时模式每 1 秒推进时钟时，不得重新请求或闪现骨架屏。
+    const rangeButton = page.getByRole('button', { name: 'Choose date and time range', exact: true })
+    const beforeRangeText = await rangeButton.textContent()
+    for (let tick = 0; tick < 3; tick++) {
+      await page.clock.runFor(1_000)
+      await expect(loadingSkeleton).toHaveCount(0)
+      await expect(table).toBeVisible()
+    }
+    expect(await rangeButton.textContent()).not.toBe(beforeRangeText)
+    expect(requests).toHaveLength(1)
+    expect(requests[0].searchParams.get('end_at')).toBeNull()
+
+    // 工具栏刷新锚点在实时模式下应静默刷新（保留列表、不闪骨架屏）并带出新增错误。
+    const freshPinnedAt = startedAt + 302_500
+    items = [
+      { ...initialSummary, id: 'op-live-002', pinned_at: freshPinnedAt, message: 'fresh allowance sampling error' },
+      initialSummary,
+    ]
+    holdNext = true
+    await page.getByRole('button', { name: 'Refresh and pin the latest time range', exact: true }).click()
+    await expect.poll(() => requests.length).toBe(2)
+    await expect(loadingSkeleton).toHaveCount(0)
+    await expect(table).toBeVisible()
+    releaseNext?.()
+    await expect(table).toContainText('fresh allowance sampling error')
+
+    // 当已展示条目滑出实时窗口左边界时，仅在过期后静默重查一次且不闪骨架屏。
+    holdNext = true
+    await page.clock.setSystemTime(initialPinnedAt + 600_000 + 1_000)
+    await page.clock.runFor(1_000)
+    await expect.poll(() => requests.length).toBe(3)
+    await expect(loadingSkeleton).toHaveCount(0)
+    await expect(table).toBeVisible()
+    releaseNext?.()
+    await expect(table).not.toContainText('unsupported allowance kind `plan`')
+    await expect(table).toContainText('fresh allowance sampling error')
+
+    // 切到历史窗口应携带固定 start_at / end_at；再切回实时窗口应恢复实时模式。
+    await page.getByRole('button', { name: 'Older', exact: true }).click()
+    await expect.poll(() => requests.length).toBe(4)
+    expect(requests[3].searchParams.get('start_at')).not.toBeNull()
+    expect(requests[3].searchParams.get('end_at')).not.toBeNull()
+
+    // 离开平台错误页签后，更改预设窗口不应在后台继续查询平台错误；切回后才按新窗口查询。
+    await page.getByRole('button', { name: 'Newer', exact: true }).click()
+    await expect.poll(() => requests.length).toBe(5)
+    await page.getByRole('tab', { name: 'Interaction Chains', exact: true }).click()
+    await page.clock.runFor(2_000)
+    await page.getByRole('button', { name: 'Older', exact: true }).click()
+    await page.clock.runFor(1_000)
+    expect(requests).toHaveLength(5)
+
+    await page.getByRole('tab', { name: 'Platform errors', exact: true }).click()
+    await expect.poll(() => requests.length).toBe(6)
+    await page.clock.resume()
   })
 })

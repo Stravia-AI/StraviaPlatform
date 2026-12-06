@@ -44,6 +44,7 @@
 - [0073-mark-provider-credential-invalid-on-upstream-auth-rejection.md](0073-mark-provider-credential-invalid-on-upstream-auth-rejection.md)：上游鉴权拒绝后标记 Provider 凭据无效。
 - [0073-register-runtime-catalog-profiles-through-base-vendor.md](0073-register-runtime-catalog-profiles-through-base-vendor.md)：由 base Vendor 注册运行时目录 Profile。
 - [ADR-0078](0078-suspend-provider-routing-on-guarded-allowance-exhaustion.md)：受守护额度耗尽可暂停 Provider 路由。
+- [ADR-0111](0111-hold-provider-routing-on-upstream-account-restriction.md)：上游账号受限或需验证时持久化挂起 Provider 路由，支持验证恢复与手动复位。
 - [ADR-0084](0084-pin-provider-model-fields-individually.md)：逐字段钉住 Provider Model 快照。
 - [ADR-0104](0104-worker-engine-targets-and-physical-unit-billing.md)：平台自管算力节点作为一等路由目标，与云端 Wasm Vendor 平等混排并支持非 Token 物理单位计费。
 

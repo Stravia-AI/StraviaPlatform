@@ -185,6 +185,7 @@ pub(crate) struct VendorCallContext {
     pub(crate) deadline: Deadline,
     pub(crate) events: Option<mpsc::Sender<VendorEvent>>,
     pub(crate) observer: Option<crate::interaction_observation::RunObserver>,
+    pub(crate) operation_sink: Option<Arc<dyn crate::flight_recorder::OperationSink>>,
     pub(crate) model_turn_id: Option<String>,
     pub(crate) attempt_id: Option<String>,
     pub(crate) websocket_affinity: Option<String>,
@@ -205,6 +206,7 @@ impl VendorCallContext {
             deadline,
             events: None,
             observer: None,
+            operation_sink: None,
             model_turn_id: None,
             model_turn_registration: None,
             attempt_id: None,
@@ -243,6 +245,8 @@ pub(crate) struct PreparedVendorExecution {
     kind: Operation,
     /// ADR-0073：连接快照锁定的凭据代际，供上游凭据拒绝的条件写比对。
     credential_version: ProviderCredentialVersion,
+    /// ADR-0111：本次执行准备完成时的 UTC 微秒时间戳，防止已清除后的旧在途请求复活挂起。
+    started_at_micros: i64,
 }
 
 impl PreparedVendorExecution {
@@ -256,6 +260,10 @@ impl PreparedVendorExecution {
 
     pub(crate) fn vendor_id(&self) -> &str {
         &self.vendor_id
+    }
+
+    pub(crate) fn supports_tool_feedback(&self) -> bool {
+        self.plugin.component.descriptor().supports_tool_feedback
     }
 
     pub(crate) fn pinned_component(&self) -> LoadedPlugin {
@@ -278,6 +286,55 @@ impl PreparedVendorExecution {
     /// `credential_status`——代际已变说明拒绝的是旧凭据，放弃标记。
     pub(crate) fn credential_version(&self) -> ProviderCredentialVersion {
         self.credential_version
+    }
+
+    pub(crate) fn started_at_micros(&self) -> i64 {
+        self.started_at_micros
+    }
+
+    pub(crate) fn operation_name(&self) -> &'static str {
+        match self.kind {
+            Operation::Infer => "infer",
+            Operation::Compact => "compact",
+            Operation::Search => "search",
+            Operation::MediaImage => "media_image",
+            Operation::Auth => "auth",
+            Operation::Discover => "discover",
+            Operation::Allowance => "allowance",
+            Operation::ConfigValidation => "config_validation",
+            Operation::ConnectionCheck => "connection_check",
+        }
+    }
+
+    pub(crate) fn account_label_hint(&self) -> Option<String> {
+        ["email", "account_email", "username"]
+            .into_iter()
+            .find_map(|key| {
+                self.provider
+                    .credentials
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            })
+    }
+
+    /// ADR-0111：根据当前执行快照构造账号挂起条件写证据。
+    pub(crate) fn account_hold_evidence(
+        &self,
+        signal: &stravia_vendor_sdk::AccountHoldSignal,
+    ) -> crate::db::models::ProviderAccountHoldEvidence {
+        crate::db::models::ProviderAccountHoldEvidence {
+            provider_revision: self.credential_version.provider_revision,
+            oauth_connection_id: self.oauth_connection_id.clone(),
+            started_at_micros: self.started_at_micros,
+            reason: signal.reason,
+            source_operation: self.operation_name().to_owned(),
+            account_label: self.account_label_hint(),
+            action_url: signal.action_url.clone(),
+            learn_more_url: signal.learn_more_url.clone(),
+        }
     }
 
     pub(crate) fn oauth_connection_id(&self) -> Option<&str> {
@@ -628,6 +685,7 @@ impl Gateway {
                 origins,
                 kind,
                 credential_version,
+                started_at_micros: chrono::Utc::now().timestamp_micros(),
             };
             if kind != Operation::Auth
                 && connection.provider.auth_mode.trim() == "oauth"
@@ -644,6 +702,7 @@ impl Gateway {
                         context.cancellation.clone(),
                         context.deadline.clone(),
                         false,
+                        context.observer.as_ref(),
                     )
                     .await?;
                 let current = self
@@ -686,6 +745,7 @@ impl Gateway {
                     provider_revision: current.provider.revision,
                     oauth_status_version: current.oauth.as_ref().map(|oauth| oauth.status_version),
                 };
+                prepared.started_at_micros = chrono::Utc::now().timestamp_micros();
                 prepared.operation.ensure_current()?;
             }
             Ok(prepared)
@@ -727,8 +787,24 @@ impl Gateway {
             .await
         {
             Ok(execution) => return Ok(execution),
-            Err(error) if is_credential_rejection(&error) => error,
-            Err(error) => return Err(error),
+            Err(error) => {
+                if let Some(signal) = error
+                    .downcast_ref::<RuntimeError>()
+                    .and_then(RuntimeError::account_hold_signal)
+                {
+                    self.record_provider_account_hold(
+                        &prepared.provider_id,
+                        prepared.account_hold_evidence(&signal),
+                    )
+                    .await;
+                    return Err(error);
+                }
+                if is_credential_rejection(&error) {
+                    error
+                } else {
+                    return Err(error);
+                }
+            }
         };
         if prepared.oauth_connection_id().is_none() {
             let mut version = prepared.credential_version();
@@ -752,6 +828,7 @@ impl Gateway {
             &prepared,
             context.cancellation.clone(),
             context.deadline.clone(),
+            context.observer.as_ref(),
         ))
         .await?;
         let refreshed = self
@@ -765,15 +842,25 @@ impl Gateway {
             .await?;
         let mut version = refreshed.credential_version();
         let result = self
-            .execute_prepared_vendor_once(refreshed, request, context)
+            .execute_prepared_vendor_once(refreshed.clone(), request, context)
             .await;
-        if let Err(error) = &result
-            && is_credential_rejection(error)
-            && self
-                .mark_provider_credential_invalid(&prepared.provider_id, version)
-                .await
-        {
-            version.provider_revision += 1;
+        if let Err(error) = &result {
+            if let Some(signal) = error
+                .downcast_ref::<RuntimeError>()
+                .and_then(RuntimeError::account_hold_signal)
+            {
+                self.record_provider_account_hold(
+                    &prepared.provider_id,
+                    refreshed.account_hold_evidence(&signal),
+                )
+                .await;
+            } else if is_credential_rejection(error)
+                && self
+                    .mark_provider_credential_invalid(&prepared.provider_id, version)
+                    .await
+            {
+                version.provider_revision += 1;
+            }
         }
         result.map_err(|error| {
             if prepared.kind == Operation::ConnectionCheck {
@@ -1165,17 +1252,22 @@ impl Gateway {
             operation.clone(),
             context.cancellation.clone(),
             provider.protocol.clone(),
-        )
-        .with_observer(context.observer.clone())
-        .with_observation_scope(context.model_turn_id.clone(), context.attempt_id.clone())
-        .with_send_admission(context.send_admission.clone())
-        .with_inline_media(context.inline_media.clone())
-        .with_response_continuation_available(context.response_continuation_available.clone())
-        .with_websocket_pool(
-            self.vendor_websocket_pool.clone(),
-            websocket_scope,
-            websocket_affinity,
         );
+        let network = if let Some(sink) = context.operation_sink.clone() {
+            network.with_operation_sink(Some(sink))
+        } else {
+            network.with_observer(context.observer.clone())
+        };
+        let network = network
+            .with_observation_scope(context.model_turn_id.clone(), context.attempt_id.clone())
+            .with_send_admission(context.send_admission.clone())
+            .with_inline_media(context.inline_media.clone())
+            .with_response_continuation_available(context.response_continuation_available.clone())
+            .with_websocket_pool(
+                self.vendor_websocket_pool.clone(),
+                websocket_scope,
+                websocket_affinity,
+            );
         let network = match (provider_id.as_ref(), cookie_fence) {
             (Some(provider_id), Some(fence)) => network.with_cookie_scope(
                 self.vendor_plugins.store.clone(),
@@ -1636,6 +1728,9 @@ pub(crate) fn is_credential_rejection(error: &anyhow::Error) -> bool {
     let Some(error) = error.downcast_ref::<RuntimeError>() else {
         return false;
     };
+    if error.account_hold_signal().is_some() {
+        return false;
+    }
     if error.upstream_status() == Some(403) {
         return false;
     }

@@ -93,6 +93,7 @@ pub(super) fn descriptor() -> VendorDescriptor {
         authors: vec!["Stravia".into()],
         canonical_format_version: CANONICAL_FORMAT_VERSION,
         kind: VendorKind::Dedicated,
+        supports_tool_feedback: false,
         egress_shapes: vec![
             serde_json::from_str(include_str!("../egress-shape.json"))
                 .expect("valid Kiro CLI 3.4.0 egress shape"),
@@ -135,6 +136,7 @@ pub(super) fn descriptor() -> VendorDescriptor {
             config_groups: vec![ConfigGroup {
                 id: "authentication".into(),
                 label: messages::authentication(),
+                generator: None,
             }],
             config_fields: vec![
                 ConfigField {

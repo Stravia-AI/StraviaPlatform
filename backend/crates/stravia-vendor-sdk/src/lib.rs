@@ -31,6 +31,7 @@ mod language_tag;
 pub mod net;
 pub mod platform;
 pub mod state;
+pub mod tool_feedback;
 
 #[cfg(test)]
 #[allow(dead_code)]
@@ -40,26 +41,26 @@ mod message_build_support;
 pub use crate::bindings::stravia::vendor::host::LogLevel;
 pub use descriptor::{
     AuthCallback, AuthCallbackPort, AuthDescriptor, AuthFlow, AuthManualInput, AuthManualInputType,
-    Capability, ChannelDescriptor, ConfigField, ConfigFieldKind, ConfigGroup, DataCompatibility,
-    DefaultModelsSource, EnumOption, FieldCondition, LocalizedText, MAX_EGRESS_SHAPES,
-    MAX_PROVIDER_ICON_BYTES, MODELS_SOURCE_CATALOG, NetworkDeclaration, OriginDeclaration,
-    OriginHost, ProviderDescriptor, StaticProtocol, VendorDescriptor, VendorKind,
-    valid_client_header_name,
+    Capability, ChannelDescriptor, ConfigField, ConfigFieldKind, ConfigGroup, ConfigGroupGenerator,
+    ConfigGroupGeneratorPlaceholder, DataCompatibility, DefaultModelsSource, EnumOption,
+    FieldCondition, LocalizedText, MAX_EGRESS_SHAPES, MAX_PROVIDER_ICON_BYTES,
+    MODELS_SOURCE_CATALOG, NetworkDeclaration, OriginDeclaration, OriginHost, ProviderDescriptor,
+    StaticProtocol, VendorDescriptor, VendorKind, valid_client_header_name,
 };
 pub use envelope::{CANONICAL_FORMAT_VERSION, CanonicalEnvelope, decode_payload, encode_payload};
 pub use guest::{
-    AllowanceAmount, AllowanceBilling, AllowanceBillingKind, AllowanceBillingPeriod,
-    AllowanceBillingPrice, AllowanceItem, AllowanceRequest, AllowanceResetGrant,
-    AllowanceResetOutcome, AllowanceResetRequest, AllowanceResetResult,
-    AllowanceResetUnavailableReason, AllowanceResets, AllowanceResponse, AuthRequest, AuthResponse,
-    AuthStep, CatalogSyncOutcome, CatalogSyncRequest, ConfigValidationRequest,
-    ConfigValidationResponse, ConnectionCheckRequest, ConnectionCheckResponse,
-    ConnectionCheckVerification, DiscoverRequest, DiscoverResponse, DiscoveredModel, ErrorKind,
-    MediaArtifact, MediaImageAspectRatio, MediaImageRequest, MediaImageResolution,
-    MediaImageResponse, MediaReference, ModelAllowance, ModelErrorKind, ModelMetadata, Operation,
-    OperationInput, OperationOutput, PluginError, ProviderSnapshot, SearchRequest, SearchResponse,
-    SearchSource, TRANSPORT_PREFERENCE_METADATA_KEY, TransportFailure, TransportPreference,
-    UpstreamFailure, ValidationIssue, VendorGuest,
+    AccountHoldReason, AccountHoldSignal, AllowanceAmount, AllowanceBilling, AllowanceBillingKind,
+    AllowanceBillingPeriod, AllowanceBillingPrice, AllowanceItem, AllowanceRequest,
+    AllowanceResetGrant, AllowanceResetOutcome, AllowanceResetRequest, AllowanceResetResult,
+    AllowanceResetUnavailableReason, AllowanceResets, AllowanceResponse, AllowanceVerification,
+    AllowanceVerificationKind, AuthRequest, AuthResponse, AuthStep, CatalogSyncOutcome,
+    CatalogSyncRequest, ConfigValidationRequest, ConfigValidationResponse, ConnectionCheckRequest,
+    ConnectionCheckResponse, ConnectionCheckVerification, DiscoverRequest, DiscoverResponse,
+    DiscoveredModel, ErrorKind, MediaArtifact, MediaImageAspectRatio, MediaImageRequest,
+    MediaImageResolution, MediaImageResponse, MediaReference, ModelAllowance, ModelErrorKind,
+    ModelMetadata, Operation, OperationInput, OperationOutput, PluginError, ProviderSnapshot,
+    SearchRequest, SearchResponse, SearchSource, TRANSPORT_PREFERENCE_METADATA_KEY,
+    TransportFailure, TransportPreference, UpstreamFailure, ValidationIssue, VendorGuest,
 };
 pub use host_api::{GuestHost, read_http_body};
 pub use net::{

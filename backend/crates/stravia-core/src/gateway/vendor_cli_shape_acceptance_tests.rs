@@ -55,15 +55,49 @@ async fn write_h2_frame(
     Ok(())
 }
 
-async fn h2_capture_server(
+fn proto_len_field(field: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut tag = ((field as u64) << 3) | 2;
+    loop {
+        let mut b = (tag & 0x7f) as u8;
+        tag >>= 7;
+        if tag != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if tag == 0 {
+            break;
+        }
+    }
+    let mut len = payload.len() as u64;
+    loop {
+        let mut b = (len & 0x7f) as u8;
+        len >>= 7;
+        if len != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if len == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+fn connect_frame(flags: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.push(flags);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+async fn h2_cursor_bidi_capture_server(
     hostname: &str,
-    response: Vec<u8>,
+    model: &str,
+    text: &str,
 ) -> anyhow::Result<(LocalTlsServer, tokio::sync::oneshot::Receiver<CapturedH2>)> {
-    // Exercise the native Accept-Encoding contract, not only identity responses.
-    let mut gzip = async_compression::tokio::write::GzipEncoder::new(Vec::new());
-    gzip.write_all(&response).await?;
-    gzip.shutdown().await?;
-    let response = gzip.into_inner();
     let CertifiedKey { cert, signing_key } =
         generate_simple_self_signed(vec![hostname.to_owned()])?;
     let certificate_der = cert.der().to_vec();
@@ -80,6 +114,8 @@ async fn h2_capture_server(
     let address = listener.local_addr()?;
     let (capture_tx, capture_rx) = tokio::sync::oneshot::channel();
     let (_request_tx, requests) = mpsc::unbounded_channel();
+    let model = model.to_owned();
+    let text = text.to_owned();
     let task = tokio::spawn(async move {
         let (mut tcp, _) = listener.accept().await?;
         let mut record = [0; 5];
@@ -100,20 +136,31 @@ async fn h2_capture_server(
             "invalid HTTP/2 preface"
         );
         write_h2_frame(&mut socket, 4, 0, 0, &[]).await?;
+
         let mut settings = Vec::new();
         let mut windows = Vec::new();
-        let mut block = bytes::BytesMut::new();
-        let mut body = Vec::new();
-        let mut request_stream = 0;
-        let mut continuing = false;
+        let mut hpack = rama_http_types::proto::h2::hpack::Decoder::new(4096);
+        let mut header_blocks: std::collections::HashMap<u32, bytes::BytesMut> =
+            std::collections::HashMap::new();
+        let mut stream_fields: std::collections::HashMap<u32, Vec<(String, String)>> =
+            std::collections::HashMap::new();
+        let mut stream_bodies: std::collections::HashMap<u32, Vec<u8>> =
+            std::collections::HashMap::new();
+        let mut sse_stream: Option<u32> = None;
+        let mut sse_fields: Option<Vec<(String, String)>> = None;
+        let mut sse_body: Vec<u8> = Vec::new();
+        let mut append_count = 0usize;
         let mut first_frame = true;
+
         loop {
             let mut header = [0; 9];
-            socket.read_exact(&mut header).await?;
+            if socket.read_exact(&mut header).await.is_err() {
+                break;
+            }
             let length = (usize::from(header[0]) << 16)
                 | (usize::from(header[1]) << 8)
                 | usize::from(header[2]);
-            anyhow::ensure!(length <= 16384, "oversized HTTP/2 frame");
+            anyhow::ensure!(length <= 65536, "oversized HTTP/2 frame");
             let (kind, flags) = (header[3], header[4]);
             let stream = u32::from_be_bytes(header[5..9].try_into()?) & 0x7fff_ffff;
             if first_frame {
@@ -122,12 +169,6 @@ async fn h2_capture_server(
                     "expected initial SETTINGS"
                 );
                 first_frame = false;
-            }
-            if continuing {
-                anyhow::ensure!(
-                    kind == 9 && stream == request_stream,
-                    "interleaved CONTINUATION"
-                );
             }
             let mut payload = vec![0; length];
             socket.read_exact(&mut payload).await?;
@@ -142,82 +183,105 @@ async fn h2_capture_server(
                     }
                     write_h2_frame(&mut socket, 4, 1, 0, &[]).await?;
                 }
-                4 => anyhow::ensure!(stream == 0 && length == 0, "invalid SETTINGS ACK"),
+                4 => {}
                 8 => {
                     anyhow::ensure!(length == 4, "invalid WINDOW_UPDATE");
-                    windows.push((
-                        stream,
-                        u32::from_be_bytes(payload.as_slice().try_into()?) & 0x7fff_ffff,
-                    ));
+                    if append_count == 0 && sse_stream.is_none() {
+                        windows.push((
+                            stream,
+                            u32::from_be_bytes(payload.as_slice().try_into()?) & 0x7fff_ffff,
+                        ));
+                    }
                 }
                 1 | 9 => {
-                    anyhow::ensure!(flags & 0x28 == 0, "unexpected HEADERS padding or priority");
-                    if kind == 1 {
-                        anyhow::ensure!(
-                            request_stream == 0 && stream != 0,
-                            "unexpected extra request"
-                        );
-                        request_stream = stream;
-                    }
-                    anyhow::ensure!(
-                        block.len() + payload.len() <= 65536,
-                        "oversized HPACK block"
-                    );
+                    let block = header_blocks.entry(stream).or_default();
                     block.extend_from_slice(&payload);
-                    continuing = flags & 4 == 0;
-                    if flags & 1 != 0 {
-                        anyhow::ensure!(!continuing, "incomplete header-only request");
-                        break;
+                    if flags & 4 != 0 {
+                        let mut raw_block = header_blocks.remove(&stream).unwrap_or_default();
+                        let mut decoded = Vec::new();
+                        hpack
+                            .decode(&mut std::io::Cursor::new(&mut raw_block), |field| {
+                                decoded.push((
+                                    String::from_utf8_lossy(field.name().as_slice()).into_owned(),
+                                    String::from_utf8_lossy(field.value_slice()).into_owned(),
+                                ));
+                                std::ops::ControlFlow::Continue(())
+                            })
+                            .map_err(|err| anyhow::anyhow!("decode HPACK: {err:?}"))?;
+                        stream_fields.insert(stream, decoded);
                     }
                 }
                 0 => {
-                    anyhow::ensure!(
-                        stream == request_stream && flags & 8 == 0,
-                        "invalid request DATA"
-                    );
-                    anyhow::ensure!(
-                        body.len() + payload.len() <= 4 * 1024 * 1024,
-                        "oversized inference body"
-                    );
-                    body.extend_from_slice(&payload);
+                    stream_bodies
+                        .entry(stream)
+                        .or_default()
+                        .extend_from_slice(&payload);
                     if flags & 1 != 0 {
-                        break;
+                        let fields = stream_fields.remove(&stream).unwrap_or_default();
+                        let body = stream_bodies.remove(&stream).unwrap_or_default();
+                        let path = fields
+                            .iter()
+                            .find(|(k, _)| k == ":path")
+                            .map(|(_, v)| v.as_str())
+                            .unwrap_or("");
+                        if path == "/aiserver.v1.BidiService/BidiAppend" {
+                            append_count += 1;
+                            // 200 OK, content-type: application/proto, empty body
+                            let mut rh = vec![0x88, 0x0f, 0x10, 17];
+                            rh.extend_from_slice(b"application/proto");
+                            write_h2_frame(&mut socket, 1, 5, stream, &rh).await?;
+                            if append_count == 2
+                                && let Some(sid) = sse_stream
+                            {
+                                let text_part = proto_len_field(1, text.as_bytes());
+                                let stream_resp = proto_len_field(1, &text_part);
+                                let mut inv_resp = proto_len_field(1, b"inv-1");
+                                inv_resp.extend(proto_len_field(2, &stream_resp));
+                                let msg2 = proto_len_field(3, &inv_resp);
+
+                                let inv_end = proto_len_field(1, b"inv-1");
+                                let msg3 = proto_len_field(4, &inv_end);
+
+                                let mut out = connect_frame(0x00, &msg2);
+                                out.extend(connect_frame(0x00, &msg3));
+                                out.extend(connect_frame(0x02, b"{}"));
+                                write_h2_frame(&mut socket, 0, 1, sid, &out).await?;
+                            }
+                            if append_count >= 3 {
+                                break;
+                            }
+                        } else if path == "/aiserver.v1.InferenceService/RunInferenceSSE" {
+                            sse_stream = Some(stream);
+                            sse_fields = Some(fields);
+                            sse_body = body;
+                            // 200 OK, content-type: application/connect+proto
+                            let mut rh = vec![0x88, 0x0f, 0x10, 25];
+                            rh.extend_from_slice(b"application/connect+proto");
+                            write_h2_frame(&mut socket, 1, 4, stream, &rh).await?;
+                            // Send RunInferenceRunReady (RunInferenceServerMessage.f2)
+                            let req_model = proto_len_field(1, model.as_bytes());
+                            let mut run_ready = proto_len_field(1, &req_model);
+                            run_ready.extend(proto_len_field(17, b"local-fp"));
+                            let msg1 = proto_len_field(2, &run_ready);
+                            write_h2_frame(&mut socket, 0, 0, stream, &connect_frame(0x00, &msg1))
+                                .await?;
+                        }
                     }
                 }
-                _ => anyhow::bail!("unexpected client frame {kind}"),
+                6 if flags & 1 == 0 => {
+                    write_h2_frame(&mut socket, 6, 1, 0, &payload).await?;
+                }
+                _ => {}
             }
         }
-        let mut fields = Vec::new();
-        rama_http_types::proto::h2::hpack::Decoder::new(4096)
-            .decode(&mut std::io::Cursor::new(&mut block), |field| {
-                fields.push((
-                    field.name().as_slice().to_vec(),
-                    field.value_slice().to_vec(),
-                ));
-                std::ops::ControlFlow::Continue(())
-            })
-            .map_err(|err| anyhow::anyhow!("decode received HPACK: {err:?}"))?;
-        let fields = fields
-            .into_iter()
-            .map(|(name, value)| Ok((String::from_utf8(name)?, String::from_utf8(value)?)))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        // HPACK indexed :status=200; literal content-type (31) and content-encoding (26).
-        let mut response_head = vec![0x88, 0x0f, 0x10, 17];
-        response_head.extend_from_slice(b"text/event-stream");
-        response_head.extend_from_slice(&[0x0f, 0x0b, 4]);
-        response_head.extend_from_slice(b"gzip");
-        write_h2_frame(&mut socket, 1, 4, request_stream, &response_head).await?;
-        for (index, chunk) in response.chunks(16384).enumerate() {
-            let last = (index + 1) * 16384 >= response.len();
-            write_h2_frame(&mut socket, 0, u8::from(last), request_stream, chunk).await?;
-        }
+        let fields = sse_fields.ok_or_else(|| anyhow::anyhow!("missing RunInferenceSSE stream"))?;
         capture_tx
             .send(CapturedH2 {
                 hello,
                 fields,
                 settings,
                 windows,
-                body,
+                body: sse_body,
             })
             .map_err(|_| anyhow::anyhow!("H2 capture receiver dropped"))?;
         Ok(Vec::new())
@@ -233,50 +297,10 @@ async fn h2_capture_server(
     ))
 }
 
-fn responses_success(model: &str) -> Vec<u8> {
-    let item = json!({"type":"message","id":"msg_wire","status":"completed","role":"assistant",
-        "content":[{"type":"output_text","text":"wire accepted","annotations":[]}]});
-    let completed = json!({"id":"resp_wire","object":"response","created_at":1,"completed_at":2,
-        "status":"completed","model":model,"output":[item],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2},
-        "error":null,"incomplete_details":null,"previous_response_id":null,"instructions":null,
-        "tools":[],"tool_choice":"auto","truncation":"disabled","parallel_tool_calls":true,
-        "text":{"format":{"type":"text"}},"top_p":1.0,"presence_penalty":0.0,
-        "frequency_penalty":0.0,"top_logprobs":0,"temperature":1.0,"reasoning":null,
-        "max_output_tokens":null,"max_tool_calls":null,"store":false,"background":false,
-        "service_tier":"default","metadata":{},"safety_identifier":null,"prompt_cache_key":null});
-    let mut created = completed.clone();
-    created["status"] = json!("in_progress");
-    created["completed_at"] = Value::Null;
-    created["output"] = json!([]);
-    created["usage"] = Value::Null;
-    let events = [
-        json!({"type":"response.created","response":created}),
-        json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg_wire","type":"message","role":"assistant","status":"in_progress","content":[]}}),
-        json!({"type":"response.content_part.added","output_index":0,"content_index":0,"item_id":"msg_wire","part":{"type":"output_text","text":"","annotations":[]}}),
-        json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"msg_wire","delta":"wire accepted"}),
-        json!({"type":"response.output_text.done","output_index":0,"content_index":0,"item_id":"msg_wire","text":"wire accepted"}),
-        json!({"type":"response.content_part.done","output_index":0,"content_index":0,"item_id":"msg_wire","part":item["content"][0]}),
-        json!({"type":"response.output_item.done","output_index":0,"item":item}),
-        json!({"type":"response.completed","response":completed}),
-    ];
-    events
-        .into_iter()
-        .enumerate()
-        .map(|(index, mut event)| {
-            event["sequence_number"] = json!(index);
-            format!(
-                "event: {}\ndata: {event}\n\n",
-                event["type"].as_str().unwrap()
-            )
-        })
-        .collect::<String>()
-        .into_bytes()
-}
-
 #[tokio::test]
 async fn grok_real_wasm_inference_matches_interactive_tls_and_http2() -> anyhow::Result<()> {
     let (mut server, mut capture) =
-        h2_capture_server("api.x.ai", responses_success("grok-4.6")).await?;
+        h2_cursor_bidi_capture_server("api2.cursor.sh", "grok-4.6", "wire accepted").await?;
     let (_directory, gateway) = inference_gateway(&server, "xai-grok").await?;
     let provider = gateway
         .storage
@@ -284,8 +308,8 @@ async fn grok_real_wasm_inference_matches_interactive_tls_and_http2() -> anyhow:
         .create(crate::db::models::CreateProviderRecord {
             name: "Grok wire fixture".into(),
             vendor: Some("xai-grok".into()),
-            protocol: "open-responses".into(),
-            base_url: "https://api.x.ai/v1".into(),
+            protocol: "cursor-run-inference-v1".into(),
+            base_url: "https://api2.cursor.sh".into(),
             preset_key: None,
             channel: Some("grok".into()),
             models_source: None,
@@ -350,7 +374,7 @@ async fn grok_real_wasm_inference_matches_interactive_tls_and_http2() -> anyhow:
         "grok",
         &captured.hello,
         fixture,
-        true,
+        false,
     );
     let expected: Value = serde_json::from_str(fixture)?;
     let settings = expected["h2"]["frames"]
@@ -363,16 +387,16 @@ async fn grok_real_wasm_inference_matches_interactive_tls_and_http2() -> anyhow:
         serde_json::to_value(&captured.settings)?,
         settings["settings"]
     );
-    assert_eq!(captured.windows, vec![(0, 5177345)]);
+    assert!(captured.windows.is_empty(), "{:?}", captured.windows);
     let fields = expected["h2"]["headers"].as_array().unwrap();
     assert_eq!(captured.fields.len(), fields.len(), "{:?}", captured.fields);
     for ((name, value), field) in captured.fields.iter().zip(fields) {
         assert_eq!(name, field["name"].as_str().unwrap());
         match name.as_str() {
-            ":authority" => assert_eq!(value, "api.x.ai"),
+            ":path" => assert_eq!(value, "/aiserver.v1.InferenceService/RunInferenceSSE"),
+            ":authority" => assert!(value == "api2.cursor.sh" || value == "api2.cursor.sh:443"),
             "authorization" => assert_eq!(value, "Bearer local-fixture"),
-            "content-length" => assert_eq!(value.parse::<usize>()?, captured.body.len()),
-            "traceparent" => {
+            "traceparent" | "backend-traceparent" => {
                 let parts: Vec<_> = value.split('-').collect();
                 assert_eq!(parts.len(), 4);
                 assert_eq!(parts[0], "00");
@@ -385,17 +409,19 @@ async fn grok_real_wasm_inference_matches_interactive_tls_and_http2() -> anyhow:
                         .all(|part| part.bytes().all(|byte| byte.is_ascii_hexdigit()))
                 );
             }
+            "x-cursor-client-key" => {
+                assert_eq!(value.len(), 64);
+                assert!(value.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
             _ if field["value"] == "<dynamic>" => {
                 uuid::Uuid::parse_str(value)?;
             }
             _ => assert_eq!(value, field["value"].as_str().unwrap(), "{name}"),
         }
     }
-    let request: Value = serde_json::from_slice(&captured.body)?;
-    assert_eq!(request["model"], "grok-4.6");
-    assert_eq!(request["stream"], true);
-    assert_eq!(request["store"], false);
-    assert_eq!(request["include"], json!(["reasoning.encrypted_content"]));
+    // Verify Connect envelope prefix on RunInferenceSSE body
+    assert!(captured.body.len() > 5);
+    assert_eq!(captured.body[0], 0x00);
     with_real_time_limit(server.task).await???;
     Ok(())
 }

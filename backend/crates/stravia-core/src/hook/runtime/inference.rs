@@ -86,6 +86,9 @@ impl HookRuntime {
             dynamic_tools_loaded: false,
             exposed_tools: HashMap::new(),
             exposed_tool_specs: HashMap::new(),
+            tool_feedback_alias: None,
+            tool_feedback_enabled: false,
+            tool_feedback_rounds: 0,
             read_scope: if read_declared {
                 ReadExposureScope::FULL
             } else {
@@ -120,6 +123,9 @@ pub(crate) struct InferenceRun {
     dynamic_tools_loaded: bool,
     exposed_tools: HashMap<String, ToolId>,
     exposed_tool_specs: HashMap<String, ToolSpec>,
+    tool_feedback_alias: Option<String>,
+    tool_feedback_enabled: bool,
+    tool_feedback_rounds: u8,
     read_scope: ReadExposureScope,
     advertised_read_scope: ReadExposureScope,
     read_declared: bool,
@@ -180,8 +186,10 @@ impl InferenceRun {
         call: PlatformToolCall,
         cancellation: stravia_runtime_contract::CancellationToken,
     ) -> DetachedPlatformExecution {
+        let tool_feedback = self.negotiated_tool_feedback_alias() == Some(call.call.name.as_str());
         DetachedPlatformExecution::new(
-            self.tools.clone(),
+            &self.tools,
+            tool_feedback,
             call,
             ToolExecutionContext {
                 request_id: self.context.request_id.clone(),
@@ -195,6 +203,15 @@ impl InferenceRun {
             cancellation,
         )
     }
+    /// 返回当前已注册且订阅 `EventKind::Request` 的 Hook ID 列表（用于零开销门控白盒 diff）。
+    pub(crate) fn active_request_hook_ids(&self) -> Vec<String> {
+        self.sessions
+            .iter()
+            .filter(|session| session.descriptor.accepts(EventKind::Request))
+            .map(|session| session.descriptor.id.as_str().to_owned())
+            .collect()
+    }
+
     pub(crate) async fn on_request_with_provenance(
         &mut self,
         request: &mut AiRequest,
@@ -492,8 +509,51 @@ impl InferenceRun {
         !self.exposed_tools.is_empty()
     }
 
-    pub(crate) fn is_exposed_tool(&self, name: &str) -> bool {
-        self.exposed_tools.contains_key(name)
+    /// Offer one alias for the Proxy Run. A later declaration wins over the
+    /// alias without changing any previously recorded tool-call history.
+    pub(crate) fn offer_tool_feedback(&mut self, request: &AiRequest) -> Option<String> {
+        const MAX_FEEDBACK_ROUNDS: u8 = 3;
+        self.tool_feedback_enabled = false;
+        if self.tool_feedback_rounds >= MAX_FEEDBACK_ROUNDS {
+            return None;
+        }
+        let declared = |name: &str| {
+            self.exposed_tools.contains_key(name)
+                || request.tools.iter().flatten().any(|tool| tool.name == name)
+        };
+        if let Some(alias) = &self.tool_feedback_alias {
+            return (!declared(alias)).then(|| alias.clone());
+        }
+        let alias = loop {
+            let candidate = crate::model_turn::new_tool_feedback_alias();
+            if !declared(&candidate) {
+                break candidate;
+            }
+        };
+        self.tool_feedback_alias = Some(alias.clone());
+        Some(alias)
+    }
+
+    pub(crate) fn set_tool_feedback_enabled(&mut self, enabled: bool) {
+        self.tool_feedback_enabled = enabled;
+    }
+
+    pub(crate) fn negotiated_tool_feedback_alias(&self) -> Option<&str> {
+        self.tool_feedback_alias
+            .as_deref()
+            .filter(|_| self.tool_feedback_enabled)
+    }
+
+    pub(crate) fn record_tool_feedback_round(&mut self, calls: &[PlatformToolCall]) {
+        if let Some(alias) = self.negotiated_tool_feedback_alias()
+            && calls.iter().any(|call| call.call.name == alias)
+        {
+            self.tool_feedback_rounds += 1;
+        }
+    }
+
+    pub(crate) fn is_platform_tool(&self, name: &str) -> bool {
+        self.negotiated_tool_feedback_alias() == Some(name) || self.exposed_tools.contains_key(name)
     }
 
     pub(crate) fn exposed_tool_names(&self) -> impl Iterator<Item = String> + '_ {
@@ -520,18 +580,26 @@ impl InferenceRun {
 
     pub fn classify_tool_calls(&self, response: &AiResponse) -> ClassifiedToolCalls {
         let mut classified = ClassifiedToolCalls::default();
+        let feedback_alias = self.negotiated_tool_feedback_alias();
         for item in &response.items {
             let is_namespaced =
                 stravia_protocol_codec::codec::namespace_tools::item_namespace(item).is_some();
             for call in item.tool_calls.as_deref().into_iter().flatten() {
-                if !is_namespaced && let Some(tool_id) = self.exposed_tools.get(&call.name) {
-                    classified.platform.push(PlatformToolCall {
-                        tool_id: tool_id.clone(),
-                        call: call.clone(),
-                    });
-                } else {
-                    classified.client.push(call.clone());
+                if !is_namespaced {
+                    let tool_id = if feedback_alias == Some(call.name.as_str()) {
+                        Some(ToolId::new(call.name.as_str()))
+                    } else {
+                        self.exposed_tools.get(&call.name).cloned()
+                    };
+                    if let Some(tool_id) = tool_id {
+                        classified.platform.push(PlatformToolCall {
+                            tool_id,
+                            call: call.clone(),
+                        });
+                        continue;
+                    }
                 }
+                classified.client.push(call.clone());
             }
         }
         classified

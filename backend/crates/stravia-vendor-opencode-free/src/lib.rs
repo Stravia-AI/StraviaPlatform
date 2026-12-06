@@ -398,6 +398,7 @@ fn string_field(
 pub fn descriptor() -> VendorDescriptor {
     let capabilities = BTreeSet::from([Capability::Infer, Capability::ModelDiscovery]);
     VendorDescriptor {
+        supports_tool_feedback: false,
         egress_shapes: Vec::new(),
         vendor_id: VENDOR_ID.into(),
         version: Version::parse(env!("CARGO_PKG_VERSION"))
@@ -446,6 +447,7 @@ pub fn descriptor() -> VendorDescriptor {
                 ConfigGroup {
                     id: "credentials".into(),
                     label: messages::credentials_group(),
+                    generator: None,
                 },
             ],
             config_fields: vec![

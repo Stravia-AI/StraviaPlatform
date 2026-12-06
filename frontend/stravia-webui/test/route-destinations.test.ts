@@ -1,7 +1,20 @@
 import { describe, expect, test } from 'bun:test'
 
-import { routeDestinationSeverity, summarizeRouteDestinations } from '../src/lib/route-destinations'
-import type { Provider, ProviderTarget, Route, Target, WorkerSummaryView, WorkerTarget } from '../src/lib/types'
+import { setLocale } from '../src/lib/paraglide/runtime'
+import {
+  formatRouteDestinations,
+  routeDestinationSeverity,
+  summarizeRouteDestinations,
+} from '../src/lib/route-destinations'
+import type {
+  Provider,
+  ProviderAccountHold,
+  ProviderTarget,
+  Route,
+  Target,
+  WorkerSummaryView,
+  WorkerTarget,
+} from '../src/lib/types'
 
 function provider(id: string, overrides: Partial<Provider> = {}): Provider {
   return {
@@ -103,6 +116,12 @@ function route(targets: Target[]): Route {
 }
 
 const invalid = { credential_status: 'invalid' }
+const accountHold: ProviderAccountHold = {
+  reason: 'verification_required',
+  held_at: '2026-12-01T10:00:00Z',
+  updated_at: '2026-12-01T10:00:00Z',
+}
+const held = { account_hold: accountHold }
 const suspended = { allowance_suspension: { suspended_at: '', triggered_keys: ['weekly'], earliest_reset_at: null } }
 
 describe('summarizeRouteDestinations', () => {
@@ -183,12 +202,13 @@ describe('summarizeRouteDestinations', () => {
 
   test('without any available target counts each enabled target under one reason', () => {
     const summary = summarizeRouteDestinations(
-      route([target('a', 1), target('b', 0), target('c', 0), target('d', 0, { enabled: false })]),
+      route([target('a', 1), target('b', 0), target('c', 0), target('d', 0), target('e', 0, { enabled: false })]),
       [
         provider('a', { is_enabled: false, credential_status: 'invalid' }),
-        provider('b', invalid),
-        provider('c', suspended),
-        provider('d'),
+        provider('b', { ...invalid, ...held }),
+        provider('c', { ...held, ...suspended }),
+        provider('d', suspended),
+        provider('e'),
       ],
     )
 
@@ -196,6 +216,7 @@ describe('summarizeRouteDestinations', () => {
     expect(summary.unavailableReasons).toEqual({
       provider_disabled: 1,
       credential_invalid: 1,
+      account_held: 1,
       allowance_suspended: 1,
       purpose_mismatch: 0,
       worker_disabled: 0,
@@ -243,5 +264,44 @@ describe('summarizeRouteDestinations', () => {
     )
     expect(disabledOnly.preferred).toBeNull()
     expect(disabledOnly.unavailableReasons.worker_disabled).toBe(1)
+  })
+
+  test('skips a leading layer whose only provider has an account hold and formats account_held reasons in EN and ZH', async () => {
+    const skippedSummary = summarizeRouteDestinations(route([target('a', 10), target('b', 0)]), [
+      provider('a', held),
+      provider('b'),
+    ])
+    expect(skippedSummary.preferred).toEqual({
+      kind: 'single',
+      backendKind: 'provider',
+      modelName: 'model-b',
+      providerName: 'Service b',
+    })
+    expect(skippedSummary.skippedLayers).toBe(1)
+    expect(routeDestinationSeverity(skippedSummary)).toBe(2)
+
+    const allHeld = summarizeRouteDestinations(route([target('a', 10), target('b', 0)]), [
+      provider('a', held),
+      provider('b', { ...held, ...suspended }),
+    ])
+    expect(allHeld.preferred).toBeNull()
+    expect(allHeld.unavailableReasons.account_held).toBe(2)
+    expect(allHeld.unavailableReasons.allowance_suspended).toBe(0)
+
+    try {
+      await setLocale('en-US', { reload: false })
+      expect(formatRouteDestinations(allHeld)).toEqual({
+        primary: 'No available destination',
+        details: [{ text: 'Account on hold: 2', tone: 'muted' }],
+      })
+
+      await setLocale('zh-CN', { reload: false })
+      expect(formatRouteDestinations(allHeld)).toEqual({
+        primary: '没有可用的请求目标',
+        details: [{ text: '账号挂起 2', tone: 'muted' }],
+      })
+    } finally {
+      await setLocale('en-US', { reload: false })
+    }
   })
 })

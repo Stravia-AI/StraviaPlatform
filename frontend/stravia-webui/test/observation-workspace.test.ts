@@ -908,6 +908,27 @@ describe('bounded refresh orchestration', () => {
     h.controller.dispose()
   })
 
+  test('refreshData after switching away from client-errors clears stale hidden rows and retires 404 error selection', async () => {
+    const missing = Object.assign(new Error('not found'), { status: 404 })
+    let details = 0
+    const h = harness({
+      clientErrors: () =>
+        Promise.resolve({ items: [clientErrorSummary('f1')], total: 1, next_cursor: null, snapshot_sequence: 10 }),
+      clientError: () => (++details === 1 ? Promise.resolve(clientErrorDetail('f1')) : Promise.reject(missing)),
+    })
+    await h.controller.start()
+    await h.controller.tabChanged('client-errors')
+    expect(h.snap().clientErrors.map((item) => item.id)).toEqual(['f1'])
+    await h.controller.selectClientError(clientErrorSummary('f1'))
+    await h.controller.tabChanged('interactions')
+    expect(h.snap().clientErrors.map((item) => item.id)).toEqual(['f1'])
+    await h.controller.refreshData()
+    expect(h.snap().clientErrors).toEqual([])
+    expect(h.snap().selectedClientError).toBeUndefined()
+    expect(h.snap().loadError).toBeUndefined()
+    h.controller.dispose()
+  })
+
   test('a live root that advances beyond the client clock while querying remains visible', async () => {
     const pending = deferred<RootChangesPage>()
     const h = harness({ changes: () => pending.promise })

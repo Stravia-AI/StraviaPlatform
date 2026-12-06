@@ -1,6 +1,6 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use axum::{
@@ -99,6 +99,9 @@ struct FixtureState {
     block_release_list: AtomicBool,
     release_list_blocked: tokio::sync::Notify,
     resume_release_list: tokio::sync::Notify,
+    catalog_asset_fetches: AtomicUsize,
+    signature_asset_fetches: AtomicUsize,
+    public_key_asset_fetches: AtomicUsize,
 }
 
 fn catalog(repo: u64, tag: &str) -> (&'static str, &'static str) {
@@ -150,10 +153,15 @@ async fn fixture(State(state): State<Arc<FixtureState>>, uri: Uri) -> Response {
         let tag = if path.contains("/v2/") { "v2" } else { "v1" };
         let (catalog, signature) = catalog(repo, tag);
         let value = if path.ends_with(CATALOG) {
+            state.catalog_asset_fetches.fetch_add(1, Ordering::SeqCst);
             catalog
         } else if path.ends_with(SIGNATURE) {
+            state.signature_asset_fetches.fetch_add(1, Ordering::SeqCst);
             signature
         } else if path.ends_with(PUBLIC_KEY) {
+            state
+                .public_key_asset_fetches
+                .fetch_add(1, Ordering::SeqCst);
             KEY
         } else {
             return StatusCode::NOT_FOUND.into_response();
@@ -905,4 +913,116 @@ fn prerelease_host_satisfies_compatible_version_requirements() {
     assert!(!check(">=0.7.8, <0.8.0", "0.8.0-beta.1"));
     assert!(!check("=0.7.9", "0.7.9-beta.1"));
     assert!(!check(">=0.7.9-beta.1", "0.7.8"));
+}
+
+#[tokio::test]
+async fn warm_refresh_reuses_cached_catalogs_and_only_verifies_latest_public_key() {
+    let h = Harness::new().await;
+    let id = h.add("one").await;
+    h.state.conflicting_release.store(true, Ordering::SeqCst);
+
+    // 首次冷刷新：拉取 2 个 release 的 catalog + signature + public key。
+    h.state.catalog_asset_fetches.store(0, Ordering::SeqCst);
+    h.state.signature_asset_fetches.store(0, Ordering::SeqCst);
+    h.state.public_key_asset_fetches.store(0, Ordering::SeqCst);
+    let cold = h.market.refresh(&h.gateway, Some(&id)).await.unwrap();
+    assert!(!cold.refreshing);
+    assert_eq!(h.state.catalog_asset_fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(h.state.signature_asset_fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(h.state.public_key_asset_fetches.load(Ordering::SeqCst), 2);
+
+    // 二次热刷新：命中缓存后不再重复下载 catalog 与 signature，仅对最新 release 做一次公钥轮换校验。
+    h.state.catalog_asset_fetches.store(0, Ordering::SeqCst);
+    h.state.signature_asset_fetches.store(0, Ordering::SeqCst);
+    h.state.public_key_asset_fetches.store(0, Ordering::SeqCst);
+    let warm = h.market.refresh(&h.gateway, Some(&id)).await.unwrap();
+    assert!(!warm.refreshing);
+    assert_eq!(h.state.catalog_asset_fetches.load(Ordering::SeqCst), 0);
+    assert_eq!(h.state.signature_asset_fetches.load(Ordering::SeqCst), 0);
+    assert_eq!(h.state.public_key_asset_fetches.load(Ordering::SeqCst), 1);
+    assert_eq!(warm.entries.len(), cold.entries.len());
+}
+
+#[tokio::test]
+async fn marketplace_view_exposes_refreshing_while_source_refresh_is_in_flight() {
+    let h = Harness::new().await;
+    let id = h.add("one").await;
+    h.state.block_release_list.store(true, Ordering::SeqCst);
+
+    let refresh = h.market.refresh(&h.gateway, Some(&id));
+    let observe = async {
+        h.state.release_list_blocked.notified().await;
+        let during = h.market.view(&h.gateway).await.unwrap();
+        assert!(during.refreshing);
+        assert!(
+            during
+                .sources
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap()
+                .refreshing
+        );
+        h.state.resume_release_list.notify_one();
+    };
+    let (after, ()) = tokio::join!(refresh, observe);
+    let after = after.unwrap();
+    assert!(!after.refreshing);
+    assert!(
+        !after
+            .sources
+            .iter()
+            .find(|s| s.id == id)
+            .unwrap()
+            .refreshing
+    );
+}
+
+#[test]
+fn source_is_due_enforces_one_hour_success_ttl_fifteen_minute_failure_backoff_and_key_changed() {
+    let now_ts = 10_000_i64;
+    let base = super::PluginSourceSummary {
+        id: "src".into(),
+        repository_id: 1,
+        repository: "acme/one".into(),
+        url: "https://github.com/acme/one".into(),
+        official: false,
+        public_key: KEY.into(),
+        fingerprint: "fp".into(),
+        trust_revision: 1,
+        enabled: true,
+        include_prerelease: false,
+        mirrored: Some(true),
+        checked_at: None,
+        succeeded_at: None,
+        error: None,
+        refreshing: false,
+    };
+
+    assert!(super::source_is_due(&base, now_ts));
+
+    let mut fresh = base.clone();
+    fresh.succeeded_at = Some(now_ts - (super::SUCCESS_CACHE_TTL_SECS - 1));
+    assert!(!super::source_is_due(&fresh, now_ts));
+
+    let mut expired = base.clone();
+    expired.succeeded_at = Some(now_ts - super::SUCCESS_CACHE_TTL_SECS);
+    assert!(super::source_is_due(&expired, now_ts));
+
+    let mut recent_failure = base.clone();
+    recent_failure.error = Some(super::MarketError::new("network", "offline"));
+    recent_failure.checked_at = Some(now_ts - (super::FAILURE_RETRY_DELAY_SECS - 1));
+    assert!(!super::source_is_due(&recent_failure, now_ts));
+
+    let mut retryable_failure = recent_failure.clone();
+    retryable_failure.checked_at = Some(now_ts - super::FAILURE_RETRY_DELAY_SECS);
+    assert!(super::source_is_due(&retryable_failure, now_ts));
+
+    let mut key_changed = base.clone();
+    key_changed.error = Some(super::MarketError::new("key_changed", "rotated"));
+    key_changed.checked_at = Some(0);
+    assert!(!super::source_is_due(&key_changed, now_ts));
+
+    let mut disabled = base.clone();
+    disabled.enabled = false;
+    assert!(!super::source_is_due(&disabled, now_ts));
 }

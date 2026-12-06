@@ -175,6 +175,8 @@ impl crate::plugin::network::transport::Resolver for LoopbackOnlyResolver {
                     | "platform.claude.com"
                     | "opencode.ai"
                     | "api.commandcode.ai"
+                    | "api2.cursor.sh"
+                    | "cursor.com"
                     | "auth.x.ai"
                     | "api.x.ai"
                     | "runtime.us-east-1.kiro.dev"
@@ -217,6 +219,7 @@ async fn local_tls_server(
             "claude.ai",
             "claude.com",
             "platform.claude.com",
+            "api2.cursor.sh",
             "auth.x.ai",
             "localhost",
         ]
@@ -591,6 +594,7 @@ async fn synthetic_oauth_provider(
             "open-responses",
             "https://chatgpt.com/backend-api/codex",
         ),
+        "xai-grok" => ("grok", "cursor-run-inference-v1", "https://api2.cursor.sh"),
         _ => anyhow::bail!("undeclared synthetic OAuth vendor"),
     };
     let session = gateway
@@ -1041,6 +1045,125 @@ async fn antigravity_background_refresh_recovers_after_transient_token_endpoint_
             Some("synthetic-refresh")
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_account_hold_returns_only_current_allowance_links() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::admin::provider_account_hold::ProviderAccountHoldResumeStatus;
+
+    let requests = AtomicUsize::new(0);
+    let server = local_tls_server(3, move |request| {
+        assert!(request.path.ends_with(":retrieveUserQuotaSummary"));
+        let mut response = match requests.fetch_add(1, Ordering::Relaxed) {
+            0 => LocalResponse::json(json!({
+                "error": {"details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "VALIDATION_REQUIRED",
+                    "metadata": {
+                        "validation_url": "https://accounts.google.com/verify?token=old",
+                        "validation_learn_more_url": "https://support.google.com/old",
+                    },
+                }]},
+            })),
+            1 => {
+                let mut response = LocalResponse::json(json!({"error": {"message": "timeout"}}));
+                response.status = "504 Gateway Timeout";
+                return response;
+            }
+            _ => LocalResponse::json(json!({
+                "error": {"details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "VALIDATION_REQUIRED",
+                    "metadata": {"validation_url": "https://accounts.google.com/verify?token=new"},
+                }]},
+            })),
+        };
+        response.status = "403 Forbidden";
+        response
+    })
+    .await?;
+    let (_directory, gateway) = gateway_for(&server, &["antigravity"]).await?;
+    let provider = synthetic_oauth_provider(&gateway, "antigravity", false).await?;
+    let admin = gateway.admin();
+
+    with_real_time_limit(admin.refresh_provider_allowance(&provider.id))
+        .await??
+        .expect("Antigravity supports allowance");
+    let initial_hold = admin
+        .get_provider_account_hold(&provider.id)
+        .await?
+        .expect("verification holds the provider");
+    assert_eq!(
+        initial_hold.action_url.as_deref(),
+        Some("https://accounts.google.com/verify?token=old")
+    );
+    assert_eq!(
+        initial_hold.learn_more_url.as_deref(),
+        Some("https://support.google.com/old")
+    );
+
+    let timed_out = with_real_time_limit(admin.resume_provider_account_hold(&provider.id, false))
+        .await??
+        .expect("provider exists");
+    assert_eq!(timed_out.status, ProviderAccountHoldResumeStatus::StillHeld);
+    assert_eq!(timed_out.probe.as_deref(), Some("allowance"));
+    let hold = timed_out.account_hold.expect("still held");
+    assert_eq!(hold.action_url, None);
+    assert_eq!(hold.learn_more_url, None);
+    assert_eq!(
+        admin.get_provider_account_hold(&provider.id).await?,
+        Some(initial_hold)
+    );
+
+    let refreshed = with_real_time_limit(admin.resume_provider_account_hold(&provider.id, false))
+        .await??
+        .expect("provider exists");
+    assert_eq!(refreshed.status, ProviderAccountHoldResumeStatus::StillHeld);
+    let hold = refreshed.account_hold.expect("still held");
+    assert_eq!(
+        hold.action_url.as_deref(),
+        Some("https://accounts.google.com/verify?token=new")
+    );
+    assert_eq!(
+        hold.learn_more_url, None,
+        "the probe did not return a help link"
+    );
+    let persisted = admin
+        .get_provider_account_hold(&provider.id)
+        .await?
+        .expect("still held");
+    assert_eq!(
+        persisted.learn_more_url.as_deref(),
+        Some("https://support.google.com/old"),
+        "the response does not alter retained storage evidence"
+    );
+    with_real_time_limit(server.task).await???;
+
+    gateway
+        .storage
+        .providers()
+        .update(
+            &provider.id,
+            crate::db::models::UpdateProvider {
+                is_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let disabled = admin
+        .refresh_provider_allowance(&provider.id)
+        .await?
+        .expect("disabled provider still supports allowance");
+    let hold = disabled.account_hold.expect("still held while disabled");
+    assert_eq!(hold.action_url, None);
+    assert_eq!(hold.learn_more_url, None);
+    assert_eq!(
+        admin.get_provider_account_hold(&provider.id).await?,
+        Some(persisted)
+    );
     Ok(())
 }
 
@@ -1564,6 +1687,386 @@ async fn codex_allowance_repeated_401_marks_provider_invalid() -> anyhow::Result
 #[tokio::test]
 async fn codex_allowance_transient_refresh_failure_keeps_provider_valid() -> anyhow::Result<()> {
     codex_auxiliary_refresh_case(false, false, "503 Service Unavailable", "200 OK").await
+}
+
+#[tokio::test]
+async fn codex_expired_allowance_refreshes_then_non_401_failure_returns_error_snapshot_and_caches_it()
+-> anyhow::Result<()> {
+    let server = local_tls_server(2, move |request| {
+        if request.path == "/oauth/token" {
+            return LocalResponse::json(json!({
+                "access_token": "synthetic-new-access",
+                "refresh_token": "synthetic-rotated-refresh",
+                "expires_in": 3600
+            }));
+        }
+        LocalResponse {
+            status: "403 Forbidden",
+            ..LocalResponse::json(json!({"error": {"message": "Verify your account to continue."}}))
+        }
+    })
+    .await?;
+    let (_directory, gateway) = gateway_for(&server, &["openai-codex"]).await?;
+    let provider = synthetic_oauth_provider(&gateway, "openai-codex", true).await?;
+
+    let snapshot = with_real_time_limit(gateway.admin().refresh_provider_allowance(&provider.id))
+        .await??
+        .context("OAuth refresh followed by non-401 error must return an error snapshot instead of None/404")?;
+    assert_eq!(snapshot.status, ProviderAllowanceStatus::Error);
+    assert_eq!(
+        snapshot.error.as_ref().map(|error| error.category),
+        Some(crate::admin::provider_allowance::ProviderAllowanceErrorCategory::Authentication)
+    );
+    assert!(
+        !gateway
+            .admin()
+            .get_provider(&provider.id)
+            .await?
+            .credential_invalid(),
+        "403 must not mark OAuth credentials invalid"
+    );
+    let cached = gateway
+        .admin()
+        .get_provider_allowance(&provider.id)
+        .await?
+        .context("failed snapshot should be cached under the refreshed token identity")?;
+    assert_eq!(cached.status, ProviderAllowanceStatus::Error);
+    assert_eq!(
+        cached.error.as_ref().map(|error| error.category),
+        Some(crate::admin::provider_allowance::ProviderAllowanceErrorCategory::Authentication)
+    );
+    let observed = with_real_time_limit(server.task).await???;
+    assert_eq!(observed.len(), 2);
+    assert_eq!(observed[0].path, "/oauth/token");
+    assert_eq!(observed[1].path, "/backend-api/wham/usage");
+    assert_eq!(
+        observed[1].headers.get("authorization").map(String::as_str),
+        Some("Bearer synthetic-new-access")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_oauth_refresh_preserves_cached_allowance_and_reconnect_clears_invalid_snapshot()
+-> anyhow::Result<()> {
+    let refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let refresh_calls_for_server = refresh_calls.clone();
+    let server = local_tls_server(4, move |request| {
+        if request.path == "/backend-api/wham/usage" {
+            return LocalResponse::json(json!({
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": 20.0,
+                        "limit_window_seconds": 18000,
+                        "reset_at": 1800000000
+                    }
+                }
+            }));
+        }
+        if request.path == "/backend-api/wham/rate-limit-reset-credits" {
+            return LocalResponse::json(json!({
+                "available_count": 0,
+                "credits": []
+            }));
+        }
+        let n = refresh_calls_for_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        LocalResponse::json(json!({
+            "access_token": format!("synthetic-rotated-access-{n}"),
+            "refresh_token": format!("synthetic-rotated-refresh-{n}"),
+            "expires_in": 3600
+        }))
+    })
+    .await?;
+    let (_directory, gateway) = gateway_for(&server, &["openai-codex"]).await?;
+    let provider = synthetic_oauth_provider(&gateway, "openai-codex", false).await?;
+
+    // 先拉取一次额度并写入缓存。
+    let initial = with_real_time_limit(gateway.admin().refresh_provider_allowance(&provider.id))
+        .await??
+        .context("initial fresh allowance snapshot")?;
+    assert_eq!(initial.status, ProviderAllowanceStatus::Fresh);
+
+    // 后台/手动续期轮换 access_token、refresh_token、expires_at 与 meta 后，
+    // 同一 connection_id 下的缓存快照必须保持命中，不能回退成「尚未检测」。
+    with_real_time_limit(gateway.admin().reconnect_provider_oauth(&provider.id)).await??;
+    let targets = gateway.admin().list_provider_allowance_targets().await?;
+    let target = targets
+        .iter()
+        .find(|target| target.provider_id == provider.id)
+        .context("codex allowance target after OAuth refresh")?;
+    assert!(
+        !target.refreshing,
+        "pure read target list must not trigger a new refresh"
+    );
+    assert_eq!(
+        target.snapshot.as_ref().map(|snapshot| snapshot.status),
+        Some(ProviderAllowanceStatus::Fresh),
+        "OAuth token refresh on the same connection must preserve cached allowance snapshot"
+    );
+    assert_eq!(
+        gateway
+            .admin()
+            .lookup_provider_allowance(&provider.id)
+            .await?,
+        crate::admin::provider_allowance::ProviderAllowanceLookup::Snapshot(Box::new(
+            initial.clone()
+        ))
+    );
+
+    // 当凭据曾被标为失效并缓存了 invalid_credential_snapshot 后，
+    // 重新连接成功必须清掉旧的失效快照，避免页面滞留凭据异常提示。
+    let refreshed_oauth = gateway
+        .storage
+        .oauth_credentials()
+        .get(&provider.id)
+        .await?
+        .context("refreshed oauth credential")?;
+    let marked = gateway
+        .storage
+        .providers()
+        .mark_credential_invalid(
+            &provider.id,
+            crate::db::models::ProviderCredentialVersion {
+                provider_revision: provider.revision,
+                oauth_status_version: Some(refreshed_oauth.status_version),
+            },
+        )
+        .await?;
+    assert!(marked, "credential invalidation CAS should succeed");
+    let invalid_targets = gateway.admin().list_provider_allowance_targets().await?;
+    let invalid_target = invalid_targets
+        .iter()
+        .find(|target| target.provider_id == provider.id)
+        .context("invalid credential target")?;
+    assert_eq!(
+        invalid_target
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.error.as_ref())
+            .map(|error| error.category),
+        Some(crate::admin::provider_allowance::ProviderAllowanceErrorCategory::Authentication)
+    );
+
+    with_real_time_limit(gateway.admin().reconnect_provider_oauth(&provider.id)).await??;
+    let recovered_targets = gateway.admin().list_provider_allowance_targets().await?;
+    let recovered_target = recovered_targets
+        .iter()
+        .find(|target| target.provider_id == provider.id)
+        .context("recovered target")?;
+    assert!(
+        recovered_target.snapshot.is_none(),
+        "reconnecting from credential_invalid must evict stale invalid_credential_snapshot"
+    );
+
+    let observed = with_real_time_limit(server.task).await???;
+    assert_eq!(observed.len(), 4);
+    assert_eq!(observed[0].path, "/backend-api/wham/usage");
+    assert_eq!(
+        observed[1].path,
+        "/backend-api/wham/rate-limit-reset-credits"
+    );
+    assert_eq!(observed[2].path, "/oauth/token");
+    assert_eq!(observed[3].path, "/oauth/token");
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_provider_allowance_targets_synthesizes_snapshot_for_uncached_account_hold()
+-> anyhow::Result<()> {
+    let server = local_tls_server(0, |_| unreachable!("no upstream requests expected")).await?;
+    let (_directory, gateway) = gateway_for(&server, &["openai-codex"]).await?;
+    let provider = synthetic_oauth_provider(&gateway, "openai-codex", false).await?;
+    let oauth = gateway
+        .storage
+        .oauth_credentials()
+        .get(&provider.id)
+        .await?
+        .context("oauth credential")?;
+
+    let recorded = gateway
+        .record_provider_account_hold(
+            &provider.id,
+            crate::db::models::ProviderAccountHoldEvidence {
+                provider_revision: provider.revision,
+                oauth_connection_id: Some(oauth.connection_id),
+                started_at_micros: chrono::Utc::now().timestamp_micros(),
+                reason: stravia_vendor_sdk::AccountHoldReason::AppealRequired,
+                source_operation: "infer".into(),
+                account_label: Some("held-user@example.test".into()),
+                action_url: Some("https://accounts.example.test/appeal".into()),
+                learn_more_url: None,
+            },
+        )
+        .await;
+    assert!(recorded);
+
+    let targets = gateway.admin().list_provider_allowance_targets().await?;
+    let target = targets
+        .iter()
+        .find(|target| target.provider_id == provider.id)
+        .context("held allowance target")?;
+    assert!(!target.refreshing);
+    assert_eq!(
+        target.account_hold.as_ref().map(|hold| hold.reason),
+        Some(stravia_vendor_sdk::AccountHoldReason::AppealRequired)
+    );
+    let snapshot = target
+        .snapshot
+        .as_ref()
+        .context("uncached held provider must synthesize account_held_snapshot instead of None")?;
+    assert_eq!(snapshot.status, ProviderAllowanceStatus::Error);
+    assert_eq!(
+        snapshot.account_label.as_deref(),
+        Some("held-user@example.test")
+    );
+    assert_eq!(
+        snapshot.account_hold.as_ref().map(|hold| hold.reason),
+        Some(stravia_vendor_sdk::AccountHoldReason::AppealRequired)
+    );
+    assert_eq!(
+        gateway
+            .admin()
+            .lookup_provider_allowance(&provider.id)
+            .await?,
+        crate::admin::provider_allowance::ProviderAllowanceLookup::Snapshot(Box::new(
+            snapshot.clone()
+        ))
+    );
+
+    let observed = with_real_time_limit(server.task).await???;
+    assert!(observed.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_provider_allowances_does_not_head_of_line_block_behind_a_slow_provider()
+-> anyhow::Result<()> {
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed([DEEPSEEK_HOST.to_string()])?;
+    let certificate_der = cert.der().to_vec();
+    let private_key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+    let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.der().clone()], private_key)?;
+    tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(tls_config));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+
+    let release_slow = Arc::new(Notify::new());
+    let release_slow_for_server = release_slow.clone();
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<String>();
+    let server_task = tokio::spawn(async move {
+        let mut handlers = Vec::new();
+        for _ in 0..5 {
+            let (socket, _) = listener.accept().await?;
+            let acceptor = acceptor.clone();
+            let release_slow = release_slow_for_server.clone();
+            let seen_tx = seen_tx.clone();
+            handlers.push(tokio::spawn(async move {
+                let mut socket = acceptor.accept(socket).await?;
+                let request = read_http_request(&mut socket).await?;
+                let auth = request
+                    .headers
+                    .get("authorization")
+                    .cloned()
+                    .unwrap_or_default();
+                let _ = seen_tx.send(auth.clone());
+                let reply = match auth.as_str() {
+                    "Bearer deepseek-key-1" => LocalResponse {
+                        release: Some(release_slow),
+                        ..LocalResponse::json(json!({
+                            "is_available": true,
+                            "balance_infos": [{"currency": "USD", "total_balance": "1.00"}]
+                        }))
+                    },
+                    "Bearer deepseek-key-2" => LocalResponse {
+                        status: "500 Internal Server Error",
+                        ..LocalResponse::json(json!({"error": "upstream boom"}))
+                    },
+                    _ => LocalResponse::json(json!({
+                        "is_available": true,
+                        "balance_infos": [{"currency": "USD", "total_balance": "5.00"}]
+                    })),
+                };
+                write_local_response(&mut socket, reply).await?;
+                Ok::<_, anyhow::Error>(())
+            }));
+        }
+        for handler in handlers {
+            handler.await??;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let server = LocalTlsServer {
+        address,
+        certificate_der,
+        requests: mpsc::unbounded_channel().1,
+        task: tokio::spawn(async { Ok(Vec::new()) }),
+    };
+    let (_directory, gateway) = gateway_for(&server, &[]).await?;
+    for index in 1..=5 {
+        create_vendor_provider(
+            &gateway,
+            &format!("DeepSeek Batch {index}"),
+            "deepseek",
+            "default",
+            "openai-compatible",
+            "https://api.deepseek.com",
+            ProviderCredentialInput::ApiKey {
+                value: format!("deepseek-key-{index}"),
+            },
+        )
+        .await?;
+    }
+
+    let admin = gateway.admin();
+    let batch = tokio::spawn(async move { admin.list_provider_allowances().await });
+
+    // Provider #5 must be dispatched while provider #1 is still blocked in slot 0.
+    let mut saw_fifth = false;
+    with_real_time_limit(async {
+        while let Some(auth) = seen_rx.recv().await {
+            if auth == "Bearer deepseek-key-5" {
+                saw_fifth = true;
+                break;
+            }
+        }
+    })
+    .await?;
+    assert!(
+        saw_fifth,
+        "5th provider must start without waiting for blocked 1st provider"
+    );
+
+    release_slow.notify_waiters();
+    let snapshots = with_real_time_limit(batch).await???;
+    with_real_time_limit(server_task).await???;
+
+    let names: Vec<_> = snapshots
+        .iter()
+        .map(|snapshot| snapshot.provider_name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "DeepSeek Batch 1",
+            "DeepSeek Batch 2",
+            "DeepSeek Batch 3",
+            "DeepSeek Batch 4",
+            "DeepSeek Batch 5",
+        ]
+    );
+    assert_eq!(snapshots[0].status, ProviderAllowanceStatus::Fresh);
+    assert_eq!(snapshots[1].status, ProviderAllowanceStatus::Error);
+    assert_eq!(snapshots[2].status, ProviderAllowanceStatus::Fresh);
+    assert_eq!(snapshots[3].status, ProviderAllowanceStatus::Fresh);
+    assert_eq!(snapshots[4].status, ProviderAllowanceStatus::Fresh);
+    Ok(())
 }
 
 #[tokio::test]
@@ -2297,6 +2800,7 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
     let gateway = Gateway::from_storage(
         GatewayConfig {
             data_dir: directory.path().to_path_buf(),
+            allowance_background_refresh: true,
             ..Default::default()
         },
         Arc::new(crate::storage::MemoryStorage::new(
@@ -2402,27 +2906,16 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
                 .await?
                 .context("scheduled loopback request observer closed")
         }
-        settle().await;
-        tokio::time::advance(Duration::from_secs(29 * 60)).await;
-        settle().await;
-        assert!(
-            requests.try_recv().is_err(),
-            "no sampling before 30 minutes"
-        );
-        tokio::time::advance(Duration::from_secs(60)).await;
-        settle().await;
-        assert!(
-            requests.try_recv().is_err(),
-            "allowance sampling must wait until the 35-minute phase"
-        );
-        tokio::time::advance(Duration::from_secs(5 * 60)).await;
+        // 创建支持额度的 Provider 与启动采样（t+2s）会在进行中合并为同一次请求。
         assert_eq!(
             next_request(&mut requests)
                 .await
-                .context("35-minute allowance phase must issue its first request")?
+                .context("initial provider allowance refresh must issue its first request")?
                 .path,
             "/allowance"
         );
+        // 推进 2 秒让启动采样 tick 命中正在进行的首次采样并去重，避免释放 503 后重复打上游。
+        tokio::time::advance(Duration::from_secs(2)).await;
         let admin = gateway.admin();
         let pending = admin.get_provider_allowance(&provider.id);
         tokio::pin!(pending);
@@ -2440,14 +2933,60 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
         assert_eq!(failed.status, ProviderAllowanceStatus::Error);
         assert!(failed.error.is_some());
         assert!(failed.allowances.is_empty());
-        tokio::time::advance(Duration::from_secs(25 * 60)).await;
+        // 30 分钟后应触发第二次定期额度采样，同时不触发 60 分钟模型发现。
+        tokio::time::advance(Duration::from_secs(30 * 60)).await;
         assert_eq!(
             next_request(&mut requests)
                 .await
-                .context("60-minute model phase must discover inventory")?
+                .context("30-minute allowance phase must issue its second request")?
                 .path,
-            "/models"
+            "/allowance"
         );
+        let admin = gateway.admin();
+        let snapshot = with_real_time_limit(async {
+            loop {
+                if let Some(snapshot) = admin.get_provider_allowance(&provider.id).await?
+                    && snapshot.status == ProviderAllowanceStatus::Fresh
+                {
+                    return Ok::<_, anyhow::Error>(snapshot);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("scheduled allowance result was not published")??;
+        assert_eq!(snapshot.status, ProviderAllowanceStatus::Fresh);
+        let remaining = snapshot.allowances[0]
+            .remaining
+            .as_ref()
+            .expect("sampled balance");
+        assert_eq!(remaining.value, 7.25);
+        assert_eq!(remaining.unit, "requests");
+        assert_eq!(remaining.currency, None);
+        settle().await;
+        assert!(
+            requests.try_recv().is_err(),
+            "30-minute allowance sampling must not trigger 60-minute model discovery"
+        );
+        // 再推进 30 分钟（累计 60m02s）：60 分钟模型发现独立触发。
+        tokio::time::advance(Duration::from_secs(30 * 60)).await;
+        let mut saw_models = false;
+        let mut extra_allowance = false;
+        while let Ok(req) = with_real_time_limit(requests.recv()).await {
+            let Some(req) = req else { break };
+            match req.path.as_str() {
+                "/models" => {
+                    saw_models = true;
+                    break;
+                }
+                "/allowance" => {
+                    extra_allowance = true;
+                }
+                other => panic!("unexpected scheduled path: {other}"),
+            }
+        }
+        assert!(saw_models, "60-minute model phase must discover inventory");
+        let _ = extra_allowance;
         with_real_time_limit(async {
             loop {
                 let inventory = gateway.admin().list_provider_models(&provider.id).await?;
@@ -2463,32 +3002,6 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
         })
         .await
         .context("scheduled discovery result was not published")??;
-        settle().await;
-        assert!(
-            requests.try_recv().is_err(),
-            "60-minute model discovery must not trigger allowance sampling"
-        );
-        tokio::time::advance(Duration::from_secs(5 * 60)).await;
-        assert_eq!(
-            next_request(&mut requests)
-                .await
-                .context("65-minute allowance phase must issue its second request")?
-                .path,
-            "/allowance"
-        );
-        let admin = gateway.admin();
-        let snapshot = with_real_time_limit(admin.get_provider_allowance(&provider.id))
-            .await
-            .context("scheduled allowance result was not published")??
-            .expect("scheduled allowance result");
-        assert_eq!(snapshot.status, ProviderAllowanceStatus::Fresh);
-        let remaining = snapshot.allowances[0]
-            .remaining
-            .as_ref()
-            .expect("sampled balance");
-        assert_eq!(remaining.value, 7.25);
-        assert_eq!(remaining.unit, "requests");
-        assert_eq!(remaining.currency, None);
         settle().await;
         gateway.shutdown().await;
         tokio::time::advance(Duration::from_secs(2 * 60 * 60)).await;
@@ -3250,7 +3763,7 @@ async fn codex_refresh_token_login_creates_and_binds_provider() -> anyhow::Resul
 #[tokio::test]
 async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_login()
 -> anyhow::Result<()> {
-    let server = local_tls_server(6, move |request| {
+    let server = local_tls_server(7, move |request| {
         let host = request
             .headers
             .get("host")
@@ -3302,18 +3815,17 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                     "currentTier": { "id": "standard-tier" }
                 }))
             }
-            ("auth.x.ai", "/oauth2/token") => {
-                let form: BTreeMap<String, String> = url::form_urlencoded::parse(&request.body)
-                    .into_owned()
-                    .collect();
-                assert_eq!(
-                    form.get("grant_type").map(String::as_str),
-                    Some("refresh_token")
-                );
-                assert_eq!(
-                    form.get("refresh_token").map(String::as_str),
-                    Some("rt-grok")
-                );
+            ("daily-cloudcode-pa.googleapis.com", "/v1internal:setUserSettings") => {
+                let body: Value =
+                    serde_json::from_slice(&request.body).expect("antigravity settings JSON");
+                assert_eq!(body, json!({"userSettings": {}}));
+                LocalResponse::json(json!({}))
+            }
+            ("api2.cursor.sh", "/oauth/token") => {
+                let body: Value =
+                    serde_json::from_slice(&request.body).expect("cursor refresh JSON");
+                assert_eq!(body["grant_type"], "refresh_token");
+                assert_eq!(body["refresh_token"], "rt-grok");
                 LocalResponse::json(json!({
                     "access_token": "grok-access",
                     "refresh_token": "rt-grok-rotated",
@@ -3447,8 +3959,8 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                 vendor_id: "xai-grok".into(),
                 channel: "grok".into(),
                 provider_id: None,
-                base_url: "https://cli-chat-proxy.grok.com/v1".into(),
-                protocol: Some("open-responses".into()),
+                base_url: "https://api2.cursor.sh".into(),
+                protocol: Some("cursor-run-inference-v1".into()),
                 options: Default::default(),
                 credentials: Default::default(),
                 proxy_mode: "none".into(),
@@ -3465,8 +3977,8 @@ async fn claudecode_and_antigravity_and_grok_and_devin_support_refresh_token_log
                 source: ProviderSourceInput::Custom {
                     vendor: "xai-grok".into(),
                     channel: "grok".into(),
-                    protocol: Some("open-responses".into()),
-                    base_url: "https://cli-chat-proxy.grok.com/v1".into(),
+                    protocol: Some("cursor-run-inference-v1".into()),
+                    base_url: "https://api2.cursor.sh".into(),
                     models_source: None,
                     static_models: None,
                 },
@@ -3835,6 +4347,201 @@ async fn model_sync_recovers_missing_model_when_route_keeps_stale_overridden_eff
             }
         ))
     );
+
+    gateway.shutdown().await;
+    server.task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn grok_allowance_maps_plan_usage_and_spend_limit_to_supported_kinds() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::admin::provider_allowance::{
+        ProviderAllowanceBillingKind, ProviderAllowanceBillingPeriod,
+    };
+
+    fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn write_varint(out: &mut Vec<u8>, field: u32, value: u64) {
+        encode_varint(out, (field as u64) << 3);
+        encode_varint(out, value);
+    }
+
+    fn write_f64(out: &mut Vec<u8>, field: u32, value: f64) {
+        encode_varint(out, ((field as u64) << 3) | 1);
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_bytes(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
+        encode_varint(out, ((field as u64) << 3) | 2);
+        encode_varint(out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+
+    // 复现真实抓取的 Free 套餐响应（仅有 total_percent_used=0.5，无 limit/spend_limit）
+    // 以及 Pro 套餐含 plan_usage 金额与 spend_limit_usage 的完整响应。
+    let free_usage = {
+        let mut plan_usage = Vec::new();
+        write_varint(&mut plan_usage, 1, 1);
+        write_varint(&mut plan_usage, 3, 1);
+        write_f64(&mut plan_usage, 14, 0.5);
+
+        let mut spend_limit = Vec::new();
+        write_varint(&mut spend_limit, 5, 0);
+
+        let mut body = Vec::new();
+        write_varint(&mut body, 1, 1_796_468_010_497);
+        write_varint(&mut body, 2, 1_799_146_410_497);
+        write_bytes(&mut body, 3, &plan_usage);
+        write_bytes(&mut body, 4, &spend_limit);
+        body
+    };
+    let free_plan_info = {
+        let mut inner = Vec::new();
+        write_bytes(&mut inner, 1, b"Free");
+        write_bytes(&mut inner, 3, b"Free");
+        write_varint(&mut inner, 4, 1_799_146_410_497);
+        let mut body = Vec::new();
+        write_bytes(&mut body, 1, &inner);
+        body
+    };
+
+    let pro_usage = {
+        let mut plan_usage = Vec::new();
+        write_varint(&mut plan_usage, 1, 500);
+        write_varint(&mut plan_usage, 2, 500);
+        write_varint(&mut plan_usage, 4, 1500);
+        write_varint(&mut plan_usage, 5, 2000);
+        write_f64(&mut plan_usage, 14, 25.0);
+
+        let mut spend_limit = Vec::new();
+        write_varint(&mut spend_limit, 5, 5000);
+        write_varint(&mut spend_limit, 6, 1250);
+        write_varint(&mut spend_limit, 7, 3750);
+
+        let mut body = Vec::new();
+        write_varint(&mut body, 1, 1_796_468_010_497);
+        write_varint(&mut body, 2, 1_799_146_410_497);
+        write_bytes(&mut body, 3, &plan_usage);
+        write_bytes(&mut body, 4, &spend_limit);
+        write_varint(&mut body, 6, 1);
+        body
+    };
+    let pro_plan_info = {
+        let mut inner = Vec::new();
+        write_bytes(&mut inner, 1, b"Pro");
+        write_varint(&mut inner, 2, 2000);
+        write_bytes(&mut inner, 3, b"$20/mo");
+        write_varint(&mut inner, 4, 1_799_146_410_497);
+        let mut body = Vec::new();
+        write_bytes(&mut body, 1, &inner);
+        body
+    };
+
+    let usage_calls = Arc::new(AtomicUsize::new(0));
+    let plan_calls = Arc::new(AtomicUsize::new(0));
+    let usage_calls_handler = Arc::clone(&usage_calls);
+    let plan_calls_handler = Arc::clone(&plan_calls);
+    let server = local_tls_server(4, move |request| match request.path.as_str() {
+        "/aiserver.v1.DashboardService/GetCurrentPeriodUsage" => {
+            if usage_calls_handler.fetch_add(1, Ordering::SeqCst) == 0 {
+                LocalResponse::protobuf(free_usage.clone())
+            } else {
+                LocalResponse::protobuf(pro_usage.clone())
+            }
+        }
+        "/aiserver.v1.DashboardService/GetPlanInfo" => {
+            if plan_calls_handler.fetch_add(1, Ordering::SeqCst) == 0 {
+                LocalResponse::protobuf(free_plan_info.clone())
+            } else {
+                LocalResponse::protobuf(pro_plan_info.clone())
+            }
+        }
+        other => panic!("unexpected Cursor dashboard request: {other}"),
+    })
+    .await?;
+
+    let (_directory, gateway) = gateway_for(&server, &["xai-grok"]).await?;
+    let provider = synthetic_oauth_provider(&gateway, "xai-grok", false).await?;
+
+    let free_snapshot =
+        with_real_time_limit(gateway.admin().refresh_provider_allowance(&provider.id))
+            .await??
+            .expect("xai-grok supports allowance");
+    assert_eq!(
+        free_snapshot.status,
+        ProviderAllowanceStatus::Fresh,
+        "unexpected error: {:?}",
+        free_snapshot.error
+    );
+    assert_eq!(free_snapshot.error, None);
+    assert_eq!(free_snapshot.plan_label.as_deref(), Some("Free"));
+    assert_eq!(free_snapshot.billing, None);
+    assert_eq!(free_snapshot.allowances.len(), 1);
+    let free_cycle = &free_snapshot.allowances[0];
+    assert_eq!(free_cycle.key, "billing_cycle");
+    assert_eq!(free_cycle.kind, AllowanceKind::QuotaWindow);
+    assert_eq!(free_cycle.used_percent, Some(0.5));
+    assert_eq!(free_cycle.window_seconds, Some(2_678_400));
+    assert_eq!(free_cycle.reset_at, Some(1_799_146_410_497));
+    assert_eq!(free_cycle.condition, Some(AllowanceCondition::Normal));
+
+    let pro_snapshot =
+        with_real_time_limit(gateway.admin().refresh_provider_allowance(&provider.id))
+            .await??
+            .expect("xai-grok supports allowance");
+    assert_eq!(
+        pro_snapshot.status,
+        ProviderAllowanceStatus::Fresh,
+        "unexpected error: {:?}",
+        pro_snapshot.error
+    );
+    assert_eq!(pro_snapshot.error, None);
+    assert_eq!(pro_snapshot.plan_label.as_deref(), Some("Pro"));
+    let billing = pro_snapshot.billing.expect("Pro subscription billing");
+    assert_eq!(billing.kind, ProviderAllowanceBillingKind::Subscription);
+    assert_eq!(billing.period, Some(ProviderAllowanceBillingPeriod::Month));
+    let price = billing.price.expect("Pro price");
+    assert_eq!(price.amount, "20");
+    assert_eq!(price.currency, "USD");
+    assert_eq!(pro_snapshot.allowances.len(), 2);
+
+    let pro_cycle = pro_snapshot
+        .allowances
+        .iter()
+        .find(|item| item.key == "billing_cycle")
+        .expect("billing_cycle item");
+    assert_eq!(pro_cycle.kind, AllowanceKind::QuotaWindow);
+    assert_eq!(pro_cycle.used.as_ref().map(|a| a.value), Some(5.0));
+    assert_eq!(pro_cycle.remaining.as_ref().map(|a| a.value), Some(15.0));
+    assert_eq!(pro_cycle.limit.as_ref().map(|a| a.value), Some(20.0));
+    assert_eq!(pro_cycle.used_percent, Some(25.0));
+    assert_eq!(pro_cycle.window_seconds, Some(2_678_400));
+
+    let extra = pro_snapshot
+        .allowances
+        .iter()
+        .find(|item| item.key == "extra_usage")
+        .expect("extra_usage item");
+    assert_eq!(extra.kind, AllowanceKind::Balance);
+    assert_eq!(extra.used.as_ref().map(|a| a.value), Some(12.5));
+    assert_eq!(extra.remaining.as_ref().map(|a| a.value), Some(37.5));
+    assert_eq!(extra.limit.as_ref().map(|a| a.value), Some(50.0));
+    assert_eq!(extra.used_percent, Some(25.0));
+    assert_eq!(extra.condition, Some(AllowanceCondition::Normal));
 
     gateway.shutdown().await;
     server.task.await??;

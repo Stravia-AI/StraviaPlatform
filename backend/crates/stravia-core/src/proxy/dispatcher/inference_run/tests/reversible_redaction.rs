@@ -53,20 +53,20 @@ impl stravia_runtime_contract::hook::PlatformTool for CredentialFileTool {
 
 #[tokio::test]
 async fn platform_tool_http_roundtrip_restores_execution_and_protects_hidden_turn() {
-    platform_tool_roundtrip(false, false, false).await;
+    platform_tool_roundtrip(false, false).await;
 }
 
 #[tokio::test]
 async fn platform_tool_responses_websocket_restores_execution_and_hidden_turn() {
-    platform_tool_roundtrip(true, false, true).await;
+    platform_tool_roundtrip(true, false).await;
 }
 
 #[tokio::test]
 async fn platform_tool_json_array_type_fields_remain_business_data() {
-    platform_tool_roundtrip(false, true, true).await;
+    platform_tool_roundtrip(false, true).await;
 }
 
-async fn platform_tool_roundtrip(websocket: bool, array_output: bool, debug: bool) {
+async fn platform_tool_roundtrip(websocket: bool, array_output: bool) {
     use futures::StreamExt;
 
     let requests = Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
@@ -163,7 +163,6 @@ async fn platform_tool_roundtrip(websocket: bool, array_output: bool, debug: boo
     .build()
     .await
     .unwrap();
-    gateway.observation.set_debug_enabled(debug);
     let mut observations = gateway.observation.subscribe(0);
     configure_route(&gateway, "redaction-platform", &[provider_url]).await;
     gateway
@@ -368,7 +367,13 @@ async fn platform_tool_roundtrip(websocket: bool, array_output: bool, debug: boo
             .values()
             .all(|text| text == "Inspect the request and tool result.")
     );
-    if debug {
+    assert!(
+        detail
+            .runs
+            .iter()
+            .all(|run| run.debug_enabled && run.trace.is_some())
+    );
+    {
         use std::io::Read;
 
         let ticket = gateway
@@ -411,15 +416,10 @@ async fn platform_tool_roundtrip(websocket: bool, array_output: bool, debug: boo
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert!(
-            wire_payloads.iter().any(|event| event.contains("***")),
-            "Authorization header values must remain masked in wire capture"
-        );
-    } else {
-        assert!(
-            detail
-                .runs
+            wire_payloads
                 .iter()
-                .all(|run| !run.debug_enabled && run.trace.is_none())
+                .any(|event| event.contains("<REDACTED:authorization:len=")),
+            "Authorization header values must remain masked in wire capture"
         );
     }
     if array_output {

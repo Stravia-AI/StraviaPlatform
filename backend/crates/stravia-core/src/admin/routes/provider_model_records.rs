@@ -673,12 +673,32 @@ impl RouteModule<'_> {
         origin: ModelChangeSource,
     ) -> anyhow::Result<ProviderModelSyncSummary> {
         let provider = self.get_provider(provider_id).await?;
+        let op = self.gw.start_platform_op(
+            "provider_model_sync",
+            Some(provider.id.clone()),
+            Some(provider.name.clone()),
+        );
+        op.set_vendor_context(provider.vendor.clone(), None, None);
+        let sink: std::sync::Arc<dyn crate::flight_recorder::OperationSink> =
+            std::sync::Arc::new(op.clone());
         let mut summary = empty_summary(origin);
-        let result = self.reconcile_sync(&provider, &mut summary).await;
+        let result = self
+            .reconcile_sync(&provider, &mut summary, Some(sink))
+            .await;
         match result {
-            Ok(()) => Ok(summary),
+            Ok(()) => {
+                op.finish_ok().await;
+                Ok(summary)
+            }
             Err(error) => {
                 let safe_error = safe_sync_error(&error);
+                op.finish_error(
+                    "provider_model_sync_failed",
+                    format!("{safe_error}: {error}"),
+                    None,
+                    true,
+                )
+                .await;
                 tracing::warn!(
                     provider_id,
                     source = ?origin,
@@ -714,6 +734,7 @@ impl RouteModule<'_> {
         &self,
         provider: &Provider,
         summary: &mut ProviderModelSyncSummary,
+        operation_sink: Option<std::sync::Arc<dyn crate::flight_recorder::OperationSink>>,
     ) -> anyhow::Result<()> {
         let provider_id = provider.id.as_str();
         let existing = self
@@ -728,7 +749,9 @@ impl RouteModule<'_> {
             .provider_models()
             .sync_state(provider_id)
             .await?;
-        let (sources, _publication_guard) = self.discover_provider_model_sources(provider).await?;
+        let (sources, _publication_guard) = self
+            .discover_provider_model_sources(provider, operation_sink)
+            .await?;
         anyhow::ensure!(
             !sources.is_empty(),
             "Provider model discovery returned an empty list"
@@ -1037,12 +1060,14 @@ impl RouteModule<'_> {
     async fn discover_provider_model_sources(
         &self,
         provider: &Provider,
+        operation_sink: Option<std::sync::Arc<dyn crate::flight_recorder::OperationSink>>,
     ) -> anyhow::Result<(
         BTreeMap<String, DiscoveredModelSource>,
         tokio::sync::OwnedRwLockReadGuard<()>,
     )> {
         let discovered =
-            super::model_discovery::discover_provider_models(self.gw, &provider.id).await?;
+            super::model_discovery::discover_provider_models(self.gw, &provider.id, operation_sink)
+                .await?;
         // Hold the vendor publication fence until the single Provider Model
         // reconciliation has committed.
         let publication_guard = discovered.write_fence().await?;

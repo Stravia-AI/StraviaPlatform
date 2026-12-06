@@ -8,7 +8,7 @@ import { chartMotion } from '#lib/chart-motion.svelte.js'
 import { formatBytes, formatNumber } from '#lib/format.js'
 import { localeState } from '#lib/localization.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
-import { monotoneCubicBandPath, monotoneCubicPath, type ChartBandPoint, type ChartXYPoint } from '#lib/stats-chart.js'
+import { smoothCubicBandPath, smoothCubicPath, type ChartBandPoint, type ChartXYPoint } from '#lib/stats-chart.js'
 import type { WorkerDetailView, WorkerTelemetryHistoryWindow } from '#lib/types/worker.js'
 import {
   WORKER_TELEMETRY_WINDOWS,
@@ -478,7 +478,7 @@ function gapAwareLinePath(
 
   const flush = () => {
     if (run.length >= 2) {
-      const segment = monotoneCubicPath(run)
+      const segment = smoothCubicPath(run)
       if (segment) subpaths.push(segment)
     }
     run = []
@@ -521,7 +521,7 @@ function gapAwareBandPath(
 
   const flush = () => {
     if (run.length >= 2 && hasSpread) {
-      const segment = monotoneCubicBandPath(run)
+      const segment = smoothCubicBandPath(run)
       if (segment) subpaths.push(segment)
     }
     run = []

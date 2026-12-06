@@ -449,11 +449,42 @@ impl ConfigField {
     }
 }
 
+/// Placeholder token required in a generated field value and expanded by the
+/// host into a randomized, concrete list before returning values to the caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigGroupGeneratorPlaceholder {
+    /// Target non-secret string field key within the same [`ConfigGroup`].
+    pub field: String,
+    /// Exact literal placeholder the Platform Task Model must emit (e.g. `{{builtin_tools}}`).
+    pub token: String,
+    /// Concrete items shuffled into a random order for each expansion.
+    pub items: Vec<String>,
+    /// Candidate separators; one is selected at random for each expansion.
+    pub separators: Vec<String>,
+}
+
+/// Optional platform-LLM-assisted generator declared for a [`ConfigGroup`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigGroupGenerator {
+    pub label: LocalizedText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<LocalizedText>,
+    /// Prompt instructions executed by the host's configured Platform Task Model
+    /// to synthesize unique values for the group's non-secret string fields.
+    pub prompt: String,
+    /// Required placeholder tokens verified in the model output and expanded
+    /// into randomized concrete lists before returning to the caller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placeholders: Vec<ConfigGroupGeneratorPlaceholder>,
+}
+
 /// Named form section; fields reference its stable `id` through `group`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigGroup {
     pub id: String,
     pub label: LocalizedText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator: Option<ConfigGroupGenerator>,
 }
 
 /// 固定声明的主机范围。精确主机保留 JSON 字符串形式，不支持通配符；
@@ -610,6 +641,10 @@ pub struct VendorDescriptor {
     pub kind: VendorKind,
     /// Provider profiles owned by this package. Profiles never merge at runtime.
     pub providers: Vec<ProviderDescriptor>,
+    /// Can return a non-executable tool error through a host-negotiated feedback alias.
+    /// Older guests omit this field; older hosts never offer the alias.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_tool_feedback: bool,
     /// Transport shapes owned by this component, selected as `plugin:<name>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub egress_shapes: Vec<crate::net::EgressShape>,
@@ -678,8 +713,26 @@ mod tests {
             canonical_format_version: 1,
             kind,
             providers,
+            supports_tool_feedback: false,
             egress_shapes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn legacy_descriptor_without_tool_feedback_does_not_opt_in() {
+        let mut descriptor = manifest("alpha", VendorKind::Dedicated, vec![provider("alpha")]);
+        let legacy = serde_json::to_value(&descriptor).unwrap();
+        assert!(legacy.get("supports_tool_feedback").is_none());
+        assert!(
+            !serde_json::from_value::<VendorDescriptor>(legacy)
+                .unwrap()
+                .supports_tool_feedback
+        );
+        descriptor.supports_tool_feedback = true;
+        assert_eq!(
+            serde_json::to_value(descriptor).unwrap()["supports_tool_feedback"],
+            true
+        );
     }
 
     #[test]

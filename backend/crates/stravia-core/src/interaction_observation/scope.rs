@@ -19,7 +19,7 @@ impl WireSink for RemoteWireSink {
             attempt_id: None,
             status_code: event.status_code,
             url: Some(event.url),
-            headers: event.headers,
+            headers: crate::flight_recorder::WireHeaders::from_json_value(event.headers),
             payload: WirePayload::Bytes(event.payload),
         });
     }
@@ -31,28 +31,34 @@ impl WireSink for RemoteWireSink {
     }
 }
 
+/// 若当前异步任务正处于某次推理运行的观测作用域内，自动把平台操作挂载为 `linked_op`。
+pub(crate) fn attach_linked_op_if_active(linked: crate::flight_recorder::LinkedPlatformOpRef) {
+    let _ = OBSERVER.try_with(|current| {
+        if let Some(observer) = current.as_ref() {
+            observer.attach_linked_op(linked);
+        }
+    });
+}
+
 /// 仅传播诊断归属；离开平台工具执行作用域后不保留环境状态。
 pub(crate) fn scope<F: Future>(
     observer: Option<RunObserver>,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    let capture = observer
-        .as_ref()
-        .filter(|observer| observer.inner.debug_enabled)
-        .and_then(|observer| {
-            let inherited = OBSERVER
-                .try_with(|current| {
-                    current.as_ref().is_some_and(|current| {
-                        std::sync::Arc::ptr_eq(&current.inner, &observer.inner)
-                    })
-                })
-                .unwrap_or(false);
-            if inherited {
-                wire_debug::current()
-            } else {
-                Some(Capture::new(RemoteWireSink(observer.clone())))
-            }
-        });
+    let capture = observer.as_ref().and_then(|observer| {
+        let inherited = OBSERVER
+            .try_with(|current| {
+                current
+                    .as_ref()
+                    .is_some_and(|current| std::sync::Arc::ptr_eq(&current.inner, &observer.inner))
+            })
+            .unwrap_or(false);
+        if inherited {
+            wire_debug::current()
+        } else {
+            Some(Capture::new(RemoteWireSink(observer.clone())))
+        }
+    });
     wire_debug::scope(capture, OBSERVER.scope(observer, future))
 }
 

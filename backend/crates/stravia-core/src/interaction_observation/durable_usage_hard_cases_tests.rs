@@ -1,10 +1,7 @@
 // Supplemental storage seams: deterministic timestamps and database-trigger faults cannot
 // reliably be driven through the wall-clock HTTP inference boundary. Production queries,
 // Observation retention/clear transactions, and both migrated databases remain real.
-use std::sync::Arc;
-
 use super::{
-    manifest_index::DebugTraceIndex,
     store::{Admission, Admitted, ObservationStore},
     types::{ConfirmedUsage, ForestQuery, RunEvent, RunStart, UsageCoverage},
 };
@@ -64,10 +61,10 @@ impl Database {
         })
     }
     fn observation(&self, directory: &std::path::Path) -> anyhow::Result<ObservationStore> {
-        let index = Arc::new(DebugTraceIndex::load(directory)?);
+        let engine = crate::flight_recorder::FlightRecorderEngine::new(directory.to_path_buf(), 7)?;
         match self {
-            Self::Sqlite(pool) => ObservationStore::new(Some(pool.clone()), None, index),
-            Self::Postgres(pool) => ObservationStore::new(None, Some(pool.clone()), index),
+            Self::Sqlite(pool) => ObservationStore::new(Some(pool.clone()), None, engine),
+            Self::Postgres(pool) => ObservationStore::new(None, Some(pool.clone()), engine),
         }
     }
     async fn seed(

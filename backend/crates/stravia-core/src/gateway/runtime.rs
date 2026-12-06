@@ -28,7 +28,9 @@ async fn load_client_installation_id(
     Ok(Arc::from(stored))
 }
 
-const FIRST_ALLOWANCE_SAMPLE_DELAY: Duration = Duration::from_secs(35 * 60);
+const FIRST_ALLOWANCE_SAMPLE_DELAY: Duration = Duration::from_secs(2);
+const BACKGROUND_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const BACKGROUND_MARKETPLACE_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 struct SuspendedAllowanceProviders {
     ids: std::collections::HashSet<String>,
@@ -38,13 +40,15 @@ struct SuspendedAllowanceProviders {
 async fn suspended_allowance_providers(
     gw: &Gateway,
 ) -> anyhow::Result<SuspendedAllowanceProviders> {
-    let ids = gw
-        .storage
-        .providers()
-        .allowance_suspended_provider_ids()
-        .await?;
+    let (ids, account_held) = tokio::try_join!(
+        gw.storage.providers().allowance_suspended_provider_ids(),
+        gw.storage.providers().account_held_provider_ids(),
+    )?;
     let mut refreshable = Vec::with_capacity(ids.len());
     for id in &ids {
+        if account_held.contains(id) {
+            continue;
+        }
         let Some(provider) = gw.storage.providers().get(id).await? else {
             continue;
         };
@@ -627,6 +631,14 @@ impl Gateway {
             generation_chains.clone(),
         )
         .await;
+        if !matches!(storage_kind, RuntimeStorageKind::Memory) {
+            crate::flight_recorder::install_panic_hook(
+                paths
+                    .diagnostics()
+                    .join("observation-debug")
+                    .join("crashes"),
+            );
+        }
         let allowance_samples = match storage_kind {
             RuntimeStorageKind::Memory => admin::provider_allowance::AllowanceSampleStore::memory(),
             RuntimeStorageKind::Sqlite => admin::provider_allowance::AllowanceSampleStore::sqlite(
@@ -978,7 +990,7 @@ impl Gateway {
             let gw_refresh = gw.background_clone();
             let cancellation = gw.lifecycle.cancellation.clone();
             gw.lifecycle.spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(60 * 60));
+                let mut interval = tokio::time::interval(BACKGROUND_UPDATE_CHECK_INTERVAL);
                 loop {
                     tokio::select! {
                         _ = cancellation.cancelled() => return,
@@ -990,6 +1002,20 @@ impl Gateway {
                     };
                     if let Err(error) = check {
                         tracing::warn!(error = ?error, "background product update check failed");
+                    }
+                }
+            });
+        }
+
+        if gw.config.marketplace_background_refresh {
+            let gw_refresh = gw.background_clone();
+            let cancellation = gw.lifecycle.cancellation.clone();
+            gw.lifecycle.spawn(async move {
+                let mut interval = tokio::time::interval(BACKGROUND_MARKETPLACE_REFRESH_INTERVAL);
+                loop {
+                    tokio::select! {
+                        _ = cancellation.cancelled() => return,
+                        _ = interval.tick() => {}
                     }
                     let refresh = tokio::select! {
                         _ = cancellation.cancelled() => return,
@@ -1036,7 +1062,7 @@ impl Gateway {
             });
         }
 
-        {
+        if gw.config.allowance_background_refresh {
             let gw_sample = gw.background_clone();
             let cancellation = gw.lifecycle.cancellation.clone();
             gw.lifecycle.spawn(async move {
@@ -1048,8 +1074,7 @@ impl Gateway {
                         let admin = gw_sample.admin();
                         let samples = gw_sample.allowance_samples.clone();
                         async move {
-                            let refresh =
-                                admin.list_provider_allowances().await.map(|_snapshots| ());
+                            let refresh = admin.sample_provider_allowances_due().await;
                             samples
                                 .cleanup_at(chrono::Utc::now().timestamp_millis())
                                 .await?;
@@ -1367,6 +1392,70 @@ impl Gateway {
         {
             tracing::warn!(provider_id, %error, "failed to clear provider credential invalidation");
         }
+    }
+
+    /// ADR-0111 收口：将一条确定性的上游账号受限/需验证证据按代际条件写落库，
+    /// 宿主侧再次校验 URL 安全性；写失败只记 warn，不改变原请求结果。
+    pub(crate) async fn record_provider_account_hold(
+        &self,
+        provider_id: &str,
+        mut evidence: crate::db::models::ProviderAccountHoldEvidence,
+    ) -> bool {
+        evidence.action_url = evidence
+            .action_url
+            .as_deref()
+            .and_then(crate::admin::provider_account_hold::validate_account_hold_url);
+        evidence.learn_more_url = evidence
+            .learn_more_url
+            .as_deref()
+            .and_then(crate::admin::provider_account_hold::validate_account_hold_url);
+        evidence.account_label = evidence
+            .account_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        match self
+            .storage
+            .providers()
+            .record_account_hold(provider_id, &evidence)
+            .await
+        {
+            Ok(true) => {
+                tracing::warn!(
+                    provider_id,
+                    reason = evidence.reason.as_str(),
+                    source_operation = %evidence.source_operation,
+                    has_action_url = evidence.action_url.is_some(),
+                    "provider placed on account hold pending manual intervention"
+                );
+                self.provider_allowance_state.notify_changed();
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                tracing::warn!(provider_id, %error, "failed to record provider account hold");
+                false
+            }
+        }
+    }
+
+    /// ADR-0111 收口：清除账号挂起并推进 `cleared_at_micros` 水位。
+    pub(crate) async fn clear_provider_account_hold(
+        &self,
+        provider_id: &str,
+    ) -> anyhow::Result<bool> {
+        let cleared_at_micros = chrono::Utc::now().timestamp_micros();
+        let was_held = self
+            .storage
+            .providers()
+            .clear_account_hold(provider_id, cleared_at_micros)
+            .await?;
+        if was_held {
+            tracing::info!(provider_id, "provider account hold cleared");
+        }
+        self.provider_allowance_state.notify_changed();
+        Ok(was_held)
     }
 
     pub fn web_access(&self) -> web_access::WebAccessService {

@@ -70,6 +70,7 @@ pub fn create_router(gateway: Gateway) -> Router {
         )
         .route("/v1/models", get(handler::models_list))
         .route("/codex/models", get(handler::codex_models_list))
+        .route("/antigravity/models", get(handler::antigravity_models_list))
         .with_state(gateway)
         .merge(mcp_router)
         .fallback(protocol_not_found)
@@ -143,7 +144,7 @@ async fn observe_inference_ingress(
             attempt_id: None,
             status_code: None,
             url: Some(redacted_uri.clone()),
-            headers: crate::interaction_observation::wire_headers_value(request.headers()),
+            headers: crate::interaction_observation::wire_headers_pairs(request.headers()),
             payload: serde_json::Value::Null.into(),
         });
         if let Some(capture) = observer.capture() {
@@ -196,7 +197,7 @@ impl CapturedBodyStream {
                 attempt_id: None,
                 status_code: None,
                 url: None,
-                headers: serde_json::Value::Null,
+                headers: crate::flight_recorder::WireHeaders::Empty,
                 payload: crate::interaction_observation::WirePayload::Bytes(captured),
             });
         }

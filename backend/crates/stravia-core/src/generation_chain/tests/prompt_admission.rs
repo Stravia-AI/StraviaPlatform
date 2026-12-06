@@ -1113,3 +1113,182 @@ async fn soft_lineage_recovers_conversation_and_atomic_checkpoint_without_forgin
     );
     assert_eq!(other_turn.virtual_window().unwrap().index, 0);
 }
+
+#[tokio::test]
+async fn soft_lineage_recovers_conversation_without_atomic_state_across_restart_and_keeps_session_affinity_stable()
+ {
+    // 1. Non-atomic chain: compaction still preserves client_conversation_id & increments window.
+    let pool = crate::test_support::migrated_sqlite_pool().await.unwrap();
+    let storage = crate::storage::SqliteStorage::from_pool(pool.clone());
+    let non_atomic = GenerationChain::from_turn_chain(
+        Arc::new(crate::turn_chain::SqlTurnChainStore::sqlite(
+            pool.clone(),
+            crate::history_retention::HistoryRetention::for_tests(),
+        )),
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::history_retention::HistoryRetention::for_tests(),
+    )
+    .with_prompt_admissions(storage.prompt_admissions());
+    let owner = principal("non-atomic-compaction");
+    let u1 = user_message(
+        "Please analyze the entire generation chain prefix indexing implementation in detail.",
+    );
+    let a1 = "The generation chain indexes reusable prefixes by session or controls fingerprint and verifies exact item equality.";
+    let mut turn1 = non_atomic
+        .begin(owner.clone(), responses_request(vec![u1.clone()]))
+        .await
+        .unwrap();
+    turn1.admit_user_prompt().await.unwrap();
+    let conv_id = turn1
+        .client_conversation()
+        .map(|(id, _)| id.to_owned())
+        .unwrap();
+    let mut resp1 = AiResponse::new("upstream-1", "model");
+    resp1.push_output_text(a1);
+    assert!(turn1.stage(&mut resp1, &generation_source(), None));
+    turn1.persist().await.unwrap();
+
+    // Capture session_affinity before compaction.
+    let compaction = crate::compaction::Compaction::sqlite(pool.clone());
+    let mut req1_sealed = Arc::new(responses_request(vec![u1.clone()]));
+    let (sealed1, ()) = crate::generation_chain::TurnLineage::for_generation(
+        &owner,
+        Some(&turn1),
+        None,
+        Vec::new(),
+    )
+    .seal_before_redaction(&mut req1_sealed, &compaction, &owner, async |_| {
+        Ok::<_, stravia_runtime_contract::model_turn::ModelTurnError>(())
+    })
+    .await
+    .unwrap();
+    let mut meta1 = std::collections::BTreeMap::new();
+    sealed1.project_vendor_metadata(&mut meta1, &owner, "prov-a:model");
+
+    // Simulate process restart: brand new GenerationChain on the same SQLite pool (empty SoftLineageIndex).
+    let restarted = GenerationChain::from_turn_chain(
+        Arc::new(crate::turn_chain::SqlTurnChainStore::sqlite(
+            pool.clone(),
+            crate::history_retention::HistoryRetention::for_tests(),
+        )),
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::history_retention::HistoryRetention::for_tests(),
+    )
+    .with_prompt_admissions(storage.prompt_admissions());
+    let req2 = responses_request(vec![
+        user_message("[Compacted summary after process restart]"),
+        u1,
+        AiItem::output_text(a1),
+        user_message("Now explain how cross-session fork fallback works."),
+    ]);
+    let mut turn2 = restarted.begin(owner.clone(), req2.clone()).await.unwrap();
+    turn2.admit_user_prompt().await.unwrap();
+    assert_eq!(turn2.parent.parent_id.as_deref(), None);
+    assert_eq!(
+        turn2.client_conversation().map(|(id, _)| id),
+        Some(conv_id.as_str())
+    );
+    assert_eq!(turn2.virtual_window().unwrap().index, 1);
+
+    // session_affinity and client_conversation must stay identical across compaction even though generation_root_id changed.
+    assert_ne!(turn2.root_id(), turn1.root_id());
+    let mut req2_sealed = Arc::new(req2);
+    let (sealed2, ()) = crate::generation_chain::TurnLineage::for_generation(
+        &owner,
+        Some(&turn2),
+        None,
+        Vec::new(),
+    )
+    .seal_before_redaction(&mut req2_sealed, &compaction, &owner, async |_| {
+        Ok::<_, stravia_runtime_contract::model_turn::ModelTurnError>(())
+    })
+    .await
+    .unwrap();
+    let mut meta2 = std::collections::BTreeMap::new();
+    sealed2.project_vendor_metadata(&mut meta2, &owner, "prov-a:model");
+    assert_eq!(
+        sealed2.client_conversation().map(|c| c.id.as_str()),
+        Some(conv_id.as_str())
+    );
+    assert_eq!(
+        meta2.get("client_conversation_id"),
+        meta1.get("client_conversation_id")
+    );
+    assert_eq!(meta2.get("session_affinity"), meta1.get("session_affinity"));
+
+    // 2. Atomic chain cold restart: also recovers atomic_checkpoint_id (model_turn_index == 1).
+    let plugins = storage.vendor_plugins().clone();
+    let atomic_before = GenerationChain::from_turn_chain(
+        Arc::new(crate::turn_chain::SqlTurnChainStore::sqlite(
+            pool.clone(),
+            crate::history_retention::HistoryRetention::for_tests(),
+        )),
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::history_retention::HistoryRetention::for_tests(),
+    )
+    .with_prompt_admissions(storage.prompt_admissions())
+    .with_atomic_state(plugins.clone());
+    let atomic_owner = principal("atomic-restart-compaction");
+    let au1 = user_message(
+        "Audit the atomic checkpoint lease and virtual window invariants across compactions.",
+    );
+    let aa1 = "Atomic checkpoints isolate provider accounts and increment virtual window indices across soft lineage compactions.";
+    let mut at1 = atomic_before
+        .begin(atomic_owner.clone(), responses_request(vec![au1.clone()]))
+        .await
+        .unwrap();
+    at1.admit_user_prompt().await.unwrap();
+    let atomic_conv = at1
+        .client_conversation()
+        .map(|(id, _)| id.to_owned())
+        .unwrap();
+    let actx1 = at1.atomic_conversation_context().unwrap();
+    let reg1 = plugins
+        .register_model_turn(&actx1, "atomic-turn-1", "prov-a", None)
+        .await
+        .unwrap();
+    assert_eq!(reg1.index, 0);
+    let mut aresp1 = AiResponse::new("upstream-atomic-1", "model");
+    aresp1.push_output_text(aa1);
+    assert!(at1.stage(&mut aresp1, &generation_source(), None));
+    at1.persist().await.unwrap();
+
+    let atomic_after = GenerationChain::from_turn_chain(
+        Arc::new(crate::turn_chain::SqlTurnChainStore::sqlite(
+            pool,
+            crate::history_retention::HistoryRetention::for_tests(),
+        )),
+        None,
+        crate::runtime_cache::RuntimeCache::tinyufo(16 * 1024 * 1024),
+        crate::history_retention::HistoryRetention::for_tests(),
+    )
+    .with_prompt_admissions(storage.prompt_admissions())
+    .with_atomic_state(plugins.clone());
+    let mut at2 = atomic_after
+        .begin(
+            atomic_owner,
+            responses_request(vec![
+                user_message("[Summary after restart]"),
+                au1,
+                AiItem::output_text(aa1),
+                user_message("Continue auditing after restart."),
+            ]),
+        )
+        .await
+        .unwrap();
+    at2.admit_user_prompt().await.unwrap();
+    assert_eq!(
+        at2.client_conversation().map(|(id, _)| id),
+        Some(atomic_conv.as_str())
+    );
+    assert_eq!(at2.virtual_window().unwrap().index, 1);
+    let actx2 = at2.atomic_conversation_context().unwrap();
+    let reg2 = plugins
+        .register_model_turn(&actx2, "atomic-turn-2", "prov-a", None)
+        .await
+        .unwrap();
+    assert_eq!((reg2.index, reg2.lineage_branched), (1, false));
+}

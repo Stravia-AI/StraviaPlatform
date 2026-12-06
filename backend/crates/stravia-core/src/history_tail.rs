@@ -407,6 +407,10 @@ impl Window {
         })
     }
 
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub(crate) fn capture_delivered<I, O>(input: &[I], output: &[O]) -> Option<Self>
     where
         I: std::borrow::Borrow<AiItem>,

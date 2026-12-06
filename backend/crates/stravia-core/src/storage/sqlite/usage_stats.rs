@@ -286,8 +286,10 @@ impl UsageStatsStore for SqliteUsageStatsStore {
        MAX(b.label) AS model,
        NOT EXISTS (SELECT 1 FROM models live WHERE live.id = b.model_key) AS deleted,
        COALESCE(SUM(b.request_count), 0) AS request_count,
-       NULL AS total_input_tokens,
-       NULL AS total_output_tokens,
+       CASE WHEN SUM(b.input_tokens_known) > 0 THEN SUM(b.input_tokens_sum) END AS total_input_tokens,
+       CASE WHEN SUM(b.output_tokens_known) > 0 THEN SUM(b.output_tokens_sum) END AS total_output_tokens,
+       CASE WHEN SUM(b.cache_read_tokens_known) > 0 THEN SUM(b.cache_read_tokens_sum) END AS total_cache_read_tokens,
+       CASE WHEN SUM(b.cache_write_tokens_known) > 0 THEN SUM(b.cache_write_tokens_sum) END AS total_cache_write_tokens,
        NULL AS total_reasoning_tokens,
        NULL AS avg_duration_ms,
        0 AS image_count,
@@ -325,6 +327,8 @@ ORDER BY request_count DESC, b.model_key"
             "SELECT entity_id AS model_id, MAX(label) AS model, NOT EXISTS (SELECT 1 FROM models live WHERE live.id = b.entity_id) AS deleted, COALESCE(SUM(request_count), 0) AS request_count,
        CASE WHEN SUM(input_tokens_known) > 0 THEN SUM(input_tokens_sum) END AS total_input_tokens,
        CASE WHEN SUM(output_tokens_known) > 0 THEN SUM(output_tokens_sum) END AS total_output_tokens,
+       CASE WHEN SUM(cache_read_tokens_known) > 0 THEN SUM(cache_read_tokens_sum) END AS total_cache_read_tokens,
+       CASE WHEN SUM(cache_write_tokens_known) > 0 THEN SUM(cache_write_tokens_sum) END AS total_cache_write_tokens,
        CASE WHEN SUM(reasoning_tokens_known) > 0 THEN SUM(reasoning_tokens_sum) END AS total_reasoning_tokens,
        SUM(duration_ms_sum) * 1.0 / NULLIF(SUM(duration_ms_count), 0) AS avg_duration_ms,
        {PHYSICAL_METRICS_COLUMNS},
@@ -350,7 +354,11 @@ ORDER BY request_count DESC, b.model_key"
                     sqlx::AssertSqlSafe(format!(
                         "SELECT provider_id,
        model_key AS upstream_model,
-       COALESCE(SUM(request_count), 0) AS request_count
+       COALESCE(SUM(request_count), 0) AS request_count,
+       CASE WHEN SUM(input_tokens_known) > 0 THEN SUM(input_tokens_sum) END AS total_input_tokens,
+       CASE WHEN SUM(output_tokens_known) > 0 THEN SUM(output_tokens_sum) END AS total_output_tokens,
+       CASE WHEN SUM(cache_read_tokens_known) > 0 THEN SUM(cache_read_tokens_sum) END AS total_cache_read_tokens,
+       CASE WHEN SUM(cache_write_tokens_known) > 0 THEN SUM(cache_write_tokens_sum) END AS total_cache_write_tokens
 FROM stats_model_breakdown_buckets
 WHERE filter_scope = '{scope}'
   AND filter_id IN (SELECT value FROM json_each(?3))
@@ -372,7 +380,11 @@ ORDER BY request_count DESC, provider_id, model_key"
             sqlx::query_as::<_, crate::db::models::UpstreamModelBreakdownRow>(
                 "SELECT provider_id,
        model_key AS upstream_model,
-       COALESCE(SUM(request_count), 0) AS request_count
+       COALESCE(SUM(request_count), 0) AS request_count,
+       CASE WHEN SUM(input_tokens_known) > 0 THEN SUM(input_tokens_sum) END AS total_input_tokens,
+       CASE WHEN SUM(output_tokens_known) > 0 THEN SUM(output_tokens_sum) END AS total_output_tokens,
+       CASE WHEN SUM(cache_read_tokens_known) > 0 THEN SUM(cache_read_tokens_sum) END AS total_cache_read_tokens,
+       CASE WHEN SUM(cache_write_tokens_known) > 0 THEN SUM(cache_write_tokens_sum) END AS total_cache_write_tokens
 FROM stats_model_breakdown_buckets
 WHERE filter_scope IN ('provider', 'worker')
   AND model_kind = 'upstream'
@@ -2673,8 +2685,8 @@ mod tests {
         insert_turn(&pool, "run-ok", now, "route-chat", "key-a").await?;
         sqlx::query(
             "INSERT INTO target_attempt_observations
-             (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,finished_at,duration_ms,last_event_sequence)
-             VALUES ('att-ok','run-ok','run-ok','run-ok','t1','prov-1','OpenAI','gpt-4o','openai_chat','completed',?,?,100,0)",
+             (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,started_at,finished_at,duration_ms,last_event_sequence)
+             VALUES ('att-ok','run-ok','run-ok','run-ok','t1','prov-1','OpenAI','gpt-4o','openai_chat','completed',120,40,20,10,?,?,100,0)",
         )
         .bind(now)
         .bind(now + 100)
@@ -2697,8 +2709,8 @@ mod tests {
         .await?;
         sqlx::query(
             "INSERT INTO target_attempt_observations
-             (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,finished_at,duration_ms,last_event_sequence)
-             VALUES ('att-rec-ok','run-rec','run-rec','run-rec','t2','prov-2','OpenRouter','openai/gpt-4o','openai_chat','completed',?,?,80,1)",
+             (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,started_at,finished_at,duration_ms,last_event_sequence)
+             VALUES ('att-rec-ok','run-rec','run-rec','run-rec','t2','prov-2','OpenRouter','openai/gpt-4o','openai_chat','completed',250,60,50,15,?,?,80,1)",
         )
         .bind(now + 50)
         .bind(now + 130)
@@ -2754,24 +2766,64 @@ mod tests {
         assert_eq!(key_b_overview.upstream_request_count, 1);
         assert_eq!(key_b_overview.upstream_error_count, 1);
 
-        // 2. 路由模型筛选分布
+        // 2. 路由模型筛选分布（含 Token 聚合：净输入 = input - cache_read）
+        let all_routes = store.stats_by_model(selected, StatsFilter::All).await?;
+        let route_chat_all = all_routes
+            .iter()
+            .find(|r| r.model_id.as_deref() == Some("route-chat"))
+            .expect("route-chat in global stats");
+        assert_eq!(route_chat_all.total_input_tokens, Some(100));
+        assert_eq!(route_chat_all.total_output_tokens, Some(40));
+        assert_eq!(route_chat_all.total_cache_read_tokens, Some(20));
+        assert_eq!(route_chat_all.total_cache_write_tokens, Some(10));
+
         let prov1_routes = store
             .stats_by_model(selected, StatsFilter::Providers(vec!["prov-1".to_owned()]))
             .await?;
         assert_eq!(prov1_routes.len(), 2);
         assert_eq!(prov1_routes.iter().map(|r| r.request_count).sum::<i64>(), 2);
+        let prov1_chat = prov1_routes
+            .iter()
+            .find(|r| r.model_id.as_deref() == Some("route-chat"))
+            .unwrap();
+        assert_eq!(prov1_chat.total_input_tokens, Some(100));
+        assert_eq!(prov1_chat.total_output_tokens, Some(40));
+        assert_eq!(prov1_chat.total_cache_read_tokens, Some(20));
+        assert_eq!(prov1_chat.total_cache_write_tokens, Some(10));
+        let prov1_code = prov1_routes
+            .iter()
+            .find(|r| r.model_id.as_deref() == Some("route-code"))
+            .unwrap();
+        assert_eq!(prov1_code.total_input_tokens, None);
 
         let key_a_routes = store
             .stats_by_model(selected, StatsFilter::ApiKeys(vec!["key-a".to_owned()]))
             .await?;
         assert_eq!(key_a_routes.len(), 2);
         assert_eq!(key_a_routes.iter().map(|r| r.request_count).sum::<i64>(), 2);
+        let key_a_code = key_a_routes
+            .iter()
+            .find(|r| r.model_id.as_deref() == Some("route-code"))
+            .unwrap();
+        assert_eq!(key_a_code.request_count, 1);
+        assert_eq!(key_a_code.total_input_tokens, Some(200));
+        assert_eq!(key_a_code.total_output_tokens, Some(60));
+        assert_eq!(key_a_code.total_cache_read_tokens, Some(50));
+        assert_eq!(key_a_code.total_cache_write_tokens, Some(15));
 
-        // 3. 底层模型分布（全局 / 供应商筛选 / API Key 筛选）
+        // 3. 底层模型分布（全局 / 供应商筛选 / API Key 筛选 + Token 聚合）
         let all_upstream = store
             .stats_upstream_models(selected, StatsFilter::All)
             .await?;
         assert_eq!(all_upstream.iter().map(|r| r.request_count).sum::<i64>(), 4);
+        let prov1_gpt4o = all_upstream
+            .iter()
+            .find(|r| r.provider_id == "prov-1" && r.upstream_model == "gpt-4o")
+            .unwrap();
+        assert_eq!(prov1_gpt4o.total_input_tokens, Some(100));
+        assert_eq!(prov1_gpt4o.total_output_tokens, Some(40));
+        assert_eq!(prov1_gpt4o.total_cache_read_tokens, Some(20));
+        assert_eq!(prov1_gpt4o.total_cache_write_tokens, Some(10));
         let prov2_upstream = store
             .stats_upstream_models(selected, StatsFilter::Providers(vec!["prov-2".to_owned()]))
             .await?;
@@ -2782,6 +2834,13 @@ mod tests {
         assert_eq!(
             key_a_upstream.iter().map(|r| r.request_count).sum::<i64>(),
             3
+        );
+        assert_eq!(
+            key_a_upstream
+                .iter()
+                .filter_map(|r| r.total_cache_read_tokens)
+                .sum::<i64>(),
+            70
         );
 
         // 4. 明细清理仅回收检查点，长期分布桶与 API Key 可用率桶不受影响

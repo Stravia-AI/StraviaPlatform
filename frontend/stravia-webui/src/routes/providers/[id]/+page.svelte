@@ -15,14 +15,16 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId } from '#lib/logical-model.js'
 import { countLinkedModels } from '#lib/provider-list.js'
 import { parseEnumParam } from '#lib/url-query-state.js'
-import type { Provider, ProviderModelSyncSummary } from '#lib/types.js'
+import type { Provider, ProviderAccountHoldResumeResult, ProviderModelSyncSummary } from '#lib/types.js'
 import PageHeader from '#lib/components/page-header.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
+import ProviderAccountHoldPanel from '#lib/components/provider-account-hold-panel.svelte'
 import ProviderConnectionView from '#lib/components/provider-connection-view.svelte'
 import ProviderCostView from '#lib/components/provider-cost-view.svelte'
 import ProviderMark from '#lib/components/provider-mark.svelte'
 import ProviderModelCatalog from '#lib/components/provider-model-catalog.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
+import AccountHoldBadge from '#lib/components/account-hold-badge.svelte'
 import AllowanceSuspension from '#lib/components/allowance-suspension.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
@@ -51,6 +53,7 @@ const changesSheet = getModelChanges()
 let syncError = $state('')
 let autoSyncStarted = $state(false)
 let savedProvider = $state<Provider>()
+let accountHoldExpanded = $state(true)
 const provider = $derived(
   savedProvider?.id === providerId ? savedProvider : providersQuery.data?.find((item) => item.id === providerId),
 )
@@ -92,6 +95,15 @@ $effect(() => {
     void syncModels()
   }
 })
+
+function handleAccountHoldResult(result: ProviderAccountHoldResumeResult): void {
+  if (savedProvider?.id === providerId) {
+    savedProvider = {
+      ...savedProvider,
+      account_hold: result.status === 'still_held' ? (result.account_hold ?? null) : null,
+    }
+  }
+}
 
 async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | undefined> {
   if (id === providerId && !canDiscoverModels) return undefined
@@ -155,13 +167,14 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
     <PageHeader title={provider.name.trim() || provider.id}>
       {#snippet meta()}
         {@const credentialInvalid = provider.credential_status === 'invalid'}
+        {@const accountHold = provider.account_hold}
         <div class="flex flex-wrap items-center gap-2">
           <ProviderMark
             icon={descriptor?.catalog_id ?? provider.preset_key ?? provider.vendor ?? 'custom'}
             name={provider.name}
             logo={provider.id} />
           {#if provider.vendor}<TechnicalValue value={provider.vendor} copyable class="text-muted-foreground" />{/if}
-          {#if credentialInvalid || !provider.is_enabled || !provider.allowance_suspension}
+          {#if credentialInvalid || !provider.is_enabled || (!accountHold && !provider.allowance_suspension)}
             <StatusIndicator
               compact
               label={credentialInvalid && provider.is_enabled
@@ -170,6 +183,12 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
                   ? m.common_enabled_status()
                   : m.common_inactive_status()}
               tone={credentialInvalid && provider.is_enabled ? 'error' : provider.is_enabled ? 'healthy' : 'neutral'} />
+          {/if}
+          {#if accountHold}
+            <AccountHoldBadge
+              hold={accountHold}
+              expanded={accountHoldExpanded}
+              onclick={() => (accountHoldExpanded = !accountHoldExpanded)} />
           {/if}
           {#if provider.allowance_suspension}<AllowanceSuspension suspension={provider.allowance_suspension} />{/if}
           {#if credentialInvalid && !provider.is_enabled}
@@ -199,6 +218,16 @@ async function syncModels(id = providerId): Promise<ProviderModelSyncSummary | u
     </nav>
 
     {#key providerId}
+      {#if provider.account_hold}
+        <ProviderAccountHoldPanel
+          providerId={provider.id}
+          providerName={provider.name.trim() || provider.id}
+          hold={provider.account_hold}
+          collapsible
+          bind:open={accountHoldExpanded}
+          class={effectiveView === 'connection' ? 'mx-auto w-full max-w-(--content-column-max-width)' : 'w-full'}
+          onResult={handleAccountHoldResult} />
+      {/if}
       {#if effectiveView === 'connection'}
         <ProviderConnectionView {provider} onSaved={(saved: Provider) => (savedProvider = saved)} />
       {:else if effectiveView === 'cost'}

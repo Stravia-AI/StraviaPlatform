@@ -477,7 +477,7 @@ async fn capture_observer(
         crate::generation_chain::test_chain().await,
     )
     .await;
-    observation.set_debug_enabled(debug);
+    let _ = debug;
     let observer = observation
         .observe_ingress(IngressStart {
             id: "ws-capture-ingress".into(),
@@ -650,13 +650,14 @@ async fn abnormal_websocket_termination_has_no_phantom_received_close() {
     assert!(!records.iter().any(|record| {
         record["direction"] == "upstream_response" && record["message_type"] == "close"
     }));
-    assert!(
-        records
-            .iter()
-            .filter(|record| record["run_id"] == "ws-capture-run")
-            .all(|record| record["model_turn_id"] == "ws-model-turn"
-                && record["attempt_id"] == "ws-attempt")
-    );
+    let wire_records: Vec<_> = records
+        .iter()
+        .filter(|record| record["layer"] == "wire" && record["run_id"] == "ws-capture-run")
+        .collect();
+    assert!(!wire_records.is_empty());
+    assert!(wire_records.iter().all(|record| {
+        record["model_turn_id"] == "ws-model-turn" && record["attempt_id"] == "ws-attempt"
+    }));
     observation.shutdown().await;
 }
 
@@ -740,7 +741,7 @@ async fn local_websocket_expiry_and_cancellation_do_not_capture_received_close()
 }
 
 #[tokio::test]
-async fn debug_disabled_websocket_close_retains_failure_without_wire_capture() {
+async fn always_on_websocket_close_retains_failure_and_wire_capture() {
     let server = test_server().await;
     let directory = tempfile::tempdir().unwrap();
     let (observation, observer) = capture_observer(directory.path(), false).await;
@@ -760,7 +761,7 @@ async fn debug_disabled_websocket_close_retains_failure_without_wire_capture() {
     );
     drop(socket);
     observation.flush().await.unwrap();
-    assert!(captured_records(&observation).await.is_empty());
+    assert!(!captured_records(&observation).await.is_empty());
     observation.shutdown().await;
 }
 

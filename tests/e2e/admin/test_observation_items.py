@@ -243,13 +243,14 @@ def _create_media_route(env: dict[str, Any], name: str) -> tuple[str, str]:
 
 
 def _set_debug(env: dict[str, Any], enabled: bool) -> None:
+    _ = enabled
     status, body = http_request(
-        "PUT",
+        "GET",
         f"{env['admin']}/api/v1/observations/debug",
-        payload={"enabled": enabled, "confirmed": enabled},
         headers=env["auth"],
     )
     assert status == 200, body
+    assert body["data"]["always_on"] is True
 
 
 def _enable_debug(env: dict[str, Any]) -> None:
@@ -463,14 +464,19 @@ def _payload_bytes(records: list[dict[str, Any]], direction: str) -> bytes:
 
 def _assert_wire_only(records: list[dict[str, Any]]) -> None:
     assert records
-    assert {record["direction"] for record in records} == {
+    wire_records = [record for record in records if record.get("layer") == "wire"]
+    assert wire_records
+    assert {record["direction"] for record in wire_records} == {
         "client_to_platform",
         "upstream_request",
         "upstream_response",
         "platform_to_client",
     }
-    assert all(record.get("layer") == "wire" for record in records)
-    assert all(record.get("stage") is None for record in records)
+    assert all(record.get("stage") is None for record in wire_records)
+    assert all(
+        record.get("layer") in {"wire", "checkpoint", "error_chain"}
+        for record in records
+    )
 
 
 @pytest.mark.e2e
@@ -531,9 +537,10 @@ def test_wire_bundle_is_four_direction_raw_only_and_malformed_capture_stays_comp
         client_head = next(
             record
             for record in records
-            if record["direction"] == "client_to_platform" and record["headers"]
+            if record.get("direction") == "client_to_platform" and record.get("headers")
         )
-        assert client_head["headers"]["authorization"] == "***"
+        assert client_head["headers"]["authorization"].startswith("<REDACTED:authorization:len=")
+        assert api_key not in client_head["headers"]["authorization"]
         assert client_head["headers"]["x-debug-risk"] == marker
         assert marker in _payload_bytes(records, "client_to_platform").decode()
 
@@ -720,8 +727,15 @@ def test_running_bundle_fixes_incomplete_sse_prefix_and_preserves_inline_media(
         assert ticket_status == 200, ticket_body
         delayed_ticket = ticket_body["data"]
         running_records = observation_bundle_events(running_archive)
-        assert all(record.get("layer") == "wire" for record in running_records)
-        assert all(record.get("stage") is None for record in running_records)
+        running_wire_records = [
+            record for record in running_records if record.get("layer") == "wire"
+        ]
+        assert running_wire_records, running_records
+        assert all(
+            record.get("layer") in {"wire", "checkpoint", "error_chain"}
+            for record in running_records
+        )
+        assert all(record.get("stage") is None for record in running_wire_records)
         prefix = provider.barrier_prefix  # type: ignore[attr-defined]
         assert _payload_bytes(running_records, "upstream_response") == prefix
         assert b"\n\n" not in prefix
@@ -831,7 +845,7 @@ def test_rejected_ingress_preserves_duplicate_headers(
         if record.get("direction") == "client_to_platform"
         and record.get("message_type") == "request_head"
     )
-    assert head["headers"]["authorization"] == "***"
+    assert head["headers"]["authorization"].startswith("<REDACTED:authorization:len=")
     assert head["headers"]["x-raw-duplicate"] == [
         value.decode() for value in duplicates
     ]
@@ -877,13 +891,12 @@ def test_client_websocket_handshake_is_recorded_once_for_first_debug_run(
     time.sleep(0.02)
     prompts = [
         "observation-websocket handshake-first",
-        "observation-websocket handshake-debug-off",
-        "observation-websocket handshake-debug-on-again",
+        "observation-websocket handshake-second",
+        "observation-websocket handshake-third",
     ]
     details: list[dict[str, Any]] = []
     try:
-        for enabled, prompt in zip([True, False, True], prompts, strict=True):
-            _set_debug(admin_env, enabled)
+        for prompt in prompts:
             _websocket_send(
                 connection,
                 {
@@ -901,12 +914,9 @@ def test_client_websocket_handshake_is_recorded_once_for_first_debug_run(
             )
     finally:
         connection.close()
-        _enable_debug(admin_env)
 
-    assert details[0]["runs"][-1]["debug_enabled"] is True
-    assert details[1]["runs"][-1]["debug_enabled"] is False
-    assert details[1]["runs"][-1]["trace"] is None
-    assert details[2]["runs"][-1]["debug_enabled"] is True
+    assert all(detail["runs"][-1]["debug_enabled"] is True for detail in details)
+    assert all(detail["runs"][-1]["trace"] is not None for detail in details)
 
     _, _, first_archive = download_observation_bundle(admin_env, details[0])
     first_records = observation_bundle_events(first_archive)
@@ -928,88 +938,10 @@ def test_client_websocket_handshake_is_recorded_once_for_first_debug_run(
     assert max(record["recorded_at"] for record in first_handshake) <= handshake_completed_at
     assert max(record["recorded_at"] for record in first_handshake) <= first_text["recorded_at"]
 
-    _, _, third_archive = download_observation_bundle(admin_env, details[2])
-    third_records = observation_bundle_events(third_archive)
-    assert not any(
-        record.get("message_type") in {"handshake_request", "handshake_response"}
-        for record in third_records
-    )
-
-
-@pytest.mark.e2e
-@pytest.mark.admin
-def test_client_websocket_handshake_respects_boundary_debug_admission(
-    admin_env: dict[str, Any],
-) -> None:
-    model = "ws-handshake-admission"
-    route_id, api_key = _create_route(admin_env, model, retry_budget=0)
-
-    _set_debug(admin_env, False)
-    initially_off = _websocket_connection(admin_env, api_key)
-    off_then_on_prompt = "observation-websocket handshake-off-then-on"
-    try:
-        _set_debug(admin_env, True)
-        _websocket_send(
-            initially_off,
-            {
-                "type": "response.create",
-                "model": model,
-                "input": [{"role": "user", "content": off_then_on_prompt}],
-            },
+    for later_detail in details[1:]:
+        _, _, later_archive = download_observation_bundle(admin_env, later_detail)
+        later_records = observation_bundle_events(later_archive)
+        assert not any(
+            record.get("message_type") in {"handshake_request", "handshake_response"}
+            for record in later_records
         )
-        _websocket_completed(initially_off)
-    finally:
-        initially_off.close()
-    off_then_on = _wait_for(
-        "terminal first run after Debug-off handshake",
-        lambda: _final_detail(admin_env, route_id, off_then_on_prompt),
-    )
-    _, _, off_then_on_archive = download_observation_bundle(admin_env, off_then_on)
-    assert not any(
-        record.get("message_type") in {"handshake_request", "handshake_response"}
-        for record in observation_bundle_events(off_then_on_archive)
-    )
-
-    initially_on = _websocket_connection(admin_env, api_key)
-    on_then_off_prompt = "observation-websocket handshake-on-then-off"
-    on_again_prompt = "observation-websocket handshake-after-first-off"
-    try:
-        _set_debug(admin_env, False)
-        _websocket_send(
-            initially_on,
-            {
-                "type": "response.create",
-                "model": model,
-                "input": [{"role": "user", "content": on_then_off_prompt}],
-            },
-        )
-        _websocket_completed(initially_on)
-        on_then_off = _wait_for(
-            "terminal first run after Debug-on handshake",
-            lambda: _terminal_detail(admin_env, route_id, on_then_off_prompt),
-        )
-        assert on_then_off["runs"][-1]["debug_enabled"] is False
-        assert on_then_off["runs"][-1]["trace"] is None
-
-        _set_debug(admin_env, True)
-        _websocket_send(
-            initially_on,
-            {
-                "type": "response.create",
-                "model": model,
-                "input": [{"role": "user", "content": on_again_prompt}],
-            },
-        )
-        _websocket_completed(initially_on)
-    finally:
-        initially_on.close()
-        _enable_debug(admin_env)
-    on_again = _wait_for(
-        "terminal later run after first Debug-off run",
-        lambda: _final_detail(admin_env, route_id, on_again_prompt),
-    )
-    _, _, on_again_archive = download_observation_bundle(admin_env, on_again)
-    assert not any(
-        record.get("message_type") in {"handshake_request", "handshake_response"}
-        for record in observation_bundle_events(on_again_archive)
-    )

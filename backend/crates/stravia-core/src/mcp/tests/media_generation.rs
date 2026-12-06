@@ -1556,7 +1556,6 @@ async fn generation_reports_usage_and_preserves_raw_media_in_debug_exports() {
     use std::io::Read;
     let fixture = generation_app().await;
     let admin = fixture.app.gateway.admin();
-    admin.set_observation_debug(true);
     let client = connect(&fixture.app).await;
     let result = call_generate(
         &client,

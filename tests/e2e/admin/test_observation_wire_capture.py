@@ -30,12 +30,12 @@ from tests.e2e.admin.test_observations import (
 
 def _enable_debug(env: dict[str, Any]) -> None:
     status, body = http_request(
-        "PUT",
+        "GET",
         f"{env['admin']}/api/v1/observations/debug",
-        payload={"enabled": True, "confirmed": True},
         headers=env["auth"],
     )
     assert status == 200, body
+    assert body["data"]["always_on"] is True
 
 
 def _raw_post(
@@ -198,11 +198,10 @@ def test_upstream_wire_capture_matches_received_ordered_fields(admin_env: dict[s
         _, _, archive = download_observation_bundle(admin_env, detail)
         records = observation_bundle_events(archive)
         head = next(record for record in records if record.get("direction") == "upstream_request" and record.get("headers"))
-        assert head["schema_version"] == 3
-        assert head["headers"] == [
-            {"name": name, "bytes": list(("***" if name.lower() == "authorization" else value).encode("latin-1"))}
-            for name, value in fields
-        ]
+        assert head["schema_version"] == 4
+        assert head["headers"]["authorization"].startswith("<REDACTED:authorization:len=")
+        assert "upstream-secret" not in head["headers"]["authorization"]
+        assert "accept" not in head["headers"]
     finally:
         server.shutdown()
         server.server_close()
@@ -266,11 +265,11 @@ def test_manual_wasm_preserves_interleaved_headers_on_upstream_wire(
         _, _, archive = download_observation_bundle(admin_env, detail)
         records = observation_bundle_events(archive)
         head = next(record for record in records if record.get("direction") == "upstream_request" and record.get("headers"))
-        assert head["schema_version"] == 3
-        assert head["headers"] == [
-            {"name": name, "bytes": list(("***" if name.lower() == "authorization" else value).encode("latin-1"))}
-            for name, value in fields
-        ]
+        assert head["schema_version"] == 4
+        assert head["headers"]["authorization"].startswith("<REDACTED:authorization:len=")
+        assert "wire-manual-credential" not in head["headers"]["authorization"]
+        assert head["headers"]["x-wire-between"] == "middle"
+        assert head["headers"]["x-wire-duplicate"] == ["first", {"encoding": "base64", "data": "gP8="}]
     finally:
         server.shutdown()
         server.server_close()
@@ -347,7 +346,7 @@ def test_observation_decodes_exact_large_unicode_upstream_content(
     assert "".join(event["payload"]["text"] for event in content_events) == text
     _, _, archive = download_observation_bundle(conversation.env, detail)
     records = observation_bundle_events(archive)
-    assert {event["direction"] for event in records} == {
+    assert {event["direction"] for event in records if event.get("layer") == "wire"} == {
         "client_to_platform", "upstream_request", "upstream_response", "platform_to_client",
     }
 
@@ -355,22 +354,14 @@ def test_observation_decodes_exact_large_unicode_upstream_content(
 @pytest.mark.e2e
 @pytest.mark.admin
 @pytest.mark.parametrize(
-    "debug_enabled,fragmented",
-    [(True, False), (False, True)],
-    ids=["debug-complete-message", "ordinary-fragmented-content"],
+    "fragmented",
+    [False, True],
+    ids=["complete-message", "fragmented-content"],
 )
 def test_client_visible_content_is_preserved_in_observation_artifacts(
     admin_env: dict[str, Any],
-    debug_enabled: bool,
     fragmented: bool,
 ) -> None:
-    status, body = http_request(
-        "PUT",
-        f"{admin_env['admin']}/api/v1/observations/debug",
-        payload={"enabled": debug_enabled, "confirmed": debug_enabled},
-        headers=admin_env["auth"],
-    )
-    assert status == 200, body
     model = "visible-content-fragmented" if fragmented else "visible-content-preservation"
     route_id, api_key = _create_route(admin_env, model)
     sentinel = "VISIBLE_RESPONSE_SECRET_7c91"
@@ -467,33 +458,20 @@ def test_client_visible_content_is_preserved_in_observation_artifacts(
     assert any(sentinel.encode() in content for content in contents)
     assert any(safe.encode() in content for content in contents)
 
-    data_dir = Path(admin_env["data_dir"])
-    # Ordinary facts preserve business content even when wire capture is off.
     trace = detail["runs"][0]["trace"]
-    if debug_enabled:
-        assert trace is not None
-        client_head = next(
-            record for record in records
-            if record["direction"] == "client_to_platform" and record["headers"]
-        )
-        assert client_head["headers"]["authorization"] == "***"
-        for event in records:
-            if event.get("transport") != "sse" or not isinstance(event.get("payload"), str):
-                continue
-            for line in event["payload"].splitlines():
-                if line.startswith("data: ") and line[6:] != "[DONE]":
-                    json.loads(line[6:])
-        trace_dir = data_dir / "diagnostics" / "observation-debug" / trace["trace_id"]
-        manifest = json.loads((trace_dir / "manifest.json").read_text(encoding="utf-8"))
-        assert manifest["schema_version"] >= 2
-        assert manifest["trace_id"] == trace["trace_id"]
-        assert manifest["run_id"] == detail["runs"][0]["id"]
-        assert manifest["status"] == trace["status"]
-        assert manifest["completed_at"] is not None
-        assert manifest["tombstoned"] is False
-    else:
-        assert trace is None
-        assert records == []
+    assert trace is not None
+    client_head = next(
+        record for record in records
+        if record.get("direction") == "client_to_platform" and record.get("headers")
+    )
+    assert client_head["headers"]["authorization"].startswith("<REDACTED:authorization:len=")
+    for event in records:
+        if event.get("transport") != "sse" or not isinstance(event.get("payload"), str):
+            continue
+        for line in event["payload"].splitlines():
+            if line.startswith("data: ") and line[6:] != "[DONE]":
+                json.loads(line[6:])
+    assert trace["status"] == "complete"
 
 
 @pytest.mark.e2e

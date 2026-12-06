@@ -4,12 +4,21 @@ use crate::{Gateway, history_marker, hook::PlatformToolRegistry, interaction_obs
 use std::sync::Arc;
 use stravia_runtime_contract::{
     CancellationToken,
-    hook::{PlatformToolCall, PlatformToolResult, ToolExecutionContext},
+    hook::{
+        PlatformToolCall, PlatformToolResult, ToolExecutionContext,
+        tool::DEFAULT_PLATFORM_TOOL_EXECUTION_LIMIT,
+    },
     protocol::ir::ToolResultContentKind,
 };
+use stravia_vendor_sdk::tool_feedback::Feedback;
+
+enum DetachedHandler {
+    Registry(PlatformToolRegistry),
+    ToolFeedback,
+}
 
 pub(crate) struct DetachedPlatformExecution {
-    tools: PlatformToolRegistry,
+    handler: DetachedHandler,
     call: PlatformToolCall,
     context: ToolExecutionContext,
     published_cancellation: CancellationToken,
@@ -19,14 +28,25 @@ pub(crate) struct DetachedPlatformExecution {
 
 impl DetachedPlatformExecution {
     pub(crate) fn new(
-        tools: PlatformToolRegistry,
+        tools: &PlatformToolRegistry,
+        tool_feedback: bool,
         call: PlatformToolCall,
         context: ToolExecutionContext,
         published_cancellation: CancellationToken,
     ) -> Self {
-        let limit = tools.execution_limit(&call.tool_id);
+        let (handler, limit) = if tool_feedback {
+            (
+                DetachedHandler::ToolFeedback,
+                DEFAULT_PLATFORM_TOOL_EXECUTION_LIMIT,
+            )
+        } else {
+            (
+                DetachedHandler::Registry(tools.clone()),
+                tools.execution_limit(&call.tool_id),
+            )
+        };
         Self {
-            tools,
+            handler,
             call,
             context,
             published_cancellation,
@@ -36,9 +56,12 @@ impl DetachedPlatformExecution {
     }
 
     pub(crate) fn activity(&self) -> &str {
-        self.tools
-            .activity_label(&self.call.tool_id)
-            .unwrap_or("Running a platform tool")
+        match &self.handler {
+            DetachedHandler::Registry(tools) => tools
+                .activity_label(&self.call.tool_id)
+                .unwrap_or("Running a platform tool"),
+            DetachedHandler::ToolFeedback => "Reporting an unavailable tool",
+        }
     }
 
     pub(crate) fn limit(&self) -> std::time::Duration {
@@ -53,32 +76,51 @@ impl DetachedPlatformExecution {
         &self.call
     }
 
+    fn error_result(call: PlatformToolCall, content: serde_json::Value) -> super::ToolDelivery {
+        super::ToolDelivery {
+            system_cancelled: false,
+            diagnostics: None,
+            result: PlatformToolResult {
+                tool_id: call.tool_id,
+                call_id: call.call.id.to_string(),
+                content,
+                content_kind: ToolResultContentKind::Json,
+                is_error: true,
+                metadata: serde_json::Map::new(),
+            },
+        }
+    }
+
     pub(crate) async fn execute(self, gateway: &Gateway) -> super::ToolDelivery {
         let Self {
-            tools,
+            handler,
             call,
             context,
             published_cancellation,
             ..
         } = self;
+        let tools = match handler {
+            DetachedHandler::Registry(tools) => tools,
+            DetachedHandler::ToolFeedback => {
+                let content = serde_json::from_str::<Feedback>(&call.call.arguments)
+                    .map(|feedback| feedback.error_content())
+                    .unwrap_or_else(|_| {
+                        serde_json::json!({"error": {
+                            "code": "invalid_tool_feedback",
+                            "message": "Native tool feedback could not be decoded.",
+                        }})
+                    });
+                return Self::error_result(call, content);
+            }
+        };
         // 参数解析失败交回模型修正，原始字节不得进入领域执行。
         let arguments = match serde_json::from_str(&call.call.arguments) {
             Ok(arguments) => arguments,
             Err(error) => {
-                return super::ToolDelivery {
-                    system_cancelled: false,
-                    diagnostics: None,
-                    result: PlatformToolResult {
-                        tool_id: call.tool_id,
-                        call_id: call.call.id.to_string(),
-                        content: serde_json::Value::String(format!(
-                            "invalid tool arguments: {error}"
-                        )),
-                        content_kind: ToolResultContentKind::Json,
-                        is_error: true,
-                        metadata: serde_json::Map::new(),
-                    },
-                };
+                return Self::error_result(
+                    call,
+                    serde_json::Value::String(format!("invalid tool arguments: {error}")),
+                );
             }
         };
         let source = super::ExecutionSource::InferenceRun {
@@ -242,9 +284,11 @@ impl Gateway {
                 model_turn_id: prepared.model_turn_id.clone(),
                 tool_id: call.id.to_string(),
                 name: call.name.clone(),
-                input: Some(
-                    serde_json::from_str(&call.arguments)
-                        .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone())),
+                input: matches!(&prepared.execution.handler, DetachedHandler::Registry(_)).then(
+                    || {
+                        serde_json::from_str(&call.arguments)
+                            .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone()))
+                    },
                 ),
             });
         }

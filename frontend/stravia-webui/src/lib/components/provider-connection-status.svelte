@@ -1,10 +1,12 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
+import { resolve } from '$app/paths'
 import { createQuery } from '@tanstack/svelte-query'
 import { admin } from '#lib/admin-client.js'
 import { formatLogTime } from '#lib/format.js'
 import { localeState } from '#lib/localization.svelte.js'
 import { modelChangeReason, sourceLabel, summaryDescription } from '#lib/model-changes.js'
+import { accountHoldReasonLabel, accountHoldStatusTone } from '#lib/provider-account-hold.js'
 import { providerOAuthStatusLabel } from '#lib/provider-oauth.js'
 import type { Provider } from '#lib/types.js'
 
@@ -20,6 +22,7 @@ interface StatusItem {
   key: string
   label: string
   value: string
+  valueTone?: 'warning' | 'destructive'
   notes: Array<{ text: string; tone?: 'destructive' }>
 }
 
@@ -45,6 +48,21 @@ const items = $derived.by<StatusItem[]>(() => {
           })
         : m.providers_credential_invalid(),
       notes: [],
+    })
+  }
+  const accountHold = provider.account_hold
+  if (accountHold) {
+    result.push({
+      key: 'account_hold',
+      label: m.provider_connection_status_account_hold(),
+      value: accountHoldReasonLabel(accountHold.reason),
+      valueTone: accountHoldStatusTone(accountHold.reason) === 'error' ? 'destructive' : 'warning',
+      notes: [
+        ...(accountHold.held_at
+          ? [{ text: m.account_hold_held_since({ time: formatLogTime(accountHold.held_at, locale) }) }]
+          : []),
+        ...(accountHold.account_label ? [{ text: accountHold.account_label }] : []),
+      ],
     })
   }
   if (oauth && provider.oauth_status) {
@@ -100,7 +118,14 @@ const items = $derived.by<StatusItem[]>(() => {
       {#each items as item (item.key)}
         <div class="min-w-0">
           <dt class="text-muted-foreground">{item.label}</dt>
-          <dd class="mt-0.5 break-words">{item.value}</dd>
+          <dd
+            class={[
+              'mt-0.5 break-words',
+              item.valueTone === 'destructive' && 'font-medium text-destructive',
+              item.valueTone === 'warning' && 'font-medium text-warning',
+            ]}>
+            {item.value}
+          </dd>
           {#each item.notes as note (note.text)}
             <dd
               class={[
@@ -113,5 +138,14 @@ const items = $derived.by<StatusItem[]>(() => {
         </div>
       {/each}
     </dl>
+    {#if provider.oauth_last_error || provider.credential_status === 'invalid' || syncStateQuery.data?.last_check?.error}
+      <div class="mt-3">
+        <a
+          href={resolve(`/logs?tab=platform-errors&subject_id=${encodeURIComponent(provider.id)}`)}
+          class="text-xs text-primary underline underline-offset-2">
+          {m.observation_platform_errors()}
+        </a>
+      </div>
+    {/if}
   </aside>
 {/if}

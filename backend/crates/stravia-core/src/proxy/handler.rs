@@ -5,7 +5,8 @@
 //! replaced by `proxy/ingress/*.rs` thin shells wired directly in `server.rs`.
 //!
 //! Read-only model discovery endpoints that do not go through the proxy pipeline:
-//! `models_list` (`/v1/models`) and `codex_models_list` (`/codex/models`).
+//! `models_list` (`/v1/models`), `codex_models_list` (`/codex/models`), and
+//! `antigravity_models_list` (`/antigravity/models`).
 
 use axum::Json;
 use axum::extract::State;
@@ -14,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 
 use crate::Gateway;
 use crate::admin::routes::RouteModule;
-use crate::connect_client_apply::{ConnectClientModel, codex_catalog};
+use crate::connect_client_apply::{ConnectClientModel, antigravity_catalog, codex_catalog};
 use crate::db::models::RoutePurpose;
 use crate::error::GatewayError;
 use crate::proxy::security::{ClientCredential, Security};
@@ -77,21 +78,15 @@ pub async fn models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Respo
     .into_response()
 }
 
-// ── GET /codex/models ─────────────────────────────────────────────────────────
-
-/// Codex `model_catalog_url` 端点：返回 `{"models": [ModelInfo, ...]}`，不是 `/v1/models` 的 `{"data": [...]}`。
-///
-/// 认证与可见范围同 `/v1/models`。Codex 只能用文本输出的 Route 做对话，其余 Route 不进入目录。
-/// 401/403 会让 Codex 清空目录，所以认证失败按原状态码返回，不降级为空目录。
-pub async fn codex_models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Response {
-    let credential = ClientCredential::from_inference_headers(&headers);
-    let access = match Security::new(gw.storage.auth())
+async fn load_catalog_models(
+    gw: &Gateway,
+    headers: &HeaderMap,
+) -> Result<(Vec<ConnectClientModel>, bool), Box<Response>> {
+    let credential = ClientCredential::from_inference_headers(headers);
+    let access = Security::new(gw.storage.auth())
         .model_catalog_access(&credential)
         .await
-    {
-        Ok(access) => access,
-        Err(error) => return error.render(None),
-    };
+        .map_err(|error| Box::new(error.render(None)))?;
 
     let mut routes = gw
         .model_cache
@@ -107,12 +102,10 @@ pub async fn codex_models_list(State(gw): State<Gateway>, headers: HeaderMap) ->
         .cloned()
         .collect::<Vec<_>>();
     // 缓存里的 Route 不带上下文窗口与图片输入能力，需按已启用 Target 的 Provider Model 投影。
-    if let Err(error) = RouteModule::new(&gw)
+    RouteModule::new(gw)
         .project_client_capabilities(&mut routes)
         .await
-    {
-        return GatewayError::internal(error).render(None);
-    }
+        .map_err(|error| Box::new(GatewayError::internal(error).render(None)))?;
     routes.sort_by(|left, right| {
         left.effective_display_name()
             .cmp(right.effective_display_name())
@@ -123,7 +116,34 @@ pub async fn codex_models_list(State(gw): State<Gateway>, headers: HeaderMap) ->
         .iter()
         .map(ConnectClientModel::from)
         .collect::<Vec<_>>();
-    Json(codex_catalog(&models, access.media_understanding())).into_response()
+    Ok((models, access.media_understanding()))
+}
+
+// ── GET /codex/models ─────────────────────────────────────────────────────────
+
+/// Codex `model_catalog_url` 端点：返回 `{"models": [ModelInfo, ...]}`，不是 `/v1/models` 的 `{"data": [...]}`。
+///
+/// 认证与可见范围同 `/v1/models`。Codex 只能用文本输出的 Route 做对话，其余 Route 不进入目录。
+/// 401/403 会让 Codex 清空目录，所以认证失败按原状态码返回，不降级为空目录。
+pub async fn codex_models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Response {
+    let (models, media_understanding) = match load_catalog_models(&gw, &headers).await {
+        Ok(loaded) => loaded,
+        Err(response) => return *response,
+    };
+    Json(codex_catalog(&models, media_understanding)).into_response()
+}
+
+// ── GET /antigravity/models ───────────────────────────────────────────────────
+
+/// Antigravity `models.listSource` 端点：返回 `{"list": [ModelEntry, ...]}`。
+///
+/// 认证与可见范围同 `/codex/models`；Antigravity 客户端与 `agy` CLI 共用此实时目录。
+pub async fn antigravity_models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Response {
+    let (models, media_understanding) = match load_catalog_models(&gw, &headers).await {
+        Ok(loaded) => loaded,
+        Err(response) => return *response,
+    };
+    Json(antigravity_catalog(&models, media_understanding)).into_response()
 }
 
 #[cfg(test)]
@@ -685,7 +705,7 @@ mod tests {
         assert_eq!(models[1]["input_modalities"], serde_json::json!(["text"]));
 
         let models = codex_catalog_models(
-            codex_models_list(State(gateway), headers_for(&media_key.token)).await,
+            codex_models_list(State(gateway.clone()), headers_for(&media_key.token)).await,
         )
         .await;
         assert_eq!(
@@ -693,6 +713,57 @@ mod tests {
             serde_json::json!(["text", "image"]),
             "Media Understanding injection lets text-only Routes accept images"
         );
+
+        assert_eq!(
+            antigravity_models_list(State(gateway.clone()), HeaderMap::new())
+                .await
+                .status(),
+            axum::http::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            antigravity_models_list(State(gateway.clone()), headers_for("invalid"))
+                .await
+                .status(),
+            axum::http::StatusCode::UNAUTHORIZED
+        );
+
+        let agy_body = to_bytes(
+            antigravity_models_list(State(gateway.clone()), headers_for(&plain_key.token))
+                .await
+                .into_body(),
+            usize::MAX,
+        )
+        .await
+        .expect("Antigravity catalog body");
+        let agy_catalog: serde_json::Value =
+            serde_json::from_slice(&agy_body).expect("Antigravity catalog JSON");
+        let agy_models = agy_catalog["list"].as_array().expect("Antigravity list");
+        assert_eq!(
+            agy_models
+                .iter()
+                .map(|model| model["modelId"].as_str().expect("modelId"))
+                .collect::<Vec<_>>(),
+            ["vision-route", "text-route"]
+        );
+        assert_eq!(agy_models[0]["displayName"], "Vision");
+        assert_eq!(agy_models[0]["maxTokens"], 200_000);
+        assert!(agy_models[0].get("maxOutputTokens").is_none());
+        assert_eq!(agy_models[0]["supportsImages"], true);
+        assert_eq!(agy_models[1]["maxTokens"], 64_000);
+        assert_eq!(agy_models[1]["maxOutputTokens"], 8_192);
+        assert_eq!(agy_models[1]["supportsImages"], false);
+
+        let agy_media_body = to_bytes(
+            antigravity_models_list(State(gateway), headers_for(&media_key.token))
+                .await
+                .into_body(),
+            usize::MAX,
+        )
+        .await
+        .expect("Antigravity media catalog body");
+        let agy_media_catalog: serde_json::Value =
+            serde_json::from_slice(&agy_media_body).expect("Antigravity media catalog JSON");
+        assert_eq!(agy_media_catalog["list"][1]["supportsImages"], true);
     }
 
     #[tokio::test]

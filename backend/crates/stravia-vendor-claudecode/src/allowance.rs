@@ -45,6 +45,11 @@ pub(crate) fn execute(
     let headers = response.headers()?;
     let body = read_http_body(&response, MAX_USAGE_BODY)?;
     if !(200..300).contains(&status) {
+        if let Some(account_hold) =
+            stravia_vendor_common::account_hold::classify_anthropic_account_hold(status, &body)
+        {
+            return Err(account_hold);
+        }
         return Err(common::upstream_error(status, &headers, &body));
     }
     let payload: Value = serde_json::from_slice(&body)
@@ -177,6 +182,11 @@ fn execute_reset(
     let headers = response.headers()?;
     let body = read_http_body(&response, MAX_USAGE_BODY)?;
     if !(200..300).contains(&status) {
+        if let Some(account_hold) =
+            stravia_vendor_common::account_hold::classify_anthropic_account_hold(status, &body)
+        {
+            return Err(account_hold);
+        }
         return Err(common::upstream_error(status, &headers, &body));
     }
     let payload: Value = serde_json::from_slice(&body)
@@ -194,6 +204,7 @@ fn execute_reset(
             request_id: reset.request_id,
             outcome,
         }),
+        verification: None,
     })
 }
 
@@ -498,6 +509,7 @@ fn parse(payload: &Value) -> Option<AllowanceResponse> {
         billing: None,
         resets: None,
         reset_result: None,
+        verification: None,
     })
 }
 

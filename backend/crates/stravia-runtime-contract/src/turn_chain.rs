@@ -544,6 +544,33 @@ pub trait TurnChainStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Look up reusable prefix candidates by `(projection_version, controls_fingerprint,
+    /// context_fingerprint, item_count)` within a specific namespace (for example,
+    /// cross-session fork discovery across `:session`-indexed turns). Callers must still
+    /// verify exact history equality on returned candidates.
+    async fn find_reusable_prefixes_by_projection(
+        &self,
+        _principal: &Principal,
+        _kind: TurnNodeKind,
+        _namespace: &str,
+        _projection: &ReusablePrefixProjectionQuery,
+    ) -> Result<Vec<ReusablePrefixCandidate>, TurnUnavailable> {
+        Ok(Vec::new())
+    }
+
+    /// List up to `limit` most recently created non-deleting turns for `principal`
+    /// since `since_created_at` (inclusive), ordered newest-first. Used for bounded
+    /// cold-start lineage recovery after process restart.
+    async fn list_recent_turn_ids(
+        &self,
+        _principal: &Principal,
+        _kind: TurnNodeKind,
+        _since_created_at: i64,
+        _limit: usize,
+    ) -> Result<Vec<TurnNodeId>, TurnUnavailable> {
+        Ok(Vec::new())
+    }
+
     /// Rebuild derived prefix indexes for stored nodes whose namespace falls
     /// outside `namespace_prefix`. A change to projection semantics must bump
     /// that namespace generation so retained client history rebuilds the proof.

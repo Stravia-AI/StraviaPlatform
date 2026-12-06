@@ -17,6 +17,17 @@ pub enum ProviderAllowanceGuardError {
 pub(crate) use samples::AllowanceSampleStore;
 pub(crate) use service::{ProviderAllowanceState, SAMPLE_INTERVAL};
 
+/// Result of a non-initiating read for one provider's allowance:
+/// - `Unavailable`: provider does not exist or does not support allowances (HTTP 404).
+/// - `Uncached`: eligible provider has no cached snapshot and no in-flight fetch (HTTP 200 `{ data: null }`).
+/// - `Snapshot`: cached, joined in-flight, disabled, or credential-invalid snapshot (HTTP 200 `{ data: snapshot }`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProviderAllowanceLookup {
+    Unavailable,
+    Uncached,
+    Snapshot(Box<ProviderAllowanceSnapshot>),
+}
+
 /// One eligible provider's entry in the non-blocking allowance list: identity
 /// is always present, `snapshot` carries the cached state when one exists, and
 /// `refreshing` marks that an upstream fetch is in flight for this provider.
@@ -31,6 +42,8 @@ pub struct ProviderAllowanceTarget {
     pub refreshing: bool,
     pub guard_supported: bool,
     pub suspension: Option<crate::db::models::AllowanceSuspension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_hold: Option<crate::db::models::ProviderAccountHold>,
 }
 
 /// Confirmed guard keys and the non-blocking state after the local commit.
@@ -70,6 +83,8 @@ pub struct ProviderAllowanceSnapshot {
     pub guard_supported: bool,
     pub missing_guarded_keys: Vec<String>,
     pub suspension: Option<crate::db::models::AllowanceSuspension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_hold: Option<crate::db::models::ProviderAccountHold>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -245,16 +260,35 @@ pub struct ModelAllowance {
     pub allowances: Vec<Allowance>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderAllowanceVerificationKind {
+    Verify,
+    Appeal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderAllowanceVerification {
+    pub kind: ProviderAllowanceVerificationKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learn_more_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderAllowanceError {
     pub category: ProviderAllowanceErrorCategory,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<ProviderAllowanceVerification>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderAllowanceErrorCategory {
     Authentication,
+    VerificationRequired,
     RateLimited,
     Timeout,
     UpstreamUnavailable,

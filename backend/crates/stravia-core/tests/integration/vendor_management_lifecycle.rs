@@ -2301,9 +2301,18 @@ async fn invalid_credentials_pause_cached_and_inflight_allowances_until_repaired
         .providers()
         .clear_credential_invalid(&provider.id)
         .await?;
+    // 清除凭据异常标志后身份未变且尚未重新抓取，纯读 GET 不主动打上游，返回当前保留的缓存快照；显式刷新才重新获取额度。
+    assert_eq!(
+        admin.lookup_provider_allowance(&provider.id).await?,
+        stravia_core::admin::provider_allowance::ProviderAllowanceLookup::Snapshot(Box::new(
+            paused.0.clone()
+        ))
+    );
+    upstream.assert_no_request();
+
     let gw = gateway.clone();
     let id = provider.id.clone();
-    let repaired = tokio::spawn(async move { gw.admin().get_provider_allowance(&id).await });
+    let repaired = tokio::spawn(async move { gw.admin().refresh_provider_allowance(&id).await });
     let request = upstream.next().await;
     assert_eq!(request.operation(), "allowance");
     request.reply(UpstreamReply::allowance("62"));
@@ -3394,5 +3403,61 @@ async fn incompatible_update_cancels_management_work_and_requires_selective_reco
             .to_string()
             .contains("recovered-after-reconfiguration")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn allowance_get_and_targets_are_pure_reads_without_upstream_side_effects()
+-> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let gateway = new_gateway(directory.path().to_owned()).await?;
+    install(&gateway, "management-v2.wasm", false).await?;
+    let mut upstream = TestUpstream::start().await;
+    let provider = create_oauth_provider(
+        &gateway,
+        &mut upstream,
+        MANAGEMENT_VENDOR,
+        "Pure read allowance",
+        "pure-read-token",
+    )
+    .await?;
+
+    let admin = gateway.admin();
+    let targets = admin.list_provider_allowance_targets().await?;
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].provider_id, provider.id);
+    assert!(targets[0].snapshot.is_none());
+    assert!(!targets[0].refreshing);
+
+    assert_eq!(
+        admin.lookup_provider_allowance(&provider.id).await?,
+        stravia_core::admin::provider_allowance::ProviderAllowanceLookup::Uncached
+    );
+    assert!(admin.get_provider_allowance(&provider.id).await?.is_none());
+    upstream.assert_no_request();
+
+    // 显式手动刷新拉取一次后，纯读 GET 与列表立即可读缓存且不再打上游。
+    let refreshed = refresh_allowance(
+        &gateway,
+        &mut upstream,
+        &provider.id,
+        UpstreamReply::allowance("42"),
+    )
+    .await?;
+    assert_eq!(
+        refreshed.status,
+        stravia_core::admin::provider_allowance::ProviderAllowanceStatus::Fresh
+    );
+
+    let targets_after = admin.list_provider_allowance_targets().await?;
+    assert_eq!(targets_after[0].snapshot.as_ref(), Some(&refreshed));
+    assert!(!targets_after[0].refreshing);
+    assert_eq!(
+        admin.lookup_provider_allowance(&provider.id).await?,
+        stravia_core::admin::provider_allowance::ProviderAllowanceLookup::Snapshot(Box::new(
+            refreshed
+        ))
+    );
+    upstream.assert_no_request();
     Ok(())
 }

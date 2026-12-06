@@ -117,6 +117,15 @@ impl ServerHandler for StraviaMcpServer {
         &self,
         _context: RequestContext<RoleServer>,
     ) -> Result<DiscoverResult, McpError> {
+        let op = self.gateway.start_platform_op(
+            "mcp",
+            Some("handshake".into()),
+            Some("MCP Handshake / Discover".into()),
+        );
+        let mut details = std::collections::BTreeMap::new();
+        details.insert("phase".into(), "discover".into());
+        op.record_step("mcp_handshake", "ok", details);
+        op.finish_ok().await;
         Ok(
             DiscoverResult::from_server_info(SUPPORTED_PROTOCOL_VERSIONS.to_vec(), self.get_info())
                 .with_ttl_ms(60_000)
@@ -129,16 +138,47 @@ impl ServerHandler for StraviaMcpServer {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
+        let op = self.gateway.start_platform_op(
+            "mcp",
+            Some("tools/list".into()),
+            Some("MCP tools/list".into()),
+        );
         if request.is_some_and(|request| request.cursor.is_some()) {
+            op.finish_error("invalid_cursor", "invalid cursor", Some(400), false)
+                .await;
             return Err(McpError::invalid_params("invalid cursor", None));
         }
-        let (mcp_ctx, scope) = mcp_context_and_scope(&context)?;
-        let visible = self
+        let (mcp_ctx, scope) = match mcp_context_and_scope(&context) {
+            Ok(pair) => pair,
+            Err(error) => {
+                op.finish_error(
+                    "invalid_mcp_context",
+                    error.message.to_string(),
+                    None,
+                    false,
+                )
+                .await;
+                return Err(error);
+            }
+        };
+        let visible = match self
             .gateway
             .mcp_catalog_provider
             .list_visible_tools(&self.gateway, &mcp_ctx, &scope)
             .await
-            .map_err(|error| McpError::internal_error(error.message, None))?;
+        {
+            Ok(visible) => visible,
+            Err(error) => {
+                op.finish_error("mcp_list_tools_failed", error.message.clone(), None, true)
+                    .await;
+                return Err(McpError::internal_error(error.message, None));
+            }
+        };
+        let mut details = std::collections::BTreeMap::new();
+        details.insert("scope".into(), scope.clone());
+        details.insert("tool_count".into(), visible.len().to_string());
+        op.record_step("mcp_list_tools", "ok", details);
+        op.finish_ok().await;
         let tools: Vec<Tool> = visible.into_iter().map(|t| t.to_rmcp_tool()).collect();
         let mut result = ListToolsResult::with_all_items(tools)
             .with_ttl_ms(0)
@@ -156,8 +196,28 @@ impl ServerHandler for StraviaMcpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        let tool_name = request.name.to_string();
+        let op =
+            self.gateway
+                .start_platform_op("mcp", Some(tool_name.clone()), Some(tool_name.clone()));
         let request_cancellation = context.ct.clone();
-        let (mut mcp_ctx, scope) = mcp_context_and_scope(&context)?;
+        let (mut mcp_ctx, scope) = match mcp_context_and_scope(&context) {
+            Ok(pair) => pair,
+            Err(error) => {
+                op.finish_error(
+                    "invalid_mcp_context",
+                    error.message.to_string(),
+                    None,
+                    false,
+                )
+                .await;
+                return Err(error);
+            }
+        };
+        let mut step_details = std::collections::BTreeMap::new();
+        step_details.insert("tool".into(), tool_name);
+        step_details.insert("scope".into(), scope.clone());
+        op.record_step("mcp_call_tool", "dispatched", step_details);
         let cancellation = stravia_runtime_contract::CancellationToken::new();
         mcp_ctx.request_cancellation = Some(cancellation.clone());
         let arguments = Value::Object(request.arguments.unwrap_or_default());
@@ -182,6 +242,17 @@ impl ServerHandler for StraviaMcpServer {
         };
         match outcome {
             Ok(output) => {
+                if output.is_error {
+                    op.finish_error(
+                        "mcp_tool_returned_error",
+                        output.structured_content.to_string(),
+                        None,
+                        false,
+                    )
+                    .await;
+                } else {
+                    op.finish_ok().await;
+                }
                 let mut result = if output.is_error {
                     let mut err = CallToolResult::structured_error(output.structured_content);
                     if !output.content.is_empty() {
@@ -199,13 +270,19 @@ impl ServerHandler for StraviaMcpServer {
                 Ok(result.into())
             }
             Err(error) if matches!(error.code, "tool_not_found" | "invalid_input") => {
+                op.finish_error(error.code, error.message.clone(), None, false)
+                    .await;
                 Err(McpError::invalid_params(error.message, None))
             }
-            Err(error) => Ok(
-                CallToolResult::error(vec![ContentBlock::text(error.message)])
-                    .with_meta(Some(result_metadata(Some(error.code))))
-                    .into(),
-            ),
+            Err(error) => {
+                op.finish_error(error.code, error.message.clone(), None, true)
+                    .await;
+                Ok(
+                    CallToolResult::error(vec![ContentBlock::text(error.message)])
+                        .with_meta(Some(result_metadata(Some(error.code))))
+                        .into(),
+                )
+            }
         }
     }
 
@@ -379,28 +456,45 @@ async fn authenticate_request(
         .authorize_endpoint(&gateway, authenticated.principal.api_key_id(), &scope)
         .await
     {
+        let op = gateway.start_platform_op(
+            "mcp",
+            Some(scope.clone()),
+            Some(format!("MCP Endpoint {scope}")),
+        );
         return match error {
-            McpEndpointAccessError::NotFound(message) => (
-                StatusCode::NOT_FOUND,
-                axum::Json(json!({
-                    "error": { "code": "mcp_endpoint_not_found", "message": message }
-                })),
-            )
-                .into_response(),
-            McpEndpointAccessError::Forbidden { code, message } => (
-                StatusCode::FORBIDDEN,
-                axum::Json(json!({
-                    "error": { "code": code, "message": message }
-                })),
-            )
-                .into_response(),
-            McpEndpointAccessError::Internal(message) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(json!({
-                    "error": { "code": "mcp_catalog_error", "message": message }
-                })),
-            )
-                .into_response(),
+            McpEndpointAccessError::NotFound(message) => {
+                op.finish_error("mcp_endpoint_not_found", message.clone(), Some(404), false)
+                    .await;
+                (
+                    StatusCode::NOT_FOUND,
+                    axum::Json(json!({
+                        "error": { "code": "mcp_endpoint_not_found", "message": message }
+                    })),
+                )
+                    .into_response()
+            }
+            McpEndpointAccessError::Forbidden { code, message } => {
+                op.finish_error(code, message.clone(), Some(403), false)
+                    .await;
+                (
+                    StatusCode::FORBIDDEN,
+                    axum::Json(json!({
+                        "error": { "code": code, "message": message }
+                    })),
+                )
+                    .into_response()
+            }
+            McpEndpointAccessError::Internal(message) => {
+                op.finish_error("mcp_catalog_error", message.clone(), Some(500), true)
+                    .await;
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(json!({
+                        "error": { "code": "mcp_catalog_error", "message": message }
+                    })),
+                )
+                    .into_response()
+            }
         };
     }
 

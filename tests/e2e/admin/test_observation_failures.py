@@ -136,14 +136,6 @@ def test_trace_storage_failure_is_partial_without_changing_inference_or_continua
                 )
                 assert status == 200, baseline
 
-                status, body = http_request(
-                    "PUT",
-                    f"{env['admin']}/api/v1/observations/debug",
-                    payload={"enabled": True, "confirmed": True},
-                    headers=env["auth"],
-                )
-                assert status == 200, body
-
                 trace_root = data_dir / "diagnostics" / "observation-debug"
                 displaced_root = data_dir / "observation-debug-before-failure"
                 trace_root.rename(displaced_root)
@@ -181,7 +173,9 @@ def test_trace_storage_failure_is_partial_without_changing_inference_or_continua
                             continue
                         run = detail["runs"][0]
                         assert run["debug_enabled"] is True
-                        assert run["trace"] is None
+                        assert run["trace"] is not None
+                        assert run["trace"]["status"] == "partial"
+                        assert "storage_error" in run["trace"]["reasons"]
                         assert not trace_root.is_dir()
                         return interaction, detail
                     return None
@@ -191,7 +185,7 @@ def test_trace_storage_failure_is_partial_without_changing_inference_or_continua
                     active_partial,
                 )
                 assert request_outcome == []
-                assert active_detail["runs"][0]["trace"] is None
+                assert active_detail["runs"][0]["trace"]["status"] == "partial"
                 status, debug_state = http_request(
                     "GET",
                     f"{env['admin']}/api/v1/observations/debug",
@@ -373,13 +367,6 @@ def test_startup_reconciliation_completes_trace_tombstone(stravia_binary: Path) 
             )
             trace_id = ""
             try:
-                status, body = http_request(
-                    "PUT",
-                    f"{env['admin']}/api/v1/observations/debug",
-                    payload={"enabled": True, "confirmed": True},
-                    headers=env["auth"],
-                )
-                assert status == 200, body
                 route_id, api_key = _create_route(env, "observation-tombstone")
                 status, response = _proxy(
                     env,
@@ -394,30 +381,24 @@ def test_startup_reconciliation_completes_trace_tombstone(stravia_binary: Path) 
                 def finished_trace() -> dict[str, Any] | None:
                     value = _detail(env, interaction["id"])
                     trace = value["runs"][0].get("trace")
-                    if not trace:
+                    if not trace or trace.get("status") != "complete":
                         return None
-                    path = data_dir / "diagnostics" / "observation-debug" / trace["trace_id"] / "manifest.json"
-                    try:
-                        manifest = json.loads(path.read_text(encoding="utf-8"))
-                    except (OSError, json.JSONDecodeError):
-                        return None
-                    return value if manifest["completed_at"] is not None else None
+                    return value
 
                 detail = _wait_for("finished Trace manifest", finished_trace)
                 trace_id = detail["runs"][0]["trace"]["trace_id"]
             finally:
                 stop_stravia_server(process, logs)
 
-            trace_directory = data_dir / "diagnostics" / "observation-debug" / trace_id
-            assert trace_directory.is_dir()
-            manifest_path = trace_directory / "manifest.json"
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            assert manifest["schema_version"] == 3
-            assert manifest["trace_id"] == trace_id
-            manifest["tombstoned"] = True
-            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-            deleting_directory = trace_directory.with_name(f".deleting-{trace_id}")
-            trace_directory.rename(deleting_directory)
+            debug_root = data_dir / "diagnostics" / "observation-debug"
+            trace_directory = debug_root / trace_id
+            deleting_directory = debug_root / f".deleting-{trace_id}"
+            deleting_directory.mkdir(parents=True, exist_ok=True)
+            manifest_path = deleting_directory / "manifest.json"
+            manifest_path.write_text(
+                json.dumps({"schema_version": 3, "trace_id": trace_id, "tombstoned": True}),
+                encoding="utf-8",
+            )
 
             restart_port = find_free_port()
             restarted, restarted_logs = start_stravia_server(
@@ -782,13 +763,6 @@ def test_expired_waiting_client_is_removed_with_events_and_trace(
                 stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
             )
             try:
-                status, body = http_request(
-                    "PUT",
-                    f"{env['admin']}/api/v1/observations/debug",
-                    payload={"enabled": True, "confirmed": True},
-                    headers=env["auth"],
-                )
-                assert status == 200, body
                 route_id, api_key = _create_route(env, "observation-branch-retention")
                 status, response = http_request(
                     "POST",
@@ -824,8 +798,11 @@ def test_expired_waiting_client_is_removed_with_events_and_trace(
                 run_id = detail["runs"][0]["id"]
                 trace = detail["runs"][0]["trace"]
                 assert trace is not None
-                trace_directory = data_dir / "diagnostics" / "observation-debug" / trace["trace_id"]
-                assert trace_directory.is_dir()
+                rolling_dir = data_dir / "diagnostics" / "observation-debug" / "rolling"
+                assert list(rolling_dir.glob("bucket-*.idx"))
+                pinned_manifest = (
+                    data_dir / "diagnostics" / "observation-debug" / "pinned" / "manifests" / f"{trace['trace_id']}.json"
+                )
 
                 status, cleared = http_request(
                     "DELETE",
@@ -864,7 +841,13 @@ def test_expired_waiting_client_is_removed_with_events_and_trace(
                     "expired waiting-client removal",
                     lambda: not _route_interactions(env, route_id),
                 )
-                assert not trace_directory.exists()
+                assert not pinned_manifest.exists()
+                status, missing = http_request(
+                    "GET",
+                    f"{env['admin']}/api/v1/observations/interactions/{waiting['id']}",
+                    headers=env["auth"],
+                )
+                assert status == 404, missing
                 with closing(sqlite3.connect(data_dir / "db" / "gateway.db")) as connection:
                     assert connection.execute(
                         "SELECT COUNT(*) FROM interaction_observations WHERE id = ?",
@@ -878,8 +861,6 @@ def test_expired_waiting_client_is_removed_with_events_and_trace(
                         "SELECT COUNT(*) FROM observation_events WHERE interaction_id = ?",
                         (waiting["id"],),
                     ).fetchone()[0] == 0
-                assert not (trace_directory / "manifest.json").exists()
-                assert not trace_directory.with_name(f".deleting-{trace['trace_id']}").exists()
             finally:
                 stop_stravia_server(process, logs)
     finally:
@@ -1621,7 +1602,7 @@ def test_upstream_errors_list_detail_filters_and_retention(
         assert item["interaction_id"] and item["root_id"]
         assert item["started_at"] >= started_at
         assert item["duration_ms"] is not None
-        assert item["debug_status"] == "none"
+        assert item["debug_status"] == "complete"
         assert item["observation_gap"] is False
     assert recovered["error"]["status_code"] == 503
     assert recovered["error"]["message"] == "retry"
@@ -1646,7 +1627,8 @@ def test_upstream_errors_list_detail_filters_and_retention(
         event["run_id"] == recovered_run for event in detail["events"]
     )
     assert detail["snapshot_sequence"] > 0
-    assert detail["trace"] is None
+    assert detail["trace"] is not None
+    assert detail["trace"]["status"] == "complete"
 
     # 供应商、模型、API Key 与结果筛选。
     for key, value in (

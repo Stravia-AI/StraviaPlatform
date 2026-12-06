@@ -3,7 +3,15 @@ export type AllowanceKind = 'quota_window' | 'request_allowance' | 'balance'
 export type AllowanceCondition = 'normal' | 'tight' | 'exhausted'
 export type ExhaustionForecastStatus = 'no_risk' | 'will_exhaust' | 'unknown'
 export type ProviderAllowanceErrorCategory =
-  'authentication' | 'rate_limited' | 'timeout' | 'upstream_unavailable' | 'invalid_response'
+  'authentication' | 'verification_required' | 'rate_limited' | 'timeout' | 'upstream_unavailable' | 'invalid_response'
+
+export type ProviderAllowanceVerificationKind = 'verify' | 'appeal'
+
+export interface ProviderAllowanceVerification {
+  kind: ProviderAllowanceVerificationKind
+  url?: string
+  learn_more_url?: string
+}
 
 export type ProviderAllowanceBillingKind = 'usage' | 'subscription'
 
@@ -43,12 +51,37 @@ export interface ModelAllowance {
 export interface ProviderAllowanceError {
   category: ProviderAllowanceErrorCategory
   message: string
+  verification?: ProviderAllowanceVerification
+}
+
+export type AccountHoldReason = 'verification_required' | 'appeal_required' | 'account_suspended'
+
+export interface ProviderAccountHold {
+  reason: AccountHoldReason
+  source_operation?: string
+  account_label?: string
+  action_url?: string
+  learn_more_url?: string
+  held_at: string
+  updated_at: string
+}
+
+export type ProviderAccountHoldResumeStatus = 'resumed' | 'still_held' | 'not_held'
+
+export interface ProviderAccountHoldResumeResult {
+  provider_id: string
+  status: ProviderAccountHoldResumeStatus
+  forced: boolean
+  probe?: string
+  account_hold?: ProviderAccountHold | null
+  message?: string
 }
 
 export interface ProviderAllowanceTarget {
   provider_id: string
   guard_supported: boolean
   suspension: AllowanceSuspension | null
+  account_hold?: ProviderAccountHold | null
   provider_name: string
   catalog_provider_id: string
   channel: string
@@ -96,6 +129,7 @@ export interface ProviderAllowanceSnapshot {
   guard_supported: boolean
   missing_guarded_keys: string[]
   suspension: AllowanceSuspension | null
+  account_hold?: ProviderAccountHold | null
   provider_name: string
   catalog_provider_id: string
   channel: string

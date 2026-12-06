@@ -3,7 +3,7 @@ import * as m from '#lib/paraglide/messages.js'
 import { snapshot } from '$app/navigation'
 import { page } from '$app/state'
 import type { ComponentProps } from 'svelte'
-import { onDestroy, onMount } from 'svelte'
+import { onDestroy } from 'svelte'
 import PluginProgressNotification from './PluginProgressNotification.svelte'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { renderSnippet } from '@tanstack/svelte-table'
@@ -15,6 +15,8 @@ import UploadIcon from '@lucide/svelte/icons/upload'
 import { toast } from 'svelte-sonner'
 
 import { admin } from '#lib/admin-client.js'
+import { formatLogTime } from '#lib/format.js'
+import { localeState } from '#lib/localization.svelte.js'
 import { marketplaceStatus } from '#lib/marketplace-status.js'
 import { openExternalUrl } from '#lib/open-external.js'
 import type { MarketplaceEntry, MarketplaceRelease, MarketplaceProgress, PluginSourceSummary } from '#lib/types.js'
@@ -121,7 +123,11 @@ function parseVendorPluginsView(value: unknown): Partial<VendorPluginsSnapshot> 
 }
 
 const storedView = readViewState(VIEW_STORAGE_KEY, parseVendorPluginsView)
-const marketQuery = createQuery(() => ({ queryKey: ['plugin-marketplace'], queryFn: admin.pluginMarketplace.get }))
+const marketQuery = createQuery(() => ({
+  queryKey: ['plugin-marketplace'],
+  queryFn: admin.pluginMarketplace.get,
+  refetchInterval: (query) => (query.state.data?.refreshing ? 2_000 : false),
+}))
 let sourceOpen = $state(false)
 let search = $state(storedView?.search ?? '')
 let sourceFilter = $state(storedView?.sourceFilter ?? '')
@@ -156,9 +162,6 @@ let abort: AbortController | undefined
 let destroyed = false
 const progressToastId = 'plugin-install-progress'
 
-onMount(() => {
-  void refreshMarket()
-})
 onDestroy(() => {
   destroyed = true
   abort?.abort()
@@ -175,8 +178,22 @@ function showProgress(name: string, stage: string, bytes?: string, onCancel?: ()
     componentProps: { name, stage, bytes, onCancel },
   })
 }
+function sourceTimestampMs(timestamp: number): number {
+  return timestamp < 100_000_000_000 ? timestamp * 1000 : timestamp
+}
 const plugins = $derived(pluginsQuery.data ?? [])
 const sources = $derived(marketQuery.data?.sources ?? [])
+const enabledSources = $derived(sources.filter((source) => source.enabled))
+const latestCheckedAt = $derived.by(() => {
+  let latest: number | undefined
+  for (const source of enabledSources) {
+    if (source.succeeded_at == null || source.succeeded_at <= 0) continue
+    const timestamp = sourceTimestampMs(source.succeeded_at)
+    if (latest === undefined || timestamp > latest) latest = timestamp
+  }
+  return latest
+})
+const checkingUpdates = $derived(refreshing || Boolean(marketQuery.data?.refreshing))
 const rows = $derived.by(() => {
   const entries = marketQuery.data?.entries ?? []
   const result: MarketRow[] = entries.map((entry) => {
@@ -279,7 +296,7 @@ function actionLabel(row: MarketRow): string {
   return m.market_replace_source()
 }
 async function refreshMarket(): Promise<void> {
-  if (refreshing) return
+  if (checkingUpdates) return
   refreshing = true
   refreshError = undefined
   try {
@@ -804,8 +821,15 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
   </div>
 {/snippet}
 {#snippet pageActions()}
-  <Button variant="outline" disabled={refreshing} onclick={refreshMarket}>
-    {#if refreshing}<Spinner data-icon="inline-start" />{:else}<RefreshCwIcon
+  {#if marketQuery.data && enabledSources.length > 0}
+    <span class="font-technical text-xs text-muted-foreground tabular-nums">
+      {latestCheckedAt != null
+        ? m.market_last_checked({ time: formatLogTime(latestCheckedAt, localeState.current) })
+        : m.market_never_checked()}
+    </span>
+  {/if}
+  <Button variant="outline" disabled={checkingUpdates} aria-busy={checkingUpdates} onclick={refreshMarket}>
+    {#if checkingUpdates}<Spinner data-icon="inline-start" />{:else}<RefreshCwIcon
         data-icon="inline-start" />{/if}{m.market_check_updates()}
   </Button>
   <Button variant="outline" onclick={() => (sourceOpen = true)}>{m.plugin_sources_title()}</Button>
@@ -880,12 +904,14 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
         clearLabel={m.common_table_clear_filter()}
         onValueChange={(value: string) => (sourceFilter = value)} />
     </div>
-    {#each sources.filter((source) => source.error || !source.succeeded_at) as source (source.id)}
-      <p class="flex items-center gap-1.5 text-sm text-warning">
-        <CircleAlertIcon class="size-4 shrink-0" aria-hidden="true" />{source.repository}: {source.error
+    {#each sources.filter((source) => source.error || (source.enabled && !source.succeeded_at && !source.refreshing && !refreshing)) as source (source.id)}
+      <p class={cn('flex items-center gap-1.5 text-sm', source.error ? 'text-warning' : 'text-muted-foreground')}>
+        {#if source.error}<CircleAlertIcon class="size-4 shrink-0" aria-hidden="true" />{/if}{source.repository}: {source.error
           ? m.market_cached_error()
           : m.market_not_checked()}{#if source.succeeded_at}
-          — {m.plugin_sources_last_success({ date: new Date(source.succeeded_at * 1000).toLocaleString() })}{/if}
+          — {m.plugin_sources_last_success({
+            date: formatLogTime(sourceTimestampMs(source.succeeded_at), localeState.current),
+          })}{/if}
       </p>
     {/each}
     {#if !marketQuery.isPending && !pluginsQuery.isPending && filteredRows.length === 0}
@@ -895,7 +921,7 @@ function networkPermissionContext(permission: PluginNetworkPermission): string[]
           : sources.length > 0 && sources.every((source) => source.error)
             ? m.market_all_failed()
             : m.market_empty()}
-        <Button variant="link" onclick={refreshMarket}>{m.market_check_updates()}</Button>
+        <Button variant="link" disabled={checkingUpdates} onclick={refreshMarket}>{m.market_check_updates()}</Button>
       </div>
     {:else}
       <div class="route-desktop-table min-h-0 flex-1">

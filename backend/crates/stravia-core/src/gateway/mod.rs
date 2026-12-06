@@ -473,6 +473,25 @@ impl Gateway {
         &self.mcp_registry
     }
 
+    pub(crate) fn start_platform_op(
+        &self,
+        domain: impl Into<String>,
+        subject_id: Option<String>,
+        subject_name: Option<String>,
+    ) -> crate::flight_recorder::PlatformOpHandle {
+        let op = crate::flight_recorder::PlatformOpHandle::start(
+            self.observation.flight_recorder().clone(),
+            domain,
+            subject_id,
+            subject_name,
+            self.retention.days(),
+        );
+        crate::interaction_observation::scope::attach_linked_op_if_active(
+            op.to_linked_ref(op.domain().to_owned()),
+        );
+        op
+    }
+
     /// 统一读取并解析 `log_retention_days`，同步内存保留期并返回时间窗口。
     pub async fn load_retention_window(&self) -> anyhow::Result<std::time::Duration> {
         let raw = self.storage.settings().get("log_retention_days").await?;

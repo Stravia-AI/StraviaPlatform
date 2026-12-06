@@ -488,7 +488,6 @@ async fn wire_observation_records_metadata_and_zero_raw_audio_bytes() -> anyhow:
         ..Default::default()
     };
     let mut env = setup_stt_env("whisper-v3", "stt-wire", caps, None, None).await?;
-    env.gateway.admin().set_observation_debug(true);
 
     let addr = env.server.local_addr();
     let client = reqwest::Client::new();
@@ -543,32 +542,50 @@ async fn wire_observation_records_metadata_and_zero_raw_audio_bytes() -> anyhow:
     let resp = http_task.await??;
     assert_eq!(resp.status(), 200);
 
-    // Allow observation writer to flush trace files
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    // Scan all trace files under data_dir and verify metadata is present & raw audio bytes are absent
+    // Flush observation writer and read wire trace from the diagnostic bundle
+    env.gateway.admin().observation_flush().await?;
+    let forest = env
+        .gateway
+        .admin()
+        .observation_forest(stravia_core::admin::ForestQuery::default())
+        .await?;
+    let interaction_id = forest
+        .roots
+        .first()
+        .and_then(|root| root.interactions.first())
+        .map(|item| item.id.clone())
+        .expect("expected recorded audio transcription interaction");
+    let ticket = env
+        .gateway
+        .admin()
+        .issue_observation_bundle_ticket(stravia_core::admin::BundleRequest {
+            kind: stravia_core::admin::BundleResourceKind::Interaction,
+            resource_id: interaction_id,
+            through_sequence: None,
+        })
+        .await?;
+    let token = ticket
+        .download_url
+        .rsplit('/')
+        .next()
+        .expect("bundle ticket URL contains its token");
+    let mut stream = env
+        .gateway
+        .admin()
+        .consume_observation_bundle_ticket(token)
+        .await?;
+    let mut bundle_bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        bundle_bytes.extend_from_slice(&chunk?);
+    }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bundle_bytes))?;
     let mut all_trace_text = String::new();
-    let mut stack = vec![env.data_dir.clone()];
-    while let Some(dir) = stack.pop() {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.ends_with(".zst") {
-                        if let Ok(raw) = std::fs::read(&path)
-                            && let Ok(decoded) = stravia_core::test_support::decode_zstd_bytes(&raw)
-                        {
-                            all_trace_text.push_str(&String::from_utf8_lossy(&decoded));
-                        }
-                    } else if (name.ends_with(".jsonl") || name.ends_with(".ndjson"))
-                        && let Ok(text) = std::fs::read_to_string(&path)
-                    {
-                        all_trace_text.push_str(&text);
-                    }
-                }
-            }
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        if entry.name()?.ends_with("/events.jsonl") {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut text)?;
+            all_trace_text.push_str(&text);
         }
     }
 
@@ -583,6 +600,25 @@ async fn wire_observation_records_metadata_and_zero_raw_audio_bytes() -> anyhow:
         !all_trace_text.contains("STRAVIA_RAW_AUDIO_SENTINEL_NEVER_LOG_ME_987654321"),
         "wire trace MUST NEVER contain raw audio binary bytes"
     );
+
+    // Also verify no persisted file under data_dir contains the raw audio bytes
+    let mut stack = vec![env.data_dir.clone()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(raw) = std::fs::read(&path) {
+                    assert!(
+                        !raw.windows(sentinel.len()).any(|w| w == sentinel),
+                        "file {:?} MUST NEVER contain raw audio binary bytes",
+                        path
+                    );
+                }
+            }
+        }
+    }
 
     env.server.shutdown().await?;
     Ok(())

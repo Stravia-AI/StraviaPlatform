@@ -57,6 +57,7 @@ import InteractionCanvas from '#lib/components/interaction-canvas.svelte'
 import ObservationInspector from '#lib/components/observation-inspector.svelte'
 import ClientErrorTable from '#lib/components/client-error-table.svelte'
 import UpstreamErrorTable from '#lib/components/upstream-error-table.svelte'
+import PlatformErrorsPanel from '#lib/components/platform-errors-panel.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -560,13 +561,26 @@ async function toggleFullscreen(): Promise<void> {
   }
 }
 
+async function refreshWindowAnchor(): Promise<void> {
+  const refresh = ws.refreshAnchor()
+  if (ws.activeTab === 'platform-errors') {
+    await tick()
+    void queryClient.invalidateQueries({ queryKey: ['platform-errors'] })
+  }
+  await refresh
+}
+
 async function clearHistory(): Promise<void> {
   clearing = true
   try {
     const result = await admin.observations.clearHistory()
     clearResult = result
     clearOpen = false
-    await Promise.all([ws.refreshData(), queryClient.invalidateQueries({ queryKey: ['observation-debug'] })])
+    await Promise.all([
+      ws.refreshData(),
+      queryClient.invalidateQueries({ queryKey: ['observation-debug'] }),
+      queryClient.invalidateQueries({ queryKey: ['platform-errors'] }),
+    ])
     toast.success(
       m.observation_history_cleared({
         interactions: result.deleted_interactions,
@@ -618,7 +632,7 @@ async function downloadBundle(): Promise<void> {
     variant="ghost"
     size="icon-sm"
     aria-label={m.observation_refresh_anchor()}
-    onclick={() => void ws.refreshAnchor()}>
+    onclick={() => void refreshWindowAnchor()}>
     <RefreshCwIcon />
   </Button>
   <Button
@@ -678,7 +692,11 @@ async function downloadBundle(): Promise<void> {
             <Tabs.Trigger value="interactions">{m.observation_interaction_chains()}</Tabs.Trigger><Tabs.Trigger
               value="client-errors">
               {m.observation_client_errors()}
-            </Tabs.Trigger><Tabs.Trigger value="upstream-errors">{m.observation_upstream_errors()}</Tabs.Trigger>
+            </Tabs.Trigger><Tabs.Trigger value="upstream-errors">
+              {m.observation_upstream_errors()}
+            </Tabs.Trigger><Tabs.Trigger value="platform-errors">
+              {m.observation_platform_errors()}
+            </Tabs.Trigger>
           </Tabs.List>
         </Tabs.Root>
         {#if ws.activeTab === 'client-errors'}
@@ -900,6 +918,22 @@ async function downloadBundle(): Promise<void> {
             onclose={ws.closeInspector}
             onbundle={() => void downloadBundle()}
             {workerNames} />{/if}
+      </div>
+    {/if}
+
+    {#if mountedTabs.has('platform-errors') || ws.activeTab === 'platform-errors'}
+      {@const hidden = ws.activeTab !== 'platform-errors'}
+      <div class="error-list-view" {hidden} aria-hidden={hidden || undefined} inert={hidden || undefined}>
+        <h2 class="sr-only">{m.observation_platform_errors()}</h2>
+        <PlatformErrorsPanel
+          initialOpId={page.url.searchParams.get('op')}
+          initialDomain={page.url.searchParams.get('domain')}
+          initialSubjectId={page.url.searchParams.get('subject_id')}
+          startAt={ws.windowStart}
+          endAt={ws.windowEnd}
+          live={ws.liveWindow}
+          durationMs={ws.durationMs}
+          active={storageReady && !hidden} />
       </div>
     {/if}
   </section>

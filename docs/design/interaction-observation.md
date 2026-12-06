@@ -197,9 +197,16 @@ Debug 目录先重命名再删除，启动会完成中断删除并清理孤儿�
 列表每行代表一个新映射，后续复用为同映射内位置记录，不冒充新发现；缺失或已清理的记录不证明没有发现。
 映射到期按 **`last_detected_at`（最后一次规则检出）**，不是最后使用；简单替换、还原、查看和遮罩不续期。完整定义、位置回看与管理端遮罩见[凭据保护](credential-protection.md)。
 
-## Wire Debug 与脱敏边界
+## 常开飞行记录器（Flight Recorder）与脱敏边界
 
-设置页「诊断」唯一 Debug 开关是进程态，默认关闭、重启不恢复。每个 Run 在准入时、Rejected Request 在 ingress 时独立快照；关闭只影响之后的新 Wire 捕获，不删除既有 Trace，同一 Interaction 可为混合状态。
+诊断采集默认常开（移除手动 Debug 开关，保留 `DELETE /api/v1/observations/debug` 与「清除 Debug 数据」操作），所有推理运行、被拒请求与平台级操作（OAuth 刷新/会话、模型同步、连接测试、额度采样、插件生命周期、内置 MCP、进程崩溃）统一经零序列化热路径写入 `diagnostics/observation-debug/`（见 [ADR-0112](../adr/0112-always-on-flight-recorder-and-platform-diagnostics.md)）：
+
+- **双区生命周期**：
+  1. **1 小时滚动池（`rolling/<bucket>/`）**：按 10 分钟分桶落盘，正常完成的请求与平台操作自然随桶淘汰（`rm -rf` 整桶），支持 1 小时内无损回溯与导出。
+  2. **自动固化区（`pinned/`）**：请求失败（`FailedRequest`）、被拒（`RejectedRequest`）、存在失败尝试后恢复（`RecoveredRequest`）、出现观测缺口（`ObservationGap`）或平台操作错误（`PlatformOp`，单主体保留上限 20 条）时，将 Trace、错误因果链、白盒管线决策检查点、运行环境快照与 `[-2s, +0.5s]` 进程内存环形日志自动固化至 Pinned 区，随所属数据库记录及 `log_retention_days` 保留；触发了关联平台操作（如 OAuth 预刷新/401 刷新）的推理运行失败时会级联固化关联 `linked_op_id`。
+- **共享内容存储零拷贝与分块去重**：命中共享 `content_store` 的 ≥512B 正文直接写入摘要引用（固化时检查引用保护并仅回填未受保护正文），其余大载荷按 FastCDC + Zstd 落入桶内/Pinned CAS，Base64 媒体走快速路径直压，流式 SSE 增量按帧合并，导出 ZIP 时无损还原。
+- **白盒管线决策检查点**：记录入站解析、归属判定、Hook/脱敏改动摘要、路由选路与淘汰原因、协议转换/投影阶段及耗时瀑布/关键排障响应头（如 `x-request-id`、`cf-ray`、`retry-after`），绝不复制完整 canonical 正文或明文凭据。
+- **进程崩溃兜底**：安装链式 panic hook 将脱敏崩溃遗言原子落盘至 `observation-debug/crashes/`，下次启动自动扫描并固化为 `process_crash` 平台错误。
 
 四方向捕获只记录实际应用协议收发：
 
@@ -209,28 +216,11 @@ Debug 目录先重命名再删除，启动会完成中断删除并清理孤儿�
 4. Stravia → Connect Client。
 
 HTTP/SSE、WebSocket 和远程工具按各自实际传输边界取头、正文、应用消息、顺序与时间，不等待语义解析或 Canonical Item 收口。工具及其后台执行继承原 Run/Trace；绑定实际执行上下文，不串到其他请求。
-不录 TLS/TCP packet、HTTP/2 frame、canonical 阶段、Hook、Client Projection 内部态或工具中间态。WebSocket Ping/Pong 只留类型、方向和时间；只记录实际收到或发出的 Close，不为 EOF 或取消合成帧。见 [ADR-0063](../adr/0063-record-four-direction-wire-debug-at-transport-boundaries.md)。
+读取边界拿不到的字节、自动跳转隐藏的中间跳、能力模块无法完整提供的原始内容、队列溢出与文件失败标 `partial`，不为采集额外消耗响应或改变执行。
 
-- 读取边界拿不到的字节、自动跳转隐藏的中间跳、能力模块无法完整提供的原始内容、队列溢出与文件失败标 `partial`，不为 Debug 额外消耗响应或改变执行。非法协议内容完整捕获后仍是完整字节；拒绝请求无实际出站不算缺失。
-- Trace 不逐条写普通事件；分段文件和 `diagnostics/observation-debug/<trace-id>/manifest.json` 保存可读物理水位与状态。manifest 原子发布，本实例索引支持查询，损坏单文件不阻断其他 Trace。终态发布前 flush 已排队数据；持有观察句柄的后台执行可继续至最后收口。见 [ADR-0077](../adr/0077-slim-interaction-observation-and-file-debug-manifests.md)。
+**凭据头捕获过滤与 OAuth 脱敏**：进入队列或落盘前替换实际 HTTP `Authorization`、`X-API-Key` 与 `X-Goog-API-Key` header 的值（大小写不敏感）；`oauth_refresh` / `oauth_session` 操作域在入队前额外对 JSON/form-urlencoded 正文及 URL query 凭据字段执行确定性脱敏。
 
-Trace 按方向和实际关联保留上下游、Run、Model Turn、attempt、顺序、时间和传输类型。HTTP 头可保留有序原始字节、重复字段；不以重排后的 JSON 猜测原始内容。
-捕获队列和缓冲有界，落盘量仅统计真实文件字节，不承诺每次 Trace 或整个实例固定磁盘上限。
-
-捕获可包括已实际读取的非成功响应、二进制正文、原始 SSE 分隔符及 WebSocket 握手与应用消息。不能读取的正文不回填推测内容。
-可提供浏览器网络证据的扩展只记录可归属的实际观测，不以 DOM、错误字符串或重新编码内容充当原始字节；浏览器协议限制如实标 `partial`。
-
-**凭据头捕获过滤**在进入队列、易失通道或落盘前，只替换实际 HTTP `Authorization`、`X-API-Key` 与 `X-Goog-API-Key` header 的值，头名不分大小写。普通 Observation 和 Wire Debug 对同一字段执行同一规则，**开关开或关都不改变普通 Observation 的过滤**。
-普通 JSON、工具参数中同名字段并不是 HTTP header，不遮；Cookie、URL 与 query、body、媒体、思考、工具输出、上传／下载授权或其他原始凭据可能留在各自捕获范围内。
-
-这不是[凭据保护的管理响应遮罩](credential-protection.md)：普通详情、正文、错误列表和实时流在响应边界按有效映射遮罩，但不会改写已捕获或已存储事实。诊断包是原始取证路径，不应用管理响应遮罩；进程日志和普通面向客户端错误继续独立强脱敏。导出及共享前按敏感数据处理，记录下载授权不表示可续签。
-
-Debug 同时启停独立性能采集：设置页 `GET /api/v1/performance/export` 下载 Prometheus 快照和 Chrome Trace ZIP，不含 SQL 正文、绑定值或请求正文。
-关开关停止新采样、释放会话临时时间线；不清已累计指标。清 Wire Trace 不是重置性能会话。性能时间线的墙钟与逻辑字节不能当 CPU 栈或 RSS 分解。
-
-性能导出把 Prometheus 快照与同一会话时间线封成一个附件。记录器不可用或压缩失败返回明确错误，不生成残缺的成功归档。
-关闭 Debug 后可查本进程累计指标，关闭会话的时间线不保留；重新开启不纳入上一轮迟到 span。
-指标只归因到可观察的宿主边界，例如 SQL driver 操作或池获取，不能当成服务端数据库执行时间、引擎语句数或真正 CPU 耗时。
+**按需性能录制（与诊断常开解耦）**：性能 span 录制通过 `GET/PUT /api/v1/performance/recording` 独立按需启停，开启后默认 15 分钟自动停止；`GET /api/v1/performance/export` 导出 Prometheus 快照与 Chrome Trace ZIP，不含 SQL 正文、绑定值或请求正文。
 
 ## 诊断包导出
 

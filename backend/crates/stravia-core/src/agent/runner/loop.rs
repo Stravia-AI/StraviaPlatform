@@ -288,6 +288,12 @@ impl AgentRunner {
             .tools
             .model_specs(&record.spec.tools)
             .map_err(|error| AgentRunError::new(error.code, error.message))?;
+        let tool_feedback_alias = loop {
+            let alias = crate::model_turn::new_tool_feedback_alias();
+            if !allowed_tools.iter().any(|tool| tool.name == alias) {
+                break alias;
+            }
+        };
         let turn_id = AgentTurnId::agent();
         let admission_id = uuid::Uuid::new_v4();
         let user_prompt_id = admission_id.to_string();
@@ -448,6 +454,9 @@ impl AgentRunner {
                     "Agent Run consumer disconnected",
                 ));
             }
+            if cancellation.is_cancelled() {
+                return Err(AgentRunError::new("cancelled", "Agent Run cancelled"));
+            }
             if Instant::now() >= deadline {
                 cancellation.cancel();
                 return Err(AgentRunError::new(
@@ -551,6 +560,7 @@ impl AgentRunner {
                 Ok(AgentModelTurnResult {
                     response,
                     publication: None,
+                    tool_feedback_enabled: false,
                 })
             } else {
                 let mut source_request = Arc::new(request.clone());
@@ -571,6 +581,17 @@ impl AgentRunner {
                                         stravia_runtime_contract::Deadline::fixed(turn_deadline),
                                     )
                                     .with_lineage(turn_lineage);
+                            let can_handle_tool_feedback = !finalizing
+                                && record
+                                    .spec
+                                    .budgets
+                                    .tool_calls
+                                    .is_none_or(|limit| tool_calls < limit)
+                                && model_turns.saturating_add(1) < record.spec.budgets.model_turns;
+                            if can_handle_tool_feedback {
+                                turn_input = turn_input
+                                    .with_tool_feedback_alias(tool_feedback_alias.clone());
+                            }
                             if let Some(observer) = observation.as_ref() {
                                 turn_input = turn_input.with_observer(observer.for_agent_turn());
                             }
@@ -706,6 +727,9 @@ impl AgentRunner {
                         cancellation: &cancellation,
                         deadline: working_deadline,
                         calls: response_tool_calls,
+                        feedback_alias: turn_result
+                            .tool_feedback_enabled
+                            .then_some(tool_feedback_alias.as_str()),
                         parallelism: record.spec.budgets.tool_parallelism,
                         ordinal_offset: tool_calls,
                         events,
@@ -881,6 +905,7 @@ impl AgentRunner {
             hooks.lock().await.set_route(turn.route.clone());
         }
         let publication = turn.target.publication.clone();
+        let tool_feedback_enabled = turn.tool_feedback_enabled;
         let mut stream = turn.output;
         loop {
             let event = tokio::select! {
@@ -934,6 +959,7 @@ impl AgentRunner {
                     return Ok(AgentModelTurnResult {
                         response: *response,
                         publication,
+                        tool_feedback_enabled,
                     });
                 }
             }
@@ -996,6 +1022,7 @@ impl AgentRunner {
 struct AgentModelTurnResult {
     response: AiResponse,
     publication: Option<crate::plugin::VendorPublicationFence>,
+    tool_feedback_enabled: bool,
 }
 
 struct TurnCommitContext<'a> {

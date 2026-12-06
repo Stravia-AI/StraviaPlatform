@@ -228,8 +228,34 @@ impl AdminService {
         self.gw.observation.debug_state()
     }
 
+    pub fn observation_platform_errors(
+        &self,
+        query: crate::flight_recorder::PlatformErrorQuery,
+    ) -> crate::flight_recorder::PlatformErrorPage {
+        self.gw.observation.query_platform_errors(query)
+    }
+
+    pub fn observation_platform_error(
+        &self,
+        op_id: &str,
+    ) -> Option<crate::flight_recorder::PlatformErrorDetail> {
+        self.gw.observation.get_platform_error(op_id)
+    }
+
+    pub fn performance_recording_state(&self) -> crate::performance::PerformanceRecordingState {
+        crate::performance::recording_state()
+    }
+
+    pub fn set_performance_recording(
+        &self,
+        enabled: bool,
+        duration_secs: Option<u64>,
+    ) -> crate::performance::PerformanceRecordingState {
+        crate::performance::set_recording(enabled, duration_secs)
+    }
+
     pub fn performance_metrics(&self) -> Option<String> {
-        if self.gw.observation.debug_enabled() {
+        if crate::performance::is_recording() {
             crate::performance::record_observation_queue_depth(
                 self.gw.observation.writer_queue_depth(),
             );
@@ -263,10 +289,6 @@ impl AdminService {
         archive.start_file(PERFORMANCE_ARCHIVE_TIMELINE_ENTRY, options)?;
         serde_json::to_writer(&mut archive, &timeline)?;
         Ok(Some(archive.finish()?.into_inner()))
-    }
-
-    pub fn set_observation_debug(&self, enabled: bool) -> DebugState {
-        self.gw.observation.set_debug_enabled(enabled)
     }
 
     pub async fn clear_observation_debug(&self) -> anyhow::Result<DebugState> {
@@ -490,7 +512,17 @@ impl AdminService {
             label: String,
             label_priority_count: i64,
             request_count: i64,
+            total_input_tokens: Option<i64>,
+            total_output_tokens: Option<i64>,
+            total_cache_read_tokens: Option<i64>,
+            total_cache_write_tokens: Option<i64>,
             variants: Vec<ModelStatsVariant>,
+        }
+
+        fn add_optional_tokens(acc: &mut Option<i64>, value: Option<i64>) {
+            if let Some(tokens) = value {
+                *acc = Some(acc.unwrap_or(0) + tokens);
+            }
         }
 
         let rows = self
@@ -620,6 +652,10 @@ impl AdminService {
                 }
             };
 
+            let row_input_tokens = row.total_input_tokens;
+            let row_output_tokens = row.total_output_tokens;
+            let row_cache_read_tokens = row.total_cache_read_tokens;
+            let row_cache_write_tokens = row.total_cache_write_tokens;
             let provider_name = provider_names
                 .get(&row.provider_id)
                 .or_else(|| worker_names.get(&row.provider_id))
@@ -636,6 +672,10 @@ impl AdminService {
                 .entry(key)
                 .and_modify(|acc| {
                     acc.request_count += variant.request_count;
+                    add_optional_tokens(&mut acc.total_input_tokens, row_input_tokens);
+                    add_optional_tokens(&mut acc.total_output_tokens, row_output_tokens);
+                    add_optional_tokens(&mut acc.total_cache_read_tokens, row_cache_read_tokens);
+                    add_optional_tokens(&mut acc.total_cache_write_tokens, row_cache_write_tokens);
                     if acc.canonical_id.is_none()
                         && variant.request_count > acc.label_priority_count
                     {
@@ -650,6 +690,10 @@ impl AdminService {
                     label,
                     label_priority_count: variant.request_count,
                     request_count: variant.request_count,
+                    total_input_tokens: row_input_tokens,
+                    total_output_tokens: row_output_tokens,
+                    total_cache_read_tokens: row_cache_read_tokens,
+                    total_cache_write_tokens: row_cache_write_tokens,
                     variants: vec![variant],
                 });
         }
@@ -670,8 +714,10 @@ impl AdminService {
                     deleted: false,
                     model: acc.label,
                     request_count: acc.request_count,
-                    total_input_tokens: None,
-                    total_output_tokens: None,
+                    total_input_tokens: acc.total_input_tokens,
+                    total_output_tokens: acc.total_output_tokens,
+                    total_cache_read_tokens: acc.total_cache_read_tokens,
+                    total_cache_write_tokens: acc.total_cache_write_tokens,
                     total_reasoning_tokens: None,
                     avg_duration_ms: None,
                     image_count: 0,
@@ -1515,18 +1561,68 @@ mod tests {
         .await?;
 
         // 直接写入窄桶：跨供应商 gpt-4o、Claude thinking 变体、以及无目录记录的自定义模型
-        for (provider_id, model_key, count) in [
-            ("prov-openai", "gpt-4o", 5_i64),
-            ("prov-or", "openai/gpt-4o", 3_i64),
-            ("prov-openai", "claude-sonnet-4-5", 4_i64),
-            ("prov-or", "anthropic/claude-sonnet-4-5-thinking", 2_i64),
-            ("prov-openai", "lab-a/Custom-Model-X", 1_i64),
-            ("prov-or", "lab-b/custom-model-x", 2_i64),
+        for (provider_id, model_key, count, input, output, cache_read, cache_write) in [
+            (
+                "prov-openai",
+                "gpt-4o",
+                5_i64,
+                Some(100_i64),
+                Some(40_i64),
+                Some(200_i64),
+                Some(10_i64),
+            ),
+            (
+                "prov-or",
+                "openai/gpt-4o",
+                3_i64,
+                Some(50_i64),
+                Some(20_i64),
+                Some(100_i64),
+                None,
+            ),
+            (
+                "prov-openai",
+                "claude-sonnet-4-5",
+                4_i64,
+                Some(300_i64),
+                Some(80_i64),
+                None,
+                Some(25_i64),
+            ),
+            (
+                "prov-or",
+                "anthropic/claude-sonnet-4-5-thinking",
+                2_i64,
+                None,
+                Some(20_i64),
+                None,
+                None,
+            ),
+            (
+                "prov-openai",
+                "lab-a/Custom-Model-X",
+                1_i64,
+                None,
+                None,
+                None,
+                None,
+            ),
+            (
+                "prov-or",
+                "lab-b/custom-model-x",
+                2_i64,
+                None,
+                None,
+                None,
+                None,
+            ),
         ] {
             sqlx::query(
                 "INSERT INTO stats_model_breakdown_buckets
-                 (filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key, label, request_count)
-                 VALUES ('provider', ?, 'upstream', ?, ?, ?, ?, ?)",
+                 (filter_scope, filter_id, model_kind, bucket_start, provider_id, model_key, label, request_count,
+                  input_tokens_sum, input_tokens_known, output_tokens_sum, output_tokens_known,
+                  cache_read_tokens_sum, cache_read_tokens_known, cache_write_tokens_sum, cache_write_tokens_known)
+                 VALUES ('provider', ?, 'upstream', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(provider_id)
             .bind(bucket)
@@ -1534,6 +1630,14 @@ mod tests {
             .bind(model_key)
             .bind(model_key)
             .bind(count)
+            .bind(input.unwrap_or(0))
+            .bind(i64::from(input.is_some()))
+            .bind(output.unwrap_or(0))
+            .bind(i64::from(output.is_some()))
+            .bind(cache_read.unwrap_or(0))
+            .bind(i64::from(cache_read.is_some()))
+            .bind(cache_write.unwrap_or(0))
+            .bind(i64::from(cache_write.is_some()))
             .execute(&pool)
             .await?;
         }
@@ -1558,26 +1662,38 @@ mod tests {
             .await?;
         assert_eq!(upstream.len(), 3);
 
-        // 1. GPT-4o 跨供应商归并（5 + 3 = 8）
+        // 1. GPT-4o 跨供应商归并（5 + 3 = 8）且同步汇总四类 Token
         assert_eq!(upstream[0].canonical_id.as_deref(), Some("openai/gpt-4o"));
         assert_eq!(upstream[0].request_count, 8);
+        assert_eq!(upstream[0].total_input_tokens, Some(150));
+        assert_eq!(upstream[0].total_output_tokens, Some(60));
+        assert_eq!(upstream[0].total_cache_read_tokens, Some(300));
+        assert_eq!(upstream[0].total_cache_write_tokens, Some(10));
         assert_eq!(upstream[0].variants.len(), 2);
         assert_eq!(upstream[0].variants[0].provider, "OpenAI Direct");
         assert_eq!(upstream[0].variants[0].request_count, 5);
         assert_eq!(upstream[0].variants[1].provider, "OpenRouter");
         assert_eq!(upstream[0].variants[1].upstream_model, "openai/gpt-4o");
 
-        // 2. Claude Sonnet 4.5 与 -thinking 变体归并（4 + 2 = 6）
+        // 2. Claude Sonnet 4.5 与 -thinking 变体归并（4 + 2 = 6），未知项保持 None
         assert_eq!(
             upstream[1].canonical_id.as_deref(),
             Some("anthropic/claude-sonnet-4-5")
         );
         assert_eq!(upstream[1].request_count, 6);
+        assert_eq!(upstream[1].total_input_tokens, Some(300));
+        assert_eq!(upstream[1].total_output_tokens, Some(100));
+        assert_eq!(upstream[1].total_cache_read_tokens, None);
+        assert_eq!(upstream[1].total_cache_write_tokens, Some(25));
         assert_eq!(upstream[1].variants.len(), 2);
 
-        // 3. 未收录目录的自定义模型按 model_id_match_key 兜底归并（1 + 2 = 3）
+        // 3. 未收录目录的自定义模型按 model_id_match_key 兜底归并（1 + 2 = 3），全未知保持 None
         assert_eq!(upstream[2].canonical_id, None);
         assert_eq!(upstream[2].model_id.as_deref(), Some("custom-model-x"));
+        assert_eq!(upstream[2].total_input_tokens, None);
+        assert_eq!(upstream[2].total_output_tokens, None);
+        assert_eq!(upstream[2].total_cache_read_tokens, None);
+        assert_eq!(upstream[2].total_cache_write_tokens, None);
         assert_eq!(upstream[2].request_count, 3);
         assert_eq!(upstream[2].variants.len(), 2);
 

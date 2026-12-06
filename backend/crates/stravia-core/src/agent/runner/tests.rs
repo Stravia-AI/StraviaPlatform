@@ -482,7 +482,6 @@ async fn deferred_concurrent_agents_export_tool_wire_in_their_parent_debug_bundl
         crate::generation_chain::test_chain().await,
     )
     .await;
-    observation.set_debug_enabled(true);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/tool", listener.local_addr()?);
     let barrier = Arc::new(tokio::sync::Barrier::new(4));
@@ -759,6 +758,311 @@ async fn runner_executes_tool_loop_commits_turn_and_emits_one_terminal_event() {
             .iter()
             .any(|message| message.role == Role::Tool)
     );
+}
+
+struct FeedbackTestModel<F> {
+    step: AtomicUsize,
+    enabled: bool,
+    respond: F,
+}
+
+#[async_trait]
+impl<F> ModelTurnExecutor for FeedbackTestModel<F>
+where
+    F: Fn(usize, &TurnInput) -> AiResponse + Send + Sync,
+{
+    async fn execute(
+        &self,
+        input: TurnInput,
+    ) -> Result<crate::model_turn::ModelTurn, stravia_runtime_contract::model_turn::ModelTurnError>
+    {
+        let response = (self.respond)(self.step.fetch_add(1, Ordering::SeqCst), &input);
+        let mut turn = crate::agent::InMemoryModelTurnExecutor::scripted([response])
+            .execute(input)
+            .await?;
+        turn.tool_feedback_enabled = self.enabled;
+        Ok(turn)
+    }
+}
+
+fn feedback_call(id: &str, alias: &str) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: alias.into(),
+        arguments:
+            r#"{"tool":"echo","arguments":{"native":true},"hint":"Use a declared tool instead."}"#
+                .into(),
+    }
+}
+
+#[tokio::test]
+async fn native_tool_feedback_continues_alongside_the_real_agent_tool_of_the_same_name() {
+    use stravia_runtime_contract::hook::{
+        ActionBatch, Hook, HookAction, HookDescriptor, HookEvent, HookSession, ToolResultPatch,
+    };
+
+    struct AnnotateFeedback;
+
+    impl Hook for AnnotateFeedback {
+        fn descriptor(&self) -> HookDescriptor {
+            HookDescriptor::all("annotate-feedback")
+        }
+
+        fn create_session(&self, _context: &SessionContext) -> Box<dyn HookSession> {
+            Box::new(AnnotateFeedback)
+        }
+    }
+
+    #[async_trait]
+    impl HookSession for AnnotateFeedback {
+        async fn handle(&mut self, event: HookEvent<'_>) -> Result<ActionBatch, String> {
+            let HookEvent::ToolResult { result, .. } = event else {
+                return Ok(ActionBatch::default());
+            };
+            if !result.is_error {
+                return Ok(ActionBatch::default());
+            }
+            let mut content = result.content.clone();
+            let Some(Value::String(message)) = content["error"].get_mut("message") else {
+                return Ok(ActionBatch::default());
+            };
+            message.push_str(" [checked]");
+            Ok(ActionBatch::one(HookAction::PatchToolResult(
+                ToolResultPatch::SetContent(content),
+            )))
+        }
+    }
+
+    let initial_alias = Mutex::new(None::<String>);
+    let model = Arc::new(FeedbackTestModel {
+        step: AtomicUsize::new(0),
+        enabled: true,
+        respond: move |step, input: &TurnInput| {
+            let alias = input
+                .tool_feedback_alias
+                .as_deref()
+                .expect("negotiated alias");
+            let mut response = AiResponse::new("response", "model-1");
+            match step {
+                0 => {
+                    *initial_alias.lock() = Some(alias.to_owned());
+                    assert_eq!(
+                        input
+                            .request
+                            .tools
+                            .as_ref()
+                            .unwrap()
+                            .iter()
+                            .map(|tool| tool.name.as_str())
+                            .collect::<Vec<_>>(),
+                        ["echo"],
+                    );
+                    response.extend_tool_calls(vec![
+                        feedback_call("native-1", alias),
+                        ToolCall {
+                            id: "real-1".into(),
+                            name: "echo".into(),
+                            arguments: r#"{"value":"real"}"#.into(),
+                        },
+                    ]);
+                    response.stop_reason = Some("tool_calls".into());
+                }
+                1 => {
+                    assert_eq!(initial_alias.lock().as_deref(), Some(alias));
+                    let payloads = input
+                        .request
+                        .items
+                        .iter()
+                        .filter(|item| item.role == Role::Tool)
+                        .map(|item| {
+                            let MessageContent::Blocks(blocks) = &item.content else {
+                                panic!("expected tool result blocks");
+                            };
+                            let [
+                                ContentBlock::ToolResult {
+                                    tool_use_id,
+                                    content,
+                                    is_error,
+                                    ..
+                                },
+                            ] = blocks.as_slice()
+                            else {
+                                panic!("expected one tool result block");
+                            };
+                            assert_eq!(item.tool_call_id.as_ref(), Some(tool_use_id));
+                            let feedback = item.meta.as_ref().and_then(|meta| {
+                                meta.get(stravia_vendor_sdk::tool_feedback::RESULT_META)
+                            });
+                            (tool_use_id.as_ref(), content, *is_error, feedback)
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        payloads,
+                        [
+                            (
+                                "native-1",
+                                &serde_json::json!({"error": {
+                                    "code": "tool_unavailable",
+                                    "tool": "echo",
+                                    "message": "Use a declared tool instead. [checked]",
+                                }}),
+                                Some(true),
+                                Some(&Value::Bool(true)),
+                            ),
+                            (
+                                "real-1",
+                                &serde_json::json!({"value":"real"}),
+                                Some(false),
+                                None,
+                            ),
+                        ],
+                    );
+                    response.push_output_text(r#"{"answer":"recovered"}"#);
+                }
+                _ => panic!("Agent did not finish the scripted continuation"),
+            }
+            response
+        },
+    });
+    let runner = AgentRunner::new(
+        enabled_registry().await,
+        model,
+        vec![Arc::new(EchoTool)],
+        Arc::new(crate::turn_chain::test_store().await),
+    )
+    .unwrap()
+    .with_hook_runtime(HookRuntime::new(vec![Arc::new(AnnotateFeedback)]));
+    let events = runner
+        .run(AgentInput {
+            principal: Principal::new("owner"),
+            definition_id: AgentDefinitionId::new("research"),
+            parent_turn_id: None,
+            prompt: "question".into(),
+            artifacts: Vec::new(),
+            cancellation: CancellationToken::new(),
+        })
+        .collect::<Vec<_>>()
+        .await;
+
+    match events.last() {
+        Some(AgentEvent::Completed(result)) => {
+            assert_eq!(result.output, serde_json::json!({"answer":"recovered"}));
+        }
+        other => panic!("unexpected terminal event: {other:?}"),
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolStarted { tool, ordinal } => Some((tool.id.as_str(), *ordinal)),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        [("echo", 2)],
+    );
+}
+
+#[tokio::test]
+async fn unmatched_or_unnegotiated_feedback_calls_are_not_allowed() {
+    const LOOKALIKE: &str = "StraviaFeedback_00000000000000000000000000000000";
+    const OTHER_LOOKALIKE: &str = "StraviaFeedback_11111111111111111111111111111111";
+    let registry = enabled_registry().await;
+    let turns: Arc<dyn TurnChainStore> = Arc::new(crate::turn_chain::test_store().await);
+    for enabled in [true, false] {
+        let model = Arc::new(FeedbackTestModel {
+            step: AtomicUsize::new(0),
+            enabled,
+            respond: move |step, input: &TurnInput| {
+                assert_eq!(step, 0, "a disallowed tool must fail without continuing");
+                let alias = input.tool_feedback_alias.as_deref().unwrap();
+                let name = if !enabled {
+                    alias
+                } else if alias == LOOKALIKE {
+                    OTHER_LOOKALIKE
+                } else {
+                    LOOKALIKE
+                };
+                let mut response = AiResponse::new("response", "model-1");
+                response.extend_tool_calls(vec![feedback_call("native-1", name)]);
+                response.stop_reason = Some("tool_calls".into());
+                response
+            },
+        });
+        let runner = AgentRunner::new(
+            registry.clone(),
+            model,
+            vec![Arc::new(EchoTool)],
+            Arc::clone(&turns),
+        )
+        .unwrap();
+        let events = runner
+            .run(AgentInput {
+                principal: Principal::new("owner"),
+                definition_id: AgentDefinitionId::new("research"),
+                parent_turn_id: None,
+                prompt: "question".into(),
+                artifacts: Vec::new(),
+                cancellation: CancellationToken::new(),
+            })
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            matches!(
+                events.last(),
+                Some(AgentEvent::Failed { error }) if error.code == "tool_not_allowed"
+            ),
+            "{events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tool_feedback_alias_omitted_when_tool_budget_or_finalization_precludes_feedback_round() {
+    let seen_aliases = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen_clone = Arc::clone(&seen_aliases);
+    let model = Arc::new(FeedbackTestModel {
+        step: AtomicUsize::new(0),
+        enabled: true,
+        respond: move |_step, input: &TurnInput| {
+            seen_clone.lock().push(input.tool_feedback_alias.clone());
+            let mut response = AiResponse::new("response", "model-1");
+            response.push_output_text(r#"{"answer":"done"}"#);
+            response
+        },
+    });
+    let mut spec = definition();
+    spec.budgets.tool_calls = Some(0);
+    let registry = AgentDefinitionRegistry::default();
+    registry.synchronize(vec![spec]).await.expect("synchronize");
+    registry
+        .patch_config(
+            &AgentDefinitionId::new("research"),
+            AgentDefinitionConfig {
+                enabled: true,
+                model_id: Some("model-1".into()),
+                thinking_level: Some(stravia_runtime_contract::thinking::ThinkingLevel::Medium),
+            },
+        )
+        .await
+        .expect("enable Definition");
+    let turns: Arc<dyn TurnChainStore> = Arc::new(crate::turn_chain::test_store().await);
+    let runner = AgentRunner::new(registry, model, vec![Arc::new(EchoTool)], turns).unwrap();
+    let events = runner
+        .run(AgentInput {
+            principal: Principal::new("owner"),
+            definition_id: AgentDefinitionId::new("research"),
+            parent_turn_id: None,
+            prompt: "question".into(),
+            artifacts: Vec::new(),
+            cancellation: CancellationToken::new(),
+        })
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        matches!(events.last(), Some(AgentEvent::Completed(_))),
+        "{events:?}"
+    );
+    assert_eq!(*seen_aliases.lock(), vec![None]);
 }
 
 #[tokio::test]

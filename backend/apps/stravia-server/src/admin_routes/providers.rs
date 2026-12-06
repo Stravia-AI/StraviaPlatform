@@ -28,6 +28,7 @@ async fn provider_value_with_plan(
         .admin()
         .get_provider_allowance_suspension(&provider.id)
         .await?;
+    let account_hold = gw.admin().get_provider_account_hold(&provider.id).await?;
     let mut value = serde_json::to_value(provider)?;
     let fields = value
         .as_object_mut()
@@ -40,6 +41,7 @@ async fn provider_value_with_plan(
         "allowance_suspension".into(),
         serde_json::to_value(allowance_suspension)?,
     );
+    fields.insert("account_hold".into(), serde_json::to_value(account_hold)?);
     fields.insert(
         "cost_plan".into(),
         cost_plan.unwrap_or(serde_json::Value::Null),
@@ -321,6 +323,27 @@ pub(super) async fn test_provider_handler(
     let input = body.map(|Json(input)| input).unwrap_or_default();
     match gw.admin().test_provider(&id, input).await {
         Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
+        Err(e) => err(e),
+    }
+}
+
+pub(super) async fn resume_provider_account_hold_handler(
+    State(gw): State<Gateway>,
+    Path(id): Path<String>,
+    body: Option<Json<stravia_core::admin::provider_account_hold::ProviderAccountHoldResumeInput>>,
+) -> impl IntoResponse {
+    let input = body.map(|Json(input)| input).unwrap_or_default();
+    match gw
+        .admin()
+        .resume_provider_account_hold(&id, input.force)
+        .await
+    {
+        Ok(Some(result)) => Json(serde_json::json!({ "data": result })).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "provider not found" })),
+        )
+            .into_response(),
         Err(e) => err(e),
     }
 }

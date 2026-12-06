@@ -750,7 +750,16 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
               {:else}
                 <section class="flex min-h-0 min-w-0 flex-col gap-4" aria-labelledby="mcp-output-title">
                   <div class="flex flex-col gap-1 border-b pb-3">
-                    <span class="text-xs font-medium text-muted-foreground">{m.connect_mcp_endpoint_url_label()}</span>
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-xs font-medium text-muted-foreground">
+                        {m.connect_mcp_endpoint_url_label()}
+                      </span>
+                      <a
+                        href={resolve('/logs?tab=platform-errors&domain=mcp')}
+                        class="text-xs text-primary underline underline-offset-2">
+                        {m.observation_platform_errors()}
+                      </a>
+                    </div>
                     <TechnicalValue value={builtinMcpUrl} copyable />
                   </div>
 

@@ -110,6 +110,21 @@ pub trait ProviderStore: Send + Sync {
         id: &str,
     ) -> anyhow::Result<Option<crate::db::models::AllowanceSuspensionState>>;
     async fn allowance_suspended_provider_ids(&self) -> anyhow::Result<HashSet<String>>;
+    /// ADR-0111 条件写：按 `providers.revision`、OAuth `connection_id` 与
+    /// `started_at_micros > cleared_at_micros` 持久化账号挂起。
+    async fn record_account_hold(
+        &self,
+        id: &str,
+        evidence: &crate::db::models::ProviderAccountHoldEvidence,
+    ) -> anyhow::Result<bool>;
+    /// ADR-0111：显式解除或手动复位账号挂起，推进 `cleared_at_micros` 防止
+    /// 清除前启动的在途请求回写复活挂起。返回是否曾处于挂起态。
+    async fn clear_account_hold(&self, id: &str, cleared_at_micros: i64) -> anyhow::Result<bool>;
+    async fn account_hold(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<crate::db::models::ProviderAccountHoldState>>;
+    async fn account_held_provider_ids(&self) -> anyhow::Result<HashSet<String>>;
 }
 
 #[cfg(test)]

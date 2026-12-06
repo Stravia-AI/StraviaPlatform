@@ -647,11 +647,6 @@ def test_observation_tool_replay_and_trace_survive_restart(
                 })
                 assert status == 200, body
                 env["auth"] = session.auth_headers()
-            enabled = round_number != 1
-            status, body = http_request("PUT", f"{base}/api/v1/observations/debug", payload={
-                "enabled": enabled, "confirmed": enabled,
-            }, headers=env["auth"])
-            assert status == 200, body
             status, response = http_request("POST", f"{base}/v1/chat/completions", payload={
                 "model": model, "messages": messages, "tools": tools,
             }, headers={"authorization": f"Bearer {key}"})
@@ -690,20 +685,14 @@ def test_observation_tool_replay_and_trace_survive_restart(
         ]
         assert sorted(results) == ["result-0", "result-1", "result-2"]
         assert not any(event["kind"] in {"wire", "content", "target_selected"} for event in events)
-        assert [run["debug_enabled"] for run in detail["runs"]] == [True, False, True, True]
-        # Debug retention is indexed only by durable files, including after restart.
-        manifests = {
-            path.parent.name: json.loads(path.read_text(encoding="utf-8"))
-            for path in (tmp_path / "diagnostics" / "observation-debug").glob("*/manifest.json")
-        }
+        assert [run["debug_enabled"] for run in detail["runs"]] == [True, True, True, True]
+        # Flight recorder rolling buckets are indexed only by durable files, including after restart.
+        rolling_files = list((tmp_path / "diagnostics" / "observation-debug" / "rolling").glob("bucket-*.idx"))
+        assert rolling_files
         for run in detail["runs"]:
             trace = run.get("trace")
-            if run["debug_enabled"]:
-                assert trace is not None
-                assert trace["trace_id"] in manifests
-                assert manifests[trace["trace_id"]]["status"] == "complete"
-            else:
-                assert trace is None
+            assert trace is not None
+            assert trace["status"] == "complete"
         if backend == "sqlite":
             with sqlite3.connect(tmp_path / "db" / "gateway.db") as conn:
                 assert conn.execute(

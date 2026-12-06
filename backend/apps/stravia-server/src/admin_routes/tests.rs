@@ -284,7 +284,7 @@ async fn performance_export_requires_admin_and_clears_session_after_debug_is_dis
         .await?;
     assert_eq!(denied_archive.status(), StatusCode::UNAUTHORIZED);
 
-    gateway.admin().set_observation_debug(true);
+    let _ = gateway.admin().set_performance_recording(true, None);
     let subscriber =
         tracing_subscriber::registry().with(stravia_core::performance::PerformanceLayer);
     tracing::subscriber::with_default(subscriber, || {
@@ -408,7 +408,7 @@ async fn performance_export_requires_admin_and_clears_session_after_debug_is_dis
     let disabled = app
         .clone()
         .oneshot(
-            Request::put("/api/v1/observations/debug")
+            Request::put("/api/v1/performance/recording")
                 .header("authorization", format!("Bearer {}", tokens.access_token))
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"enabled":false}"#))?,
@@ -431,6 +431,79 @@ async fn performance_export_requires_admin_and_clears_session_after_debug_is_dis
     assert_eq!(metrics.status(), StatusCode::OK);
     let metrics = String::from_utf8(to_bytes(metrics.into_body(), usize::MAX).await?.to_vec())?;
     assert!(metrics.contains("operation=\"test.admin_export\""));
+    gateway.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn platform_errors_and_debug_routes_enforce_auth_and_contract() -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
+    let data_dir = tempfile::tempdir()?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await?;
+    let auth = AdminAuth::new(gateway.storage.clone());
+    auth.ensure_native_admin().await?;
+    let app = desktop_admin_router(gateway.clone(), auth.clone());
+    let tokens = auth.login_native().await?;
+
+    // 未鉴权访问平台错误列表必须返回 401。
+    let denied = app
+        .clone()
+        .oneshot(Request::get("/api/v1/observations/platform-errors").body(Body::empty())?)
+        .await?;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+    // 鉴权后可查询常驻飞行记录器状态。
+    let debug_state = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/observations/debug")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(debug_state.status(), StatusCode::OK);
+    let debug_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(debug_state.into_body(), usize::MAX).await?)?;
+    assert_eq!(debug_json["data"]["always_on"], true);
+
+    // 平台错误列表与过滤参数可正常响应，未知 op_id 返回 404。
+    let list = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/observations/platform-errors?domain=mcp")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(list.status(), StatusCode::OK);
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(list.into_body(), usize::MAX).await?)?;
+    assert!(list_json["data"]["items"].is_array());
+
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/observations/platform-errors/nonexistent-op")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // 清空调试数据端点正常工作。
+    let cleared = app
+        .oneshot(
+            Request::delete("/api/v1/observations/debug")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(cleared.status(), StatusCode::OK);
+
     gateway.shutdown().await;
     Ok(())
 }
@@ -678,6 +751,106 @@ async fn provider_allowance_reset_requires_admin_and_complete_request() -> anyho
         )
         .await?;
     assert_eq!(incomplete.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_account_hold_routes_expose_hold_and_support_manual_reset() -> anyhow::Result<()> {
+    let data_dir = tempfile::tempdir()?;
+    let gateway = memory_gateway(data_dir.path()).await?;
+    let provider = gateway
+        .storage
+        .providers()
+        .create(stravia_core::db::models::CreateProviderRecord {
+            name: "held-provider".into(),
+            vendor: Some("antigravity".into()),
+            protocol: "google-gemini".into(),
+            base_url: "https://cloudcode-pa.googleapis.com".into(),
+            preset_key: Some("antigravity".into()),
+            channel: Some("default".into()),
+            models_source: None,
+            static_models: None,
+            api_key: "sk-test".into(),
+            adapter_credentials: "{}".into(),
+            vendor_options: "{}".into(),
+            auth_mode: "apikey".into(),
+            proxy_mode: "none".into(),
+        })
+        .await?;
+    let recorded = gateway
+        .storage
+        .providers()
+        .record_account_hold(
+            &provider.id,
+            &stravia_core::db::models::ProviderAccountHoldEvidence {
+                provider_revision: provider.revision,
+                oauth_connection_id: None,
+                started_at_micros: chrono::Utc::now().timestamp_micros(),
+                reason: stravia_core::db::models::AccountHoldReason::VerificationRequired,
+                source_operation: "infer".into(),
+                account_label: Some("user@example.com".into()),
+                action_url: Some("https://accounts.google.com/signin/continue?plt=abc".into()),
+                learn_more_url: Some("https://support.google.com/accounts/answer/40039".into()),
+            },
+        )
+        .await?;
+    assert!(recorded);
+
+    let app = create_unprotected_router(gateway);
+
+    // GET /api/v1/providers exposes account_hold
+    let list_resp = app
+        .clone()
+        .oneshot(Request::get("/api/v1/providers").body(Body::empty())?)
+        .await?;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(list_resp.into_body(), usize::MAX).await?)?;
+    assert_eq!(
+        list_json["data"][0]["account_hold"]["reason"],
+        "verification_required"
+    );
+    assert_eq!(
+        list_json["data"][0]["account_hold"]["action_url"],
+        "https://accounts.google.com/signin/continue?plt=abc"
+    );
+
+    // POST /api/v1/providers/{id}/account-hold/resume with force=true clears hold
+    let resume_resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/providers/{}/account-hold/resume",
+                provider.id
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"force":true}"#))?,
+        )
+        .await?;
+    assert_eq!(resume_resp.status(), StatusCode::OK);
+    let resume_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resume_resp.into_body(), usize::MAX).await?)?;
+    assert_eq!(resume_json["data"]["status"], "resumed");
+    assert_eq!(resume_json["data"]["forced"], true);
+
+    // Subsequent GET /api/v1/providers shows account_hold = null
+    let after_resp = app
+        .clone()
+        .oneshot(Request::get("/api/v1/providers").body(Body::empty())?)
+        .await?;
+    let after_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(after_resp.into_body(), usize::MAX).await?)?;
+    assert!(after_json["data"][0]["account_hold"].is_null());
+
+    // Unknown provider returns 404
+    let missing_resp = app
+        .oneshot(
+            Request::post("/api/v1/providers/missing-id/account-hold/resume")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"force":true}"#))?,
+        )
+        .await?;
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
     Ok(())
 }
 

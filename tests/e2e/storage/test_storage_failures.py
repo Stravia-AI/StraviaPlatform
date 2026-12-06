@@ -298,8 +298,8 @@ def test_diagnostic_limits_preserve_real_host_inference(
             env['mock'] = f'http://127.0.0.1:{server.server_port}'
             _, key = _create_route(env, 'diagnostic-limit-survival')
             if control == 'trace-limit':
-                status, body = http_request('PUT', env['admin'] + '/api/v1/observations/debug',
-                                           {'enabled': True, 'confirmed': True}, env['auth'])
+                status, body = http_request('GET', env['admin'] + '/api/v1/observations/debug',
+                                           headers=env['auth'])
                 assert status == 200, body
             hold = None
             try:
@@ -374,8 +374,8 @@ def test_storage_failure_preserves_active_and_following_inference(
             route_id, key = _create_route(env, 'local-storage-survival', retry_budget=3)
             auth = {'Authorization': f'Bearer {key}'}
             if source == 'debug':
-                status, body = http_request('PUT', env['admin'] + '/api/v1/observations/debug',
-                                           {'enabled': True, 'confirmed': True}, env['auth'])
+                status, body = http_request('GET', env['admin'] + '/api/v1/observations/debug',
+                                           headers=env['auth'])
                 assert status == 200, body
             connection = HTTPConnection('127.0.0.1', int(env['proxy'].rsplit(':', 1)[1]), timeout=20)
             try:

@@ -138,21 +138,24 @@ test.describe('statistics absolute time windows', () => {
     expect(await trigger.locator('span').evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0)
   })
 
-  test('selected views retain each preset while activity independently queries earlier history', async ({ page }) => {
+  test('selected views retain each preset with matching activity and trend buckets across the exact window', async ({
+    page,
+  }) => {
     await page.clock.setFixedTime(NOW)
     const requests = await fixture(page)
     await page.goto('/stats')
     const presets = [
-      ['Last 6h', 6, '900', '3600'],
-      ['Last 24h', 24, '3600', '3600'],
-      ['Last 3d', 72, '21600', '3600'],
-      ['Last 7d', 168, '86400', '3600'],
-      ['Last 15d', 360, '86400', '3600'],
-      ['Last 30d', 720, '86400', '7200'],
-      ['Last 90d', 2160, '86400', '18000'],
-      ['Last 1y', 8760, '86400', '64800'],
+      ['Last 6h', 6, '3600'],
+      ['Last 24h', 24, '3600'],
+      ['Last 3d', 72, '10800'],
+      ['Last 7d', 168, '21600'],
+      ['Last 15d', 360, '43200'],
+      ['Last 30d', 720, '86400'],
+      ['Last 90d', 2160, '259200'],
+      ['Last 1y', 8760, '604800'],
     ] as const
-    for (const [index, [label, hours, expectedActivityBucket, seriesBucket]] of presets.entries()) {
+    const activityWrapper = page.locator('[data-activity-start]')
+    for (const [index, [label, hours, seriesBucket]] of presets.entries()) {
       await page.locator('[data-slot="select-trigger"]').click()
       if (index === 0) {
         await expect(page.getByRole('option')).toHaveText(presets.map(([optionLabel]) => optionLabel))
@@ -160,23 +163,23 @@ test.describe('statistics absolute time windows', () => {
       await page.getByRole('option', { name: label, exact: true }).click()
       const window = { start: LIVE_END - hours * HOUR, end: LIVE_END }
       await expectWindow(requests, window)
+      await expect(activityWrapper).toHaveAttribute('data-activity-start', String(window.start))
+      await expect(activityWrapper).toHaveAttribute('data-activity-end', String(window.end))
+      const activityBucketSec = Number(await activityWrapper.getAttribute('data-activity-bucket')) / 1000
+      expect(activityBucketSec % 900).toBe(0)
+      expect(Math.ceil((window.end - window.start) / (activityBucketSec * 1000))).toBeLessThanOrEqual(512)
+      if (hours <= 24) {
+        expect(activityBucketSec).toBe(900)
+      }
       await expect
         .poll(() =>
-          requests.some((url) => {
-            if (
-              !url.pathname.endsWith('/series') ||
-              Number(url.searchParams.get('end_at')) !== window.end ||
-              Number(url.searchParams.get('start_at')) > window.start
-            ) {
-              return false
-            }
-            const bucket = url.searchParams.get('bucket')
-            if (hours === 8760) {
-              const seconds = Number(bucket)
-              return Number.isFinite(seconds) && seconds >= Number(expectedActivityBucket) && seconds % 900 === 0
-            }
-            return bucket === expectedActivityBucket
-          }),
+          requests.some(
+            (url) =>
+              url.pathname.endsWith('/series') &&
+              Number(url.searchParams.get('start_at')) === window.start &&
+              Number(url.searchParams.get('end_at')) === window.end &&
+              url.searchParams.get('bucket') === String(activityBucketSec),
+          ),
         )
         .toBe(true)
       await expect
@@ -364,14 +367,14 @@ test.describe('statistics absolute time windows', () => {
           bucket: Number(el.getAttribute('data-activity-bucket')),
           overflow: el.scrollWidth > el.clientWidth + 1,
         }))
-      expect(plan.start).toBeLessThanOrEqual(start)
+      expect(plan.start).toBe(start)
       expect(plan.end).toBe(end)
-      expect(plan.bucket).toBeGreaterThan(2 * 24 * HOUR)
+      expect(plan.bucket).toBeGreaterThanOrEqual(2 * 24 * HOUR)
       expect(plan.bucket % 900_000).toBe(0)
       expect(plan.overflow).toBe(false)
       const count = await cells.count()
       expect(count).toBeLessThanOrEqual(512)
-      expect(count * plan.bucket).toBe(end - plan.start)
+      expect(count).toBe(Math.ceil((end - start) / plan.bucket))
       const labels = await cells.evaluateAll((els) => els.map((el) => el.getAttribute('aria-label') ?? ''))
       const total = labels.reduce((sum, label) => {
         const match = label.match(/· ([\d,]+) tokens$/)
@@ -451,7 +454,8 @@ test.describe('statistics absolute time windows', () => {
     await expect(deletedModel).toContainText('33.33%')
     await expect(liveModel).toContainText('66.67%')
     await expect(deletedModel.getByRole('link')).toHaveCount(0)
-    await expect(deletedModel.getByRole('button')).toHaveCount(0)
+    // 已删除历史模型支持在图例中选中查看历史 Token 构成，但仍不提供跳转链接。
+    await expect(deletedModel.getByRole('button')).toHaveAttribute('aria-pressed', 'false')
 
     for (const [tableName, resourceName] of [
       ['Providers', 'Reused service name'],
@@ -851,8 +855,6 @@ test.describe('statistics report without traffic', () => {
       const section = page.getByRole('region', { name: region, exact: true })
       await expect(section.getByText(text, { exact: true })).toBeVisible()
       await expect(section.locator('[data-slot="empty"]')).toHaveCount(0)
-      // Latency shares its grid rows with the always-present zero activity grid;
-      // donut sections keep a 28px header row + 12px gap + 160px min-height body (200px).
       if (region !== 'Latency and speed') expect((await section.boundingBox())!.height).toBeLessThanOrEqual(220)
     }
     await expect(page.getByRole('alert')).toHaveCount(0)

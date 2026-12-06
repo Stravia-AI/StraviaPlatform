@@ -1,6 +1,7 @@
 use super::AdminService;
 use crate::platform_llm::{
-    self, ConversationTitleInput, ConversationTitleResult, PlatformLlmConfigView, PlatformLlmError,
+    self, ConversationTitleInput, ConversationTitleResult, GenerateProviderConfigGroupInput,
+    GenerateProviderConfigGroupResult, PlatformLlmConfigView, PlatformLlmError,
     UpdatePlatformLlmConfig,
 };
 
@@ -22,5 +23,12 @@ impl AdminService {
         input: ConversationTitleInput,
     ) -> Result<ConversationTitleResult, PlatformLlmError> {
         platform_llm::service::generate_conversation_title(&self.gw, input).await
+    }
+
+    pub async fn generate_provider_config_group(
+        &self,
+        input: GenerateProviderConfigGroupInput,
+    ) -> Result<GenerateProviderConfigGroupResult, PlatformLlmError> {
+        platform_llm::service::generate_provider_config_group(&self.gw, input).await
     }
 }

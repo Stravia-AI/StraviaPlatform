@@ -7,6 +7,7 @@ use stravia_vendor_sdk::{ErrorKind, PluginError};
 
 pub(crate) const EXTENSION_KEY: &str = "antigravity";
 pub(crate) const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub(crate) const PLAN_EXECUTE_CONFIG_EXPERIMENT: &str = "plan-execute-config";
 
 #[derive(Serialize)]
 pub(crate) struct Variant {
@@ -64,6 +65,59 @@ pub(crate) fn family_and_effort(slug: &str) -> (&str, Option<&str>) {
         return (family, Some(effort));
     }
     (slug, None)
+}
+
+fn has_orchestrator_token(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|segment| {
+            segment.eq_ignore_ascii_case("orch")
+                || segment.eq_ignore_ascii_case("orchestrator")
+                || segment.eq_ignore_ascii_case("coordinator")
+        })
+}
+
+/// 官方 CLI 1.5.21（`isNonOrchestratorModel` / `appendSelectorRows` /
+/// `synthesizeOrchestratorModels`）将 orchestrator / coordinator 与配对 worker 归类为
+/// CLI 侧 plan-execute 编排入口，而非普通单模型推理目标。
+pub(crate) fn is_orchestrator_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed.eq_ignore_ascii_case("gemini-flash-worker-agy") || has_orchestrator_token(trimmed)
+}
+
+pub(crate) fn is_orchestrator_display_name(display_name: &str) -> bool {
+    has_orchestrator_token(display_name.trim())
+}
+
+/// 官方 CLI 1.5.21 `config.PlanExecuteEnabled` 通过 `plan-execute-config` 实验项中的
+/// 非空 `executionModel` 判定模型是否为 plan-execute 编排器。
+pub(crate) fn is_plan_execute_experiment(value: &Value) -> bool {
+    if let Some(enabled) = value.get("boolValue").and_then(Value::as_bool) {
+        return enabled;
+    }
+    let raw = value
+        .get("stringValue")
+        .and_then(Value::as_str)
+        .or_else(|| value.as_str());
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    let Some(exec) = parsed
+        .get("executionModel")
+        .or_else(|| parsed.get("execution_model"))
+    else {
+        return false;
+    };
+    match exec {
+        Value::String(s) => {
+            let s = s.trim();
+            !s.is_empty() && !s.eq_ignore_ascii_case("MODEL_UNSPECIFIED")
+        }
+        Value::Number(n) => n.as_i64().is_some_and(|v| v != 0),
+        _ => false,
+    }
 }
 
 pub(crate) fn resolve<'a>(
@@ -350,6 +404,87 @@ mod tests {
                 family_and_effort(slug),
                 (expected_family, expected_effort),
                 "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_orchestrator_models_without_false_positives() {
+        for orch_id in [
+            "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-neon",
+            "gemini-pro-orchestrator-argon",
+            "gemini-pro-orchestrator-g1-pro",
+            "gemini-pro-coordinator",
+            "gemini-flash-worker-agy",
+            "gemini-4-orch",
+            "gemini-4-orch-high",
+            "custom_orch_v1",
+        ] {
+            assert!(is_orchestrator_id(orch_id), "should classify {orch_id}");
+        }
+        for regular_id in [
+            "gemini-pro-agent",
+            "gemini-3.8-flash-high",
+            "gemini-4-neon-high",
+            "gemini-4-carbon-high",
+            "gemini-4-hydrogen-xhigh",
+            "claude-opus-5-5-max",
+            "pytorch-v1",
+            "orchid-pro",
+            "porch-mini",
+            "",
+        ] {
+            assert!(
+                !is_orchestrator_id(regular_id),
+                "should not classify {regular_id}"
+            );
+        }
+
+        for orch_name in [
+            "Orchestrator",
+            "Orchestrator (Neon)",
+            "Gemini 4 Hydrogen (Orchestrator)",
+            "Gemini 4 (Orch)",
+            "Coordinator",
+        ] {
+            assert!(
+                is_orchestrator_display_name(orch_name),
+                "should classify display name {orch_name}"
+            );
+        }
+        for regular_name in [
+            "Gemini 3.8 Flash (High)",
+            "Claude Sonnet 5.5 (High)",
+            "Torch Pro",
+            "Orchid Preview",
+            "",
+        ] {
+            assert!(
+                !is_orchestrator_display_name(regular_name),
+                "should not classify display name {regular_name}"
+            );
+        }
+
+        assert!(is_plan_execute_experiment(&json!({
+            "stringValue": "{\"executionModel\": \"MODEL_PLACEHOLDER_M669\"}"
+        })));
+        assert!(is_plan_execute_experiment(&json!({
+            "stringValue": "{\"execution_model\": 1669}"
+        })));
+        assert!(is_plan_execute_experiment(&json!({"boolValue": true})));
+        for inactive in [
+            json!({"stringValue": ""}),
+            json!({"stringValue": "{}"}),
+            json!({"stringValue": "{\"executionModel\": \"MODEL_UNSPECIFIED\"}"}),
+            json!({"stringValue": "{\"executionModel\": 0}"}),
+            json!({"stringValue": "not-json"}),
+            json!({"boolValue": false}),
+            json!({}),
+        ] {
+            assert!(
+                !is_plan_execute_experiment(&inactive),
+                "should not treat {inactive} as active plan-execute config"
             );
         }
     }

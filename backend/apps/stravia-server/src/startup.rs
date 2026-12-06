@@ -232,6 +232,8 @@ async fn boot_request(State(boot): State<BootState>, request: Request) -> Respon
         || path.starts_with("/mcp/")
         || path == "/codex"
         || path.starts_with("/codex/")
+        || path == "/antigravity"
+        || path.starts_with("/antigravity/")
     {
         return unavailable(State(boot)).await.into_response();
     }
@@ -319,6 +321,7 @@ mod tests {
             "/api/v1/setup/claim",
             "/v1/responses",
             "/codex/models",
+            "/antigravity/models",
             "/mcp",
         ] {
             let response = client

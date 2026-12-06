@@ -84,6 +84,9 @@ impl RuntimeError {
             ErrorKind::ContinuationNotFound => "vendor continuation is no longer available",
             ErrorKind::ContinuationUnavailable => "vendor continuation socket is unavailable",
             ErrorKind::ProtectedReasoningRejected => "vendor rejected protected reasoning replay",
+            ErrorKind::Upstream(_) if kind.account_hold_signal().is_some() => {
+                "vendor account requires manual intervention"
+            }
             ErrorKind::Upstream(_) => "vendor upstream request failed",
             ErrorKind::Trapped => "vendor plugin execution failed",
             ErrorKind::Cancelled => "vendor operation was cancelled",
@@ -145,6 +148,13 @@ impl RuntimeError {
 
     pub fn is_upstream_failure(&self) -> bool {
         matches!(self, Self::Plugin { kind, .. } if kind.is_upstream_failure())
+    }
+
+    pub fn account_hold_signal(&self) -> Option<stravia_vendor_sdk::AccountHoldSignal> {
+        match self {
+            Self::Plugin { kind, .. } => kind.account_hold_signal(),
+            _ => None,
+        }
     }
 }
 
