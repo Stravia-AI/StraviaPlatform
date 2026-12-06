@@ -154,12 +154,15 @@ async fn media_only_injection_rejects_guessed_search_before_research_execution()
             balance: None,
             targets: vec![crate::db::models::CreateTarget {
                 provider_id: parent_provider.id,
+                worker_id: None,
+                worker_engine_id: None,
                 model: "vision".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -175,6 +178,7 @@ async fn media_only_injection_rejects_guessed_search_before_research_execution()
                 enabled: true,
                 model_id: Some(parent.id.clone().into()),
                 thinking_level: Some(stravia_runtime_contract::thinking::ThinkingLevel::Medium),
+                ..Default::default()
             },
         )
         .await
@@ -297,12 +301,15 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
             balance: None,
             targets: vec![crate::db::models::CreateTarget {
                 provider_id: parent_provider.id,
+                worker_id: None,
+                worker_engine_id: None,
                 model: "parent".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -353,12 +360,15 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
             balance: None,
             targets: vec![crate::db::models::CreateTarget {
                 provider_id: media_provider.id,
+                worker_id: None,
+                worker_engine_id: None,
                 model: "vision".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -374,6 +384,7 @@ async fn non_vision_parent_uses_capability_owned_media_model() {
                 enabled: true,
                 model_id: Some(media_model.id.into()),
                 thinking_level: Some(stravia_runtime_contract::thinking::ThinkingLevel::Medium),
+                ..Default::default()
             },
         )
         .await
@@ -657,23 +668,29 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
             targets: vec![
                 CreateTarget {
                     provider_id: bridge.id,
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "bridge".into(),
                     enabled: true,
                     priority: Some(1),
                     first_token_timeout_ms: None,
                     target_retry_budget: None,
                     target_cooldown_ms: None,
+                    max_queue_wait_ms: None,
                     config_mode: None,
                     thinking_level_map: Vec::new(),
                 },
                 CreateTarget {
                     provider_id: native.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "native".into(),
                     enabled: true,
                     priority: Some(2),
                     first_token_timeout_ms: None,
                     target_retry_budget: None,
                     target_cooldown_ms: None,
+                    max_queue_wait_ms: None,
                     config_mode: None,
                     thinking_level_map: Vec::new(),
                 },
@@ -692,12 +709,15 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
             balance: None,
             targets: vec![crate::db::models::CreateTarget {
                 provider_id: no_tools.id,
+                worker_id: None,
+                worker_engine_id: None,
                 model: "unsupported".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -731,12 +751,15 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: native.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "media-reader".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -753,6 +776,7 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
                 enabled: true,
                 model_id: Some(media_model.id.into()),
                 thinking_level: Some(stravia_runtime_contract::thinking::ThinkingLevel::Medium),
+                ..Default::default()
             },
         )
         .await
@@ -886,6 +910,7 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
                 enabled: false,
                 model_id: None,
                 thinking_level: None,
+                ..Default::default()
             },
         )
         .await
@@ -958,15 +983,8 @@ async fn historical_route_with_image_input_requires_reconfiguration_before_media
                     .targets
                     .iter()
                     .map(|target| CreateTarget {
-                        provider_id: target.provider_id().clone().into(),
-                        model: target.model().clone().into(),
-                        enabled: target.enabled,
-                        priority: Some(target.priority),
-                        first_token_timeout_ms: Some(target.first_token_timeout_ms),
-                        target_retry_budget: Some(target.target_retry_budget),
-                        target_cooldown_ms: Some(target.target_cooldown_ms),
                         config_mode: None,
-                        thinking_level_map: target.thinking_level_map.clone(),
+                        ..CreateTarget::from_target_config(target)
                     })
                     .collect(),
             ),

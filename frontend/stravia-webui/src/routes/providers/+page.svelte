@@ -44,6 +44,7 @@ import PageHeader from '#lib/components/page-header.svelte'
 import ProviderEditor from '#lib/components/provider-editor.svelte'
 import ProviderOAuthAuthorization from '#lib/components/provider-oauth-authorization.svelte'
 import ProviderMark from '#lib/components/provider-mark.svelte'
+import { serializeRouteTarget } from '#lib/components/route-targets-form.js'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import AccountHoldBadge from '#lib/components/account-hold-badge.svelte'
 import AllowanceSuspension from '#lib/components/allowance-suspension.svelte'
@@ -255,7 +256,9 @@ function handleProviderTableRowClick({ event, original }: DataTableRowPointerEve
 
 function providerReferences(provider: Provider): Array<{ route: Route; target: Route['targets'][number] }> {
   return models.flatMap((route) =>
-    route.targets.filter((target) => target.provider_id === provider.id).map((target) => ({ route, target })),
+    route.targets
+      .filter((target) => target.backend_kind === 'provider' && target.provider_id === provider.id)
+      .map((target) => ({ route, target })),
   )
 }
 
@@ -290,19 +293,7 @@ async function deleteModelTarget(route: Route, targetId: string): Promise<void> 
     }
     // unbind 会在最后一个目标消失时删除模型；更新模型始终要求保留目标。
     const updated = await admin.models.update(latest.model_id, {
-      targets: latest.targets
-        .filter((target) => target.id !== targetId)
-        .map((target) => ({
-          provider_id: target.provider_id,
-          model: target.model,
-          enabled: target.enabled,
-          priority: target.priority,
-          first_token_timeout_ms: target.first_token_timeout_ms,
-          target_retry_budget: target.target_retry_budget,
-          target_cooldown_ms: target.target_cooldown_ms,
-          config_mode: target.config_mode,
-          thinking_level_map: target.thinking_level_map,
-        })),
+      targets: latest.targets.filter((target) => target.id !== targetId).map(serializeRouteTarget),
     })
     queryClient.setQueryData<Route[]>(['models'], (current) =>
       current?.map((model) => (model.id === updated.id ? updated : model)),

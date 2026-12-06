@@ -18,16 +18,9 @@ use stravia_runtime_contract::protocol::ir::{
 };
 use stravia_runtime_contract::{CancellationToken, Principal};
 
-/// Fetch a complete public HTTP(S) resource (at most 100 MiB). DNS answers are
-/// vetted and pinned; proxies are disabled and every redirect is independently vetted.
-pub(crate) async fn fetch_public_file(
-    url: &str,
-    cancellation: &CancellationToken,
-) -> Result<(String, Bytes), stravia_media::ingest::MediaBridgeError> {
-    stravia_media::ingest::fetch_public_file(url, cancellation).await
-}
-
-pub(crate) use stravia_media::ingest::{PublicReadResource, fetch_public_read_resource};
+pub(crate) use stravia_media::ingest::{
+    PublicReadResource, fetch_public_file_with_proxy, fetch_public_read_resource_with_proxy,
+};
 
 pub(crate) async fn settings(gateway: &crate::Gateway) -> Result<ArtifactSettings, ArtifactError> {
     gateway.load_artifact_settings().await
@@ -532,7 +525,12 @@ async fn normalize_source(
             if url.starts_with("sa:") || url.starts_with("https://stravia/artifact/") {
                 return Err(ArtifactError::Invalid("Invalid Artifact Reference".into()));
             }
-            fetch_public_file(url, cancellation)
+            let resolver = gateway
+                .web_access()
+                .resolve_fetch_proxy()
+                .await
+                .map_err(ArtifactError::Invalid)?;
+            fetch_public_file_with_proxy(url, cancellation, resolver.as_ref())
                 .await
                 .map_err(|e| ArtifactError::Invalid(e.message))?
         }

@@ -5,26 +5,34 @@ import type {
   ProviderModelSummary,
   Route,
   RoutePurpose,
+  TargetBackendKind,
   TargetConfigMode,
   ThinkingLevel,
   ThinkingLevelMapping,
+  WorkerModelInventoryItem,
 } from '#lib/types.js'
 
 export interface RouteTargetForm {
   key: string
   id?: string
+  backendKind: TargetBackendKind
   providerId: string
+  workerId: string
+  engineId: string
   model: string
-  /** Provider Model 快照保存的展示名（库存未就绪前的回退名）。 */
+  /** Provider Model / Worker Model 快照保存的展示名（库存未就绪前的回退名）。 */
   modelName?: string | null
   enabled: boolean
   priority: number
   firstTokenTimeoutSeconds: number
   targetRetryBudget: number
   targetCooldownSeconds: number
+  /** Optional bounded wait queue timeout (ms) for Worker targets only; never serialized on Provider targets. */
+  maxQueueWaitMs: number | null
   /** 同层同模型组内的配置归属：`shared` 跟随模型组共享配置，`custom` 单账号独立覆盖。 */
   configMode: TargetConfigMode
   inventory: ProviderModelSummary[]
+  workerInventory: WorkerModelInventoryItem[]
   custom: boolean
   persisted: boolean
   loading: boolean
@@ -37,6 +45,7 @@ export type RouteTargetsValidationError =
   | 'invalid-first-token-timeout'
   | 'invalid-retry-budget'
   | 'invalid-cooldown'
+  | 'invalid-max-queue-wait'
   | 'incomplete-target'
   | 'no-enabled-target'
 
@@ -132,18 +141,26 @@ function buildProviderTypeMap(providers?: readonly ProviderTypeDescriptor[]): Ma
   return map
 }
 
-function resolveTargetProviderType(providerId: string, providerTypeById?: ReadonlyMap<string, string>): string {
+function resolveTargetBackendType(
+  target: Pick<RouteTargetForm, 'backendKind' | 'providerId' | 'workerId' | 'engineId'>,
+  providerTypeById?: ReadonlyMap<string, string>,
+): string {
+  if (target.backendKind === 'worker') {
+    const workerId = target.workerId.trim()
+    if (!workerId) return ''
+    return `worker:${workerId}:${target.engineId.trim()}`
+  }
   if (!providerTypeById) return ''
-  const trimmed = providerId.trim()
+  const trimmed = target.providerId.trim()
   if (!trimmed) return ''
   return providerTypeById.get(trimmed) ?? `unknown:${trimmed}`
 }
 
 export function targetProviderType(
-  target: Pick<RouteTargetForm, 'providerId'>,
+  target: Pick<RouteTargetForm, 'backendKind' | 'providerId' | 'workerId' | 'engineId'>,
   providers?: readonly ProviderTypeDescriptor[],
 ): string {
-  return resolveTargetProviderType(target.providerId, buildProviderTypeMap(providers))
+  return resolveTargetBackendType(target, buildProviderTypeMap(providers))
 }
 
 export function targetGroupKey(providerType: string, model: string): string {
@@ -292,7 +309,7 @@ function findSharedPeerInScope(
       matchesGroupScope(candidate, scope) &&
       candidate.model.trim() === normalized &&
       candidate.configMode === 'shared' &&
-      (!providerTypeById || resolveTargetProviderType(candidate.providerId, providerTypeById) === providerType),
+      (!providerTypeById || resolveTargetBackendType(candidate, providerTypeById) === providerType),
   )
 }
 
@@ -312,7 +329,10 @@ function targetKeyOrder(target: RouteTargetForm): number {
 export function createRouteTarget(targets: RouteTargetForm[], values: Partial<RouteTargetForm> = {}): RouteTargetForm {
   return {
     key: nextTargetKey(targets),
+    backendKind: 'provider',
     providerId: '',
+    workerId: '',
+    engineId: '',
     model: '',
     modelName: null,
     enabled: false,
@@ -320,8 +340,10 @@ export function createRouteTarget(targets: RouteTargetForm[], values: Partial<Ro
     firstTokenTimeoutSeconds: 120,
     targetRetryBudget: 5,
     targetCooldownSeconds: 120,
+    maxQueueWaitMs: null,
     configMode: 'shared',
     inventory: [],
+    workerInventory: [],
     custom: false,
     persisted: false,
     loading: false,
@@ -339,27 +361,58 @@ export function createRouteTargetForms(
   const targets: RouteTargetForm[] = []
   if (route?.targets.length) {
     for (const target of route.targets) {
-      targets.push(
-        createRouteTarget(targets, {
-          id: target.id,
-          providerId: target.provider_id,
-          model: target.model,
-          modelName: target.model_name ?? null,
-          enabled: target.enabled ?? true,
-          priority: target.priority,
-          firstTokenTimeoutSeconds: millisecondsToSeconds(target.first_token_timeout_ms),
-          targetRetryBudget: target.target_retry_budget,
-          targetCooldownSeconds: millisecondsToSeconds(target.target_cooldown_ms),
-          configMode: target.config_mode ?? 'shared',
-          persisted: true,
-          thinkingLevelMap: cloneThinkingMap(target.thinking_level_map ?? []),
-        }),
-      )
+      if (target.backend_kind === 'worker') {
+        targets.push(
+          createRouteTarget(targets, {
+            id: target.id,
+            backendKind: 'worker',
+            workerId: target.worker_id,
+            engineId: target.engine_id,
+            model: target.model,
+            modelName: target.model_name ?? null,
+            enabled: target.enabled ?? true,
+            priority: target.priority,
+            firstTokenTimeoutSeconds: millisecondsToSeconds(target.first_token_timeout_ms),
+            targetRetryBudget: target.target_retry_budget,
+            targetCooldownSeconds: millisecondsToSeconds(target.target_cooldown_ms),
+            maxQueueWaitMs: target.max_queue_wait_ms ?? null,
+            configMode: target.config_mode ?? 'shared',
+            persisted: true,
+            thinkingLevelMap: [],
+          }),
+        )
+      } else {
+        targets.push(
+          createRouteTarget(targets, {
+            id: target.id,
+            backendKind: 'provider',
+            providerId: target.provider_id,
+            model: target.model,
+            modelName: target.model_name ?? null,
+            enabled: target.enabled ?? true,
+            priority: target.priority,
+            firstTokenTimeoutSeconds: millisecondsToSeconds(target.first_token_timeout_ms),
+            targetRetryBudget: target.target_retry_budget,
+            targetCooldownSeconds: millisecondsToSeconds(target.target_cooldown_ms),
+            maxQueueWaitMs: null,
+            configMode: target.config_mode ?? 'shared',
+            persisted: true,
+            thinkingLevelMap: cloneThinkingMap(target.thinking_level_map ?? []),
+          }),
+        )
+      }
     }
     return targets
   }
   if (!initialProviderId || !initialModelId.trim()) return targets
-  return [createRouteTarget(targets, { providerId: initialProviderId, model: initialModelId, enabled: true })]
+  return [
+    createRouteTarget(targets, {
+      backendKind: 'provider',
+      providerId: initialProviderId,
+      model: initialModelId,
+      enabled: true,
+    }),
+  ]
 }
 
 export function addRouteTarget(targets: RouteTargetForm[]): RouteTargetForm {
@@ -395,9 +448,23 @@ function validSeconds(value: number): boolean {
 /** 表单就地提示越界约束时与保存校验使用同一规则。 */
 export const isValidTargetSeconds = validSeconds
 export const isValidTargetRetryBudget = (value: number): boolean => validInteger(value)
+export function isValidMaxQueueWaitMs(value: number | null | undefined): boolean {
+  if (value === null || value === undefined) return true
+  const number = Number(value)
+  return Number.isInteger(number) && number >= 0 && Number.isSafeInteger(number)
+}
+
+export function isTargetConfigured(
+  target: Pick<RouteTargetForm, 'backendKind' | 'providerId' | 'workerId' | 'engineId' | 'model'>,
+): boolean {
+  if (target.backendKind === 'worker') {
+    return Boolean(target.workerId.trim() && target.engineId.trim() && target.model.trim())
+  }
+  return Boolean(target.providerId.trim() && target.model.trim())
+}
 
 function completeTarget(target: RouteTargetForm): boolean {
-  return Boolean(target.providerId && target.model.trim())
+  return isTargetConfigured(target)
 }
 
 export function millisecondsToSeconds(milliseconds: number): number {
@@ -422,17 +489,24 @@ export function priorityLanes<T extends PriorityLaneMember>(targets: readonly T[
     .map(([priority, laneTargets]) => ({ priority, targets: laneTargets }))
 }
 
-/** 统计目标列表中去重后的供应商账号数（按非空 `providerId` 去重）。 */
-export function countDistinctTargetAccounts(targets: readonly Pick<RouteTargetForm, 'providerId'>[]): number {
-  const providerIds = new Set<string>()
+/** 统计目标列表中去重后的后端数（Provider 按 providerId，Worker 按 workerId）。 */
+export function countDistinctTargetAccounts(
+  targets: readonly Pick<RouteTargetForm, 'backendKind' | 'providerId' | 'workerId'>[],
+): number {
+  const accounts = new Set<string>()
   for (const target of targets) {
-    const providerId = target.providerId.trim()
-    if (providerId) providerIds.add(providerId)
+    if (target.backendKind === 'worker') {
+      const workerId = target.workerId.trim()
+      if (workerId) accounts.add(`worker:${workerId}`)
+    } else {
+      const providerId = target.providerId.trim()
+      if (providerId) accounts.add(`provider:${providerId}`)
+    }
   }
-  return providerIds.size
+  return accounts.size
 }
 
-/** 同一优先级层（或停用区）内按「供应商类型 + 精确上游模型 ID」聚合为模型组，保留首次出现顺序。 */
+/** 同一优先级层（或停用区）内按「后端类型 + 精确模型 ID」聚合为模型组，保留首次出现顺序。 */
 export function groupLaneTargetsByModel(
   targets: readonly RouteTargetForm[],
   scope: RouteTargetGroupScope,
@@ -442,8 +516,11 @@ export function groupLaneTargetsByModel(
   const groups = new Map<string, { providerType: string; model: string; members: RouteTargetForm[] }>()
   for (const target of targets) {
     const modelKey = target.model.trim()
-    const providerType = resolveTargetProviderType(target.providerId, providerTypeById)
-    const unconfigured = !modelKey || (Boolean(providerTypeById) && !target.providerId.trim())
+    const providerType = resolveTargetBackendType(target, providerTypeById)
+    const unconfigured =
+      target.backendKind === 'worker'
+        ? !isTargetConfigured(target)
+        : !modelKey || (Boolean(providerTypeById) && !target.providerId.trim())
     const groupKey = unconfigured ? `unconfigured:${target.key}` : targetGroupKey(providerType, modelKey)
     const entry = groups.get(groupKey)
     if (entry) entry.members.push(target)
@@ -487,7 +564,7 @@ export function moveTargetToLaneWithInheritance(
   }
   const alreadyThere = target.enabled && target.priority === priority
   const providerTypeById = buildProviderTypeMap(providers)
-  const providerType = resolveTargetProviderType(target.providerId, providerTypeById)
+  const providerType = resolveTargetBackendType(target, providerTypeById)
   const peer =
     !alreadyThere && target.configMode === 'shared'
       ? findSharedPeerInScope(
@@ -615,7 +692,7 @@ export function moveModelGroupToLane(
   let syncedShared = 0
   for (const candidate of moving) {
     const alreadyThere = candidate.enabled && candidate.priority === targetPriority
-    const providerType = resolveTargetProviderType(candidate.providerId, providerTypeById)
+    const providerType = resolveTargetBackendType(candidate, providerTypeById)
     const peer =
       !alreadyThere && candidate.configMode === 'shared'
         ? findSharedPeerInScope(targets, destScope, candidate.model, movingSet, providerType, providerTypeById)
@@ -655,7 +732,7 @@ export function mergeLaneIntoUpper(
   const upperScope: RouteTargetGroupScope = { enabled: true, priority: upperPriority }
   let syncedShared = 0
   for (const candidate of lowerTargets) {
-    const providerType = resolveTargetProviderType(candidate.providerId, providerTypeById)
+    const providerType = resolveTargetBackendType(candidate, providerTypeById)
     const upperPeer =
       candidate.configMode === 'shared'
         ? findSharedPeerInScope(targets, upperScope, candidate.model, lowerKeys, providerType, providerTypeById)
@@ -813,10 +890,7 @@ export function updateModelGroupConfig(
   let overwrittenCustomCount = 0
   for (const candidate of targets) {
     if (!matchesGroupScope(candidate, scope) || candidate.model.trim() !== normalized) continue
-    if (
-      providerTypeById &&
-      resolveTargetProviderType(candidate.providerId, providerTypeById) !== options.providerType
-    ) {
+    if (providerTypeById && resolveTargetBackendType(candidate, providerTypeById) !== options.providerType) {
       continue
     }
     if (candidate.configMode === 'custom') {
@@ -846,7 +920,7 @@ export function setTargetConfigMode(
       ? { enabled: true, priority: target.priority }
       : { enabled: false }
     const providerTypeById = buildProviderTypeMap(providers)
-    const providerType = resolveTargetProviderType(target.providerId, providerTypeById)
+    const providerType = resolveTargetBackendType(target, providerTypeById)
     const peer = findSharedPeerInScope(targets, scope, target.model, new Set([key]), providerType, providerTypeById)
     if (peer) {
       applyTargetGroupConfig(target, extractTargetGroupConfig(peer))
@@ -864,7 +938,7 @@ export function inheritGroupConfigForNewTarget(
   providers?: readonly ProviderTypeDescriptor[],
 ): boolean {
   const providerTypeById = buildProviderTypeMap(providers)
-  const providerType = resolveTargetProviderType(draft.providerId, providerTypeById)
+  const providerType = resolveTargetBackendType(draft, providerTypeById)
   const peer = findSharedPeerInScope(targets, scope, draft.model, new Set([draft.key]), providerType, providerTypeById)
   if (!peer) return false
   draft.configMode = 'shared'
@@ -951,11 +1025,11 @@ function hasSharedGroupPeerWithThinkingMap(
   target: RouteTargetForm,
   providerTypeById?: ReadonlyMap<string, string>,
 ): boolean {
-  if (target.configMode !== 'shared') return false
+  if (target.configMode !== 'shared' || target.backendKind !== 'provider') return false
   const scope: RouteTargetGroupScope = target.enabled
     ? { enabled: true, priority: target.priority }
     : { enabled: false }
-  const providerType = resolveTargetProviderType(target.providerId, providerTypeById)
+  const providerType = resolveTargetBackendType(target, providerTypeById)
   const peer = findSharedPeerInScope(
     targets,
     scope,
@@ -967,9 +1041,65 @@ function hasSharedGroupPeerWithThinkingMap(
   return Boolean(peer && peer.thinkingLevelMap.length > 0)
 }
 
+type TargetTimingFields = {
+  model: string
+  enabled: boolean
+  priority: number
+  first_token_timeout_ms?: number
+  target_retry_budget: number
+  target_cooldown_ms?: number
+  config_mode?: TargetConfigMode
+  thinking_level_map: ThinkingLevelMapping[]
+}
+
+function buildPolymorphicCreateTarget(
+  backend:
+    | { backend_kind: 'worker'; worker_id: string; engine_id: string; max_queue_wait_ms?: number | null }
+    | { backend_kind: 'provider'; provider_id: string },
+  fields: TargetTimingFields,
+): CreateTarget {
+  if (backend.backend_kind === 'worker') {
+    return {
+      backend_kind: 'worker',
+      worker_id: backend.worker_id,
+      engine_id: backend.engine_id,
+      ...fields,
+      ...(backend.max_queue_wait_ms != null ? { max_queue_wait_ms: backend.max_queue_wait_ms } : {}),
+    }
+  }
+  return { backend_kind: 'provider', provider_id: backend.provider_id, ...fields }
+}
+
+/** 将已保存的路由目标序列化为更新接口所需的 `CreateTarget`（保留 worker / provider 判别字段）。 */
+export function serializeRouteTarget(target: Route['targets'][number]): CreateTarget {
+  const fields: TargetTimingFields = {
+    model: target.model,
+    enabled: target.enabled,
+    priority: target.priority,
+    first_token_timeout_ms: target.first_token_timeout_ms,
+    target_retry_budget: target.target_retry_budget,
+    target_cooldown_ms: target.target_cooldown_ms,
+    config_mode: target.config_mode,
+    thinking_level_map: target.thinking_level_map,
+  }
+  if (target.backend_kind === 'worker') {
+    return buildPolymorphicCreateTarget(
+      {
+        backend_kind: 'worker',
+        worker_id: target.worker_id,
+        engine_id: target.engine_id,
+        max_queue_wait_ms: target.max_queue_wait_ms,
+      },
+      fields,
+    )
+  }
+  return buildPolymorphicCreateTarget({ backend_kind: 'provider', provider_id: target.provider_id }, fields)
+}
+
 export function buildRouteTargets(
   targets: RouteTargetForm[],
   providers?: readonly ProviderTypeDescriptor[],
+  options?: { purpose?: RoutePurpose | null },
 ): { targets: CreateTarget[]; error?: RouteTargetsValidationError } {
   if (targets.some((target) => !validInteger(target.priority, i32Minimum, i32Maximum)))
     return { targets: [], error: 'invalid-priority' }
@@ -979,28 +1109,95 @@ export function buildRouteTargets(
     return { targets: [], error: 'invalid-retry-budget' }
   if (targets.some((target) => !validSeconds(target.targetCooldownSeconds)))
     return { targets: [], error: 'invalid-cooldown' }
+  if (targets.some((target) => target.backendKind === 'worker' && !isValidMaxQueueWaitMs(target.maxQueueWaitMs)))
+    return { targets: [], error: 'invalid-max-queue-wait' }
   if (!targets.some((target) => target.enabled)) return { targets: [], error: 'no-enabled-target' }
 
+  const allowThinkingMap = options?.purpose == null || options.purpose === 'inference'
   const providerTypeById = buildProviderTypeMap(providers)
   const cleanTargets = [...targets]
     .sort((left, right) => targetKeyOrder(left) - targetKeyOrder(right))
-    .filter((target) => target.providerId && target.model.trim())
-    .map((target): CreateTarget => ({
-      provider_id: target.providerId,
-      model: target.model.trim(),
-      enabled: target.enabled,
-      priority: Number(target.priority),
-      first_token_timeout_ms: secondsToMilliseconds(target.firstTokenTimeoutSeconds),
-      target_retry_budget: Number(target.targetRetryBudget),
-      target_cooldown_ms: secondsToMilliseconds(target.targetCooldownSeconds),
-      config_mode: target.configMode,
-      thinking_level_map:
-        target.persisted || hasSharedGroupPeerWithThinkingMap(targets, target, providerTypeById)
-          ? target.thinkingLevelMap
-          : target.thinkingLevelMap.filter((row) => row.source === 'overridden'),
-    }))
+    .filter(isTargetConfigured)
+    .map((target): CreateTarget => {
+      if (target.backendKind === 'worker') {
+        return buildPolymorphicCreateTarget(
+          {
+            backend_kind: 'worker',
+            worker_id: target.workerId.trim(),
+            engine_id: target.engineId.trim(),
+            max_queue_wait_ms: target.maxQueueWaitMs != null ? Number(target.maxQueueWaitMs) : null,
+          },
+          {
+            model: target.model.trim(),
+            enabled: target.enabled,
+            priority: Number(target.priority),
+            first_token_timeout_ms: secondsToMilliseconds(target.firstTokenTimeoutSeconds),
+            target_retry_budget: Number(target.targetRetryBudget),
+            target_cooldown_ms: secondsToMilliseconds(target.targetCooldownSeconds),
+            config_mode: target.configMode,
+            thinking_level_map: [],
+          },
+        )
+      }
+      return buildPolymorphicCreateTarget(
+        { backend_kind: 'provider', provider_id: target.providerId.trim() },
+        {
+          model: target.model.trim(),
+          enabled: target.enabled,
+          priority: Number(target.priority),
+          first_token_timeout_ms: secondsToMilliseconds(target.firstTokenTimeoutSeconds),
+          target_retry_budget: Number(target.targetRetryBudget),
+          target_cooldown_ms: secondsToMilliseconds(target.targetCooldownSeconds),
+          config_mode: target.configMode,
+          thinking_level_map: !allowThinkingMap
+            ? []
+            : target.persisted || hasSharedGroupPeerWithThinkingMap(targets, target, providerTypeById)
+              ? target.thinkingLevelMap
+              : target.thinkingLevelMap.filter((row) => row.source === 'overridden'),
+        },
+      )
+    })
 
   return cleanTargets.length === targets.length && cleanTargets.length > 0
     ? { targets: cleanTargets }
     : { targets: cleanTargets, error: 'incomplete-target' }
+}
+
+/** Composite selector key for a worker's installed model entry (`engine_id` + `model_id`). */
+export function workerModelCompositeKey(engineId: string, modelId: string): string {
+  return `${engineId}\u0000${modelId}`
+}
+
+export function parseWorkerModelCompositeKey(key: string): { engineId: string; modelId: string } | null {
+  const separator = key.indexOf('\u0000')
+  if (separator <= 0 || separator === key.length - 1) return null
+  return { engineId: key.slice(0, separator), modelId: key.slice(separator + 1) }
+}
+
+export function workerModelSupportsPurpose(
+  item: Pick<WorkerModelInventoryItem, 'capabilities'>,
+  purpose: RoutePurpose | null,
+): boolean {
+  if (!purpose) return false
+  return item.capabilities.supported_purposes.includes(purpose)
+}
+
+export function isWorkerModelSelectable(item: WorkerModelInventoryItem, purpose: RoutePurpose | null): boolean {
+  return (
+    item.install_state === 'ready' &&
+    item.selection_policy !== 'force_disabled' &&
+    workerModelSupportsPurpose(item, purpose)
+  )
+}
+
+export function formatBinaryBytes(bytes: number | null | undefined): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) return ''
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let value = bytes
+  let index = 0
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024
+    index += 1
+  }
+  return `${value >= 10 || index === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`
 }

@@ -12,6 +12,7 @@ import { getConnectSetup } from '#lib/connect-setup.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { formatLogTime } from '#lib/format.js'
+import { isAnyMediaGenerationEnabled } from '#lib/media-generation.js'
 import { displayCurrency, formatCostAmount } from '#lib/money.js'
 import type { ApiKey } from '#lib/types.js'
 import ApiKeyEditor from '#lib/components/api-key-editor.svelte'
@@ -56,7 +57,7 @@ const webSearchStatus = $derived(capabilityStatus(webSearchQuery, (config) => co
 const mediaUnderstandingStatus = $derived(
   capabilityStatus(mediaUnderstandingQuery, (config) => config.image.enabled || config.audio.enabled),
 )
-const mediaGenerationStatus = $derived(capabilityStatus(mediaGenerationQuery, (config) => config.config.enabled))
+const mediaGenerationStatus = $derived(capabilityStatus(mediaGenerationQuery, isAnyMediaGenerationEnabled))
 let editorOpen = $state(false)
 let editorApiKey = $state<ApiKey>()
 let editorSession = $state(0)

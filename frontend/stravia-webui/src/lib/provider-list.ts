@@ -13,7 +13,9 @@ export interface ProviderListRow {
 
 /** 至少有一个 Target 指向该供应商的模型数；同一模型指向该供应商多次只计一次。 */
 export function countLinkedModels(providerId: string, routes: readonly Route[]): number {
-  return routes.filter((route) => route.targets.some((target) => target.provider_id === providerId)).length
+  return routes.filter((route) =>
+    route.targets.some((target) => target.backend_kind === 'provider' && target.provider_id === providerId),
+  ).length
 }
 
 export type ProviderInventoryProblem = 'failure' | 'partial_success'

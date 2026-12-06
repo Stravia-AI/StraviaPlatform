@@ -215,6 +215,11 @@ const settingValues: Record<string, string> = {
 }
 
 export async function prepareApp(page: Page): Promise<void> {
+  let webAccessSettings = {
+    search_provider_ids: [] as string[],
+    fetch_provider_ids: [] as string[],
+    fetch_proxy_mode: 'system',
+  }
   let updateStatus: UpdateStatus = {
     current_version: '0.1.5',
     channel: 'release',
@@ -452,11 +457,12 @@ export async function prepareApp(page: Page): Promise<void> {
       return
     }
     if (path === '/media-generation/config') {
+      const missing = { valid: false, code: 'media_generation_route_missing', message: null }
       await route.fulfill({
         json: {
           data: {
-            config: { enabled: false, image: { route_id: null } },
-            validation: { valid: false, code: 'media_generation_route_missing', message: null },
+            config: { image: { enabled: false, route_id: null }, speech: { enabled: false, route_id: null } },
+            validation: { image: missing, speech: missing },
           },
         },
       })
@@ -481,6 +487,22 @@ export async function prepareApp(page: Page): Promise<void> {
     }
     if (path === '/web-search/external-routes') {
       await route.fulfill({ json: { data: [] } })
+      return
+    }
+    if (path === '/web-access/settings') {
+      if (request.method() === 'PUT') {
+        const input = request.postDataJSON() as {
+          search_provider_ids?: string[]
+          fetch_provider_ids?: string[]
+          fetch_proxy_mode?: string
+        }
+        webAccessSettings = {
+          search_provider_ids: input.search_provider_ids ?? webAccessSettings.search_provider_ids,
+          fetch_provider_ids: input.fetch_provider_ids ?? webAccessSettings.fetch_provider_ids,
+          fetch_proxy_mode: input.fetch_proxy_mode ?? webAccessSettings.fetch_proxy_mode,
+        }
+      }
+      await route.fulfill({ json: { data: webAccessSettings } })
       return
     }
     if (path === '/currency') {

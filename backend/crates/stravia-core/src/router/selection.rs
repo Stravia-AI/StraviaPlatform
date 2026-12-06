@@ -6,23 +6,37 @@
 //! `RouteAttemptPolicy` that callers only drive. Callers never assemble
 //! `RouteAttemptContext` themselves, so precedence cannot drift at call sites.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rust_decimal::prelude::ToPrimitive;
-use stravia_runtime_contract::Principal;
+use stravia_runtime_contract::model_turn::ModelTurnError;
 use stravia_runtime_contract::protocol::ir::AiRequest;
 use stravia_runtime_contract::protocol::ir::request::MediaRoutingPlan;
+use stravia_runtime_contract::{CancellationToken, Deadline, Principal};
+use stravia_worker_contract::{
+    ModelInstallState, ModelPurposeKind, NodePolicy, WorkerAdminState, WorkerCapability,
+};
+use tokio::time::Instant;
 
-use crate::db::models::{RouteConfig, TargetConfig};
+use crate::db::identity::TargetDestination;
+use crate::db::models::{RouteConfig, RoutePurpose, TargetConfig};
 use crate::interaction_observation::{RunEvent, RunObserver};
+use crate::rpm::{AdmissionError, RootRequest, TargetAdmission};
 use crate::storage::DynStorage;
+use crate::worker::{
+    WorkerConnectionRegistry, WorkerEvent, WorkerModelRecord, WorkerModelSelectionPolicy,
+    WorkerRuntimeConnectionState, WorkerRuntimeSnapshot,
+};
 
 use super::cache_affinity::CacheAffinity;
 use super::continuation::ContinuationLookup;
 use super::selector::{
     ConversationIdentity, CooldownAttempts, PricingProbe, RouteAttemptContext, RouteAttemptPolicy,
     RoutePolicyState, RouteSchedulingSnapshot, TargetPricing, TargetSchedulingSnapshot,
-    conversation_identity, selected_target_key, target_key,
+    WorkerReservationSlot, WorkerTargetSchedulingState, conversation_identity,
+    persisted_target_key, selected_target_key, target_key,
 };
 
 /// Why selection could not produce a policy.
@@ -42,6 +56,31 @@ pub(crate) enum SelectionError {
     MediaPlanExhausted,
 }
 
+impl SelectionError {
+    pub(crate) fn into_model_error(self) -> ModelTurnError {
+        match self {
+            Self::UnconfiguredRoute => ModelTurnError::new(
+                "route_purpose_unconfigured",
+                "Select and save a purpose to reconfigure this Route",
+            ),
+            Self::SchedulingEvidence(source) => ModelTurnError::new(
+                "route_scheduling_unavailable",
+                format!("Route scheduling snapshot is unavailable: {source}"),
+            ),
+            Self::NoEligibleTarget => {
+                ModelTurnError::new("model_unavailable", "Model has no eligible Target")
+            }
+            Self::MixedAllowanceExclusions => crate::model_turn::mixed_allowance_exclusions_error(),
+            Self::AllowanceSuspended => crate::model_turn::allowance_suspended_error(),
+            Self::AccountHeld => crate::model_turn::account_held_error(),
+            Self::MediaPlanExhausted => ModelTurnError::new(
+                "input_modality_unsupported",
+                "No eligible Target remains for the fixed Media routing plan",
+            ),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RouteSelector {
     storage: DynStorage,
@@ -51,6 +90,7 @@ pub(crate) struct RouteSelector {
     /// Live currency snapshot shared with the Gateway; custom-currency price
     /// fields are converted into USD at this rate before deriving weights.
     custom_currency: Arc<parking_lot::RwLock<Option<Arc<crate::pricing::CustomCurrency>>>>,
+    worker_registry: Option<Arc<dyn WorkerConnectionRegistry>>,
 }
 
 impl RouteSelector {
@@ -67,7 +107,16 @@ impl RouteSelector {
             continuation,
             policy_state,
             custom_currency,
+            worker_registry: None,
         }
+    }
+
+    pub(crate) fn with_worker_registry(
+        mut self,
+        worker_registry: Arc<dyn WorkerConnectionRegistry>,
+    ) -> Self {
+        self.worker_registry = Some(worker_registry);
+        self
     }
 
     /// Assemble a ready-to-drive `RouteAttemptPolicy` for one request.
@@ -94,11 +143,14 @@ impl RouteSelector {
         cooldown: &CooldownAttempts,
         parent_target: &crate::router::GenerationParentTarget,
     ) -> Result<RouteAttemptPolicy, SelectionError> {
-        if route.purpose == Some(crate::db::models::RoutePurpose::WebSearch) {
+        if route.purpose == Some(RoutePurpose::WebSearch) {
             return Err(SelectionError::NoEligibleTarget);
         }
-        let eligible = self.modality_eligible_targets(route, false).await?;
-        let conversation = conversation_identity(request);
+        let purpose = route.purpose.ok_or(SelectionError::UnconfiguredRoute)?;
+        let (eligible, worker_targets) = self.modality_eligible_targets(route, false).await?;
+        let conversation = (purpose == RoutePurpose::Inference)
+            .then(|| conversation_identity(request))
+            .flatten();
         let conversation_affinity_target = match (&conversation, parent_target) {
             (
                 Some(ConversationIdentity::GenerationParent(_)),
@@ -110,22 +162,33 @@ impl RouteSelector {
             ) => resolved.preferred_target(principal, id),
             _ => None,
         };
-        let snapshot = self
+        let cache_affinity_target = if purpose == RoutePurpose::Inference {
+            self.cache_affinity
+                .preferred_target(principal, &route.id, request)
+                .await
+        } else {
+            None
+        };
+        let mut snapshot = self
             .scheduling_snapshot(&route.targets, observer)
             .await
             .map_err(SelectionError::SchedulingEvidence)?;
+        snapshot.worker_targets = worker_targets;
         let context = RouteAttemptContext {
             cooldown: cooldown.clone(),
             principal: principal.continuation_key(),
             route_id: route.id.clone().into(),
+            purpose,
             conversation,
             conversation_affinity_target,
-            cache_affinity_target: self
-                .cache_affinity
-                .preferred_target(principal, &route.id, request)
-                .await,
-            estimated_uncached_input_tokens: estimated_input_tokens,
+            cache_affinity_target,
+            estimated_uncached_input_tokens: if purpose == RoutePurpose::Inference {
+                estimated_input_tokens
+            } else {
+                0
+            },
             now_ms: self.policy_state.now_ms(),
+            worker_reservation: WorkerReservationSlot::default(),
         };
         let mut policy = RouteAttemptPolicy::new(
             &route.balance,
@@ -139,7 +202,7 @@ impl RouteSelector {
         // 造成的空集是 Target 暂不可用，不能报成输入模态不被支持。
         let plan_overlaps_route = media_plan.is_none_or(|plan| {
             route.targets.iter().any(|target| {
-                let key = target_key(target.provider_id().as_str(), target.model().as_str());
+                let key = persisted_target_key(target);
                 target.enabled && eligible.contains(&key) && plan.target_keys.contains(&key)
             })
         });
@@ -162,8 +225,8 @@ impl RouteSelector {
     }
 
     /// Assemble scheduling for an operation that has no generation history,
-    /// continuation, or prompt-cache identity (for example full search or
-    /// media generation). It uses the same Target eligibility, priority,
+    /// continuation, or prompt-cache identity (for example full search, audio,
+    /// or media generation). It uses the same Target eligibility, priority,
     /// cooldown, retry, and scheduling evidence as model turns.
     #[tracing::instrument(
         target = "stravia::perf",
@@ -180,22 +243,30 @@ impl RouteSelector {
         observer: Option<&RunObserver>,
         cooldown: &CooldownAttempts,
     ) -> Result<RouteAttemptPolicy, SelectionError> {
-        let eligible = self
+        let purpose = route.purpose.ok_or(SelectionError::UnconfiguredRoute)?;
+        let (eligible, worker_targets) = self
             .modality_eligible_targets(route, requires_image)
             .await?;
-        let snapshot = self
+        let mut snapshot = self
             .scheduling_snapshot(&route.targets, observer)
             .await
             .map_err(SelectionError::SchedulingEvidence)?;
+        snapshot.worker_targets = worker_targets;
         let context = RouteAttemptContext {
             cooldown: cooldown.clone(),
             principal: principal.continuation_key(),
             route_id: route.id.clone().into(),
+            purpose,
             conversation: None,
             conversation_affinity_target: None,
             cache_affinity_target: None,
-            estimated_uncached_input_tokens: estimated_input_tokens,
+            estimated_uncached_input_tokens: if purpose == RoutePurpose::Inference {
+                estimated_input_tokens
+            } else {
+                0
+            },
             now_ms: self.policy_state.now_ms(),
+            worker_reservation: WorkerReservationSlot::default(),
         };
         let mut policy = RouteAttemptPolicy::new(
             &route.balance,
@@ -214,64 +285,684 @@ impl RouteSelector {
         Ok(policy)
     }
 
+    /// Unified Worker + RPM bounded wait-queue selector.
+    ///
+    /// - Fast failover (zero wait) when a busy Worker lacks `max_queue_wait_ms > 0`
+    ///   and another idle eligible Target exists on the Route;
+    /// - Enters instance-scoped bounded wait queue (default 30s or `max_queue_wait_ms`,
+    ///   clamped by deadline + cancellation) when no idle Target exists or a higher-priority
+    ///   Worker explicitly configures `max_queue_wait_ms > 0`;
+    /// - Wakes all waiters on `WorkerConnectionRegistry` capacity/state notifications,
+    ///   RPM config notifications, or cooldown recovery to avoid single-node deadlocks;
+    /// - Returns `worker_slot_busy` on wait timeout and `worker_queue_full` when full.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn select_with_worker_queue(
+        &self,
+        routes: &tokio::sync::RwLock<crate::router::RouteCache>,
+        rpm: &TargetAdmission,
+        root: &RootRequest,
+        principal: &Principal,
+        route_id: &str,
+        request: &AiRequest,
+        media_plan: Option<&MediaRoutingPlan>,
+        observer: Option<&RunObserver>,
+        estimated_input_tokens: u64,
+        parent_target: &crate::router::GenerationParentTarget,
+        excluded: &HashSet<String>,
+        cancellation: &CancellationToken,
+        deadline: &Deadline,
+    ) -> Result<RouteAttemptPolicy, ModelTurnError> {
+        let mut queue_started: Option<Instant> = None;
+        let mut preferred_started: Option<Instant> = None;
+        let mut queue_guard: Option<crate::rpm::WorkerWaitSlotGuard> = None;
+        loop {
+            if cancellation.is_cancelled() {
+                return Err(ModelTurnError::new("cancelled", "Request cancelled"));
+            }
+            if deadline.is_exceeded() {
+                return Err(ModelTurnError::new(
+                    "deadline_exceeded",
+                    "Request deadline exceeded",
+                ));
+            }
+            let rpm_version = rpm.version();
+            let policy_version = self.policy_state.worker_release_version();
+            let mut cap_rx = self
+                .worker_registry
+                .as_ref()
+                .map(|r| r.subscribe_capacity_changes());
+            let mut ev_rx = self.worker_registry.as_ref().map(|r| r.subscribe_events());
+
+            let route = {
+                let guard = routes.read().await;
+                guard
+                    .models
+                    .iter()
+                    .find(|route| route.id == route_id && route.is_enabled)
+                    .cloned()
+            }
+            .ok_or_else(|| ModelTurnError::new("model_unavailable", "Route is unavailable"))?;
+
+            let mut policy = self
+                .select(
+                    principal,
+                    &route,
+                    request,
+                    media_plan,
+                    observer,
+                    estimated_input_tokens,
+                    &root.cooldown,
+                    parent_target,
+                )
+                .await
+                .map_err(SelectionError::into_model_error)?;
+            policy.retain_eligible(excluded);
+            if policy.is_empty() {
+                return Err(SelectionError::NoEligibleTarget.into_model_error());
+            }
+
+            let now = Instant::now();
+            let preferred_rpm_remaining = rpm.preferred_rpm_wait_remaining(root, now);
+            let dispatch = policy.inspect_worker_dispatch(
+                |target| rpm.is_target_rpm_blocked(target, now),
+                preferred_rpm_remaining,
+                &route.targets,
+                excluded,
+                rpm.default_worker_wait_ms(),
+            );
+
+            if let Some(pref_rpm_at) = dispatch.preferred_rpm_wait_at {
+                drop(queue_guard.take());
+                if let Some(observer) = observer {
+                    observer.commit_turn_start();
+                }
+                rpm.wait(root, pref_rpm_at, true, cancellation, deadline, rpm_version)
+                    .await
+                    .map_err(|error| error.model_error())?;
+                continue;
+            }
+
+            if dispatch.idle_count > 0 {
+                if let Some(pref_wait_ms) = dispatch.preferred_busy_wait_ms {
+                    let started = *preferred_started.get_or_insert(now);
+                    let budget = Duration::from_millis(pref_wait_ms);
+                    let elapsed = now.saturating_duration_since(started);
+                    if elapsed < budget {
+                        let until = started + budget;
+                        self.wait_worker_queue_cycle(
+                            rpm,
+                            observer,
+                            rpm_version,
+                            policy_version,
+                            &mut queue_guard,
+                            &mut cap_rx,
+                            &mut ev_rx,
+                            until,
+                            cancellation,
+                            deadline,
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+                policy.retain_dispatchable_targets(|target| {
+                    rpm.is_target_rpm_blocked(target, now).is_some()
+                });
+                if !policy.is_empty() {
+                    return Ok(policy);
+                }
+            }
+
+            if dispatch.any_busy_workers {
+                let budget_ms = dispatch
+                    .busy_wait_budget_ms
+                    .unwrap_or_else(|| rpm.default_worker_wait_ms());
+                let budget = Duration::from_millis(budget_ms);
+                let started = *queue_started.get_or_insert(now);
+                let elapsed = now.saturating_duration_since(started);
+                if elapsed >= budget {
+                    return Err(AdmissionError::WorkerSlotBusy.model_error());
+                }
+                let mut until = started + budget;
+                if let Some(rpm_at) = dispatch.earliest_rpm_at {
+                    until = until.min(rpm_at);
+                }
+                if let Some(cooldown_ms) = dispatch.earliest_cooldown_ms {
+                    until = until.min(now + Duration::from_millis(cooldown_ms));
+                }
+                self.wait_worker_queue_cycle(
+                    rpm,
+                    observer,
+                    rpm_version,
+                    policy_version,
+                    &mut queue_guard,
+                    &mut cap_rx,
+                    &mut ev_rx,
+                    until,
+                    cancellation,
+                    deadline,
+                )
+                .await?;
+                continue;
+            }
+
+            drop(queue_guard.take());
+            if let Some(rpm_at) = dispatch.earliest_rpm_at {
+                if let Some(observer) = observer {
+                    observer.commit_turn_start();
+                }
+                rpm.wait(root, rpm_at, false, cancellation, deadline, rpm_version)
+                    .await
+                    .map_err(|error| error.model_error())?;
+                continue;
+            }
+
+            return Err(SelectionError::NoEligibleTarget.into_model_error());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn select_independent_with_worker_queue(
+        &self,
+        routes: &tokio::sync::RwLock<crate::router::RouteCache>,
+        rpm: &TargetAdmission,
+        root: &RootRequest,
+        principal: &Principal,
+        route_id: &str,
+        estimated_input_tokens: u64,
+        requires_image: bool,
+        observer: Option<&RunObserver>,
+        excluded: &HashSet<String>,
+        cancellation: &CancellationToken,
+        deadline: &Deadline,
+    ) -> Result<RouteAttemptPolicy, ModelTurnError> {
+        let mut queue_started: Option<Instant> = None;
+        let mut preferred_started: Option<Instant> = None;
+        let mut queue_guard: Option<crate::rpm::WorkerWaitSlotGuard> = None;
+        loop {
+            if cancellation.is_cancelled() {
+                return Err(ModelTurnError::new("cancelled", "Request cancelled"));
+            }
+            if deadline.is_exceeded() {
+                return Err(ModelTurnError::new(
+                    "deadline_exceeded",
+                    "Request deadline exceeded",
+                ));
+            }
+            let rpm_version = rpm.version();
+            let policy_version = self.policy_state.worker_release_version();
+            let mut cap_rx = self
+                .worker_registry
+                .as_ref()
+                .map(|r| r.subscribe_capacity_changes());
+            let mut ev_rx = self.worker_registry.as_ref().map(|r| r.subscribe_events());
+
+            let route = {
+                let guard = routes.read().await;
+                guard
+                    .models
+                    .iter()
+                    .find(|route| route.id == route_id && route.is_enabled)
+                    .cloned()
+            }
+            .ok_or_else(|| ModelTurnError::new("model_unavailable", "Route is unavailable"))?;
+
+            let mut policy = self
+                .select_independent(
+                    principal,
+                    &route,
+                    estimated_input_tokens,
+                    requires_image,
+                    observer,
+                    &root.cooldown,
+                )
+                .await
+                .map_err(SelectionError::into_model_error)?;
+            policy.retain_eligible(excluded);
+            if policy.is_empty() {
+                return Err(SelectionError::NoEligibleTarget.into_model_error());
+            }
+
+            let now = Instant::now();
+            let preferred_rpm_remaining = rpm.preferred_rpm_wait_remaining(root, now);
+            let dispatch = policy.inspect_worker_dispatch(
+                |target| rpm.is_target_rpm_blocked(target, now),
+                preferred_rpm_remaining,
+                &route.targets,
+                excluded,
+                rpm.default_worker_wait_ms(),
+            );
+
+            if let Some(pref_rpm_at) = dispatch.preferred_rpm_wait_at {
+                drop(queue_guard.take());
+                if let Some(observer) = observer {
+                    observer.commit_turn_start();
+                }
+                rpm.wait(root, pref_rpm_at, true, cancellation, deadline, rpm_version)
+                    .await
+                    .map_err(|error| error.model_error())?;
+                continue;
+            }
+
+            if dispatch.idle_count > 0 {
+                if let Some(pref_wait_ms) = dispatch.preferred_busy_wait_ms {
+                    let started = *preferred_started.get_or_insert(now);
+                    let budget = Duration::from_millis(pref_wait_ms);
+                    let elapsed = now.saturating_duration_since(started);
+                    if elapsed < budget {
+                        let until = started + budget;
+                        self.wait_worker_queue_cycle(
+                            rpm,
+                            observer,
+                            rpm_version,
+                            policy_version,
+                            &mut queue_guard,
+                            &mut cap_rx,
+                            &mut ev_rx,
+                            until,
+                            cancellation,
+                            deadline,
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+                policy.retain_dispatchable_targets(|target| {
+                    rpm.is_target_rpm_blocked(target, now).is_some()
+                });
+                if !policy.is_empty() {
+                    return Ok(policy);
+                }
+            }
+
+            if dispatch.any_busy_workers {
+                let budget_ms = dispatch
+                    .busy_wait_budget_ms
+                    .unwrap_or_else(|| rpm.default_worker_wait_ms());
+                let budget = Duration::from_millis(budget_ms);
+                let started = *queue_started.get_or_insert(now);
+                let elapsed = now.saturating_duration_since(started);
+                if elapsed >= budget {
+                    return Err(AdmissionError::WorkerSlotBusy.model_error());
+                }
+                let mut until = started + budget;
+                if let Some(rpm_at) = dispatch.earliest_rpm_at {
+                    until = until.min(rpm_at);
+                }
+                if let Some(cooldown_ms) = dispatch.earliest_cooldown_ms {
+                    until = until.min(now + Duration::from_millis(cooldown_ms));
+                }
+                self.wait_worker_queue_cycle(
+                    rpm,
+                    observer,
+                    rpm_version,
+                    policy_version,
+                    &mut queue_guard,
+                    &mut cap_rx,
+                    &mut ev_rx,
+                    until,
+                    cancellation,
+                    deadline,
+                )
+                .await?;
+                continue;
+            }
+
+            drop(queue_guard.take());
+            if let Some(rpm_at) = dispatch.earliest_rpm_at {
+                if let Some(observer) = observer {
+                    observer.commit_turn_start();
+                }
+                rpm.wait(root, rpm_at, false, cancellation, deadline, rpm_version)
+                    .await
+                    .map_err(|error| error.model_error())?;
+                continue;
+            }
+
+            return Err(SelectionError::NoEligibleTarget.into_model_error());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_worker_queue_cycle(
+        &self,
+        rpm: &TargetAdmission,
+        observer: Option<&RunObserver>,
+        rpm_version: u64,
+        policy_version: u64,
+        queue_guard: &mut Option<crate::rpm::WorkerWaitSlotGuard>,
+        cap_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::worker::WorkerCapacityChanged>>,
+        ev_rx: &mut Option<tokio::sync::broadcast::Receiver<WorkerEvent>>,
+        until: Instant,
+        cancellation: &CancellationToken,
+        deadline: &Deadline,
+    ) -> Result<(), ModelTurnError> {
+        let notified = rpm.changed_notify().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let policy_notified = self.policy_state.worker_release_notify().notified();
+        tokio::pin!(policy_notified);
+        policy_notified.as_mut().enable();
+        if rpm.version() != rpm_version
+            || self.policy_state.worker_release_version() != policy_version
+        {
+            return Ok(());
+        }
+        if queue_guard.is_none() {
+            *queue_guard = Some(
+                rpm.try_acquire_worker_wait_slot()
+                    .map_err(|err| err.model_error())?,
+            );
+        }
+        if let Some(observer) = observer {
+            observer.commit_turn_start();
+        }
+        let wait_cap = async {
+            match cap_rx.as_mut() {
+                Some(rx) => loop {
+                    match rx.recv().await {
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            return;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            std::future::pending::<()>().await
+                        }
+                    }
+                },
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let wait_ev = async {
+            match ev_rx.as_mut() {
+                Some(rx) => loop {
+                    match rx.recv().await {
+                        Ok(
+                            WorkerEvent::WorkerState { .. }
+                            | WorkerEvent::WorkerModelsChanged { .. },
+                        )
+                        | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return,
+                        Ok(_) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            std::future::pending::<()>().await
+                        }
+                    }
+                },
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                return Err(ModelTurnError::new("cancelled", "Worker queue admission cancelled"));
+            }
+            () = deadline.wait() => {
+                return Err(ModelTurnError::new("deadline_exceeded", "Worker queue admission deadline exceeded"));
+            }
+            () = notified => {}
+            () = policy_notified => {}
+            () = wait_cap => {}
+            () = wait_ev => {}
+            () = tokio::time::sleep_until(until) => {}
+        }
+        Ok(())
+    }
+
     async fn modality_eligible_targets(
         &self,
         route: &RouteConfig,
         requires_image: bool,
-    ) -> Result<std::collections::HashSet<String>, SelectionError> {
+    ) -> Result<
+        (
+            HashSet<String>,
+            HashMap<String, WorkerTargetSchedulingState>,
+        ),
+        SelectionError,
+    > {
         let purpose = route.purpose.ok_or(SelectionError::UnconfiguredRoute)?;
-        let mut eligible = std::collections::HashSet::new();
+        let mut eligible = HashSet::new();
+        let mut worker_states = HashMap::new();
+        let mut worker_models_cache: HashMap<String, Vec<WorkerModelRecord>> = HashMap::new();
+        let mut worker_records_cache: HashMap<String, Option<crate::worker::WorkerRecord>> =
+            HashMap::new();
+        let mut worker_runtime_cache: HashMap<String, Option<WorkerRuntimeSnapshot>> =
+            HashMap::new();
+
         for target in route.targets.iter().filter(|target| target.enabled) {
-            let model = self
-                .storage
-                .provider_models()
-                .find(target.provider_id().as_str(), target.model().as_str())
-                .await
-                .map_err(SelectionError::SchedulingEvidence)?;
-            if model.is_some_and(|model| {
-                model.metadata.supports_route_purpose(purpose)
-                    && (!requires_image
-                        || model
-                            .metadata
-                            .modalities
-                            .as_ref()
-                            .is_some_and(|modalities| {
-                                stravia_media::platform::supports_image(&modalities.input)
-                            }))
-            }) {
-                eligible.insert(target_key(
-                    target.provider_id().as_str(),
-                    target.model().as_str(),
-                ));
+            let key = persisted_target_key(target);
+            match &target.destination {
+                TargetDestination::Model {
+                    provider_id,
+                    model_id,
+                } => {
+                    let model = self
+                        .storage
+                        .provider_models()
+                        .find(provider_id.as_str(), model_id.as_str())
+                        .await
+                        .map_err(SelectionError::SchedulingEvidence)?;
+                    if model.is_some_and(|model| {
+                        model.metadata.supports_route_purpose(purpose)
+                            && (!requires_image
+                                || model
+                                    .metadata
+                                    .modalities
+                                    .as_ref()
+                                    .is_some_and(|modalities| {
+                                        stravia_media::platform::supports_image(&modalities.input)
+                                    }))
+                    }) {
+                        eligible.insert(key);
+                    }
+                }
+                TargetDestination::WorkerEngine {
+                    worker_id,
+                    engine_id,
+                    model_id,
+                } => {
+                    if requires_image {
+                        worker_states.insert(key, WorkerTargetSchedulingState::default());
+                        continue;
+                    }
+                    let state = self
+                        .evaluate_worker_target(
+                            purpose,
+                            worker_id.as_str(),
+                            engine_id.as_str(),
+                            model_id.as_str(),
+                            &mut worker_records_cache,
+                            &mut worker_models_cache,
+                            &mut worker_runtime_cache,
+                        )
+                        .await
+                        .map_err(SelectionError::SchedulingEvidence)?;
+                    if state.eligible {
+                        eligible.insert(key.clone());
+                    }
+                    worker_states.insert(key, state);
+                }
             }
         }
-        Ok(eligible)
+        Ok((eligible, worker_states))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_worker_target(
+        &self,
+        purpose: RoutePurpose,
+        worker_id: &str,
+        engine_id: &str,
+        model_id: &str,
+        worker_records_cache: &mut HashMap<String, Option<crate::worker::WorkerRecord>>,
+        worker_models_cache: &mut HashMap<String, Vec<WorkerModelRecord>>,
+        worker_runtime_cache: &mut HashMap<String, Option<WorkerRuntimeSnapshot>>,
+    ) -> anyhow::Result<WorkerTargetSchedulingState> {
+        let Some((required_capability, required_purpose)) = worker_phase1_capability(purpose)
+        else {
+            return Ok(WorkerTargetSchedulingState::default());
+        };
+        let Some(registry) = &self.worker_registry else {
+            return Ok(WorkerTargetSchedulingState::default());
+        };
+
+        if !worker_records_cache.contains_key(worker_id) {
+            let record = self.storage.workers().get_worker(worker_id).await?;
+            worker_records_cache.insert(worker_id.to_owned(), record);
+        }
+        let Some(Some(worker_record)) = worker_records_cache.get(worker_id) else {
+            return Ok(WorkerTargetSchedulingState::default());
+        };
+        if worker_record.admin_state != WorkerAdminState::Active {
+            return Ok(WorkerTargetSchedulingState::default());
+        }
+
+        if !worker_runtime_cache.contains_key(worker_id) {
+            let runtime = registry.worker_runtime_state(worker_id).await;
+            worker_runtime_cache.insert(worker_id.to_owned(), runtime);
+        }
+        let Some(Some(runtime)) = worker_runtime_cache.get(worker_id) else {
+            return Ok(WorkerTargetSchedulingState::default());
+        };
+        if runtime.connection_state != WorkerRuntimeConnectionState::Online {
+            return Ok(WorkerTargetSchedulingState::default());
+        }
+
+        if !node_policy_allows_capability(&worker_record.node_policy, &required_capability) {
+            return Ok(WorkerTargetSchedulingState::default());
+        }
+        if let Some(entitlement) = &runtime.entitlement
+            && !node_policy_allows_capability(&entitlement.node_policy, &required_capability)
+        {
+            return Ok(WorkerTargetSchedulingState::default());
+        }
+
+        if !worker_models_cache.contains_key(worker_id) {
+            let models = self
+                .storage
+                .workers()
+                .list_worker_models(Some(worker_id), None)
+                .await?;
+            worker_models_cache.insert(worker_id.to_owned(), models);
+        }
+        let Some(db_models) = worker_models_cache.get(worker_id) else {
+            return Ok(WorkerTargetSchedulingState::default());
+        };
+        let Some(db_model) = db_models
+            .iter()
+            .find(|m| m.engine_id == engine_id && m.model_id == model_id)
+        else {
+            return Ok(WorkerTargetSchedulingState::default());
+        };
+        if db_model.install_state != ModelInstallState::Ready
+            || db_model.selection_policy == WorkerModelSelectionPolicy::ForceDisabled
+        {
+            return Ok(WorkerTargetSchedulingState::default());
+        }
+        if !db_model
+            .capabilities
+            .supported_purposes
+            .contains(&required_purpose)
+        {
+            return Ok(WorkerTargetSchedulingState::default());
+        }
+
+        if !runtime.models.is_empty() {
+            let Some(live_model) = runtime
+                .models
+                .iter()
+                .find(|m| m.engine_id.as_str() == engine_id && m.model_id.as_str() == model_id)
+            else {
+                return Ok(WorkerTargetSchedulingState::default());
+            };
+            if live_model.install_state != ModelInstallState::Ready {
+                return Ok(WorkerTargetSchedulingState::default());
+            }
+            if !live_model
+                .capabilities
+                .supported_purposes
+                .contains(&required_purpose)
+            {
+                return Ok(WorkerTargetSchedulingState::default());
+            }
+        }
+
+        let matching_slot = runtime
+            .capability_slots
+            .iter()
+            .find(|slot| {
+                slot.capability == required_capability
+                    && slot
+                        .engine_id
+                        .as_ref()
+                        .is_some_and(|id| id.as_str() == engine_id)
+            })
+            .or_else(|| {
+                runtime
+                    .capability_slots
+                    .iter()
+                    .find(|slot| slot.capability == required_capability && slot.engine_id.is_none())
+            });
+
+        let capability_advertised = runtime
+            .available_capabilities
+            .contains(&required_capability)
+            || matching_slot.is_some();
+        if !capability_advertised {
+            return Ok(WorkerTargetSchedulingState::default());
+        }
+        if let Some(slot) = matching_slot
+            && slot.total_slots == 0
+        {
+            return Ok(WorkerTargetSchedulingState::default());
+        }
+
+        let (available_slots, warm_loaded) = matching_slot.map_or((0, false), |slot| {
+            (
+                slot.available_slots,
+                slot.loaded_models
+                    .iter()
+                    .any(|loaded| loaded.as_str() == model_id),
+            )
+        });
+
+        Ok(WorkerTargetSchedulingState {
+            eligible: true,
+            available_slots,
+            warm_loaded,
+            capacity_version: runtime.capacity_version,
+        })
     }
 
     async fn empty_selection_error(
         &self,
         route: &RouteConfig,
-        eligible: &std::collections::HashSet<String>,
+        eligible: &HashSet<String>,
         snapshot: &RouteSchedulingSnapshot,
     ) -> anyhow::Result<SelectionError> {
         let mut any_paused = false;
         let mut any_unpaused = false;
         let mut any_held = false;
         let mut all_only_held = true;
-        for target in route.targets.iter().filter(|target| {
-            target.enabled
-                && eligible.contains(&target_key(
-                    target.provider_id().as_str(),
-                    target.model().as_str(),
-                ))
-        }) {
-            let provider_id = target.provider_id().as_str();
+        for target in route
+            .targets
+            .iter()
+            .filter(|target| target.enabled && eligible.contains(&persisted_target_key(target)))
+        {
+            let Some((provider_id, model)) = target.destination.as_provider() else {
+                all_only_held = false;
+                any_unpaused = true;
+                if any_paused {
+                    return Ok(SelectionError::MixedAllowanceExclusions);
+                }
+                continue;
+            };
+            let provider_id = provider_id.as_str();
             let is_paused = snapshot.allowance_suspended_providers.contains(provider_id);
             let is_held = snapshot.account_held_providers.contains(provider_id);
             let is_invalid = snapshot.credential_invalid_providers.contains(provider_id);
             let is_cooling = self
                 .policy_state
-                .target_status(&target_key(provider_id, target.model().as_str()))
+                .target_status(&target_key(provider_id, model.as_str()))
                 .cooldown_remaining_ms
                 .is_some();
             let is_enabled = self
@@ -338,9 +1029,10 @@ impl RouteSelector {
             credential_invalid_providers,
             allowance_suspended_providers,
             account_held_providers,
+            worker_targets: HashMap::new(),
         };
         for target in targets {
-            let key = target_key(target.provider_id().as_str(), target.model().as_str());
+            let key = persisted_target_key(target);
             let index = snapshot
                 .targets
                 .iter()
@@ -352,8 +1044,11 @@ impl RouteSelector {
                     });
                     snapshot.targets.len() - 1
                 });
-            let model = target.model().as_str();
-            let provider_id = target.provider_id().as_str();
+            let Some((provider_id, model)) = target.destination.as_provider() else {
+                continue;
+            };
+            let model = model.as_str();
+            let provider_id = provider_id.as_str();
             let pricing = match self.policy_state.pricing(provider_id, model).await {
                 PricingProbe::Hit(pricing) => pricing,
                 PricingProbe::Miss(generation) => {
@@ -421,6 +1116,26 @@ pub(crate) fn estimate_uncached_input_tokens(request: &AiRequest) -> u64 {
     count.0.div_ceil(4)
 }
 
+fn worker_phase1_capability(purpose: RoutePurpose) -> Option<(WorkerCapability, ModelPurposeKind)> {
+    match purpose {
+        RoutePurpose::AudioSpeech => Some((WorkerCapability::Tts, ModelPurposeKind::AudioSpeech)),
+        RoutePurpose::AudioTranscription => {
+            Some((WorkerCapability::Stt, ModelPurposeKind::AudioTranscription))
+        }
+        RoutePurpose::Inference | RoutePurpose::ImageGeneration | RoutePurpose::WebSearch => None,
+    }
+}
+
+fn node_policy_allows_capability(policy: &NodePolicy, capability: &WorkerCapability) -> bool {
+    if policy.disabled_capabilities.contains(capability) {
+        return false;
+    }
+    if let Some(allowed) = &policy.allowed_capabilities {
+        return allowed.contains(capability);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
@@ -467,6 +1182,7 @@ mod tests {
             first_token_timeout_ms: DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
             target_retry_budget: DEFAULT_TARGET_RETRY_BUDGET,
             target_cooldown_ms: DEFAULT_TARGET_COOLDOWN_MS,
+            max_queue_wait_ms: None,
             created_at: String::new(),
             config_mode: crate::db::models::TargetConfigMode::Shared,
             thinking_level_map: Vec::new(),
@@ -478,6 +1194,7 @@ mod tests {
         RouteConfig {
             purpose: Some(crate::db::models::RoutePurpose::Inference),
             image_generation_bound: false,
+            speech_generation_bound: false,
             web_search_bound: false,
             id: "route-id".into(),
             model_id: "route".into(),
@@ -571,8 +1288,11 @@ mod tests {
     async fn register_targets(storage: &DynStorage, route: &RouteConfig) {
         let models = storage.provider_models();
         for target in &route.targets {
+            let Some((provider_id, model_id)) = target.destination.as_provider() else {
+                continue;
+            };
             if models
-                .get(target.provider_id(), target.model())
+                .get(provider_id.as_str(), model_id.as_str())
                 .await
                 .expect("fixture model lookup")
                 .is_some()
@@ -582,8 +1302,8 @@ mod tests {
             let mutation = models
                 .create(
                     NewProviderModelRecord {
-                        provider_id: target.provider_id().clone().into(),
-                        model_id: target.model().clone().into(),
+                        provider_id: provider_id.clone().into(),
+                        model_id: model_id.clone().into(),
                         source_kind: ProviderModelSourceKind::Manual,
                         snapshot_state: SnapshotState::Local,
                         source_metadata: None,
@@ -610,7 +1330,8 @@ mod tests {
     fn next_provider(policy: &mut RouteAttemptPolicy) -> Option<String> {
         policy
             .next_healthy()
-            .map(|target| target.destination.into_parts().0.into())
+            .and_then(|target| target.destination.into_parts())
+            .map(|(provider, _)| provider.into())
     }
 
     fn large_usage() -> Usage {
@@ -705,6 +1426,13 @@ mod tests {
             window: crate::db::models::StatsWindow,
         ) -> anyhow::Result<Vec<crate::db::models::ProviderStats>> {
             self.delegate.stats_by_provider(window).await
+        }
+
+        async fn stats_by_worker(
+            &self,
+            window: crate::db::models::StatsWindow,
+        ) -> anyhow::Result<Vec<crate::db::models::WorkerStats>> {
+            self.delegate.stats_by_worker(window).await
         }
 
         async fn stats_by_api_key(
@@ -909,6 +1637,16 @@ mod tests {
             self.delegate.settings()
         }
 
+        fn workers(&self) -> &dyn crate::storage::WorkerStore {
+            self.delegate.workers()
+        }
+
+        fn audio_transcript_derivatives(
+            &self,
+        ) -> &dyn crate::storage::AudioTranscriptDerivativeStore {
+            self.delegate.audio_transcript_derivatives()
+        }
+
         fn money(&self) -> &dyn crate::storage::traits::MoneyStore {
             self.delegate.money()
         }
@@ -989,7 +1727,7 @@ mod tests {
         }
         .expect("first select");
         let failed = first.next_healthy().expect("cooling target selected first");
-        assert_eq!(failed.provider_id().as_str(), "cooling");
+        assert_eq!(failed.provider_id().unwrap().as_str(), "cooling");
         assert_eq!(
             first.record_failure(
                 &failed,
@@ -1036,11 +1774,13 @@ mod tests {
                 cooldown: CooldownAttempts::default(),
                 principal: principal().continuation_key(),
                 route_id: "route-id".into(),
+                purpose: RoutePurpose::Inference,
                 conversation: Some(ConversationIdentity::PromptCacheKey("chat-a".into())),
                 conversation_affinity_target: None,
                 cache_affinity_target: None,
                 estimated_uncached_input_tokens: 0,
                 now_ms: 0,
+                worker_reservation: WorkerReservationSlot::default(),
             },
             "affinity:model",
             0,
@@ -1183,8 +1923,8 @@ mod tests {
         .expect("independent selection");
         let selected = policy.next_healthy().expect("Model Target");
 
-        assert_eq!(selected.provider_id().as_str(), "research");
-        assert_eq!(selected.model().as_str(), "model");
+        assert_eq!(selected.provider_id().unwrap().as_str(), "research");
+        assert_eq!(selected.model().unwrap().as_str(), "model");
     }
 
     fn responses_request(items: Vec<AiItem>) -> AiRequest {
@@ -2073,5 +2813,1202 @@ mod tests {
         assert_eq!(costs(snapshot), Some((None, None)));
 
         gateway.shutdown().await;
+    }
+
+    struct MockWorkerRegistry {
+        process_id: stravia_worker_contract::PlatformProcessId,
+        config: crate::worker::WorkerControlPlaneConfig,
+        snapshots: parking_lot::RwLock<HashMap<String, WorkerRuntimeSnapshot>>,
+        events_tx: tokio::sync::broadcast::Sender<WorkerEvent>,
+        capacity_tx: tokio::sync::broadcast::Sender<crate::worker::WorkerCapacityChanged>,
+    }
+
+    impl MockWorkerRegistry {
+        fn new() -> Self {
+            let (events_tx, _) = tokio::sync::broadcast::channel(64);
+            let (capacity_tx, _) = tokio::sync::broadcast::channel(64);
+            Self {
+                process_id: stravia_worker_contract::PlatformProcessId::new("test-proc"),
+                config: crate::worker::WorkerControlPlaneConfig::default(),
+                snapshots: parking_lot::RwLock::new(HashMap::new()),
+                events_tx,
+                capacity_tx,
+            }
+        }
+
+        fn upsert_snapshot(&self, snapshot: WorkerRuntimeSnapshot) {
+            self.snapshots
+                .write()
+                .insert(snapshot.worker_id.clone(), snapshot);
+        }
+
+        fn update_slots(
+            &self,
+            worker_id: &str,
+            available_slots: u32,
+            total_slots: u32,
+            capability: WorkerCapability,
+            engine_id: &str,
+        ) {
+            let (slots, avail) = {
+                let mut guard = self.snapshots.write();
+                let snap = guard.get_mut(worker_id).expect("worker snapshot");
+                snap.capability_slots = vec![stravia_worker_contract::CapabilitySlot {
+                    capability,
+                    engine_id: Some(stravia_worker_contract::WorkerEngineId::new(engine_id)),
+                    total_slots,
+                    used_slots: total_slots.saturating_sub(available_slots),
+                    available_slots,
+                    loaded_models: Vec::new(),
+                }];
+                snap.capacity_version = snap.capacity_version.wrapping_add(1);
+                (
+                    snap.capability_slots.clone(),
+                    snap.available_capabilities.clone(),
+                )
+            };
+            let _ = self.capacity_tx.send(crate::worker::WorkerCapacityChanged {
+                worker_id: worker_id.to_owned(),
+                connection_state: WorkerRuntimeConnectionState::Online,
+                capability_slots: slots,
+                available_capabilities: avail,
+                timestamp_ms: 1_000,
+            });
+        }
+    }
+
+    #[async_trait]
+    impl WorkerConnectionRegistry for MockWorkerRegistry {
+        fn platform_process_id(&self) -> &stravia_worker_contract::PlatformProcessId {
+            &self.process_id
+        }
+
+        fn instance_id(&self) -> &str {
+            "test-instance"
+        }
+
+        fn config(&self) -> &crate::worker::WorkerControlPlaneConfig {
+            &self.config
+        }
+
+        async fn serve_connection(
+            &self,
+            _auth: crate::worker::AuthenticatedWorker,
+            _stream: crate::worker::WorkerControlStream,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+
+        async fn worker_runtime_state(&self, worker_id: &str) -> Option<WorkerRuntimeSnapshot> {
+            self.snapshots.read().get(worker_id).cloned()
+        }
+
+        async fn list_runtime_states(&self) -> Vec<WorkerRuntimeSnapshot> {
+            self.snapshots.read().values().cloned().collect()
+        }
+
+        async fn online_worker_ids(&self) -> Vec<String> {
+            self.snapshots
+                .read()
+                .iter()
+                .filter(|(_, s)| s.connection_state == WorkerRuntimeConnectionState::Online)
+                .map(|(id, _)| id.clone())
+                .collect()
+        }
+
+        async fn active_task_ids(&self, _worker_id: &str) -> Vec<stravia_worker_contract::TaskId> {
+            Vec::new()
+        }
+
+        fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<WorkerEvent> {
+            self.events_tx.subscribe()
+        }
+
+        fn subscribe_capacity_changes(
+            &self,
+        ) -> tokio::sync::broadcast::Receiver<crate::worker::WorkerCapacityChanged> {
+            self.capacity_tx.subscribe()
+        }
+
+        fn notify_worker_state_updated(&self, _worker: &crate::worker::WorkerRecord) {}
+
+        async fn submit_task(
+            &self,
+            _worker_id: &str,
+            _submit: stravia_worker_contract::TaskSubmit,
+        ) -> Result<crate::worker::WorkerTaskHandle, crate::worker::WorkerDispatchError> {
+            unreachable!()
+        }
+
+        async fn cancel_task(
+            &self,
+            _worker_id: &str,
+            _task_id: &stravia_worker_contract::TaskId,
+            _reason: stravia_worker_contract::TaskCancelReason,
+        ) -> Result<(), crate::worker::WorkerDispatchError> {
+            unreachable!()
+        }
+
+        async fn open_stream(
+            &self,
+            _worker_id: &str,
+            _open: stravia_worker_contract::OpenStream,
+            _timeout: Duration,
+        ) -> Result<(), crate::worker::WorkerDispatchError> {
+            unreachable!()
+        }
+
+        async fn component_preflight(
+            &self,
+            _worker_id: &str,
+            _req: stravia_worker_contract::ComponentPreflight,
+            _timeout: Duration,
+        ) -> Result<
+            stravia_worker_contract::ComponentPreflightResult,
+            crate::worker::WorkerDispatchError,
+        > {
+            unreachable!()
+        }
+
+        async fn component_install(
+            &self,
+            _worker_id: &str,
+            _install: stravia_worker_contract::ComponentInstall,
+        ) -> Result<crate::worker::WorkerComponentJobHandle, crate::worker::WorkerDispatchError>
+        {
+            unreachable!()
+        }
+
+        async fn component_uninstall(
+            &self,
+            _worker_id: &str,
+            _uninstall: stravia_worker_contract::ComponentUninstall,
+        ) -> Result<crate::worker::WorkerComponentJobHandle, crate::worker::WorkerDispatchError>
+        {
+            unreachable!()
+        }
+
+        async fn hub_resolve(
+            &self,
+            _worker_id: &str,
+            _req: stravia_worker_contract::HubResolveRequest,
+        ) -> Result<stravia_worker_contract::HubResolveResponse, crate::worker::WorkerDispatchError>
+        {
+            unreachable!()
+        }
+
+        async fn start_model_download(
+            &self,
+            _worker_id: &str,
+            _start: stravia_worker_contract::ModelDownloadStart,
+        ) -> Result<(), crate::worker::WorkerDispatchError> {
+            unreachable!()
+        }
+
+        async fn pause_model_download(
+            &self,
+            _worker_id: &str,
+            _job_id: &stravia_worker_contract::JobId,
+        ) -> Result<(), crate::worker::WorkerDispatchError> {
+            unreachable!()
+        }
+
+        async fn resume_model_download(
+            &self,
+            _worker_id: &str,
+            _job_id: &stravia_worker_contract::JobId,
+        ) -> Result<(), crate::worker::WorkerDispatchError> {
+            unreachable!()
+        }
+
+        async fn cancel_model_download(
+            &self,
+            _worker_id: &str,
+            _job_id: &stravia_worker_contract::JobId,
+            _cleanup_staging: bool,
+        ) -> Result<(), crate::worker::WorkerDispatchError> {
+            unreachable!()
+        }
+
+        async fn delete_model(
+            &self,
+            _worker_id: &str,
+            _req: stravia_worker_contract::ModelDeleteRequest,
+            _timeout: Duration,
+        ) -> Result<stravia_worker_contract::ModelDeleteResponse, crate::worker::WorkerDispatchError>
+        {
+            unreachable!()
+        }
+
+        async fn probe_local_models(
+            &self,
+            _worker_id: &str,
+            _req: stravia_worker_contract::ModelProbeLocalRequest,
+            _timeout: Duration,
+        ) -> Result<
+            stravia_worker_contract::ModelProbeLocalResponse,
+            crate::worker::WorkerDispatchError,
+        > {
+            unreachable!()
+        }
+
+        async fn import_local_models(
+            &self,
+            _worker_id: &str,
+            _req: stravia_worker_contract::ModelImportLocalRequest,
+            _timeout: Duration,
+        ) -> Result<
+            stravia_worker_contract::ModelImportLocalResponse,
+            crate::worker::WorkerDispatchError,
+        > {
+            unreachable!()
+        }
+
+        async fn storage_gc(
+            &self,
+            _worker_id: &str,
+            _req: stravia_worker_contract::StorageGcRequest,
+            _timeout: Duration,
+        ) -> Result<stravia_worker_contract::StorageGcResponse, crate::worker::WorkerDispatchError>
+        {
+            unreachable!()
+        }
+
+        async fn ext_request(
+            &self,
+            _worker_id: &str,
+            _req: stravia_worker_contract::ExtRequest,
+        ) -> Result<stravia_worker_contract::ExtResponse, crate::worker::WorkerDispatchError>
+        {
+            unreachable!()
+        }
+
+        async fn ext_cancel(
+            &self,
+            _worker_id: &str,
+            _cancel: stravia_worker_contract::ExtCancel,
+        ) -> Result<(), crate::worker::WorkerDispatchError> {
+            unreachable!()
+        }
+
+        async fn push_entitlement_update(
+            &self,
+            _worker_id: &str,
+        ) -> Result<
+            stravia_worker_contract::EffectiveEntitlementBundle,
+            crate::worker::WorkerDispatchError,
+        > {
+            unreachable!()
+        }
+
+        async fn send_drain_notice(
+            &self,
+            _worker_id: &str,
+            _draining: bool,
+            _reason: Option<String>,
+        ) -> Result<(), crate::worker::WorkerDispatchError> {
+            unreachable!()
+        }
+
+        async fn disconnect_worker(
+            &self,
+            _worker_id: &str,
+            _reason: Option<String>,
+        ) -> Result<(), crate::worker::WorkerDispatchError> {
+            unreachable!()
+        }
+
+        async fn rotate_worker_credential(
+            &self,
+            _worker_id: &str,
+            _grace_period: Option<Duration>,
+        ) -> Result<crate::worker::IssuedWorkerCredential, crate::worker::WorkerDispatchError>
+        {
+            unreachable!()
+        }
+
+        async fn broadcast_server_going_away(
+            &self,
+            _reconnect_after_ms: u64,
+            _reason: Option<String>,
+        ) {
+        }
+    }
+
+    fn worker_target(
+        worker_id: &str,
+        engine_id: &str,
+        model_id: &str,
+        priority: i32,
+        max_queue_wait_ms: Option<u64>,
+    ) -> TargetConfig {
+        TargetConfig {
+            purpose_mismatch: false,
+            route_purposes: Vec::new(),
+            id: format!("target-{worker_id}-{engine_id}-{model_id}").into(),
+            model_id: "route".into(),
+            destination: TargetDestination::worker(
+                worker_id.into(),
+                engine_id.into(),
+                model_id.into(),
+            ),
+            enabled: true,
+            priority,
+            first_token_timeout_ms: DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
+            target_retry_budget: DEFAULT_TARGET_RETRY_BUDGET,
+            target_cooldown_ms: DEFAULT_TARGET_COOLDOWN_MS,
+            max_queue_wait_ms,
+            created_at: String::new(),
+            config_mode: crate::db::models::TargetConfigMode::Shared,
+            thinking_level_map: Vec::new(),
+            model_name: None,
+        }
+    }
+
+    fn audio_route(purpose: RoutePurpose, targets: Vec<TargetConfig>) -> RouteConfig {
+        let mut r = route(targets);
+        r.purpose = Some(purpose);
+        r
+    }
+
+    fn online_snapshot(
+        worker_id: &str,
+        capability: WorkerCapability,
+        engine_id: &str,
+        model_id: &str,
+        purpose: ModelPurposeKind,
+        available_slots: u32,
+        total_slots: u32,
+    ) -> WorkerRuntimeSnapshot {
+        WorkerRuntimeSnapshot {
+            worker_id: worker_id.to_owned(),
+            connection_state: WorkerRuntimeConnectionState::Online,
+            runtime_id: None,
+            worker_software_version: Some("1.0.0".to_owned()),
+            negotiated_protocol: None,
+            entitlement: Some(stravia_worker_contract::EffectiveEntitlementBundle {
+                generation: 1,
+                node_policy: NodePolicy::default(),
+                official_grant: None,
+            }),
+            hardware_snapshot: None,
+            runtime_snapshot: None,
+            models: vec![stravia_worker_contract::WorkerModelSnapshot {
+                engine_id: stravia_worker_contract::WorkerEngineId::new(engine_id),
+                model_id: stravia_worker_contract::WorkerModelId::new(model_id),
+                install_state: ModelInstallState::Ready,
+                capabilities: stravia_worker_contract::ModelCapabilityMetadata {
+                    supported_purposes: vec![purpose],
+                    ..Default::default()
+                },
+                disk_bytes: 1024,
+                shared_blob_bytes: None,
+                source: None,
+            }],
+            capability_slots: vec![stravia_worker_contract::CapabilitySlot {
+                capability: capability.clone(),
+                engine_id: Some(stravia_worker_contract::WorkerEngineId::new(engine_id)),
+                total_slots,
+                used_slots: total_slots.saturating_sub(available_slots),
+                available_slots,
+                loaded_models: Vec::new(),
+            }],
+            capacity_version: 1,
+            available_capabilities: vec![capability],
+            telemetry: None,
+            active_task_ids: Vec::new(),
+            active_component_job_ids: Vec::new(),
+            active_download_job_ids: Vec::new(),
+            connected_at_ms: Some(1_000),
+            disconnected_at_ms: None,
+            grace_expires_at_ms: None,
+            last_seen_at_ms: Some(1_000),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn setup_worker(
+        storage: &DynStorage,
+        registry: &MockWorkerRegistry,
+        name: &str,
+        admin_state: WorkerAdminState,
+        capability: WorkerCapability,
+        engine_id: &str,
+        model_id: &str,
+        purpose: ModelPurposeKind,
+        available_slots: u32,
+    ) -> String {
+        let record = storage
+            .workers()
+            .create_worker(crate::worker::CreateWorker {
+                deployment_mode: stravia_worker_contract::DeploymentMode::Remote,
+                name: name.to_owned(),
+                notes: String::new(),
+                tags: Vec::new(),
+                admin_state,
+                node_policy: NodePolicy::default(),
+                cost_config_json: None,
+            })
+            .await
+            .expect("create worker");
+        storage
+            .workers()
+            .sync_worker_models(
+                &record.id,
+                &[crate::worker::ReportedWorkerModel {
+                    engine_id: engine_id.to_owned(),
+                    model_id: model_id.to_owned(),
+                    install_state: ModelInstallState::Ready,
+                    capabilities: stravia_worker_contract::ModelCapabilityMetadata {
+                        supported_purposes: vec![purpose.clone()],
+                        ..Default::default()
+                    },
+                    source: None,
+                    disk_bytes: 1024,
+                    last_reported_at: 1_000,
+                }],
+                1_000,
+            )
+            .await
+            .expect("sync worker models");
+        registry.upsert_snapshot(online_snapshot(
+            &record.id,
+            capability,
+            engine_id,
+            model_id,
+            purpose,
+            available_slots,
+            available_slots.max(1),
+        ));
+        record.id
+    }
+
+    fn worker_fixture(storage: DynStorage, registry: Arc<MockWorkerRegistry>) -> Fixture {
+        let mut f = fixture(storage, no_continuation());
+        f.selector = f.selector.with_worker_registry(registry);
+        f
+    }
+
+    #[tokio::test]
+    async fn worker_layered_eligibility_filtering() {
+        let storage = memory();
+        let registry = Arc::new(MockWorkerRegistry::new());
+        let f = worker_fixture(storage.clone(), registry.clone());
+
+        // Helper worker that stays completely eligible (backup).
+        let w_ok = setup_worker(
+            &storage,
+            &registry,
+            "ok",
+            WorkerAdminState::Active,
+            WorkerCapability::Tts,
+            "kokoro",
+            "v1",
+            ModelPurposeKind::AudioSpeech,
+            1,
+        )
+        .await;
+
+        // 1. AdminState != Active (Pending, Draining, Disabled, Revoked) must be filtered.
+        let mut non_active_ids = Vec::new();
+        for state in [
+            WorkerAdminState::Pending,
+            WorkerAdminState::Draining,
+            WorkerAdminState::Disabled,
+            WorkerAdminState::Revoked,
+        ] {
+            let wid = setup_worker(
+                &storage,
+                &registry,
+                &format!("admin-{state:?}"),
+                state,
+                WorkerCapability::Tts,
+                "kokoro",
+                "v1",
+                ModelPurposeKind::AudioSpeech,
+                1,
+            )
+            .await;
+            non_active_ids.push(wid);
+        }
+
+        // 2. ConnectionState != Online (Offline + ReconnectingGrace) must be filtered.
+        let w_offline = setup_worker(
+            &storage,
+            &registry,
+            "offline",
+            WorkerAdminState::Active,
+            WorkerCapability::Tts,
+            "kokoro",
+            "v1",
+            ModelPurposeKind::AudioSpeech,
+            1,
+        )
+        .await;
+        registry
+            .snapshots
+            .write()
+            .get_mut(&w_offline)
+            .unwrap()
+            .connection_state = WorkerRuntimeConnectionState::Offline;
+
+        let w_grace = setup_worker(
+            &storage,
+            &registry,
+            "grace",
+            WorkerAdminState::Active,
+            WorkerCapability::Tts,
+            "kokoro",
+            "v1",
+            ModelPurposeKind::AudioSpeech,
+            1,
+        )
+        .await;
+        registry
+            .snapshots
+            .write()
+            .get_mut(&w_grace)
+            .unwrap()
+            .connection_state = WorkerRuntimeConnectionState::ReconnectingGrace;
+
+        // 3. Entitlement / NodePolicy disallowing capability.
+        let w_denied = setup_worker(
+            &storage,
+            &registry,
+            "entitlement-denied",
+            WorkerAdminState::Active,
+            WorkerCapability::Tts,
+            "kokoro",
+            "v1",
+            ModelPurposeKind::AudioSpeech,
+            1,
+        )
+        .await;
+        registry
+            .snapshots
+            .write()
+            .get_mut(&w_denied)
+            .unwrap()
+            .entitlement = Some(stravia_worker_contract::EffectiveEntitlementBundle {
+            generation: 2,
+            node_policy: NodePolicy {
+                allowed_capabilities: Some(vec![WorkerCapability::Stt]),
+                ..Default::default()
+            },
+            official_grant: None,
+        });
+
+        // 4. WorkerModel install_state != Ready (Unavailable).
+        let w_unready = setup_worker(
+            &storage,
+            &registry,
+            "unready",
+            WorkerAdminState::Active,
+            WorkerCapability::Tts,
+            "kokoro",
+            "v1",
+            ModelPurposeKind::AudioSpeech,
+            1,
+        )
+        .await;
+        storage
+            .workers()
+            .sync_worker_models(&w_unready, &[], 2_000)
+            .await
+            .unwrap();
+
+        // 5. selection_policy == ForceDisabled.
+        let w_forced_off = setup_worker(
+            &storage,
+            &registry,
+            "force-disabled",
+            WorkerAdminState::Active,
+            WorkerCapability::Tts,
+            "kokoro",
+            "v1",
+            ModelPurposeKind::AudioSpeech,
+            1,
+        )
+        .await;
+        storage
+            .workers()
+            .update_worker_model_operations(
+                &w_forced_off,
+                "kokoro",
+                "v1",
+                crate::worker::UpdateWorkerModelOperations {
+                    selection_policy: Some(WorkerModelSelectionPolicy::ForceDisabled),
+                    ..Default::default()
+                },
+                1_000,
+            )
+            .await
+            .unwrap();
+
+        // 6. Wrong purpose model (STT model mounted on AudioSpeech route, or Inference route).
+        let w_stt = setup_worker(
+            &storage,
+            &registry,
+            "stt-only",
+            WorkerAdminState::Active,
+            WorkerCapability::Stt,
+            "whisper",
+            "large-v3",
+            ModelPurposeKind::AudioTranscription,
+            1,
+        )
+        .await;
+
+        let mut targets: Vec<TargetConfig> = non_active_ids
+            .iter()
+            .map(|id| worker_target(id, "kokoro", "v1", 100, None))
+            .collect();
+        targets.push(worker_target(&w_offline, "kokoro", "v1", 100, None));
+        targets.push(worker_target(&w_grace, "kokoro", "v1", 100, None));
+        targets.push(worker_target(&w_denied, "kokoro", "v1", 100, None));
+        targets.push(worker_target(&w_unready, "kokoro", "v1", 100, None));
+        targets.push(worker_target(&w_forced_off, "kokoro", "v1", 100, None));
+        targets.push(worker_target(&w_stt, "whisper", "large-v3", 100, None));
+        targets.push(worker_target(&w_ok, "kokoro", "v1", 0, None));
+
+        // 7. Also add an eligible Worker that is currently in cooldown!
+        let w_cooling = setup_worker(
+            &storage,
+            &registry,
+            "cooling",
+            WorkerAdminState::Active,
+            WorkerCapability::Tts,
+            "kokoro",
+            "v1",
+            ModelPurposeKind::AudioSpeech,
+            1,
+        )
+        .await;
+        let cooling_target = worker_target(&w_cooling, "kokoro", "v1", 50, None);
+        let cooling_key = persisted_target_key(&cooling_target);
+        f.policy_state
+            .record_failure(&cooling_key, 0, 0, 60_000)
+            .expect("cooldown recorded");
+        targets.push(cooling_target);
+
+        let route_tts = audio_route(RoutePurpose::AudioSpeech, targets);
+        let mut policy = f
+            .selector
+            .select_independent(
+                &principal(),
+                &route_tts,
+                0,
+                false,
+                None,
+                &CooldownAttempts::default(),
+            )
+            .await
+            .expect("only w_ok remains eligible");
+        let picked = policy.next_healthy().expect("w_ok");
+        assert_eq!(picked.worker_id().unwrap().as_str(), w_ok);
+        assert!(policy.next_healthy().is_none());
+
+        // Reject STT-as-Inference even when Worker is Online + Ready.
+        let route_inf = route(vec![worker_target(&w_stt, "whisper", "large-v3", 10, None)]);
+        let err = f
+            .selector
+            .select(
+                &principal(),
+                &route_inf,
+                &request(),
+                None,
+                None,
+                0,
+                &CooldownAttempts::default(),
+                &crate::router::GenerationParentTarget::Unresolved,
+            )
+            .await
+            .err()
+            .expect("STT worker must be rejected on Inference route");
+        assert!(matches!(err, SelectionError::NoEligibleTarget));
+    }
+
+    #[tokio::test]
+    async fn busy_worker_fast_failovers_with_zero_wait_when_idle_backup_exists() {
+        tokio::time::pause();
+        let storage = memory();
+        let registry = Arc::new(MockWorkerRegistry::new());
+        let f = worker_fixture(storage.clone(), registry.clone());
+
+        let w_busy = setup_worker(
+            &storage,
+            &registry,
+            "busy",
+            WorkerAdminState::Active,
+            WorkerCapability::Tts,
+            "kokoro",
+            "v1",
+            ModelPurposeKind::AudioSpeech,
+            0, // busy: 0 available slots, no max_queue_wait_ms
+        )
+        .await;
+        let w_idle = setup_worker(
+            &storage,
+            &registry,
+            "idle-backup",
+            WorkerAdminState::Active,
+            WorkerCapability::Tts,
+            "kokoro",
+            "v1",
+            ModelPurposeKind::AudioSpeech,
+            1,
+        )
+        .await;
+
+        let route_tts = audio_route(
+            RoutePurpose::AudioSpeech,
+            vec![
+                worker_target(&w_busy, "kokoro", "v1", 10, None),
+                worker_target(&w_idle, "kokoro", "v1", 0, None),
+            ],
+        );
+        let cache = tokio::sync::RwLock::new(crate::router::RouteCache {
+            models: vec![route_tts],
+        });
+        let rpm = TargetAdmission::default();
+        let started = Instant::now();
+        let mut policy = f
+            .selector
+            .select_independent_with_worker_queue(
+                &cache,
+                &rpm,
+                &RootRequest::default(),
+                &principal(),
+                "route-id",
+                0,
+                false,
+                None,
+                &HashSet::new(),
+                &CancellationToken::new(),
+                &Deadline::from_now(Duration::from_secs(30)),
+            )
+            .await
+            .expect("immediate fast failover");
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(
+            policy.next_healthy().unwrap().worker_id().unwrap().as_str(),
+            w_idle
+        );
+    }
+
+    #[tokio::test]
+    async fn solo_busy_worker_queues_and_wakes_on_capacity_update_and_local_release() {
+        let storage = memory();
+        let registry = Arc::new(MockWorkerRegistry::new());
+        let f = worker_fixture(storage.clone(), registry.clone());
+
+        let w_solo = setup_worker(
+            &storage,
+            &registry,
+            "solo",
+            WorkerAdminState::Active,
+            WorkerCapability::Tts,
+            "kokoro",
+            "v1",
+            ModelPurposeKind::AudioSpeech,
+            0,
+        )
+        .await;
+        let route_tts = audio_route(
+            RoutePurpose::AudioSpeech,
+            vec![worker_target(&w_solo, "kokoro", "v1", 10, Some(5_000))],
+        );
+        let cache = Arc::new(tokio::sync::RwLock::new(crate::router::RouteCache {
+            models: vec![route_tts],
+        }));
+        let rpm = TargetAdmission::default();
+
+        // 1. CapacityUpdate wakes queued waiter immediately.
+        let selector_clone = f.selector.clone();
+        let cache_clone = cache.clone();
+        let rpm_clone = rpm.clone();
+        let waiter = tokio::spawn(async move {
+            selector_clone
+                .select_independent_with_worker_queue(
+                    &cache_clone,
+                    &rpm_clone,
+                    &RootRequest::default(),
+                    &principal(),
+                    "route-id",
+                    0,
+                    false,
+                    None,
+                    &HashSet::new(),
+                    &CancellationToken::new(),
+                    &Deadline::from_now(Duration::from_secs(10)),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !waiter.is_finished(),
+            "waiter must block while solo worker is busy"
+        );
+        registry.update_slots(&w_solo, 1, 1, WorkerCapability::Tts, "kokoro");
+
+        let mut policy = waiter.await.unwrap().expect("woken by CapacityUpdate");
+        assert_eq!(
+            policy.next_healthy().unwrap().worker_id().unwrap().as_str(),
+            w_solo
+        );
+
+        // 2. While `policy` holds the 1 effective slot in RoutePolicyState (no CapacityUpdate yet),
+        //    a second waiter blocks, then wakes immediately when `policy` drops locally!
+        let selector_clone = f.selector.clone();
+        let cache_clone = cache.clone();
+        let rpm_clone = rpm.clone();
+        let waiter2 = tokio::spawn(async move {
+            selector_clone
+                .select_independent_with_worker_queue(
+                    &cache_clone,
+                    &rpm_clone,
+                    &RootRequest::default(),
+                    &principal(),
+                    "route-id",
+                    0,
+                    false,
+                    None,
+                    &HashSet::new(),
+                    &CancellationToken::new(),
+                    &Deadline::from_now(Duration::from_secs(10)),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !waiter2.is_finished(),
+            "waiter2 must block while local reservation consumes the 1 slot"
+        );
+        drop(policy);
+        let mut policy2 = waiter2
+            .await
+            .unwrap()
+            .expect("woken by local reservation drop");
+        assert_eq!(
+            policy2
+                .next_healthy()
+                .unwrap()
+                .worker_id()
+                .unwrap()
+                .as_str(),
+            w_solo
+        );
+    }
+
+    #[tokio::test]
+    async fn preferred_busy_worker_with_max_queue_wait_ms_waits_then_falls_back_or_wins() {
+        tokio::time::pause();
+        let storage = memory();
+        let registry = Arc::new(MockWorkerRegistry::new());
+        let f = worker_fixture(storage.clone(), registry.clone());
+
+        let w_pref = setup_worker(
+            &storage,
+            &registry,
+            "preferred",
+            WorkerAdminState::Active,
+            WorkerCapability::Tts,
+            "kokoro",
+            "v1",
+            ModelPurposeKind::AudioSpeech,
+            0,
+        )
+        .await;
+        let w_backup = setup_worker(
+            &storage,
+            &registry,
+            "backup",
+            WorkerAdminState::Active,
+            WorkerCapability::Tts,
+            "kokoro",
+            "v1",
+            ModelPurposeKind::AudioSpeech,
+            1,
+        )
+        .await;
+        let route_tts = audio_route(
+            RoutePurpose::AudioSpeech,
+            vec![
+                worker_target(&w_pref, "kokoro", "v1", 10, Some(100)),
+                worker_target(&w_backup, "kokoro", "v1", 0, None),
+            ],
+        );
+        let cache = Arc::new(tokio::sync::RwLock::new(crate::router::RouteCache {
+            models: vec![route_tts],
+        }));
+        let rpm = TargetAdmission::default();
+
+        // Case A: preferred remains busy past 100ms -> falls back to backup after 100ms.
+        let started = Instant::now();
+        let mut policy = f
+            .selector
+            .select_independent_with_worker_queue(
+                &cache,
+                &rpm,
+                &RootRequest::default(),
+                &principal(),
+                "route-id",
+                0,
+                false,
+                None,
+                &HashSet::new(),
+                &CancellationToken::new(),
+                &Deadline::from_now(Duration::from_secs(10)),
+            )
+            .await
+            .expect("falls back after preferred wait");
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert_eq!(
+            policy.next_healthy().unwrap().worker_id().unwrap().as_str(),
+            w_backup
+        );
+        drop(policy);
+
+        // Case B: preferred gets CapacityUpdate before 100ms -> wins immediately!
+        let registry_clone = registry.clone();
+        let w_pref_clone = w_pref.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            registry_clone.update_slots(&w_pref_clone, 1, 1, WorkerCapability::Tts, "kokoro");
+        });
+        let started = Instant::now();
+        let mut policy = f
+            .selector
+            .select_independent_with_worker_queue(
+                &cache,
+                &rpm,
+                &RootRequest::default(),
+                &principal(),
+                "route-id",
+                0,
+                false,
+                None,
+                &HashSet::new(),
+                &CancellationToken::new(),
+                &Deadline::from_now(Duration::from_secs(10)),
+            )
+            .await
+            .expect("preferred worker wins on early CapacityUpdate");
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(
+            policy.next_healthy().unwrap().worker_id().unwrap().as_str(),
+            w_pref
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_queue_cancel_timeout_cooldown_wakeup_and_queue_full_errors() {
+        let storage = memory();
+        let registry = Arc::new(MockWorkerRegistry::new());
+        let f = worker_fixture(storage.clone(), registry.clone());
+
+        let w_busy = setup_worker(
+            &storage,
+            &registry,
+            "busy",
+            WorkerAdminState::Active,
+            WorkerCapability::Stt,
+            "whisper",
+            "large-v3",
+            ModelPurposeKind::AudioTranscription,
+            0,
+        )
+        .await;
+        let route_stt = audio_route(
+            RoutePurpose::AudioTranscription,
+            vec![worker_target(&w_busy, "whisper", "large-v3", 10, Some(80))],
+        );
+        let cache = Arc::new(tokio::sync::RwLock::new(crate::router::RouteCache {
+            models: vec![route_stt],
+        }));
+
+        let rpm = TargetAdmission::default();
+        rpm.configure(crate::rpm::RpmConfig {
+            queue_capacity: 1,
+            total_wait_ms: 500,
+            preferred_wait_ms: 100,
+            destinations: Vec::new(),
+        });
+
+        // 1. Waiter 1 occupies the single queue slot; Waiter 2 immediately gets `worker_queue_full`.
+        let cancel1 = CancellationToken::new();
+        let selector1 = f.selector.clone();
+        let cache1 = cache.clone();
+        let rpm1 = rpm.clone();
+        let cancel1_clone = cancel1.clone();
+        let waiter1 = tokio::spawn(async move {
+            selector1
+                .select_independent_with_worker_queue(
+                    &cache1,
+                    &rpm1,
+                    &RootRequest::default(),
+                    &principal(),
+                    "route-id",
+                    0,
+                    false,
+                    None,
+                    &HashSet::new(),
+                    &cancel1_clone,
+                    &Deadline::from_now(Duration::from_secs(10)),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let err2 = f
+            .selector
+            .select_independent_with_worker_queue(
+                &cache,
+                &rpm,
+                &RootRequest::default(),
+                &principal(),
+                "route-id",
+                0,
+                false,
+                None,
+                &HashSet::new(),
+                &CancellationToken::new(),
+                &Deadline::from_now(Duration::from_secs(10)),
+            )
+            .await
+            .err()
+            .expect("queue capacity=1 must reject 2nd waiter");
+        assert_eq!(err2.code, "worker_queue_full");
+
+        // 2. Cancelling waiter 1 returns `cancelled` and releases its queue slot.
+        cancel1.cancel();
+        let err1 = waiter1.await.unwrap().err().expect("waiter 1 cancelled");
+        assert_eq!(err1.code, "cancelled");
+
+        // 3. Waiter 3 enters the freed slot and hits max_queue_wait_ms = 80ms -> `worker_slot_busy`.
+        let err3 = f
+            .selector
+            .select_independent_with_worker_queue(
+                &cache,
+                &rpm,
+                &RootRequest::default(),
+                &principal(),
+                "route-id",
+                0,
+                false,
+                None,
+                &HashSet::new(),
+                &CancellationToken::new(),
+                &Deadline::from_now(Duration::from_secs(10)),
+            )
+            .await
+            .err()
+            .expect("wait timeout must return worker_slot_busy");
+        assert_eq!(err3.code, "worker_slot_busy");
+
+        // 4. Tight request deadline returns `deadline_exceeded`.
+        let err4 = f
+            .selector
+            .select_independent_with_worker_queue(
+                &cache,
+                &rpm,
+                &RootRequest::default(),
+                &principal(),
+                "route-id",
+                0,
+                false,
+                None,
+                &HashSet::new(),
+                &CancellationToken::new(),
+                &Deadline::from_now(Duration::from_millis(15)),
+            )
+            .await
+            .err()
+            .expect("short deadline must return deadline_exceeded");
+        assert_eq!(err4.code, "deadline_exceeded");
+
+        // 5. Cooldown wakeup: when backup target cooldown expires BEFORE busy worker's budget,
+        //    queued request wakes up at cooldown expiry and dispatches backup instead of prematurely
+        //    returning `worker_slot_busy`!
+        let w_cooling = setup_worker(
+            &storage,
+            &registry,
+            "cooling-backup",
+            WorkerAdminState::Active,
+            WorkerCapability::Stt,
+            "whisper",
+            "large-v3",
+            ModelPurposeKind::AudioTranscription,
+            1,
+        )
+        .await;
+        let t_cooling = worker_target(&w_cooling, "whisper", "large-v3", 0, None);
+        let cooling_key = persisted_target_key(&t_cooling);
+        f.policy_state
+            .record_failure(&cooling_key, 0, 0, 40)
+            .expect("40ms cooldown");
+        let route_with_cooling = audio_route(
+            RoutePurpose::AudioTranscription,
+            vec![
+                worker_target(&w_busy, "whisper", "large-v3", 10, Some(5_000)),
+                t_cooling,
+            ],
+        );
+        cache.write().await.models = vec![route_with_cooling];
+
+        let mut recovered = f
+            .selector
+            .select_independent_with_worker_queue(
+                &cache,
+                &rpm,
+                &RootRequest::default(),
+                &principal(),
+                "route-id",
+                0,
+                false,
+                None,
+                &HashSet::new(),
+                &CancellationToken::new(),
+                &Deadline::from_now(Duration::from_secs(10)),
+            )
+            .await
+            .expect("wakes on earliest_cooldown_ms and dispatches recovered target");
+        assert_eq!(
+            recovered
+                .next_healthy()
+                .unwrap()
+                .worker_id()
+                .unwrap()
+                .as_str(),
+            w_cooling
+        );
+        drop(recovered);
+
+        // 6. Explicit max_queue_wait_ms = Some(0) on solo busy worker fails immediately without waiting.
+        cache.write().await.models = vec![audio_route(
+            RoutePurpose::AudioTranscription,
+            vec![worker_target(&w_busy, "whisper", "large-v3", 10, Some(0))],
+        )];
+        let started = Instant::now();
+        let err5 = f
+            .selector
+            .select_independent_with_worker_queue(
+                &cache,
+                &rpm,
+                &RootRequest::default(),
+                &principal(),
+                "route-id",
+                0,
+                false,
+                None,
+                &HashSet::new(),
+                &CancellationToken::new(),
+                &Deadline::from_now(Duration::from_secs(10)),
+            )
+            .await
+            .err()
+            .expect("explicit max_queue_wait_ms=0 must fail immediately");
+        assert_eq!(err5.code, "worker_slot_busy");
+        assert!(started.elapsed() < Duration::from_millis(50));
     }
 }

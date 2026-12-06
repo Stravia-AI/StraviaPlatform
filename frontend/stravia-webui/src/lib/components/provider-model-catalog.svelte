@@ -504,7 +504,9 @@ onDestroy(() => {
 function modelReferences(modelId: string): Array<{ route: Route; target: Route['targets'][number] }> {
   return routes.flatMap((route) =>
     route.targets
-      .filter((target) => target.provider_id === providerId && target.model === modelId)
+      .filter(
+        (target) => target.backend_kind === 'provider' && target.provider_id === providerId && target.model === modelId,
+      )
       .map((target) => ({ route, target })),
   )
 }
@@ -569,7 +571,7 @@ async function addModelToRoute(model: ProviderModelSummary): Promise<void> {
   addingRouteModelId = model.id
   try {
     const existingRoute = routeForModel(model.id)
-    await admin.models.bind({ provider_id: providerId, provider_model_id: model.id })
+    await admin.models.bind({ backend_kind: 'provider', provider_id: providerId, model: model.id })
     if (existingRoute) {
       toast.success(m.provider_model_catalog_model_target_added({ id: model.id }))
     } else {

@@ -1654,7 +1654,10 @@ async fn binding_impacts(
     let mut impacts = Vec::new();
     for route in gw.storage.routes().list().await? {
         for target in route.targets {
-            let Some(provider) = providers.get(target.provider_id().as_str()) else {
+            let Some((provider_id, model_id)) = target.destination.as_provider() else {
+                continue;
+            };
+            let Some(provider) = providers.get(provider_id.as_str()) else {
                 continue;
             };
             let descriptor = provider.vendor.as_ref().and_then(|id| profiles.get(id));
@@ -1690,7 +1693,7 @@ async fn binding_impacts(
                         channel.capabilities.contains(&capability)
                             && match capability {
                                 Capability::Search | Capability::MediaImage => {
-                                    let model = target.model().trim();
+                                    let model = model_id.as_str().trim();
                                     !model.is_empty() && model != "*"
                                 }
                                 _ => true,
@@ -1700,7 +1703,7 @@ async fn binding_impacts(
                     impacts.push(PluginBindingImpact {
                         route_id: route.model_id.clone().into(),
                         provider_id: provider.id.clone(),
-                        upstream_model: target.model().clone().into(),
+                        upstream_model: model_id.clone().into(),
                         capability: capability.as_str().to_owned(),
                     });
                 }

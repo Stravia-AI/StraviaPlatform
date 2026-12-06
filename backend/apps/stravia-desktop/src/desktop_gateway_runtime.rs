@@ -21,11 +21,13 @@ use tokio::sync::{Mutex, RwLock};
 const FIXED_PORT_KEY: &str = "fixed_port";
 const EXTERNAL_ACCESS_KEY: &str = "external_access";
 const SILENT_START_KEY: &str = "silent_start";
+const WORKER_ENABLED_KEY: &str = "worker_enabled";
+const WORKER_RUNTIME_ROOT_KEY: &str = "worker_runtime_root";
 const BACKGROUND_ARG: &str = "--background";
 const DEVELOPMENT_RUNTIME_DIR: &str = ".stravia-dev";
 const E2E_RUNTIME_DIR: &str = ".stravia-desktop-e2e";
 const MIN_FIXED_PORT: u16 = 1024;
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const REBIND_ATTEMPTS: u32 = 40;
 const REBIND_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -36,11 +38,13 @@ pub(crate) enum PortPreferenceLoad {
     Fixed(u16),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DesktopPreferences {
     pub fixed_port: PortPreferenceLoad,
     pub external_access: bool,
     pub silent_start: bool,
+    pub worker_enabled: bool,
+    pub worker_runtime_root: Option<PathBuf>,
 }
 
 impl Default for DesktopPreferences {
@@ -49,6 +53,8 @@ impl Default for DesktopPreferences {
             fixed_port: PortPreferenceLoad::Missing,
             external_access: false,
             silent_start: false,
+            worker_enabled: false,
+            worker_runtime_root: None,
         }
     }
 }
@@ -131,6 +137,9 @@ pub(crate) trait DesktopPreferenceStore: Send + Sync {
     fn save_fixed_port(&self, port: u16) -> Result<(), String>;
     fn save_external_access(&self, enabled: bool) -> Result<(), String>;
     fn save_silent_start(&self, enabled: bool) -> Result<(), String>;
+    fn save_worker_enabled(&self, enabled: bool) -> Result<(), String>;
+    #[allow(dead_code)] // Used by Ticket 04 runtime-root migration.
+    fn save_worker_runtime_root(&self, root: Option<&Path>) -> Result<(), String>;
 }
 
 struct TauriDesktopPreferenceStore {
@@ -145,6 +154,14 @@ impl TauriDesktopPreferenceStore {
             .unwrap_or(false)
     }
 
+    fn optional_path(&self, key: &str) -> Option<PathBuf> {
+        self.store
+            .get(key)
+            .and_then(|value| value.as_str().map(str::trim).map(ToOwned::to_owned))
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    }
+
     fn set_and_save(&self, key: &str, value: serde_json::Value) -> Result<(), String> {
         let previous = self.store.get(key);
         self.store.set(key, value);
@@ -154,6 +171,18 @@ impl TauriDesktopPreferenceStore {
                 None => {
                     self.store.delete(key);
                 }
+            }
+            return Err(error.to_string());
+        }
+        Ok(())
+    }
+
+    fn delete_and_save(&self, key: &str) -> Result<(), String> {
+        let previous = self.store.get(key);
+        self.store.delete(key);
+        if let Err(error) = self.store.save() {
+            if let Some(value) = previous {
+                self.store.set(key, value);
             }
             return Err(error.to_string());
         }
@@ -190,6 +219,8 @@ impl DesktopPreferenceStore for TauriDesktopPreferenceStore {
             fixed_port,
             external_access: self.flag(EXTERNAL_ACCESS_KEY),
             silent_start: self.flag(SILENT_START_KEY),
+            worker_enabled: self.flag(WORKER_ENABLED_KEY),
+            worker_runtime_root: self.optional_path(WORKER_RUNTIME_ROOT_KEY),
         })
     }
 
@@ -203,6 +234,20 @@ impl DesktopPreferenceStore for TauriDesktopPreferenceStore {
 
     fn save_silent_start(&self, enabled: bool) -> Result<(), String> {
         self.set_and_save(SILENT_START_KEY, serde_json::json!(enabled))
+    }
+
+    fn save_worker_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.set_and_save(WORKER_ENABLED_KEY, serde_json::json!(enabled))
+    }
+
+    fn save_worker_runtime_root(&self, root: Option<&Path>) -> Result<(), String> {
+        match root {
+            Some(path) => self.set_and_save(
+                WORKER_RUNTIME_ROOT_KEY,
+                serde_json::json!(path.to_string_lossy().into_owned()),
+            ),
+            None => self.delete_and_save(WORKER_RUNTIME_ROOT_KEY),
+        }
     }
 }
 
@@ -1079,14 +1124,14 @@ impl DesktopGatewayRuntime {
             inner.state = fixed_state(current_port, port, inner.state.external_access);
             (old_server, inner.state.clone())
         };
-        if let Some(old_server) = old_server {
-            self.drain_server(old_server);
-        }
         let publisher = self.switch_publisher.read().clone();
         if let Some(publisher) = publisher
             && let Err(error) = publisher.publish(current_port)
         {
             tracing::warn!(%error, "failed to publish desktop port switch");
+        }
+        if let Some(old_server) = old_server {
+            self.drain_server(old_server);
         }
         state
     }

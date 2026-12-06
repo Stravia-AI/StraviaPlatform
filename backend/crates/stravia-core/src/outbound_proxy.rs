@@ -336,6 +336,81 @@ impl ResolvedOutboundProxy {
             &stravia_runtime_contract::protocol::ir::canonical::hash_bytes(&encoded),
         ))
     }
+
+    pub fn fetch_proxy_resolver(
+        &self,
+    ) -> Result<Arc<dyn stravia_web_access::fetch::resource::FetchProxyResolver>, String> {
+        match self {
+            Self::Direct => Ok(Arc::new(
+                stravia_web_access::fetch::resource::DirectProxyResolver,
+            )),
+            Self::Explicit { url, force_http1 } => {
+                validate_proxy_url(url).map_err(|error| error.to_string())?;
+                let parsed = reqwest::Url::parse(url.trim())
+                    .map_err(|_| "invalid outbound proxy URL".to_owned())?;
+                Ok(Arc::new(ResolvedFetchProxyResolver::Explicit {
+                    url: parsed,
+                    force_http1: *force_http1,
+                }))
+            }
+            Self::System(source) => Ok(Arc::new(ResolvedFetchProxyResolver::System {
+                matcher: Arc::new(system_proxy_matcher(*source)),
+            })),
+        }
+    }
+}
+
+enum ResolvedFetchProxyResolver {
+    Explicit {
+        url: reqwest::Url,
+        force_http1: bool,
+    },
+    System {
+        matcher: Arc<Matcher>,
+    },
+}
+
+impl stravia_web_access::fetch::resource::FetchProxyResolver for ResolvedFetchProxyResolver {
+    fn resolve(
+        &self,
+        url: &url::Url,
+    ) -> Result<
+        stravia_web_access::fetch::resource::FetchProxyTarget,
+        stravia_web_access::fetch::FetchError,
+    > {
+        match self {
+            Self::Explicit {
+                url: proxy_url,
+                force_http1,
+            } => Ok(
+                stravia_web_access::fetch::resource::FetchProxyTarget::Proxy {
+                    url: proxy_url.clone(),
+                    force_http1: *force_http1,
+                },
+            ),
+            Self::System { matcher } => {
+                let uri: http::Uri = url.as_str().parse().map_err(|_| {
+                    stravia_web_access::fetch::FetchError::proxy_unavailable(
+                        "target URL is incompatible with system proxy matcher",
+                    )
+                })?;
+                let Some(intercept) = matcher.intercept(&uri) else {
+                    return Ok(stravia_web_access::fetch::resource::FetchProxyTarget::Direct);
+                };
+                let proxy_url = intercept_to_url(&intercept).ok_or_else(|| {
+                    stravia_web_access::fetch::FetchError::proxy_unavailable(
+                        "system outbound proxy URL is invalid",
+                    )
+                })?;
+                Ok(
+                    stravia_web_access::fetch::resource::FetchProxyTarget::Proxy {
+                        url: proxy_url,
+                        force_http1: false,
+                    },
+                )
+            }
+        }
+    }
 }
 
 pub fn system_proxy_matcher(source: SystemProxySource) -> Matcher {

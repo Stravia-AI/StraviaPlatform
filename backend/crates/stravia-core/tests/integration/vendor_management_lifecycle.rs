@@ -396,12 +396,15 @@ async fn create_route(
             balance: None,
             targets: vec![stravia_core::db::models::CreateTarget {
                 provider_id: provider_id.into(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: MODEL_ID.into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -1311,13 +1314,16 @@ async fn suspended_allowance_returns_native_quota_errors_without_dispatch_or_ret
         )
         .await?;
     assert!(saved.targets[0].enabled);
-    assert!(
+    assert!(matches!(
         gateway
             .admin()
             .get_model_target_statuses(&route.model_id)
-            .await?[0]
-            .allowance_suspended
-    );
+            .await?[0],
+        stravia_core::admin::RouteTargetStatus::Provider {
+            allowance_suspended: true,
+            ..
+        }
+    ));
     gateway.admin().observation_flush().await?;
     let failed = gateway.admin().client_errors(Default::default()).await?;
     assert!(
@@ -1367,12 +1373,15 @@ async fn suspended_provider_fails_over_without_upstream_attempt_and_returns_afte
                 .into_iter()
                 .map(|(id, priority)| stravia_core::db::models::CreateTarget {
                     provider_id: id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: MODEL_ID.into(),
                     enabled: true,
                     priority: Some(priority),
                     first_token_timeout_ms: None,
                     target_retry_budget: None,
                     target_cooldown_ms: None,
+                    max_queue_wait_ms: None,
                     config_mode: None,
                     thinking_level_map: Vec::new(),
                 })
@@ -1416,12 +1425,15 @@ async fn suspended_provider_fails_over_without_upstream_attempt_and_returns_afte
             .enumerate()
             .map(|(index, id)| stravia_core::db::models::CreateTarget {
                 provider_id: id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: MODEL_ID.into(),
                 enabled: index != 0 || primary_enabled,
                 priority: Some(1 - index as i32),
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             })
@@ -1451,7 +1463,7 @@ async fn suspended_provider_fails_over_without_upstream_attempt_and_returns_afte
             .await?
             .targets
             .iter()
-            .find(|target| *target.provider_id() == first.id)
+            .find(|target| target.provider_id().is_some_and(|id| *id == first.id))
             .unwrap()
             .enabled
     );
@@ -1826,8 +1838,14 @@ async fn allowance_guards_preserve_enabled_intent_models_and_credential_invalid_
         .admin()
         .get_model_target_statuses(&route.model_id)
         .await?;
-    assert!(statuses[0].credential_invalid);
-    assert!(statuses[0].allowance_suspended);
+    assert!(matches!(
+        statuses[0],
+        stravia_core::admin::RouteTargetStatus::Provider {
+            credential_invalid: true,
+            allowance_suspended: true,
+            ..
+        }
+    ));
     let mixed = tokio::spawn(invoke(
         router.clone(),
         token.clone(),
@@ -1843,13 +1861,16 @@ async fn allowance_guards_preserve_enabled_intent_models_and_credential_invalid_
         .await?
         .unwrap();
     assert!(cleared.target.suspension.is_none());
-    assert!(
+    assert!(matches!(
         gateway
             .admin()
             .get_model_target_statuses(&route.model_id)
-            .await?[0]
-            .credential_invalid
-    );
+            .await?[0],
+        stravia_core::admin::RouteTargetStatus::Provider {
+            credential_invalid: true,
+            ..
+        }
+    ));
     assert!(gateway.admin().get_model(&route.model_id).await?.targets[0].enabled);
     upstream.assert_no_request();
     Ok(())
@@ -2432,12 +2453,15 @@ async fn inference_oauth_refresh_outage_preserves_credentials_and_recovers_on_ne
             balance: None,
             targets: vec![stravia_core::db::models::CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: MODEL_ID.into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: Some(1),
                 target_cooldown_ms: Some(0),
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -3246,10 +3270,13 @@ async fn incompatible_update_cancels_management_work_and_requires_selective_reco
     assert_eq!(retained_route.targets.len(), 1);
     assert_eq!(retained_route.targets[0].id, original_target.id);
     assert_eq!(
-        retained_route.targets[0].provider_id().as_str(),
+        retained_route.targets[0].provider_id().unwrap().as_str(),
         provider.id.as_str()
     );
-    assert_eq!(retained_route.targets[0].model().as_str(), MODEL_ID);
+    assert_eq!(
+        retained_route.targets[0].model().unwrap().as_str(),
+        MODEL_ID
+    );
     assert_eq!(
         allowance_sample_count(directory.path(), &provider.id).await?,
         samples_before,

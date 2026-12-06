@@ -26,6 +26,11 @@ const MONEY_TOTALS_COLUMNS: &str = "COALESCE(SUM(cost_custom_nanos), 0) AS cost_
        COALESCE(SUM(billing_charged_count), 0) AS billing_charged_count,
        COALESCE(SUM(billing_unknown_count), 0) AS billing_unknown_count";
 
+const PHYSICAL_METRICS_COLUMNS: &str = "COALESCE(SUM(image_count_sum), 0) AS image_count,
+       COALESCE(SUM(input_characters_sum), 0) AS input_characters,
+       COALESCE(SUM(audio_duration_ms_sum), 0) AS audio_duration_ms,
+       COALESCE(SUM(audio_duration_known_count), 0) AS audio_duration_known_count";
+
 const STATS_TOKEN_AND_RATE_COLUMNS: &str = "CASE WHEN SUM(input_tokens_known) > 0 THEN SUM(input_tokens_sum) END AS total_input_tokens,
        CASE WHEN SUM(output_tokens_known) > 0 THEN SUM(output_tokens_sum) END AS total_output_tokens,
        CASE WHEN SUM(cache_read_tokens_known) > 0 THEN SUM(cache_read_tokens_sum) END AS total_cache_read_tokens,
@@ -33,7 +38,11 @@ const STATS_TOKEN_AND_RATE_COLUMNS: &str = "CASE WHEN SUM(input_tokens_known) > 
        CASE WHEN SUM(reasoning_tokens_known) > 0 THEN SUM(reasoning_tokens_sum) END AS total_reasoning_tokens,
        SUM(duration_ms_sum) * 1.0 / NULLIF(SUM(duration_ms_count), 0) AS avg_duration_ms,
        SUM(first_token_ms_sum) * 1.0 / NULLIF(SUM(first_token_ms_count), 0) AS avg_first_token_ms,
-       CASE WHEN SUM(successful_attempt_count) > 0 AND SUM(successful_output_known_count) = SUM(successful_attempt_count) AND SUM(successful_duration_known_count) = SUM(successful_attempt_count) AND SUM(successful_duration_sum) > 0 THEN SUM(successful_output_sum) * 1000.0 / SUM(successful_duration_sum) END AS avg_output_tps";
+       CASE WHEN (SUM(successful_attempt_count) - SUM(tps_excluded_attempt_count)) > 0 AND SUM(successful_output_known_count) = (SUM(successful_attempt_count) - SUM(tps_excluded_attempt_count)) AND SUM(successful_duration_known_count) = (SUM(successful_attempt_count) - SUM(tps_excluded_attempt_count)) AND SUM(successful_duration_sum) > 0 THEN SUM(successful_output_sum) * 1000.0 / SUM(successful_duration_sum) END AS avg_output_tps,
+       COALESCE(SUM(image_count_sum), 0) AS image_count,
+       COALESCE(SUM(input_characters_sum), 0) AS input_characters,
+       COALESCE(SUM(audio_duration_ms_sum), 0) AS audio_duration_ms,
+       COALESCE(SUM(audio_duration_known_count), 0) AS audio_duration_known_count";
 
 /// 过滤口径的边际桶 scope；`All` 保持全局 SQL。
 fn filtered_scope(filter: &StatsFilter) -> Option<&'static str> {
@@ -41,15 +50,16 @@ fn filtered_scope(filter: &StatsFilter) -> Option<&'static str> {
         StatsFilter::All => None,
         StatsFilter::Providers(_) => Some("provider"),
         StatsFilter::ApiKeys(_) => Some("api_key"),
+        StatsFilter::Workers(_) => Some("worker"),
     }
 }
 
-/// Provider 口径的“请求数”是带上游结论的 Target 尝试数；请求级分类列不按 Provider 记账。
+/// Provider / Worker 口径的“请求数”是带上游结论的 Target 尝试数；请求级分类列不按 Provider / Worker 记账。
 /// API key 口径沿用自身请求数，同时提供完整请求级终态/自动恢复与上游尝试指标。
 fn filtered_columns(filter: &StatsFilter, request_alias: &str) -> Option<(String, &'static str)> {
     let columns = match filter {
         StatsFilter::All => return None,
-        StatsFilter::Providers(_) => format!(
+        StatsFilter::Providers(_) | StatsFilter::Workers(_) => format!(
             "COALESCE(SUM(upstream_request_count), 0) AS {request_alias},
        0 AS terminal_request_count,
        0 AS failed_request_count,
@@ -74,7 +84,7 @@ fn filtered_columns(filter: &StatsFilter, request_alias: &str) -> Option<(String
 fn filter_identities_json(filter: &StatsFilter) -> anyhow::Result<Option<String>> {
     match filter {
         StatsFilter::All => Ok(None),
-        StatsFilter::Providers(ids) | StatsFilter::ApiKeys(ids) => {
+        StatsFilter::Providers(ids) | StatsFilter::ApiKeys(ids) | StatsFilter::Workers(ids) => {
             Ok(Some(serde_json::to_string(ids)?))
         }
     }
@@ -84,7 +94,11 @@ fn filter_identities_json(filter: &StatsFilter) -> anyhow::Result<Option<String>
 // 派生 uncached 仅以 input 是否已知为门槛，cache_read 未知时按 0 抵扣，不回写原始 SUM；
 // 状态完整性仍用 FILTER 限定在成功样本上。只设下界，不排除本机时钟偏差导致的未来记录。
 const ROUTE_SCHEDULING_SQL: &str =
-    "SELECT provider_id || ':' || upstream_model AS target_key,
+    "SELECT CASE
+                WHEN backend_kind = 'worker'
+                THEN 'worker://' || length(worker_id) || '/' || worker_id || '/' || length(engine_id) || '/' || engine_id || '/' || upstream_model
+                ELSE provider_id || ':' || upstream_model
+            END AS target_key,
         SUM(input_tokens) AS input_tokens_1h,
         SUM(output_tokens) AS output_tokens_1h,
         SUM(cache_read_tokens) AS cache_read_tokens_1h,
@@ -101,12 +115,21 @@ const ROUTE_SCHEDULING_SQL: &str =
                    AND COUNT(duration_ms) FILTER (WHERE status = 'completed')
                      = COUNT(*) FILTER (WHERE status = 'completed')
              THEN SUM(duration_ms) FILTER (WHERE status = 'completed') END AS successful_upstream_ms_1h,
+        CASE WHEN COUNT(*) FILTER (WHERE status = 'completed') > 0
+                   AND COUNT(COALESCE(first_token_ms, duration_ms)) FILTER (WHERE status = 'completed')
+                     = COUNT(*) FILTER (WHERE status = 'completed')
+             THEN SUM(COALESCE(first_token_ms, duration_ms)) FILTER (WHERE status = 'completed') END AS successful_first_token_ms_1h,
+        SUM(audio_duration_ms) FILTER (WHERE status = 'completed') AS successful_audio_duration_ms_1h,
         NULL AS cost_input, NULL AS cost_output,
         NULL AS cost_cache_read, NULL AS cost_cache_write
              FROM target_attempt_observations
              WHERE started_at >= ?1
-               AND provider_id <> '' AND upstream_model <> ''
-             GROUP BY provider_id, upstream_model";
+               AND upstream_model <> ''
+               AND (
+                   (backend_kind = 'provider' AND provider_id IS NOT NULL AND provider_id <> '')
+                   OR (backend_kind = 'worker' AND worker_id IS NOT NULL AND worker_id <> '' AND engine_id IS NOT NULL AND engine_id <> '')
+               )
+             GROUP BY backend_kind, provider_id, worker_id, engine_id, upstream_model";
 
 // Display buckets start at the selected boundary and retain the final partial bucket.
 fn display_bucket_ms(start: i64, end: i64, requested: i64) -> i64 {
@@ -269,6 +292,10 @@ impl UsageStatsStore for SqliteUsageStatsStore {
        CASE WHEN SUM(b.cache_write_tokens_known) > 0 THEN SUM(b.cache_write_tokens_sum) END AS total_cache_write_tokens,
        NULL AS total_reasoning_tokens,
        NULL AS avg_duration_ms,
+       0 AS image_count,
+       0 AS input_characters,
+       0 AS audio_duration_ms,
+       0 AS audio_duration_known_count,
        0 AS cost_custom_nanos,
        0 AS cost_usd_unconverted_nanos,
        0 AS cost_known_count,
@@ -304,6 +331,7 @@ ORDER BY request_count DESC, b.model_key"
        CASE WHEN SUM(cache_write_tokens_known) > 0 THEN SUM(cache_write_tokens_sum) END AS total_cache_write_tokens,
        CASE WHEN SUM(reasoning_tokens_known) > 0 THEN SUM(reasoning_tokens_sum) END AS total_reasoning_tokens,
        SUM(duration_ms_sum) * 1.0 / NULLIF(SUM(duration_ms_count), 0) AS avg_duration_ms,
+       {PHYSICAL_METRICS_COLUMNS},
        {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets b WHERE scope = 'model' AND bucket_start >= COALESCE(?1, -9223372036854775808) AND bucket_start < COALESCE(?2, 9223372036854775807) GROUP BY identity, entity_id ORDER BY request_count DESC, identity")),
         )
         .bind(window.start_at)
@@ -358,7 +386,7 @@ ORDER BY request_count DESC, provider_id, model_key"
        CASE WHEN SUM(cache_read_tokens_known) > 0 THEN SUM(cache_read_tokens_sum) END AS total_cache_read_tokens,
        CASE WHEN SUM(cache_write_tokens_known) > 0 THEN SUM(cache_write_tokens_sum) END AS total_cache_write_tokens
 FROM stats_model_breakdown_buckets
-WHERE filter_scope = 'provider'
+WHERE filter_scope IN ('provider', 'worker')
   AND model_kind = 'upstream'
   AND bucket_start >= COALESCE(?1, -9223372036854775808)
   AND bucket_start < COALESCE(?2, 9223372036854775807)
@@ -378,8 +406,24 @@ ORDER BY request_count DESC, provider_id, model_key",
             "SELECT entity_id AS provider_id, MAX(label) AS provider, NOT EXISTS (SELECT 1 FROM providers live WHERE live.id = b.entity_id) AS deleted, COALESCE(SUM(upstream_request_count), 0) AS upstream_request_count,
        COALESCE(SUM(upstream_error_count), 0) AS upstream_error_count,
        SUM(duration_ms_sum) * 1.0 / NULLIF(SUM(duration_ms_count), 0) AS avg_duration_ms,
-       CASE WHEN SUM(successful_attempt_count) > 0 AND SUM(successful_output_known_count) = SUM(successful_attempt_count) AND SUM(successful_duration_known_count) = SUM(successful_attempt_count) AND SUM(successful_duration_sum) > 0 THEN SUM(successful_output_sum) * 1000.0 / SUM(successful_duration_sum) END AS avg_output_tps,
+       CASE WHEN (SUM(successful_attempt_count) - SUM(tps_excluded_attempt_count)) > 0 AND SUM(successful_output_known_count) = (SUM(successful_attempt_count) - SUM(tps_excluded_attempt_count)) AND SUM(successful_duration_known_count) = (SUM(successful_attempt_count) - SUM(tps_excluded_attempt_count)) AND SUM(successful_duration_sum) > 0 THEN SUM(successful_output_sum) * 1000.0 / SUM(successful_duration_sum) END AS avg_output_tps,
        {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets b WHERE scope = 'provider' AND bucket_start >= COALESCE(?1, -9223372036854775808) AND bucket_start < COALESCE(?2, 9223372036854775807) GROUP BY identity, entity_id ORDER BY upstream_request_count DESC, identity")),
+        )
+        .bind(window.start_at)
+        .bind(window.end_at)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn stats_by_worker(&self, window: StatsWindow) -> anyhow::Result<Vec<WorkerStats>> {
+        window.validate()?;
+        Ok(sqlx::query_as::<_, WorkerStats>(sqlx::AssertSqlSafe(format!(
+            "SELECT entity_id AS worker_id, MAX(label) AS worker_name, NOT EXISTS (SELECT 1 FROM workers live WHERE live.id = b.entity_id) AS deleted, COALESCE(SUM(upstream_request_count), 0) AS upstream_request_count,
+       COALESCE(SUM(upstream_error_count), 0) AS upstream_error_count,
+       SUM(duration_ms_sum) * 1.0 / NULLIF(SUM(duration_ms_count), 0) AS avg_duration_ms,
+       CASE WHEN (SUM(successful_attempt_count) - SUM(tps_excluded_attempt_count)) > 0 AND SUM(successful_output_known_count) = (SUM(successful_attempt_count) - SUM(tps_excluded_attempt_count)) AND SUM(successful_duration_known_count) = (SUM(successful_attempt_count) - SUM(tps_excluded_attempt_count)) AND SUM(successful_duration_sum) > 0 THEN SUM(successful_output_sum) * 1000.0 / SUM(successful_duration_sum) END AS avg_output_tps,
+       {PHYSICAL_METRICS_COLUMNS},
+       {MONEY_TOTALS_COLUMNS} FROM stats_usage_buckets b WHERE scope = 'worker' AND bucket_start >= COALESCE(?1, -9223372036854775808) AND bucket_start < COALESCE(?2, 9223372036854775807) GROUP BY identity, entity_id ORDER BY upstream_request_count DESC, identity")),
         )
         .bind(window.start_at)
         .bind(window.end_at)
@@ -2470,14 +2514,157 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(StatsFilter::from_query_params(Some("provider-a"), Some("key-a")).is_err());
-        assert!(StatsFilter::from_query_params(Some(""), None).is_err());
-        assert!(StatsFilter::from_query_params(None, Some("key-a,,key-b")).is_err());
+        assert!(StatsFilter::from_query_params(Some("provider-a"), Some("key-a"), None).is_err());
+        assert!(StatsFilter::from_query_params(Some(""), None, None).is_err());
+        assert!(StatsFilter::from_query_params(None, Some("key-a,,key-b"), None).is_err());
         let too_many = (0..=StatsFilter::MAX_IDS)
             .map(|index| format!("provider-{index}"))
             .collect::<Vec<_>>()
             .join(",");
-        assert!(StatsFilter::from_query_params(Some(&too_many), None).is_err());
+        assert!(StatsFilter::from_query_params(Some(&too_many), None, None).is_err());
+        assert!(StatsFilter::from_query_params(Some("provider-a"), None, Some("w1")).is_err());
+        assert!(StatsFilter::from_query_params(None, Some("key-a"), Some("w1")).is_err());
+        assert_eq!(
+            StatsFilter::from_query_params(None, None, Some("w1,w2")).unwrap(),
+            StatsFilter::Workers(vec!["w1".to_owned(), "w2".to_owned()])
+        );
+
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_stats_physical_metrics_and_tps_guard_zero_pollution() -> anyhow::Result<()> {
+        let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
+        let store = SqliteUsageStatsStore {
+            pool: pool.clone(),
+            route_snapshot: crate::storage::RouteSnapshotCache::default(),
+        };
+        let recent = chrono::Utc::now().timestamp_millis() - 10_000;
+
+        // 1) Pure inference baseline: 200 output tokens in 2000ms => 100.0 tok/s
+        insert_turn(&pool, "inf-1", recent, "chat-route", "key-a").await?;
+        sqlx::query(
+            "UPDATE model_turn_observations SET route_purpose='inference' WHERE id='inf-1'",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO target_attempt_observations
+             (id,model_turn_id,run_id,interaction_id,target_id,backend_kind,provider_id,provider_name,upstream_model,protocol,route_purpose,status,started_at,finished_at,duration_ms,input_tokens,output_tokens,cache_read_tokens,usage_recorded,last_event_sequence,billing_state,billing_usd_nanos)
+             VALUES ('att-inf','inf-1','inf-1','inf-1','p1:gpt','provider','p1','Provider One','gpt-4o','openai','inference','completed',?,?,2000,100,200,20,1,1,'charged',5000000)",
+        )
+        .bind(recent)
+        .bind(recent + 2000)
+        .execute(&pool)
+        .await?;
+
+        let baseline = store.stats_overview(window(1), StatsFilter::All).await?;
+        assert!((baseline.avg_output_tps.unwrap() - 100.0).abs() < 1e-6);
+
+        // 2) Add a slow Worker audio_speech attempt (NULL output_tokens, 15s duration, 1200 chars, 6000ms audio)
+        insert_turn(&pool, "tts-w1", recent, "tts-route", "key-a").await?;
+        sqlx::query(
+            "UPDATE model_turn_observations SET route_purpose='audio_speech' WHERE id='tts-w1'",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO target_attempt_observations
+             (id,model_turn_id,run_id,interaction_id,target_id,backend_kind,provider_id,provider_name,worker_id,worker_name,engine_id,upstream_model,protocol,route_purpose,status,started_at,finished_at,duration_ms,input_characters,audio_duration_ms,usage_recorded,last_event_sequence,cost_basis,cost_usd_nanos,billing_state,billing_usd_nanos)
+             VALUES ('att-tts-w1','tts-w1','tts-w1','tts-w1','w1:kokoro:af','worker',NULL,NULL,'worker-1','Local GPU','kokoro','af_heart','worker_audio','audio_speech','completed',?,?,15000,1200,6000,1,2,'usage',1000000,'charged',18000000)",
+        )
+        .bind(recent)
+        .bind(recent + 15000)
+        .execute(&pool)
+        .await?;
+
+        // 3) Add a slow cloud TTS Provider attempt WITH non-null output_tokens (must STILL be excluded from avg_output_tps!)
+        //    AND with input_tokens=50, cache_read_tokens=NULL (must NOT degrade management net input!)
+        insert_turn(&pool, "tts-p1", recent, "tts-route", "key-a").await?;
+        sqlx::query(
+            "UPDATE model_turn_observations SET route_purpose='audio_speech' WHERE id='tts-p1'",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO target_attempt_observations
+             (id,model_turn_id,run_id,interaction_id,target_id,backend_kind,provider_id,provider_name,upstream_model,protocol,route_purpose,status,started_at,finished_at,duration_ms,input_tokens,output_tokens,cache_read_tokens,image_count,input_characters,audio_duration_ms,usage_recorded,last_event_sequence,billing_state,billing_usd_nanos)
+             VALUES ('att-tts-p1','tts-p1','tts-p1','tts-p1','p1:tts-1','provider','p1','Provider One','tts-1','openai','audio_speech','completed',?,?,25000,50,500,NULL,0,800,4000,1,3,'charged',12000000)",
+        )
+        .bind(recent)
+        .bind(recent + 25000)
+        .execute(&pool)
+        .await?;
+
+        // 4) Add a slow image_generation attempt (2 images, 12s duration)
+        insert_turn(&pool, "img-1", recent, "img-route", "key-a").await?;
+        sqlx::query(
+            "UPDATE model_turn_observations SET route_purpose='image_generation' WHERE id='img-1'",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO target_attempt_observations
+             (id,model_turn_id,run_id,interaction_id,target_id,backend_kind,provider_id,provider_name,upstream_model,protocol,route_purpose,status,started_at,finished_at,duration_ms,image_count,usage_recorded,last_event_sequence,billing_state,billing_usd_nanos)
+             VALUES ('att-img-1','img-1','img-1','img-1','p1:dall-e','provider','p1','Provider One','dall-e-3','openai','image_generation','completed',?,?,12000,2,1,4,'charged',80000000)",
+        )
+        .bind(recent)
+        .bind(recent + 12000)
+        .execute(&pool)
+        .await?;
+
+        // Global overview: avg_output_tps MUST remain identically 100.0 (zero pollution!)
+        let overview = store.stats_overview(window(1), StatsFilter::All).await?;
+        assert!((overview.avg_output_tps.unwrap() - 100.0).abs() < 1e-6);
+        // Net input: 80 (inference 100-20) + 50 (non-inference 50-0) = 130
+        assert_eq!(overview.total_input_tokens, Some(130));
+        assert_eq!(overview.image_count, 2);
+        assert_eq!(overview.input_characters, 2000);
+        assert_eq!(overview.audio_duration_ms, 10_000);
+        assert_eq!(overview.audio_duration_known_count, 2);
+        // Mixed route billing sum: 5M + 18M + 12M + 80M = 115M usd_nanos
+        assert_eq!(overview.money.billing_usd_unconverted_nanos, 115_000_000);
+
+        // Provider stats: p1 also has inf-1 + tts-p1 + img-1, yet avg_output_tps stays 100.0!
+        let providers = store.stats_by_provider(window(1)).await?;
+        let p1 = providers
+            .iter()
+            .find(|p| p.provider_id.as_deref() == Some("p1"))
+            .unwrap();
+        assert!((p1.avg_output_tps.unwrap() - 100.0).abs() < 1e-6);
+
+        // Worker stats: scope = 'worker' aggregation
+        let workers = store.stats_by_worker(window(1)).await?;
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].worker_id.as_deref(), Some("worker-1"));
+        assert_eq!(workers[0].worker_name, "Local GPU");
+        assert_eq!(workers[0].upstream_request_count, 1);
+        assert_eq!(workers[0].avg_output_tps, None);
+        assert_eq!(workers[0].input_characters, 1200);
+        assert_eq!(workers[0].audio_duration_ms, 6000);
+        assert_eq!(workers[0].audio_duration_known_count, 1);
+
+        // StatsFilter::Workers
+        let worker_overview = store
+            .stats_overview(window(1), StatsFilter::Workers(vec!["worker-1".to_owned()]))
+            .await?;
+        assert_eq!(worker_overview.total_requests, 1);
+        assert_eq!(worker_overview.upstream_request_count, 1);
+        assert_eq!(worker_overview.input_characters, 1200);
+        assert_eq!(worker_overview.audio_duration_ms, 6000);
+        assert_eq!(worker_overview.avg_output_tps, None);
+
+        let worker_series = store
+            .stats_series(
+                window(1),
+                StatsFilter::Workers(vec!["worker-1".to_owned()]),
+                900_000,
+            )
+            .await?;
+        assert_eq!(worker_series.len(), 1);
+        assert_eq!(worker_series[0].input_characters, 1200);
+        assert_eq!(worker_series[0].audio_duration_ms, 6000);
 
         pool.close().await;
         Ok(())

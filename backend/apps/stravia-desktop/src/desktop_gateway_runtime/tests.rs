@@ -169,6 +169,20 @@ impl DesktopPreferenceStore for TestStore {
         }
         Ok(())
     }
+
+    fn save_worker_enabled(&self, _enabled: bool) -> Result<(), String> {
+        if self.fail_save {
+            return Err("store is read-only".to_string());
+        }
+        Ok(())
+    }
+
+    fn save_worker_runtime_root(&self, _root: Option<&std::path::Path>) -> Result<(), String> {
+        if self.fail_save {
+            return Err("store is read-only".to_string());
+        }
+        Ok(())
+    }
 }
 
 struct StaticOwners(Vec<PortOwner>);
@@ -939,6 +953,7 @@ async fn external_access_preference_binds_all_interfaces_on_startup() {
             fixed_port: PortPreferenceLoad::Fixed(unused_port()),
             external_access: true,
             silent_start: false,
+            ..Default::default()
         })),
         no_owners(),
     )
@@ -979,6 +994,7 @@ async fn disabling_external_access_returns_to_loopback() {
             fixed_port: PortPreferenceLoad::Fixed(unused_port()),
             external_access: true,
             silent_start: false,
+            ..Default::default()
         })),
         no_owners(),
     )
@@ -1037,6 +1053,7 @@ async fn external_access_survives_a_later_port_change() {
             fixed_port: PortPreferenceLoad::Fixed(unused_port()),
             external_access: true,
             silent_start: false,
+            ..Default::default()
         })),
         no_owners(),
     )

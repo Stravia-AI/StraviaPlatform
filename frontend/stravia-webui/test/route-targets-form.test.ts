@@ -26,6 +26,7 @@ import {
   routeSupportedThinkingLevels,
   sameTypeProvidersForBatchAdd,
   secondsToMilliseconds,
+  serializeRouteTarget,
   setTargetConfigMode,
   stepModelGroup,
   stepTargetSplitMerge,
@@ -56,6 +57,7 @@ function routeWithTargets(): Route {
     targets: [
       {
         id: 'target-b',
+        backend_kind: 'provider',
         purpose_mismatch: false,
         route_purposes: ['inference'],
         model_id: 'route-id',
@@ -71,6 +73,7 @@ function routeWithTargets(): Route {
       },
       {
         id: 'target-a',
+        backend_kind: 'provider',
         purpose_mismatch: false,
         route_purposes: ['inference'],
         model_id: 'route-id',
@@ -156,7 +159,9 @@ describe('route targets form', () => {
     expect(reorderRouteTargetBefore(targets, 'target-2', 'target-1')).toBe(true)
     expect(priorityLanes(targets)[0].targets.map((target) => target.key)).toEqual(['target-2', 'target-1'])
     const payload = buildRouteTargets(targets).targets
-    expect(payload.map((target) => target.provider_id)).toEqual(['provider-b', 'provider-a'])
+    expect(
+      payload.map((target) => (target.backend_kind === 'provider' ? target.provider_id : target.worker_id)),
+    ).toEqual(['provider-b', 'provider-a'])
     expect(payload.every((target) => !('id' in target))).toBe(true)
   })
 
@@ -743,6 +748,156 @@ describe('route targets form', () => {
       hasOtherSameTypeProvidersForModel(providers, 'openai-codex', new Set(['codex-in-group', 'codex-other-lane'])),
     ).toBe(true)
     expect(hasOtherSameTypeProvidersForModel(providers, 'gateway', new Set(['gateway-same-model']))).toBe(false)
+  })
+
+  test('serializes mixed Provider + Worker targets with explicit backend_kind and conditional max_queue_wait_ms', () => {
+    const providerTarget = createRouteTarget([], {
+      backendKind: 'provider',
+      providerId: 'openai-1',
+      model: 'gpt-4o-mini-tts',
+      enabled: true,
+      priority: 10,
+      maxQueueWaitMs: 9999,
+      thinkingLevelMap: [{ level: 'high', control: { type: 'effort', value: 'high' }, source: 'overridden' }],
+    })
+    const workerTarget = createRouteTarget([providerTarget], {
+      backendKind: 'worker',
+      workerId: 'gpu-1',
+      engineId: 'kokoro-tts',
+      model: 'kokoro-82m',
+      enabled: true,
+      priority: 10,
+      maxQueueWaitMs: 5000,
+    })
+
+    const built = buildRouteTargets([providerTarget, workerTarget], undefined, { purpose: 'audio_speech' })
+    expect(built.error).toBeUndefined()
+    expect(built.targets).toHaveLength(2)
+
+    const [first, second] = built.targets
+    expect(first.backend_kind).toBe('provider')
+    expect('max_queue_wait_ms' in first).toBe(false)
+    expect(first.thinking_level_map).toEqual([])
+
+    expect(second).toMatchObject({
+      backend_kind: 'worker',
+      worker_id: 'gpu-1',
+      engine_id: 'kokoro-tts',
+      model: 'kokoro-82m',
+      max_queue_wait_ms: 5000,
+      thinking_level_map: [],
+    })
+
+    // Reject negative or fractional max_queue_wait_ms on worker targets.
+    workerTarget.maxQueueWaitMs = -10
+    expect(buildRouteTargets([providerTarget, workerTarget], undefined, { purpose: 'audio_speech' }).error).toBe(
+      'invalid-max-queue-wait',
+    )
+    workerTarget.maxQueueWaitMs = 1.5
+    expect(buildRouteTargets([providerTarget, workerTarget], undefined, { purpose: 'audio_speech' }).error).toBe(
+      'invalid-max-queue-wait',
+    )
+    workerTarget.maxQueueWaitMs = null
+    const withoutWait = buildRouteTargets([providerTarget, workerTarget], undefined, { purpose: 'audio_speech' })
+    expect(withoutWait.error).toBeUndefined()
+    expect('max_queue_wait_ms' in withoutWait.targets[1]).toBe(false)
+  })
+
+  test('hydrates mixed Provider + Worker targets from a persisted route and separates worker groups', () => {
+    const mixedRoute: Route = {
+      ...routeWithTargets(),
+      purpose: 'audio_transcription',
+      targets: [
+        {
+          id: 'target-w',
+          backend_kind: 'worker',
+          purpose_mismatch: false,
+          route_purposes: ['audio_transcription'],
+          model_id: 'route-id',
+          worker_id: 'gpu-node-1',
+          engine_id: 'faster-whisper',
+          model: 'whisper-large-v3',
+          model_name: 'Whisper Large v3',
+          enabled: true,
+          priority: 10,
+          first_token_timeout_ms: 30_000,
+          target_retry_budget: 2,
+          target_cooldown_ms: 60_000,
+          max_queue_wait_ms: 15_000,
+          created_at: '',
+          thinking_level_map: [],
+        },
+        {
+          id: 'target-p',
+          backend_kind: 'provider',
+          purpose_mismatch: false,
+          route_purposes: ['audio_transcription'],
+          model_id: 'route-id',
+          provider_id: 'openai-1',
+          model: 'whisper-large-v3',
+          enabled: true,
+          priority: 10,
+          first_token_timeout_ms: 30_000,
+          target_retry_budget: 2,
+          target_cooldown_ms: 60_000,
+          created_at: '',
+          thinking_level_map: [],
+        },
+      ],
+    }
+
+    const forms = createRouteTargetForms(mixedRoute, '', '')
+    expect(forms).toHaveLength(2)
+    expect(forms[0]).toMatchObject({
+      backendKind: 'worker',
+      workerId: 'gpu-node-1',
+      engineId: 'faster-whisper',
+      model: 'whisper-large-v3',
+      maxQueueWaitMs: 15_000,
+    })
+    expect(forms[1]).toMatchObject({
+      backendKind: 'provider',
+      providerId: 'openai-1',
+      model: 'whisper-large-v3',
+      maxQueueWaitMs: null,
+    })
+    expect(countDistinctTargetAccounts(forms)).toBe(2)
+
+    const groups = groupLaneTargetsByModel(forms, { enabled: true, priority: 10 }, [
+      { id: 'openai-1', preset_key: 'openai', protocol: 'openai-compatible' },
+    ])
+    expect(groups).toHaveLength(2)
+    expect(groups.map((group) => group.providerType)).toEqual(['worker:gpu-node-1:faster-whisper', 'openai'])
+
+    const serialized = mixedRoute.targets.map(serializeRouteTarget)
+    expect(serialized).toEqual([
+      {
+        backend_kind: 'worker',
+        worker_id: 'gpu-node-1',
+        engine_id: 'faster-whisper',
+        model: 'whisper-large-v3',
+        enabled: true,
+        priority: 10,
+        first_token_timeout_ms: 30_000,
+        target_retry_budget: 2,
+        target_cooldown_ms: 60_000,
+        config_mode: undefined,
+        max_queue_wait_ms: 15_000,
+        thinking_level_map: [],
+      },
+      {
+        backend_kind: 'provider',
+        provider_id: 'openai-1',
+        model: 'whisper-large-v3',
+        enabled: true,
+        priority: 10,
+        first_token_timeout_ms: 30_000,
+        target_retry_budget: 2,
+        target_cooldown_ms: 60_000,
+        config_mode: undefined,
+        thinking_level_map: [],
+      },
+    ])
   })
 })
 

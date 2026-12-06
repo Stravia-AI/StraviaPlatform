@@ -83,6 +83,7 @@
 - [ADR-0097](0097-store-api-key-transparent-injections-as-a-set.md)：将 API Key 的透明注入选择保存为集合。
 - [ADR-0099](0099-centralized-mcp-management-and-http-bridge.md)：集中管理 MCP 服务、多作用域入口与 HTTP 转 MCP 桥接。
 - [ADR-0105](0105-audio-gateway-stt-bridge-and-managed-engine-runners.md)：接入音频网关、`StraviaGenerate(speech)`、`audio-understanding` STT 桥接与受管引擎子进程隔离。
+- [ADR-0107](0107-commercial-stravia-browser-tool-and-ssrf-bridge.md)：商业版经中性扩展缝暴露单一复合工具 `StraviaBrowser`，确立四视角反检测观测、单 `SharedWorker` 多会话命名 Profile 与强制安全出站桥 SSRF 隔离。
 
 ## 凭据保护
 
@@ -124,5 +125,6 @@
 
 - [ADR-0102](0102-monorepo-worker-boundary-and-offline-entitlements.md)：收敛 StraviaWorker 跨仓边界，守住零 AGPL 传递依赖红线并采用 Worker 内置公钥离线验签三方交集授权。
 - [ADR-0103](0103-reverse-ws-worker-protocol-streams-and-transfer-grants.md)：确立反向 WebSocket 控制面、按需独立二进制数据流、相对路径双向鉴权 Transfer Grant 与 60 秒闪断对账。
+- [ADR-0108](0108-iris-single-stream-fanout-and-takeover-grants.md)：确立 `StraviaIris` 每会话单上游二进制流扇出、角色感知仲裁、CE 中性 `publicRoutes` 扩展缝与首次认领绑定的免登录 `Takeover Grant`。
 - [ADR-0109](0109-tiered-worker-distribution-content-addressed-models-and-sidecar.md)：采用两层按需分发与上游引擎运行期 `dlopen` 解耦、内容寻址模型池及跨平台 Sidecar 进程树托管。
 - [ADR-0110](0110-worker-dual-ledger-migrations-console-ia-and-desktop-ipc.md)：确立 CE/EE 物理双账本迁移、观测大表原地多态演进、控制台信息架构与 Desktop IPC 零重叠边界。

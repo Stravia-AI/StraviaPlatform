@@ -13,9 +13,16 @@ pub(super) struct WebAccessRunSnapshot {
     engine: WebAccessEngine,
 }
 
+#[derive(Clone)]
+struct FetchProxyRunSnapshot {
+    api_key_id: String,
+    proxy: Result<crate::outbound_proxy::ResolvedOutboundProxy, String>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct WebAccessRunSnapshotStore {
     snapshots: Arc<parking_lot::Mutex<HashMap<String, WebAccessRunSnapshot>>>,
+    fetch_proxies: Arc<parking_lot::Mutex<HashMap<String, FetchProxyRunSnapshot>>>,
 }
 
 impl WebAccessRunSnapshotStore {
@@ -27,8 +34,17 @@ impl WebAccessRunSnapshotStore {
         self.snapshots.lock().get(run_id).cloned()
     }
 
+    fn insert_fetch_proxy(&self, run_id: String, snapshot: FetchProxyRunSnapshot) {
+        self.fetch_proxies.lock().insert(run_id, snapshot);
+    }
+
+    fn get_fetch_proxy(&self, run_id: &str) -> Option<FetchProxyRunSnapshot> {
+        self.fetch_proxies.lock().get(run_id).cloned()
+    }
+
     fn remove(&self, run_id: &str) {
         self.snapshots.lock().remove(run_id);
+        self.fetch_proxies.lock().remove(run_id);
     }
 }
 
@@ -85,6 +101,14 @@ impl WebAccessService {
             .engine(&settings, &providers)
             .await
             .map_err(anyhow::Error::new)?;
+        let fetch_proxy = self.resolve_fetch_proxy_from_settings(&settings).await;
+        self.gateway.web_access_run_snapshots.insert_fetch_proxy(
+            run_id.to_string(),
+            FetchProxyRunSnapshot {
+                api_key_id: api_key_id.to_string(),
+                proxy: fetch_proxy,
+            },
+        );
         let availability = WebAccessAvailability {
             search: engine.has_search_providers(),
             fetch: engine.has_fetch_providers(),
@@ -98,13 +122,62 @@ impl WebAccessService {
                 },
             );
         } else {
-            self.release_run_snapshot(run_id);
+            self.gateway
+                .web_access_run_snapshots
+                .snapshots
+                .lock()
+                .remove(run_id);
         }
         Ok(availability)
     }
 
     pub(crate) fn release_run_snapshot(&self, run_id: &str) {
         self.gateway.web_access_run_snapshots.remove(run_id);
+    }
+
+    pub(crate) async fn resolve_fetch_proxy(
+        &self,
+    ) -> Result<Arc<dyn stravia_web_access::fetch::resource::FetchProxyResolver>, String> {
+        let settings = self.settings().await.map_err(|error| error.to_string())?;
+        let resolved = self.resolve_fetch_proxy_from_settings(&settings).await?;
+        resolved.fetch_proxy_resolver()
+    }
+
+    pub(crate) async fn fetch_proxy_resolver_in_run(
+        &self,
+        run_id: Option<&str>,
+        api_key_id: &str,
+    ) -> Result<Arc<dyn stravia_web_access::fetch::resource::FetchProxyResolver>, String> {
+        if let Some(run_id) = run_id
+            && let Some(snapshot) = self
+                .gateway
+                .web_access_run_snapshots
+                .get_fetch_proxy(run_id)
+                .filter(|snapshot| snapshot.api_key_id == api_key_id)
+        {
+            return snapshot.proxy?.fetch_proxy_resolver();
+        }
+        self.resolve_fetch_proxy().await
+    }
+
+    async fn resolve_fetch_proxy_from_settings(
+        &self,
+        settings: &WebAccessSettings,
+    ) -> Result<crate::outbound_proxy::ResolvedOutboundProxy, String> {
+        let selection = crate::outbound_proxy::ProxySelection::parse(&settings.fetch_proxy_mode)
+            .map_err(|error| error.to_string())?;
+        crate::outbound_proxy::ResolvedOutboundProxy::resolve_from_store(
+            &selection,
+            self.gateway.storage.settings(),
+            self.gateway.config.system_proxy_source,
+        )
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn has_fetch_providers_in_run(&self, run_id: &str, api_key_id: &str) -> bool {
+        self.run_snapshot(run_id, api_key_id)
+            .is_ok_and(|snapshot| snapshot.engine.has_fetch_providers())
     }
 
     pub(super) async fn search_in_run(
@@ -117,14 +190,32 @@ impl WebAccessService {
         snapshot.engine.search(request).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn fetch_in_run(
         &self,
         run_id: &str,
         api_key_id: &str,
         request: FetchRequest,
-    ) -> Result<FetchResponse, WebAccessError> {
+    ) -> Result<FetchExecutionReport, WebAccessError> {
+        self.fetch_in_run_with_context(
+            run_id,
+            api_key_id,
+            request,
+            FetchExecutionContext::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn fetch_in_run_with_context(
+        &self,
+        run_id: &str,
+        api_key_id: &str,
+        request: FetchRequest,
+        mut context: FetchExecutionContext,
+    ) -> Result<FetchExecutionReport, WebAccessError> {
         let snapshot = self.run_snapshot(run_id, api_key_id)?;
-        snapshot.engine.fetch(request).await
+        context.api_key_id = Some(api_key_id.to_owned());
+        snapshot.engine.fetch_with_context(request, &context).await
     }
 
     pub(super) fn run_snapshot(
@@ -278,6 +369,7 @@ impl WebAccessService {
                 Ok(adapter) => adapters.push(adapter),
                 Err(error) => adapters.push(Arc::new(UnavailableAdapter {
                     id: provider.id.clone(),
+                    kind: provider.kind.clone(),
                     search: capabilities.search,
                     fetch: capabilities.fetch,
                     error,
@@ -340,6 +432,7 @@ fn unavailable_proxy_configuration() -> WebAccessError {
 
 struct UnavailableAdapter {
     id: String,
+    kind: String,
     search: bool,
     fetch: bool,
     error: WebAccessError,
@@ -349,6 +442,10 @@ struct UnavailableAdapter {
 impl WebProviderAdapter for UnavailableAdapter {
     fn provider_id(&self) -> &str {
         &self.id
+    }
+
+    fn provider_kind(&self) -> Option<&str> {
+        Some(&self.kind)
     }
 
     fn supports_search(&self) -> bool {

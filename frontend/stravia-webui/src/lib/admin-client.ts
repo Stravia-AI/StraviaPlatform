@@ -1,6 +1,17 @@
 import type { QueryClient } from '@tanstack/svelte-query'
 import type { StatsFilter, StatsWindow } from '#lib/types/stats.js'
-import { apiBase, authenticatedFetch, decodeAdmin, isTauri } from '#lib/auth.js'
+import {
+  apiBase,
+  authenticatedFetch,
+  decodeAdmin,
+  isLicenseAcceptanceRequiredError,
+  isResourceConflictError,
+  isTauri,
+  isWorkerQuotaExceededError,
+  LicenseAcceptanceRequiredError,
+  ResourceConflictError,
+  WorkerQuotaExceededError,
+} from '#lib/auth.js'
 import type { ConnectClientApplyPlan } from '#lib/connect-client-apply.js'
 import type { ConnectClientApplyRequest } from '#lib/connect.js'
 import type { Locale } from '#lib/paraglide/runtime.js'
@@ -84,6 +95,7 @@ import type {
   ProviderStats,
   StatsOverview,
   StatsSeries,
+  WorkerStats,
   TargetGroupThinkingRegenerateInput,
   TargetGroupThinkingResetInput,
   TargetRuntimeStatus,
@@ -109,6 +121,7 @@ import type {
   UpdateMediaUnderstandingConfig,
   MediaGenerationConfig,
   MediaGenerationConfigView,
+  MediaGenerationKind,
   EligibleMediaGenerationRoute,
   ThinkingLevel,
   ProviderAllowanceSnapshot,
@@ -124,9 +137,64 @@ import type {
   MarketplaceView,
   MarketplaceInstallInput,
   MarketplaceProgress,
+  ResourceBlocker,
+  ComponentInstallApiRequest,
+  ComponentJobAccepted,
+  ComponentPreflightApiRequest,
+  ComponentPreflightResult,
+  ComponentUninstallApiRequest,
+  CreateWorkerRequest,
+  CreateWorkerResponse,
+  DeleteWorkerModelQuery,
+  DrainWorkerRequest,
+  EnqueueModelDownloadRequest,
+  HubResolveApiRequest,
+  HubResolveApiResponse,
+  ImportLocalModelsApiRequest,
+  IssueEnrollmentTokenRequest,
+  IssuedEnrollmentTokenView,
+  ModelCardApiRequest,
+  ModelCardApiResponse,
+  ModelCheckUpdateResponse,
+  ModelImportLocalResponse,
+  ModelProbeLocalResponse,
+  ProbeLocalModelsApiRequest,
+  PutHubCredentialRequest,
+  RecordLicenseAcceptanceRequest,
+  RotateWorkerCredentialResponse,
+  StorageGcApiRequest,
+  StorageGcResponse,
+  UpdateWorkerModelRequest,
+  UpdateWorkerRequest,
+  WorkerComponentsView,
+  WorkerDetailView,
+  WorkerDownloadSettings,
+  WorkerEnrollmentTokenView,
+  WorkerHubCredentialSummary,
+  WorkerHubCredentialsSummary,
+  WorkerModelDeleteResult,
+  WorkerModelDiscoverQuery,
+  WorkerModelDiscoverResponse,
+  WorkerModelDownloadJobRecord,
+  WorkerModelInventoryItem,
+  WorkerModelLicenseAcceptanceRecord,
+  WorkerSummaryView,
+  WorkerTasksPage,
+  WorkerTasksQuery,
+  WorkerTelemetryHistoryView,
+  WorkerTelemetryHistoryWindow,
 } from '#lib/types.js'
 
-export { isTauri }
+export {
+  isLicenseAcceptanceRequiredError,
+  isResourceConflictError,
+  isTauri,
+  isWorkerQuotaExceededError,
+  LicenseAcceptanceRequiredError,
+  ResourceConflictError,
+  WorkerQuotaExceededError,
+}
+export type { ResourceBlocker }
 
 export interface ArtifactS3Settings {
   endpoint: string
@@ -228,6 +296,7 @@ function statsPath(
   const ids = {
     provider_ids: filter && 'provider_ids' in filter ? filter.provider_ids.join(',') : undefined,
     api_key_ids: filter && 'api_key_ids' in filter ? filter.api_key_ids.join(',') : undefined,
+    worker_ids: filter && 'worker_ids' in filter ? filter.worker_ids.join(',') : undefined,
   }
   return `${path}${queryString({ ...window, bucket, ...ids, ...extra })}`
 }
@@ -513,7 +582,8 @@ export const admin = {
       update: (input: MediaGenerationConfig) =>
         request<MediaGenerationConfigView>('PUT', '/media-generation/config', input),
     },
-    eligibleRoutes: () => request<EligibleMediaGenerationRoute[]>('GET', '/media-generation/eligible-routes'),
+    eligibleRoutes: (kind: MediaGenerationKind = 'image') =>
+      request<EligibleMediaGenerationRoute[]>('GET', `/media-generation/eligible-routes?kind=${kind}`),
   },
   oauth: {
     init: (
@@ -578,6 +648,143 @@ export const admin = {
     targetStatuses: (routeId: string) =>
       request<TargetRuntimeStatus[]>('GET', `/models/${encodeURIComponent(routeId)}/target-statuses`),
   },
+  workers: {
+    list: () => request<WorkerSummaryView[]>('GET', '/workers'),
+    create: (input: CreateWorkerRequest) => request<CreateWorkerResponse>('POST', '/workers', input),
+    get: (id: string) => request<WorkerDetailView>('GET', `/workers/${encodeURIComponent(id)}`),
+    update: (id: string, input: UpdateWorkerRequest) =>
+      request<WorkerDetailView>('PUT', `/workers/${encodeURIComponent(id)}`, input),
+    delete: (id: string) => request<void>('DELETE', `/workers/${encodeURIComponent(id)}`),
+    drain: (id: string, input?: DrainWorkerRequest) =>
+      request<WorkerDetailView>('POST', `/workers/${encodeURIComponent(id)}/drain`, input),
+    activate: (id: string) => request<WorkerDetailView>('POST', `/workers/${encodeURIComponent(id)}/activate`),
+    disable: (id: string) => request<WorkerDetailView>('POST', `/workers/${encodeURIComponent(id)}/disable`),
+    revoke: (id: string) => request<WorkerDetailView>('POST', `/workers/${encodeURIComponent(id)}/revoke`),
+    enrollmentTokens: {
+      list: (id: string) =>
+        request<WorkerEnrollmentTokenView[]>('GET', `/workers/${encodeURIComponent(id)}/enrollment-tokens`),
+      create: (id: string, input?: IssueEnrollmentTokenRequest) =>
+        request<IssuedEnrollmentTokenView>('POST', `/workers/${encodeURIComponent(id)}/enrollment-tokens`, input),
+      revoke: (id: string, tokenId: string) =>
+        request<void>('DELETE', `/workers/${encodeURIComponent(id)}/enrollment-tokens/${encodeURIComponent(tokenId)}`),
+    },
+    rotateCredentials: (id: string) =>
+      request<RotateWorkerCredentialResponse>('POST', `/workers/${encodeURIComponent(id)}/credentials/rotate`),
+    downloadSettings: {
+      get: () => request<WorkerDownloadSettings>('GET', '/workers/download-settings'),
+      update: (settings: WorkerDownloadSettings) =>
+        request<WorkerDownloadSettings>('PUT', '/workers/download-settings', settings),
+    },
+    hubCredentials: {
+      get: () => request<WorkerHubCredentialsSummary>('GET', '/workers/hub-credentials'),
+      put: (input: PutHubCredentialRequest) =>
+        request<WorkerHubCredentialSummary>('PUT', '/workers/hub-credentials', input),
+      delete: (hub: 'huggingface' | 'modelscope') =>
+        request<void>('DELETE', `/workers/hub-credentials/${encodeURIComponent(hub)}`),
+    },
+    listModels: (workerId: string) =>
+      request<WorkerModelInventoryItem[]>('GET', `/workers/${encodeURIComponent(workerId)}/models`),
+    listTasks: (workerId: string, params: WorkerTasksQuery = {}) =>
+      request<WorkerTasksPage>('GET', `/workers/${encodeURIComponent(workerId)}/tasks${queryString(params)}`),
+    telemetryHistory: (workerId: string, window: WorkerTelemetryHistoryWindow = '1h') =>
+      request<WorkerTelemetryHistoryView>(
+        'GET',
+        `/workers/${encodeURIComponent(workerId)}/telemetry/history${queryString({ window })}`,
+      ),
+    components: {
+      list: (workerId: string) =>
+        request<WorkerComponentsView>('GET', `/workers/${encodeURIComponent(workerId)}/components`),
+      preflight: (workerId: string, componentId: string, req: ComponentPreflightApiRequest = {}) =>
+        request<ComponentPreflightResult>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/components/${encodeURIComponent(componentId)}/preflight`,
+          req,
+        ),
+      install: (workerId: string, componentId: string, req: ComponentInstallApiRequest = {}) =>
+        request<ComponentJobAccepted>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/components/${encodeURIComponent(componentId)}/install`,
+          req,
+        ),
+      uninstall: (workerId: string, componentId: string, req: ComponentUninstallApiRequest = {}) =>
+        request<ComponentJobAccepted>(
+          'DELETE',
+          `/workers/${encodeURIComponent(workerId)}/components/${encodeURIComponent(componentId)}${queryString({
+            force: req.force ? 'true' : undefined,
+            drain_mode: req.drain_mode ?? undefined,
+          })}`,
+        ),
+    },
+    models: {
+      list: (workerId: string) =>
+        request<WorkerModelInventoryItem[]>('GET', `/workers/${encodeURIComponent(workerId)}/models`),
+      update: (workerId: string, engineId: string, modelId: string, req: UpdateWorkerModelRequest) =>
+        request<WorkerModelInventoryItem>(
+          'PUT',
+          `/workers/${encodeURIComponent(workerId)}/models/${encodeURIComponent(engineId)}/${encodeURIComponent(modelId)}`,
+          req,
+        ),
+      delete: (workerId: string, engineId: string, modelId: string, query: DeleteWorkerModelQuery = {}) =>
+        request<WorkerModelDeleteResult>(
+          'DELETE',
+          `/workers/${encodeURIComponent(workerId)}/models/${encodeURIComponent(engineId)}/${encodeURIComponent(modelId)}${queryString(
+            { run_gc: query.run_gc ? 'true' : undefined },
+          )}`,
+        ),
+      checkUpdate: (workerId: string, engineId: string, modelId: string) =>
+        request<ModelCheckUpdateResponse>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/models/${encodeURIComponent(engineId)}/${encodeURIComponent(modelId)}/check-update`,
+        ),
+      probeLocal: (workerId: string, req: ProbeLocalModelsApiRequest) =>
+        request<ModelProbeLocalResponse>('POST', `/workers/${encodeURIComponent(workerId)}/models/probe-local`, req),
+      importLocal: (workerId: string, req: ImportLocalModelsApiRequest) =>
+        request<ModelImportLocalResponse>('POST', `/workers/${encodeURIComponent(workerId)}/models/import-local`, req),
+      discover: (workerId: string, query: WorkerModelDiscoverQuery = {}) =>
+        request<WorkerModelDiscoverResponse>(
+          'GET',
+          `/workers/${encodeURIComponent(workerId)}/models/discover${queryString(query)}`,
+        ),
+      hubResolve: (workerId: string, req: HubResolveApiRequest) =>
+        request<HubResolveApiResponse>('POST', `/workers/${encodeURIComponent(workerId)}/models/hub-resolve`, req),
+      card: (workerId: string, req: ModelCardApiRequest) =>
+        request<ModelCardApiResponse>('POST', `/workers/${encodeURIComponent(workerId)}/models/card`, req),
+      acceptLicense: (workerId: string, req: RecordLicenseAcceptanceRequest) =>
+        request<WorkerModelLicenseAcceptanceRecord>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/models/license-acceptances`,
+          req,
+        ),
+    },
+    storageGc: (workerId: string, req: StorageGcApiRequest = {}) =>
+      request<StorageGcResponse>('POST', `/workers/${encodeURIComponent(workerId)}/storage/gc`, req),
+    downloads: {
+      list: (workerId: string) =>
+        request<WorkerModelDownloadJobRecord[]>('GET', `/workers/${encodeURIComponent(workerId)}/model-downloads`),
+      enqueue: (workerId: string, req: EnqueueModelDownloadRequest) =>
+        request<WorkerModelDownloadJobRecord>('POST', `/workers/${encodeURIComponent(workerId)}/model-downloads`, req),
+      pause: (workerId: string, jobId: string) =>
+        request<WorkerModelDownloadJobRecord>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/model-downloads/${encodeURIComponent(jobId)}/pause`,
+        ),
+      resume: (workerId: string, jobId: string) =>
+        request<WorkerModelDownloadJobRecord>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/model-downloads/${encodeURIComponent(jobId)}/resume`,
+        ),
+      retry: (workerId: string, jobId: string) =>
+        request<WorkerModelDownloadJobRecord>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/model-downloads/${encodeURIComponent(jobId)}/retry`,
+        ),
+      cancel: (workerId: string, jobId: string) =>
+        request<WorkerModelDownloadJobRecord>(
+          'POST',
+          `/workers/${encodeURIComponent(workerId)}/model-downloads/${encodeURIComponent(jobId)}/cancel`,
+        ),
+    },
+  },
   apiKeys: {
     list: () => request<ApiKey[]>('GET', '/api-keys'),
     create: (input: CreateApiKey) => request<ApiKey>('POST', '/api-keys', input),
@@ -604,6 +811,7 @@ export const admin = {
         'GET',
         `/observations/interactions/${encodeURIComponent(id)}${queryString({
           provider: query.provider,
+          worker: query.worker,
           model: query.model,
           api_key: query.api_key,
           status: query.status,
@@ -683,6 +891,7 @@ export const admin = {
         statsPath('/stats/models', window, undefined, filter, groupBy ? { group_by: groupBy } : undefined),
       ),
     providers: (window?: StatsWindow) => request<ProviderStats[]>('GET', statsPath('/stats/providers', window)),
+    workers: (window?: StatsWindow) => request<WorkerStats[]>('GET', statsPath('/stats/workers', window)),
     apiKeys: (window?: StatsWindow) => request<ApiKeyStats[]>('GET', statsPath('/stats/api-keys', window)),
   },
   allowances: {

@@ -130,21 +130,25 @@ fn retain_diagnostic_metadata(item: &mut serde_json::Value) {
 /// rewrite it.
 pub(crate) struct AttemptCostContext {
     pub(crate) pricing: Option<Arc<crate::provider_models::ModelCost>>,
+    pub(crate) worker_cost: Option<crate::pricing::WorkerCostConfig>,
     pub(crate) cost_basis: crate::pricing::CostBasis,
     pub(crate) billing: Option<crate::pricing::BillingConfig>,
     /// Root Principal's API Key; `None` never bills.
     pub(crate) api_key_id: Option<String>,
     pub(crate) currency: Option<Arc<crate::pricing::CustomCurrency>>,
+    pub(crate) route_purpose: Option<crate::db::models::RoutePurpose>,
 }
 
 impl Default for AttemptCostContext {
     fn default() -> Self {
         Self {
             pricing: None,
+            worker_cost: None,
             cost_basis: crate::pricing::CostBasis::Usage,
             billing: None,
             api_key_id: None,
             currency: None,
+            route_purpose: None,
         }
     }
 }
@@ -199,14 +203,67 @@ impl AttemptObservation {
                 model_turn_id: model_turn_id.clone(),
                 attempt_id: id.clone(),
                 target_id,
-                provider_id,
-                provider_name,
+                backend_kind: crate::db::identity::BackendKind::Provider,
+                provider_id: Some(provider_id),
+                provider_name: Some(provider_name),
+                worker_id: None,
+                worker_name: None,
+                engine_id: None,
                 upstream_model: actual_model,
                 protocol,
                 upstream_url: upstream_base_url,
+                route_purpose: cost.route_purpose,
                 cost_basis: cost.cost_basis.attempt_basis(),
             });
         }
+        Self::build(observer, id, model_turn_id, first_token_timed_out, cost)
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn new_worker(
+        observer: Option<RunObserver>,
+        model_turn_id: String,
+        target_id: String,
+        worker_id: String,
+        worker_name: String,
+        engine_id: String,
+        worker_model: String,
+        protocol: String,
+        upstream_url: String,
+        cost: AttemptCostContext,
+    ) -> Self {
+        let id = observer
+            .as_ref()
+            .map(|_| stravia_runtime_contract::identifier::new_id())
+            .unwrap_or_default();
+        if let Some(observer) = &observer {
+            observer.record(RunEvent::TargetAttemptStarted {
+                model_turn_id: model_turn_id.clone(),
+                attempt_id: id.clone(),
+                target_id,
+                backend_kind: crate::db::identity::BackendKind::Worker,
+                provider_id: None,
+                provider_name: None,
+                worker_id: Some(worker_id),
+                worker_name: Some(worker_name),
+                engine_id: Some(engine_id),
+                upstream_model: worker_model,
+                protocol,
+                upstream_url,
+                route_purpose: cost.route_purpose,
+                cost_basis: cost.cost_basis.attempt_basis(),
+            });
+        }
+        Self::build(observer, id, model_turn_id, None, cost)
+    }
+
+    fn build(
+        observer: Option<RunObserver>,
+        id: String,
+        model_turn_id: String,
+        first_token_timed_out: Option<Arc<AtomicBool>>,
+        cost: AttemptCostContext,
+    ) -> Self {
         let observed = observer.is_some();
         let duration_span = tracing::info_span!(target: "stravia::perf", "model_turn.attempt.duration", status = tracing::field::Empty);
         let first_token_span = tracing::info_span!(target: "stravia::perf", parent: &duration_span, "model_turn.attempt.first_token", status = tracing::field::Empty);
@@ -375,13 +432,46 @@ impl AttemptObservation {
     }
 
     pub(crate) fn confirm_usage(&self, usage: &stravia_runtime_contract::protocol::ir::Usage) {
+        self.confirm_usage_with_physical(usage, None, None, None);
+    }
+
+    pub(crate) fn confirm_usage_with_physical(
+        &self,
+        usage: &stravia_runtime_contract::protocol::ir::Usage,
+        image_count: Option<i64>,
+        input_characters: Option<i64>,
+        audio_duration_ms: Option<i64>,
+    ) {
         if self.usage_confirmed.swap(true, Ordering::AcqRel) {
             return;
         }
         if let Some(ledger) = &self.usage_ledger {
             ledger.confirm(usage);
         }
-        let usage = confirmed_usage(usage);
+        let mut usage = confirmed_usage(usage);
+        usage.image_count = image_count;
+        usage.input_characters = input_characters;
+        usage.audio_duration_ms = audio_duration_ms;
+        *self.confirmed_usage.lock() = Some(usage.clone());
+        if let Some(observer) = &self.observer {
+            observer.record(RunEvent::UsageConfirmed {
+                model_turn_id: self.model_turn_id.clone(),
+                attempt_id: self.id.clone(),
+                usage,
+            });
+        }
+    }
+
+    pub(crate) fn confirm_confirmed_usage(&self, usage: ConfirmedUsage) {
+        if self.usage_confirmed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if usage.input_tokens.is_none()
+            && usage.output_tokens.is_none()
+            && let Some(ledger) = &self.usage_ledger
+        {
+            ledger.confirm(&Default::default());
+        }
         *self.confirmed_usage.lock() = Some(usage.clone());
         if let Some(observer) = &self.observer {
             observer.record(RunEvent::UsageConfirmed {
@@ -461,10 +551,14 @@ impl AttemptObservation {
             // 不计算成本的 Provider 不估算也不记录金额，尝试不写成本基准。
             let cost = match (
                 self.cost.cost_basis.attempt_basis(),
+                self.cost.worker_cost.as_ref(),
                 self.cost.pricing.as_deref(),
                 usage.as_ref(),
             ) {
-                (Some(_), Some(pricing), Some(usage)) => {
+                (Some(_), Some(worker_cost), _, usage) => {
+                    worker_cost.estimate_cost(usage, self.started_wall, currency)
+                }
+                (Some(_), None, Some(pricing), Some(usage)) => {
                     crate::pricing::estimate_cost(pricing, usage, self.started_wall, currency)
                 }
                 _ => None,
@@ -565,6 +659,9 @@ fn confirmed_usage(usage: &stravia_runtime_contract::protocol::ir::Usage) -> Con
         cache_read_tokens: usage.cache_read_tokens.map(i64::from),
         cache_write_tokens: usage.cache_creation_tokens.map(i64::from),
         reasoning_tokens: usage.reasoning_tokens.map(i64::from),
+        image_count: None,
+        input_characters: None,
+        audio_duration_ms: None,
         coverage: None,
     }
 }
@@ -669,6 +766,7 @@ mod diagnostic_tests {
                 model_turn_id: id.clone(),
                 route_id: "route".into(),
                 model_display_name: None,
+                route_purpose: None,
                 estimated_input_tokens: None,
             });
             let attempt = AttemptObservation::new(

@@ -1,4 +1,140 @@
 import * as m from '#lib/paraglide/messages.js'
+import type {
+  LicenseAcceptanceRequiredDetails,
+  OnlineWorkerRef,
+  ResourceBlocker,
+  WorkerModelLicenseClass,
+} from '#lib/types/worker.js'
+
+export class ResourceConflictError extends Error {
+  readonly status = 409 as const
+  readonly code = 'resource_in_use' as const
+  readonly blockers: ResourceBlocker[]
+  readonly params?: Record<string, unknown>
+
+  constructor(message: string, blockers: ResourceBlocker[], params?: Record<string, unknown>) {
+    super(message)
+    this.name = 'ResourceConflictError'
+    this.blockers = blockers
+    this.params = params
+  }
+}
+
+export function isResourceConflictError(error: unknown): error is ResourceConflictError {
+  return error instanceof ResourceConflictError
+}
+
+export class WorkerQuotaExceededError extends Error {
+  readonly status = 409 as const
+  readonly code = 'worker_quota_exceeded' as const
+  readonly currentOnlineWorker: OnlineWorkerRef
+  readonly maxOnlineWorkers: number
+  readonly params?: Record<string, unknown>
+
+  constructor(
+    message: string,
+    currentOnlineWorker: OnlineWorkerRef,
+    maxOnlineWorkers: number,
+    params?: Record<string, unknown>,
+  ) {
+    super(message)
+    this.name = 'WorkerQuotaExceededError'
+    this.currentOnlineWorker = currentOnlineWorker
+    this.maxOnlineWorkers = maxOnlineWorkers
+    this.params = params
+  }
+}
+
+export function isWorkerQuotaExceededError(error: unknown): error is WorkerQuotaExceededError {
+  return error instanceof WorkerQuotaExceededError
+}
+
+export class LicenseAcceptanceRequiredError extends Error {
+  readonly status = 412 as const
+  readonly code = 'license_acceptance_required' as const
+  readonly modelSourceKey: string
+  readonly licenseId: string
+  readonly licenseClass: WorkerModelLicenseClass
+  readonly licenseUrl: string | null
+  readonly gated: boolean
+  readonly gatedTokenConfigured: boolean
+  readonly params?: Record<string, unknown>
+
+  constructor(message: string, details: LicenseAcceptanceRequiredDetails, params?: Record<string, unknown>) {
+    super(message)
+    this.name = 'LicenseAcceptanceRequiredError'
+    this.modelSourceKey = details.model_source_key
+    this.licenseId = details.license_id
+    this.licenseClass = details.license_class
+    this.licenseUrl = details.license_url ?? null
+    this.gated = details.gated
+    this.gatedTokenConfigured = details.gated_token_configured
+    this.params = params
+  }
+}
+
+export function isLicenseAcceptanceRequiredError(error: unknown): error is LicenseAcceptanceRequiredError {
+  return error instanceof LicenseAcceptanceRequiredError
+}
+
+const VALID_LICENSE_CLASSES: Record<WorkerModelLicenseClass, true> = {
+  commercial_allowed: true,
+  conditional: true,
+  non_commercial: true,
+  unclear: true,
+  unknown: true,
+}
+
+export function parseLicenseAcceptanceParams(
+  params?: Record<string, unknown>,
+): LicenseAcceptanceRequiredDetails | null {
+  if (!params || typeof params !== 'object') return null
+  const modelSourceKey = typeof params.model_source_key === 'string' ? params.model_source_key.trim() : ''
+  if (!modelSourceKey) return null
+  const licenseId =
+    typeof params.license_id === 'string' && params.license_id.trim() ? params.license_id.trim() : 'unknown'
+  const rawClass = typeof params.license_class === 'string' ? params.license_class : 'unclear'
+  const licenseClass: WorkerModelLicenseClass = Object.hasOwn(VALID_LICENSE_CLASSES, rawClass)
+    ? (rawClass as WorkerModelLicenseClass)
+    : 'unclear'
+  const licenseUrl =
+    typeof params.license_url === 'string' && params.license_url.trim() ? params.license_url.trim() : null
+  return {
+    model_source_key: modelSourceKey,
+    license_id: licenseId,
+    license_class: licenseClass,
+    license_url: licenseUrl,
+    gated: Boolean(params.gated),
+    gated_token_configured: Boolean(params.gated_token_configured),
+  }
+}
+
+export function parseWorkerQuotaParams(
+  params?: Record<string, unknown>,
+): { currentOnlineWorker: OnlineWorkerRef; maxOnlineWorkers: number } | null {
+  if (!params || typeof params !== 'object') return null
+  const rawWorker = params.current_online_worker
+  if (!rawWorker || typeof rawWorker !== 'object') return null
+  const workerObj = rawWorker as Record<string, unknown>
+  if (typeof workerObj.id !== 'string' || !workerObj.id.trim()) return null
+  const name = typeof workerObj.name === 'string' && workerObj.name.trim() ? workerObj.name : workerObj.id
+  const rawMax = params.max_online_workers
+  const maxOnlineWorkers = typeof rawMax === 'number' && Number.isFinite(rawMax) && rawMax > 0 ? Math.floor(rawMax) : 1
+  return { currentOnlineWorker: { id: workerObj.id, name }, maxOnlineWorkers }
+}
+
+export function parseResourceBlockers(params?: Record<string, unknown>): ResourceBlocker[] {
+  const raw = params?.blockers
+  if (!Array.isArray(raw)) return []
+  return raw.flatMap((entry): ResourceBlocker[] => {
+    if (!entry || typeof entry !== 'object') return []
+    const item = entry as Record<string, unknown>
+    if (typeof item.kind !== 'string' || typeof item.id !== 'string' || typeof item.label !== 'string') return []
+    return [
+      { kind: item.kind, id: item.id, label: item.label, detail: typeof item.detail === 'string' ? item.detail : null },
+    ]
+  })
+}
 
 export type AuthMode = 'setup' | 'server' | 'desktop' | 'unavailable'
 
@@ -85,6 +221,27 @@ export async function decodeAdmin<T>(response: Response): Promise<T> {
         : undefined
     const message =
       typeof object?.error === 'string' ? object.error : (structured?.message ?? `HTTP ${response.status}`)
+    const code = structured?.code ?? object?.code
+    if (response.status === 409 && code === 'resource_in_use') {
+      throw new ResourceConflictError(message, parseResourceBlockers(object?.params), object?.params)
+    }
+    if (response.status === 409 && code === 'worker_quota_exceeded') {
+      const parsedQuota = parseWorkerQuotaParams(object?.params)
+      if (parsedQuota) {
+        throw new WorkerQuotaExceededError(
+          message,
+          parsedQuota.currentOnlineWorker,
+          parsedQuota.maxOnlineWorkers,
+          object?.params,
+        )
+      }
+    }
+    if (response.status === 412 && code === 'license_acceptance_required') {
+      const parsedLicense = parseLicenseAcceptanceParams(object?.params)
+      if (parsedLicense) {
+        throw new LicenseAcceptanceRequiredError(message, parsedLicense, object?.params)
+      }
+    }
     const error = new Error(message) as Error & {
       code?: string
       params?: Record<string, unknown>
@@ -92,7 +249,7 @@ export async function decodeAdmin<T>(response: Response): Promise<T> {
       details?: ErrorPayload['details']
     }
     error.status = response.status
-    if (structured?.code ?? object?.code) error.code = structured?.code ?? object?.code
+    if (code) error.code = code
     if (object?.params) error.params = object.params
     if (object?.details) error.details = object.details
     throw error

@@ -1,6 +1,12 @@
 import { describe, expect, test } from 'bun:test'
 import type { Component } from 'svelte'
-import { ensureBuildExtensionsRegistered, WebUiExtensionRegistry } from '#lib/extensions/index.js'
+import {
+  API_KEY_TOOL_POLICIES_SLOT,
+  ensureBuildExtensionsRegistered,
+  WEB_SEARCH_FETCH_EXTENSIONS_SLOT,
+  WORKER_DETAIL_TABS_SLOT,
+  WebUiExtensionRegistry,
+} from '#lib/extensions/index.js'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const dummyComponent = (() => null) as unknown as Component<any>
@@ -170,5 +176,113 @@ describe('WebUiExtensionRegistry', () => {
 
     // Unknown path returns null
     expect(registry.matchRoute(['audit_log'], '/reports/unknown/path')).toBeNull()
+  })
+
+  test('supports web-search:fetch-extensions slot contract without registering anything in CE', () => {
+    const registry = ensureBuildExtensionsRegistered()
+    expect(WEB_SEARCH_FETCH_EXTENSIONS_SLOT).toBe('web-search:fetch-extensions')
+    expect(registry.activeSlots(['web_fetch_ext'], WEB_SEARCH_FETCH_EXTENSIONS_SLOT)).toEqual([])
+
+    const custom = new WebUiExtensionRegistry()
+    custom.register({
+      id: 'ext-fetch',
+      slots: [
+        {
+          id: 'fetch-ext-panel',
+          slot: WEB_SEARCH_FETCH_EXTENSIONS_SLOT,
+          capability: 'web_fetch_ext',
+          component: () => Promise.resolve({ default: dummyComponent }),
+          order: 10,
+        },
+      ],
+    })
+    expect(custom.activeSlots([], WEB_SEARCH_FETCH_EXTENSIONS_SLOT)).toEqual([])
+    expect(custom.activeSlots(['web_fetch_ext'], WEB_SEARCH_FETCH_EXTENSIONS_SLOT).map((s) => s.id)).toEqual([
+      'fetch-ext-panel',
+    ])
+  })
+
+  test('supports publicRoutes, worker-detail:tabs, and api-key:tool-policies seams with zero CE entries', () => {
+    const ceRegistry = ensureBuildExtensionsRegistered()
+    expect(WORKER_DETAIL_TABS_SLOT).toBe('worker-detail:tabs')
+    expect(API_KEY_TOOL_POLICIES_SLOT).toBe('api-key:tool-policies')
+    expect(ceRegistry.matchPublicRoute('/public/demo')).toBeNull()
+    expect(ceRegistry.activeWorkerDetailTabs(['worker_ext'], ['cap_a'])).toEqual([])
+    expect(ceRegistry.activeSlots(['worker_ext'], WORKER_DETAIL_TABS_SLOT)).toEqual([])
+    expect(ceRegistry.activeSlots(['tool_ext'], API_KEY_TOOL_POLICIES_SLOT)).toEqual([])
+
+    const custom = new WebUiExtensionRegistry()
+    custom.register({
+      id: 'sample-plugin',
+      publicRoutes: [
+        { id: 'public-item', pattern: '/public/:slug', load: () => Promise.resolve({ default: dummyComponent }) },
+        { id: 'public-static', pattern: '/public/health', load: () => Promise.resolve({ default: dummyComponent }) },
+        {
+          id: 'public-gated',
+          pattern: '/gated/:id',
+          capability: 'public_portal',
+          load: () => Promise.resolve({ default: dummyComponent }),
+        },
+      ],
+      workerDetailTabs: [
+        {
+          id: 'worker-ext-tab-a',
+          view: 'ext-a',
+          capability: 'worker_ext',
+          workerCapability: 'custom_engine',
+          label: () => 'Custom Engine',
+          order: 20,
+          component: () => Promise.resolve({ default: dummyComponent }),
+        },
+        {
+          id: 'worker-ext-tab-b',
+          view: 'ext-b',
+          capability: 'worker_ext',
+          label: () => 'Diagnostics',
+          order: 10,
+          component: () => Promise.resolve({ default: dummyComponent }),
+        },
+      ],
+      slots: [
+        {
+          id: 'tool-policies-panel',
+          slot: API_KEY_TOOL_POLICIES_SLOT,
+          capability: 'tool_ext',
+          component: () => Promise.resolve({ default: dummyComponent }),
+          order: 10,
+        },
+        {
+          id: 'worker-tabs-extra',
+          slot: WORKER_DETAIL_TABS_SLOT,
+          capability: 'worker_ext',
+          component: () => Promise.resolve({ default: dummyComponent }),
+          order: 10,
+        },
+      ],
+    })
+
+    // publicRoutes match before auth (capabilities omitted) and honor static precedence
+    expect(custom.matchPublicRoute('/public/health')?.route.id).toBe('public-static')
+    const matchedSlug = custom.matchPublicRoute('/public/hello%20world')
+    expect(matchedSlug?.route.id).toBe('public-item')
+    expect(matchedSlug?.params).toEqual({ slug: 'hello world' })
+    expect(custom.matchPublicRoute('/gated/42')?.route.id).toBe('public-gated')
+    expect(custom.matchPublicRoute('/gated/42', [])).toBeNull()
+    expect(custom.matchPublicRoute('/gated/42', ['public_portal'])?.params).toEqual({ id: '42' })
+
+    // workerDetailTabs filter by both platform capability and optional workerCapability, sorted by order
+    expect(custom.activeWorkerDetailTabs([], ['custom_engine'])).toEqual([])
+    expect(custom.activeWorkerDetailTabs(['worker_ext'], []).map((t) => t.id)).toEqual(['worker-ext-tab-b'])
+    expect(custom.activeWorkerDetailTabs(['worker_ext'], ['custom_engine']).map((t) => t.id)).toEqual([
+      'worker-ext-tab-b',
+      'worker-ext-tab-a',
+    ])
+
+    // Slot seams activate only when capability is present
+    expect(custom.activeSlots([], API_KEY_TOOL_POLICIES_SLOT)).toEqual([])
+    expect(custom.activeSlots(['tool_ext'], API_KEY_TOOL_POLICIES_SLOT).map((s) => s.id)).toEqual([
+      'tool-policies-panel',
+    ])
+    expect(custom.activeSlots(['worker_ext'], WORKER_DETAIL_TABS_SLOT).map((s) => s.id)).toEqual(['worker-tabs-extra'])
   })
 })

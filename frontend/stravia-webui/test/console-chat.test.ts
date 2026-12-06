@@ -112,6 +112,7 @@ function model(id = 'route-a', overrides: Partial<Route> = {}): Route {
     targets: [
       {
         id: 'target',
+        backend_kind: 'provider',
         purpose_mismatch: false,
         route_purposes: ['inference'],
         model_id: id,

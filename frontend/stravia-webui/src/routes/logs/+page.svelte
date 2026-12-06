@@ -16,13 +16,16 @@ import { toast } from 'svelte-sonner'
 
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { formatCompactCount } from '#lib/format.js'
 import { HIT_HIGHLIGHT_QUERY, HIT_HIGHLIGHT_VALUE } from '#lib/credential-hit-records.js'
 import { credentialRulesQuery, customCredentialRulesQuery } from '#lib/credential-protection-queries.js'
 import { logicalModelOption } from '#lib/logical-model.js'
 import { clientErrorTypeLabel, observationStatusLabel, upstreamErrorOutcomeLabel } from '#lib/observation-labels.js'
 import { observationOutputPreview } from '#lib/observation-conversation.js'
+import { shouldShowWorkerFilter } from '#lib/observation-worker.js'
 import { navigateToBundle, subscribeToInteractionLive, subscribeToObservations } from '#lib/observation-stream.js'
+import { idNameOption } from '#lib/search-combobox-option.js'
 import {
   isValidObservationRange,
   OBSERVATION_MIN_TOKEN_STOPS,
@@ -93,11 +96,18 @@ let clearOpen = $state(false)
 let clearing = $state(false)
 let clearResult = $state<{ skipped_active: number }>()
 
+const workersEnabled = $derived(experimentalFeatures.isEnabled('workers'))
 const providersQuery = createQuery(() => ({ queryKey: ['providers'], queryFn: admin.providers.list }))
+const workersQuery = createQuery(() => ({
+  queryKey: ['workers'],
+  queryFn: admin.workers.list,
+  enabled: workersEnabled,
+}))
 const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
 const keysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin.apiKeys.list }))
 
 const TAB_QUERY_DEFAULTS = { tab: 'interactions' } as const
+const WORKER_QUERY_DEFAULTS = { worker: 'all' } as const
 const LOGS_STORAGE_KEY = 'stravia:logs:workspace-v1'
 const OBSERVATION_STATUS_FILTERS = ['all', 'running', 'waiting_client', 'completed', 'interrupted'] as const
 const CLIENT_ERROR_TYPE_FILTERS = ['all', 'failed', 'rejected'] as const
@@ -113,6 +123,7 @@ interface LogsPageSnapshot {
 
 interface LogsPersistedViewState {
   providerFilter?: string
+  workerFilter?: string
   modelFilter?: string
   apiKeyFilter?: string
   statusFilter?: ObservationStatusFilter
@@ -131,6 +142,8 @@ function parseLogsViewState(value: unknown): LogsPersistedViewState | undefined 
   const parsed: LogsPersistedViewState = {}
   const providerFilter = parseString(value.providerFilter)
   if (providerFilter) parsed.providerFilter = providerFilter
+  const workerFilter = parseString(value.workerFilter)
+  if (workerFilter) parsed.workerFilter = workerFilter
   const modelFilter = parseString(value.modelFilter)
   if (modelFilter) parsed.modelFilter = modelFilter
   const apiKeyFilter = parseString(value.apiKeyFilter)
@@ -179,8 +192,17 @@ function parseTabFromUrl(params: Pick<URLSearchParams, 'get'>): ObservationTab {
   return parseEnumParam(params, 'tab', OBSERVATION_TABS, 'interactions')
 }
 
+function parseWorkerFromUrl(params: Pick<URLSearchParams, 'get'>): string {
+  const value = params.get('worker')?.trim()
+  return value ? value : 'all'
+}
+
 function syncTabQuery(tab: ObservationTab): Promise<void> {
   return syncQueryParams({ tab }, { defaults: TAB_QUERY_DEFAULTS })
+}
+
+function syncWorkerQuery(worker: string): Promise<void> {
+  return syncQueryParams({ worker }, { defaults: WORKER_QUERY_DEFAULTS })
 }
 
 const ws = new ObservationWorkspace(
@@ -208,9 +230,21 @@ const ws = new ObservationWorkspace(
 )
 
 const initialUrlTab = parseTabFromUrl(page.url.searchParams)
-if (initialUrlTab !== 'interactions') {
-  ws.restoreState({ activeTab: initialUrlTab })
+const initialUrlWorker = parseWorkerFromUrl(page.url.searchParams)
+if (initialUrlTab !== 'interactions' || initialUrlWorker !== 'all') {
+  ws.restoreState({
+    ...(initialUrlTab !== 'interactions' ? { activeTab: initialUrlTab } : {}),
+    ...(initialUrlWorker !== 'all' ? { workerFilter: initialUrlWorker } : {}),
+  })
 }
+
+const workerNames = $derived(
+  new Map((workersEnabled ? (workersQuery.data ?? []) : []).map((worker) => [worker.id, worker.name])),
+)
+const urlWorkerParam = $derived(page.url.searchParams.get('worker')?.trim() || '')
+const showWorkerFilter = $derived(
+  workersEnabled && shouldShowWorkerFilter((workersQuery.data ?? []).length, ws.workerFilter, urlWorkerParam),
+)
 
 const mountedTabs = new SvelteSet<ObservationTab>([toObservationTab(ws.activeTab)])
 $effect(() => {
@@ -284,7 +318,12 @@ snapshot<LogsPageSnapshot>({
     if (value.workspace && typeof value.workspace === 'object') {
       const currentDeepLink = page.url.searchParams.get('interaction')
       const restoredTab = currentDeepLink ? 'interactions' : toObservationTab(value.workspace.activeTab)
-      ws.restoreState({ ...value.workspace, activeTab: restoredTab })
+      const urlWorker = parseWorkerFromUrl(page.url.searchParams)
+      ws.restoreState({
+        ...value.workspace,
+        activeTab: restoredTab,
+        ...(urlWorker !== 'all' ? { workerFilter: urlWorker } : {}),
+      })
       if (workspaceStarted) {
         void ws.applyFilters()
         if (currentDeepLink) void ws.deepLinkInteraction(currentDeepLink)
@@ -305,6 +344,11 @@ afterNavigate(({ shallow, type }) => {
     return
   }
   if (!shallow && type !== 'enter') {
+    const urlWorker = parseWorkerFromUrl(page.url.searchParams)
+    if (urlWorker !== ws.workerFilter) {
+      ws.setWorkerFilter(urlWorker)
+      if (workspaceStarted) void ws.applyFilters()
+    }
     const urlTab = parseTabFromUrl(page.url.searchParams)
     if (userTabSyncTarget !== null) {
       if (urlTab === userTabSyncTarget) {
@@ -336,6 +380,7 @@ const validDraftRange = $derived(isValidObservationRange(draftStartMs, draftEndM
 onMount(() => {
   if (!snapshotRestored) {
     const urlTab = parseTabFromUrl(page.url.searchParams)
+    const urlWorker = parseWorkerFromUrl(page.url.searchParams)
     const stored = readViewState(LOGS_STORAGE_KEY, parseLogsViewState)
     if (stored) {
       if (stored.inspectorWidth !== undefined) {
@@ -344,6 +389,7 @@ onMount(() => {
       ws.restoreState({
         activeTab: urlTab,
         providerFilter: stored.providerFilter,
+        workerFilter: urlWorker !== 'all' ? urlWorker : stored.workerFilter,
         modelFilter: stored.modelFilter,
         apiKeyFilter: stored.apiKeyFilter,
         statusFilter: stored.statusFilter,
@@ -356,8 +402,8 @@ onMount(() => {
         windowStart: stored.windowStart,
         windowEnd: stored.windowEnd,
       })
-    } else if (urlTab !== ws.activeTab) {
-      ws.restoreState({ activeTab: urlTab })
+    } else if (urlTab !== ws.activeTab || urlWorker !== ws.workerFilter) {
+      ws.restoreState({ activeTab: urlTab, workerFilter: urlWorker })
     }
   }
   storageReady = true
@@ -396,6 +442,7 @@ $effect(() => {
   const customRange = ws.customRange
   writeViewState<LogsPersistedViewState>(LOGS_STORAGE_KEY, {
     providerFilter: ws.providerFilter,
+    workerFilter: ws.workerFilter,
     modelFilter: ws.modelFilter,
     apiKeyFilter: ws.apiKeyFilter,
     statusFilter: parseEnum(ws.statusFilter, OBSERVATION_STATUS_FILTERS) ?? 'all',
@@ -737,6 +784,7 @@ async function downloadBundle(): Promise<void> {
                       onclick={() => {
                         ws.clearFilters()
                         void ws.applyFilters()
+                        void syncWorkerQuery('all')
                       }}>
                       {m.observation_clear_filters()}
                     </Button>
@@ -768,6 +816,7 @@ async function downloadBundle(): Promise<void> {
               ws.closeInspector()
             }}
             onbundle={() => void downloadBundle()}
+            {workerNames}
             onlatest={ws.selectedMigrated && ws.migratedRoots.has(ws.selectedMigrated)
               ? () => void ws.refreshAnchor(ws.selectedInteraction?.id)
               : undefined} />
@@ -817,7 +866,8 @@ async function downloadBundle(): Promise<void> {
             containerWidth={workspaceWidth}
             onwidthchange={(value: number) => (inspectorWidth = value)}
             onclose={ws.closeInspector}
-            onbundle={() => void downloadBundle()} />{/if}
+            onbundle={() => void downloadBundle()}
+            {workerNames} />{/if}
       </div>
     {/if}
     {#if mountedTabs.has('upstream-errors') || ws.activeTab === 'upstream-errors'}
@@ -866,7 +916,8 @@ async function downloadBundle(): Promise<void> {
             containerWidth={workspaceWidth}
             onwidthchange={(value: number) => (inspectorWidth = value)}
             onclose={ws.closeInspector}
-            onbundle={() => void downloadBundle()} />{/if}
+            onbundle={() => void downloadBundle()}
+            {workerNames} />{/if}
       </div>
     {/if}
 
@@ -964,6 +1015,18 @@ async function downloadBundle(): Promise<void> {
             clearLabel={m.common_table_clear_filter()}
             onValueChange={(value: string) => ws.setProviderFilter(value || 'all')} />
         </Field.Field>
+        {#if showWorkerFilter}
+          <Field.Field data-worker-filter-field="">
+            <Field.FieldLabel for="observation-worker">{m.observation_worker_filter()}</Field.FieldLabel><SearchCombobox
+              id="observation-worker"
+              value={ws.workerFilter === 'all' ? '' : ws.workerFilter}
+              options={(workersQuery.data ?? []).map(idNameOption)}
+              placeholder={m.logs_all_workers()}
+              emptyText={m.observation_no_matching_workers()}
+              clearLabel={m.common_table_clear_filter()}
+              onValueChange={(value: string) => ws.setWorkerFilter(value || 'all')} />
+          </Field.Field>
+        {/if}
         <Field.Field>
           <Field.FieldLabel for="observation-model">{m.common_model()}</Field.FieldLabel><SearchCombobox
             id="observation-model"
@@ -1079,6 +1142,7 @@ async function downloadBundle(): Promise<void> {
         onclick={() => {
           filterOpen = false
           void ws.applyFilters()
+          void syncWorkerQuery(ws.workerFilter)
         }}>
         {m.observation_apply_filters()}
       </Button>

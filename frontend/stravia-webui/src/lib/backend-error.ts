@@ -101,16 +101,40 @@ function resolveErrorPayload(error: unknown): { raw: string; payload: ErrorPaylo
   return { raw, payload: direct ?? parseErrorPayload(raw) }
 }
 
-export function isRouteBindingError(error: unknown): boolean {
+export function extractBackendErrorCode(error: unknown): string | null {
   const code = resolveErrorPayload(error).payload?.code
-  return code === 'ROUTE_IMAGE_GENERATION_BOUND' || code === 'ROUTE_WEB_SEARCH_BOUND'
+  return typeof code === 'string' && code.length > 0 ? code : null
+}
+
+function findMediaGenerationBlockerKind(params?: Record<string, unknown>): 'image' | 'speech' | null {
+  const blockers = params?.blockers
+  if (!Array.isArray(blockers)) return null
+  let foundGeneric = false
+  for (const blocker of blockers) {
+    if (!blocker || typeof blocker !== 'object') continue
+    const record = blocker as Record<string, unknown>
+    if (record.kind !== 'media_generation') continue
+    if (record.id === 'speech') return 'speech'
+    if (record.id === 'image') return 'image'
+    foundGeneric = true
+  }
+  return foundGeneric ? 'image' : null
+}
+
+export function isRouteBindingError(error: unknown): boolean {
+  const payload = resolveErrorPayload(error).payload
+  const code = payload?.code
+  return (
+    code === 'ROUTE_IMAGE_GENERATION_BOUND' ||
+    code === 'ROUTE_WEB_SEARCH_BOUND' ||
+    (code === 'resource_in_use' && findMediaGenerationBlockerKind(payload?.params) !== null)
+  )
 }
 
 export function isPlatformLlmSetupError(error: unknown): boolean {
   const code = resolveErrorPayload(error).payload?.code
   return code === 'platform_llm_not_configured' || code === 'platform_llm_route_unavailable'
 }
-
 export function unrepresentableThinkingTarget(error: unknown): { providerId: string; modelId: string } | null {
   const payload = resolveErrorPayload(error).payload
   if (payload?.code !== 'THINKING_CONTROL_UNREPRESENTABLE') return null
@@ -275,23 +299,43 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
     }
     case 'ROUTE_PURPOSE_UNREGISTERED': {
       const provider_id = extractString(payload.params, 'provider_id')
+      const worker_id = extractString(payload.params, 'worker_id')
+      const engine_id = extractString(payload.params, 'worker_engine_id') || extractString(payload.params, 'engine_id')
       const model_id = extractString(payload.params, 'model_id')
+      if (worker_id && engine_id && model_id) {
+        return m.backend_error_route_purpose_unregistered_worker({ worker_id, engine_id, model_id }, options)
+      }
       return provider_id && model_id
         ? m.backend_error_route_purpose_unregistered_target({ provider_id, model_id }, options)
         : m.backend_error_route_purpose_unregistered({}, options)
     }
     case 'ROUTE_PURPOSE_MISMATCH': {
       const provider_id = extractString(payload.params, 'provider_id')
+      const worker_id = extractString(payload.params, 'worker_id')
+      const engine_id = extractString(payload.params, 'worker_engine_id') || extractString(payload.params, 'engine_id')
       const model_id = extractString(payload.params, 'model_id')
       const requested = extractString(payload.params, 'purpose')
       const known = routePurposes.find((value) => value === requested)
       const purpose = known ? routePurposeLabels[known]({}, options) : requested
+      if (worker_id && engine_id && model_id && purpose) {
+        return m.backend_error_route_purpose_mismatch_worker({ worker_id, engine_id, model_id, purpose }, options)
+      }
       return provider_id && model_id && purpose
         ? m.backend_error_route_purpose_mismatch_target({ provider_id, model_id, purpose }, options)
         : m.backend_error_route_purpose_mismatch({}, options)
     }
     case 'target_purpose_mismatch':
       return m.backend_error_route_purpose_mismatch({}, options)
+    case 'resource_in_use': {
+      const mediaGenerationBlocker = findMediaGenerationBlockerKind(payload.params)
+      if (mediaGenerationBlocker === 'speech') {
+        return m.backend_error_route_speech_generation_bound({}, options)
+      }
+      if (mediaGenerationBlocker === 'image') {
+        return m.backend_error_route_image_generation_bound({}, options)
+      }
+      return m.backend_error_resource_in_use({}, options)
+    }
     case 'ROUTE_IMAGE_GENERATION_BOUND':
     case 'ROUTE_WEB_SEARCH_BOUND': {
       const message =
@@ -301,6 +345,62 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       const route_id = extractRouteId(payload.params)
       return route_id ? m.backend_error_route_context({ route_id, message }, options) : message
     }
+    case 'WORKER_NOT_FOUND':
+    case 'worker_not_found': {
+      const worker_id = extractString(payload.params, 'worker_id')
+      return worker_id
+        ? m.backend_error_worker_not_found({ worker_id }, options)
+        : m.backend_error_worker_not_found_generic({}, options)
+    }
+    case 'worker_offline':
+      return m.workers_error_offline({}, options)
+    case 'worker_in_reconnect_grace':
+      return m.workers_error_reconnecting({}, options)
+    case 'worker_not_active':
+      return m.workers_error_not_active({}, options)
+    case 'worker_revoked':
+      return m.workers_error_revoked({}, options)
+    case 'worker_quota_exceeded':
+      return m.workers_error_quota_exceeded({}, options)
+    case 'enrollment_token_not_found':
+      return m.workers_error_enrollment_token_not_found({}, options)
+    case 'component_not_found':
+      return m.workers_error_component_not_found({}, options)
+    case 'worker_model_not_found':
+      return m.backend_error_worker_model_not_found_generic({}, options)
+    case 'model_delete_failed':
+      return m.workers_error_model_delete_failed({}, options)
+    case 'license_acceptance_required':
+      return m.workers_error_license_acceptance_required({}, options)
+    case 'upstream_unavailable':
+      return m.workers_error_upstream_unavailable({}, options)
+    case 'hub_repo_not_found':
+    case 'model_card_not_found':
+      return m.workers_error_hub_repo_not_found({}, options)
+    case 'invalid_download_state':
+      return m.workers_error_invalid_download_state({}, options)
+    case 'download_already_active':
+      return m.workers_error_download_already_active({}, options)
+    case 'download_job_not_found':
+      return m.workers_error_download_job_not_found({}, options)
+    case 'WORKER_MODEL_NOT_FOUND': {
+      const worker_id = extractString(payload.params, 'worker_id')
+      const engine_id = extractString(payload.params, 'worker_engine_id') || extractString(payload.params, 'engine_id')
+      const model_id = extractString(payload.params, 'model_id')
+      return worker_id && engine_id && model_id
+        ? m.backend_error_worker_model_not_found({ worker_id, engine_id, model_id }, options)
+        : m.backend_error_worker_model_not_found_generic({}, options)
+    }
+    case 'WORKER_MODEL_UNAVAILABLE': {
+      const worker_id = extractString(payload.params, 'worker_id')
+      const engine_id = extractString(payload.params, 'worker_engine_id') || extractString(payload.params, 'engine_id')
+      const model_id = extractString(payload.params, 'model_id')
+      return worker_id && engine_id && model_id
+        ? m.backend_error_worker_model_unavailable({ worker_id, engine_id, model_id }, options)
+        : m.backend_error_worker_model_unavailable_generic({}, options)
+    }
+    case 'THINKING_MAP_NOT_SUPPORTED':
+      return m.backend_error_thinking_map_not_supported({}, options)
     case 'WEB_SEARCH_ROUTE_UNAVAILABLE':
       return m.web_search_external_route_unavailable({}, options)
     case 'route_purpose_mismatch':
@@ -418,6 +518,22 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       return m.media_generation_provider_missing({}, options)
     case 'media_generation_target_incompatible':
       return m.media_generation_target_incompatible({}, options)
+    case 'MEDIA_UNDERSTANDING_STT_ROUTE_REQUIRED':
+      return m.backend_error_media_understanding_stt_route_required({}, options)
+    case 'MEDIA_UNDERSTANDING_STT_ROUTE_UNAVAILABLE':
+      return m.backend_error_media_understanding_stt_route_unavailable({}, options)
+    case 'MEDIA_UNDERSTANDING_MODEL_REQUIRED':
+      return m.backend_error_media_understanding_model_required({}, options)
+    case 'MEDIA_UNDERSTANDING_MODEL_UNAVAILABLE':
+      return m.backend_error_media_understanding_model_unavailable({}, options)
+    case 'MEDIA_UNDERSTANDING_THINKING_LEVEL_REQUIRED':
+      return m.backend_error_media_understanding_thinking_level_required({}, options)
+    case 'MEDIA_UNDERSTANDING_THINKING_LEVEL_UNAVAILABLE':
+      return m.backend_error_media_understanding_thinking_level_unavailable({}, options)
+    case 'MEDIA_UNDERSTANDING_MODE_UNSUPPORTED':
+      return m.backend_error_media_understanding_mode_unsupported({}, options)
+    case 'MEDIA_UNDERSTANDING_CONFIG_UNAVAILABLE':
+      return m.backend_error_media_understanding_config_unavailable({}, options)
     case 'platform_llm_not_configured':
       return m.platform_llm_error_not_configured({}, options)
     case 'platform_llm_route_unavailable':

@@ -97,26 +97,33 @@ impl Drop for WebAccessRunGuard {
 
 #[async_trait]
 pub(crate) trait PublicReadFetcher: Send + Sync + 'static {
-    async fn fetch(
+    async fn fetch_stage1(
         &self,
         url: &str,
         cancellation: &CancellationToken,
-        stop_at_html: bool,
-    ) -> Result<crate::media::ingest::PublicReadResource, stravia_media::ingest::MediaBridgeError>;
+        stage1_mode: bool,
+        proxy: &dyn stravia_web_access::fetch::resource::FetchProxyResolver,
+    ) -> Result<
+        stravia_web_access::fetch::resource::Stage1HttpResponse,
+        stravia_web_access::fetch::FetchError,
+    >;
 }
 
 struct DefaultPublicReadFetcher;
 
 #[async_trait]
 impl PublicReadFetcher for DefaultPublicReadFetcher {
-    async fn fetch(
+    async fn fetch_stage1(
         &self,
         url: &str,
-        cancellation: &CancellationToken,
-        stop_at_html: bool,
-    ) -> Result<crate::media::ingest::PublicReadResource, stravia_media::ingest::MediaBridgeError>
-    {
-        crate::media::ingest::fetch_public_read_resource(url, cancellation, stop_at_html).await
+        _cancellation: &CancellationToken,
+        _stage1_mode: bool,
+        proxy: &dyn stravia_web_access::fetch::resource::FetchProxyResolver,
+    ) -> Result<
+        stravia_web_access::fetch::resource::Stage1HttpResponse,
+        stravia_web_access::fetch::FetchError,
+    > {
+        stravia_web_access::fetch::resource::fetch_stage1_resource(url, proxy).await
     }
 }
 
@@ -209,8 +216,59 @@ impl ReadTool {
                 ),
             }
         });
+        let is_standalone = scope.is_standalone();
+        let observer = scope.observer();
+        let standalone_run_id = context.run_id.clone();
+        let standalone_args = is_standalone.then(|| arguments.clone());
+        let execution = async {
+            if is_standalone {
+                let started = Instant::now();
+                observer.record(
+                    crate::interaction_observation::RunEvent::PlatformToolStarted {
+                        model_turn_id: standalone_run_id.clone(),
+                        tool_id: standalone_run_id.clone(),
+                        name: TOOL_NAME.into(),
+                        input: standalone_args,
+                    },
+                );
+                let (result, diagnostics) =
+                    crate::tool_execution::capture_platform_tool_diagnostics(Box::pin(
+                        self.read(arguments, context),
+                    ))
+                    .await;
+                let (status, content) = match &result {
+                    Ok(output) => {
+                        let content = crate::hook::tool::blocks_to_value(output.content.clone())
+                            .ok()
+                            .map(|(value, _)| value);
+                        (
+                            if output.is_error {
+                                "failed"
+                            } else {
+                                "completed"
+                            },
+                            content,
+                        )
+                    }
+                    Err(error) => ("failed", Some(Value::String(error.to_string()))),
+                };
+                observer.record(
+                    crate::interaction_observation::RunEvent::PlatformToolFinished {
+                        model_turn_id: standalone_run_id.clone(),
+                        tool_id: standalone_run_id,
+                        status: status.into(),
+                        duration_ms: started.elapsed().as_millis().min(i64::MAX as u128) as i64,
+                        content,
+                        diagnostics,
+                    },
+                );
+                result
+            } else {
+                Box::pin(self.read(arguments, context)).await
+            }
+        };
         scope
-            .run(self.read(arguments, context), |result| {
+            .run(execution, |result| {
                 let failed = result.as_ref().map_or(true, |output| output.is_error);
                 if cancellation.is_cancelled() {
                     ("cancelled", Some("cancelled".into()))
@@ -260,47 +318,95 @@ impl ReadTool {
         self.paginate_report(output, &context).await
     }
 
-    async fn fetch_webpage(
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_stage2_webpage(
         &self,
+        run_id: &str,
         url: String,
+        fallback_reason: String,
+        fetch_context: crate::web_access::FetchExecutionContext,
+        stage1_attempts: u32,
+        stage1_bytes: u64,
+        options: &ReadOptions,
         context: &ToolExecutionContext,
-    ) -> Result<Result<crate::web_access::FetchResponse, PlatformToolOutput>, PlatformToolError>
-    {
-        let service = self.gateway.web_access();
-        let _guard = if self.internal {
-            None
-        } else {
-            let run_id = stravia_runtime_contract::identifier::new_id();
-            before_execution(
-                &context.cancellation,
-                service.capture_run_snapshot(&run_id, context.principal.api_key_id()),
-            )
-            .await?
-            .map_err(|error| PlatformToolError::new(error.to_string()))?;
-            Some(WebAccessRunGuard {
-                service: service.clone(),
-                run_id,
-            })
-        };
-        let run_id = _guard
-            .as_ref()
-            .map_or(context.run_id.as_str(), |guard| guard.run_id.as_str());
+    ) -> Result<PlatformToolOutput, PlatformToolError> {
+        let base_metadata = fetch_context.metadata.clone();
         let request = crate::web_access::FetchRequest {
             urls: vec![url],
             max_characters: 500_000,
         };
-        let result = before_execution(
+        let report = match before_execution(
             &context.cancellation,
-            service.fetch_in_run(run_id, context.principal.api_key_id(), request),
+            self.gateway.web_access().fetch_in_run_with_context(
+                run_id,
+                context.principal.api_key_id(),
+                request,
+                fetch_context,
+            ),
         )
         .await?
-        .map_err(|error| PlatformToolError::new(error.to_string()))?;
-        if result.is_execution_error() {
-            let value = serde_json::to_value(result)
-                .map_err(|error| PlatformToolError::new(error.to_string()))?;
-            return Ok(Err(PlatformToolOutput::error(value)));
+        {
+            Ok(report) => report,
+            Err(error) => {
+                crate::tool_execution::record_platform_tool_diagnostics(
+                    crate::interaction_observation::PlatformToolDiagnostics {
+                        execution_location: Some("platform_local".into()),
+                        worker_id: None,
+                        web_provider_id: None,
+                        fetch_stage: Some("stage2_web_provider".into()),
+                        fallback_reason: Some(fallback_reason),
+                        attempts: Some(stage1_attempts),
+                        transferred_bytes: Some(stage1_bytes),
+                        extension_metadata: non_empty_metadata(base_metadata),
+                    },
+                );
+                return Err(PlatformToolError::new(error.to_string()));
+            }
+        };
+        let execution_location = if report.diagnostics.worker_id.is_some() {
+            "worker_offloaded"
+        } else {
+            "platform_local"
+        };
+        let mut merged_metadata = base_metadata;
+        if let Some(adapter_meta) = report.diagnostics.extension_metadata {
+            merged_metadata.extend(adapter_meta);
         }
-        Ok(Ok(result))
+        crate::tool_execution::record_platform_tool_diagnostics(
+            crate::interaction_observation::PlatformToolDiagnostics {
+                execution_location: Some(execution_location.into()),
+                worker_id: report.diagnostics.worker_id,
+                web_provider_id: report.diagnostics.web_provider_id,
+                fetch_stage: Some("stage2_web_provider".into()),
+                fallback_reason: Some(fallback_reason),
+                attempts: Some(stage1_attempts.saturating_add(report.diagnostics.attempts)),
+                transferred_bytes: Some(
+                    stage1_bytes.saturating_add(report.diagnostics.transferred_bytes),
+                ),
+                extension_metadata: non_empty_metadata(merged_metadata),
+            },
+        );
+        if report.response.is_execution_error() {
+            let value = serde_json::to_value(report.response)
+                .map_err(|error| PlatformToolError::new(error.to_string()))?;
+            return Ok(PlatformToolOutput::error(value));
+        }
+        let page = report
+            .response
+            .results
+            .into_iter()
+            .next()
+            .ok_or_else(|| PlatformToolError::new("Webpage result is empty"))?;
+        let text = ReadText {
+            text: page
+                .content
+                .ok_or_else(|| PlatformToolError::new("Webpage has no readable content"))?,
+            representation: "markdown".into(),
+            title: page.title,
+            limitations: page.limitations,
+            source_truncated: page.truncated,
+        };
+        text_output(&self.gateway, text, Some(page.url), options, context).await
     }
 
     async fn paginate_report(
@@ -538,7 +644,7 @@ impl ReadTool {
             }
         })?;
         // 始终进入公网 URL 读取管线，绝不把 Search Turn 记录的 URL 路由到 Artifact 或其他内部命名空间。
-        self.read_public_url(url, source.options, context).await
+        Box::pin(self.read_public_url(url, source.options, context)).await
     }
 
     async fn read_public_url(
@@ -554,49 +660,225 @@ impl ReadTool {
                 || (context.read_scope.media() && enabled.media()),
             "External reading is unavailable in this run",
         )?;
-        let resource = self
-            .public_fetcher
-            .fetch(
+        let service = self.gateway.web_access();
+        let _guard = if self.internal {
+            None
+        } else {
+            let run_id = stravia_runtime_contract::identifier::new_id();
+            before_execution(
+                &context.cancellation,
+                service.capture_run_snapshot(&run_id, context.principal.api_key_id()),
+            )
+            .await?
+            .map_err(|error| PlatformToolError::new(error.to_string()))?;
+            Some(WebAccessRunGuard {
+                service: service.clone(),
+                run_id,
+            })
+        };
+        let active_run_id = _guard
+            .as_ref()
+            .map_or(context.run_id.as_str(), |guard| guard.run_id.as_str());
+        let stage1_mode = !options.raw && !options.download;
+        let mut allow_stage2_escalation = true;
+        let mut preferred_provider_kind: Option<String> = None;
+        let mut policy_metadata = std::collections::BTreeMap::new();
+
+        if stage1_mode && let Some(hook) = self.gateway.public_read_fetch_policy_hook() {
+            let decision = before_execution(
+                &context.cancellation,
+                hook.evaluate(&crate::web_access::PublicReadFetchPolicyRequest {
+                    url: &url,
+                    api_key_id: context.principal.api_key_id(),
+                }),
+            )
+            .await?;
+            match decision {
+                crate::web_access::PublicReadFetchPolicyDecision::FailClosed {
+                    public_message,
+                    fallback_reason,
+                    metadata,
+                } => {
+                    crate::tool_execution::record_platform_tool_diagnostics(
+                        crate::interaction_observation::PlatformToolDiagnostics {
+                            execution_location: Some("platform_local".into()),
+                            worker_id: None,
+                            web_provider_id: None,
+                            fetch_stage: Some("policy_rejected".into()),
+                            fallback_reason,
+                            attempts: Some(0),
+                            transferred_bytes: Some(0),
+                            extension_metadata: non_empty_metadata(metadata),
+                        },
+                    );
+                    return Err(PlatformToolError::new(public_message));
+                }
+                crate::web_access::PublicReadFetchPolicyDecision::DirectStage2 {
+                    provider_kind_or_id,
+                    fail_closed,
+                    fallback_reason,
+                    metadata,
+                } => {
+                    require(
+                        context.read_scope.networking() && enabled.networking(),
+                        "Networking is unavailable in this run",
+                    )?;
+                    if service
+                        .has_fetch_providers_in_run(active_run_id, context.principal.api_key_id())
+                    {
+                        let fetch_context = crate::web_access::FetchExecutionContext {
+                            api_key_id: Some(context.principal.api_key_id().to_owned()),
+                            preferred_provider_kind: provider_kind_or_id,
+                            metadata,
+                        };
+                        return Box::pin(self.deliver_stage2_webpage(
+                            active_run_id,
+                            url,
+                            fallback_reason,
+                            fetch_context,
+                            0,
+                            0,
+                            &options,
+                            &context,
+                        ))
+                        .await;
+                    }
+                    if fail_closed {
+                        crate::tool_execution::record_platform_tool_diagnostics(
+                            crate::interaction_observation::PlatformToolDiagnostics {
+                                execution_location: Some("platform_local".into()),
+                                worker_id: None,
+                                web_provider_id: None,
+                                fetch_stage: Some("stage2_web_provider".into()),
+                                fallback_reason: Some(fallback_reason),
+                                attempts: Some(0),
+                                transferred_bytes: Some(0),
+                                extension_metadata: non_empty_metadata(metadata),
+                            },
+                        );
+                        return Err(PlatformToolError::new("Web Fetch is unavailable"));
+                    }
+                    policy_metadata = metadata;
+                }
+                crate::web_access::PublicReadFetchPolicyDecision::Stage1Only { metadata } => {
+                    allow_stage2_escalation = false;
+                    policy_metadata = metadata;
+                }
+                crate::web_access::PublicReadFetchPolicyDecision::DefaultAutoEscalate {
+                    provider_kind_or_id,
+                    metadata,
+                } => {
+                    preferred_provider_kind = provider_kind_or_id;
+                    policy_metadata = metadata;
+                }
+            }
+        }
+
+        let proxy_resolver = before_execution(
+            &context.cancellation,
+            service
+                .fetch_proxy_resolver_in_run(Some(active_run_id), context.principal.api_key_id()),
+        )
+        .await?
+        .map_err(|error| {
+            crate::tool_execution::record_platform_tool_diagnostics(
+                crate::interaction_observation::PlatformToolDiagnostics {
+                    execution_location: Some("platform_local".into()),
+                    worker_id: None,
+                    web_provider_id: None,
+                    fetch_stage: Some("stage1_builtin_http".into()),
+                    fallback_reason: None,
+                    attempts: Some(0),
+                    transferred_bytes: Some(0),
+                    extension_metadata: non_empty_metadata(policy_metadata.clone()),
+                },
+            );
+            PlatformToolError::new(error)
+        })?;
+
+        let stage1 = match before_execution(
+            &context.cancellation,
+            self.public_fetcher.fetch_stage1(
                 &url,
                 &context.cancellation,
-                !options.raw && !options.download,
-            )
-            .await
-            .map_err(|error| PlatformToolError::new(error.to_string()))?;
-        match resource {
-            crate::media::ingest::PublicReadResource::Html { final_url, .. } => {
+                stage1_mode,
+                proxy_resolver.as_ref(),
+            ),
+        )
+        .await?
+        {
+            Ok(stage1) => stage1,
+            Err(error) => {
+                if stage1_mode
+                    && allow_stage2_escalation
+                    && let Some(reason) = error.stage1_escalation_reason()
+                    && context.read_scope.networking()
+                    && enabled.networking()
+                    && service
+                        .has_fetch_providers_in_run(active_run_id, context.principal.api_key_id())
+                {
+                    let fetch_context = crate::web_access::FetchExecutionContext {
+                        api_key_id: Some(context.principal.api_key_id().to_owned()),
+                        preferred_provider_kind,
+                        metadata: policy_metadata,
+                    };
+                    return Box::pin(self.deliver_stage2_webpage(
+                        active_run_id,
+                        url,
+                        reason.as_fallback_reason().to_owned(),
+                        fetch_context,
+                        1,
+                        0,
+                        &options,
+                        &context,
+                    ))
+                    .await;
+                }
+                crate::tool_execution::record_platform_tool_diagnostics(
+                    crate::interaction_observation::PlatformToolDiagnostics {
+                        execution_location: Some("platform_local".into()),
+                        worker_id: None,
+                        web_provider_id: None,
+                        fetch_stage: Some("stage1_builtin_http".into()),
+                        fallback_reason: None,
+                        attempts: Some(1),
+                        transferred_bytes: Some(0),
+                        extension_metadata: non_empty_metadata(policy_metadata),
+                    },
+                );
+                return Err(PlatformToolError::new(error.to_string()));
+            }
+        };
+
+        let is_html = stravia_web_access::fetch::resource::is_html_content(&stage1.content_type);
+        if !stage1_mode {
+            if !(200..300).contains(&stage1.status) {
+                crate::tool_execution::record_platform_tool_diagnostics(
+                    crate::interaction_observation::PlatformToolDiagnostics {
+                        execution_location: Some("platform_local".into()),
+                        worker_id: None,
+                        web_provider_id: None,
+                        fetch_stage: Some("stage1_builtin_http".into()),
+                        fallback_reason: None,
+                        attempts: Some(stage1.attempts),
+                        transferred_bytes: Some(stage1.transferred_bytes),
+                        extension_metadata: None,
+                    },
+                );
+                return Err(PlatformToolError::new(format!(
+                    "HTTP request returned status {}",
+                    stage1.status
+                )));
+            }
+            if is_html {
                 require(
                     context.read_scope.networking() && enabled.networking(),
                     "Networking is unavailable in this run",
                 )?;
-                let fetched = match self.fetch_webpage(final_url, &context).await? {
-                    Ok(fetched) => fetched,
-                    Err(error_output) => return Ok(error_output),
-                };
-                let page = fetched
-                    .results
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| PlatformToolError::new("Webpage result is empty"))?;
-                let text = ReadText {
-                    text: page
-                        .content
-                        .ok_or_else(|| PlatformToolError::new("Webpage has no readable content"))?,
-                    representation: "markdown".into(),
-                    title: page.title,
-                    limitations: page.limitations,
-                    source_truncated: page.truncated,
-                };
-                text_output(&self.gateway, text, Some(page.url), &options, &context).await
-            }
-            crate::media::ingest::PublicReadResource::File {
-                content_type,
-                final_url,
-                bytes,
-            } => {
-                let image = image_mime(&content_type);
-                let audio = audio_mime(&content_type);
-                let office = stravia_media::documents::is_office_document(&content_type);
+            } else {
+                let image = image_mime(&stage1.content_type);
+                let audio = audio_mime(&stage1.content_type);
+                let office = stravia_media::documents::is_office_document(&stage1.content_type);
                 require(
                     if !options.download
                         && (image || audio || (office && options.question.is_some()))
@@ -607,10 +889,224 @@ impl ReadTool {
                     },
                     "The required reading capability is unavailable in this run",
                 )?;
-                self.read_bytes(content_type, bytes, Some(final_url), None, options, context)
-                    .await
             }
+            crate::tool_execution::record_platform_tool_diagnostics(
+                crate::interaction_observation::PlatformToolDiagnostics {
+                    execution_location: Some("platform_local".into()),
+                    worker_id: None,
+                    web_provider_id: None,
+                    fetch_stage: Some("stage1_builtin_http".into()),
+                    fallback_reason: None,
+                    attempts: Some(stage1.attempts),
+                    transferred_bytes: Some(stage1.transferred_bytes),
+                    extension_metadata: None,
+                },
+            );
+            return Box::pin(self.read_bytes(
+                stage1.content_type,
+                Bytes::from(stage1.body),
+                Some(stage1.final_url),
+                None,
+                options,
+                context,
+            ))
+            .await;
         }
+
+        if !(200..300).contains(&stage1.status) {
+            if allow_stage2_escalation
+                && let Some(reason) = stravia_web_access::fetch::classify_stage1_http_escalation(
+                    stage1.status,
+                    &stage1.content_type,
+                    stage1.headers_waf_challenge,
+                    &stage1.body,
+                    None,
+                )
+                && context.read_scope.networking()
+                && enabled.networking()
+                && service.has_fetch_providers_in_run(active_run_id, context.principal.api_key_id())
+            {
+                let fetch_context = crate::web_access::FetchExecutionContext {
+                    api_key_id: Some(context.principal.api_key_id().to_owned()),
+                    preferred_provider_kind,
+                    metadata: policy_metadata,
+                };
+                return Box::pin(self.deliver_stage2_webpage(
+                    active_run_id,
+                    stage1.final_url,
+                    reason.as_fallback_reason().to_owned(),
+                    fetch_context,
+                    stage1.attempts,
+                    stage1.transferred_bytes,
+                    &options,
+                    &context,
+                ))
+                .await;
+            }
+            crate::tool_execution::record_platform_tool_diagnostics(
+                crate::interaction_observation::PlatformToolDiagnostics {
+                    execution_location: Some("platform_local".into()),
+                    worker_id: None,
+                    web_provider_id: None,
+                    fetch_stage: Some("stage1_builtin_http".into()),
+                    fallback_reason: None,
+                    attempts: Some(stage1.attempts),
+                    transferred_bytes: Some(stage1.transferred_bytes),
+                    extension_metadata: non_empty_metadata(policy_metadata),
+                },
+            );
+            return Err(PlatformToolError::new(format!(
+                "HTTP request returned status {}",
+                stage1.status
+            )));
+        }
+
+        if is_html {
+            require(
+                context.read_scope.networking() && enabled.networking(),
+                "Networking is unavailable in this run",
+            )?;
+            let base = url::Url::parse(&stage1.final_url).ok();
+            let converted =
+                convert_read_bytes(&stage1.body, &stage1.content_type, base.as_ref(), false);
+            let extracted_text = converted.as_ref().ok().map(|text| text.text.as_str());
+            if let Some(reason) = stravia_web_access::fetch::classify_stage1_http_escalation(
+                stage1.status,
+                &stage1.content_type,
+                stage1.headers_waf_challenge,
+                &stage1.body,
+                extracted_text,
+            ) {
+                if allow_stage2_escalation
+                    && service
+                        .has_fetch_providers_in_run(active_run_id, context.principal.api_key_id())
+                {
+                    let fetch_context = crate::web_access::FetchExecutionContext {
+                        api_key_id: Some(context.principal.api_key_id().to_owned()),
+                        preferred_provider_kind,
+                        metadata: policy_metadata,
+                    };
+                    return self
+                        .deliver_stage2_webpage(
+                            active_run_id,
+                            stage1.final_url,
+                            reason.as_fallback_reason().to_owned(),
+                            fetch_context,
+                            stage1.attempts,
+                            stage1.transferred_bytes,
+                            &options,
+                            &context,
+                        )
+                        .await;
+                }
+                crate::tool_execution::record_platform_tool_diagnostics(
+                    crate::interaction_observation::PlatformToolDiagnostics {
+                        execution_location: Some("platform_local".into()),
+                        worker_id: None,
+                        web_provider_id: None,
+                        fetch_stage: Some("stage1_builtin_http".into()),
+                        fallback_reason: None,
+                        attempts: Some(stage1.attempts),
+                        transferred_bytes: Some(stage1.transferred_bytes),
+                        extension_metadata: non_empty_metadata(policy_metadata),
+                    },
+                );
+                return match converted {
+                    Ok(text) if !text.text.trim().is_empty() => {
+                        text_output(
+                            &self.gateway,
+                            text,
+                            Some(stage1.final_url),
+                            &options,
+                            &context,
+                        )
+                        .await
+                    }
+                    Ok(_) => Err(PlatformToolError::new("Webpage has no readable content")),
+                    Err(error) => Err(PlatformToolError::new(error.to_string())),
+                };
+            }
+            crate::tool_execution::record_platform_tool_diagnostics(
+                crate::interaction_observation::PlatformToolDiagnostics {
+                    execution_location: Some("platform_local".into()),
+                    worker_id: None,
+                    web_provider_id: None,
+                    fetch_stage: Some("stage1_builtin_http".into()),
+                    fallback_reason: None,
+                    attempts: Some(stage1.attempts),
+                    transferred_bytes: Some(stage1.transferred_bytes),
+                    extension_metadata: non_empty_metadata(policy_metadata),
+                },
+            );
+            let text = converted.map_err(|error| PlatformToolError::new(error.to_string()))?;
+            return text_output(
+                &self.gateway,
+                text,
+                Some(stage1.final_url),
+                &options,
+                &context,
+            )
+            .await;
+        }
+
+        if allow_stage2_escalation
+            && stage1.headers_waf_challenge
+            && context.read_scope.networking()
+            && enabled.networking()
+            && service.has_fetch_providers_in_run(active_run_id, context.principal.api_key_id())
+        {
+            let fetch_context = crate::web_access::FetchExecutionContext {
+                api_key_id: Some(context.principal.api_key_id().to_owned()),
+                preferred_provider_kind,
+                metadata: policy_metadata,
+            };
+            return Box::pin(self.deliver_stage2_webpage(
+                active_run_id,
+                stage1.final_url,
+                stravia_web_access::fetch::Stage1EscalationReason::WafChallenge
+                    .as_fallback_reason()
+                    .to_owned(),
+                fetch_context,
+                stage1.attempts,
+                stage1.transferred_bytes,
+                &options,
+                &context,
+            ))
+            .await;
+        }
+
+        let image = image_mime(&stage1.content_type);
+        let audio = audio_mime(&stage1.content_type);
+        let office = stravia_media::documents::is_office_document(&stage1.content_type);
+        require(
+            if image || audio || (office && options.question.is_some()) {
+                context.read_scope.media() && enabled.media()
+            } else {
+                context.read_scope.networking() && enabled.networking()
+            },
+            "The required reading capability is unavailable in this run",
+        )?;
+        crate::tool_execution::record_platform_tool_diagnostics(
+            crate::interaction_observation::PlatformToolDiagnostics {
+                execution_location: Some("platform_local".into()),
+                worker_id: None,
+                web_provider_id: None,
+                fetch_stage: Some("stage1_builtin_http".into()),
+                fallback_reason: None,
+                attempts: Some(stage1.attempts),
+                transferred_bytes: Some(stage1.transferred_bytes),
+                extension_metadata: non_empty_metadata(policy_metadata),
+            },
+        );
+        Box::pin(self.read_bytes(
+            stage1.content_type,
+            Bytes::from(stage1.body),
+            Some(stage1.final_url),
+            None,
+            options,
+            context,
+        ))
+        .await
     }
 
     async fn read_artifact(
@@ -1076,10 +1572,20 @@ impl ReadTool {
         let id = if attachment.starts_with("stravia://artifacts/") {
             ArtifactId::from_reference(attachment).map_err(artifact_error)?
         } else {
-            let resource = crate::media::ingest::fetch_public_read_resource(
+            let proxy_resolver = before_execution(
+                &context.cancellation,
+                self.gateway.web_access().fetch_proxy_resolver_in_run(
+                    Some(context.run_id.as_str()),
+                    context.principal.api_key_id(),
+                ),
+            )
+            .await?
+            .map_err(PlatformToolError::new)?;
+            let resource = crate::media::ingest::fetch_public_read_resource_with_proxy(
                 attachment,
                 &context.cancellation,
                 false,
+                proxy_resolver.as_ref(),
             )
             .await
             .map_err(|error| PlatformToolError::new(error.to_string()))?;
@@ -1340,9 +1846,9 @@ impl PlatformTool for ReadTool {
         context: ToolExecutionContext,
     ) -> Result<PlatformToolOutput, PlatformToolError> {
         if self.internal {
-            self.read(arguments, context).await
+            Box::pin(self.read(arguments, context)).await
         } else {
-            self.read_standalone(arguments, context).await
+            Box::pin(self.read_standalone(arguments, context)).await
         }
     }
 }
@@ -1493,5 +1999,15 @@ impl HookSession for ReadPlanningSession {
             scope,
             advertised: explicit.then_some(enabled),
         }))
+    }
+}
+
+fn non_empty_metadata(
+    metadata: std::collections::BTreeMap<String, String>,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    if metadata.is_empty() {
+        None
+    } else {
+        Some(metadata)
     }
 }

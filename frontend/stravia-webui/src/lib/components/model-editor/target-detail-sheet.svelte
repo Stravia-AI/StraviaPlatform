@@ -1,5 +1,6 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
+import CpuIcon from '@lucide/svelte/icons/cpu'
 import LockIcon from '@lucide/svelte/icons/lock'
 import RotateCcwIcon from '@lucide/svelte/icons/rotate-ccw'
 import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
@@ -19,23 +20,38 @@ import type {
   Provider,
   ProviderModelSummary,
   RoutePurpose,
+  TargetBackendKind,
   TargetConfigMode,
   TargetThinkingControl,
   ThinkingLevel,
   ThinkingLevelMapping,
+  WorkerModelInventoryItem,
+  WorkerSummaryView,
 } from '#lib/types.js'
 import { inputValue } from '#lib/utils.js'
 import {
   applyTargetGroupConfig,
+  formatBinaryBytes,
+  isTargetConfigured,
+  isValidMaxQueueWaitMs,
   isValidTargetRetryBudget,
   isValidTargetSeconds,
+  parseWorkerModelCompositeKey,
   summarizeTargetGroupConfig,
+  workerModelCompositeKey,
   type RouteTargetForm,
   type TargetGroupConfig,
 } from '../route-targets-form.js'
+import {
+  workerConnectionLabel,
+  workerModelCapabilityLabels,
+  workerModelSearchOption,
+  workerSearchOption,
+} from './worker-model-badges.js'
 import ModelDetailsDialog from '#lib/components/model-details-dialog.svelte'
 import ModelSpecification from '#lib/components/model-specification.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
+import StatusIndicator from '#lib/components/status-indicator.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
@@ -56,22 +72,32 @@ interface Props {
   purpose: RoutePurpose | null
   providers: Provider[]
   allProviders: Provider[]
+  workers: WorkerSummaryView[]
+  allowWorkers?: boolean
+  workersLoading?: boolean
+  workersError?: string
   otherEnabledTargetCount: number
-  /** Total members in the edited target's current (scope, providerType, model) group (including this target). */
+  /** Total members in the edited target's current (scope, backendType, model) group (including this target). */
   groupMemberCount: number
-  /** Shared config of a peer in the same (scope, providerType, model) group, if one exists. */
+  /** Shared config of a peer in the same (scope, backendType, model) group, if one exists. */
   sharedPeerConfig: TargetGroupConfig | undefined
   providerTypeLabel?: string
   providerLabel: (target: RouteTargetForm) => string
   modelDisplayName: (target: RouteTargetForm) => string
   selectedSummary: (target: RouteTargetForm) => ProviderModelSummary | undefined
   modelCandidates: (target: RouteTargetForm) => ProviderModelSummary[]
+  selectedWorkerModel: (target: RouteTargetForm) => WorkerModelInventoryItem | undefined
+  workerModelCandidates: (target: RouteTargetForm) => WorkerModelInventoryItem[]
   thinkingContextFor: (target: RouteTargetForm, summary: ProviderModelSummary | undefined) => ThinkingControlContext
   onOpenChange: (open: boolean) => void
   onClose: (save: boolean) => void
   onDelete: () => void
+  onRetryWorkers?: () => void
+  onChangeBackendKind: (target: RouteTargetForm, backendKind: TargetBackendKind) => void
   onChangeProvider: (target: RouteTargetForm, providerId: string) => Promise<void>
   onSelectModel: (target: RouteTargetForm, modelId: string) => Promise<void>
+  onChangeWorker: (target: RouteTargetForm, workerId: string) => Promise<void>
+  onSelectWorkerModel: (target: RouteTargetForm, engineId: string, modelId: string) => void
   onUseInventory: (target: RouteTargetForm) => void
   onResetThinkingRow: (target: RouteTargetForm, level: ThinkingLevel) => Promise<void>
   onRegenerateThinkingMap: (target: RouteTargetForm) => Promise<void>
@@ -89,6 +115,10 @@ let {
   purpose,
   providers,
   allProviders,
+  workers,
+  allowWorkers = true,
+  workersLoading = false,
+  workersError = '',
   otherEnabledTargetCount,
   groupMemberCount,
   sharedPeerConfig,
@@ -97,25 +127,62 @@ let {
   modelDisplayName,
   selectedSummary,
   modelCandidates,
+  selectedWorkerModel,
+  workerModelCandidates,
   thinkingContextFor,
   onOpenChange,
   onClose,
   onDelete,
+  onRetryWorkers,
+  onChangeBackendKind,
   onChangeProvider,
   onSelectModel,
+  onChangeWorker,
+  onSelectWorkerModel,
   onUseInventory,
   onResetThinkingRow,
   onRegenerateThinkingMap,
   onOpenGroupConfig,
 }: Props = $props()
 
+const backendSourceOptions = $derived<readonly SegmentedControlOption<TargetBackendKind>[]>([
+  { value: 'provider', label: m.model_editor_target_source_provider() },
+  { value: 'worker', label: m.model_editor_target_source_worker() },
+])
+
 const configModeOptions = $derived<readonly SegmentedControlOption<TargetConfigMode>[]>([
   { value: 'shared', label: m.model_editor_config_mode_shared() },
   { value: 'custom', label: m.model_editor_config_mode_custom() },
 ])
 
-function targetConfigured(candidate: RouteTargetForm): boolean {
-  return Boolean(candidate.providerId && candidate.model.trim())
+let maxQueueWaitDraft = $state('')
+let syncedTargetKey = ''
+let syncedTargetWait: number | null = null
+
+$effect(() => {
+  if (!open || !target) {
+    syncedTargetKey = ''
+    syncedTargetWait = null
+    return
+  }
+  if (target.key !== syncedTargetKey || target.maxQueueWaitMs !== syncedTargetWait) {
+    syncedTargetKey = target.key
+    syncedTargetWait = target.maxQueueWaitMs
+    maxQueueWaitDraft = target.maxQueueWaitMs == null ? '' : String(target.maxQueueWaitMs)
+  }
+})
+
+function handleMaxQueueWaitInput(edited: RouteTargetForm, raw: string): void {
+  maxQueueWaitDraft = raw
+  const trimmed = raw.trim()
+  if (trimmed === '') {
+    edited.maxQueueWaitMs = null
+    syncedTargetWait = null
+    return
+  }
+  const parsed = Number(trimmed)
+  edited.maxQueueWaitMs = parsed
+  syncedTargetWait = parsed
 }
 
 function thinkingControlLabel(type: TargetThinkingControl['type']): string {
@@ -165,14 +232,16 @@ function handleToggleEnabled(
     edited.validationError = ''
     return
   }
-  if (!targetConfigured(edited)) {
+  if (!isTargetConfigured(edited)) {
     edited.validationError = m.model_editor_complete_target_before_enabling()
     return
   }
-  const unwritable = unrepresentableThinkingLevels(edited.thinkingLevelMap, thinkingContextFor(edited, summary))
-  if (unwritable.length > 0) {
-    edited.validationError = m.model_editor_thinking_enable_blocked({ levels: formatList(unwritable) })
-    return
+  if (edited.backendKind === 'provider' && purpose === 'inference') {
+    const unwritable = unrepresentableThinkingLevels(edited.thinkingLevelMap, thinkingContextFor(edited, summary))
+    if (unwritable.length > 0) {
+      edited.validationError = m.model_editor_thinking_enable_blocked({ levels: formatList(unwritable) })
+      return
+    }
   }
   edited.enabled = true
   edited.validationError = ''
@@ -181,13 +250,18 @@ function handleToggleEnabled(
 
 <Sheet.Root {open} {onOpenChange}>
   {#if target}
-    {@const summary = selectedSummary(target)}
-    {@const configured = targetConfigured(target)}
+    {@const isWorker = target.backendKind === 'worker'}
+    {@const summary = isWorker ? undefined : selectedSummary(target)}
+    {@const workerModel = isWorker ? selectedWorkerModel(target) : undefined}
+    {@const configured = isTargetConfigured(target)}
     {@const firstTokenInvalid = !isValidTargetSeconds(target.firstTokenTimeoutSeconds)}
     {@const retryBudgetInvalid = !isValidTargetRetryBudget(target.targetRetryBudget)}
     {@const cooldownInvalid = !isValidTargetSeconds(target.targetCooldownSeconds)}
-    {@const hasGroupPeers = groupMemberCount >= 2}
-    {@const showConfigModePanel = target.model.trim().length > 0 && (hasGroupPeers || target.configMode === 'custom')}
+    {@const maxQueueWaitInvalid =
+      isWorker && maxQueueWaitDraft.trim() !== '' && !isValidMaxQueueWaitMs(target.maxQueueWaitMs)}
+    {@const hasGroupPeers = !isWorker && groupMemberCount >= 2}
+    {@const showConfigModePanel =
+      !isWorker && target.model.trim().length > 0 && (hasGroupPeers || target.configMode === 'custom')}
     {@const isInheritedReadOnly = hasGroupPeers && target.configMode === 'shared'}
     {@const isLastEnabled = target.enabled && wasInitiallyEnabled && otherEnabledTargetCount === 0}
     {@const effectiveConfig = sharedPeerConfig ?? {
@@ -199,6 +273,12 @@ function handleToggleEnabled(
     {@const inheritedSummary = summarizeTargetGroupConfig(effectiveConfig)}
     {@const currentModelName = modelDisplayName(target)}
     {@const currentProviderName = providerLabel(target)}
+    {@const showThinkingSection =
+      !isWorker &&
+      purpose === 'inference' &&
+      !target.loading &&
+      Boolean(target.providerId && target.model?.trim()) &&
+      target.thinkingLevelMap.length > 0}
 
     <Sheet.Content
       side="right"
@@ -213,7 +293,12 @@ function handleToggleEnabled(
           <Badge variant={target.enabled ? 'default' : 'secondary'}>
             {target.enabled ? m.model_editor_enabled() : m.model_editor_disabled()}
           </Badge>
-          {#if configured && providerTypeLabel}
+          {#if isWorker}
+            <Badge variant="outline" data-slot="target-detail-worker-badge" class="gap-1">
+              <CpuIcon class="size-3" aria-hidden="true" />
+              {m.model_editor_worker_badge()}
+            </Badge>
+          {:else if configured && providerTypeLabel}
             <Badge variant="outline" data-slot="target-detail-provider-type">{providerTypeLabel}</Badge>
           {/if}
           {#if target.configMode === 'custom'}
@@ -223,6 +308,9 @@ function handleToggleEnabled(
           {/if}
           {#if target.persisted && summary && !summary.available}
             <Badge variant="destructive">{m.model_editor_model_no_longer_available()}</Badge>
+          {/if}
+          {#if isWorker && workerModel && workerModel.install_state !== 'ready'}
+            <Badge variant="destructive">{m.model_editor_worker_model_unavailable()}</Badge>
           {/if}
         </div>
       </Sheet.Header>
@@ -261,83 +349,231 @@ function handleToggleEnabled(
           </div>
         </div>
 
-        <Field.Group class="grid gap-4 sm:grid-cols-2">
-          <Field.Field>
-            <Field.Label for={`target-provider-${target.key}`}>{m.common_model_service()}</Field.Label>
-            <SearchCombobox
-              id={`target-provider-${target.key}`}
-              value={target.providerId}
-              options={providers.map((provider) => ({ value: provider.id, label: provider.name }))}
-              selectedLabel={allProviders.find((provider) => provider.id === target.providerId)?.name}
-              placeholder={m.model_editor_choose_model_service()}
-              emptyText={m.common_no_matching_providers()}
-              ariaLabel={m.model_editor_destination_value_model_service({ index: index + 1 })}
-              disabled={providers.length === 0}
-              onValueChange={(value: string) => void onChangeProvider(target, value)} />
-            {#if !purpose}
-              <p class="text-sm text-warning" role="status">{m.route_purpose_select_first()}</p>
-            {:else if providers.length === 0}
-              <p class="text-sm text-warning" role="status">
-                {m.route_purpose_no_providers({ purpose: routePurposeLabels[purpose]() })}
-              </p>
-            {:else if providers.length < allProviders.length}
-              <Field.Description>
-                {m.route_purpose_providers_filtered({ purpose: routePurposeLabels[purpose]() })}
-              </Field.Description>
-            {/if}
+        {#if allowWorkers || isWorker}
+          <Field.Field orientation="vertical">
+            <Field.Label id={`target-source-label-${target.key}`}>{m.model_editor_target_backend_source()}</Field.Label>
+            <SegmentedControl
+              id={`target-source-${target.key}`}
+              options={backendSourceOptions}
+              value={target.backendKind}
+              onValueChange={(nextKind: TargetBackendKind) => {
+                onChangeBackendKind(target, nextKind)
+                maxQueueWaitDraft = target.maxQueueWaitMs == null ? '' : String(target.maxQueueWaitMs)
+              }}
+              ariaLabelledby={`target-source-label-${target.key}`} />
           </Field.Field>
+        {/if}
 
-          <Field.Field>
-            <Field.Label for={`target-model-${target.key}`}>{m.common_model()}</Field.Label>
-            {#if target.custom}
-              <Input
-                id={`target-model-${target.key}`}
-                class="font-technical"
-                bind:value={target.model}
-                aria-label={m.model_editor_destination_value_custom_model_id({ index: index + 1 })}
-                placeholder="private-model" />
-              <Field.Description class="text-warning">
-                {m.model_editor_model_not_synced_list_requests_fail_if_id()}
-              </Field.Description>
-              <Button class="mt-2" type="button" variant="ghost" size="sm" onclick={() => onUseInventory(target)}>
-                {m.model_editor_choose_synced_model()}
-              </Button>
-            {:else}
-              {@const candidates = modelCandidates(target)}
+        {#if !isWorker}
+          <Field.Group class="grid gap-4 sm:grid-cols-2">
+            <Field.Field>
+              <Field.Label for={`target-provider-${target.key}`}>{m.common_model_service()}</Field.Label>
               <SearchCombobox
-                id={`target-model-${target.key}`}
-                value={target.model}
-                options={candidates.map(idNameOption)}
-                placeholder={m.model_editor_choose_model()}
-                emptyText={m.common_no_matching_models()}
-                ariaLabel={m.model_editor_destination_value_model({ index: index + 1 })}
-                disabled={!target.providerId || target.loading || candidates.length === 0}
-                onValueChange={(value: string) => void onSelectModel(target, value)} />
-              {#if purpose && providers.length > 0 && target.providerId && !target.loading && !target.validationError && candidates.length === 0}
+                id={`target-provider-${target.key}`}
+                value={target.providerId}
+                options={providers.map((provider) => ({ value: provider.id, label: provider.name }))}
+                selectedLabel={allProviders.find((provider) => provider.id === target.providerId)?.name}
+                placeholder={m.model_editor_choose_model_service()}
+                emptyText={m.common_no_matching_providers()}
+                ariaLabel={m.model_editor_destination_value_model_service({ index: index + 1 })}
+                disabled={providers.length === 0}
+                onValueChange={(value: string) => void onChangeProvider(target, value)} />
+              {#if !purpose}
+                <p class="text-sm text-warning" role="status">{m.route_purpose_select_first()}</p>
+              {:else if providers.length === 0}
                 <p class="text-sm text-warning" role="status">
-                  {m.route_purpose_no_candidates()}
+                  {m.route_purpose_no_providers({ purpose: routePurposeLabels[purpose]() })}
                 </p>
-              {:else if purpose && candidates.length > 0 && candidates.length < target.inventory.length}
+              {:else if providers.length < allProviders.length}
                 <Field.Description>
-                  {m.route_purpose_candidates_filtered({ purpose: routePurposeLabels[purpose]() })}
+                  {m.route_purpose_providers_filtered({ purpose: routePurposeLabels[purpose]() })}
                 </Field.Description>
               {/if}
-            {/if}
-          </Field.Field>
-        </Field.Group>
+            </Field.Field>
 
-        {#if target.loading}
-          <div class="flex items-center gap-2 border-t pt-4 text-sm text-muted-foreground">
-            <Spinner />{m.model_editor_loading_models_supported_features()}
-          </div>
-        {:else if summary}
-          <div class="flex flex-wrap items-center gap-2 border-t pt-4">
-            <ModelSpecification specification={summary.specification ?? {}} />
-            <ModelDetailsDialog
-              providerId={target.providerId}
-              modelId={target.model ?? ''}
-              triggerLabel={m.model_editor_view_model_details()} />
-          </div>
+            <Field.Field>
+              <Field.Label for={`target-model-${target.key}`}>{m.common_model()}</Field.Label>
+              {#if target.custom}
+                <Input
+                  id={`target-model-${target.key}`}
+                  class="font-technical"
+                  bind:value={target.model}
+                  aria-label={m.model_editor_destination_value_custom_model_id({ index: index + 1 })}
+                  placeholder="private-model" />
+                <Field.Description class="text-warning">
+                  {m.model_editor_model_not_synced_list_requests_fail_if_id()}
+                </Field.Description>
+                <Button class="mt-2" type="button" variant="ghost" size="sm" onclick={() => onUseInventory(target)}>
+                  {m.model_editor_choose_synced_model()}
+                </Button>
+              {:else}
+                {@const candidates = modelCandidates(target)}
+                <SearchCombobox
+                  id={`target-model-${target.key}`}
+                  value={target.model}
+                  options={candidates.map(idNameOption)}
+                  placeholder={m.model_editor_choose_model()}
+                  emptyText={m.common_no_matching_models()}
+                  ariaLabel={m.model_editor_destination_value_model({ index: index + 1 })}
+                  disabled={!target.providerId || target.loading || candidates.length === 0}
+                  onValueChange={(value: string) => void onSelectModel(target, value)} />
+                {#if purpose && providers.length > 0 && target.providerId && !target.loading && !target.validationError && candidates.length === 0}
+                  <p class="text-sm text-warning" role="status">
+                    {m.route_purpose_no_candidates()}
+                  </p>
+                {:else if purpose && candidates.length > 0 && candidates.length < target.inventory.length}
+                  <Field.Description>
+                    {m.route_purpose_candidates_filtered({ purpose: routePurposeLabels[purpose]() })}
+                  </Field.Description>
+                {/if}
+              {/if}
+            </Field.Field>
+          </Field.Group>
+
+          {#if target.loading}
+            <div class="flex items-center gap-2 border-t pt-4 text-sm text-muted-foreground">
+              <Spinner />{m.model_editor_loading_models_supported_features()}
+            </div>
+          {:else if summary}
+            <div class="flex flex-wrap items-center gap-2 border-t pt-4">
+              <ModelSpecification specification={summary.specification ?? {}} />
+              <ModelDetailsDialog
+                providerId={target.providerId}
+                modelId={target.model ?? ''}
+                triggerLabel={m.model_editor_view_model_details()} />
+            </div>
+          {/if}
+        {:else}
+          {#if workersError}
+            <div
+              role="alert"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/[0.04] px-3 py-2.5 text-sm text-destructive">
+              <span>{workersError}</span>
+              {#if onRetryWorkers}
+                <Button type="button" variant="outline" size="xs" onclick={onRetryWorkers}>
+                  {m.common_retry()}
+                </Button>
+              {/if}
+            </div>
+          {:else if workersLoading && workers.length === 0}
+            <div class="flex items-center gap-2 rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
+              <Spinner />{m.model_editor_loading_worker_models()}
+            </div>
+          {:else if workers.length === 0}
+            <div
+              data-slot="worker-empty-state"
+              class="flex flex-col items-start gap-2.5 rounded-lg border border-dashed border-border bg-muted/20 p-4">
+              <p class="text-sm font-medium text-foreground">{m.model_editor_no_workers_registered()}</p>
+              <p class="text-xs text-muted-foreground">{m.model_editor_no_workers_hint()}</p>
+              {#if allowWorkers}
+                <Button href="/workers" variant="outline" size="sm">
+                  {m.model_editor_manage_workers()}
+                </Button>
+              {/if}
+            </div>
+          {:else}
+            {@const workerCandidates = workerModelCandidates(target)}
+            {@const currentWorkerModelKey =
+              target.engineId && target.model ? workerModelCompositeKey(target.engineId, target.model) : ''}
+            {@const selectedWorkerObj = workers.find((w) => w.id === target.workerId)}
+            <Field.Group class="grid gap-4 sm:grid-cols-2">
+              <Field.Field>
+                <Field.Label for={`target-worker-${target.key}`}>{m.model_editor_target_source_worker()}</Field.Label>
+                <SearchCombobox
+                  id={`target-worker-${target.key}`}
+                  value={target.workerId}
+                  options={workers.map(workerSearchOption)}
+                  selectedLabel={selectedWorkerObj?.name || target.workerId || undefined}
+                  placeholder={m.model_editor_choose_worker()}
+                  emptyText={m.model_editor_no_matching_workers()}
+                  ariaLabel={m.model_editor_target_source_worker()}
+                  onValueChange={(value: string) => void onChangeWorker(target, value)} />
+                {#if selectedWorkerObj}
+                  <Field.Description>
+                    <span class="font-technical">{selectedWorkerObj.id}</span>
+                    · {workerConnectionLabel(selectedWorkerObj.connection_state)}
+                  </Field.Description>
+                {/if}
+              </Field.Field>
+
+              <Field.Field>
+                <Field.Label for={`target-worker-model-${target.key}`}>
+                  {m.model_editor_worker_model_label()}
+                </Field.Label>
+                <SearchCombobox
+                  id={`target-worker-model-${target.key}`}
+                  value={currentWorkerModelKey}
+                  options={workerCandidates.map(workerModelSearchOption)}
+                  selectedLabel={workerModel?.display_name?.trim() ||
+                    target.modelName?.trim() ||
+                    (target.engineId && target.model ? `${target.engineId} / ${target.model}` : undefined)}
+                  placeholder={m.model_editor_choose_worker_model()}
+                  emptyText={m.common_no_matching_models()}
+                  ariaLabel={m.model_editor_worker_model_label()}
+                  disabled={!target.workerId || target.loading || workerCandidates.length === 0}
+                  onValueChange={(value: string) => {
+                    const parsed = parseWorkerModelCompositeKey(value)
+                    if (parsed) onSelectWorkerModel(target, parsed.engineId, parsed.modelId)
+                  }} />
+                {#if !purpose}
+                  <p class="text-sm text-warning" role="status">{m.route_purpose_select_first()}</p>
+                {:else if target.workerId && !target.loading && !target.validationError}
+                  {#if target.workerInventory.length === 0}
+                    <p class="text-sm text-warning" role="status">{m.model_editor_no_worker_models()}</p>
+                  {:else if workerCandidates.length === 0}
+                    <p class="text-sm text-warning" role="status">
+                      {m.route_purpose_no_worker_candidates({ purpose: routePurposeLabels[purpose]() })}
+                    </p>
+                  {:else if workerCandidates.length < target.workerInventory.length}
+                    <Field.Description>
+                      {m.route_purpose_worker_candidates_filtered({ purpose: routePurposeLabels[purpose]() })}
+                    </Field.Description>
+                  {/if}
+                {/if}
+              </Field.Field>
+            </Field.Group>
+
+            {#if target.loading}
+              <div class="flex items-center gap-2 border-t pt-4 text-sm text-muted-foreground">
+                <Spinner />{m.model_editor_loading_worker_models()}
+              </div>
+            {:else if workerModel}
+              {@const caps = workerModelCapabilityLabels(workerModel.capabilities)}
+              {@const vramBytes = formatBinaryBytes(
+                workerModel.capabilities.estimated_vram_bytes ?? workerModel.disk_bytes,
+              )}
+              <div
+                data-slot="worker-model-summary"
+                class="flex flex-col gap-2 rounded-lg border border-border bg-muted/20 p-3 text-xs">
+                <div class="flex flex-wrap items-center gap-2">
+                  <StatusIndicator
+                    compact
+                    tone={workerModel.install_state === 'ready' ? 'healthy' : 'error'}
+                    label={workerModel.install_state === 'ready'
+                      ? m.model_editor_worker_model_ready()
+                      : m.model_editor_worker_model_unavailable()} />
+                  <span class="font-technical text-muted-foreground">
+                    {workerModel.engine_id} / {workerModel.model_id}
+                  </span>
+                  <Badge variant="secondary" class="text-[11px]">
+                    {workerModel.vram_state === 'loaded'
+                      ? m.model_editor_worker_vram_loaded()
+                      : m.model_editor_worker_vram_idle()}
+                  </Badge>
+                  {#if vramBytes}
+                    <span class="font-technical text-muted-foreground tabular-nums">{vramBytes}</span>
+                  {/if}
+                </div>
+                {#if caps.length > 0}
+                  <div class="flex flex-wrap gap-1.5">
+                    {#each caps as cap (cap)}
+                      <Badge variant="outline" class="text-[11px]">{cap}</Badge>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/if}
+          {/if}
         {/if}
 
         {#if showConfigModePanel}
@@ -367,7 +603,11 @@ function handleToggleEnabled(
                   <LockIcon class="size-3.5" aria-hidden="true" />
                   <span>{m.model_editor_inherited_settings()}</span>
                 </div>
-                <dl class="grid grid-cols-2 gap-x-4 gap-y-2 text-xs sm:grid-cols-4">
+                <dl
+                  class={[
+                    'grid grid-cols-2 gap-x-4 gap-y-2 text-xs',
+                    purpose === 'inference' ? 'sm:grid-cols-4' : 'sm:grid-cols-3',
+                  ]}>
                   <div>
                     <dt class="text-muted-foreground">{m.model_editor_first_token_timeout()}</dt>
                     <dd class="mt-0.5 font-technical font-medium text-foreground tabular-nums">
@@ -386,12 +626,14 @@ function handleToggleEnabled(
                       {inheritedSummary.cooldownSeconds}{m.model_editor_unit_seconds()}
                     </dd>
                   </div>
-                  <div>
-                    <dt class="text-muted-foreground">{m.model_editor_thinking_map()}</dt>
-                    <dd class="mt-0.5 font-technical font-medium text-foreground">
-                      {formatThinkingLevelsSummary(inheritedSummary.enabledThinkingLevels)}
-                    </dd>
-                  </div>
+                  {#if purpose === 'inference'}
+                    <div>
+                      <dt class="text-muted-foreground">{m.model_editor_thinking_map()}</dt>
+                      <dd class="mt-0.5 font-technical font-medium text-foreground">
+                        {formatThinkingLevelsSummary(inheritedSummary.enabledThinkingLevels)}
+                      </dd>
+                    </div>
+                  {/if}
                 </dl>
               </div>
 
@@ -511,9 +753,44 @@ function handleToggleEnabled(
                 </Field.Error>
               {/if}
             </Field.Field>
+
+            {#if isWorker}
+              <Field.Field
+                orientation="vertical"
+                data-slot="worker-max-queue-wait-field"
+                data-invalid={maxQueueWaitInvalid ? 'true' : undefined}
+                class="sm:col-span-3">
+                <Field.Label for={`target-max-queue-wait-${target.key}`} hint={m.model_editor_max_queue_wait_help()}>
+                  {m.model_editor_max_queue_wait()}
+                </Field.Label>
+                <InputGroup.Root class="w-28">
+                  <InputGroup.Input
+                    id={`target-max-queue-wait-${target.key}`}
+                    type="number"
+                    min="0"
+                    step="100"
+                    class="font-technical tabular-nums"
+                    placeholder={m.model_editor_max_queue_wait_placeholder()}
+                    aria-invalid={maxQueueWaitInvalid}
+                    aria-describedby={maxQueueWaitInvalid
+                      ? `target-max-queue-wait-constraint-${target.key}`
+                      : undefined}
+                    value={maxQueueWaitDraft}
+                    oninput={(event: Event) => handleMaxQueueWaitInput(target, inputValue(event))} />
+                  <InputGroup.Addon align="inline-end">
+                    <InputGroup.Text>{m.model_editor_unit_ms()}</InputGroup.Text>
+                  </InputGroup.Addon>
+                </InputGroup.Root>
+                {#if maxQueueWaitInvalid}
+                  <Field.Error id={`target-max-queue-wait-constraint-${target.key}`}>
+                    {m.model_editor_max_queue_wait_constraint()}
+                  </Field.Error>
+                {/if}
+              </Field.Field>
+            {/if}
           </Field.Group>
 
-          {#if !target.loading && target.providerId && target.model?.trim() && target.thinkingLevelMap.length > 0}
+          {#if showThinkingSection}
             {@const context = thinkingContextFor(target, summary)}
             {@const writableKinds = writableThinkingControlKinds(context)}
             {@const candidates = effortCandidates(context)}
@@ -656,7 +933,7 @@ function handleToggleEnabled(
         </Button>
         <Button
           type="button"
-          disabled={target.loading || (target.enabled && !configured)}
+          disabled={target.loading || (target.enabled && !configured) || maxQueueWaitInvalid}
           onclick={() => onClose(true)}>
           {m.common_confirm()}
         </Button>

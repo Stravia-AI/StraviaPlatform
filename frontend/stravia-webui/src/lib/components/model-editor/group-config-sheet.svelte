@@ -11,6 +11,7 @@ import {
 } from '#lib/thinking-control.js'
 import type {
   ModelSpecification as ModelSpecificationData,
+  RoutePurpose,
   TargetThinkingControl,
   ThinkingLevel,
   ThinkingLevelMapping,
@@ -44,6 +45,7 @@ interface Props {
   providerTypeLabel?: string
   scope: RouteTargetGroupScope
   layerNumber: number | null
+  purpose: RoutePurpose | null
   members: RouteTargetForm[]
   initialConfig: TargetGroupConfig
   specification?: ModelSpecificationData
@@ -67,6 +69,7 @@ let {
   providerTypeLabel = '',
   scope,
   layerNumber,
+  purpose,
   members,
   initialConfig,
   specification,
@@ -123,8 +126,9 @@ const effortKindAllowed = $derived.by(() => {
 const firstTokenInvalid = $derived(!isValidTargetSeconds(firstTokenTimeoutSeconds))
 const retryBudgetInvalid = $derived(!isValidTargetRetryBudget(targetRetryBudget))
 const cooldownInvalid = $derived(!isValidTargetSeconds(targetCooldownSeconds))
+const showThinkingMap = $derived(purpose === 'inference' && thinkingLevelMap.length > 0)
 const hasEmptyEffort = $derived(
-  thinkingLevelMap.some((row) => row.control.type === 'effort' && !row.control.value.trim()),
+  showThinkingMap && thinkingLevelMap.some((row) => row.control.type === 'effort' && !row.control.value.trim()),
 )
 
 const canCallServerGroupThinking = $derived.by(() => {
@@ -143,8 +147,7 @@ const canApply = $derived(
     !firstTokenInvalid &&
     !retryBudgetInvalid &&
     !cooldownInvalid &&
-    compatIssues.length === 0 &&
-    !hasEmptyEffort,
+    (!showThinkingMap || (compatIssues.length === 0 && !hasEmptyEffort)),
 )
 
 const showTechnicalModelId = $derived(Boolean(model.trim() && modelDisplayName !== model.trim()))
@@ -387,7 +390,7 @@ function handleApply(): void {
         <div class="flex items-center gap-2 border-t pt-4 text-sm text-muted-foreground">
           <Spinner />{m.model_editor_loading_models_supported_features()}
         </div>
-      {:else if thinkingLevelMap.length > 0}
+      {:else if showThinkingMap}
         <div class="flex flex-col gap-3 border-t pt-4">
           <div class="flex flex-wrap items-start justify-between gap-3">
             <div class="min-w-0">

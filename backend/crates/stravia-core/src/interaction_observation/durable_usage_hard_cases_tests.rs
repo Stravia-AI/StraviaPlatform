@@ -533,7 +533,7 @@ fn confirmed_usage(
         cache_read_tokens,
         cache_write_tokens,
         reasoning_tokens: None,
-        coverage: None,
+        ..Default::default()
     }
 }
 
@@ -711,6 +711,9 @@ async fn ordered_batch_usage_and_billing(
         cache_read_tokens: Some(1),
         cache_write_tokens: Some(2),
         reasoning_tokens: None,
+        image_count: None,
+        input_characters: None,
+        audio_duration_ms: None,
         coverage: Some(UsageCoverage {
             attempt_count: 2,
             missing_input_tokens: 0,

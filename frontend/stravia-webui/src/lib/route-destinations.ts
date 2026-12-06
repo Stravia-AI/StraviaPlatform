@@ -1,18 +1,31 @@
 import * as m from '#lib/paraglide/messages.js'
 import { priorityLanes } from '#lib/components/route-targets-form.js'
-import type { Provider, Route, RouteSelectionStrategy, Target } from '#lib/types.js'
+import type {
+  Provider,
+  Route,
+  RouteSelectionStrategy,
+  Target,
+  TargetBackendKind,
+  WorkerSummaryView,
+} from '#lib/types.js'
 
 export type TargetUnavailableReason =
-  'provider_disabled' | 'credential_invalid' | 'account_held' | 'allowance_suspended' | 'purpose_mismatch'
+  | 'provider_disabled'
+  | 'credential_invalid'
+  | 'account_held'
+  | 'allowance_suspended'
+  | 'worker_disabled'
+  | 'worker_offline'
+  | 'purpose_mismatch'
 
 export type PreferredDestination =
-  | { kind: 'single'; modelName: string; providerName: string }
+  | { kind: 'single'; modelName: string; providerName: string; backendKind?: TargetBackendKind; engineId?: string }
   | { kind: 'multiple'; count: number; strategy: RouteSelectionStrategy }
 
 /**
  * 模型列表「请求目标」列的结构化摘要。
  *
- * 只使用已加载的 Provider 启用状态、凭据失效、账号挂起与额度暂停判断可用性；冷却与半开探测需要逐个模型轮询，
+ * 只使用已加载的 Provider（启用状态、凭据失效、账号挂起与额度暂停）与 Worker 状态判断可用性；冷却与半开探测需要逐个模型轮询，
  * 留给模型编辑器展示。层按已启用 Target 的 priority 降序编号，层数不设上限。
  */
 export interface RouteDestinationSummary {
@@ -32,11 +45,19 @@ export interface RouteDestinationSummary {
 function unavailableReason(
   target: Target,
   providers: ReadonlyMap<string, Provider>,
-): TargetUnavailableReason | 'provider_missing' | null {
+  workers: ReadonlyMap<string, WorkerSummaryView>,
+): TargetUnavailableReason | 'backend_missing' | null {
   if (target.purpose_mismatch) return 'purpose_mismatch'
+  if (target.backend_kind === 'worker') {
+    const worker = workers.get(target.worker_id)
+    if (!worker) return 'backend_missing'
+    if (worker.admin_state === 'disabled' || worker.admin_state === 'revoked') return 'worker_disabled'
+    if (worker.connection_state === 'offline') return 'worker_offline'
+    return null
+  }
   const provider = providers.get(target.provider_id)
   // 两个查询之间 Provider 被删除时，目标已无法路由，但没有可向用户陈述的原因。
-  if (!provider) return 'provider_missing'
+  if (!provider) return 'backend_missing'
   if (!provider.is_enabled) return 'provider_disabled'
   if (provider.credential_status === 'invalid') return 'credential_invalid'
   if (provider.account_hold) return 'account_held'
@@ -44,22 +65,29 @@ function unavailableReason(
   return null
 }
 
-export function summarizeRouteDestinations(route: Route, providers: readonly Provider[]): RouteDestinationSummary {
+export function summarizeRouteDestinations(
+  route: Route,
+  providers: readonly Provider[],
+  workers: readonly WorkerSummaryView[] = [],
+): RouteDestinationSummary {
   const providerById = new Map(providers.map((provider) => [provider.id, provider]))
+  const workerById = new Map(workers.map((worker) => [worker.id, worker]))
   const lanes = priorityLanes(route.targets).map((lane) =>
-    lane.targets.map((target) => ({ target, reason: unavailableReason(target, providerById) })),
+    lane.targets.map((target) => ({ target, reason: unavailableReason(target, providerById, workerById) })),
   )
   const unavailableReasons: Record<TargetUnavailableReason, number> = {
     provider_disabled: 0,
     credential_invalid: 0,
     account_held: 0,
     allowance_suspended: 0,
+    worker_disabled: 0,
+    worker_offline: 0,
     purpose_mismatch: 0,
   }
   const preferredIndex = lanes.findIndex((lane) => lane.some(({ reason }) => reason === null))
 
   if (preferredIndex === -1) {
-    for (const { reason } of lanes.flat()) if (reason && reason !== 'provider_missing') unavailableReasons[reason] += 1
+    for (const { reason } of lanes.flat()) if (reason && reason !== 'backend_missing') unavailableReasons[reason] += 1
     return {
       preferred: null,
       skippedLayers: 0,
@@ -88,11 +116,20 @@ export function summarizeRouteDestinations(route: Route, providers: readonly Pro
   return {
     preferred:
       preferredTargets.length === 1
-        ? {
-            kind: 'single',
-            modelName: first.model_name?.trim() || first.model,
-            providerName: providerById.get(first.provider_id)?.name ?? first.provider_id,
-          }
+        ? first.backend_kind === 'worker'
+          ? {
+              kind: 'single',
+              modelName: first.model_name?.trim() || first.model,
+              providerName: workerById.get(first.worker_id)?.name ?? first.worker_id,
+              backendKind: 'worker',
+              engineId: first.engine_id,
+            }
+          : {
+              kind: 'single',
+              modelName: first.model_name?.trim() || first.model,
+              providerName: providerById.get(first.provider_id)?.name ?? first.provider_id,
+              backendKind: 'provider',
+            }
         : { kind: 'multiple', count: preferredTargets.length, strategy: route.balance },
     skippedLayers: preferredIndex,
     fallbackLayers,
@@ -122,8 +159,15 @@ function strategyLabel(strategy: RouteSelectionStrategy): string {
 export function formatRouteDestinations(summary: RouteDestinationSummary): RouteDestinationText {
   const { preferred } = summary
   if (!preferred) {
-    const { credential_invalid, account_held, provider_disabled, allowance_suspended, purpose_mismatch } =
-      summary.unavailableReasons
+    const {
+      credential_invalid,
+      account_held,
+      provider_disabled,
+      allowance_suspended,
+      worker_disabled,
+      worker_offline,
+      purpose_mismatch,
+    } = summary.unavailableReasons
     const details: RouteDestinationText['details'] = []
     if (credential_invalid > 0) {
       details.push({ text: m.models_destinations_credential_invalid({ count: credential_invalid }), tone: 'muted' })
@@ -136,6 +180,12 @@ export function formatRouteDestinations(summary: RouteDestinationSummary): Route
     }
     if (allowance_suspended > 0) {
       details.push({ text: m.models_destinations_allowance_suspended({ count: allowance_suspended }), tone: 'muted' })
+    }
+    if (worker_disabled > 0) {
+      details.push({ text: m.models_destinations_worker_disabled({ count: worker_disabled }), tone: 'muted' })
+    }
+    if (worker_offline > 0) {
+      details.push({ text: m.models_destinations_worker_offline({ count: worker_offline }), tone: 'muted' })
     }
     if (purpose_mismatch > 0) {
       details.push({ text: m.route_purpose_mismatch(), tone: 'warning' })
@@ -161,7 +211,9 @@ export function formatRouteDestinations(summary: RouteDestinationSummary): Route
   return {
     primary:
       preferred.kind === 'single'
-        ? `${preferred.modelName} · ${preferred.providerName}`
+        ? preferred.backendKind === 'worker' && preferred.engineId
+          ? `${preferred.modelName} · ${preferred.providerName} (${preferred.engineId})`
+          : `${preferred.modelName} · ${preferred.providerName}`
         : m.models_destinations_multiple({ count: preferred.count, strategy: strategyLabel(preferred.strategy) }),
     details,
   }

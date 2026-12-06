@@ -271,10 +271,21 @@ impl AdminService {
 
     pub async fn update_web_access_settings(
         &self,
-        settings: WebAccessSettings,
+        mut settings: WebAccessSettings,
     ) -> anyhow::Result<WebAccessSettings> {
         ensure_unique_ids(&settings.search_provider_ids, "Search")?;
         ensure_unique_ids(&settings.fetch_provider_ids, "Fetch")?;
+        let selection = crate::outbound_proxy::ProxySelection::parse(&settings.fetch_proxy_mode)?;
+        if let Some(proxy_id) = selection.proxy_id() {
+            let proxies =
+                crate::outbound_proxy::OutboundProxySettings::load(self.gw.storage.settings())
+                    .await?;
+            anyhow::ensure!(
+                proxies.find(proxy_id).is_some(),
+                "selected outbound proxy does not exist"
+            );
+        }
+        settings.fetch_proxy_mode = selection.as_str().to_owned();
         let store = self.web_provider_store()?;
         let current = store.load_settings().await?;
         let providers = store.list().await?;
@@ -492,6 +503,7 @@ mod tests {
             .update_web_access_settings(WebAccessSettings {
                 search_provider_ids: vec![worker.id.clone()],
                 fetch_provider_ids: vec![],
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -514,6 +526,7 @@ mod tests {
             .update_web_access_settings(WebAccessSettings {
                 search_provider_ids: vec![worker.id.clone()],
                 fetch_provider_ids: vec![worker.id.clone()],
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -585,5 +598,93 @@ mod tests {
         // Legacy unregistered provider can be cleanly deleted.
         admin.delete_web_provider(&legacy.id).await.unwrap();
         assert!(admin.list_web_providers().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn web_access_settings_validate_fetch_proxy_mode_and_guard_proxy_deletion() {
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let gateway = crate::Gateway::new(crate::config::GatewayConfig {
+            data_dir: data_dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .await
+        .expect("gateway");
+        let admin = gateway.admin();
+
+        assert_eq!(
+            admin
+                .get_web_access_settings()
+                .await
+                .unwrap()
+                .fetch_proxy_mode,
+            "system"
+        );
+
+        let missing_err = admin
+            .update_web_access_settings(WebAccessSettings {
+                fetch_proxy_mode: "nonexistent-proxy".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            missing_err
+                .to_string()
+                .contains("selected outbound proxy does not exist"),
+            "{missing_err}"
+        );
+
+        admin
+            .set_setting(
+                crate::outbound_proxy::SETTINGS_KEY,
+                &serde_json::to_string(&crate::outbound_proxy::OutboundProxySettings {
+                    proxies: vec![crate::outbound_proxy::OutboundProxyEntry {
+                        id: "corp-proxy".into(),
+                        name: "Corp Proxy".into(),
+                        url: "http://127.0.0.1:8080".into(),
+                    }],
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let saved = admin
+            .update_web_access_settings(WebAccessSettings {
+                fetch_proxy_mode: "corp-proxy".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved.fetch_proxy_mode, "corp-proxy");
+        assert_eq!(
+            admin
+                .get_web_access_settings()
+                .await
+                .unwrap()
+                .fetch_proxy_mode,
+            "corp-proxy"
+        );
+
+        let del_err = admin
+            .set_setting(crate::outbound_proxy::SETTINGS_KEY, r#"{"proxies":[]}"#)
+            .await
+            .unwrap_err();
+        assert!(
+            del_err.to_string().contains("Web Fetch"),
+            "proxy deletion guard must cite Web Fetch: {del_err}"
+        );
+
+        admin
+            .update_web_access_settings(WebAccessSettings {
+                fetch_proxy_mode: "none".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        admin
+            .set_setting(crate::outbound_proxy::SETTINGS_KEY, r#"{"proxies":[]}"#)
+            .await
+            .unwrap();
     }
 }

@@ -12,9 +12,7 @@ use crate::db::models::RouteConfig;
 use crate::plugin::execution::PreparedVendorExecution;
 use crate::plugin::{VendorCallContext, VendorEvent, VendorPublicationFence, VendorRequest};
 use crate::router::selector::AttemptFailureSignal;
-use crate::router::{
-    AttemptFailureDisposition, RouteSelector, SelectionError, selected_target_key,
-};
+use crate::router::{AttemptFailureDisposition, RouteSelector, selected_target_key};
 
 use super::provider::{AttemptCostContext, AttemptObservation};
 
@@ -54,6 +52,7 @@ impl CapabilityObservation {
                 model_turn_id: id.clone(),
                 route_id: route.id.clone().into(),
                 model_display_name: route.display_name.clone(),
+                route_purpose: route.purpose,
                 estimated_input_tokens: i64::try_from(estimated_input_tokens).ok(),
             });
         }
@@ -110,8 +109,10 @@ impl Gateway {
             || !route.is_enabled
             || !route.targets.iter().any(|target| {
                 target.enabled
-                    && target.provider_id().as_str() == provider_id
-                    && target.model().as_str() == model_id
+                    && target
+                        .provider_id()
+                        .is_some_and(|id| id.as_str() == provider_id)
+                    && target.model().is_some_and(|m| m.as_str() == model_id)
             })
         {
             return Ok(false);
@@ -147,10 +148,13 @@ impl Gateway {
 
         let mut matching_targets = 0;
         for target in route.targets.iter().filter(|target| target.enabled) {
+            let Some((provider_id, model_id)) = target.destination.as_provider() else {
+                continue;
+            };
             let model = self
                 .storage
                 .provider_models()
-                .find(target.provider_id().as_str(), target.model().as_str())
+                .find(provider_id.as_str(), model_id.as_str())
                 .await?;
             if !model
                 .as_ref()
@@ -162,7 +166,7 @@ impl Gateway {
             let provider = self
                 .storage
                 .providers()
-                .get(target.provider_id().as_str())
+                .get(provider_id.as_str())
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("Target Provider is unavailable"))?;
             anyhow::ensure!(provider.is_enabled, "Target Provider is disabled");
@@ -181,7 +185,7 @@ impl Gateway {
                 .ok_or_else(|| anyhow::anyhow!("Target Provider channel is unavailable"))?;
             super::validate_target_capability(
                 channel,
-                target.model().as_str(),
+                model_id.as_str(),
                 model.as_ref(),
                 capability,
             )?;
@@ -231,72 +235,56 @@ impl Gateway {
             self.generation_chains.continuation_lookup(),
             self.route_policy_state.clone(),
             self.custom_currency.clone(),
-        );
+        )
+        .with_worker_registry(self.worker_connection_registry.clone());
         let mut last_error: Option<RouteFailure> = None;
         let mut vendor_leases: BTreeMap<String, PreparedVendorExecution> = BTreeMap::new();
         let mut excluded = std::collections::HashSet::new();
         'targets: loop {
-            let mut policy = loop {
-                let version = self.rpm_admission.version();
-                let routes = self.model_cache.read().await;
-                let Some(current_route) = routes
-                    .models
-                    .iter()
-                    .find(|current| current.id == route.id && current.is_enabled)
-                else {
-                    break 'targets;
-                };
-                let selection = selector
-                    .select_independent(
-                        principal,
-                        current_route,
-                        estimated_input_tokens,
-                        requires_image,
-                        context.observer.as_ref(),
-                        &context.root_request.cooldown,
-                    )
-                    .await;
-                drop(routes);
-                let mut policy = match selection {
-                    Ok(policy) => policy,
-                    Err(
-                        SelectionError::NoEligibleTarget | SelectionError::MixedAllowanceExclusions,
-                    ) if last_error.is_some() => break 'targets,
-                    Err(error) => return Err(selection_error(error)),
-                };
-                let wait = self.rpm_admission.filter_candidates(
-                    &mut policy,
+            let mut policy = match selector
+                .select_independent_with_worker_queue(
+                    &self.model_cache,
+                    &self.rpm_admission,
                     &context.root_request,
+                    principal,
+                    &route.id,
+                    estimated_input_tokens,
+                    requires_image,
+                    context.observer.as_ref(),
                     &excluded,
-                );
-                let Some((next, preferred)) = wait else {
-                    if !policy.is_empty() {
-                        break policy;
-                    }
-                    break 'targets;
-                };
-                if let Err(error) = self
-                    .rpm_admission
-                    .wait(
-                        &context.root_request,
-                        next,
-                        preferred,
-                        &context.cancellation,
-                        &context.deadline,
-                        version,
-                    )
-                    .await
+                    &context.cancellation,
+                    &context.deadline,
+                )
+                .await
+            {
+                Ok(policy) => policy,
+                Err(error)
+                    if last_error.is_some()
+                        && matches!(
+                            error.code.as_str(),
+                            "model_unavailable" | "provider_unavailable"
+                        ) =>
                 {
+                    break 'targets;
+                }
+                Err(error)
                     if matches!(
-                        error,
-                        crate::rpm::runtime::AdmissionError::Exhausted { .. }
-                            | crate::rpm::runtime::AdmissionError::Deadline
+                        error.code.as_str(),
+                        "target_rpm_exceeded" | "deadline_exceeded"
                     ) && last_error.as_ref().is_some_and(|failure| {
                         failure.retry_kind == Some(AiErrorKind::QuotaExceeded)
-                    }) {
-                        break 'targets;
-                    }
-                    return Err(error.model_error().into());
+                    }) =>
+                {
+                    break 'targets;
+                }
+                Err(error) => {
+                    return Err(match error.code.as_str() {
+                        "model_unavailable" => anyhow::anyhow!("Route has no eligible Target"),
+                        "route_purpose_unconfigured" => anyhow::anyhow!(
+                            "Route purpose is unconfigured; select and save a purpose"
+                        ),
+                        _ => error.into(),
+                    });
                 }
             };
             // A Route owns one admission lease per Vendor it has actually reached.
@@ -304,6 +292,10 @@ impl Gateway {
             // the same component and cancellation boundary; untouched Vendors stay lazy.
             let Some(target) = policy.next_healthy() else {
                 break;
+            };
+            let Some((target_provider_id, target_model_id)) = target.destination.as_provider() else {
+                excluded.insert(selected_target_key(&target));
+                continue 'targets;
             };
             let mut prepared: Option<PreparedVendorExecution> = None;
             let mut auth_recovered = false;
@@ -319,7 +311,7 @@ impl Gateway {
                     _ = any_vendor_cancelled(&vendor_leases) => {
                         return Err(RuntimeError::Cancelled.into());
                     }
-                    result = self.storage.providers().get(target.provider_id().as_str()) => result?,
+                    result = self.storage.providers().get(target_provider_id.as_str()) => result?,
                 }
                 .ok_or_else(|| anyhow::anyhow!("Target Provider is unavailable"))?;
                 let attempt = {
@@ -329,16 +321,18 @@ impl Gateway {
                         selected_target_key(&target),
                         provider.id.clone(),
                         provider.name.clone(),
-                        target.model().clone().into(),
+                        target_model_id.clone().into(),
                         provider.protocol.clone(),
                         provider.base_url.clone(),
                         None,
                         AttemptCostContext {
                             pricing: target.pricing.clone(),
+                            worker_cost: None,
                             cost_basis: provider.cost_basis,
                             billing: route.billing.clone(),
                             api_key_id: Some(principal.api_key_id().to_owned()),
                             currency: self.custom_currency_snapshot(),
+                            route_purpose: route.purpose,
                         },
                     )
                     .with_usage_ledger(context.root_request.confirmed_usage.clone())
@@ -361,16 +355,16 @@ impl Gateway {
                             if let Some(lease) = existing_lease.as_ref() {
                                 self.prepare_vendor_execution_with_lease(
                                     lease,
-                                    target.provider_id().as_str(),
-                                    Some(target.model().as_str()),
+                                    target_provider_id.as_str(),
+                                    Some(target_model_id.as_str()),
                                     operation,
                                     &context,
                                 )
                                 .await
                             } else {
                                 self.prepare_vendor_execution(
-                                    target.provider_id().as_str(),
-                                    Some(target.model().as_str()),
+                                    target_provider_id.as_str(),
+                                    Some(target_model_id.as_str()),
                                     operation,
                                     &context,
                                 )
@@ -399,8 +393,8 @@ impl Gateway {
                 }
                 if !self.route_target_output_matches(
                     &route.model_id,
-                    target.provider_id().as_str(),
-                    target.model().as_str(),
+                    target_provider_id.as_str(),
+                    target_model_id.as_str(),
                     capability,
                 ).await? {
                     break;
@@ -502,8 +496,16 @@ impl Gateway {
                             );
                             anyhow::bail!("Vendor returned an output for the wrong operation");
                         }
+                        let image_count = operation_image_count(&execution.output);
                         if let Some(usage) = operation_usage(&execution.output) {
-                            attempt.confirm_usage(usage);
+                            attempt.confirm_usage_with_physical(usage, image_count, None, None);
+                        } else if image_count.is_some() {
+                            attempt.confirm_confirmed_usage(
+                                crate::interaction_observation::ConfirmedUsage {
+                                    image_count,
+                                    ..Default::default()
+                                },
+                            );
                         } else {
                             attempt.record_unreported_usage();
                         }
@@ -516,7 +518,10 @@ impl Gateway {
                         );
                         policy.accept_current();
                         capability_observation.finish("completed");
-                        let (provider_id, upstream_model) = target.destination.into_parts();
+                        let (provider_id, upstream_model) = target
+                            .destination
+                            .into_parts()
+                            .expect("capability execution only selects provider targets");
                         return Ok(VendorRouteExecution {
                             output: execution.output,
                             publication: execution.publication,
@@ -564,7 +569,7 @@ impl Gateway {
                                 .and_then(RuntimeError::account_hold_signal)
                         {
                             self.record_provider_account_hold(
-                                target.provider_id().as_str(),
+                                target_provider_id.as_str(),
                                 execution.account_hold_evidence(&signal),
                             )
                             .await;
@@ -575,7 +580,7 @@ impl Gateway {
                             // ADR-0073：上游确认的凭据拒绝按执行快照的凭据代际
                             // 条件写 Provider 失效；失败只记 warn，不影响重试决策。
                             self.mark_provider_credential_invalid(
-                                target.provider_id().as_str(),
+                                target_provider_id.as_str(),
                                 execution.credential_version(),
                             )
                             .await;
@@ -921,6 +926,15 @@ fn operation_usage(
     }
 }
 
+fn operation_image_count(output: &OperationOutput) -> Option<i64> {
+    match output {
+        OperationOutput::MediaImage(response) => i64::try_from(response.artifacts.len())
+            .ok()
+            .filter(|n| *n > 0),
+        _ => None,
+    }
+}
+
 fn clone_request(request: &VendorRequest) -> VendorRequest {
     request.clone()
 }
@@ -1014,24 +1028,4 @@ async fn any_vendor_cancelled(vendor_leases: &BTreeMap<String, PreparedVendorExe
         .map(PreparedVendorExecution::cancelled)
         .collect::<FuturesUnordered<_>>();
     let _ = cancellations.next().await;
-}
-
-fn selection_error(error: SelectionError) -> anyhow::Error {
-    match error {
-        SelectionError::UnconfiguredRoute => {
-            anyhow::anyhow!("Route purpose is unconfigured; select and save a purpose")
-        }
-        SelectionError::SchedulingEvidence(source) => {
-            source.context("Route scheduling is unavailable")
-        }
-        SelectionError::NoEligibleTarget => anyhow::anyhow!("Route has no eligible Target"),
-        SelectionError::MixedAllowanceExclusions => {
-            anyhow::Error::new(super::mixed_allowance_exclusions_error())
-        }
-        SelectionError::AllowanceSuspended => {
-            anyhow::Error::new(super::allowance_suspended_error())
-        }
-        SelectionError::AccountHeld => anyhow::Error::new(super::account_held_error()),
-        SelectionError::MediaPlanExhausted => anyhow::anyhow!("Route has no eligible Target"),
-    }
 }

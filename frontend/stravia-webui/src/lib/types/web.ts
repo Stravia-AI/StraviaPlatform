@@ -51,6 +51,7 @@ export interface UpdateWebProvider {
 export interface WebAccessSettings {
   search_provider_ids: string[]
   fetch_provider_ids: string[]
+  fetch_proxy_mode: string
 }
 
 export type WebSearchBackend = { kind: 'external'; route_id?: string | null }
@@ -82,12 +83,31 @@ export type MediaUnderstandingState = 'disabled' | 'unavailable' | 'available'
 
 export type MediaUnderstandingKind = 'image' | 'audio'
 
+export type AudioUnderstandingMode = 'native_inference' | 'stt_bridge'
+
+export interface EligibleSttRoute {
+  id: string
+  model_id: string
+  display_name: string
+}
+
 export interface MediaUnderstandingKindConfig {
   enabled: boolean
   model_id?: string | null
   thinking_level?: ThinkingLevel | null
   state: MediaUnderstandingState
   eligible_models: EligibleMediaModel[]
+  /** Present on `audio`: `'native_inference'` (default) or `'stt_bridge'`. */
+  mode?: AudioUnderstandingMode
+  /** Present on `audio`: bound `audio_transcription` Route ID when using `stt_bridge`. */
+  stt_route_id?: string | null
+  default_language?: string | null
+  default_prompt?: string | null
+  max_audio_duration_sec?: number | null
+  /** Present on `audio`: enabled `audio_transcription` Routes eligible for `stt_bridge`. */
+  eligible_stt_routes?: EligibleSttRoute[]
+  /** Present on `audio`: enabled text `inference` Routes eligible for `stt_bridge`. */
+  eligible_text_models?: EligibleMediaModel[]
 }
 
 export type MediaUnderstandingConfigView = Record<MediaUnderstandingKind, MediaUnderstandingKindConfig>
@@ -96,4 +116,9 @@ export interface UpdateMediaUnderstandingConfig {
   enabled: boolean
   model_id?: string | null
   thinking_level?: ThinkingLevel | null
+  mode?: AudioUnderstandingMode
+  stt_route_id?: string | null
+  default_language?: string | null
+  default_prompt?: string | null
+  max_audio_duration_sec?: number | null
 }

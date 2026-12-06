@@ -23,15 +23,50 @@ pub(crate) async fn scope_root_request<F: Future>(root: RootRequest, future: F) 
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct DestinationKey(String, String);
+pub(crate) enum DestinationKey {
+    Provider {
+        provider_id: String,
+        model: String,
+    },
+    Worker {
+        worker_id: String,
+        engine_id: String,
+        model: String,
+    },
+}
 
 impl DestinationKey {
     pub(crate) fn for_target(target: &crate::router::selector::SelectedTarget) -> Self {
-        Self::for_destination(target.provider_id().as_str(), target.model().as_str())
+        Self::for_destination(&target.destination)
     }
 
-    fn for_destination(provider_id: &str, model: &str) -> Self {
-        Self(provider_id.to_owned(), model.to_owned())
+    pub(crate) fn for_destination(destination: &crate::db::identity::TargetDestination) -> Self {
+        match destination {
+            crate::db::identity::TargetDestination::Model {
+                provider_id,
+                model_id,
+            } => Self::for_provider(provider_id.as_str(), model_id.as_str()),
+            crate::db::identity::TargetDestination::WorkerEngine {
+                worker_id,
+                engine_id,
+                model_id,
+            } => Self::for_worker(worker_id.as_str(), engine_id.as_str(), model_id.as_str()),
+        }
+    }
+
+    pub(crate) fn for_provider(provider_id: &str, model: &str) -> Self {
+        Self::Provider {
+            provider_id: provider_id.to_owned(),
+            model: model.to_owned(),
+        }
+    }
+
+    pub(crate) fn for_worker(worker_id: &str, engine_id: &str, model: &str) -> Self {
+        Self::Worker {
+            worker_id: worker_id.to_owned(),
+            engine_id: engine_id.to_owned(),
+            model: model.to_owned(),
+        }
     }
 }
 
@@ -80,6 +115,8 @@ struct State {
 #[derive(Clone, Debug)]
 pub(crate) enum AdmissionError {
     Busy,
+    WorkerSlotBusy,
+    WorkerQueueFull,
     Rejected(stravia_runtime_contract::model_turn::ModelTurnError),
     Exhausted { retry_after: Option<Duration> },
     QueueFull,
@@ -96,6 +133,13 @@ impl AdmissionError {
                 "target_rpm_busy",
                 "Target RPM allowance changed before sending",
             ),
+            Self::WorkerSlotBusy => ModelTurnError::new(
+                "worker_slot_busy",
+                "Worker capacity slots are busy and wait budget exhausted",
+            ),
+            Self::WorkerQueueFull => {
+                ModelTurnError::new("worker_queue_full", "Worker capacity waiting queue is full")
+            }
             Self::Exhausted { retry_after } => {
                 let mut error = ModelTurnError::new(
                     "target_rpm_exceeded",
@@ -117,48 +161,59 @@ impl AdmissionError {
     }
 }
 
+pub(crate) struct WorkerWaitSlotGuard {
+    admission: TargetAdmission,
+}
+
+impl Drop for WorkerWaitSlotGuard {
+    fn drop(&mut self) {
+        let mut state = self.admission.inner.lock();
+        state.waiting_roots = state.waiting_roots.saturating_sub(1);
+    }
+}
+
 impl TargetAdmission {
-    /// Retains healthy, non-excluded candidates, then decides preferred/general RPM waiting.
-    pub(crate) fn filter_candidates(
+    pub(crate) fn changed_notify(&self) -> &Arc<tokio::sync::Notify> {
+        &self.changed
+    }
+
+    pub(crate) fn default_worker_wait_ms(&self) -> u64 {
+        self.inner.lock().config.total_wait_ms
+    }
+
+    pub(crate) fn is_target_rpm_blocked(
         &self,
-        policy: &mut crate::router::RouteAttemptPolicy,
-        root: &RootRequest,
-        excluded: &std::collections::HashSet<String>,
-    ) -> Option<(Instant, bool)> {
-        policy.retain_eligible(excluded);
+        target: &crate::router::selector::SelectedTarget,
+        now: Instant,
+    ) -> Option<Instant> {
         let mut state = self.inner.lock();
-        let now = Instant::now();
-        let preferred_remaining = {
-            let wait = root.wait.lock();
-            let used = wait.preferred
-                + wait
-                    .preferred_started
-                    .map_or(Duration::ZERO, |started| now - started);
-            Duration::from_millis(state.config.preferred_wait_ms).saturating_sub(used)
-        };
-        if !preferred_remaining.is_zero()
-            && let Some(preferred) = policy.preferred_target_key()
-            && let Some(target) = policy
-                .candidates()
-                .find(|target| crate::router::selected_target_key(target) == preferred)
-            && let Some(next) = Self::next_at(&mut state, &DestinationKey::for_target(target), now)
-        {
-            return Some((next, true));
+        Self::next_at(&mut state, &DestinationKey::for_target(target), now)
+    }
+
+    pub(crate) fn try_acquire_worker_wait_slot(
+        &self,
+    ) -> Result<WorkerWaitSlotGuard, AdmissionError> {
+        let mut state = self.inner.lock();
+        if state.waiting_roots >= state.config.queue_capacity {
+            return Err(AdmissionError::WorkerQueueFull);
         }
-        let mut next = None;
-        policy.retain(|target| {
-            if let Some(at) = Self::next_at(&mut state, &DestinationKey::for_target(target), now) {
-                next = Some(next.map_or(at, |previous: Instant| previous.min(at)));
-                false
-            } else {
-                true
-            }
-        });
-        if policy.is_empty() {
-            next.map(|next| (next, false))
-        } else {
-            None
-        }
+        state.waiting_roots += 1;
+        Ok(WorkerWaitSlotGuard {
+            admission: self.clone(),
+        })
+    }
+
+    #[allow(dead_code)] // Consumed by Ticket 08/10 worker audio execution.
+    pub(crate) fn try_record_worker_send_if_limited(
+        &self,
+        destination: &crate::db::identity::TargetDestination,
+    ) -> Result<(), Instant> {
+        let mut state = self.inner.lock();
+        Self::record_send(
+            &mut state,
+            &DestinationKey::for_destination(destination),
+            Instant::now(),
+        )
     }
 
     pub(crate) fn configure(&self, config: RpmConfig) {
@@ -166,10 +221,7 @@ impl TargetAdmission {
         let mut limits = HashMap::new();
         for destination in &config.destinations {
             if let Some(limit) = destination.rpm_limit {
-                limits.insert(
-                    DestinationKey(destination.provider_id.clone(), destination.model.clone()),
-                    limit,
-                );
+                limits.insert(destination.destination_key(), limit);
             }
         }
         // 不限期间不记录历史；只有始终受限的目的地保留窗口，数值调整不返还发送额度。
@@ -184,6 +236,18 @@ impl TargetAdmission {
     pub(crate) fn targets_changed(&self) {
         self.inner.lock().version += 1;
         self.changed.notify_waiters();
+    }
+
+    pub(crate) fn preferred_rpm_wait_remaining(&self, root: &RootRequest, now: Instant) -> bool {
+        let state = self.inner.lock();
+        let wait = root.wait.lock();
+        let used = wait.preferred
+            + wait
+                .preferred_started
+                .map_or(Duration::ZERO, |started| now - started);
+        !Duration::from_millis(state.config.preferred_wait_ms)
+            .saturating_sub(used)
+            .is_zero()
     }
 
     fn next_at(state: &mut State, key: &DestinationKey, now: Instant) -> Option<Instant> {
@@ -441,13 +505,12 @@ impl SendEligibility {
         access.map_err(|error| {
             AdmissionError::Rejected(ModelTurnError::new(error.stable_code(), error.message()))
         })?;
-        let destination =
-            DestinationKey::for_destination(target.provider_id().as_str(), target.model().as_str());
+        let destination = DestinationKey::for_destination(&target.destination);
         drop(routes);
         let provider = self
             .storage
             .providers()
-            .get(self.target.provider_id().as_str())
+            .get(self.target.provider_id().ok_or_else(rejected)?.as_str())
             .await
             .map_err(|error| {
                 AdmissionError::Rejected(ModelTurnError::new(
@@ -470,7 +533,7 @@ impl SendEligibility {
                     error.to_string(),
                 ))
             })?
-            .contains(self.target.provider_id().as_str())
+            .contains(provider.id.as_str())
         {
             return Err(rejected());
         }
@@ -491,8 +554,8 @@ impl SendEligibility {
             .storage
             .provider_models()
             .find(
-                self.target.provider_id().as_str(),
-                self.target.model().as_str(),
+                self.target.provider_id().ok_or_else(rejected)?.as_str(),
+                self.target.model().ok_or_else(rejected)?.as_str(),
             )
             .await
             .map_err(|error| {
@@ -518,7 +581,7 @@ impl SendEligibility {
         }
         crate::model_turn::validate_target_capability(
             channel,
-            self.target.model().as_str(),
+            self.target.model_str(),
             model.as_ref(),
             self.capability,
         )
@@ -732,14 +795,16 @@ mod tests {
                 .into_iter()
                 .map(|provider| DestinationRpmLimit {
                     provider_id: provider.into(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "model".into(),
                     rpm_limit: Some(limit),
                 })
                 .collect(),
             ..Default::default()
         };
-        let a = DestinationKey::for_destination("a", "model");
-        let b = DestinationKey::for_destination("b", "model");
+        let a = DestinationKey::for_provider("a", "model");
+        let b = DestinationKey::for_provider("b", "model");
         let now = Instant::now();
         admission.configure(config(2));
         {
@@ -765,5 +830,61 @@ mod tests {
             );
             TargetAdmission::record_send(&mut state, &b, now + WINDOW).unwrap();
         }
+    }
+
+    #[test]
+    fn worker_destination_defaults_unlimited_and_supports_explicit_soft_limit() {
+        let admission = TargetAdmission::default();
+        let worker_dest = crate::db::identity::TargetDestination::worker(
+            "worker-1".into(),
+            "kokoro".into(),
+            "kokoro-82m".into(),
+        );
+        let worker_selected = crate::router::selector::SelectedTarget {
+            destination: worker_dest.clone(),
+            priority: 0,
+            first_token_timeout_ms: 30_000,
+            target_retry_budget: 0,
+            target_cooldown_ms: 0,
+            max_queue_wait_ms: None,
+            thinking_level_map: Vec::new(),
+            pricing: None,
+        };
+        let now = Instant::now();
+        // Default: no RPM limit on Worker destination.
+        for _ in 0..5 {
+            assert_eq!(admission.is_target_rpm_blocked(&worker_selected, now), None);
+            assert!(
+                admission
+                    .try_record_worker_send_if_limited(&worker_dest)
+                    .is_ok()
+            );
+        }
+
+        // Explicit soft limit via RpmConfig JSON setting.
+        let parsed = RpmConfig::from_setting(Some(
+            r#"{"destinations":[{"worker_id":"worker-1","worker_engine_id":"kokoro","model":"kokoro-82m","rpm_limit":1}]}"#,
+        ))
+        .expect("worker RPM config");
+        assert_eq!(
+            parsed.destinations[0].destination_key(),
+            DestinationKey::for_worker("worker-1", "kokoro", "kokoro-82m")
+        );
+        admission.configure(parsed);
+        assert!(
+            admission
+                .try_record_worker_send_if_limited(&worker_dest)
+                .is_ok()
+        );
+        assert!(
+            admission
+                .is_target_rpm_blocked(&worker_selected, Instant::now())
+                .is_some()
+        );
+        assert!(
+            admission
+                .try_record_worker_send_if_limited(&worker_dest)
+                .is_err()
+        );
     }
 }

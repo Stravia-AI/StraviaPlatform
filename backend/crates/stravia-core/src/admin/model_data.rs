@@ -22,20 +22,16 @@ pub(super) fn ensure_route_targets_valid(backends: &[CreateTarget]) -> anyhow::R
     if !backends.iter().any(|backend| backend.enabled) {
         anyhow::bail!("at least one enabled Target is required");
     }
-    let mut targets = std::collections::BTreeSet::new();
+    let mut destinations = std::collections::BTreeSet::new();
     for backend in backends {
-        let provider_id = backend.provider_id.trim();
-        let provider_model_id = backend.model.trim();
-        if provider_id.is_empty() {
-            anyhow::bail!("backend provider_id cannot be empty");
+        let destination = backend.resolve_destination()?;
+        if let Some(wait_ms) = backend.max_queue_wait_ms
+            && i64::try_from(wait_ms).is_err()
+        {
+            anyhow::bail!("max_queue_wait_ms exceeds maximum supported range");
         }
-        if provider_model_id.is_empty() {
-            anyhow::bail!("backend model cannot be empty");
-        }
-        if !targets.insert((provider_id, provider_model_id)) {
-            anyhow::bail!(
-                "a Route cannot contain the same Provider and Provider Model more than once"
-            );
+        if !destinations.insert(destination) {
+            anyhow::bail!("a Route cannot contain the same destination more than once");
         }
         if backend
             .first_token_timeout_ms

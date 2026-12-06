@@ -16,10 +16,20 @@ interface Props {
   badge?: string
   /** 区段级动作（如多行摘要的「编辑」），与标题同行靠右。 */
   action?: Snippet
+  /** Optional custom `data-slot` on the root `<section>` (defaults to `'settings-section'`). */
+  'data-slot'?: string
   children: Snippet
 }
 
-let { id, titleId: explicitTitleId, title, badge, action, children }: Props = $props()
+let {
+  id,
+  titleId: explicitTitleId,
+  title,
+  badge,
+  action,
+  'data-slot': dataSlot = 'settings-section',
+  children,
+}: Props = $props()
 
 const generatedTitleId = $props.id()
 const titleId = $derived(explicitTitleId ?? generatedTitleId)
@@ -28,7 +38,7 @@ setContext(NESTED_SETTINGS_SECTION, true)
 </script>
 
 <!-- 设置区段：顶层区段以次级标题与分组面板包裹内容；嵌套区段沿用外层面板，不再套第二层卡片边框。 -->
-<section {id} data-slot="settings-section" aria-labelledby={titleId} class="min-w-0 scroll-mt-4">
+<section {id} data-slot={dataSlot} aria-labelledby={titleId} class="min-w-0 scroll-mt-4">
   {#if nested}
     <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 pt-3 pb-1">
       <div class="flex min-w-0 items-center gap-2">

@@ -10,7 +10,7 @@ use crate::db::models::{
     DEFAULT_FIRST_TOKEN_TIMEOUT_MS, DEFAULT_TARGET_COOLDOWN_MS, DEFAULT_TARGET_PRIORITY,
     DEFAULT_TARGET_RETRY_BUDGET, ModelStats, OAuthCredential, Provider, ProviderCredentialVersion,
     ProviderStats, PutRoute, RouteConfig, StatsOverview, StatsSeries, TargetConfig,
-    TransparentInjectionSet, UpdateApiKey, UpdateProvider, UpsertOAuthCredential,
+    TransparentInjectionSet, UpdateApiKey, UpdateProvider, UpsertOAuthCredential, WorkerStats,
     is_valid_provider_auth_mode,
 };
 use crate::plugin::PluginStore;
@@ -164,6 +164,16 @@ impl Storage for PostgresStorage {
         self.settings_store.as_ref()
     }
 
+    fn workers(&self) -> &dyn crate::storage::traits::WorkerStore {
+        self
+    }
+
+    fn audio_transcript_derivatives(
+        &self,
+    ) -> &dyn crate::storage::traits::AudioTranscriptDerivativeStore {
+        self
+    }
+
     fn money(&self) -> &dyn crate::storage::traits::MoneyStore {
         self
     }
@@ -205,6 +215,7 @@ mod providers;
 mod routes;
 mod settings;
 mod usage_stats;
+mod workers;
 
 use admin_identity::*;
 use api_keys::*;

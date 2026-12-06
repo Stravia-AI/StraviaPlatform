@@ -350,7 +350,10 @@ export class ConsoleChatController {
     )
     const connectableModels = this.models.filter(
       (model) =>
-        model.is_enabled && model.targets.some((target) => target.enabled && enabledServices.has(target.provider_id)),
+        model.is_enabled &&
+        model.targets.some(
+          (target) => target.enabled && target.backend_kind === 'provider' && enabledServices.has(target.provider_id),
+        ),
     )
     if (!connectableModels.length) return 'disabled-models'
     if (!this.apiKeys.length) return 'no-keys'

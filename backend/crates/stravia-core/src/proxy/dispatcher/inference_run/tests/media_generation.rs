@@ -367,12 +367,15 @@ async fn generation_http_fixture_with_usage(
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: generation_provider.id,
+                worker_id: None,
+                worker_engine_id: None,
                 model: "gpt-5.4".into(),
                 enabled: true,
                 priority: Some(0),
                 first_token_timeout_ms: None,
                 target_retry_budget: Some(if retry_first_image { 1 } else { 0 }),
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -384,10 +387,11 @@ async fn generation_http_fixture_with_usage(
     gateway
         .admin()
         .update_media_generation_config(MediaGenerationConfig {
-            enabled: generation_enabled,
             image: ImageGenerationConfig {
+                enabled: generation_enabled,
                 route_id: Some(generation_route.model_id.into()),
             },
+            speech: Default::default(),
         })
         .await
         .expect("Media Generation configuration");

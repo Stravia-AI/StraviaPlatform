@@ -40,6 +40,9 @@ pub mod settings;
 pub mod updates;
 mod web_access;
 mod web_search;
+pub mod worker_components;
+pub mod worker_models;
+pub mod workers;
 
 pub use crate::flight_recorder::{
     PlatformErrorDetail, PlatformErrorPage, PlatformErrorQuery, PlatformErrorSummary,

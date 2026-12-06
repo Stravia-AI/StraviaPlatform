@@ -56,7 +56,7 @@ def _create_route(env: dict[str, Any], name: str) -> tuple[str, str]:
             "model_id": name,
             "purpose": "inference",
             "display_name": f"{name} display",
-            "targets": [{"provider_id": provider_id, "model": "gpt-4o-mini"}],
+            "targets": [{"backend_kind": "provider", "provider_id": provider_id, "model": "gpt-4o-mini"}],
         },
         headers=env["auth"],
     )

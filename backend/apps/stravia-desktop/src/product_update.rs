@@ -396,6 +396,13 @@ pub async fn install_product_update(
         .await
         .map_err(|error| error.to_string())?;
     let downloaded = state.begin_install(status.channel).await?;
+    #[cfg(all(not(feature = "desktop-e2e"), target_os = "windows"))]
+    if let Some(supervisor) =
+        app.try_state::<Arc<crate::worker_sidecar::supervisor::DesktopWorkerSupervisor>>()
+    {
+        // Windows 安装器会在应用退出前覆盖文件，先停 Sidecar 避免可执行文件被锁。
+        supervisor.shutdown().await;
+    }
     let (downloaded, result) = match downloaded {
         #[cfg(not(feature = "desktop-e2e"))]
         DownloadedUpdate::Verified { update, bytes } => {

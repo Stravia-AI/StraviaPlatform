@@ -502,12 +502,15 @@ async fn media_test_app_with_answer(
             balance: None,
             targets: vec![crate::db::models::CreateTarget {
                 provider_id: provider.id,
+                worker_id: None,
+                worker_engine_id: None,
                 model: "vision".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -524,6 +527,7 @@ async fn media_test_app_with_answer(
                 enabled: true,
                 model_id: Some(model.id.into()),
                 thinking_level: Some(stravia_runtime_contract::thinking::ThinkingLevel::Medium),
+                ..Default::default()
             },
         )
         .await
@@ -1230,6 +1234,7 @@ async fn artifact_download_remains_available_without_media_and_rejects_other_pri
                 enabled: false,
                 model_id: current.image.model_id,
                 thinking_level: current.image.thinking_level,
+                ..Default::default()
             },
         )
         .await

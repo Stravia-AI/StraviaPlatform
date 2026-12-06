@@ -190,12 +190,15 @@ async fn generation_app() -> GenerationApp {
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: provider.id,
+                worker_id: None,
+                worker_engine_id: None,
                 model: "gpt-5.4".into(),
                 enabled: true,
                 priority: Some(0),
                 first_token_timeout_ms: None,
                 target_retry_budget: Some(0),
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -229,10 +232,11 @@ async fn generation_app() -> GenerationApp {
     app.gateway
         .admin()
         .update_media_generation_config(MediaGenerationConfig {
-            enabled: true,
             image: ImageGenerationConfig {
+                enabled: true,
                 route_id: Some(route.model_id.clone().into()),
             },
+            speech: Default::default(),
         })
         .await
         .unwrap();
@@ -736,13 +740,16 @@ async fn allow_slow_generation(fixture: &GenerationApp) {
             &fixture.route_id,
             crate::db::models::UpdateRoute {
                 targets: Some(vec![CreateTarget {
-                    provider_id: route.targets[0].provider_id().as_str().into(),
+                    provider_id: route.targets[0].provider_id().unwrap().as_str().into(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "gpt-5.4".into(),
                     enabled: true,
                     priority: Some(0),
                     first_token_timeout_ms: Some(120_000),
                     target_retry_budget: Some(0),
                     target_cooldown_ms: None,
+                    max_queue_wait_ms: None,
                     config_mode: None,
                     thinking_level_map: Vec::new(),
                 }]),
@@ -836,7 +843,7 @@ async fn registered_image_output_changes_gate_real_requests_and_recover_the_same
     let fixture = generation_app().await;
     let admin = fixture.app.gateway.admin();
     let route = admin.get_model(&fixture.route_id).await.unwrap();
-    let provider_id = route.targets[0].provider_id().as_str();
+    let provider_id = route.targets[0].provider_id().unwrap().as_str();
     let original_model = admin
         .get_provider_model(provider_id, "gpt-5.4")
         .await
@@ -856,12 +863,15 @@ async fn registered_image_output_changes_gate_real_requests_and_recover_the_same
         .unwrap();
     let make_target = |model: &str, priority| CreateTarget {
         provider_id: provider_id.into(),
+        worker_id: None,
+        worker_engine_id: None,
         model: model.into(),
         enabled: true,
         priority: Some(priority),
         first_token_timeout_ms: None,
         target_retry_budget: Some(0),
         target_cooldown_ms: None,
+        max_queue_wait_ms: None,
         config_mode: None,
         thinking_level_map: Vec::new(),
     };
@@ -882,7 +892,7 @@ async fn registered_image_output_changes_gate_real_requests_and_recover_the_same
     let original_target_id = bound
         .targets
         .iter()
-        .find(|target| target.model().as_str() == "gpt-5.4")
+        .find(|target| target.model().is_some_and(|m| m.as_str() == "gpt-5.4"))
         .unwrap()
         .id
         .clone();
@@ -1217,7 +1227,7 @@ async fn route_failover_handles_typed_status_and_transport_failures() {
             .get_model(&fixture.route_id)
             .await
             .unwrap();
-        let provider = route.targets[0].provider_id().as_str();
+        let provider = route.targets[0].provider_id().unwrap().as_str();
         fixture
             .app
             .gateway
@@ -1234,8 +1244,8 @@ async fn route_failover_handles_typed_status_and_transport_failures() {
             .unwrap();
         fixture.app.gateway.admin().update_model(&fixture.route_id, serde_json::from_value(json!({
             "targets":[
-                {"provider_id":provider,"model":"gpt-5.4","enabled":true,"priority":100,"target_retry_budget":0},
-                {"provider_id":provider,"model":"gpt-5.2","enabled":true,"priority":0,"target_retry_budget":0}
+                {"backend_kind":"provider","provider_id":provider,"model":"gpt-5.4","enabled":true,"priority":100,"target_retry_budget":0},
+                {"backend_kind":"provider","provider_id":provider,"model":"gpt-5.2","enabled":true,"priority":0,"target_retry_budget":0}
             ]
         })).unwrap()).await.unwrap();
         fixture.replies.lock().push_back(failure);

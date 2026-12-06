@@ -354,17 +354,25 @@ struct RecordingPublicFetcher {
 
 #[async_trait]
 impl PublicReadFetcher for RecordingPublicFetcher {
-    async fn fetch(
+    async fn fetch_stage1(
         &self,
         url: &str,
         _cancellation: &CancellationToken,
-        stop_at_html: bool,
-    ) -> Result<crate::media::ingest::PublicReadResource, stravia_media::ingest::MediaBridgeError>
-    {
-        self.probed.lock().push((url.to_owned(), stop_at_html));
-        Ok(crate::media::ingest::PublicReadResource::Html {
+        stage1_mode: bool,
+        _proxy: &dyn stravia_web_access::fetch::resource::FetchProxyResolver,
+    ) -> Result<
+        stravia_web_access::fetch::resource::Stage1HttpResponse,
+        stravia_web_access::fetch::FetchError,
+    > {
+        self.probed.lock().push((url.to_owned(), stage1_mode));
+        Ok(stravia_web_access::fetch::resource::Stage1HttpResponse {
+            status: 403,
             content_type: "text/html; charset=utf-8".into(),
             final_url: self.final_url.clone(),
+            headers_waf_challenge: false,
+            body: Vec::new(),
+            attempts: 1,
+            transferred_bytes: 0,
         })
     }
 }
@@ -542,6 +550,7 @@ async fn search_source_path_resolves_turn_url_follows_final_url_and_applies_sele
         .save_settings(&crate::db::models::WebAccessSettings {
             search_provider_ids: Vec::new(),
             fetch_provider_ids: vec![provider.id],
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -750,5 +759,745 @@ async fn search_source_path_never_routes_non_http_url_to_artifact_store() {
     assert!(
         error.to_string().contains("public HTTP(S)"),
         "non-HTTP source URL must fail public URL validation, never read Artifact Store: {error}"
+    );
+}
+
+struct StubStage1Fetcher {
+    responses: parking_lot::Mutex<
+        std::collections::VecDeque<(
+            String,
+            Result<
+                stravia_web_access::fetch::resource::Stage1HttpResponse,
+                stravia_web_access::fetch::FetchError,
+            >,
+        )>,
+    >,
+}
+
+impl StubStage1Fetcher {
+    fn from_items(
+        items: impl IntoIterator<
+            Item = (
+                &'static str,
+                Result<
+                    stravia_web_access::fetch::resource::Stage1HttpResponse,
+                    stravia_web_access::fetch::FetchError,
+                >,
+            ),
+        >,
+    ) -> Self {
+        Self {
+            responses: parking_lot::Mutex::new(
+                items
+                    .into_iter()
+                    .map(|(url, res)| (url.to_owned(), res))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+#[async_trait]
+impl PublicReadFetcher for StubStage1Fetcher {
+    async fn fetch_stage1(
+        &self,
+        url: &str,
+        _cancellation: &CancellationToken,
+        _stage1_mode: bool,
+        _proxy: &dyn stravia_web_access::fetch::resource::FetchProxyResolver,
+    ) -> Result<
+        stravia_web_access::fetch::resource::Stage1HttpResponse,
+        stravia_web_access::fetch::FetchError,
+    > {
+        let (expected_url, outcome) = self
+            .responses
+            .lock()
+            .pop_front()
+            .expect("queued StubStage1Fetcher response");
+        assert_eq!(url, expected_url);
+        outcome
+    }
+}
+
+struct WorkerFetchAdapter {
+    id: String,
+    worker_id: Option<String>,
+    fetched: Arc<parking_lot::Mutex<Vec<String>>>,
+    markdown: String,
+}
+
+#[async_trait]
+impl stravia_web_access::WebProviderAdapter for WorkerFetchAdapter {
+    fn provider_id(&self) -> &str {
+        &self.id
+    }
+
+    fn supports_search(&self) -> bool {
+        false
+    }
+
+    fn supports_fetch(&self) -> bool {
+        true
+    }
+
+    async fn search(
+        &self,
+        _request: &stravia_web_access::SearchRequest,
+    ) -> Result<
+        stravia_web_access::AdapterSuccess<stravia_web_access::SearchResponse>,
+        stravia_web_access::ProviderFailure,
+    > {
+        Err(stravia_web_access::ProviderFailure::new(
+            stravia_web_access::WebAccessErrorCode::Unsupported,
+            "search unsupported",
+        ))
+    }
+
+    async fn fetch(
+        &self,
+        request: &stravia_web_access::FetchRequest,
+    ) -> Result<
+        stravia_web_access::AdapterSuccess<Vec<stravia_web_access::FetchResult>>,
+        stravia_web_access::ProviderFailure,
+    > {
+        self.fetched.lock().extend(request.urls.iter().cloned());
+        let mut success = stravia_web_access::AdapterSuccess::new(
+            request
+                .urls
+                .iter()
+                .map(|url| stravia_web_access::FetchResult {
+                    url: url.clone(),
+                    status: stravia_web_access::FetchStatus::Success,
+                    title: Some("Stage2 Page".into()),
+                    content: Some(self.markdown.clone()),
+                    format: Some("markdown".into()),
+                    truncated: false,
+                    limitations: Vec::new(),
+                    error: None,
+                })
+                .collect(),
+            None,
+        );
+        if let Some(worker_id) = &self.worker_id {
+            success = success.with_worker_id(worker_id.clone());
+        }
+        Ok(success)
+    }
+}
+
+async fn web_read_context(gateway: &crate::Gateway) -> ToolExecutionContext {
+    enable_web_search_gate(gateway, true).await;
+    let key = gateway
+        .admin()
+        .create_api_key(crate::db::models::CreateApiKey {
+            key: None,
+            name: "web read key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            mcp_access_enabled: false,
+            transparent_injection_enabled: true,
+            transparent_injections: crate::db::models::TransparentInjectionSet::from_items([
+                crate::db::models::TransparentInjection::WebSearch,
+            ]),
+            allow_all_models: None,
+            model_ids: vec![],
+            spend_limit: None,
+        })
+        .await
+        .unwrap();
+    ToolExecutionContext {
+        request_id: "web-read-req".into(),
+        run_id: "web-read-run".into(),
+        interaction_id: None,
+        principal: Principal::new(key.id),
+        read_scope: ReadExposureScope::new(true, false),
+        cancellation: CancellationToken::new(),
+        progress: None,
+    }
+}
+
+#[tokio::test]
+async fn stage1_builtin_http_fetches_html_without_web_providers_and_records_diagnostics_without_leakage()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let gateway = crate::Gateway::new(crate::config::GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(
+        gateway
+            .admin()
+            .list_web_providers()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let html = format!(
+        "<!doctype html><html><head><title>Builtin Fetch Title</title></head><body><article><h1>Builtin Fetch Title</h1><p>{}</p></article></body></html>",
+        "Substantial Stage 1 builtin HTML article content without any external web provider. "
+            .repeat(6)
+    );
+    let body_bytes = html.into_bytes();
+    let expected_len = body_bytes.len() as u64;
+    let reader = ReadTool::with_public_fetcher(
+        &gateway,
+        Arc::new(StubStage1Fetcher::from_items([(
+            "https://8.8.8.8/post",
+            Ok(stravia_web_access::fetch::resource::Stage1HttpResponse {
+                status: 200,
+                content_type: "text/html; charset=utf-8".into(),
+                final_url: "https://8.8.8.8/post".into(),
+                headers_waf_challenge: false,
+                body: body_bytes,
+                attempts: 1,
+                transferred_bytes: expected_len,
+            }),
+        )])),
+    );
+    let context = web_read_context(&gateway).await;
+    let (result, diagnostics) = crate::tool_execution::capture_platform_tool_diagnostics(
+        reader.read(json!({"path": "https://8.8.8.8/post"}), context),
+    )
+    .await;
+    let output = result.unwrap();
+    assert!(!output.is_error);
+    assert!(output.metadata.is_empty());
+    let (value, _) = crate::hook::tool::blocks_to_value(output.content).unwrap();
+    assert_eq!(value["representation"], "markdown");
+    assert!(
+        value["content"]
+            .as_str()
+            .unwrap()
+            .contains("Substantial Stage 1")
+    );
+    let serialized = value.to_string();
+    for secret_key in [
+        "execution_location",
+        "worker_id",
+        "web_provider_id",
+        "fetch_stage",
+        "fallback_reason",
+        "stage1_builtin_http",
+        "transferred_bytes",
+    ] {
+        assert!(
+            !serialized.contains(secret_key),
+            "leaked {secret_key}: {serialized}"
+        );
+    }
+    assert_eq!(
+        diagnostics,
+        Some(crate::interaction_observation::PlatformToolDiagnostics {
+            execution_location: Some("platform_local".into()),
+            worker_id: None,
+            web_provider_id: None,
+            fetch_stage: Some("stage1_builtin_http".into()),
+            fallback_reason: None,
+            attempts: Some(1),
+            transferred_bytes: Some(expected_len),
+            extension_metadata: None,
+        })
+    );
+}
+
+#[tokio::test]
+async fn stage1_raw_download_404_410_and_proxy_errors_never_escalate_to_stage2() {
+    let directory = tempfile::tempdir().unwrap();
+    let factory = Arc::new(
+        crate::test_support::StubWebProviderFactory::new("stub-fetch", false, true)
+            .with_requires_api_key(false),
+    );
+    let gateway = crate::GatewayBuilder::new(crate::config::GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .web_provider_factory(factory.clone())
+    .build()
+    .await
+    .unwrap();
+    let provider = gateway
+        .admin()
+        .create_web_provider(crate::db::models::CreateWebProvider {
+            name: "Stub Fetch".into(),
+            kind: "stub-fetch".into(),
+            api_key: None,
+            proxy_mode: "none".into(),
+            config: None,
+        })
+        .await
+        .unwrap();
+    let fetched_urls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    factory.set_adapter(
+        provider.id.clone(),
+        Arc::new(WorkerFetchAdapter {
+            id: provider.id.clone(),
+            worker_id: Some("worker-1".into()),
+            fetched: fetched_urls.clone(),
+            markdown: "should never run".into(),
+        }),
+    );
+    gateway
+        .storage
+        .web_providers()
+        .unwrap()
+        .save_settings(&crate::db::models::WebAccessSettings {
+            search_provider_ids: vec![],
+            fetch_provider_ids: vec![provider.id],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let reader = ReadTool::with_public_fetcher(
+        &gateway,
+        Arc::new(StubStage1Fetcher::from_items([
+            (
+                "https://8.8.8.8/blocked-raw",
+                Ok(stravia_web_access::fetch::resource::Stage1HttpResponse {
+                    status: 403,
+                    content_type: "text/html".into(),
+                    final_url: "https://8.8.8.8/blocked-raw".into(),
+                    headers_waf_challenge: true,
+                    body: b"Attention Required! | Cloudflare".to_vec(),
+                    attempts: 1,
+                    transferred_bytes: 32,
+                }),
+            ),
+            (
+                "https://8.8.8.8/blocked-dl",
+                Ok(stravia_web_access::fetch::resource::Stage1HttpResponse {
+                    status: 503,
+                    content_type: "text/html".into(),
+                    final_url: "https://8.8.8.8/blocked-dl".into(),
+                    headers_waf_challenge: false,
+                    body: b"Just a moment...".to_vec(),
+                    attempts: 1,
+                    transferred_bytes: 16,
+                }),
+            ),
+            (
+                "https://8.8.8.8/missing",
+                Ok(stravia_web_access::fetch::resource::Stage1HttpResponse {
+                    status: 404,
+                    content_type: "text/html".into(),
+                    final_url: "https://8.8.8.8/missing".into(),
+                    headers_waf_challenge: false,
+                    body: b"Not Found".to_vec(),
+                    attempts: 1,
+                    transferred_bytes: 9,
+                }),
+            ),
+            (
+                "https://8.8.8.8/gone",
+                Ok(stravia_web_access::fetch::resource::Stage1HttpResponse {
+                    status: 410,
+                    content_type: "text/html".into(),
+                    final_url: "https://8.8.8.8/gone".into(),
+                    headers_waf_challenge: true,
+                    body: b"Gone".to_vec(),
+                    attempts: 1,
+                    transferred_bytes: 4,
+                }),
+            ),
+            (
+                "https://8.8.8.8/proxy-err",
+                Err(stravia_web_access::fetch::FetchError::proxy_unavailable(
+                    "proxy failed",
+                )),
+            ),
+        ])),
+    );
+    let context = web_read_context(&gateway).await;
+
+    for (path, expected_substr) in [
+        ("https://8.8.8.8/blocked-raw:raw", "status 403"),
+        ("https://8.8.8.8/blocked-dl:download", "status 503"),
+        ("https://8.8.8.8/missing", "status 404"),
+        ("https://8.8.8.8/gone", "status 410"),
+        ("https://8.8.8.8/proxy-err", "proxy failed"),
+    ] {
+        let (res, diag) = crate::tool_execution::capture_platform_tool_diagnostics(
+            reader.read(json!({"path": path}), context.clone()),
+        )
+        .await;
+        let err = res.unwrap_err();
+        assert!(err.to_string().contains(expected_substr), "{path}: {err}");
+        let diag = diag.expect("stage1 diagnostics");
+        assert_eq!(diag.fetch_stage.as_deref(), Some("stage1_builtin_http"));
+        assert_eq!(diag.fallback_reason, None);
+    }
+    assert!(fetched_urls.lock().is_empty(), "Stage-2 must never run");
+}
+
+#[tokio::test]
+async fn stage1_escalates_on_t1_triggers_records_worker_diagnostics_and_never_leaks() {
+    let directory = tempfile::tempdir().unwrap();
+    let factory = Arc::new(
+        crate::test_support::StubWebProviderFactory::new("worker-fetch", false, true)
+            .with_requires_api_key(false),
+    );
+    let gateway = crate::GatewayBuilder::new(crate::config::GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .web_provider_factory(factory.clone())
+    .build()
+    .await
+    .unwrap();
+    let provider = gateway
+        .admin()
+        .create_web_provider(crate::db::models::CreateWebProvider {
+            name: "Worker Fetch".into(),
+            kind: "worker-fetch".into(),
+            api_key: None,
+            proxy_mode: "none".into(),
+            config: None,
+        })
+        .await
+        .unwrap();
+    let fetched_urls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    factory.set_adapter(
+        provider.id.clone(),
+        Arc::new(WorkerFetchAdapter {
+            id: provider.id.clone(),
+            worker_id: Some("worker-eu-1".into()),
+            fetched: fetched_urls.clone(),
+            markdown: "Rendered SPA Stage 2 Content".into(),
+        }),
+    );
+    gateway
+        .storage
+        .web_providers()
+        .unwrap()
+        .save_settings(&crate::db::models::WebAccessSettings {
+            search_provider_ids: vec![],
+            fetch_provider_ids: vec![provider.id.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let spa_html =
+        b"<html><body><div id=\"root\"></div><script src=\"/app.js\"></script></body></html>"
+            .to_vec();
+    let spa_bytes = spa_html.len() as u64;
+    let reader = ReadTool::with_public_fetcher(
+        &gateway,
+        Arc::new(StubStage1Fetcher::from_items([
+            (
+                "https://8.8.8.8/spa",
+                Ok(stravia_web_access::fetch::resource::Stage1HttpResponse {
+                    status: 200,
+                    content_type: "text/html".into(),
+                    final_url: "https://8.8.8.8/spa".into(),
+                    headers_waf_challenge: false,
+                    body: spa_html,
+                    attempts: 1,
+                    transferred_bytes: spa_bytes,
+                }),
+            ),
+            (
+                "https://8.8.8.8/timeout",
+                Err(stravia_web_access::fetch::FetchError::with_transport(
+                    stravia_web_access::fetch::FetchErrorCode::Unavailable,
+                    stravia_web_access::fetch::FetchTransportFailure::Timeout,
+                    "timed out",
+                )),
+            ),
+        ])),
+    );
+    let context = web_read_context(&gateway).await;
+
+    let (res_spa, diag_spa) = crate::tool_execution::capture_platform_tool_diagnostics(
+        reader.read(json!({"path": "https://8.8.8.8/spa"}), context.clone()),
+    )
+    .await;
+    let out_spa = res_spa.unwrap();
+    let (val_spa, _) = crate::hook::tool::blocks_to_value(out_spa.content).unwrap();
+    assert_eq!(val_spa["content"], "Rendered SPA Stage 2 Content");
+    let dumped = val_spa.to_string();
+    for internal in [
+        "worker-eu-1",
+        &provider.id,
+        "stage2_web_provider",
+        "spa_empty_upgraded",
+        "worker_offloaded",
+    ] {
+        assert!(!dumped.contains(internal), "leaked {internal}: {dumped}");
+    }
+    let diag_spa = diag_spa.expect("stage2 diagnostics");
+    assert_eq!(
+        diag_spa.execution_location.as_deref(),
+        Some("worker_offloaded")
+    );
+    assert_eq!(diag_spa.worker_id.as_deref(), Some("worker-eu-1"));
+    assert_eq!(
+        diag_spa.web_provider_id.as_deref(),
+        Some(provider.id.as_str())
+    );
+    assert_eq!(diag_spa.fetch_stage.as_deref(), Some("stage2_web_provider"));
+    assert_eq!(
+        diag_spa.fallback_reason.as_deref(),
+        Some("spa_empty_upgraded")
+    );
+    assert_eq!(diag_spa.attempts, Some(2));
+    assert!(diag_spa.transferred_bytes.unwrap() >= spa_bytes);
+
+    let (res_timeout, diag_timeout) = crate::tool_execution::capture_platform_tool_diagnostics(
+        reader.read(json!({"path": "https://8.8.8.8/timeout"}), context),
+    )
+    .await;
+    assert!(res_timeout.is_ok());
+    let diag_timeout = diag_timeout.expect("timeout escalation diagnostics");
+    assert_eq!(
+        diag_timeout.fallback_reason.as_deref(),
+        Some("http_timeout_upgraded")
+    );
+    assert_eq!(
+        *fetched_urls.lock(),
+        vec![
+            "https://8.8.8.8/spa".to_owned(),
+            "https://8.8.8.8/timeout".to_owned()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn read_public_url_enforces_explicit_fetch_proxy_without_direct_fallback_or_stage2() {
+    let directory = tempfile::tempdir().unwrap();
+    let factory = Arc::new(
+        crate::test_support::StubWebProviderFactory::new("worker-fetch", false, true)
+            .with_requires_api_key(false),
+    );
+    let gateway = crate::GatewayBuilder::new(crate::config::GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .web_provider_factory(factory.clone())
+    .build()
+    .await
+    .unwrap();
+    let provider = gateway
+        .admin()
+        .create_web_provider(crate::db::models::CreateWebProvider {
+            name: "Worker Fetch".into(),
+            kind: "worker-fetch".into(),
+            api_key: None,
+            proxy_mode: "none".into(),
+            config: None,
+        })
+        .await
+        .unwrap();
+    let fetched_urls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    factory.set_adapter(
+        provider.id.clone(),
+        Arc::new(WorkerFetchAdapter {
+            id: provider.id.clone(),
+            worker_id: None,
+            fetched: fetched_urls.clone(),
+            markdown: "should not escalate".into(),
+        }),
+    );
+
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    gateway
+        .admin()
+        .set_setting(
+            crate::outbound_proxy::SETTINGS_KEY,
+            &serde_json::to_string(&crate::outbound_proxy::OutboundProxySettings {
+                proxies: vec![crate::outbound_proxy::OutboundProxyEntry {
+                    id: "dead-proxy".into(),
+                    name: "Dead Proxy".into(),
+                    url: format!("http://{dead_addr}"),
+                }],
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    gateway
+        .admin()
+        .update_web_access_settings(crate::db::models::WebAccessSettings {
+            search_provider_ids: vec![],
+            fetch_provider_ids: vec![provider.id],
+            fetch_proxy_mode: "dead-proxy".into(),
+        })
+        .await
+        .unwrap();
+
+    let reader = ReadTool::new(&gateway);
+    let context = web_read_context(&gateway).await;
+    let err = reader
+        .read(
+            json!({"path": "https://8.8.8.8/blocked-by-dead-proxy"}),
+            context,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("proxy"),
+        "expected explicit proxy failure without direct fallback: {err}"
+    );
+    assert!(
+        fetched_urls.lock().is_empty(),
+        "explicit proxy error must NOT escalate to Stage-2"
+    );
+}
+
+#[tokio::test]
+async fn standalone_read_tool_execute_persists_diagnostics_in_observation_and_isolates_run_snapshot()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let gateway = crate::Gateway::new(crate::config::GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    gateway
+        .admin()
+        .set_setting(
+            crate::outbound_proxy::SETTINGS_KEY,
+            &serde_json::to_string(&crate::outbound_proxy::OutboundProxySettings {
+                proxies: vec![crate::outbound_proxy::OutboundProxyEntry {
+                    id: "snap-proxy".into(),
+                    name: "Snap Proxy".into(),
+                    url: format!("http://{dead_addr}"),
+                }],
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let context = web_read_context(&gateway).await;
+    // Set fetch_proxy_mode to "none" and capture a run snapshot before mutating to "snap-proxy".
+    gateway
+        .admin()
+        .update_web_access_settings(crate::db::models::WebAccessSettings {
+            fetch_proxy_mode: "none".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    gateway
+        .web_access()
+        .capture_run_snapshot("snap-run", context.principal.api_key_id())
+        .await
+        .unwrap();
+    // Mutate fetch_proxy_mode after snapshot capture; the active run must keep its captured "none".
+    gateway
+        .admin()
+        .update_web_access_settings(crate::db::models::WebAccessSettings {
+            fetch_proxy_mode: "snap-proxy".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let in_run_target = gateway
+        .web_access()
+        .fetch_proxy_resolver_in_run(Some("snap-run"), context.principal.api_key_id())
+        .await
+        .unwrap()
+        .resolve(&url::Url::parse("https://8.8.8.8/snap").unwrap())
+        .unwrap();
+    assert_eq!(
+        in_run_target,
+        stravia_web_access::fetch::resource::FetchProxyTarget::Direct
+    );
+    gateway.web_access().release_run_snapshot("snap-run");
+
+    // Reset back to "none" and execute ReadTool::execute (standalone MCP observation path).
+    gateway
+        .admin()
+        .update_web_access_settings(crate::db::models::WebAccessSettings {
+            fetch_proxy_mode: "none".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let html = format!(
+        "<!doctype html><html><body><p>{}</p></body></html>",
+        "Persisted standalone diagnostics body. ".repeat(8)
+    );
+    let body_bytes = html.into_bytes();
+    let body_len = body_bytes.len() as u64;
+    let reader = ReadTool::with_public_fetcher(
+        &gateway,
+        Arc::new(StubStage1Fetcher::from_items([(
+            "https://8.8.8.8/obs",
+            Ok(stravia_web_access::fetch::resource::Stage1HttpResponse {
+                status: 200,
+                content_type: "text/html".into(),
+                final_url: "https://8.8.8.8/obs".into(),
+                headers_waf_challenge: false,
+                body: body_bytes,
+                attempts: 1,
+                transferred_bytes: body_len,
+            }),
+        )])),
+    );
+    let standalone_ctx = ToolExecutionContext {
+        run_id: "standalone-diag-run".into(),
+        ..context
+    };
+    let out = PlatformTool::execute(
+        &reader,
+        json!({"path": "https://8.8.8.8/obs"}),
+        standalone_ctx,
+    )
+    .await
+    .unwrap();
+    assert!(!out.is_error);
+    gateway.observation.flush().await.unwrap();
+    let crate::interaction_observation::SearchPool::Sqlite(obs_pool) =
+        gateway.observation.search_pool()
+    else {
+        panic!("expected sqlite observation pool");
+    };
+    let interaction_id: String = sqlx::query_scalar(
+        "SELECT interaction_id FROM inference_run_observations WHERE id='standalone-diag-run'",
+    )
+    .fetch_one(obs_pool)
+    .await
+    .unwrap();
+    let detail = gateway
+        .observation
+        .get_interaction_events(
+            &interaction_id,
+            crate::interaction_observation::InteractionEventsQuery {
+                after_sequence: Some(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .expect("standalone detail");
+    let finished = detail
+        .runs
+        .iter()
+        .flat_map(|run| &run.events)
+        .find(|event| event.kind == "platform_tool_finished")
+        .expect("persisted platform_tool_finished");
+    assert_eq!(
+        finished.payload["diagnostics"]["fetch_stage"],
+        "stage1_builtin_http"
+    );
+    assert_eq!(
+        finished.payload["diagnostics"]["execution_location"],
+        "platform_local"
+    );
+    assert_eq!(
+        finished.payload["diagnostics"]["transferred_bytes"],
+        body_len
     );
 }

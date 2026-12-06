@@ -238,6 +238,7 @@ async fn seed(fixture: &Fixture) -> anyhow::Result<()> {
         status: "completed".into(),
         duration_ms: 5,
         content: Some(json!(output)),
+        diagnostics: None,
     });
     a.record(visible("draft", "interrupted draft", false));
     a.record(visible("answer", &answer(), true));
@@ -1316,6 +1317,7 @@ async fn history_transcript_prefix_and_line_numbers_survive_appended_events() ->
         status: "completed".into(),
         duration_ms: 1,
         content: Some(json!("tool output")),
+        diagnostics: None,
     });
     run.record(visible("second", "second answer", true));
     fixture.observation.flush().await?;

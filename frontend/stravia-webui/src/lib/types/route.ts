@@ -1,13 +1,18 @@
 import type { CurrencyKind } from './money'
-import type { ProviderModelCost } from './provider'
+import type { PeakPricing, ProviderModelCost } from './provider'
 
 export type RouteBilling =
-  { mode: 'per_call'; amount: string; currency: CurrencyKind } | { mode: 'per_token'; price: ProviderModelCost }
+  | { mode: 'per_call'; amount: string; currency: CurrencyKind }
+  | { mode: 'per_image'; amount: string; currency: CurrencyKind; peak?: PeakPricing | null }
+  | { mode: 'per_million_characters'; amount: string; currency: CurrencyKind; peak?: PeakPricing | null }
+  | { mode: 'per_audio_minute'; amount: string; currency: CurrencyKind; peak?: PeakPricing | null }
+  | { mode: 'per_token'; price: ProviderModelCost }
 
 export interface Route {
   id: string
   purpose: RoutePurpose | null
   image_generation_bound: boolean
+  speech_generation_bound?: boolean
   model_id: string
   web_search_bound: boolean
   display_name?: string | null
@@ -26,20 +31,27 @@ export interface Route {
 }
 
 export type RouteSelectionStrategy = 'traffic_equalization' | 'latency_preference'
-export const routePurposes = ['inference', 'image_generation', 'web_search'] as const
+export const routePurposes = [
+  'inference',
+  'image_generation',
+  'web_search',
+  'audio_speech',
+  'audio_transcription',
+] as const
 export type RoutePurpose = (typeof routePurposes)[number]
 
 export type TargetConfigMode = 'shared' | 'custom'
 
-export interface Target {
+export type TargetBackendKind = 'provider' | 'worker'
+
+interface TargetBase {
   id: string
   purpose_mismatch: boolean
   /** Purposes resolved by Core for this saved destination, regardless of availability. */
   route_purposes: RoutePurpose[]
   model_id: string
-  provider_id: string
   model: string
-  /** Provider Model 快照中的展示名；未登记时为 null，展示时回退到 `model`。 */
+  /** Provider Model / Worker Model 快照中的展示名；未登记时为 null，展示时回退到 `model`。 */
   model_name?: string | null
   enabled: boolean
   priority: number
@@ -50,6 +62,20 @@ export interface Target {
   created_at: string
   thinking_level_map: ThinkingLevelMapping[]
 }
+
+export interface ProviderTarget extends TargetBase {
+  backend_kind: 'provider'
+  provider_id: string
+}
+
+export interface WorkerTarget extends TargetBase {
+  backend_kind: 'worker'
+  worker_id: string
+  engine_id: string
+  max_queue_wait_ms?: number | null
+}
+
+export type Target = ProviderTarget | WorkerTarget
 
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
@@ -71,21 +97,33 @@ export interface CreateRoute {
   billing?: RouteBilling | null
 }
 
-export interface BindRouteInput {
-  route_id?: string
-  provider_id: string
-  provider_model_id: string
-  priority?: number
-  first_token_timeout_ms?: number
-  target_retry_budget?: number
-  target_cooldown_ms?: number
-}
+export type BindRouteInput =
+  | {
+      backend_kind: 'provider'
+      route_id?: string
+      provider_id: string
+      model: string
+      priority?: number
+      first_token_timeout_ms?: number
+      target_retry_budget?: number
+      target_cooldown_ms?: number
+    }
+  | {
+      backend_kind: 'worker'
+      route_id?: string
+      worker_id: string
+      engine_id: string
+      model: string
+      priority?: number
+      first_token_timeout_ms?: number
+      target_retry_budget?: number
+      target_cooldown_ms?: number
+      max_queue_wait_ms?: number | null
+    }
 
-export interface UnbindRouteInput {
-  route_id: string
-  provider_id: string
-  provider_model_id: string
-}
+export type UnbindRouteInput =
+  | { backend_kind: 'provider'; route_id: string; provider_id: string; model: string }
+  | { backend_kind: 'worker'; route_id: string; worker_id: string; engine_id: string; model: string }
 
 export interface UpdateRoute {
   model_id?: string
@@ -98,8 +136,7 @@ export interface UpdateRoute {
   billing?: RouteBilling | null
 }
 
-export interface CreateTarget {
-  provider_id: string
+interface CreateTargetCommon {
   model: string
   enabled?: boolean
   priority?: number
@@ -109,6 +146,20 @@ export interface CreateTarget {
   config_mode?: TargetConfigMode
   thinking_level_map?: ThinkingLevelMapping[]
 }
+
+export interface CreateProviderTarget extends CreateTargetCommon {
+  backend_kind: 'provider'
+  provider_id: string
+}
+
+export interface CreateWorkerTarget extends CreateTargetCommon {
+  backend_kind: 'worker'
+  worker_id: string
+  engine_id: string
+  max_queue_wait_ms?: number | null
+}
+
+export type CreateTarget = CreateProviderTarget | CreateWorkerTarget
 
 export interface TargetGroupThinkingResetInput {
   enabled: boolean
@@ -129,8 +180,9 @@ export interface TargetGroupThinkingRegenerateInput {
 
 export type TargetRuntimeState = 'available' | 'cooling_down' | 'half_open' | 'probing'
 
-export interface TargetRuntimeStatus {
+export interface ProviderTargetRuntimeStatus {
   target_id: string
+  backend_kind: 'provider'
   provider_id: string
   model: string
   state: TargetRuntimeState
@@ -139,3 +191,18 @@ export interface TargetRuntimeStatus {
   allowance_suspended?: boolean
   cooldown_remaining_ms: number | null
 }
+
+export interface WorkerTargetRuntimeStatus {
+  target_id: string
+  backend_kind: 'worker'
+  worker_id: string
+  engine_id: string
+  model: string
+  state: TargetRuntimeState
+  worker_online: boolean
+  model_ready: boolean
+  active_queue_depth: number
+  cooldown_remaining_ms: number | null
+}
+
+export type TargetRuntimeStatus = ProviderTargetRuntimeStatus | WorkerTargetRuntimeStatus

@@ -371,6 +371,22 @@ fn failure_bytes(value: &FailureDiagnostic) -> usize {
         + optional_len(&value.upstream_code)
 }
 
+fn diagnostics_bytes(value: &super::PlatformToolDiagnostics) -> usize {
+    let ext_bytes: usize = value
+        .extension_metadata
+        .as_ref()
+        .map(|map| map.iter().map(|(k, v)| k.len() + v.len()).sum())
+        .unwrap_or(0);
+    optional_len(&value.execution_location)
+        + optional_len(&value.worker_id)
+        + optional_len(&value.web_provider_id)
+        + optional_len(&value.fetch_stage)
+        + optional_len(&value.fallback_reason)
+        + std::mem::size_of_val(&value.attempts)
+        + std::mem::size_of_val(&value.transferred_bytes)
+        + ext_bytes
+}
+
 fn event_bytes(event: &RunEvent) -> usize {
     use RunEvent::*;
     let payload = match event {
@@ -437,23 +453,31 @@ fn event_bytes(event: &RunEvent) -> usize {
             target_id,
             provider_id,
             provider_name,
+            worker_id,
+            worker_name,
+            engine_id,
             upstream_model,
             protocol,
             upstream_url,
             ..
-        } => [
-            model_turn_id,
-            attempt_id,
-            target_id,
-            provider_id,
-            provider_name,
-            upstream_model,
-            protocol,
-            upstream_url,
-        ]
-        .into_iter()
-        .map(String::len)
-        .sum(),
+        } => {
+            [
+                model_turn_id,
+                attempt_id,
+                target_id,
+                upstream_model,
+                protocol,
+                upstream_url,
+            ]
+            .into_iter()
+            .map(String::len)
+            .sum::<usize>()
+                + optional_len(provider_id)
+                + optional_len(provider_name)
+                + optional_len(worker_id)
+                + optional_len(worker_name)
+                + optional_len(engine_id)
+        }
         TargetAttemptFinished {
             model_turn_id,
             attempt_id,
@@ -490,12 +514,14 @@ fn event_bytes(event: &RunEvent) -> usize {
             tool_id,
             status,
             content,
+            diagnostics,
             ..
         } => {
             model_turn_id.len()
                 + tool_id.len()
                 + status.len()
                 + content.as_ref().map_or(0, json_bytes)
+                + diagnostics.as_ref().map_or(0, diagnostics_bytes)
         }
         ClientToolHandoff {
             tool_id,

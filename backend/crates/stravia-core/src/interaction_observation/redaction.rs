@@ -326,12 +326,24 @@ pub(crate) fn redact_url(value: &str) -> (String, RedactionReport) {
         Err(_) => return (value.to_owned(), report),
     };
 
-    if let Some(start) = url.path().find("/v1/artifacts/downloads/") {
-        let prefix_end = start + "/v1/artifacts/downloads/".len();
-        if url.path().len() > prefix_end {
-            let path = format!("{}{}", &url.path()[..prefix_end], REDACTED);
-            url.set_path(&path);
-            report.record(RedactionKind::CredentialText);
+    for prefix in [
+        "/v1/artifacts/downloads/",
+        "/worker/v1/streams/",
+        "/worker/v1/transfers/",
+    ] {
+        if let Some(start) = url.path().find(prefix) {
+            let prefix_end = start + prefix.len();
+            if url.path().len() > prefix_end {
+                let tail = &url.path()[prefix_end..];
+                let path = match tail.find('/') {
+                    Some(slash) => {
+                        format!("{}{REDACTED}{}", &url.path()[..prefix_end], &tail[slash..])
+                    }
+                    None => format!("{}{REDACTED}", &url.path()[..prefix_end]),
+                };
+                url.set_path(&path);
+                report.record(RedactionKind::CredentialText);
+            }
         }
     }
     let scrubbed = crate::agent::upload_grant::scrub_upload_grants(url.as_str());
@@ -1056,6 +1068,20 @@ fn redact_text_token_without_markers<'a>(
             report.merge(url_report);
             return Cow::Owned(output);
         }
+    } else if let Some(path_start) = trimmed
+        .find("/worker/v1/streams/")
+        .or_else(|| trimmed.find("/worker/v1/transfers/"))
+    {
+        let candidate = &trimmed[path_start..];
+        let (redacted, url_report) = redact_url(candidate);
+        if !url_report.kinds.is_empty() {
+            let mut output = String::with_capacity(token.len());
+            output.push_str(&token[..leading + path_start]);
+            output.push_str(&redacted);
+            output.push_str(&token[leading + trimmed.len()..]);
+            report.merge(url_report);
+            return Cow::Owned(output);
+        }
     }
 
     let mut output = String::new();
@@ -1645,6 +1671,41 @@ mod tests {
         assert_eq!(
             report.kinds.into_iter().collect::<Vec<_>>(),
             vec![RedactionKind::CredentialField]
+        );
+    }
+
+    #[test]
+    fn redact_url_redacts_worker_stream_and_transfer_tokens() {
+        let (stream_abs, report1) =
+            redact_url("https://platform.example/worker/v1/streams/sws_secret_token?token=abc");
+        assert_eq!(
+            stream_abs,
+            "https://platform.example/worker/v1/streams/***?token=***"
+        );
+        assert!(report1.kinds.contains(&RedactionKind::CredentialText));
+        assert!(report1.kinds.contains(&RedactionKind::CredentialQuery));
+
+        let (stream_rel, _) = redact_url("/worker/v1/streams/sws_rel_secret");
+        assert_eq!(stream_rel, "/worker/v1/streams/***");
+
+        let (transfer_abs, report2) =
+            redact_url("https://platform.example/worker/v1/transfers/swt_secret_token");
+        assert_eq!(
+            transfer_abs,
+            "https://platform.example/worker/v1/transfers/***"
+        );
+        assert!(report2.kinds.contains(&RedactionKind::CredentialText));
+
+        let (transfer_rel, _) = redact_url("/worker/v1/transfers/swt_rel_secret");
+        assert_eq!(transfer_rel, "/worker/v1/transfers/***");
+
+        let text_stream = redact_text("GET /worker/v1/streams/sws_text_secret HTTP/1.1");
+        assert_eq!(text_stream, "GET /worker/v1/streams/*** HTTP/1.1");
+
+        let text_transfer = redact_text("uploading to /worker/v1/transfers/swt_text_secret failed");
+        assert_eq!(
+            text_transfer,
+            "uploading to /worker/v1/transfers/*** failed"
         );
     }
 }

@@ -23,6 +23,7 @@ stravia-web-search = { workspace = true }
 stravia-credential-protection = { workspace = true }
 stravia-web-access = { workspace = true }
 stravia-web-access-contract = { workspace = true }
+stravia-worker-contract = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
 axum = { workspace = true, features = ["json", "query"] }
 rmcp = { workspace = true, features = ["client", "server", "transport-streamable-http-client-reqwest", "transport-streamable-http-server"] }

@@ -1,8 +1,12 @@
+use std::collections::BTreeMap;
+
 use super::policy::{apply_domain_filters, validate_fetch_request, validate_search_request};
 use super::*;
 #[cfg(test)]
 pub(super) use stravia_web_access_contract::ProviderUsage;
-pub(super) use stravia_web_access_contract::{AdapterSuccess, ProviderFailure, WebProviderAdapter};
+pub(super) use stravia_web_access_contract::{
+    AdapterSuccess, FetchExecutionContext, ProviderFailure, WebProviderAdapter,
+};
 
 fn search_failure_message(code: WebAccessErrorCode) -> &'static str {
     match code {
@@ -13,6 +17,20 @@ fn search_failure_message(code: WebAccessErrorCode) -> &'static str {
         WebAccessErrorCode::RateLimited => "Web Search is rate limited",
         WebAccessErrorCode::Unavailable => "Web Search is unavailable",
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FetchProviderExecutionDiagnostics {
+    pub web_provider_id: Option<String>,
+    pub worker_id: Option<String>,
+    pub extension_metadata: Option<BTreeMap<String, String>>,
+    pub attempts: u32,
+    pub transferred_bytes: u64,
+}
+
+pub(crate) struct FetchExecutionReport {
+    pub response: FetchResponse,
+    pub diagnostics: FetchProviderExecutionDiagnostics,
 }
 
 #[derive(Clone)]
@@ -59,6 +77,7 @@ impl WebAccessEngine {
                 Ok(Ok(AdapterSuccess {
                     result: mut response,
                     native_usage,
+                    ..
                 })) => {
                     apply_domain_filters(&request, &mut response);
                     tracing::info!(
@@ -112,10 +131,20 @@ impl WebAccessEngine {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn fetch(
         &self,
         request: FetchRequest,
-    ) -> Result<FetchResponse, WebAccessError> {
+    ) -> Result<FetchExecutionReport, WebAccessError> {
+        self.fetch_with_context(request, &FetchExecutionContext::default())
+            .await
+    }
+
+    pub(super) async fn fetch_with_context(
+        &self,
+        request: FetchRequest,
+        context: &FetchExecutionContext,
+    ) -> Result<FetchExecutionReport, WebAccessError> {
         let deadline = tokio::time::Instant::now() + self.deadline;
         let request = tokio::time::timeout_at(deadline, validate_fetch_request(request))
             .await
@@ -131,20 +160,40 @@ impl WebAccessEngine {
                 "Web Fetch is unavailable",
             ));
         }
+        let selected_providers: Vec<&Arc<dyn WebProviderAdapter>> =
+            if let Some(target) = context.preferred_provider_kind.as_deref() {
+                self.fetch_providers
+                    .iter()
+                    .filter(|provider| {
+                        provider.provider_kind() == Some(target) || provider.provider_id() == target
+                    })
+                    .collect()
+            } else {
+                self.fetch_providers.iter().collect()
+            };
+        if selected_providers.is_empty() {
+            return Err(WebAccessError::from_code(
+                WebAccessErrorCode::Unavailable,
+                "Web Fetch is unavailable",
+            ));
+        }
 
         let effective_limit = request
             .max_characters
             .min(MAX_FETCH_TOTAL_CHARACTERS.max(request.max_characters) / request.urls.len());
         let mut pending: Vec<usize> = (0..request.urls.len()).collect();
         let mut completed: Vec<Option<FetchResult>> = vec![None; request.urls.len()];
+        let mut diagnostics = FetchProviderExecutionDiagnostics::default();
 
-        for (attempt_index, provider) in self.fetch_providers.iter().enumerate() {
+        for (attempt_index, provider) in selected_providers.into_iter().enumerate() {
             if pending.is_empty() {
                 break;
             }
             if !provider.supports_fetch() {
                 continue;
             }
+            diagnostics.attempts = diagnostics.attempts.saturating_add(1);
+            diagnostics.web_provider_id = Some(provider.provider_id().to_owned());
             let attempt_request = FetchRequest {
                 urls: pending
                     .iter()
@@ -153,22 +202,44 @@ impl WebAccessEngine {
                 max_characters: effective_limit,
             };
             let started = std::time::Instant::now();
-            let attempt = tokio::time::timeout_at(deadline, provider.fetch(&attempt_request)).await;
+            let attempt = tokio::time::timeout_at(
+                deadline,
+                provider.fetch_with_context(&attempt_request, context),
+            )
+            .await;
             match attempt {
                 Ok(Ok(AdapterSuccess {
                     result: results,
                     native_usage,
+                    worker_id,
+                    extension_metadata,
                 })) if results.len() == pending.len() => {
                     let mut failed = Vec::new();
+                    let mut any_succeeded = false;
                     for (index, mut result) in pending.into_iter().zip(results) {
                         result.url = request.urls[index].clone();
                         if result.status == FetchStatus::Success {
                             enforce_content_limit(&mut result, effective_limit);
+                            if let Some(content) = &result.content {
+                                diagnostics.transferred_bytes = diagnostics
+                                    .transferred_bytes
+                                    .saturating_add(content.len() as u64);
+                            }
+                            any_succeeded = true;
                             completed[index] = Some(result);
                         } else {
                             completed[index] = Some(result);
                             failed.push(index);
                         }
+                    }
+                    if any_succeeded || diagnostics.worker_id.is_none() {
+                        diagnostics.worker_id = worker_id.or(diagnostics.worker_id);
+                    }
+                    if let Some(meta) = extension_metadata {
+                        let target = diagnostics
+                            .extension_metadata
+                            .get_or_insert_with(BTreeMap::new);
+                        target.extend(meta);
                     }
                     pending = failed;
                     tracing::info!(
@@ -237,20 +308,23 @@ impl WebAccessEngine {
                 ));
             }
         }
-        Ok(FetchResponse {
-            results: completed
-                .into_iter()
-                .enumerate()
-                .map(|(index, result)| {
-                    result.unwrap_or_else(|| {
-                        failed_fetch_result(
-                            request.urls[index].clone(),
-                            WebAccessErrorCode::Unavailable,
-                            None,
-                        )
+        Ok(FetchExecutionReport {
+            response: FetchResponse {
+                results: completed
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, result)| {
+                        result.unwrap_or_else(|| {
+                            failed_fetch_result(
+                                request.urls[index].clone(),
+                                WebAccessErrorCode::Unavailable,
+                                None,
+                            )
+                        })
                     })
-                })
-                .collect(),
+                    .collect(),
+            },
+            diagnostics,
         })
     }
 }

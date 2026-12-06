@@ -7,17 +7,25 @@ export interface StatsWindow {
 }
 
 /**
- * 总览与时间序列的维度筛选；二者互斥，因为长期汇总桶只按单一维度累计。
- * 筛选后请求级分类（终结、失败、自动恢复）与模型占比不可得，页面据此显示不可用状态。
+ * 总览、时间序列与模型分布的维度筛选；三者互斥，因为长期汇总桶只按单一维度累计。
+ * `api_key_ids` 具备完整请求级与上游尝试级指标；`provider_ids` / `worker_ids` 仅提供上游尝试级指标。
  */
-export type StatsFilter = { provider_ids: readonly string[] } | { api_key_ids: readonly string[] }
+export type StatsFilter =
+  { provider_ids: readonly string[] } | { api_key_ids: readonly string[] } | { worker_ids: readonly string[] }
+
+export interface PhysicalMetricsTotals {
+  image_count?: number
+  input_characters?: number
+  audio_duration_ms?: number
+  audio_duration_known_count?: number
+}
 
 export interface GatewayStatus {
   status: string
   version: string
 }
 
-export interface StatsOverview {
+export interface StatsOverview extends PhysicalMetricsTotals {
   total_requests: number
   /** 已完成或最终失败、非取消、且不是错误的请求。 */
   terminal_request_count: number
@@ -46,7 +54,7 @@ export interface StatsOverview {
   subscription: SubscriptionValue | null
 }
 
-export interface StatsSeries {
+export interface StatsSeries extends PhysicalMetricsTotals {
   /** Effective presentation grain after whole-range coarsening, in milliseconds. */
   bucket_ms: number
   /** Absolute presentation bucket start (epoch ms), anchored to the selected start. */
@@ -83,7 +91,7 @@ export interface ModelStatsVariant {
   request_count: number
 }
 
-export interface ModelStats {
+export interface ModelStats extends PhysicalMetricsTotals {
   model_id: string | null
   deleted: boolean
   model: string
@@ -129,6 +137,30 @@ export interface SubscriptionValue {
   usage_equivalent_cost: MoneyAmount
   /** usage_equivalent_cost ÷ cost 的十进制字符串（最多 4 位小数）；订阅费用为 0 或不可表示时为 null。 */
   multiple: string | null
+}
+
+export interface WorkerStats {
+  worker_id: string | null
+  deleted: boolean
+  worker_name: string
+  /** 该 Worker 的上游请求数：已完成尝试 + 上游错误；重试会重复计入。 */
+  upstream_request_count: number
+  /** 该 Worker 的上游错误数：失败且来源为上游的尝试。 */
+  upstream_error_count: number
+  avg_duration_ms: number | null
+  /** 已完成 inference attempt 的输出 Token 总速（tok/s）；非推理尝试不污染分母。 */
+  avg_output_tps: number | null
+  image_count: number
+  input_characters: number
+  audio_duration_ms: number
+  audio_duration_known_count: number
+  currency: DisplayCurrency
+  /** 窗口内该 Worker 全部受追踪尝试的成本；未追踪成本时为 null。 */
+  cost: MoneyAmount | null
+  /** 该 Worker 的订阅价值对比；无订阅时为 null。 */
+  subscription: SubscriptionValue | null
+  /** 窗口内分摊到该 Worker 的成本；未追踪成本时为 null。 */
+  allocated_cost: MoneyAmount | null
 }
 
 export interface ApiKeyStats {

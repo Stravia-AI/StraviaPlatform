@@ -538,6 +538,15 @@ async function saveKey(): Promise<void> {
       transparentInjectionEnabled: form.transparentInjectionEnabled,
       capabilities,
     }} />
+  <ExtensionSlot
+    slot="api-key:tool-policies"
+    {capabilities}
+    props={{
+      apiKeyId: apiKey?.id ?? null,
+      mcpAccessEnabled: form.mcpAccessEnabled,
+      transparentInjectionEnabled: form.transparentInjectionEnabled,
+      capabilities,
+    }} />
 {/snippet}
 
 {#snippet editorForm(pageMode: boolean)}

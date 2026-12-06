@@ -10,8 +10,10 @@ import PlusIcon from '@lucide/svelte/icons/plus'
 import SearchIcon from '@lucide/svelte/icons/search'
 import { toast } from 'svelte-sonner'
 import { admin, invalidateRouteCatalogs } from '#lib/admin-client.js'
+import { isResourceConflictError } from '#lib/auth.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
+import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { effectiveModelDisplayName, routePurposeLabels, sortLogicalModels } from '#lib/logical-model.js'
 import { formatSpecificationTokens } from '#lib/model-specification.js'
 import { openExternalUrl } from '#lib/open-external.js'
@@ -23,9 +25,10 @@ import {
   type RouteDestinationSummary,
 } from '#lib/route-destinations.js'
 import { cn } from '#lib/utils.js'
-import type { Route } from '#lib/types.js'
+import type { ResourceBlocker, Route } from '#lib/types.js'
 import PageHeader from '#lib/components/page-header.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
+import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
@@ -44,8 +47,14 @@ import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
 const modelPickerUrl = 'https://model-picker.stravia.cn/'
 const queryClient = useQueryClient()
+const workersEnabled = $derived(experimentalFeatures.isEnabled('workers'))
 const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
 const providersQuery = createQuery(() => ({ queryKey: ['providers'], queryFn: admin.providers.list }))
+const workersQuery = createQuery(() => ({
+  queryKey: ['workers'],
+  queryFn: admin.workers.list,
+  enabled: workersEnabled,
+}))
 const apiKeysQuery = createQuery(() => ({ queryKey: ['api-keys'], queryFn: admin.apiKeys.list }))
 
 const mediaUnderstandingQuery = createQuery(() => ({
@@ -57,9 +66,17 @@ let query = $state('')
 let deleteTarget = $state<Route>()
 let deleteOpen = $state(false)
 let actingModelId = $state<string>()
+let conflictOpen = $state(false)
+let conflictRoute = $state<Route>()
+let conflictBlockers = $state<ResourceBlocker[]>([])
+let conflictRetrying = $state(false)
+
 const models = $derived(sortLogicalModels(modelsQuery.data ?? []))
 const providers = $derived(providersQuery.data ?? [])
+const workers = $derived(workersEnabled ? (workersQuery.data ?? []) : [])
+const hasBackends = $derived(providers.length > 0 || workers.length > 0)
 const providerNames = $derived(new Map(providers.map((provider) => [provider.id, provider.name])))
+const workerNames = $derived(new Map(workers.map((worker) => [worker.id, worker.name])))
 const normalizedQuery = $derived(query.trim().toLocaleLowerCase())
 const visibleModels = $derived(
   normalizedQuery ? models.filter((model) => modelSearchText(model).includes(normalizedQuery)) : models,
@@ -165,7 +182,22 @@ function modelSearchText(model: Route): string {
     purposeLabel(model),
   ]
   for (const target of model.targets) {
-    fields.push(target.model, target.model_name ?? '', target.provider_id, providerNames.get(target.provider_id) ?? '')
+    if (target.backend_kind === 'worker') {
+      fields.push(
+        target.model,
+        target.model_name ?? '',
+        target.worker_id,
+        target.engine_id,
+        workerNames.get(target.worker_id) ?? '',
+      )
+    } else {
+      fields.push(
+        target.model,
+        target.model_name ?? '',
+        target.provider_id,
+        providerNames.get(target.provider_id) ?? '',
+      )
+    }
   }
   return fields.join(' ').toLocaleLowerCase()
 }
@@ -194,7 +226,7 @@ const deletesAudioUnderstandingRoute = $derived(
 )
 
 function destinationSummary(model: Route): RouteDestinationSummary {
-  return summarizeRouteDestinations(model, providers)
+  return summarizeRouteDestinations(model, providers, workers)
 }
 
 function openModel(model: Route, event: MouseEvent): void {
@@ -223,24 +255,51 @@ async function toggleModel(model: Route): Promise<void> {
   }
 }
 
-async function deleteModel(): Promise<void> {
-  if (!deleteTarget) return
-  actingModelId = deleteTarget.id
+async function performDelete(target: Route): Promise<boolean> {
+  actingModelId = target.id
   try {
-    await admin.models.delete(deleteTarget.model_id)
+    await admin.models.delete(target.model_id)
     await Promise.all([
       invalidateRouteCatalogs(queryClient),
       queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
       queryClient.invalidateQueries({ queryKey: ['web-search-config'] }),
       queryClient.invalidateQueries({ queryKey: ['media-understanding-config'] }),
+      queryClient.invalidateQueries({ queryKey: ['media-generation-config'] }),
     ])
     deleteOpen = false
     deleteTarget = undefined
+    conflictOpen = false
+    conflictRoute = undefined
+    conflictBlockers = []
     toast.success(m.models_model_deleted())
+    return true
   } catch (error) {
+    if (isResourceConflictError(error)) {
+      deleteOpen = false
+      conflictRoute = target
+      conflictBlockers = error.blockers
+      conflictOpen = true
+      return false
+    }
     toast.error(localizeBackendErrorMessage(error))
+    return false
   } finally {
     actingModelId = undefined
+  }
+}
+
+async function deleteModel(): Promise<void> {
+  if (!deleteTarget) return
+  await performDelete(deleteTarget)
+}
+
+async function retryConflictDelete(): Promise<void> {
+  if (!conflictRoute) return
+  conflictRetrying = true
+  try {
+    await performDelete(conflictRoute)
+  } finally {
+    conflictRetrying = false
   }
 }
 </script>
@@ -252,7 +311,9 @@ async function deleteModel(): Promise<void> {
     <ExternalLinkIcon data-icon="inline-start" />{m.models_model_picker()}
   </Button>
   {#if models.length > 0}
-    <Button href="/models/new" disabled={providers.length === 0 || providersQuery.isPending}>
+    <Button
+      href="/models/new"
+      disabled={!hasBackends || (providersQuery.isPending && (!workersEnabled || workersQuery.isPending))}>
       <PlusIcon data-icon="inline-start" />{m.common_add_model()}
     </Button>
   {/if}
@@ -373,18 +434,34 @@ async function deleteModel(): Promise<void> {
       <Empty.Root class="mx-auto my-auto w-full max-w-xl py-10">
         <Empty.Header>
           <Empty.Title>
-            {providers.length === 0 ? m.models_connect_model_service_first() : m.models_no_models_configured()}
+            {!hasBackends
+              ? workersEnabled
+                ? m.models_empty_no_backends()
+                : m.models_connect_model_service_first()
+              : m.models_no_models_configured()}
           </Empty.Title>
           <Empty.Description>
-            {providers.length === 0 ? m.models_connect_ai_service_adding_model() : m.models_empty_description()}
+            {!hasBackends
+              ? workersEnabled
+                ? m.models_empty_no_backends_description()
+                : m.models_connect_ai_service_adding_model()
+              : m.models_empty_description()}
           </Empty.Description>
         </Empty.Header>
         <Empty.Content>
-          {#if providers.length === 0}
+          {#if !hasBackends}
             <Button href="/providers">{m.models_go_model_services()}</Button>
-          {:else}
+            {#if workersEnabled}
+              <Button href="/workers" variant="outline">{m.model_editor_manage_workers()}</Button>
+            {/if}
+          {:else if providers.length > 0}
             <Button href={providerModelsHref}>{m.models_browse_provider_models()}</Button>
             <Button href="/models/new" variant="outline">{m.models_add_manually()}</Button>
+          {:else}
+            <Button href="/models/new">{m.common_add_model()}</Button>
+            {#if workersEnabled}
+              <Button href="/workers" variant="outline">{m.model_editor_manage_workers()}</Button>
+            {/if}
           {/if}
         </Empty.Content>
       </Empty.Root>
@@ -509,6 +586,15 @@ async function deleteModel(): Promise<void> {
     </AlertDialog.Footer>
   </AlertDialog.Content>
 </AlertDialog.Root>
+
+<ResourceConflictDialog
+  bind:open={conflictOpen}
+  title={conflictRoute
+    ? m.resource_conflict_delete_route_title({ name: effectiveModelDisplayName(conflictRoute) })
+    : undefined}
+  blockers={conflictBlockers}
+  retrying={conflictRetrying}
+  onRetry={retryConflictDelete} />
 
 <style>
 .models-page {

@@ -61,7 +61,29 @@ pub(super) fn catalog_error_response(error: &CatalogError) -> axum::response::Re
         .into_response()
 }
 
+pub(super) fn resource_in_use_response(
+    error: &stravia_core::ResourceInUseError,
+) -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "code": stravia_core::ResourceInUseError::CODE,
+            "error": error.to_string(),
+            "params": {
+                "blockers": error.blockers,
+            },
+        })),
+    )
+        .into_response()
+}
+
 pub(super) fn provider_model_err(error: anyhow::Error) -> axum::response::Response {
+    if let Some(in_use) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<stravia_core::ResourceInUseError>())
+    {
+        return resource_in_use_response(in_use);
+    }
     if let Some(catalog_error) = error.downcast_ref::<CatalogError>() {
         return catalog_error_response(catalog_error);
     }
@@ -117,6 +139,12 @@ pub(super) fn provider_model_err(error: anyhow::Error) -> axum::response::Respon
 }
 
 pub(super) fn err(e: anyhow::Error) -> axum::response::Response {
+    if let Some(in_use) = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<stravia_core::ResourceInUseError>())
+    {
+        return resource_in_use_response(in_use);
+    }
     if let Some(catalog_error) = e.downcast_ref::<CatalogError>() {
         return catalog_error_response(catalog_error);
     }
@@ -165,4 +193,47 @@ pub(super) fn err(e: anyhow::Error) -> axum::response::Response {
 
 pub(super) fn oauth_err(e: anyhow::Error) -> axum::response::Response {
     err(e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn resource_in_use_error_maps_to_409_structured_json() -> anyhow::Result<()> {
+        let blocker = stravia_core::ResourceBlocker {
+            kind: "route".to_owned(),
+            id: "route-1".to_owned(),
+            label: "gpt-local".to_owned(),
+            detail: Some("worker_engine=llama.cpp".to_owned()),
+        };
+        let in_use = stravia_core::ResourceInUseError::new(
+            "worker is still referenced",
+            vec![blocker.clone()],
+        );
+        let wrapped = anyhow::Error::new(in_use).context("failed to delete worker");
+
+        for response in [
+            err(wrapped),
+            provider_model_err(anyhow::Error::new(stravia_core::ResourceInUseError::new(
+                "worker is still referenced",
+                vec![blocker],
+            ))),
+        ] {
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+            let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(json["code"], "resource_in_use");
+            assert_eq!(json["error"], "worker is still referenced");
+            assert_eq!(json["params"]["blockers"][0]["kind"], "route");
+            assert_eq!(json["params"]["blockers"][0]["id"], "route-1");
+            assert_eq!(json["params"]["blockers"][0]["label"], "gpt-local");
+            assert_eq!(
+                json["params"]["blockers"][0]["detail"],
+                "worker_engine=llama.cpp"
+            );
+        }
+        Ok(())
+    }
 }

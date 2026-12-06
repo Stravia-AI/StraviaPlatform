@@ -22,10 +22,11 @@ import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 import * as m from '#lib/paraglide/messages.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import { createQuery } from '@tanstack/svelte-query'
-import type { RowSelectionState, SortingState } from '@tanstack/svelte-table'
+import { renderSnippet, type RowSelectionState, type SortingState } from '@tanstack/svelte-table'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
+import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import {
   formatCompactCount,
   formatDuration,
@@ -35,6 +36,13 @@ import {
   formatTime,
   formatTps,
 } from '#lib/format.js'
+import {
+  detectPhysicalMetricsVisibility,
+  formatAudioDuration,
+  formatCharCount,
+  formatImageCount,
+  formatPhysicalMetricsSummary,
+} from '#lib/physical-metrics.js'
 import {
   buildActivityGrid,
   buildAvailabilityChart,
@@ -50,6 +58,13 @@ import {
 } from '#lib/stats-chart.js'
 import { formatMoney, hasMoneyRecords } from '#lib/money.js'
 import { STATS_TOP_N, sortStatsRows, visibleStatsRows } from '#lib/stats-table.js'
+import {
+  clearStatsSelection,
+  deriveStatsFilter,
+  shouldShowWorkersStatsSection,
+  toggleStatsSelection,
+  workerStatsSubtext,
+} from '#lib/stats-workers.js'
 import type {
   ApiKeyStats,
   ModelStats,
@@ -57,7 +72,9 @@ import type {
   StatsModelGroupBy,
   StatsOverview,
   StatsSeries,
+  WorkerStats,
 } from '#lib/types.js'
+import type { WorkerSummaryView } from '#lib/types/worker.js'
 import MetricStrip from '#lib/components/metric-strip.svelte'
 import AvailabilityChart from '#lib/components/availability-chart.svelte'
 import AvailabilitySummary from '#lib/components/availability-summary.svelte'
@@ -97,6 +114,16 @@ const API_KEY_SORT_IDS = [
   'cache_write_tokens',
   'last_used_at',
 ] as const
+const WORKER_SORT_IDS = [
+  'worker',
+  'upstream_request_count',
+  'upstream_error_count',
+  'avg_duration_ms',
+  'image_count',
+  'input_characters',
+  'audio_duration_ms',
+  'allocated_cost',
+] as const
 
 interface StatsPersistedViewState {
   hours: StatsHours
@@ -106,8 +133,10 @@ interface StatsPersistedViewState {
   modelGroupBy: StatsModelGroupBy
   providerSorting: SortingState
   apiKeySorting: SortingState
+  workerSorting: SortingState
   showAllProviders: boolean
   showAllApiKeys: boolean
+  showAllWorkers: boolean
 }
 
 interface StatsRestoredViewState {
@@ -118,8 +147,10 @@ interface StatsRestoredViewState {
   modelGroupBy?: StatsModelGroupBy
   providerSorting?: SortingState
   apiKeySorting?: SortingState
+  workerSorting?: SortingState
   showAllProviders?: boolean
   showAllApiKeys?: boolean
+  showAllWorkers?: boolean
 }
 
 function parseStatsViewState(value: unknown): StatsRestoredViewState | undefined {
@@ -177,8 +208,10 @@ function parseStatsViewState(value: unknown): StatsRestoredViewState | undefined
     modelGroupBy: parseEnum(value.modelGroupBy, STATS_MODEL_GROUP_BYS),
     providerSorting: parseSortingState(value.providerSorting, PROVIDER_SORT_IDS),
     apiKeySorting: parseSortingState(value.apiKeySorting, API_KEY_SORT_IDS),
+    workerSorting: parseSortingState(value.workerSorting, WORKER_SORT_IDS),
     showAllProviders: parseBoolean(value.showAllProviders),
     showAllApiKeys: parseBoolean(value.showAllApiKeys),
+    showAllWorkers: parseBoolean(value.showAllWorkers),
   }
 }
 
@@ -219,12 +252,13 @@ const activityPlan = $derived(
   }),
 )
 
-// 供应商与 API 密钥互斥：长期汇总桶只按单一维度累计，二者无法组合筛选。
-// 选择以行 id 记录；供应商只有 provider_id 非空的行可选。
+// 供应商、执行节点与 API 密钥三者互斥：长期汇总桶只按单一维度累计，无法组合筛选。
+// 选择以行 id 记录；供应商与执行节点只有 id 非空的行可选。
 let providerSelection = $state.raw<RowSelectionState>({})
 let apiKeySelection = $state.raw<RowSelectionState>({})
+let workerSelection = $state.raw<RowSelectionState>({})
 
-// 两张明细表是选择来源，永远显示全部对象，不随筛选缩小。
+// 明细表是选择来源，永远显示全部对象，不随筛选缩小。
 const providersQuery = createQuery(() => ({
   queryKey: ['stats-providers', window.start_at, window.end_at],
   queryFn: ({ queryKey }) => admin.stats.providers({ start_at: Number(queryKey[1]), end_at: Number(queryKey[2]) }),
@@ -235,29 +269,44 @@ const apiKeysQuery = createQuery(() => ({
   queryFn: ({ queryKey }) => admin.stats.apiKeys({ start_at: Number(queryKey[1]), end_at: Number(queryKey[2]) }),
   refetchInterval: 30_000,
 }))
+const workersEnabled = $derived(experimentalFeatures.isEnabled('workers'))
+const workersListQuery = createQuery(() => ({
+  queryKey: ['workers'],
+  queryFn: admin.workers.list,
+  enabled: workersEnabled,
+  refetchInterval: 30_000,
+}))
+const workersStatsQuery = createQuery(() => ({
+  queryKey: ['stats-workers', window.start_at, window.end_at],
+  queryFn: ({ queryKey }) => admin.stats.workers({ start_at: Number(queryKey[1]), end_at: Number(queryKey[2]) }),
+  enabled: workersEnabled,
+  refetchInterval: 30_000,
+}))
 const providerStats = $derived(providersQuery.data ?? [])
 const apiKeyStats = $derived(apiKeysQuery.data ?? [])
+const registeredWorkers = $derived(workersEnabled ? (workersListQuery.data ?? []) : [])
+const registeredWorkersById = $derived(
+  new Map<string, WorkerSummaryView>(registeredWorkers.map((worker) => [worker.id, worker])),
+)
+const workerStats = $derived(workersEnabled ? (workersStatsQuery.data ?? []) : [])
+const showWorkersSection = $derived(
+  workersEnabled && shouldShowWorkersStatsSection(registeredWorkers.length, workerStats.length),
+)
 
-// 已选 id 与当前窗口内的行取交集；行尚未加载时先按已选 id 请求，避免窗口切换时闪现未筛选的数据。
-function selectedIds(selection: RowSelectionState, rowIds: readonly string[] | undefined): string[] {
-  const rows = rowIds && new Set(rowIds)
-  return Object.keys(selection)
-    .filter((id) => selection[id] && (rows == null || rows.has(id)))
-    .sort()
-}
-const statsFilter = $derived.by((): StatsFilter | undefined => {
-  const providerIds = selectedIds(
-    providerSelection,
-    providersQuery.data?.flatMap((provider) => (provider.provider_id ? [provider.provider_id] : [])),
-  )
-  if (providerIds.length > 0) return { provider_ids: providerIds }
-  const apiKeyIds = selectedIds(
-    apiKeySelection,
-    apiKeysQuery.data?.flatMap((apiKey) => (apiKey.api_key_id ? [apiKey.api_key_id] : [])),
-  )
-  return apiKeyIds.length > 0 ? { api_key_ids: apiKeyIds } : undefined
-})
+const statsFilter = $derived(
+  deriveStatsFilter(
+    { providers: providerSelection, apiKeys: apiKeySelection, workers: workersEnabled ? workerSelection : {} },
+    {
+      providerIds: providersQuery.data?.flatMap((provider) => (provider.provider_id ? [provider.provider_id] : [])),
+      apiKeyIds: apiKeysQuery.data?.flatMap((apiKey) => (apiKey.api_key_id ? [apiKey.api_key_id] : [])),
+      workerIds: workersEnabled
+        ? workersStatsQuery.data?.flatMap((worker) => (worker.worker_id ? [worker.worker_id] : []))
+        : [],
+    },
+  ),
+)
 const filteredByProviders = $derived(statsFilter != null && 'provider_ids' in statsFilter)
+const filteredByWorkers = $derived(statsFilter != null && 'worker_ids' in statsFilter)
 const filtered = $derived(statsFilter != null)
 // 占位数据正在被新结果替换时淡化面板；延迟 150ms 再淡化，本地快速返回的查询不会闪烁。
 const BUSY = 'transition-opacity duration-[140ms] data-[busy=true]:opacity-60 data-[busy=true]:delay-150'
@@ -266,7 +315,9 @@ const selectedCount = $derived(
     ? 0
     : 'provider_ids' in statsFilter
       ? statsFilter.provider_ids.length
-      : statsFilter.api_key_ids.length,
+      : 'worker_ids' in statsFilter
+        ? statsFilter.worker_ids.length
+        : statsFilter.api_key_ids.length,
 )
 
 // 查询键末尾固定附带所选窗口：筛选变化时，同一所选窗口内的旧数据可作占位继续显示并淡化；
@@ -375,28 +426,28 @@ const modelStats = $derived(modelsQuery.data ?? [])
 const tableLabels = $derived(getDataTableLabels())
 
 function clearSelection(): void {
-  providerSelection = {}
-  apiKeySelection = {}
+  const empty = clearStatsSelection()
+  providerSelection = empty.providers
+  apiKeySelection = empty.apiKeys
+  workerSelection = empty.workers
 }
 // 手机列表没有 DataTable，选择动作在此复用；互斥规则与表格的 onSelectionChange 一致。
-function setProviderSelected(id: string, selected: boolean): void {
-  const next = { ...providerSelection }
-  if (selected) next[id] = true
-  else delete next[id]
-  providerSelection = next
-  if (selected) apiKeySelection = {}
-}
-function setApiKeySelected(id: string, selected: boolean): void {
-  const next = { ...apiKeySelection }
-  if (selected) next[id] = true
-  else delete next[id]
-  apiKeySelection = next
-  if (selected) providerSelection = {}
+function applySelectionToggle(dimension: 'providers' | 'apiKeys' | 'workers', id: string, selected: boolean): void {
+  const next = toggleStatsSelection(
+    { providers: providerSelection, apiKeys: apiKeySelection, workers: workerSelection },
+    dimension,
+    id,
+    selected,
+  )
+  providerSelection = next.providers
+  apiKeySelection = next.apiKeys
+  workerSelection = next.workers
 }
 const providerSelectable = (provider: ProviderStats): boolean =>
   provider.provider_id != null && provider.provider_id !== ''
 // 空 id 表示未知或已删除的对象，后端无法按它筛选。
 const apiKeySelectable = (apiKey: ApiKeyStats): boolean => apiKey.api_key_id !== ''
+const workerSelectable = (worker: WorkerStats): boolean => worker.worker_id != null && worker.worker_id !== ''
 
 // 表格不渲染复选框列，选中态由行底色（加 aria-selected / aria-pressed）表达；
 // `data-[state=selected]` 变体只命中被选中的行，所以对所有行返回同一个类即可。
@@ -415,12 +466,22 @@ function providerLabel(provider: ProviderStats): string {
 function apiKeyLabel(apiKey: ApiKeyStats): string {
   return `${apiKey.api_key_name || apiKey.api_key_id}${apiKey.deleted ? ` · ${m.stats_deleted_resource()}` : ''}`
 }
+function workerLabel(worker: WorkerStats): string {
+  return `${worker.worker_name || worker.worker_id || '—'}${worker.deleted ? ` · ${m.stats_deleted_resource()}` : ''}`
+}
+function modelLabel(item: ModelStats): string {
+  return `${item.model || item.model_id || '—'}${item.deleted ? ` · ${m.stats_deleted_resource()}` : ''}`
+}
 
 // 排序作用于完整集合，再取前 N 项；表格只展示结果，不自行排序。
 let providerSorting = $state.raw<SortingState>(storedView?.providerSorting ?? [])
 let apiKeySorting = $state.raw<SortingState>(storedView?.apiKeySorting ?? [])
+let workerSorting = $state.raw<SortingState>(storedView?.workerSorting ?? [])
+let modelMediaSorting = $state.raw<SortingState>([])
 let showAllProviders = $state(storedView?.showAllProviders ?? false)
 let showAllApiKeys = $state(storedView?.showAllApiKeys ?? false)
+let showAllWorkers = $state(storedView?.showAllWorkers ?? false)
+let showAllPhysicalModels = $state(false)
 
 $effect(() => {
   const currentWindow = live ? undefined : { start_at: window.start_at, end_at: window.end_at }
@@ -432,8 +493,10 @@ $effect(() => {
     modelGroupBy,
     providerSorting,
     apiKeySorting,
+    workerSorting,
     showAllProviders,
     showAllApiKeys,
+    showAllWorkers,
   })
 })
 
@@ -445,6 +508,24 @@ function providerErrorRate(provider: ProviderStats): number | null {
 function formatProviderErrorRate(provider: ProviderStats): string {
   const rate = providerErrorRate(provider)
   return rate == null ? '—' : formatPercent(rate)
+}
+
+function workerErrorRate(worker: WorkerStats): number | null {
+  return worker.upstream_request_count > 0 ? worker.upstream_error_count / worker.upstream_request_count : null
+}
+
+function formatWorkerErrorRate(worker: WorkerStats): string {
+  const rate = workerErrorRate(worker)
+  return rate == null ? '—' : formatPercent(rate)
+}
+
+function workerCostAmount(worker: WorkerStats): WorkerStats['allocated_cost'] {
+  return worker.allocated_cost ?? worker.cost
+}
+
+function formatWorkerCost(worker: WorkerStats): string {
+  const amount = workerCostAmount(worker)
+  return hasMoneyRecords(amount) ? formatMoney(amount, worker.currency) : '—'
 }
 
 const providerRows = $derived(
@@ -468,13 +549,51 @@ const apiKeyRows = $derived(
     last_used_at: (apiKey) => apiKey.last_used_at,
   }),
 )
+const workerRows = $derived(
+  sortStatsRows(workerStats, workerSorting, {
+    worker: workerLabel,
+    upstream_request_count: (worker) => worker.upstream_request_count,
+    upstream_error_count: (worker) => worker.upstream_error_count,
+    avg_duration_ms: (worker) => worker.avg_duration_ms,
+    image_count: (worker) => worker.image_count,
+    input_characters: (worker) => worker.input_characters,
+    audio_duration_ms: (worker) => worker.audio_duration_ms,
+    allocated_cost: (worker) => {
+      const amount = workerCostAmount(worker)
+      return hasMoneyRecords(amount) ? Number(amount.amount) : null
+    },
+  }),
+)
+const workerPhysicalVisibility = $derived(detectPhysicalMetricsVisibility(workerStats))
+// 物理指标仅在未筛选的路由模型统计中返回；筛选或切换底层模型聚合时不展示该表，避免占位数据闪现。
+const physicalModelStats = $derived(
+  filtered || modelGroupBy !== 'route' ? [] : modelStats.filter((item) => detectPhysicalMetricsVisibility([item]).any),
+)
+const modelPhysicalVisibility = $derived(detectPhysicalMetricsVisibility(physicalModelStats))
+const physicalModelRows = $derived(
+  sortStatsRows(physicalModelStats, modelMediaSorting, {
+    model: modelLabel,
+    request_count: (item) => item.request_count,
+    image_count: (item) => item.image_count ?? 0,
+    input_characters: (item) => item.input_characters ?? 0,
+    audio_duration_ms: (item) => item.audio_duration_ms ?? 0,
+    avg_duration_ms: (item) => item.avg_duration_ms,
+    cost: (item) => (hasMoneyRecords(item.cost) ? Number(item.cost.amount) : null),
+  }),
+)
 const visibleProviders = $derived(visibleStatsRows(providerRows, showAllProviders))
 const visibleApiKeys = $derived(visibleStatsRows(apiKeyRows, showAllApiKeys))
+const visibleWorkers = $derived(visibleStatsRows(workerRows, showAllWorkers))
+const visiblePhysicalModels = $derived(visibleStatsRows(physicalModelRows, showAllPhysicalModels))
 
 // 零个上游错误保持中性色；只有真实错误才使用 destructive。
 function providerCellClass(cell: DataTableCell<ProviderStats>): string | undefined {
   const provider = cell.row.original
   if (cell.column.id === 'upstream_error_count' && provider.upstream_error_count > 0) return 'text-destructive'
+  return undefined
+}
+function workerCellClass(cell: DataTableCell<WorkerStats>): string | undefined {
+  if (cell.column.id === 'upstream_error_count' && cell.row.original.upstream_error_count > 0) return 'text-destructive'
   return undefined
 }
 const providerStatsColumnHelper = createDataTableColumnHelper<ProviderStats>()
@@ -549,11 +668,128 @@ const apiKeyStatsColumns = apiKeyStatsColumnHelper.columns([
     meta: { label: () => m.stats_last_used(), align: 'end', cellClass: 'font-technical text-xs text-muted-foreground' },
   }),
 ])
+const workerStatsColumnHelper = createDataTableColumnHelper<WorkerStats>()
+const workerStatsColumns = $derived(
+  workerStatsColumnHelper.columns([
+    workerStatsColumnHelper.accessor(workerLabel, {
+      id: 'worker',
+      header: () => m.stats_worker(),
+      cell: ({ row }) => renderSnippet(workerIdentityCell, row.original),
+      meta: { label: () => m.stats_worker(), headerClass: 'w-full', cellClass: 'font-medium' },
+    }),
+    workerStatsColumnHelper.accessor('upstream_request_count', {
+      header: () => m.common_request_count_label(),
+      cell: (context) => formatCompactCount(context.getValue()),
+      meta: { label: () => m.common_request_count_label(), align: 'end', cellClass: 'font-technical tabular-nums' },
+    }),
+    workerStatsColumnHelper.accessor('upstream_error_count', {
+      header: () => m.stats_error_count(),
+      meta: { label: () => m.stats_error_count(), align: 'end', cellClass: 'font-technical tabular-nums' },
+    }),
+    workerStatsColumnHelper.accessor('avg_duration_ms', {
+      header: () => m.common_avg_latency(),
+      cell: (context) => formatDuration(context.getValue()),
+      meta: { label: () => m.common_avg_latency(), align: 'end', cellClass: 'font-technical tabular-nums' },
+    }),
+    ...(workerPhysicalVisibility.images
+      ? [
+          workerStatsColumnHelper.accessor('image_count', {
+            header: () => m.stats_images(),
+            cell: (context) => formatImageCount(context.getValue()),
+            meta: { label: () => m.stats_images(), align: 'end', cellClass: 'font-technical tabular-nums' },
+          }),
+        ]
+      : []),
+    ...(workerPhysicalVisibility.inputCharacters
+      ? [
+          workerStatsColumnHelper.accessor('input_characters', {
+            header: () => m.stats_input_characters(),
+            cell: (context) => formatCharCount(context.getValue()),
+            meta: { label: () => m.stats_input_characters(), align: 'end', cellClass: 'font-technical tabular-nums' },
+          }),
+        ]
+      : []),
+    ...(workerPhysicalVisibility.audioDuration
+      ? [
+          workerStatsColumnHelper.accessor('audio_duration_ms', {
+            header: () => m.stats_audio_duration(),
+            cell: (context) => formatAudioDuration(context.getValue()),
+            meta: { label: () => m.stats_audio_duration(), align: 'end', cellClass: 'font-technical tabular-nums' },
+          }),
+        ]
+      : []),
+    workerStatsColumnHelper.accessor(formatWorkerCost, {
+      id: 'allocated_cost',
+      header: () => m.stats_worker_cost(),
+      cell: (context) => context.getValue(),
+      meta: { label: () => m.stats_worker_cost(), align: 'end', cellClass: 'font-technical tabular-nums' },
+    }),
+  ]),
+)
+const modelMediaColumnHelper = createDataTableColumnHelper<ModelStats>()
+const modelMediaColumns = $derived(
+  modelMediaColumnHelper.columns([
+    modelMediaColumnHelper.accessor(modelLabel, {
+      id: 'model',
+      header: () => m.common_model(),
+      meta: { label: () => m.common_model(), headerClass: 'w-full', cellClass: 'font-technical font-medium' },
+    }),
+    modelMediaColumnHelper.accessor('request_count', {
+      header: () => m.common_request_count_label(),
+      cell: (context) => formatCompactCount(context.getValue()),
+      meta: { label: () => m.common_request_count_label(), align: 'end', cellClass: 'font-technical tabular-nums' },
+    }),
+    ...(modelPhysicalVisibility.images
+      ? [
+          modelMediaColumnHelper.accessor((item) => item.image_count ?? 0, {
+            id: 'image_count',
+            header: () => m.stats_images(),
+            cell: (context) => formatImageCount(context.getValue()),
+            meta: { label: () => m.stats_images(), align: 'end', cellClass: 'font-technical tabular-nums' },
+          }),
+        ]
+      : []),
+    ...(modelPhysicalVisibility.inputCharacters
+      ? [
+          modelMediaColumnHelper.accessor((item) => item.input_characters ?? 0, {
+            id: 'input_characters',
+            header: () => m.stats_input_characters(),
+            cell: (context) => formatCharCount(context.getValue()),
+            meta: { label: () => m.stats_input_characters(), align: 'end', cellClass: 'font-technical tabular-nums' },
+          }),
+        ]
+      : []),
+    ...(modelPhysicalVisibility.audioDuration
+      ? [
+          modelMediaColumnHelper.accessor((item) => item.audio_duration_ms ?? 0, {
+            id: 'audio_duration_ms',
+            header: () => m.stats_audio_duration(),
+            cell: (context) => formatAudioDuration(context.getValue()),
+            meta: { label: () => m.stats_audio_duration(), align: 'end', cellClass: 'font-technical tabular-nums' },
+          }),
+        ]
+      : []),
+    modelMediaColumnHelper.accessor('avg_duration_ms', {
+      header: () => m.common_avg_latency(),
+      cell: (context) => formatDuration(context.getValue()),
+      meta: { label: () => m.common_avg_latency(), align: 'end', cellClass: 'font-technical tabular-nums' },
+    }),
+    modelMediaColumnHelper.accessor(
+      (item) => (hasMoneyRecords(item.cost) ? formatMoney(item.cost, item.currency) : '—'),
+      {
+        id: 'cost',
+        header: () => m.stats_worker_cost(),
+        cell: (context) => context.getValue(),
+        meta: { label: () => m.stats_worker_cost(), align: 'end', cellClass: 'font-technical tabular-nums' },
+      },
+    ),
+  ]),
+)
 const seriesStats = $derived(seriesQuery.data ?? [])
 const latencyChart = $derived(buildLatencyChart(seriesStats, seriesStats[0]?.bucket_ms ?? trendBucketSeconds * 1_000))
 const hasLatencyMetrics = $derived(latencyChart.some((point) => point.firstToken != null || point.outputTps != null))
-// 未筛选与按 API 密钥筛选均展示请求级成功率；按供应商筛选时展示供应商维度的上游尝试成功率。
-const availabilityMode = $derived<AvailabilityMode>(filteredByProviders ? 'upstream' : 'request')
+// 未筛选与按 API 密钥筛选均展示请求级成功率；按供应商或执行节点筛选时展示上游尝试成功率。
+const availabilityMode = $derived<AvailabilityMode>(filteredByProviders || filteredByWorkers ? 'upstream' : 'request')
 const availabilityChart = $derived(
   buildAvailabilityChart(seriesStats, seriesStats[0]?.bucket_ms ?? trendBucketSeconds * 1_000),
 )
@@ -673,21 +909,34 @@ function overviewCostValue(stats: StatsOverview | undefined): string {
   return hasMoneyRecords(stats?.actual_cost) ? formatMoney(stats.actual_cost, stats.currency) : '—'
 }
 
-const metrics = $derived([
-  { label: m.common_total_requests(), value: formatCompactCount(overview?.total_requests) },
-  { label: m.cost_total(), value: overviewCostValue(overview) },
-  { label: m.stats_input_tokens(), value: formatCompactCount(overview?.total_input_tokens) },
-  { label: m.stats_output_tokens(), value: formatCompactCount(overview?.total_output_tokens) },
-  { label: m.stats_cache_read_tokens(), value: formatCompactCount(overview?.total_cache_read_tokens) },
-  { label: m.stats_cache_write_tokens(), value: formatCompactCount(overview?.total_cache_write_tokens) },
-  { label: m.common_avg_latency(), value: formatDuration(overview?.avg_duration_ms) },
-])
+const metrics = $derived.by(() => {
+  const items = [
+    { label: m.common_total_requests(), value: formatCompactCount(overview?.total_requests) },
+    { label: m.cost_total(), value: overviewCostValue(overview) },
+    { label: m.stats_input_tokens(), value: formatCompactCount(overview?.total_input_tokens) },
+    { label: m.stats_output_tokens(), value: formatCompactCount(overview?.total_output_tokens) },
+    { label: m.stats_cache_read_tokens(), value: formatCompactCount(overview?.total_cache_read_tokens) },
+    { label: m.stats_cache_write_tokens(), value: formatCompactCount(overview?.total_cache_write_tokens) },
+    { label: m.common_avg_latency(), value: formatDuration(overview?.avg_duration_ms) },
+  ]
+  if ((overview?.image_count ?? 0) > 0) {
+    items.push({ label: m.stats_images(), value: formatImageCount(overview?.image_count) })
+  }
+  if ((overview?.input_characters ?? 0) > 0) {
+    items.push({ label: m.stats_input_characters(), value: formatCharCount(overview?.input_characters) })
+  }
+  if ((overview?.audio_duration_ms ?? 0) > 0) {
+    items.push({ label: m.stats_audio_duration(), value: formatAudioDuration(overview?.audio_duration_ms) })
+  }
+  return items
+})
 const anyError = $derived(
   overviewQuery.error ??
     seriesQuery.error ??
     activityQuery.error ??
     providersQuery.error ??
     apiKeysQuery.error ??
+    (workersEnabled ? workersStatsQuery.error : null) ??
     modelsQuery.error,
 )
 // 先读取每个查询状态，避免短路跳过 TanStack 属性订阅后错过先完成的查询。
@@ -697,8 +946,9 @@ const analyticsPending = $derived.by(() => {
   const series = seriesQuery.isPending
   const providers = providersQuery.isPending
   const apiKeys = apiKeysQuery.isPending
+  const workers = workersEnabled && workersStatsQuery.isPending
   const models = modelsQuery.isPending
-  return overview || series || providers || apiKeys || models
+  return overview || series || providers || apiKeys || workers || models
 })
 const analyticsFetching = $derived.by(() => {
   const overview = overviewQuery.isFetching
@@ -706,8 +956,9 @@ const analyticsFetching = $derived.by(() => {
   const activity = activityQuery.isFetching
   const providers = providersQuery.isFetching
   const apiKeys = apiKeysQuery.isFetching
+  const workers = workersEnabled && workersStatsQuery.isFetching
   const models = modelsQuery.isFetching
-  return overview || series || activity || providers || apiKeys || models
+  return overview || series || activity || providers || apiKeys || workers || models
 })
 const failedAnalyticsLabels = $derived.by(() => {
   const labels: string[] = []
@@ -716,6 +967,7 @@ const failedAnalyticsLabels = $derived.by(() => {
   if (activityQuery.error && activityQuery.error !== seriesQuery.error) labels.push(m.stats_token_activity())
   if (modelsQuery.error) labels.push(m.common_models())
   if (providersQuery.error) labels.push(m.common_model_services())
+  if (workersEnabled && workersStatsQuery.error) labels.push(m.stats_workers())
   if (apiKeysQuery.error) labels.push(m.app_shell_nav_api_keys())
   return labels
 })
@@ -728,19 +980,31 @@ function getApiKeyStatsRowId(apiKey: ApiKeyStats): string {
   return apiKey.api_key_id
 }
 
+function getWorkerStatsRowId(worker: WorkerStats): string {
+  return worker.worker_id ?? worker.worker_name
+}
+
+function getModelMediaRowId(item: ModelStats): string {
+  return item.model_id ?? item.model
+}
+
 function formatBucket(value: number | Date): string {
   return hoursNumber <= 24 ? formatTime(value) : formatLogTime(value)
 }
 
 function retryAll(): void {
-  void Promise.all([
+  const tasks: Promise<unknown>[] = [
     overviewQuery.refetch(),
     seriesQuery.refetch(),
     activityQuery.refetch(),
     providersQuery.refetch(),
     apiKeysQuery.refetch(),
     modelsQuery.refetch(),
-  ])
+  ]
+  if (workersEnabled) {
+    tasks.push(workersListQuery.refetch(), workersStatsQuery.refetch())
+  }
+  void Promise.all(tasks)
 }
 const windowPresets = $derived([
   { value: '6', label: m.stats_last_6h() },
@@ -806,11 +1070,23 @@ const selectedPresetLabel = $derived(
       <span class="font-medium">
         {filteredByProviders
           ? m.stats_filtered_by_providers({ count: selectedCount })
-          : m.stats_filtered_by_api_keys({ count: selectedCount })}
+          : filteredByWorkers
+            ? m.stats_filtered_by_workers({ count: selectedCount })
+            : m.stats_filtered_by_api_keys({ count: selectedCount })}
       </span>
       <Button type="button" variant="ghost" size="sm" onclick={clearSelection}>{m.stats_selection_clear()}</Button>
     </div>
   {/if}
+{/snippet}
+
+{#snippet workerIdentityCell(worker: WorkerStats)}
+  {@const subtext = workerStatsSubtext(worker, worker.worker_id ? registeredWorkersById.get(worker.worker_id) : null)}
+  <div class="min-w-0 max-w-44">
+    <p class="truncate font-medium" title={workerLabel(worker)}>{workerLabel(worker)}</p>
+    {#if subtext}
+      <p class="truncate font-technical text-xs text-muted-foreground" title={subtext}>{subtext}</p>
+    {/if}
+  </div>
 {/snippet}
 
 <!-- 说明只在标题行内截断，绝不换行：它出现与消失不能改变标题行高度，否则指针下的图形会被挤到别处。 -->
@@ -1247,7 +1523,10 @@ const selectedPresetLabel = $derived(
               rowClass={selectedRowClass}
               bind:rowSelection={providerSelection}
               onSelectionChange={(rows: ProviderStats[]) => {
-                if (rows.length > 0) apiKeySelection = {}
+                if (rows.length > 0) {
+                  apiKeySelection = {}
+                  workerSelection = {}
+                }
               }}
               stripedRows />
           </div>
@@ -1261,9 +1540,9 @@ const selectedPresetLabel = $derived(
                 tabindex={selectable ? 0 : -1}
                 aria-pressed={selected}
                 aria-disabled={!selectable}
-                onclick={() => selectable && setProviderSelected(providerId, !selected)}
+                onclick={() => selectable && applySelectionToggle('providers', providerId, !selected)}
                 onkeydown={(event) =>
-                  selectable && activateOnKey(event, () => setProviderSelected(providerId, !selected))}>
+                  selectable && activateOnKey(event, () => applySelectionToggle('providers', providerId, !selected))}>
                 <div class="min-w-0">
                   <p class="truncate font-medium">{providerLabel(provider)}</p>
                   <p class="font-technical mt-1 text-xs text-muted-foreground">
@@ -1310,7 +1589,10 @@ const selectedPresetLabel = $derived(
               rowClass={selectedRowClass}
               bind:rowSelection={apiKeySelection}
               onSelectionChange={(rows: ApiKeyStats[]) => {
-                if (rows.length > 0) providerSelection = {}
+                if (rows.length > 0) {
+                  providerSelection = {}
+                  workerSelection = {}
+                }
               }}
               stripedRows />
           </div>
@@ -1323,9 +1605,10 @@ const selectedPresetLabel = $derived(
                 tabindex={selectable ? 0 : -1}
                 aria-pressed={selected}
                 aria-disabled={!selectable}
-                onclick={() => selectable && setApiKeySelected(apiKey.api_key_id, !selected)}
+                onclick={() => selectable && applySelectionToggle('apiKeys', apiKey.api_key_id, !selected)}
                 onkeydown={(event) =>
-                  selectable && activateOnKey(event, () => setApiKeySelected(apiKey.api_key_id, !selected))}>
+                  selectable &&
+                  activateOnKey(event, () => applySelectionToggle('apiKeys', apiKey.api_key_id, !selected))}>
                 <div class="min-w-0">
                   <p class="truncate font-medium">{apiKeyLabel(apiKey)}</p>
                   <p class="font-technical mt-1 text-xs text-muted-foreground">
@@ -1346,6 +1629,125 @@ const selectedPresetLabel = $derived(
         {/if}
       </section>
     </div>
+
+    {#if showWorkersSection}
+      <section class="route-section" aria-labelledby="analytics-worker-title" data-stats-workers-section="">
+        <div class="route-section-header">
+          {@render sectionTitle('analytics-worker-title', m.stats_workers(), m.stats_workers_help())}
+          {@render topRange(workerStats.length, showAllWorkers, () => (showAllWorkers = !showAllWorkers))}
+        </div>
+        {#if workersStatsQuery.error && workersStatsQuery.data === undefined}
+          {@render queryFailure(workersStatsQuery.error, workersStatsQuery.refetch, workersStatsQuery.isFetching)}
+        {:else if workerStats.length === 0}
+          {@render stateLine(m.stats_no_worker_traffic())}
+        {:else}
+          <div class="route-desktop-table">
+            <DataTable
+              data={visibleWorkers}
+              columns={workerStatsColumns}
+              labels={tableLabels}
+              getRowId={getWorkerStatsRowId}
+              ariaLabel={m.stats_workers()}
+              cellClass={workerCellClass}
+              manualSorting
+              bind:sorting={workerSorting}
+              selectionMode="multiple"
+              showSelectionControl={false}
+              metaKeySelection={false}
+              rowSelectable={workerSelectable}
+              rowClass={selectedRowClass}
+              bind:rowSelection={workerSelection}
+              onSelectionChange={(rows: WorkerStats[]) => {
+                if (rows.length > 0) {
+                  providerSelection = {}
+                  apiKeySelection = {}
+                }
+              }}
+              stripedRows />
+          </div>
+          <div class="route-mobile-list">
+            {#each visibleWorkers as worker (worker.worker_id ?? worker.worker_name)}{@const workerId =
+                worker.worker_id ?? ''}{@const selectable = workerSelectable(worker)}{@const selected =
+                selectable && Boolean(workerSelection[workerId])}{@const subtext = workerStatsSubtext(
+                worker,
+                worker.worker_id ? registeredWorkersById.get(worker.worker_id) : null,
+              )}{@const physicalSummary = formatPhysicalMetricsSummary(worker)}
+              <div
+                class={['route-mobile-row', selectable && MOBILE_SELECTABLE, selected && 'bg-accent']}
+                role="button"
+                tabindex={selectable ? 0 : -1}
+                aria-pressed={selected}
+                aria-disabled={!selectable}
+                onclick={() => selectable && applySelectionToggle('workers', workerId, !selected)}
+                onkeydown={(event) =>
+                  selectable && activateOnKey(event, () => applySelectionToggle('workers', workerId, !selected))}>
+                <div class="min-w-0">
+                  <p class="truncate font-medium">{workerLabel(worker)}</p>
+                  {#if subtext}
+                    <p class="truncate font-technical text-xs text-muted-foreground">{subtext}</p>
+                  {/if}
+                  <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">
+                    {formatDuration(worker.avg_duration_ms)} ·
+                    <span class={worker.upstream_error_count > 0 ? 'text-destructive' : undefined}>
+                      {worker.upstream_error_count}
+                      {m.stats_errors()}
+                    </span>
+                    · {formatWorkerErrorRate(worker)}
+                  </p>
+                  {#if physicalSummary}
+                    <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">{physicalSummary}</p>
+                  {/if}
+                  <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">
+                    {m.stats_worker_cost()}: {formatWorkerCost(worker)}
+                  </p>
+                </div>
+                <p class="font-technical tabular-nums">{formatCompactCount(worker.upstream_request_count)}</p>
+              </div>{/each}
+          </div>
+        {/if}
+      </section>
+    {/if}
+
+    {#if !filtered && modelGroupBy === 'route' && physicalModelStats.length > 0}
+      <section class="route-section" aria-labelledby="analytics-model-media-title" data-stats-model-media-section="">
+        <div class="route-section-header">
+          {@render sectionTitle('analytics-model-media-title', m.stats_model_media_usage())}
+          {@render topRange(
+            physicalModelStats.length,
+            showAllPhysicalModels,
+            () => (showAllPhysicalModels = !showAllPhysicalModels),
+          )}
+        </div>
+        <div class="route-desktop-table">
+          <DataTable
+            data={visiblePhysicalModels}
+            columns={modelMediaColumns}
+            labels={tableLabels}
+            getRowId={getModelMediaRowId}
+            ariaLabel={m.stats_model_media_usage()}
+            manualSorting
+            bind:sorting={modelMediaSorting}
+            stripedRows />
+        </div>
+        <div class="route-mobile-list">
+          {#each visiblePhysicalModels as item (item.model_id ?? item.model)}{@const physicalSummary =
+              formatPhysicalMetricsSummary(item)}
+            <div class="route-mobile-row">
+              <div class="min-w-0">
+                <p class="truncate font-technical font-medium">{modelLabel(item)}</p>
+                {#if physicalSummary}
+                  <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">{physicalSummary}</p>
+                {/if}
+                <p class="font-technical mt-1 text-xs text-muted-foreground tabular-nums">
+                  {formatDuration(item.avg_duration_ms)} · {m.stats_worker_cost()}:
+                  {hasMoneyRecords(item.cost) ? formatMoney(item.cost, item.currency) : '—'}
+                </p>
+              </div>
+              <p class="font-technical tabular-nums">{formatCompactCount(item.request_count)}</p>
+            </div>{/each}
+        </div>
+      </section>
+    {/if}
   {/if}
 </div>
 

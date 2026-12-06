@@ -218,11 +218,12 @@ def test_public_tool_execution_cleanup_and_restart(
         for modality in ["image", "text"]:
             routes[modality] = admin(session, "POST", "/api/v1/models", {
                 "model_id": "fixture-" + modality, "purpose": {"image": "image_generation", "text": "inference"}[modality],
-                "targets": [{"provider_id": provider["id"], "model": "fixture-model",
+                "targets": [{"backend_kind": "provider", "provider_id": provider["id"], "model": "fixture-model",
                              "first_token_timeout_ms": 200_000}],
             })
         admin(session, "PUT", "/api/v1/media-generation/config", {
-            "enabled": True, "image": {"route_id": routes["image"]["model_id"]},
+            "image": {"enabled": True, "route_id": routes["image"]["model_id"]},
+            "speech": {"enabled": False, "route_id": None},
         })
         key = admin(session, "POST", "/api/v1/api-keys", {
             "name": "Tool execution caller", "model_ids": [routes["text"]["id"]],

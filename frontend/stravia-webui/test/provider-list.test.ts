@@ -14,6 +14,7 @@ import type { MoneyAmount, ProviderCostPlan } from '../src/lib/types/money'
 
 const target = (providerId: string): Target => ({
   id: `target-${providerId}`,
+  backend_kind: 'provider',
   purpose_mismatch: false,
   route_purposes: ['inference'],
   model_id: 'model',

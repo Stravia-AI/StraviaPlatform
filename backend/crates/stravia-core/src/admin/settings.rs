@@ -16,8 +16,19 @@ fn reject_removed_proxy_setting(key: &str) -> anyhow::Result<()> {
 }
 
 fn reject_managed_or_reserved_setting(key: &str) -> anyhow::Result<()> {
-    if key == "artifact_upload_signing_key" {
+    if key == "artifact_upload_signing_key"
+        || key == crate::worker::INSTANCE_ID_KEY
+        || key == crate::worker::WORKER_HUB_CREDENTIALS_KEY_SETTING
+    {
         anyhow::bail!("reserved internal setting");
+    }
+    if key == crate::worker::WORKER_HUB_CREDENTIALS_KEY {
+        anyhow::bail!("worker_hub_credentials is managed through the worker hub credentials API");
+    }
+    if key == crate::worker::WORKER_DOWNLOAD_SETTINGS_KEY {
+        anyhow::bail!(
+            "worker_download_settings is managed through the worker download settings API"
+        );
     }
     if key == crate::storage::CUSTOM_CURRENCY_SETTING_KEY {
         anyhow::bail!("custom_currency is managed through the currency API");
@@ -97,6 +108,10 @@ impl AdminService {
                     Some(store) => store.list().await?,
                     None => Vec::new(),
                 };
+                let web_access_settings = match self.gw.storage.web_providers() {
+                    Some(store) => store.load_settings().await?,
+                    None => Default::default(),
+                };
                 let update_mode =
                     crate::outbound_proxy::update_proxy_mode(self.gw.storage.settings()).await?;
                 for entry in removed {
@@ -110,6 +125,9 @@ impl AdminService {
                         if wp.proxy_mode == entry.id {
                             consumers.push(wp.name.clone());
                         }
+                    }
+                    if web_access_settings.fetch_proxy_mode == entry.id {
+                        consumers.push("Web Fetch".to_owned());
                     }
                     if update_mode.proxy_id() == Some(entry.id.as_str()) {
                         consumers.push("Product Updates".to_owned());

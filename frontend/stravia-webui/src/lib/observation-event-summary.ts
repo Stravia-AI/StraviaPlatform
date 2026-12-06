@@ -1,7 +1,9 @@
 import { computeTps, formatDuration, formatNumber, formatTps, type TpsInput } from '#lib/format.js'
 import { formatAmount } from '#lib/money.js'
 import { failureOriginLabel, observationContextStatusLabel, observationStatusLabel } from '#lib/observation-labels.js'
-import { payloadCount, payloadRecord } from '#lib/observation-payload.js'
+import { payloadCount, payloadRecord, payloadString } from '#lib/observation-payload.js'
+import { resolveExecutionBackend } from '#lib/observation-worker.js'
+import { formatAudioDuration, formatCharCount, formatImageCount } from '#lib/physical-metrics.js'
 import * as m from '#lib/paraglide/messages.js'
 import type { ObservationEvent } from '#lib/types/observation.js'
 
@@ -143,11 +145,24 @@ export function observationEventSummary(event: ObservationEvent): EventSummary {
     case 'model_turn_started':
       add(m.observation_chat_model(), text(payload.model_display_name) ?? payload.route_id)
       break
-    case 'target_attempt_started':
-      add(m.observation_event_model_service(), payload.provider_name)
+    case 'target_attempt_started': {
+      const backend = resolveExecutionBackend({
+        backend_kind: payloadString(payload.backend_kind),
+        provider_id: payloadString(payload.provider_id),
+        provider_name: payloadString(payload.provider_name),
+        worker_id: payloadString(payload.worker_id),
+        worker_name: payloadString(payload.worker_name),
+        engine_id: payloadString(payload.engine_id),
+      })
+      if (backend.isWorker) {
+        if (backend.label !== '—') add(m.observation_execution_backend(), backend.label)
+      } else {
+        add(m.observation_event_model_service(), payload.provider_name)
+      }
       add(m.observation_chat_model(), payload.upstream_model)
       add(m.observation_protocol(), payload.protocol)
       break
+    }
     case 'platform_tool_started':
     case 'client_tool_handoff':
       add(m.observation_event_tool(), payload.name)
@@ -180,6 +195,26 @@ export function observationEventSummary(event: ObservationEvent): EventSummary {
         ]
         for (const [key, label] of usageFields) {
           if (count(usage[key])) add(label(), formatNumber(usage[key]))
+        }
+        const imageCount = count(usage.image_count)
+          ? usage.image_count
+          : count(payload.image_count)
+            ? payload.image_count
+            : null
+        const inputChars = count(usage.input_characters)
+          ? usage.input_characters
+          : count(payload.input_characters)
+            ? payload.input_characters
+            : null
+        const audioDurationMs = count(usage.audio_duration_ms)
+          ? usage.audio_duration_ms
+          : count(payload.audio_duration_ms)
+            ? payload.audio_duration_ms
+            : null
+        if (imageCount != null && imageCount > 0) add(m.stats_images(), formatImageCount(imageCount))
+        if (inputChars != null && inputChars > 0) add(m.stats_input_characters(), formatCharCount(inputChars))
+        if (audioDurationMs != null && audioDurationMs > 0) {
+          add(m.stats_audio_duration(), formatAudioDuration(audioDurationMs))
         }
         add(m.logs_token_speed(), formatTps(computeTps(attemptTpsInput(payload))))
         // Amounts are frozen at attempt end; subscription costs are equivalent usage cost, not actual cost.

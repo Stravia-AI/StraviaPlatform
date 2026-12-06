@@ -315,6 +315,7 @@ async fn configured_adapters_observe_proxy_snapshot_empty_success_and_failover()
         .update_web_access_settings(WebAccessSettings {
             search_provider_ids: vec![primary.id.clone(), secondary.id.clone()],
             fetch_provider_ids: vec![],
+            ..Default::default()
         })
         .await
         .expect("selected sources");
@@ -597,6 +598,7 @@ async fn unavailable_factory_skips_offline_provider_while_retaining_available_so
     let settings = WebAccessSettings {
         search_provider_ids: vec![worker.id.clone()],
         fetch_provider_ids: vec![worker.id.clone()],
+        ..Default::default()
     };
     store.save_settings(&settings).await.unwrap();
     let remote = gateway
@@ -665,6 +667,7 @@ async fn unavailable_factory_skips_offline_provider_while_retaining_available_so
     let remote_settings = WebAccessSettings {
         search_provider_ids: vec![remote.id.clone()],
         fetch_provider_ids: vec![remote.id],
+        ..Default::default()
     };
     store.save_settings(&remote_settings).await.unwrap();
     assert_eq!(
@@ -732,6 +735,7 @@ async fn legacy_switch_does_not_block_snapshots_and_source_changes_preserve_acti
         .update_web_access_settings(WebAccessSettings {
             search_provider_ids: vec![provider.id.clone()],
             fetch_provider_ids: vec![provider.id],
+            ..Default::default()
         })
         .await
         .expect("selected sources");
@@ -752,6 +756,7 @@ async fn legacy_switch_does_not_block_snapshots_and_source_changes_preserve_acti
         .update_web_access_settings(WebAccessSettings {
             search_provider_ids: vec![],
             fetch_provider_ids: vec![],
+            ..Default::default()
         })
         .await
         .expect("cleared sources");
@@ -857,6 +862,7 @@ async fn fetch_retries_only_failed_urls_and_preserves_input_order() {
 
     assert_eq!(
         response
+            .response
             .results
             .iter()
             .map(|result| result.url.as_str())
@@ -932,6 +938,7 @@ async fn configured_fetch_retries_only_failed_urls_on_secondary_provider() {
         .update_web_access_settings(WebAccessSettings {
             search_provider_ids: vec![],
             fetch_provider_ids: vec![primary.id.clone(), secondary.id.clone()],
+            ..Default::default()
         })
         .await
         .expect("selected sources");
@@ -969,7 +976,8 @@ async fn configured_fetch_retries_only_failed_urls_on_secondary_provider() {
             },
         )
         .await
-        .expect("Secondary recovers Primary per-URL failure");
+        .expect("Secondary recovers Primary per-URL failure")
+        .response;
 
     assert_eq!(
         response
@@ -998,7 +1006,8 @@ async fn fetch_read_budget_preserves_content_above_the_default_batch_ceiling() {
             max_characters: 500_000,
         })
         .await
-        .expect("full read budget");
+        .expect("full read budget")
+        .response;
     assert_eq!(
         response.results[0].content.as_deref(),
         Some("x".repeat(120_000).as_str())
@@ -1024,7 +1033,8 @@ async fn fetch_applies_a_fair_total_limit_and_marks_all_failures() {
             max_characters: 50_000,
         })
         .await
-        .expect("large Fetch response");
+        .expect("large Fetch response")
+        .response;
     let fair_limit = MAX_FETCH_TOTAL_CHARACTERS / 3;
     assert!(response.results.iter().all(|result| {
         result.truncated
@@ -1047,7 +1057,8 @@ async fn fetch_applies_a_fair_total_limit_and_marks_all_failures() {
             max_characters: 8_000,
         })
         .await
-        .expect("per-URL failure output");
+        .expect("per-URL failure output")
+        .response;
     assert!(response.is_execution_error());
     assert_eq!(response.results[0].status, FetchStatus::Error);
 }

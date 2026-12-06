@@ -7,6 +7,7 @@ pub(super) struct OverviewParams {
     end_at: Option<i64>,
     provider_ids: Option<String>,
     api_key_ids: Option<String>,
+    worker_ids: Option<String>,
 }
 
 pub(super) async fn stats_overview(
@@ -20,6 +21,7 @@ pub(super) async fn stats_overview(
     let filter = match StatsFilter::from_query_params(
         params.provider_ids.as_deref(),
         params.api_key_ids.as_deref(),
+        params.worker_ids.as_deref(),
     ) {
         Ok(filter) => filter,
         Err(error) => return stats_error(error.into()),
@@ -38,6 +40,7 @@ pub(super) struct SeriesParams {
     bucket: Option<i64>,
     provider_ids: Option<String>,
     api_key_ids: Option<String>,
+    worker_ids: Option<String>,
 }
 
 pub(super) async fn stats_series(
@@ -51,6 +54,7 @@ pub(super) async fn stats_series(
     let filter = match StatsFilter::from_query_params(
         params.provider_ids.as_deref(),
         params.api_key_ids.as_deref(),
+        params.worker_ids.as_deref(),
     ) {
         Ok(filter) => filter,
         Err(error) => return stats_error(error.into()),
@@ -72,6 +76,7 @@ pub(super) struct ModelStatsParams {
     end_at: Option<i64>,
     provider_ids: Option<String>,
     api_key_ids: Option<String>,
+    worker_ids: Option<String>,
     group_by: Option<String>,
 }
 
@@ -86,6 +91,7 @@ pub(super) async fn stats_by_model(
     let filter = match StatsFilter::from_query_params(
         params.provider_ids.as_deref(),
         params.api_key_ids.as_deref(),
+        params.worker_ids.as_deref(),
     ) {
         Ok(filter) => filter,
         Err(error) => return stats_error(error.into()),
@@ -109,6 +115,16 @@ pub(super) async fn stats_by_provider(
     Query(window): Query<StatsWindow>,
 ) -> impl IntoResponse {
     match gw.admin().get_stats_by_provider(window).await {
+        Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
+        Err(e) => stats_error(e),
+    }
+}
+
+pub(super) async fn stats_by_worker(
+    State(gw): State<Gateway>,
+    Query(window): Query<StatsWindow>,
+) -> impl IntoResponse {
+    match gw.admin().get_stats_by_worker(window).await {
         Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
         Err(e) => stats_error(e),
     }

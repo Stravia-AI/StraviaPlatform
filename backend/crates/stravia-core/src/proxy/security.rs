@@ -21,6 +21,15 @@ pub(crate) struct ClientCredential {
 }
 
 impl ClientCredential {
+    pub(crate) fn from_secret(secret: Option<String>) -> Self {
+        Self {
+            secret: secret.and_then(|s| {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }),
+        }
+    }
+
     pub(crate) fn from_inference_headers(headers: &HeaderMap) -> Self {
         Self {
             secret: extract_api_key(headers),
@@ -559,6 +568,7 @@ mod tests {
         RouteConfig {
             purpose: Some(crate::db::models::RoutePurpose::Inference),
             image_generation_bound: false,
+            speech_generation_bound: false,
             web_search_bound: false,
             id: "protected-model-id".into(),
             model_id: "protected-model".into(),

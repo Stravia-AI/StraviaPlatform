@@ -120,12 +120,15 @@ async fn antigravity_real_wasm_inference_matches_inference_capture() -> anyhow::
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: model.into(),
                 enabled: true,
                 priority: Some(0),
                 first_token_timeout_ms: None,
                 target_retry_budget: Some(0),
                 target_cooldown_ms: Some(0),
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -635,7 +638,7 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
             "antigravity":{"default":model,"variants":[{"id":model,"metadata":{"apiProvider":1,"modelProvider":4}}]}}),
         template_id: None,
     }).await?;
-    let route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":"agy-lifecycle", "purpose":"inference", "targets":[{"provider_id":provider.id,"model":model,"enabled":true,"target_retry_budget":0}]}))?).await?;
+    let route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":"agy-lifecycle", "purpose":"inference", "targets":[{"backend_kind":"provider","provider_id":provider.id,"model":model,"enabled":true,"target_retry_budget":0}]}))?).await?;
     let mut route_ids = vec![route.id];
     gateway
         .admin()
@@ -656,8 +659,8 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
         template_id: None,
     }).await?;
     let fallback_route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":"agy-mixed-fallback","purpose":"inference","targets":[
-        {"provider_id":provider.id,"model":model,"enabled":true,"priority":100,"target_retry_budget":0,"target_cooldown_ms":0},
-        {"provider_id":fallback_provider.id,"model":fallback_model,"enabled":true,"priority":0,"target_retry_budget":0,"target_cooldown_ms":0}
+        {"backend_kind":"provider","provider_id":provider.id,"model":model,"enabled":true,"priority":100,"target_retry_budget":0,"target_cooldown_ms":0},
+        {"backend_kind":"provider","provider_id":fallback_provider.id,"model":fallback_model,"enabled":true,"priority":0,"target_retry_budget":0,"target_cooldown_ms":0}
     ]}))?).await?;
     route_ids.push(fallback_route.id);
     for (model, route, api_provider) in [
@@ -669,10 +672,10 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
                 "antigravity":{"default":model,"variants":[{"id":model,"metadata":{"apiProvider":api_provider,"modelProvider":1}}]}}),
             template_id: None,
         }).await?;
-        let route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":route,"purpose":"inference","targets":[{"provider_id":provider.id,"model":model,"enabled":true,"target_retry_budget":0}]}))?).await?;
+        let route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":route,"purpose":"inference","targets":[{"backend_kind":"provider","provider_id":provider.id,"model":model,"enabled":true,"target_retry_budget":0}]}))?).await?;
         route_ids.push(route.id);
     }
-    let retry_route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":"agy-retry","purpose":"inference","targets":[{"provider_id":provider.id,"model":model,"enabled":true,"target_retry_budget":1,"target_cooldown_ms":0}]}))?).await?;
+    let retry_route = gateway.admin().create_model(serde_json::from_value(json!({"model_id":"agy-retry","purpose":"inference","targets":[{"backend_kind":"provider","provider_id":provider.id,"model":model,"enabled":true,"target_retry_budget":1,"target_cooldown_ms":0}]}))?).await?;
     route_ids.push(retry_route.id);
     let key = gateway.admin().create_api_key(serde_json::from_value(json!({"name":"lifecycle", "model_ids":route_ids, "transparent_injection_enabled":false}))?).await?;
     let root = lifecycle_response(
@@ -1073,12 +1076,15 @@ async fn antigravity_acp_prompt_group_generates_unique_config_via_platform_llm()
             default_thinking_level: None,
             targets: vec![CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: model.into(),
                 priority: Some(0),
                 enabled: true,
                 first_token_timeout_ms: None,
                 target_retry_budget: Some(0),
                 target_cooldown_ms: Some(0),
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],

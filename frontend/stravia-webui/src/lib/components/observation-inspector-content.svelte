@@ -10,6 +10,7 @@ import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import type { CredentialHitHighlight } from '#lib/credential-hit-highlights.js'
 import { formatDuration, formatLogTime, formatNumber, formatTps } from '#lib/format.js'
 import ObservationConversation from '#lib/components/observation-conversation.svelte'
+import PlatformToolDiagnosticsRow from '#lib/components/platform-tool-diagnostics-row.svelte'
 import VirtualLog from '#lib/components/virtual-log.svelte'
 import type { VirtualRow } from '#lib/virtual-list.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -26,6 +27,13 @@ import {
 } from '#lib/observation-labels.js'
 import { interactionDisplayStatus } from '#lib/observation-chain-visibility.js'
 import { observationEventSummary, observationStatusTone } from '#lib/observation-event-summary.js'
+import { parsePlatformToolDiagnostics, resolveExecutionBackend } from '#lib/observation-worker.js'
+import {
+  formatAudioDuration,
+  formatCharCount,
+  formatImageCount,
+  formatPhysicalMetricsSummary,
+} from '#lib/physical-metrics.js'
 import {
   deriveEventItems,
   deriveTimeline,
@@ -70,6 +78,7 @@ interface Props {
   onclose: () => void
   onbundle: () => void
   onlatest?: () => void
+  workerNames?: ReadonlyMap<string, string>
 }
 
 let {
@@ -92,6 +101,7 @@ let {
   onclose,
   onbundle,
   onlatest,
+  workerNames,
 }: Props = $props()
 
 // 折叠的 Run 摘要加行间距的大致高度，只用于尚未测量的行。
@@ -148,6 +158,8 @@ async function showRunInDiagnostics(runId: string) {
   {@const summary = observationEventSummary(event)}
   <!-- 原始详情展示存储的事件：合并事件拆出的尝试行与轮次行都指向同一条存储记录。 -->
   {@const stored = event.stored ?? event}
+  {@const toolDiagnostics =
+    event.kind === 'platform_tool_finished' ? parsePlatformToolDiagnostics(event.payload) : null}
   <li class="stream-item">
     <Collapsible.Root {...rowDisclosure('event', eventKey(event))}>
       <Collapsible.Trigger
@@ -168,6 +180,9 @@ async function showRunInDiagnostics(runId: string) {
         </time>
         <ChevronRightIcon size={14} class="stream-chev" aria-hidden="true" />
       </Collapsible.Trigger>
+      {#if toolDiagnostics}
+        <PlatformToolDiagnosticsRow diagnostics={toolDiagnostics} {workerNames} class="event-diagnostics" />
+      {/if}
       {#if summary.note}<p class="event-note">{summary.note}</p>{/if}
       <Collapsible.Content>
         {#snippet child({ props, open })}
@@ -276,6 +291,11 @@ async function showRunInDiagnostics(runId: string) {
                   <span class="run-metric">
                     <span class="run-metric-value">{target.model}</span>
                     {#if target.provider}<span class="run-metric-label">· {target.provider}</span>{/if}
+                    {#if target.isWorker}
+                      <Badge variant="secondary" class="h-4 rounded-sm px-1.5 text-[10px] font-medium">
+                        {m.observation_backend_worker_badge()}
+                      </Badge>
+                    {/if}
                   </span>
                 {/each}
                 {@render runMetric(m.logs_duration_short(), formatDuration(metrics?.durationMs))}
@@ -290,6 +310,15 @@ async function showRunInDiagnostics(runId: string) {
                 {@render tokenMetric(m.observation_usage_output(), run.usage.output_tokens)}
                 {@render tokenMetric(m.observation_usage_cache_read(), run.usage.cache_read_tokens)}
                 {@render tokenMetric(m.observation_usage_cache_write(), run.usage.cache_write_tokens)}
+                {#if (run.usage.image_count ?? 0) > 0}
+                  {@render runMetric(m.stats_images(), formatImageCount(run.usage.image_count))}
+                {/if}
+                {#if (run.usage.input_characters ?? 0) > 0}
+                  {@render runMetric(m.stats_input_characters(), formatCharCount(run.usage.input_characters))}
+                {/if}
+                {#if (run.usage.audio_duration_ms ?? 0) > 0}
+                  {@render runMetric(m.stats_audio_duration(), formatAudioDuration(run.usage.audio_duration_ms))}
+                {/if}
               </span>
             </span>
           </span>
@@ -437,6 +466,8 @@ async function showRunInDiagnostics(runId: string) {
 {:else if error && !interaction && !clientError && !upstreamError}
   <RequestFailure message={error} retry={onretry} />
 {:else if upstreamError}
+  {@const errorBackend = resolveExecutionBackend(upstreamError.error)}
+  {@const errorPhysical = formatPhysicalMetricsSummary(upstreamError.error)}
   <div class="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
     <Alert.Root variant="destructive" class="max-w-(--reading-max-width)">
       <Alert.Title>{upstreamError.error.error.code ?? m.observation_upstream_errors()}</Alert.Title>
@@ -465,8 +496,15 @@ async function showRunInDiagnostics(runId: string) {
         <dd><TechnicalValue value={upstreamError.error.id} copyable /></dd>
       </div>
       <div>
-        <dt>{m.observation_upstream_provider()}</dt>
-        <dd>{upstreamError.error.provider_name}</dd>
+        <dt>{m.observation_execution_backend()}</dt>
+        <dd class="flex flex-wrap items-center gap-1.5" data-backend-kind={errorBackend.kind}>
+          <span>{errorBackend.label}</span>
+          {#if errorBackend.isWorker}
+            <Badge variant="secondary" class="h-4 rounded-sm px-1.5 text-[10px] font-medium">
+              {m.observation_backend_worker_badge()}
+            </Badge>
+          {/if}
+        </dd>
       </div>
       <div>
         <dt>{m.observation_upstream_model()}</dt>
@@ -506,6 +544,12 @@ async function showRunInDiagnostics(runId: string) {
         <dt>{m.observation_duration()}</dt>
         <dd>{upstreamError.error.duration_ms === null ? '—' : formatDuration(upstreamError.error.duration_ms)}</dd>
       </div>
+      {#if errorPhysical}
+        <div>
+          <dt>{m.observation_physical_usage()}</dt>
+          <dd class="font-technical tabular-nums">{errorPhysical}</dd>
+        </div>
+      {/if}
       <div>
         <dt>{m.observation_debug()}</dt>
         <dd>{observationDebugStatusLabel(upstreamError.error.debug_status)}</dd>
@@ -531,6 +575,8 @@ async function showRunInDiagnostics(runId: string) {
     {:else}
       <ol class="attempt-list">
         {#each upstreamError.attempts as attempt, index (attempt.id)}
+          {@const attemptBackend = resolveExecutionBackend(attempt)}
+          {@const attemptPhysical = formatPhysicalMetricsSummary(attempt)}
           <li class="attempt" data-current={attempt.id === upstreamError.error.id || undefined}>
             <div class="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
               <span class="font-medium">{m.observation_upstream_attempt({ index: index + 1 })}</span>
@@ -540,9 +586,21 @@ async function showRunInDiagnostics(runId: string) {
                   : formatDuration(attempt.duration_ms)}
               </span>
             </div>
-            <div class="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1 text-sm">
+            <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm">
               <span class="min-w-0 break-words">{attempt.upstream_model ?? '—'}</span>
-              <span class="text-muted-foreground">{attempt.provider_name}</span>
+              <span
+                class="inline-flex items-center gap-1.5 text-muted-foreground"
+                data-backend-kind={attemptBackend.kind}>
+                <span>{attemptBackend.label}</span>
+                {#if attemptBackend.isWorker}
+                  <Badge variant="secondary" class="h-4 rounded-sm px-1.5 text-[10px] font-medium">
+                    {m.observation_backend_worker_badge()}
+                  </Badge>
+                {/if}
+              </span>
+              {#if attemptPhysical}
+                <span class="font-technical text-xs tabular-nums text-muted-foreground">{attemptPhysical}</span>
+              {/if}
               <span class="font-technical text-xs tabular-nums">
                 {[
                   attempt.status_code === null ? null : `HTTP ${attempt.status_code}`,
@@ -652,6 +710,7 @@ async function showRunInDiagnostics(runId: string) {
             {olderLoading}
             {onolder}
             {credentialHits}
+            {workerNames}
             onjumprun={(runId: string) => void showRunInDiagnostics(runId)} />
         {/key}
       {/if}
@@ -708,6 +767,9 @@ async function showRunInDiagnostics(runId: string) {
 {/if}
 
 <style>
+:global(.event-diagnostics) {
+  margin: 0.125rem 0 0.25rem;
+}
 .diagnostic-overview {
   display: grid;
   flex: none;

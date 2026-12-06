@@ -665,7 +665,11 @@ test('settings groups are links with history, current state, and a General fallb
   await expect(page).toHaveTitle('Network · Settings · Stravia')
   await expect(page.getByRole('heading', { level: 2 })).toHaveText(['Proxy'])
   await nav.getByRole('link', { name: 'Advanced' }).click()
-  await expect(page.getByRole('heading', { level: 2 })).toHaveText(['Rate-limit queueing (RPM)', 'Diagnostics'])
+  await expect(page.getByRole('heading', { level: 2 })).toHaveText([
+    'Rate-limit queueing (RPM)',
+    'Diagnostics',
+    'Experimental features',
+  ])
   await page.goBack()
   await expect(page).toHaveURL(/view=network$/)
   await expect(page.getByRole('heading', { level: 2, name: 'Proxy' })).toBeVisible()
@@ -922,7 +926,8 @@ test('advanced features keep separate media and web search surfaces', async ({ p
   const audioEnable = page.getByRole('switch', { name: 'Enable audio understanding' })
   await expect(audioEnable).not.toBeChecked()
   await expect(audioEnable).toBeDisabled()
-  await expect(page.getByText('Not configured', { exact: true })).toBeVisible()
+  await expect(page.locator('#media-understanding-audio').getByRole('status')).toHaveText('Disabled')
+  await expect(page.locator('#media-model-audio')).toHaveValue('')
 
   await navigation.getByRole('link', { name: 'Web search' }).click()
   await expect(page).toHaveURL(/\/web-search$/)
@@ -1105,31 +1110,196 @@ test('audio understanding saves to its own endpoint without touching the image b
     await route.fulfill({ json: { data: { image, audio } } })
   })
   await page.goto('/media-understanding')
+  const audioSection = page.locator('#media-understanding-audio')
   const audioToggle = page.getByRole('switch', { name: 'Enable audio understanding' })
   await expect(audioToggle).toBeDisabled()
-  await page.getByRole('button', { name: 'Edit Audio understanding model' }).click()
-  const sheet = page.locator('[data-slot="sheet-content"]')
-  await sheet.locator('#media-model-audio').click()
+  await audioSection.locator('#media-model-audio').click()
   await page.getByRole('option', { name: 'Listener model' }).click()
-  await expect(sheet.locator('#media-thinking-level-audio')).toHaveText('medium')
-  await sheet.getByRole('button', { name: 'Save audio understanding model', exact: true }).click()
-  await expect(sheet).toHaveCount(0)
+  await expect(audioSection.locator('#media-thinking-level-audio')).toHaveText('medium')
+  await audioSection.getByRole('button', { name: 'Save audio settings', exact: true }).click()
   expect(submitted).toEqual([
     {
       path: '/api/v1/media-understanding/audio',
-      body: { enabled: false, model_id: 'audio-fixture', thinking_level: 'medium' },
+      body: {
+        enabled: false,
+        mode: 'native_inference',
+        model_id: 'audio-fixture',
+        thinking_level: 'medium',
+        stt_route_id: null,
+        default_language: null,
+        default_prompt: null,
+        max_audio_duration_sec: null,
+      },
     },
   ])
-  await expect(page.getByText('Listener model · medium', { exact: true })).toBeVisible()
+  await expect(audioSection.locator('#media-model-audio')).toHaveValue('Listener model')
   await expect(audioToggle).toBeEnabled()
   await audioToggle.click()
   await expect(audioToggle).toBeChecked()
   expect(submitted.at(-1)).toEqual({
     path: '/api/v1/media-understanding/audio',
-    body: { enabled: true, model_id: 'audio-fixture', thinking_level: 'medium' },
+    body: {
+      enabled: true,
+      mode: 'native_inference',
+      model_id: 'audio-fixture',
+      thinking_level: 'medium',
+      stt_route_id: null,
+      default_language: null,
+      default_prompt: null,
+      max_audio_duration_sec: null,
+    },
   })
   await expect(page.getByText('Fixture vision · high', { exact: true })).toBeVisible()
   await expect(page.getByRole('switch', { name: 'Enable image understanding' })).toBeChecked()
+})
+
+test('audio understanding switches to stt_bridge with advanced STT parameters and handles empty routes', async ({
+  page,
+}) => {
+  const image: MediaUnderstandingKindConfig = {
+    enabled: false,
+    model_id: null,
+    thinking_level: null,
+    state: 'disabled',
+    eligible_models: [],
+  }
+  let audio: MediaUnderstandingKindConfig = {
+    enabled: false,
+    model_id: null,
+    thinking_level: null,
+    state: 'disabled',
+    mode: 'native_inference',
+    stt_route_id: null,
+    default_language: null,
+    default_prompt: null,
+    max_audio_duration_sec: null,
+    eligible_models: [],
+    eligible_stt_routes: [{ id: 'stt-whisper', model_id: 'whisper-large-v3', display_name: 'Whisper Large v3' }],
+    eligible_text_models: [
+      {
+        id: 'text-analyzer',
+        model_id: 'gpt-5-mini',
+        display_name: 'GPT-5 Mini',
+        supported_thinking_levels: ['medium', 'high'],
+      },
+    ],
+  }
+  const submitted: UpdateMediaUnderstandingConfig[] = []
+  await page.route('**/api/v1/media-understanding**', async (route) => {
+    if (route.request().method() === 'PUT') {
+      const body = route.request().postDataJSON() as UpdateMediaUnderstandingConfig
+      submitted.push(body)
+      audio = {
+        ...audio,
+        ...body,
+        state: body.enabled && body.stt_route_id && body.model_id ? 'available' : 'disabled',
+      }
+    }
+    await route.fulfill({ json: { data: { image, audio } } })
+  })
+
+  await page.goto('/media-understanding')
+  const audioSection = page.locator('#media-understanding-audio')
+  await audioSection.getByRole('radio', { name: 'Speech-to-text bridge' }).click()
+  expect(submitted).toEqual([])
+
+  await audioSection.locator('#media-stt-route-audio').click()
+  await expect(page.getByText('whisper-large-v3', { exact: true })).toBeVisible()
+  await page.getByRole('option', { name: /Whisper Large v3/ }).click()
+
+  await audioSection.locator('#media-analysis-model-audio').click()
+  await expect(page.getByText('gpt-5-mini', { exact: true })).toBeVisible()
+  await page.getByRole('option', { name: /GPT-5 Mini/ }).click()
+  await expect(audioSection.locator('#media-thinking-level-audio')).toHaveText('medium')
+
+  const advancedToggle = audioSection.getByRole('button', { name: /Advanced STT parameters/ })
+  await expect(advancedToggle).toHaveAttribute('aria-expanded', 'false')
+  await advancedToggle.click()
+  await expect(advancedToggle).toHaveAttribute('aria-expanded', 'true')
+  await audioSection.locator('#media-audio-default-language').fill('zh')
+  await audioSection.locator('#media-audio-max-duration').fill('300')
+  await audioSection.locator('#media-audio-default-prompt').fill('Stravia gateway terms')
+
+  await audioSection.getByRole('button', { name: 'Save audio settings', exact: true }).click()
+  expect(submitted).toEqual([
+    {
+      enabled: false,
+      mode: 'stt_bridge',
+      model_id: 'text-analyzer',
+      thinking_level: 'medium',
+      stt_route_id: 'stt-whisper',
+      default_language: 'zh',
+      default_prompt: 'Stravia gateway terms',
+      max_audio_duration_sec: 300,
+    },
+  ])
+  await expect(audioSection.getByRole('button', { name: 'Save audio settings', exact: true })).toHaveCount(0)
+
+  // Enabling saved stt_bridge config updates status badge to Available.
+  const audioToggle = audioSection.getByRole('switch', { name: 'Enable audio understanding' })
+  await expect(audioToggle).toBeEnabled()
+  await audioToggle.click()
+  await expect(audioToggle).toBeChecked()
+  await expect(audioSection.getByRole('status').first()).toHaveText('Available')
+})
+
+test('audio understanding stt_bridge shows empty-route guidance and preserves draft on backend error', async ({
+  page,
+}) => {
+  const image: MediaUnderstandingKindConfig = {
+    enabled: false,
+    model_id: null,
+    thinking_level: null,
+    state: 'disabled',
+    eligible_models: [],
+  }
+  let audio: MediaUnderstandingKindConfig = {
+    enabled: true,
+    model_id: 'removed-text',
+    thinking_level: 'medium',
+    state: 'unavailable',
+    mode: 'stt_bridge',
+    stt_route_id: 'removed-stt',
+    default_language: 'en',
+    default_prompt: null,
+    max_audio_duration_sec: null,
+    eligible_models: [],
+    eligible_stt_routes: [],
+    eligible_text_models: [],
+  }
+  await page.route('**/api/v1/media-understanding**', async (route) => {
+    if (route.request().method() === 'PUT') {
+      const body = route.request().postDataJSON() as UpdateMediaUnderstandingConfig
+      if (body.enabled) {
+        await route.fulfill({
+          status: 400,
+          json: {
+            code: 'MEDIA_UNDERSTANDING_STT_ROUTE_UNAVAILABLE',
+            error: 'The selected STT Route is unavailable or does not have purpose audio_transcription',
+          },
+        })
+        return
+      }
+      audio = { ...audio, ...body, state: 'disabled' }
+    }
+    await route.fulfill({ json: { data: { image, audio } } })
+  })
+
+  await page.goto('/media-understanding')
+  const audioSection = page.locator('#media-understanding-audio')
+  await expect(audioSection.getByRole('status').first()).toHaveText('Unavailable')
+  // Both empty-route links point directly to /models/new.
+  const addLinks = audioSection.getByRole('link', { name: 'Add a Model' })
+  await expect(addLinks).toHaveCount(2)
+  await expect(addLinks.nth(0)).toHaveAttribute('href', '/models/new')
+  await expect(addLinks.nth(1)).toHaveAttribute('href', '/models/new')
+
+  // Disabling works immediately even while currently invalid.
+  const audioToggle = audioSection.getByRole('switch', { name: 'Enable audio understanding' })
+  await expect(audioToggle).toBeEnabled()
+  await audioToggle.click()
+  await expect(audioToggle).not.toBeChecked()
+  await expect(audioSection.getByRole('status').first()).toHaveText('Disabled')
 })
 
 test('an ineligible saved understanding binding stays visible and clearable at 390 and 320', async ({ page }) => {
@@ -1459,9 +1629,9 @@ test('External Route search activation does not request or depend on web-access 
       },
     }),
   )
-  await page.route('**/api/v1/web-access/**', (route) => {
-    unexpectedSourceCalls.push(route.request().url())
-    return route.fulfill({ status: 503, json: { error: 'Unexpected source request' } })
+  await page.route('**/api/v1/web-access/settings', (route) => {
+    if (route.request().method() !== 'GET') unexpectedSourceCalls.push(route.request().url())
+    return route.fulfill({ status: 503, json: { error: 'Fetch settings unavailable' } })
   })
   await page.route('**/api/v1/web-provider**', (route) => {
     unexpectedSourceCalls.push(route.request().url())

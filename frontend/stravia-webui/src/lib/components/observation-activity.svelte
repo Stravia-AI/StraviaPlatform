@@ -16,6 +16,7 @@ import { toast } from 'svelte-sonner'
 import * as m from '#lib/paraglide/messages.js'
 import type { ObservationActivity } from '#lib/observation-activities.js'
 import { cn } from '#lib/utils.js'
+import PlatformToolDiagnosticsRow from '#lib/components/platform-tool-diagnostics-row.svelte'
 import StreamingMarkdown from '#lib/components/streaming-markdown.svelte'
 import * as Collapsible from '#lib/components/ui/collapsible/index.js'
 import * as Marker from '#lib/components/ui/marker/index.js'
@@ -29,6 +30,7 @@ let {
   followed = false,
   minimumHeadingLevel = 1,
   revealed = false,
+  workerNames,
 }: {
   activity: ObservationActivity
   liveActive?: boolean
@@ -39,6 +41,7 @@ let {
   minimumHeadingLevel?: 1 | 2
   /** 外部要求展开（如凭据命中高亮）：只改本次会话的展开状态，不写入本地偏好。 */
   revealed?: boolean
+  workerNames?: ReadonlyMap<string, string>
 } = $props()
 const contentId = $props.id()
 const statusId = $derived(`${contentId}-status`)
@@ -181,6 +184,9 @@ function formatContent(content: unknown): string {
           {/snippet}
         </Marker.Root>
       </div>
+      {#if activity.kind === 'tool' && activity.diagnostics}
+        <PlatformToolDiagnosticsRow diagnostics={activity.diagnostics} {workerNames} class="activity-diagnostics" />
+      {/if}
       <Collapsible.Content id={contentId} class="min-w-0">
         {#if open}
           <div class="activity-detail">
@@ -225,6 +231,9 @@ function formatContent(content: unknown): string {
     <Marker.Root role={activity.live ? 'status' : undefined}>
       {@render markerContents()}
     </Marker.Root>
+    {#if activity.kind === 'tool' && activity.diagnostics}
+      <PlatformToolDiagnosticsRow diagnostics={activity.diagnostics} {workerNames} class="activity-diagnostics" />
+    {/if}
   {/if}
 </div>
 
@@ -232,6 +241,9 @@ function formatContent(content: unknown): string {
 .activity {
   width: 100%;
   min-width: 0;
+}
+.activity :global(.activity-diagnostics) {
+  padding: 0.125rem 0.25rem 0.25rem 1.75rem;
 }
 .activity :global(.activity-trigger) {
   display: flex;

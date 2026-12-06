@@ -16,6 +16,58 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+
+/// Structured dependency blocking deletion or destructive mutation of a resource
+/// (returned under HTTP `409 Conflict` with `code: "resource_in_use"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceBlocker {
+    pub kind: String,
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl ResourceBlocker {
+    pub fn new(
+        kind: impl Into<String>,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        detail: Option<String>,
+    ) -> Self {
+        Self {
+            kind: kind.into(),
+            id: id.into(),
+            label: label.into(),
+            detail,
+        }
+    }
+}
+
+/// Unified typed conflict error returned whenever a resource cannot be deleted
+/// or mutated because active dependents still reference it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct ResourceInUseError {
+    pub message: String,
+    pub blockers: Vec<ResourceBlocker>,
+}
+
+impl ResourceInUseError {
+    pub const CODE: &'static str = "resource_in_use";
+
+    pub fn new(message: impl Into<String>, blockers: Vec<ResourceBlocker>) -> Self {
+        Self {
+            message: message.into(),
+            blockers,
+        }
+    }
+
+    pub const fn code(&self) -> &'static str {
+        Self::CODE
+    }
+}
 
 // ── Supporting types ──────────────────────────────────────────────────────────
 
@@ -491,5 +543,26 @@ mod tests {
             .stable_code(),
             "STRAVIA_INTERNAL_ERROR"
         );
+    }
+
+    #[test]
+    fn resource_in_use_error_preserves_structured_blockers() {
+        let blocker = ResourceBlocker::new(
+            "route_target",
+            "route-tts",
+            "tts-local",
+            Some("Priority 1".to_owned()),
+        );
+        let err = ResourceInUseError::new(
+            "Cannot delete worker while referenced by active routes.",
+            vec![blocker.clone()],
+        );
+        assert_eq!(err.code(), "resource_in_use");
+        assert_eq!(err.blockers, vec![blocker]);
+        let boxed: anyhow::Error = err.into();
+        let downcast = boxed
+            .downcast_ref::<ResourceInUseError>()
+            .expect("downcast ResourceInUseError");
+        assert_eq!(downcast.blockers.len(), 1);
     }
 }

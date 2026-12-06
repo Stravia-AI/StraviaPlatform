@@ -58,6 +58,8 @@ pub(super) fn plan(
                 Some(
                     crate::db::models::RoutePurpose::ImageGeneration
                         | crate::db::models::RoutePurpose::WebSearch
+                        | crate::db::models::RoutePurpose::AudioSpeech
+                        | crate::db::models::RoutePurpose::AudioTranscription
                 )
             )
         })
@@ -148,6 +150,8 @@ pub fn codex_catalog(
                 Some(
                     crate::db::models::RoutePurpose::ImageGeneration
                         | crate::db::models::RoutePurpose::WebSearch
+                        | crate::db::models::RoutePurpose::AudioSpeech
+                        | crate::db::models::RoutePurpose::AudioTranscription
                 )
             )
         })
@@ -445,14 +449,59 @@ name = "Other"
             purpose: Some(crate::db::models::RoutePurpose::ImageGeneration),
             ..model("image", "image")
         };
-        let with_image = apply(vec![capable("a"), image_route.clone()]);
+        let tts_route = ConnectClientModel {
+            purpose: Some(crate::db::models::RoutePurpose::AudioSpeech),
+            ..model("tts", "tts")
+        };
+        let stt_route = ConnectClientModel {
+            purpose: Some(crate::db::models::RoutePurpose::AudioTranscription),
+            ..model("stt", "stt")
+        };
+        let search_route = ConnectClientModel {
+            purpose: Some(crate::db::models::RoutePurpose::WebSearch),
+            ..model("search", "search")
+        };
+        let with_non_inference = apply(vec![
+            capable("a"),
+            image_route.clone(),
+            tts_route.clone(),
+            stt_route.clone(),
+            search_route.clone(),
+        ]);
         assert_eq!(
-            with_image["capabilities"]["remote_compaction"].as_str(),
+            with_non_inference["capabilities"]["remote_compaction"].as_str(),
             Some("v2")
         );
 
-        // 目录里只有图片输出 Route（Codex 看不到任何模型）时不声明任何压缩能力。
-        assert!(apply(vec![image_route]).get("capabilities").is_none());
+        // 目录里只有非推理 Route（Codex 看不到任何模型）时不声明任何压缩能力。
+        assert!(
+            apply(vec![
+                image_route.clone(),
+                tts_route.clone(),
+                stt_route.clone(),
+                search_route.clone()
+            ])
+            .get("capabilities")
+            .is_none()
+        );
+
+        let catalog = codex_catalog(
+            &[
+                model("chat", "Chat"),
+                image_route,
+                tts_route,
+                stt_route,
+                search_route,
+            ],
+            false,
+        );
+        let slugs: Vec<&str> = catalog["models"]
+            .as_array()
+            .expect("models")
+            .iter()
+            .filter_map(|m| m["slug"].as_str())
+            .collect();
+        assert_eq!(slugs, vec!["chat"]);
     }
 
     #[test]

@@ -260,7 +260,7 @@ impl PreparedGateway {
         extension_factory: Option<Arc<dyn GatewayExtensionFactory>>,
     ) -> anyhow::Result<Gateway> {
         let (kind, storage, sqlite_pool, postgres_pool) = self.runtime;
-        Gateway::from_storage_with_kind(
+        Box::pin(Gateway::from_storage_with_kind(
             self.config,
             storage,
             kind,
@@ -268,7 +268,7 @@ impl PreparedGateway {
             postgres_pool,
             None,
             extension_factory,
-        )
+        ))
         .await
     }
 }
@@ -288,7 +288,7 @@ impl Gateway {
     /// 返回值保留配置与连接池，可通过 `PreparedGateway::start` 继续启动。
     pub async fn prepare(mut config: GatewayConfig) -> anyhow::Result<PreparedGateway> {
         config.data_dir = crate::data_paths::resolve_data_dir(&config.data_dir)?;
-        let runtime = open_storage_runtime(&config).await?;
+        let runtime = Box::pin(open_storage_runtime(&config)).await?;
         Ok(PreparedGateway { config, runtime })
     }
 
@@ -310,6 +310,12 @@ impl Gateway {
     }
 
     pub async fn shutdown(&self) {
+        self.worker_connection_registry
+            .broadcast_server_going_away(1000, Some("platform gateway shutting down".to_owned()))
+            .await;
+        self.worker_connection_registry
+            .flush_pending_telemetry()
+            .await;
         self.lifecycle.shutdown().await;
         self.observation.shutdown().await;
         self.runtime_cache.shutdown().await;
@@ -322,7 +328,7 @@ impl Gateway {
 
     pub async fn from_storage(config: GatewayConfig, storage: DynStorage) -> anyhow::Result<Self> {
         crate::content_store::install_native_sha256();
-        Self::from_storage_with_kind(
+        Box::pin(Self::from_storage_with_kind(
             config,
             storage,
             RuntimeStorageKind::Memory,
@@ -330,7 +336,7 @@ impl Gateway {
             None,
             None,
             None,
-        )
+        ))
         .await
     }
 
@@ -340,7 +346,7 @@ impl Gateway {
         storage: DynStorage,
         network: VendorNetworkConfig,
     ) -> anyhow::Result<Self> {
-        Self::from_storage_with_kind(
+        Box::pin(Self::from_storage_with_kind(
             config,
             storage,
             RuntimeStorageKind::Memory,
@@ -348,7 +354,7 @@ impl Gateway {
             None,
             Some(network),
             None,
-        )
+        ))
         .await
     }
 
@@ -451,6 +457,8 @@ impl Gateway {
             None,
         );
         let client_installation_id = load_client_installation_id(storage.settings()).await?;
+        let instance_id =
+            crate::worker::load_instance_id(storage.settings(), &client_installation_id).await?;
         let storage = if storage_kind == RuntimeStorageKind::Postgres {
             storage
         } else {
@@ -714,11 +722,67 @@ impl Gateway {
         }
         let catalog_base_url = config.catalog_base_url.clone();
         let custom_currency = storage.money().custom_currency().await?;
+        let ephemeral_transfer_root = paths.artifacts().join("worker-ephemeral");
+        let ephemeral_transfer_store =
+            crate::worker::EphemeralTransferStore::new(&ephemeral_transfer_root);
+        let orphan_ephemeral_cleaner: Arc<
+            parking_lot::RwLock<Arc<dyn crate::worker::OrphanEphemeralFileCleaner>>,
+        > = Arc::new(parking_lot::RwLock::new(Arc::new(
+            crate::worker::LocalEphemeralTransferCleaner::new(ephemeral_transfer_root),
+        )));
+        let worker_entitlement_provider: Arc<
+            parking_lot::RwLock<Arc<dyn crate::worker::WorkerEntitlementProvider>>,
+        > = Arc::new(parking_lot::RwLock::new(Arc::new(
+            crate::worker::CeWorkerEntitlementProvider,
+        )));
+        let worker_admission_policy: Arc<
+            parking_lot::RwLock<Arc<dyn crate::worker::WorkerAdmissionPolicy>>,
+        > = Arc::new(parking_lot::RwLock::new(Arc::new(
+            crate::worker::CeSingleWorkerAdmissionPolicy,
+        )));
+        let worker_extension_registry = Arc::new(parking_lot::RwLock::new(
+            crate::worker::WorkerExtensionRegistry::default(),
+        ));
+        let worker_stream_broker =
+            crate::worker::WorkerStreamBroker::new(Arc::clone(&worker_extension_registry));
+        let worker_transfer_service = crate::worker::WorkerTransferService::new(
+            Arc::clone(&storage),
+            artifact_store.clone(),
+            ephemeral_transfer_store.clone(),
+            Arc::clone(&orphan_ephemeral_cleaner),
+        );
+        let sidecar_bootstrap = crate::worker::SidecarBootstrapManager::new();
+        let worker_auth = crate::worker::WorkerAuthService::new(
+            Arc::clone(&storage),
+            Arc::clone(&instance_id),
+            sidecar_bootstrap.clone(),
+        );
+        let worker_connection_registry: Arc<dyn crate::worker::WorkerConnectionRegistry> =
+            Arc::new(crate::worker::InMemoryWorkerConnectionRegistry::new(
+                Arc::clone(&storage),
+                Arc::clone(&instance_id),
+                crate::worker::WorkerControlSeams {
+                    admission_policy: Arc::clone(&worker_admission_policy),
+                    entitlement_provider: Arc::clone(&worker_entitlement_provider),
+                    extension_registry: Arc::clone(&worker_extension_registry),
+                },
+                crate::worker::WorkerControlPlaneConfig::default(),
+            ));
+        let worker_engine_upstream_source: Arc<
+            parking_lot::RwLock<Arc<dyn crate::worker::WorkerEngineUpstreamSource>>,
+        > = Arc::new(parking_lot::RwLock::new(Arc::new(
+            crate::worker::GitHubAudioCppSource::new(http_client.clone()),
+        )));
+        let worker_download_scheduler = Arc::new(crate::worker::WorkerDownloadScheduler::new(
+            Arc::clone(&storage),
+            Arc::clone(&worker_connection_registry),
+        ));
         let mut gw = Self {
             config,
             storage,
             storage_kind,
             client_installation_id,
+            instance_id,
             runtime_cache: runtime_cache.clone(),
             http_client,
             vendor_transport: Arc::clone(&vendor_transport),
@@ -765,6 +829,7 @@ impl Gateway {
             model_turn: model_turn::unreachable_executor(),
             web_access_run_snapshots: web_access::WebAccessRunSnapshotStore::default(),
             web_provider_registry: Arc::new(stravia_web_access::WebProviderRegistry::new()),
+            public_read_fetch_policy_hook: Arc::new(parking_lot::RwLock::new(None)),
             policy_resolver: Arc::new(crate::policy::AllowAllPolicyResolver),
             web_search_runner_state: Arc::new(tokio::sync::RwLock::new(None)),
             route_media_mutation: Arc::new(tokio::sync::Mutex::new(())),
@@ -779,6 +844,27 @@ impl Gateway {
             oauth_refresh: Arc::new(crate::admin::OAuthRefreshRuntime::default()),
             principal_admission: Arc::new(admission::PrincipalAdmission::new()),
             rpm_admission,
+            worker_delete_guard: Arc::new(parking_lot::RwLock::new(Arc::new(
+                crate::worker::NoopWorkerDeleteGuard,
+            ))),
+            maintenance_sweep_hook: Arc::new(parking_lot::RwLock::new(Arc::new(
+                crate::worker::NoopMaintenanceSweepHook,
+            ))),
+            worker_entitlement_provider,
+            worker_admission_policy,
+            worker_extension_registry,
+            worker_engine_upstream_source,
+            orphan_ephemeral_cleaner,
+            media_preprocessor_backend: Arc::new(parking_lot::RwLock::new(Arc::new(
+                stravia_media::NoopMediaPreprocessorBackend,
+            ))),
+            sidecar_bootstrap,
+            worker_auth,
+            worker_connection_registry,
+            worker_download_scheduler,
+            worker_stream_broker,
+            ephemeral_transfer_store,
+            worker_transfer_service,
             lifecycle_owner: true,
         };
         crate::startup_progress::report(
@@ -815,6 +901,45 @@ impl Gateway {
         }
         if let Some(provider) = ext.mcp_catalog_provider.take() {
             gw.mcp_catalog_provider = provider;
+        }
+        if let Some(guard) = ext.worker_delete_guard.take() {
+            *gw.worker_delete_guard.write() = guard;
+        }
+        if let Some(hook) = ext.maintenance_sweep_hook.take() {
+            *gw.maintenance_sweep_hook.write() = hook;
+        }
+        if let Some(provider) = ext.worker_entitlement_provider.take() {
+            *gw.worker_entitlement_provider.write() = provider;
+        }
+        if let Some(policy) = ext.worker_admission_policy.take() {
+            *gw.worker_admission_policy.write() = policy;
+        }
+        if let Some(backend) = ext.media_preprocessor_backend.take() {
+            *gw.media_preprocessor_backend.write() = backend;
+        }
+        if !ext.worker_extension_handlers.is_empty() {
+            *gw.worker_extension_registry.write() =
+                crate::worker::WorkerExtensionRegistry::new(ext.worker_extension_handlers)?;
+        }
+        if let Some(source) = ext.worker_engine_upstream_source.take() {
+            *gw.worker_engine_upstream_source.write() = source;
+        }
+        if !ext.web_provider_factories.is_empty() {
+            let mut registry = stravia_web_access::WebProviderRegistry::new();
+            for factory in std::mem::take(&mut ext.web_provider_factories) {
+                registry.register(factory).map_err(anyhow::Error::msg)?;
+            }
+            gw.web_provider_registry = Arc::new(registry);
+        }
+        if let Some(hook) = ext.public_read_fetch_policy_hook.take() {
+            *gw.public_read_fetch_policy_hook.write() = Some(hook);
+        }
+        {
+            let scheduler = Arc::clone(&gw.worker_download_scheduler);
+            let cancel = gw.lifecycle.cancellation.clone();
+            gw.lifecycle.spawn(async move {
+                scheduler.run_event_loop(cancel).await;
+            });
         }
         configure_gateway_extensions(
             &mut gw,
@@ -1055,8 +1180,32 @@ impl Gateway {
         }
 
         {
+            let gw_short_sweep = gw.background_clone();
+            let cancellation = gw.lifecycle.cancellation.clone();
+            gw.lifecycle.spawn(async move {
+                let mut interval = tokio::time::interval(WORKER_SHORT_LIVED_SWEEP_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = cancellation.cancelled() => return,
+                        _ = interval.tick() => {}
+                    }
+                    let now = chrono::Utc::now().timestamp_millis();
+                    let sweep = tokio::select! {
+                        _ = cancellation.cancelled() => return,
+                        result = gw_short_sweep.run_short_lived_worker_sweep_at(now) => result,
+                    };
+                    if let Err(error) = sweep {
+                        tracing::warn!(error = ?error, "short-lived worker ttl sweep failed");
+                    }
+                }
+            });
+        }
+
+        {
             let maintenance = gw.history_maintenance();
             let artifact_store = gw.artifact_store.clone();
+            let gw_retention_sweep = gw.background_clone();
             let cancellation = gw.lifecycle.cancellation.clone();
             let (sweep_sender, sweep_receiver) = tokio::sync::mpsc::channel(1);
             gw.lifecycle.spawn(
@@ -1097,6 +1246,14 @@ impl Gateway {
                         if let Err(error) = artifact_result {
                             tracing::warn!(error = ?error, "artifact ttl cleanup failed");
                         }
+                    }
+
+                    let worker_retention = tokio::select! {
+                        _ = cancellation.cancelled() => return,
+                        result = gw_retention_sweep.run_retention_worker_sweep_at(now) => result,
+                    };
+                    if let Err(error) = worker_retention {
+                        tracing::warn!(error = ?error, "worker retention sweep failed");
                     }
                 }
             });

@@ -34,6 +34,17 @@
     "allow-set-desktop-locale",
     "allow-get-desktop-update-state",
     "allow-download-product-update",
-    "allow-install-product-update"
+    "allow-install-product-update",
+    "allow-get-desktop-worker-state",
+    "allow-enable-desktop-worker",
+    "allow-disable-desktop-worker",
+    "allow-restart-desktop-worker",
+    "allow-pick-desktop-worker-path",
+    "allow-open-desktop-worker-logs",
+    "allow-check-desktop-worker-core-update",
+    "allow-install-desktop-worker-core-update",
+    "allow-import-desktop-worker-offline-package",
+    "allow-migrate-desktop-worker-runtime-root",
+    "allow-purge-desktop-worker-storage"
   ]
 }

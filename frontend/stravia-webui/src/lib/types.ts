@@ -11,6 +11,7 @@ export * from './types/plugin'
 export * from './types/money'
 export * from './types/capabilities'
 export * from './types/platform-llm'
+export * from './types/worker'
 
 export interface CredentialRule {
   id: string

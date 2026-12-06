@@ -1,6 +1,8 @@
 pub mod admin;
 mod admission;
 pub mod agent;
+pub mod audio_speech;
+pub mod audio_transcription;
 pub mod auth;
 mod compaction;
 pub mod config;
@@ -55,9 +57,41 @@ pub(crate) mod tool_execution;
 pub mod turn_chain;
 pub(crate) mod web_access;
 pub(crate) mod web_search;
+pub mod worker;
 
+pub use error::{ResourceBlocker, ResourceInUseError};
 pub use gateway::{
     Gateway, GatewayBuilder, GatewayExtensionFactory, GatewayExtensions, PreparedGateway,
     RuntimeStorageKind,
 };
+pub use web_access::{
+    PublicReadFetchPolicyDecision, PublicReadFetchPolicyHook, PublicReadFetchPolicyRequest,
+};
+pub use stravia_media::{
+    ExecutionLocation, FALLBACK_WORKER_UNAVAILABLE_TO_LOCAL, MediaOffloadError,
+    MediaPreprocessCapability, MediaPreprocessOutcome, MediaPreprocessRequest,
+    MediaPreprocessorBackend, NoopMediaPreprocessorBackend, OffloadPolicy,
+    execute_with_offload_policy,
+};
 pub(crate) use tool_execution::{PreparedMarkerExecution, StartedMarkerDelivery};
+pub use worker::{
+    AuthenticatedWorker, CE_MAX_ONLINE_WORKERS, CeSingleWorkerAdmissionPolicy,
+    CeWorkerEntitlementProvider, ConsumedStreamDelivery, ControlCloseFrame, ControlFrame,
+    ControlFrameSink, ControlFrameSource, ControlTransportError, EphemeralFileMetadata,
+    EphemeralStoreError, EphemeralTransferStore, InMemoryWorkerConnectionRegistry,
+    IssueDownloadGrantRequest, IssueUploadGrantRequest, IssuedStreamToken,
+    IssuedWorkerDownloadGrant, IssuedWorkerUploadGrant, LocalEphemeralTransferCleaner,
+    MaintenanceSweepHook, NoopEphemeralTransferCleaner, NoopMaintenanceSweepHook,
+    NoopWorkerDeleteGuard, OpenStreamRequest, OpenedCoreStream, OrphanEphemeralFileCleaner,
+    PreparedCoreStream, SidecarBootstrapManager, StoredEphemeralFile, StreamTokenBinding,
+    StreamTokenError, TransferServiceError, WorkerAdmissionPolicy, WorkerAdmissionRejection,
+    WorkerAdmissionRequest, WorkerAuthError, WorkerAuthKind, WorkerAuthService,
+    WorkerCapacityChanged, WorkerComponentJobHandle, WorkerConnectionRegistry,
+    WorkerControlPlaneConfig, WorkerControlSeams, WorkerControlStream, WorkerDeleteGuard,
+    WorkerDispatchError, WorkerEntitlementContext, WorkerEntitlementProvider, WorkerEvent,
+    WorkerExtensionContext, WorkerExtensionHandler, WorkerExtensionReconcileDecision,
+    WorkerExtensionRegistry, WorkerExtensionStreamInfo, WorkerRuntimeConnectionState,
+    WorkerRuntimeSnapshot, WorkerStream, WorkerStreamBroker, WorkerStreamFrame,
+    WorkerStreamOpenError, WorkerStreamSink, WorkerStreamSource, WorkerTaskHandle,
+    WorkerTransferService,
+};

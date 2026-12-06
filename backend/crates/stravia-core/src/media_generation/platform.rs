@@ -23,31 +23,104 @@ use crate::{
     proxy::security::Security,
 };
 
-const TOOL_ID: &str = "media-generation";
+pub(crate) const TOOL_ID: &str = "media-generation";
 pub(crate) const TOOL_NAME: &str = "StraviaGenerate";
 const LIMIT: Duration = PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT;
-const DESCRIPTION: &str = "Generate one image from `input.prompt`, optionally with up to 5 ordered JPEG/PNG/WebP `reference_images` (owned `stravia://artifacts/<artifact-id>` paths without selectors, or public HTTP(S) image URLs; max 32 MiB and 25 MP each). `aspect_ratio` and `resolution` are provider preferences, not guarantees.\nReturns `path` (reusable Artifact reference), actual dimensions, and a 15-minute `download_url`. Display the image directly with `![description](download_url)`—no extra `StraviaRead` is needed for a fresh result. Never output any `stravia://` URI in user-facing text, Markdown links, titles, or alt text; keep `path` internal for `reference_images` or `StraviaRead` (`<path>:download`) when a new link is needed. If link issuance fails after storage, the error returns the retained `artifact`; refresh its link instead of regenerating.\nWaits up to 60s before returning a `stravia://tool-executions/<id>` path; poll it via `StraviaRead` with optional `body.wait` (seconds). Cancelling stops only the local wait and may not stop upstream generation or quota use; retries can repeat generation.";
 
-pub(crate) fn input_schema() -> Value {
+const IMAGE_DESCRIPTION: &str = "Generate one image (`type: \"image\"`) from `input.prompt`, optionally with up to 5 ordered JPEG/PNG/WebP `reference_images` (owned `stravia://artifacts/<artifact-id>` paths without selectors, or public HTTP(S) image URLs; max 32 MiB and 25 MP each). `aspect_ratio` and `resolution` are provider preferences, not guarantees.\nReturns `path` (reusable Artifact reference), actual dimensions (`media.width`, `media.height`), and a 15-minute `download_url`. Display the image directly with `![description](download_url)`—no extra `StraviaRead` is needed for a fresh result.";
+
+const SPEECH_DESCRIPTION: &str = "Generate one speech audio file (`type: \"speech\"`) from `input.text` (non-empty, max 4096 characters), with optional `voice` (omitted uses the configured default voice), optional `instructions` (max 4096 characters), optional `speed` (0.25 to 4.0, default 1.0), and optional `format` (`mp3`, `wav`, `opus`, or `flac`, default `mp3`; headless `pcm` is not allowed).\nReturns `path` (reusable Artifact reference), `mime_type`, `size`, `media.duration_ms`, `voice_used`, and a 15-minute `download_url`.";
+
+const SHARED_FOOTER: &str = "Never output any `stravia://` URI in user-facing text, Markdown links, titles, or alt text; keep `path` internal for `reference_images` or `StraviaRead` (`<path>:download`) when a new link is needed. If link issuance fails after storage, the error returns the retained `artifact`; refresh its link instead of regenerating.\nWaits up to 60s before returning a `stravia://tool-executions/<id>` path; poll it via `StraviaRead` with optional `body.wait` (seconds). Cancelling stops only the local wait and may not stop upstream generation or quota use; retries can repeat generation.";
+
+pub(crate) fn render_description(image: bool, speech: bool) -> String {
+    match (image, speech) {
+        (true, false) => format!("{IMAGE_DESCRIPTION}\n{SHARED_FOOTER}"),
+        (false, true) => format!("{SPEECH_DESCRIPTION}\n{SHARED_FOOTER}"),
+        _ => format!("{IMAGE_DESCRIPTION}\n\n{SPEECH_DESCRIPTION}\n\n{SHARED_FOOTER}"),
+    }
+}
+
+fn image_input_schema() -> Value {
     json!({
-        "type":"object",
-        "properties":{
-            "type":{"type":"string","enum":["image"]},
-            "input":{
-                "type":"object",
-                "properties":{
-                    "prompt":{"type":"string","minLength":1},
-                    "aspect_ratio":{"type":"string","enum":["1:1","3:4","4:3","9:16","16:9"]},
-                    "resolution":{"type":"string","enum":["1K","2K","4K"]},
-                    "reference_images":{"type":"array","maxItems":super::execution::MAX_REFERENCE_IMAGES,"items":{"type":"string","minLength":1}}
-                },
-                "required":["prompt"],
-                "additionalProperties":false
+        "type": "object",
+        "properties": {
+            "prompt": { "type": "string", "minLength": 1 },
+            "aspect_ratio": { "type": "string", "enum": ["1:1", "3:4", "4:3", "9:16", "16:9"] },
+            "resolution": { "type": "string", "enum": ["1K", "2K", "4K"] },
+            "reference_images": {
+                "type": "array",
+                "maxItems": super::execution::MAX_REFERENCE_IMAGES,
+                "items": { "type": "string", "minLength": 1 }
             }
         },
-        "required":["type","input"],
-        "additionalProperties":false
+        "required": ["prompt"],
+        "additionalProperties": false
     })
+}
+
+fn speech_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "text": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": crate::audio_speech::MAX_SPEECH_INPUT_CHARS
+            },
+            "voice": { "type": "string", "minLength": 1 },
+            "instructions": {
+                "type": "string",
+                "maxLength": crate::audio_speech::MAX_SPEECH_INSTRUCTIONS_CHARS
+            },
+            "speed": {
+                "type": "number",
+                "minimum": crate::audio_speech::MIN_SPEECH_SPEED,
+                "maximum": crate::audio_speech::MAX_SPEECH_SPEED
+            },
+            "format": { "type": "string", "enum": ["mp3", "wav", "opus", "flac"] }
+        },
+        "required": ["text"],
+        "additionalProperties": false
+    })
+}
+
+pub(crate) fn input_schema_for(image: bool, speech: bool) -> Value {
+    match (image, speech) {
+        (true, false) => json!({
+            "type": "object",
+            "properties": {
+                "type": { "type": "string", "enum": ["image"] },
+                "input": image_input_schema()
+            },
+            "required": ["type", "input"],
+            "additionalProperties": false
+        }),
+        (false, true) => json!({
+            "type": "object",
+            "properties": {
+                "type": { "type": "string", "enum": ["speech"] },
+                "input": speech_input_schema()
+            },
+            "required": ["type", "input"],
+            "additionalProperties": false
+        }),
+        _ => json!({
+            "type": "object",
+            "properties": {
+                "type": { "type": "string", "enum": ["image", "speech"] },
+                "input": {
+                    "oneOf": [image_input_schema(), speech_input_schema()]
+                }
+            },
+            "required": ["type", "input"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+pub(crate) fn input_schema() -> Value {
+    input_schema_for(true, true)
 }
 
 #[derive(Clone)]
@@ -62,14 +135,15 @@ impl GenerateTool {
         }
     }
 
-    async fn enabled(&self, principal: &Principal) -> Result<bool, GenerationError> {
+    async fn enabled_kinds(&self, principal: &Principal) -> Result<(bool, bool), GenerationError> {
         self.gateway
             .authorize_capability(principal, crate::policy::PolicyCapability::MediaGeneration)
             .await
             .map_err(|_| {
                 GenerationError::new("authorization_failed", "Principal authorization failed")
             })?;
-        Ok(config::load(&self.gateway).await?.enabled)
+        let cfg = config::load(&self.gateway).await?;
+        Ok((cfg.image.enabled, cfg.speech.enabled))
     }
 
     async fn run(
@@ -79,11 +153,21 @@ impl GenerateTool {
         cancellation: CancellationToken,
         deadline: Instant,
     ) -> Result<Value, GenerationError> {
-        if !self.enabled(&principal).await? {
-            return Err(GenerationError::new(
-                "media_generation_disabled",
-                "Media generation is disabled",
-            ));
+        let (image_enabled, speech_enabled) = self.enabled_kinds(&principal).await?;
+        match &request {
+            execution::GenerateRequest::Image(_) if !image_enabled => {
+                return Err(GenerationError::new(
+                    "media_generation_disabled",
+                    "Image generation is disabled",
+                ));
+            }
+            execution::GenerateRequest::Speech(_) if !speech_enabled => {
+                return Err(GenerationError::new(
+                    "media_generation_disabled",
+                    "Speech generation is disabled",
+                ));
+            }
+            _ => {}
         }
         execution::generate_parsed(&self.gateway, request, principal, cancellation, deadline).await
     }
@@ -94,7 +178,7 @@ impl GenerateTool {
         context: ToolExecutionContext,
         deadline: Instant,
     ) -> Result<PlatformToolOutput, PlatformToolError> {
-        // 生图 future 包含素材收存和 Vendor 路由状态；在公开执行包装边界固定其
+        // 生成 future 包含素材收存和路由状态；在公开执行包装边界固定其
         // 地址，避免 debug 构建逐层内联搬移大型 future 耗尽工作线程栈。
         let result =
             Box::pin(self.run(request, context.principal, context.cancellation, deadline)).await;
@@ -129,7 +213,7 @@ impl PlatformTool for GenerateTool {
         true
     }
     fn description(&self) -> Option<&str> {
-        Some(DESCRIPTION)
+        Some(IMAGE_DESCRIPTION)
     }
     fn activity_label(&self) -> &str {
         "Generating media"
@@ -173,10 +257,18 @@ impl McpTool for GenerateTool {
         TOOL_NAME
     }
     fn description(&self) -> Option<&str> {
-        Some(DESCRIPTION)
+        Some(IMAGE_DESCRIPTION)
+    }
+    async fn description_for(&self, _context: &McpContext) -> Option<String> {
+        let cfg = config::load(&self.gateway).await.unwrap_or_default();
+        Some(render_description(cfg.image.enabled, cfg.speech.enabled))
     }
     fn input_schema(&self) -> Value {
         input_schema()
+    }
+    async fn input_schema_for(&self, _context: &McpContext) -> Value {
+        let cfg = config::load(&self.gateway).await.unwrap_or_default();
+        input_schema_for(cfg.image.enabled, cfg.speech.enabled)
     }
     fn deadline(&self) -> Duration {
         LIMIT
@@ -187,16 +279,18 @@ impl McpTool for GenerateTool {
     async fn platform_capability_available(&self) -> bool {
         config::load(&self.gateway)
             .await
-            .map(|cfg| cfg.enabled)
+            .map(|cfg| cfg.any_enabled())
             .unwrap_or(false)
     }
     async fn available(&self, context: &McpContext) -> Result<bool, McpToolError> {
         if !crate::mcp::bridge::api_key_allows_mcp(&self.gateway, &context.api_key_id).await? {
             return Ok(false);
         }
-        self.enabled(&Principal::new(context.api_key_id.clone()))
+        let (image, speech) = self
+            .enabled_kinds(&Principal::new(context.api_key_id.clone()))
             .await
-            .map_err(|error| McpToolError::new(error.code, error.message))
+            .map_err(|error| McpToolError::new(error.code, error.message))?;
+        Ok(image || speech)
     }
     async fn call(
         &self,
@@ -256,7 +350,7 @@ impl HookSession for GenerateSession {
         };
         if self.resolved {
             // The explicit selection is fulfilled by the hidden tool round.
-            // Do not force another image when the model receives its result.
+            // Do not force another generation when the model receives its result.
             if std::mem::take(&mut self.forced_generate) {
                 return Ok(ActionBatch::one(HookAction::PatchRequest(Box::new(
                     RequestPatch::SetToolChoice(Some(ToolChoice::Auto)),
@@ -283,12 +377,12 @@ impl HookSession for GenerateSession {
         if !explicit && !inject {
             return Ok(ActionBatch::default());
         }
-        let enabled = self
+        let (image, speech) = self
             .tool
-            .enabled(&self.principal)
+            .enabled_kinds(&self.principal)
             .await
             .map_err(|error| error.message)?;
-        if !enabled {
+        if !image && !speech {
             return Ok(if explicit {
                 ActionBatch::one(HookAction::Reject(HookRejection {
                     status: 403,
@@ -312,7 +406,90 @@ impl HookSession for GenerateSession {
                 RequestPatch::ReplaceTools(tools),
             )));
         }
-        actions.push(HookAction::ExposeTool(ToolId::new(TOOL_ID)));
+        actions.push(HookAction::ExposeGenerate { image, speech });
         Ok(ActionBatch { actions })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_schema_and_description_reflect_enabled_subtypes() {
+        let image_only = input_schema_for(true, false);
+        assert_eq!(image_only["properties"]["type"]["enum"], json!(["image"]));
+        assert!(image_only["properties"]["input"]["properties"]["prompt"].is_object());
+        assert!(image_only["properties"]["input"]["properties"]["text"].is_null());
+        let img_desc = render_description(true, false);
+        assert!(img_desc.contains("type: \"image\""));
+        assert!(!img_desc.contains("type: \"speech\""));
+
+        let speech_only = input_schema_for(false, true);
+        assert_eq!(speech_only["properties"]["type"]["enum"], json!(["speech"]));
+        assert!(speech_only["properties"]["input"]["properties"]["text"].is_object());
+        assert!(speech_only["properties"]["input"]["properties"]["prompt"].is_null());
+        assert_eq!(
+            speech_only["properties"]["input"]["properties"]["format"]["enum"],
+            json!(["mp3", "wav", "opus", "flac"])
+        );
+        let speech_desc = render_description(false, true);
+        assert!(speech_desc.contains("type: \"speech\""));
+        assert!(!speech_desc.contains("type: \"image\""));
+
+        let both = input_schema_for(true, true);
+        assert_eq!(
+            both["properties"]["type"]["enum"],
+            json!(["image", "speech"])
+        );
+        assert_eq!(
+            both["properties"]["input"]["oneOf"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let both_desc = render_description(true, true);
+        assert!(both_desc.contains("type: \"image\""));
+        assert!(both_desc.contains("type: \"speech\""));
+    }
+
+    #[test]
+    fn speech_input_validation_rejects_pcm_aac_and_unknown_fields() {
+        assert!(
+            execution::validate_input(&json!({
+                "type": "speech",
+                "input": { "text": "Hello world", "format": "mp3", "speed": 1.25 }
+            }))
+            .is_ok()
+        );
+
+        let pcm_err = execution::validate_input(&json!({
+            "type": "speech",
+            "input": { "text": "Hello world", "format": "pcm" }
+        }))
+        .unwrap_err();
+        assert_eq!(pcm_err.code, "unsupported_parameter");
+
+        let aac_err = execution::validate_input(&json!({
+            "type": "speech",
+            "input": { "text": "Hello world", "format": "aac" }
+        }))
+        .unwrap_err();
+        assert_eq!(aac_err.code, "unsupported_parameter");
+
+        let unknown_err = execution::validate_input(&json!({
+            "type": "speech",
+            "input": { "text": "Hello world", "model": "tts-1" }
+        }))
+        .unwrap_err();
+        assert_eq!(unknown_err.code, "invalid_generation_input");
+
+        let bad_type = execution::validate_input(&json!({
+            "type": "video",
+            "input": { "prompt": "cat" }
+        }))
+        .unwrap_err();
+        assert_eq!(bad_type.code, "unsupported_generation_type");
     }
 }

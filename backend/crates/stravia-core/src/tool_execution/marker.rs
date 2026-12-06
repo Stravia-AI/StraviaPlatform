@@ -79,6 +79,7 @@ impl DetachedPlatformExecution {
     fn error_result(call: PlatformToolCall, content: serde_json::Value) -> super::ToolDelivery {
         super::ToolDelivery {
             system_cancelled: false,
+            diagnostics: None,
             result: PlatformToolResult {
                 tool_id: call.tool_id,
                 call_id: call.call.id.to_string(),
@@ -298,6 +299,7 @@ impl Gateway {
         let result = if remaining_ms <= 0 {
             super::ToolDelivery {
                 system_cancelled: false,
+                diagnostics: None,
                 result: stravia_runtime_contract::hook::PlatformToolResult {
                     tool_id: stravia_runtime_contract::hook::ToolId::new("deadline"),
                     call_id: call.id.to_string(),
@@ -327,6 +329,7 @@ impl Gateway {
                 Ok(result) => result,
                 Err(_) => super::ToolDelivery {
                     system_cancelled: false,
+                    diagnostics: None,
                     result: stravia_runtime_contract::hook::PlatformToolResult {
                         tool_id: stravia_runtime_contract::hook::ToolId::new("deadline"),
                         call_id: call.id.to_string(),
@@ -353,6 +356,7 @@ impl Gateway {
                 .into(),
                 duration_ms: started.elapsed().as_millis().min(i64::MAX as u128) as i64,
                 content: Some(result.result.content.clone()),
+                diagnostics: result.diagnostics,
             });
         }
         RawMarkerDelivery {

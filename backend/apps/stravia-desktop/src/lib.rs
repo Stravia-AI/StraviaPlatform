@@ -5,6 +5,7 @@ mod product_update;
 mod startup;
 mod window_geometry;
 mod window_material;
+mod worker_sidecar;
 
 use std::{
     path::{Path, PathBuf},
@@ -87,7 +88,13 @@ struct TauriPortSwitchPublisher {
 }
 
 impl PortSwitchPublisher for TauriPortSwitchPublisher {
-    fn publish(&self, _port: u16) -> Result<(), String> {
+    fn publish(&self, port: u16) -> Result<(), String> {
+        if let Some(supervisor) = self
+            .app
+            .try_state::<Arc<worker_sidecar::supervisor::DesktopWorkerSupervisor>>()
+        {
+            supervisor.notify_port_switched(port);
+        }
         // A silent-started app may have no window to reload.
         if let Some(window) = self.app.get_webview_window("main") {
             window
@@ -247,6 +254,17 @@ pub fn run() {
             product_update::get_desktop_update_state,
             product_update::download_product_update,
             product_update::install_product_update,
+            worker_sidecar::commands::get_desktop_worker_state,
+            worker_sidecar::commands::enable_desktop_worker,
+            worker_sidecar::commands::disable_desktop_worker,
+            worker_sidecar::commands::restart_desktop_worker,
+            worker_sidecar::commands::pick_desktop_worker_path,
+            worker_sidecar::commands::open_desktop_worker_logs,
+            worker_sidecar::commands::check_desktop_worker_core_update,
+            worker_sidecar::commands::install_desktop_worker_core_update,
+            worker_sidecar::commands::import_desktop_worker_offline_package,
+            worker_sidecar::commands::migrate_desktop_worker_runtime_root,
+            worker_sidecar::commands::purge_desktop_worker_storage,
         ])
         .build(desktop_context());
 
@@ -311,25 +329,44 @@ pub fn run() {
     });
 }
 
+async fn shutdown_sidecar_before_http<F, Fut>(
+    supervisor: Option<&Arc<worker_sidecar::supervisor::DesktopWorkerSupervisor>>,
+    shutdown_http: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    // 必须在停止 HTTP 服务前先向 Sidecar 发 ServerGoingAway + 关闭 stdin，
+    // 给予 5 秒优雅排空窗口，超时强杀整棵进程树。
+    if let Some(supervisor) = supervisor {
+        supervisor.shutdown().await;
+    }
+    shutdown_http().await;
+}
+
 pub(crate) async fn shutdown_desktop(app: &tauri::AppHandle, startup: &StartupController) {
     startup.wait_for_initialization().await;
-    if let Some(runtime) = app.try_state::<Arc<DesktopGatewayRuntime>>() {
-        runtime.request_shutdown();
-    }
-    // 手动同步 HTTP 请求也在等待后台发现，必须先取消发现才能正常排空。
-    if let Some(gateway) = app.try_state::<Gateway>() {
-        gateway.request_shutdown();
-    }
-    if let Some(runtime) = app.try_state::<Arc<DesktopGatewayRuntime>>()
-        && runtime.shutdown().await.is_err()
-    {
-        tracing::warn!("desktop HTTP runtime did not stop cleanly");
-        startup.diagnostics().record(
-            "WARN",
-            "http",
-            "desktop HTTP runtime did not stop cleanly during shutdown",
-        );
-    }
+    let supervisor = app.try_state::<Arc<worker_sidecar::supervisor::DesktopWorkerSupervisor>>();
+    shutdown_sidecar_before_http(supervisor.as_deref(), || async {
+        if let Some(runtime) = app.try_state::<Arc<DesktopGatewayRuntime>>() {
+            runtime.request_shutdown();
+        }
+        // 手动同步 HTTP 请求也在等待后台发现，必须先取消发现才能正常排空。
+        if let Some(gateway) = app.try_state::<Gateway>() {
+            gateway.request_shutdown();
+        }
+        if let Some(runtime) = app.try_state::<Arc<DesktopGatewayRuntime>>()
+            && runtime.shutdown().await.is_err()
+        {
+            tracing::warn!("desktop HTTP runtime did not stop cleanly");
+            startup.diagnostics().record(
+                "WARN",
+                "http",
+                "desktop HTTP runtime did not stop cleanly during shutdown",
+            );
+        }
+    })
+    .await;
     if let Some(session) = app.try_state::<commands::NativeAdminSession>()
         && session.revoke().await.is_err()
     {
@@ -636,12 +673,25 @@ async fn initialize_desktop(
         let runtime_installed = app.manage(Arc::clone(runtime_ref));
         let update_installed = app.manage(product_update::DesktopUpdateState::default());
         let session_installed = app.manage(native_session);
+        let default_worker_runtime_root =
+            worker_sidecar::WorkerLayout::default_runtime_root(&app, &data_dir);
+        let worker_state_dir = worker_sidecar::WorkerLayout::state_dir_for_data_dir(&data_dir);
+        let worker_supervisor = worker_sidecar::supervisor::DesktopWorkerSupervisor::new_for_desktop(
+            app.clone(),
+            Gateway::clone(gateway_ref),
+            Arc::clone(runtime_ref),
+            Arc::clone(&port_store),
+            default_worker_runtime_root,
+            worker_state_dir,
+        );
+        let worker_installed = app.manage(Arc::clone(&worker_supervisor));
         anyhow::ensure!(
             port_installed
                 && gateway_installed
                 && runtime_installed
                 && update_installed
-                && session_installed,
+                && session_installed
+                && worker_installed,
             "desktop business state installation raced with another initializer"
         );
         installed = true;
@@ -680,6 +730,20 @@ async fn initialize_desktop(
         }
         runtime_ref.set_switch_publisher(Arc::new(TauriPortSwitchPublisher { app: app.clone() }));
         startup.ready(&app);
+        // 仅当持久化偏好 enabled == true 时在桌面启动后自动拉起本机 Sidecar。
+        if port_store
+            .load()
+            .map(|preferences| preferences.worker_enabled)
+            .unwrap_or(false)
+            && !startup.is_shutting_down()
+        {
+            let supervisor_for_autostart = Arc::clone(&worker_supervisor);
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = supervisor_for_autostart.auto_start_if_enabled().await {
+                    tracing::warn!(%error, "desktop worker auto-start did not launch sidecar");
+                }
+            });
+        }
         #[cfg(feature = "desktop-e2e")]
         if std::env::var_os("STRAVIA_TEST_STORAGE_FAULT").is_some() {
             use std::io::Write;
@@ -1142,7 +1206,7 @@ fn show_native_fatal_error(_message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::InstanceLock;
+    use super::{InstanceLock, shutdown_sidecar_before_http};
     use stravia_core::data_paths::DataPaths;
 
     #[test]
@@ -1162,5 +1226,169 @@ mod tests {
             .lock()
             .expect("restarted instance must acquire lock immediately after release");
         drop(reacquired);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_stops_sidecar_strictly_before_http_runtime_shutdown() {
+        use std::{
+            fs,
+            os::unix::fs::PermissionsExt,
+            path::Path,
+            sync::{Arc, Mutex},
+            time::Duration,
+        };
+
+        use async_trait::async_trait;
+        use stravia_worker_contract::{RedactedSecret, SIDECAR_BOOTSTRAP_PREFIX};
+
+        use crate::{
+            desktop_gateway_runtime::{DesktopPreferenceStore, DesktopPreferences},
+            worker_sidecar::{
+                ActiveBinaryPointer, DesktopWorkerProcessState, DesktopWorkerState,
+                LocalActiveCoreProvider, WorkerLayout,
+                supervisor::{
+                    DesktopWorkerSupervisor, SidecarHostBridge, StateEventSink, SupervisorConfig,
+                },
+            },
+        };
+
+        struct OrderingPrefs(Mutex<DesktopPreferences>);
+        impl DesktopPreferenceStore for OrderingPrefs {
+            fn load(&self) -> Result<DesktopPreferences, String> {
+                Ok(self.0.lock().expect("lock").clone())
+            }
+            fn save_fixed_port(&self, _: u16) -> Result<(), String> {
+                Ok(())
+            }
+            fn save_external_access(&self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn save_silent_start(&self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn save_worker_enabled(&self, enabled: bool) -> Result<(), String> {
+                self.0.lock().expect("lock").worker_enabled = enabled;
+                Ok(())
+            }
+            fn save_worker_runtime_root(&self, root: Option<&Path>) -> Result<(), String> {
+                self.0.lock().expect("lock").worker_runtime_root = root.map(Path::to_path_buf);
+                Ok(())
+            }
+        }
+
+        struct OrderingBridge(Arc<Mutex<Vec<String>>>);
+        #[async_trait]
+        impl SidecarHostBridge for OrderingBridge {
+            async fn ensure_managed_sidecar_worker_id(&self) -> anyhow::Result<String> {
+                Ok("worker-ordering-test".to_string())
+            }
+            fn issue_bootstrap_token(&self, _: &str) -> anyhow::Result<RedactedSecret> {
+                Ok(RedactedSecret::new(format!(
+                    "{SIDECAR_BOOTSTRAP_PREFIX}order-secret"
+                )))
+            }
+            fn clear_bootstrap_token(&self, _: &str) {
+                self.0
+                    .lock()
+                    .expect("lock")
+                    .push("sidecar_bootstrap_cleared".to_string());
+            }
+            fn current_platform_port(&self) -> u16 {
+                23471
+            }
+            async fn notify_worker_draining(&self, _: &str, _: &str) {}
+            async fn notify_server_going_away(&self, _: &str, _: &str) {
+                self.0
+                    .lock()
+                    .expect("lock")
+                    .push("sidecar_server_going_away".to_string());
+            }
+            async fn disconnect_managed_sidecar(&self, _: &str, _: &str) {}
+            fn subscribe_worker_events(
+                &self,
+            ) -> tokio::sync::broadcast::Receiver<stravia_core::worker::WorkerEvent> {
+                let (tx, rx) = tokio::sync::broadcast::channel(8);
+                drop(tx);
+                rx
+            }
+            async fn active_task_count(&self, _: &str) -> usize {
+                0
+            }
+            async fn current_update_channel(&self) -> stravia_core::admin::updates::UpdateChannel {
+                stravia_core::admin::updates::UpdateChannel::Release
+            }
+            async fn resolve_outbound_proxy(
+                &self,
+            ) -> Result<stravia_core::outbound_proxy::ResolvedOutboundProxy, String> {
+                Ok(stravia_core::outbound_proxy::ResolvedOutboundProxy::Direct)
+            }
+        }
+
+        struct NoopSink;
+        impl StateEventSink for NoopSink {
+            fn emit_state_changed(&self, _: &DesktopWorkerState) {}
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime_root = dir.path().join("worker-runtime");
+        let state_dir = dir.path().join("worker-state");
+        let layout = WorkerLayout::new(runtime_root.clone(), state_dir.clone());
+        let version_dir = layout.version_dir("0.1.0").expect("version dir");
+        fs::create_dir_all(&version_dir).expect("create version dir");
+        let bin = version_dir.join("stravia-worker");
+        fs::write(
+            &bin,
+            "#!/bin/sh\nwhile IFS= read -r line; do case \"$line\" in *'\"op\":\"shutdown\"'*) exit 0;; esac; done\nexit 0\n",
+        )
+        .expect("write script");
+        let mut perms = fs::metadata(&bin).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&bin, perms).expect("chmod");
+        layout
+            .write_active_pointer(&ActiveBinaryPointer {
+                version: "0.1.0".to_string(),
+                binary_rel_path: "stravia-worker".to_string(),
+                sha256: None,
+                updated_at_ms: 0,
+            })
+            .expect("write pointer");
+
+        let timeline = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut cfg = SupervisorConfig::new(runtime_root, state_dir);
+        cfg.shutdown_drain_timeout = Duration::from_secs(2);
+        let supervisor = DesktopWorkerSupervisor::new_with_components(
+            cfg,
+            Arc::new(OrderingPrefs(Mutex::new(DesktopPreferences::default()))),
+            Arc::new(OrderingBridge(Arc::clone(&timeline))),
+            Arc::new(LocalActiveCoreProvider),
+            Arc::new(NoopSink),
+        );
+        let _ = supervisor.enable().await.expect("enable");
+
+        let timeline_http = Arc::clone(&timeline);
+        let supervisor_check = Arc::clone(&supervisor);
+        shutdown_sidecar_before_http(Some(&supervisor), || async move {
+            assert_eq!(
+                supervisor_check.state().process_state,
+                DesktopWorkerProcessState::Stopped,
+                "sidecar must already be stopped before HTTP shutdown begins"
+            );
+            timeline_http
+                .lock()
+                .expect("lock")
+                .push("http_runtime_shutdown".to_string());
+        })
+        .await;
+
+        let recorded = timeline.lock().expect("lock").clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "sidecar_server_going_away",
+                "sidecar_bootstrap_cleared",
+                "http_runtime_shutdown",
+            ]
+        );
     }
 }

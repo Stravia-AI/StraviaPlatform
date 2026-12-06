@@ -22,10 +22,52 @@ pub enum FetchErrorCode {
     ResponseTooLarge,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchTransportFailure {
+    ProxyUnavailable,
+    ProxyConnect,
+    Connect,
+    Tls,
+    Timeout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage1EscalationReason {
+    Http401,
+    Http403,
+    Http429,
+    Http503,
+    WafChallenge,
+    SpaEmpty,
+    SpaShort,
+    ConnectError,
+    TlsError,
+    Timeout,
+}
+
+impl Stage1EscalationReason {
+    #[must_use]
+    pub const fn as_fallback_reason(self) -> &'static str {
+        match self {
+            Self::Http401 => "http_401_upgraded",
+            Self::Http403 => "http_403_upgraded",
+            Self::Http429 => "http_429_upgraded",
+            Self::Http503 => "http_503_upgraded",
+            Self::WafChallenge => "waf_challenge_upgraded",
+            Self::SpaEmpty => "spa_empty_upgraded",
+            Self::SpaShort => "spa_short_upgraded",
+            Self::ConnectError => "http_connect_error_upgraded",
+            Self::TlsError => "http_tls_error_upgraded",
+            Self::Timeout => "http_timeout_upgraded",
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct FetchError {
     code: FetchErrorCode,
+    transport_failure: Option<FetchTransportFailure>,
     message: String,
 }
 
@@ -35,11 +77,55 @@ impl FetchError {
         self.code
     }
 
+    #[must_use]
+    pub fn transport_failure(&self) -> Option<FetchTransportFailure> {
+        self.transport_failure
+    }
+
+    /// Returns `Some(Stage1EscalationReason)` only when a builtin Stage-1 transport error
+    /// qualifies for conditional Stage-2 escalation under T1.
+    ///
+    /// Invalid/SSRF URLs and explicit/system proxy unavailability or proxy connection
+    /// failures MUST NOT escalate or fall back to direct.
+    #[must_use]
+    pub fn stage1_escalation_reason(&self) -> Option<Stage1EscalationReason> {
+        if self.code != FetchErrorCode::Unavailable {
+            return None;
+        }
+        match self.transport_failure? {
+            FetchTransportFailure::Connect => Some(Stage1EscalationReason::ConnectError),
+            FetchTransportFailure::Tls => Some(Stage1EscalationReason::TlsError),
+            FetchTransportFailure::Timeout => Some(Stage1EscalationReason::Timeout),
+            FetchTransportFailure::ProxyUnavailable | FetchTransportFailure::ProxyConnect => None,
+        }
+    }
+
     fn new(code: FetchErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
+            transport_failure: None,
             message: message.into(),
         }
+    }
+
+    pub fn with_transport(
+        code: FetchErrorCode,
+        transport_failure: FetchTransportFailure,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            transport_failure: Some(transport_failure),
+            message: message.into(),
+        }
+    }
+
+    pub fn proxy_unavailable(message: impl Into<String>) -> Self {
+        Self::with_transport(
+            FetchErrorCode::Unavailable,
+            FetchTransportFailure::ProxyUnavailable,
+            message,
+        )
     }
 
     fn invalid_url(value: &str) -> Self {
@@ -133,11 +219,16 @@ pub fn convert_read_bytes(
 type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 trait HttpBackend: Sync {
+    fn resolve_proxy(&self, _url: &Url) -> Result<resource::FetchProxyTarget, FetchError> {
+        Ok(resource::FetchProxyTarget::Direct)
+    }
+
     fn resolve<'a>(&'a self, url: &'a Url) -> BackendFuture<'a, Result<Vec<IpAddr>, FetchError>>;
 
     fn get<'a>(
         &'a self,
         url: &'a Url,
+        proxy: &'a resource::FetchProxyTarget,
         addresses: &'a [IpAddr],
     ) -> BackendFuture<'a, Result<HttpResponse, FetchError>>;
 }
@@ -146,6 +237,7 @@ struct HttpResponse {
     status: u16,
     content_type: Option<String>,
     location: Option<String>,
+    headers_waf_challenge: bool,
     body: Vec<u8>,
 }
 
@@ -153,13 +245,18 @@ async fn get_redirects(
     mut url: Url,
     http: &impl HttpBackend,
     redirect_limit: usize,
-) -> Result<(Url, HttpResponse), FetchError> {
+) -> Result<(Url, HttpResponse, u32), FetchError> {
     for redirect_count in 0..=redirect_limit {
         policy::validate_parsed_url(&url)?;
-        let addresses = resolve_public_addresses(&url, http).await?;
-        let response = http.get(&url, &addresses).await?;
+        let proxy_target = http.resolve_proxy(&url)?;
+        let addresses = match &proxy_target {
+            resource::FetchProxyTarget::Direct => resolve_public_addresses(&url, http).await?,
+            resource::FetchProxyTarget::Proxy { .. } => Vec::new(),
+        };
+        let response = http.get(&url, &proxy_target, &addresses).await?;
+        let attempts = (redirect_count + 1) as u32;
         if !(300..400).contains(&response.status) {
-            return Ok((url, response));
+            return Ok((url, response, attempts));
         }
         if redirect_count == redirect_limit {
             return Err(FetchError::unavailable("HTTP redirect limit exceeded"));
@@ -244,6 +341,36 @@ pub(super) fn build_pinned_direct_client(
         .map_err(|error| FetchError::unavailable(format!("{label} client failed: {error}")))
 }
 
+pub(super) fn build_proxied_client(
+    proxy_url: &Url,
+    force_http1: bool,
+    timeout: Duration,
+    label: &str,
+) -> Result<reqwest::Client, FetchError> {
+    let proxy = reqwest::Proxy::all(proxy_url.as_str()).map_err(|error| {
+        FetchError::with_transport(
+            FetchErrorCode::Unavailable,
+            FetchTransportFailure::ProxyUnavailable,
+            format!("{label} proxy configuration is invalid: {error}"),
+        )
+    })?;
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(proxy)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout);
+    if force_http1 {
+        builder = builder.http1_only();
+    }
+    builder.build().map_err(|error| {
+        FetchError::with_transport(
+            FetchErrorCode::Unavailable,
+            FetchTransportFailure::ProxyUnavailable,
+            format!("{label} client failed: {error}"),
+        )
+    })
+}
+
 pub(super) async fn send_verified_get(
     client: &reqwest::Client,
     url: &Url,
@@ -256,7 +383,7 @@ pub(super) async fn send_verified_get(
         "http",
     )
     .await
-    .map_err(|error| FetchError::unavailable(format!("{label} request failed: {error}")))?;
+    .map_err(|error| map_reqwest_send_error(&error, false, label))?;
     let connected = response.remote_addr().ok_or_else(|| {
         FetchError::unavailable(format!("{label} connection omitted its remote address"))
     })?;
@@ -268,6 +395,167 @@ pub(super) async fn send_verified_get(
         return Err(FetchError::invalid_url(url.as_str()));
     }
     Ok((response, exchange))
+}
+
+pub(super) async fn send_proxied_get(
+    client: &reqwest::Client,
+    url: &Url,
+    label: &str,
+) -> Result<(reqwest::Response, Option<crate::wire::Exchange>), FetchError> {
+    crate::wire::send(
+        client.get(url.as_str()),
+        stravia_runtime_contract::wire_debug::current(),
+        "http",
+    )
+    .await
+    .map_err(|error| map_reqwest_send_error(&error, true, label))
+}
+
+fn error_chain_indicates_tls(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(node) = current {
+        let lower = node.to_string().to_ascii_lowercase();
+        if lower.contains("tls")
+            || lower.contains("ssl")
+            || lower.contains("certificate")
+            || lower.contains("handshake")
+            || lower.contains("rustls")
+        {
+            return true;
+        }
+        current = node.source();
+    }
+    false
+}
+
+fn map_reqwest_send_error(error: &reqwest::Error, via_proxy: bool, label: &str) -> FetchError {
+    let failure = if error.is_timeout() {
+        FetchTransportFailure::Timeout
+    } else if error_chain_indicates_tls(error) {
+        FetchTransportFailure::Tls
+    } else if via_proxy {
+        FetchTransportFailure::ProxyConnect
+    } else {
+        FetchTransportFailure::Connect
+    };
+    FetchError::with_transport(
+        FetchErrorCode::Unavailable,
+        failure,
+        format!("{label} request failed: {error}"),
+    )
+}
+
+/// Evaluates whether a builtin Stage-1 HTTP response qualifies for T1 Stage-2 escalation.
+///
+/// Escalates ONLY on:
+/// - Anti-bot/block HTTP statuses (`401`, `403`, `429`, `503`) or typical WAF/JS challenge signals
+/// - `2xx` HTML where extracted readable text is empty, or `< 200` chars with SPA script/JS challenge hints
+///
+/// NEVER escalates on `404`, `410`, normal static `2xx` HTML, or non-HTML `2xx` payloads.
+#[must_use]
+pub fn classify_stage1_http_escalation(
+    status: u16,
+    content_type: &str,
+    headers_waf_challenge: bool,
+    body: &[u8],
+    extracted_text: Option<&str>,
+) -> Option<Stage1EscalationReason> {
+    if status == 404 || status == 410 {
+        return None;
+    }
+    match status {
+        401 => return Some(Stage1EscalationReason::Http401),
+        403 => return Some(Stage1EscalationReason::Http403),
+        429 => return Some(Stage1EscalationReason::Http429),
+        503 => return Some(Stage1EscalationReason::Http503),
+        _ => {}
+    }
+    if !(200..300).contains(&status) {
+        if headers_waf_challenge {
+            return Some(Stage1EscalationReason::WafChallenge);
+        }
+        let decoded = extract::decode_lossy(body, content_type).text;
+        if body_has_waf_or_js_challenge(&decoded) {
+            return Some(Stage1EscalationReason::WafChallenge);
+        }
+        return None;
+    }
+    if headers_waf_challenge {
+        return Some(Stage1EscalationReason::WafChallenge);
+    }
+    let decoded = extract::decode_lossy(body, content_type).text;
+    let is_html = resource::is_html_content(content_type)
+        || matches!(extract::classify(content_type, &decoded), ContentKind::Html);
+    if !is_html {
+        return None;
+    }
+    let text = extracted_text.unwrap_or_default().trim();
+    let char_count = text.chars().count();
+    if char_count < 200 && body_has_waf_or_js_challenge(&decoded) {
+        return Some(Stage1EscalationReason::WafChallenge);
+    }
+    if char_count == 0 {
+        return Some(Stage1EscalationReason::SpaEmpty);
+    }
+    if char_count < 200 && body_has_spa_shell_hints(&decoded) {
+        return Some(Stage1EscalationReason::SpaShort);
+    }
+    None
+}
+
+fn body_has_waf_or_js_challenge(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    [
+        "cf-browser-verification",
+        "/cdn-cgi/challenge-platform/",
+        "_cf_chl_opt",
+        "attention required! | cloudflare",
+        "just a moment...",
+        "checking your browser before accessing",
+        "enable javascript and cookies to continue",
+        "please enable javascript",
+        "please turn on javascript",
+        "ddos-guard",
+        "sucuri website firewall",
+        "incapsula incident",
+        "_pxcaptcha",
+        "cf-turnstile",
+        "x-amzn-waf",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn body_has_spa_shell_hints(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    if !lower.contains("<script") {
+        return false;
+    }
+    [
+        "id=\"root\"",
+        "id='root'",
+        "id=\"app\"",
+        "id='app'",
+        "id=\"__next\"",
+        "id='__next'",
+        "id=\"__nuxt\"",
+        "id='__nuxt'",
+        "data-reactroot",
+        "ng-version",
+        "__next_data__",
+        "__nuxt__",
+        "window.__",
+        "type=\"module\"",
+        "type='module'",
+        "<noscript",
+        "<script src=",
+        "bundle.js",
+        "main.js",
+        "app.js",
+        "location.replace",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 #[cfg(test)]
@@ -295,6 +583,7 @@ mod tests {
                     status: 200,
                     content_type: Some(content_type.into()),
                     location: None,
+                    headers_waf_challenge: false,
                     body: body.into(),
                 }])),
                 requests: AtomicUsize::new(0),
@@ -320,6 +609,7 @@ mod tests {
         fn get<'a>(
             &'a self,
             url: &'a Url,
+            _proxy: &'a resource::FetchProxyTarget,
             _addresses: &'a [IpAddr],
         ) -> BackendFuture<'a, Result<HttpResponse, FetchError>> {
             self.requests.fetch_add(1, Ordering::Relaxed);

@@ -793,12 +793,15 @@ async fn antigravity_independent_image_recovery_case(
             balance: Some("latency_preference".into()),
             targets: vec![crate::db::models::CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: model.into(),
                 enabled: true,
                 priority: Some(0),
                 first_token_timeout_ms: None,
                 target_retry_budget: Some(retry_budget),
                 target_cooldown_ms: Some(0),
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -2170,6 +2173,12 @@ impl crate::storage::Storage for PeerRefreshObservedStorage {
     }
     fn settings(&self) -> &dyn crate::storage::SettingsStore {
         self.inner.settings()
+    }
+    fn workers(&self) -> &dyn crate::storage::WorkerStore {
+        self.inner.workers()
+    }
+    fn audio_transcript_derivatives(&self) -> &dyn crate::storage::AudioTranscriptDerivativeStore {
+        self.inner.audio_transcript_derivatives()
     }
     fn money(&self) -> &dyn crate::storage::traits::MoneyStore {
         self.inner.money()
@@ -4228,12 +4237,15 @@ async fn model_sync_recovers_missing_model_when_route_keeps_stale_overridden_eff
             balance: None,
             targets: vec![CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: "gpt-6.2-sol".into(),
                 enabled: true,
                 priority: Some(0),
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: vec![ThinkingLevelMapping {
                     level: ThinkingLevel::Max,

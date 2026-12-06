@@ -35,6 +35,7 @@ export type ObservationTab = (typeof OBSERVATION_TABS)[number]
 export interface ObservationWorkspacePersistedState {
   activeTab: ObservationTab
   providerFilter: string
+  workerFilter: string
   modelFilter: string
   apiKeyFilter: string
   statusFilter: string
@@ -127,6 +128,7 @@ export interface ObservationWorkspaceSnapshot {
   liveWindow: boolean
   activeTab: string
   providerFilter: string
+  workerFilter: string
   modelFilter: string
   apiKeyFilter: string
   statusFilter: string
@@ -288,6 +290,7 @@ export class ObservationWorkspaceController {
 
   #activeTab = 'interactions'
   #providerFilter = 'all'
+  #workerFilter = 'all'
   #modelFilter = 'all'
   #apiKeyFilter = 'all'
   #statusFilter = 'all'
@@ -377,6 +380,7 @@ export class ObservationWorkspaceController {
     return {
       activeTab,
       providerFilter: this.#providerFilter,
+      workerFilter: this.#workerFilter,
       modelFilter: this.#modelFilter,
       apiKeyFilter: this.#apiKeyFilter,
       statusFilter: this.#statusFilter,
@@ -397,6 +401,7 @@ export class ObservationWorkspaceController {
       this.#activeTab = state.activeTab
     }
     if (typeof state.providerFilter === 'string') this.#providerFilter = state.providerFilter
+    if (typeof state.workerFilter === 'string') this.#workerFilter = state.workerFilter
     if (typeof state.modelFilter === 'string') this.#modelFilter = state.modelFilter
     if (typeof state.apiKeyFilter === 'string') this.#apiKeyFilter = state.apiKeyFilter
     if (typeof state.statusFilter === 'string') this.#statusFilter = state.statusFilter
@@ -590,6 +595,7 @@ export class ObservationWorkspaceController {
 
   clearFilters(): void {
     this.#providerFilter = 'all'
+    this.#workerFilter = 'all'
     this.#modelFilter = 'all'
     this.#apiKeyFilter = 'all'
     this.#statusFilter = 'all'
@@ -602,6 +608,11 @@ export class ObservationWorkspaceController {
 
   setProviderFilter(value: string): void {
     this.#providerFilter = value
+    this.#publish()
+  }
+
+  setWorkerFilter(value: string): void {
+    this.#workerFilter = value
     this.#publish()
   }
 
@@ -885,6 +896,7 @@ export class ObservationWorkspaceController {
       end_at: this.#windowEnd,
       live_window: this.#liveWindow,
       provider: this.#providerFilter === 'all' ? undefined : this.#providerFilter,
+      worker: this.#workerFilter === 'all' ? undefined : this.#workerFilter,
       model: this.#modelFilter === 'all' ? undefined : this.#modelFilter,
       api_key: this.#apiKeyFilter === 'all' ? undefined : this.#apiKeyFilter,
       type: this.#clientErrorTypeFilter === 'all' ? undefined : this.#clientErrorTypeFilter,
@@ -898,6 +910,7 @@ export class ObservationWorkspaceController {
       end_at: this.#windowEnd,
       live_window: this.#liveWindow,
       provider: this.#providerFilter === 'all' ? undefined : this.#providerFilter,
+      worker: this.#workerFilter === 'all' ? undefined : this.#workerFilter,
       model: this.#modelFilter === 'all' ? undefined : this.#modelFilter,
       api_key: this.#apiKeyFilter === 'all' ? undefined : this.#apiKeyFilter,
       outcome: this.#upstreamErrorOutcomeFilter === 'all' ? undefined : this.#upstreamErrorOutcomeFilter,
@@ -1030,6 +1043,7 @@ export class ObservationWorkspaceController {
       end_at: this.#windowEnd,
       limit: OBSERVATION_BATCH_SIZE,
       provider: this.#providerFilter === 'all' ? undefined : this.#providerFilter,
+      worker: this.#workerFilter === 'all' ? undefined : this.#workerFilter,
       model: this.#modelFilter === 'all' ? undefined : this.#modelFilter,
       api_key: this.#apiKeyFilter === 'all' ? undefined : this.#apiKeyFilter,
       status: this.#statusFilter === 'all' ? undefined : this.#statusFilter,
@@ -1722,6 +1736,7 @@ export class ObservationWorkspaceController {
       liveWindow: this.#liveWindow,
       activeTab: this.#activeTab,
       providerFilter: this.#providerFilter,
+      workerFilter: this.#workerFilter,
       modelFilter: this.#modelFilter,
       apiKeyFilter: this.#apiKeyFilter,
       statusFilter: this.#statusFilter,
@@ -1730,6 +1745,7 @@ export class ObservationWorkspaceController {
       activeFilterCount:
         [
           this.#providerFilter,
+          this.#workerFilter,
           this.#modelFilter,
           this.#apiKeyFilter,
           ...(this.#activeTab === 'interactions' ? [this.#statusFilter] : []),

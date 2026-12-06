@@ -1139,7 +1139,10 @@ def _route_with_targets(
             "model_id": model,
             "purpose": "inference",
             "display_name": f"{model} display",
-            "targets": targets,
+            "targets": [
+                {"backend_kind": "provider", **t} if "backend_kind" not in t else t
+                for t in targets
+            ],
         },
         headers=env["auth"],
     )
@@ -2005,6 +2008,7 @@ def test_upstream_errors_include_capability_attempts(admin_env: dict[str, Any]) 
                 "purpose": "inference",
                 "targets": [
                     {
+                        "backend_kind": "provider",
                         "provider_id": vision_provider,
                         "model": "gpt-4o-mini",
                         "first_token_timeout_ms": 120_000,

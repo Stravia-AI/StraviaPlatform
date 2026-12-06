@@ -249,12 +249,15 @@ async fn provider_route_and_key(
             balance: None,
             targets: vec![stravia_core::db::models::CreateTarget {
                 provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
                 model: upstream_model.to_string(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -2310,15 +2313,9 @@ async fn deepseek_builtin_applies_thinking_and_tool_history_on_the_real_wire() -
             &route,
             stravia_core::db::models::UpdateRoute {
                 targets: Some(vec![stravia_core::db::models::CreateTarget {
-                    provider_id: target.provider_id().to_string(),
-                    model: target.model().to_string(),
-                    enabled: target.enabled,
-                    priority: Some(target.priority),
-                    first_token_timeout_ms: Some(target.first_token_timeout_ms),
-                    target_retry_budget: Some(target.target_retry_budget),
-                    target_cooldown_ms: Some(target.target_cooldown_ms),
                     config_mode: None,
                     thinking_level_map,
+                    ..stravia_core::db::models::CreateTarget::from_target_config(target)
                 }]),
                 ..Default::default()
             },
@@ -2945,12 +2942,15 @@ async fn manually_installed_devin_discovers_families_assigns_a_router_and_stream
             balance: None,
             targets: vec![stravia_core::db::models::CreateTarget {
                 provider_id: provider.id,
+                worker_id: None,
+                worker_engine_id: None,
                 model: "claude-opus-4.8".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],

@@ -1494,12 +1494,15 @@ async fn catalog_provider_without_dedicated_vendor_adapter_reaches_upstream() {
             balance: None,
             targets: vec![crate::db::models::CreateTarget {
                 provider_id: provider.id,
+                worker_id: None,
+                worker_engine_id: None,
                 model: "glm-5".into(),
                 enabled: true,
                 priority: None,
                 first_token_timeout_ms: None,
                 target_retry_budget: None,
                 target_cooldown_ms: None,
+                max_queue_wait_ms: None,
                 config_mode: None,
                 thinking_level_map: Vec::new(),
             }],
@@ -1722,15 +1725,8 @@ async fn unrepresentable_thinking_mapping_uses_nearest_protocol_supported_level(
             selection_strategy: route.balance.clone(),
             is_enabled: route.is_enabled,
             targets: Some(vec![CreateTarget {
-                provider_id: route.targets[0].provider_id().clone().into(),
-                model: route.targets[0].model().clone().into(),
-                enabled: route.targets[0].enabled,
-                priority: Some(route.targets[0].priority),
-                first_token_timeout_ms: Some(route.targets[0].first_token_timeout_ms),
-                target_retry_budget: Some(route.targets[0].target_retry_budget),
-                target_cooldown_ms: Some(route.targets[0].target_cooldown_ms),
-                config_mode: None,
                 thinking_level_map: map,
+                ..CreateTarget::from_target_config(&route.targets[0])
             }]),
             default_thinking_level: None,
             billing: None,
@@ -1829,15 +1825,8 @@ async fn explicit_thinking_is_omitted_when_the_route_opens_no_levels() {
                 row.control = stravia_runtime_contract::thinking::TargetThinkingControl::Hidden;
             }
             crate::db::models::CreateTarget {
-                provider_id: target.provider_id().clone().into(),
-                model: target.model().clone().into(),
-                enabled: target.enabled,
-                priority: Some(target.priority),
-                first_token_timeout_ms: Some(target.first_token_timeout_ms),
-                target_retry_budget: Some(target.target_retry_budget),
-                target_cooldown_ms: Some(target.target_cooldown_ms),
-                config_mode: None,
                 thinking_level_map: map,
+                ..crate::db::models::CreateTarget::from_target_config(target)
             }
         })
         .collect();
@@ -1929,15 +1918,8 @@ async fn failover_remaps_the_same_clamped_level_for_the_next_target() {
                 value: if index == 0 { "low" } else { "high" }.into(),
             };
             crate::db::models::CreateTarget {
-                provider_id: target.provider_id().clone().into(),
-                model: target.model().clone().into(),
-                enabled: target.enabled,
-                priority: Some(target.priority),
-                first_token_timeout_ms: Some(target.first_token_timeout_ms),
-                target_retry_budget: Some(target.target_retry_budget),
-                target_cooldown_ms: Some(target.target_cooldown_ms),
-                config_mode: None,
                 thinking_level_map: map,
+                ..crate::db::models::CreateTarget::from_target_config(target)
             }
         })
         .collect();

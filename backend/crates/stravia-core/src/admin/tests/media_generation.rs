@@ -9,7 +9,9 @@ use crate::db::models::{
     CreateProviderRecord, CreateRoute, CreateTarget, Provider, RouteConfig, UpdateRoute,
     UpsertOAuthCredential,
 };
-use crate::media_generation::{ImageGenerationConfig, MediaGenerationConfig};
+use crate::media_generation::{
+    ImageGenerationConfig, MediaGenerationConfig, MediaGenerationKind, SpeechGenerationConfig,
+};
 use crate::provider_models::CreateManualProviderModel;
 use serde_json::json;
 
@@ -162,23 +164,29 @@ impl GenerationRouteFixture {
                 targets: vec![
                     CreateTarget {
                         provider_id: self.compatible_provider.id.clone(),
+                        worker_id: None,
+                        worker_engine_id: None,
                         model: CODEX_MODEL.into(),
                         enabled: true,
                         priority: Some(17),
                         first_token_timeout_ms: Some(1_234),
                         target_retry_budget: Some(2),
                         target_cooldown_ms: Some(5_678),
+                        max_queue_wait_ms: None,
                         config_mode: None,
                         thinking_level_map: Vec::new(),
                     },
                     CreateTarget {
                         provider_id: self.incompatible_provider.id.clone(),
+                        worker_id: None,
+                        worker_engine_id: None,
                         model: CODEX_MODEL.into(),
                         enabled: incompatible_enabled,
                         priority: Some(-3),
                         first_token_timeout_ms: Some(4_321),
                         target_retry_budget: Some(1),
                         target_cooldown_ms: Some(8_765),
+                        max_queue_wait_ms: None,
                         config_mode: None,
                         thinking_level_map: Vec::new(),
                     },
@@ -191,10 +199,11 @@ impl GenerationRouteFixture {
 
     fn config(route: &RouteConfig, enabled: bool) -> MediaGenerationConfig {
         MediaGenerationConfig {
-            enabled,
             image: ImageGenerationConfig {
+                enabled,
                 route_id: Some(route.model_id.clone().into()),
             },
+            speech: SpeechGenerationConfig::default(),
         }
     }
 
@@ -202,17 +211,13 @@ impl GenerationRouteFixture {
         route
             .targets
             .iter()
-            .map(|target| CreateTarget {
-                provider_id: target.provider_id().clone().into(),
-                model: target.model().clone().into(),
-                enabled: target.enabled
-                    || target.provider_id().as_str() == self.incompatible_provider.id.as_str(),
-                priority: Some(target.priority),
-                first_token_timeout_ms: Some(target.first_token_timeout_ms),
-                target_retry_budget: Some(target.target_retry_budget),
-                target_cooldown_ms: Some(target.target_cooldown_ms),
-                config_mode: Some(target.config_mode),
-                thinking_level_map: target.thinking_level_map.clone(),
+            .map(|target| {
+                let mut created = CreateTarget::from_target_config(target);
+                created.enabled = target.enabled
+                    || target
+                        .provider_id()
+                        .is_some_and(|id| id.as_str() == self.incompatible_provider.id.as_str());
+                created
             })
             .collect()
     }
@@ -227,14 +232,16 @@ async fn route_qualification_is_atomic_and_a_stale_binding_can_be_disabled() -> 
     let saved = admin
         .update_media_generation_config(GenerationRouteFixture::config(&eligible_route, true))
         .await?;
-    assert!(saved.validation.valid);
+    assert!(saved.validation.image.valid);
     assert_eq!(
         saved.config.image.route_id.as_deref(),
         Some("public-image-model")
     );
 
     let mixed_route = fixture.create_route("mixed-image-model", true).await?;
-    let eligible = admin.list_eligible_media_generation_routes().await?;
+    let eligible = admin
+        .list_eligible_media_generation_routes(MediaGenerationKind::Image)
+        .await?;
     let listed = eligible
         .iter()
         .find(|route| route.id == eligible_route.model_id.as_str())
@@ -257,7 +264,11 @@ async fn route_qualification_is_atomic_and_a_stale_binding_can_be_disabled() -> 
     let primary = persisted_route
         .targets
         .iter()
-        .find(|target| target.provider_id().as_str() == fixture.compatible_provider.id.as_str())
+        .find(|target| {
+            target
+                .provider_id()
+                .is_some_and(|id| id.as_str() == fixture.compatible_provider.id.as_str())
+        })
         .expect("image-capable Target");
     assert_eq!(
         (
@@ -271,7 +282,11 @@ async fn route_qualification_is_atomic_and_a_stale_binding_can_be_disabled() -> 
     let standby = persisted_route
         .targets
         .iter()
-        .find(|target| target.provider_id().as_str() == fixture.incompatible_provider.id.as_str())
+        .find(|target| {
+            target
+                .provider_id()
+                .is_some_and(|id| id.as_str() == fixture.incompatible_provider.id.as_str())
+        })
         .expect("disabled incompatible Target");
     assert!(!standby.enabled);
     assert_eq!(
@@ -291,13 +306,13 @@ async fn route_qualification_is_atomic_and_a_stale_binding_can_be_disabled() -> 
         .expect_err("an enabled incompatible Target must reject the whole binding");
     assert_eq!(error.code, "media_generation_target_incompatible");
     let after_rejection = admin.get_media_generation_config().await?;
-    assert!(after_rejection.config.enabled);
+    assert!(after_rejection.config.image.enabled);
     assert_eq!(
         after_rejection.config.image.route_id.as_deref(),
         Some("public-image-model"),
         "a rejected binding must not overwrite the active configuration"
     );
-    assert!(after_rejection.validation.valid);
+    assert!(after_rejection.validation.image.valid);
 
     admin
         .update_model(
@@ -309,22 +324,22 @@ async fn route_qualification_is_atomic_and_a_stale_binding_can_be_disabled() -> 
         )
         .await?;
     let stale = admin.get_media_generation_config().await?;
-    assert!(!stale.validation.valid);
+    assert!(!stale.validation.image.valid);
     assert_eq!(
-        stale.validation.code,
+        stale.validation.image.code,
         Some("media_generation_target_incompatible")
     );
 
     let disabled = admin
         .update_media_generation_config(GenerationRouteFixture::config(&eligible_route, false))
         .await?;
-    assert!(!disabled.config.enabled);
+    assert!(!disabled.config.image.enabled);
     assert_eq!(
         disabled.config.image.route_id.as_deref(),
         Some("public-image-model")
     );
     let persisted_disabled = admin.get_media_generation_config().await?;
-    assert!(!persisted_disabled.config.enabled);
+    assert!(!persisted_disabled.config.image.enabled);
     assert_eq!(fixture.upstream_calls.load(Ordering::SeqCst), 0);
     Ok(())
 }
@@ -348,7 +363,12 @@ async fn image_reference_blocks_text_even_when_disabled_until_explicitly_cleared
         )
         .await
         .expect_err("disabled image generation still holds its Route reference");
-    assert!(error.to_string().contains("ROUTE_IMAGE_GENERATION_BOUND"));
+    let in_use = error
+        .downcast_ref::<crate::ResourceInUseError>()
+        .expect("bound route purpose change returns ResourceInUseError");
+    assert_eq!(in_use.blockers.len(), 1);
+    assert_eq!(in_use.blockers[0].kind, "media_generation");
+    assert_eq!(in_use.blockers[0].id, "image");
     assert_eq!(
         admin.get_model(&route.model_id).await?.purpose,
         Some(crate::db::models::RoutePurpose::ImageGeneration)
@@ -356,11 +376,14 @@ async fn image_reference_blocks_text_even_when_disabled_until_explicitly_cleared
 
     let cleared = admin
         .update_media_generation_config(MediaGenerationConfig {
-            enabled: false,
-            image: ImageGenerationConfig { route_id: None },
+            image: ImageGenerationConfig {
+                enabled: false,
+                route_id: None,
+            },
+            speech: SpeechGenerationConfig::default(),
         })
         .await?;
-    assert!(!cleared.config.enabled);
+    assert!(!cleared.config.image.enabled);
     assert!(cleared.config.image.route_id.is_none());
     admin
         .update_model(
@@ -373,7 +396,7 @@ async fn image_reference_blocks_text_even_when_disabled_until_explicitly_cleared
         .await?;
     assert!(
         admin
-            .list_eligible_media_generation_routes()
+            .list_eligible_media_generation_routes(MediaGenerationKind::Image)
             .await?
             .iter()
             .all(|candidate| candidate.id != route.model_id.as_str())
@@ -412,7 +435,7 @@ async fn modality_filter_excludes_only_mismatches_before_real_adapter_validation
         .update_media_generation_config(GenerationRouteFixture::config(&route, true))
         .await?;
     assert!(
-        saved.validation.valid,
+        saved.validation.image.valid,
         "mismatched incompatible Target is excluded before adapter validation"
     );
     let retained = admin.get_model(&route.model_id).await?;
@@ -421,7 +444,9 @@ async fn modality_filter_excludes_only_mismatches_before_real_adapter_validation
         retained
             .targets
             .iter()
-            .find(|target| target.provider_id().as_str() == provider_id)
+            .find(|target| target
+                .provider_id()
+                .is_some_and(|id| id.as_str() == provider_id))
             .unwrap()
             .purpose_mismatch
     );
@@ -442,7 +467,7 @@ async fn modality_filter_excludes_only_mismatches_before_real_adapter_validation
         .await?;
     let invalid = admin.get_media_generation_config().await?;
     assert_eq!(
-        invalid.validation.code,
+        invalid.validation.image.code,
         Some("media_generation_target_incompatible")
     );
     for provider_id in [
@@ -465,14 +490,14 @@ async fn modality_filter_excludes_only_mismatches_before_real_adapter_validation
             .await?;
     }
     let drifted = admin.get_media_generation_config().await?;
-    assert!(!drifted.validation.valid);
+    assert!(!drifted.validation.image.valid);
     assert_eq!(
-        drifted.validation.code,
+        drifted.validation.image.code,
         Some("media_generation_targets_purpose_mismatch")
     );
     assert!(
         admin
-            .list_eligible_media_generation_routes()
+            .list_eligible_media_generation_routes(MediaGenerationKind::Image)
             .await?
             .iter()
             .all(|candidate| candidate.id != route.model_id.as_str())
@@ -485,15 +510,18 @@ async fn modality_filter_excludes_only_mismatches_before_real_adapter_validation
     let disabled = admin
         .update_media_generation_config(GenerationRouteFixture::config(&route, false))
         .await?;
-    assert!(!disabled.config.enabled);
+    assert!(!disabled.config.image.enabled);
     assert_eq!(
         disabled.config.image.route_id.as_deref(),
         Some("filtered-image")
     );
     let cleared = admin
         .update_media_generation_config(MediaGenerationConfig {
-            enabled: false,
-            image: ImageGenerationConfig { route_id: None },
+            image: ImageGenerationConfig {
+                enabled: false,
+                route_id: None,
+            },
+            speech: SpeechGenerationConfig::default(),
         })
         .await?;
     assert!(cleared.config.image.route_id.is_none());

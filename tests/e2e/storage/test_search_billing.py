@@ -94,7 +94,7 @@ def _search_route(env: dict[str, Any], base_url: str) -> tuple[dict[str, Any], d
         "model_id": "search-billing",
         "purpose": "web_search",
         "billing": {"mode": "per_call", "amount": "0.01", "currency": "usd"},
-        "targets": [{"provider_id": provider["id"], "model": "fixture-model",
+        "targets": [{"backend_kind": "provider", "provider_id": provider["id"], "model": "fixture-model",
                      "target_retry_budget": 0, "target_cooldown_ms": 0}],
     })
     key = admin(env, "POST", "api-keys", {

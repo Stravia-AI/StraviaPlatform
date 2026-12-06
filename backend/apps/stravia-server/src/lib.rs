@@ -21,6 +21,8 @@ use stravia_core::admin::identity::{AdminAuth, SingleAdminAuthProvider, SingleAd
 
 mod admin_entry;
 mod admin_routes;
+mod audio_speech_routes;
+mod audio_transcription_routes;
 pub use admin_entry::AdminEntryPolicy;
 pub mod extensions;
 pub use extensions::{
@@ -31,6 +33,7 @@ mod http_auth;
 mod oauth_callback;
 mod setup;
 mod startup;
+mod worker_routes;
 
 pub use startup::StartupHttpApp;
 
@@ -108,7 +111,12 @@ pub fn build_http_app(gateway: Gateway, config: HttpAppConfig) -> Router {
     if config.admin_mode == AdminMode::Desktop {
         admin_router = admin_router.layer(build_admin_cors_layer(&config.desktop_cors_origins));
     }
+    let worker_router = worker_routes::create_router(gateway.clone());
+    let audio_speech_router = audio_speech_routes::create_router(gateway.clone());
+    let audio_transcription_router = audio_transcription_routes::create_router(gateway.clone())
+        .layer(build_proxy_cors_layer(&config.proxy_cors_origins));
     let proxy_router = stravia_core::proxy::server::create_router(gateway)
+        .merge(audio_speech_router)
         .layer(Extension(
             stravia_core::proxy::server::AllowedWebSocketOrigins::new(
                 config.proxy_cors_origins.clone(),
@@ -121,20 +129,22 @@ pub fn build_http_app(gateway: Gateway, config: HttpAppConfig) -> Router {
     {
         if config.serve_embedded_webui {
             let app = app.fallback(serve_embedded_webui_or_not_found);
-            return if config.admin_mode == AdminMode::Server {
+            let app = if config.admin_mode == AdminMode::Server {
                 config.admin_entry.protect(app)
             } else {
                 app
             };
+            return app.merge(worker_router).merge(audio_transcription_router);
         }
     }
 
     let app = app.fallback(api_not_found);
-    if config.admin_mode == AdminMode::Server {
+    let app = if config.admin_mode == AdminMode::Server {
         config.admin_entry.protect(app)
     } else {
         app
-    }
+    };
+    app.merge(worker_router).merge(audio_transcription_router)
 }
 
 struct ServerState {
@@ -269,12 +279,15 @@ async fn api_not_found() -> StatusCode {
 
 #[cfg(all(feature = "embed-webui", not(debug_assertions)))]
 fn is_reserved_api_namespace(path: &str) -> bool {
-    matches!(path, "/api" | "/v1" | "/v1beta" | "/mcp" | "/codex")
-        || path.starts_with("/mcp/")
+    matches!(
+        path,
+        "/api" | "/v1" | "/v1beta" | "/mcp" | "/codex" | "/worker"
+    ) || path.starts_with("/mcp/")
         || path.starts_with("/api/")
         || path.starts_with("/v1/")
         || path.starts_with("/v1beta/")
         || path.starts_with("/codex/")
+        || path.starts_with("/worker/")
 }
 
 #[cfg(all(feature = "embed-webui", not(debug_assertions)))]

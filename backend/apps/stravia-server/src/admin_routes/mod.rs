@@ -4,7 +4,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::IntoResponse;
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 
 #[cfg(test)]
@@ -138,6 +138,139 @@ fn create_router_inner(
         .route(
             "/providers/image-capability-drifts",
             get(|| async { Json(serde_json::json!({ "data": [] })) }),
+        )
+        .route(
+            "/workers",
+            get(workers::list_workers_handler).post(workers::create_worker_handler),
+        )
+        .route("/workers/events", get(workers::worker_events_handler))
+        .route(
+            "/workers/download-settings",
+            get(workers::get_worker_download_settings_handler)
+                .put(workers::update_worker_download_settings_handler),
+        )
+        .route(
+            "/workers/hub-credentials",
+            get(workers::get_worker_hub_credentials_handler)
+                .put(workers::put_worker_hub_credential_handler),
+        )
+        .route(
+            "/workers/hub-credentials/{hub}",
+            delete(workers::delete_worker_hub_credential_handler),
+        )
+        .route(
+            "/workers/{id}",
+            get(workers::get_worker_handler)
+                .put(workers::update_worker_handler)
+                .delete(workers::delete_worker_handler),
+        )
+        .route("/workers/{id}/drain", post(workers::drain_worker_handler))
+        .route(
+            "/workers/{id}/activate",
+            post(workers::activate_worker_handler),
+        )
+        .route(
+            "/workers/{id}/disable",
+            post(workers::disable_worker_handler),
+        )
+        .route("/workers/{id}/revoke", post(workers::revoke_worker_handler))
+        .route(
+            "/workers/{id}/enrollment-tokens",
+            get(workers::list_enrollment_tokens_handler)
+                .post(workers::issue_enrollment_token_handler),
+        )
+        .route(
+            "/workers/{id}/enrollment-tokens/{token_id}",
+            delete(workers::revoke_enrollment_token_handler),
+        )
+        .route(
+            "/workers/{id}/credentials/rotate",
+            post(workers::rotate_worker_credentials_handler),
+        )
+        .route(
+            "/workers/{id}/components",
+            get(workers::list_worker_components_handler),
+        )
+        .route(
+            "/workers/{id}/components/{component_id}",
+            delete(workers::uninstall_worker_component_handler),
+        )
+        .route(
+            "/workers/{id}/components/{component_id}/preflight",
+            post(workers::preflight_worker_component_handler),
+        )
+        .route(
+            "/workers/{id}/components/{component_id}/install",
+            post(workers::install_worker_component_handler),
+        )
+        .route(
+            "/workers/{id}/models",
+            get(workers::list_worker_models_handler),
+        )
+        .route(
+            "/workers/{id}/models/discover",
+            get(workers::discover_worker_models_handler),
+        )
+        .route(
+            "/workers/{id}/models/hub-resolve",
+            post(workers::hub_resolve_worker_models_handler),
+        )
+        .route(
+            "/workers/{id}/models/card",
+            post(workers::fetch_worker_model_card_handler),
+        )
+        .route(
+            "/workers/{id}/models/license-acceptances",
+            post(workers::record_worker_model_license_acceptance_handler),
+        )
+        .route(
+            "/workers/{id}/models/probe-local",
+            post(workers::probe_local_worker_models_handler),
+        )
+        .route(
+            "/workers/{id}/models/import-local",
+            post(workers::import_local_worker_models_handler),
+        )
+        .route(
+            "/workers/{id}/models/{engine_id}/{model_id}",
+            put(workers::update_worker_model_handler).delete(workers::delete_worker_model_handler),
+        )
+        .route(
+            "/workers/{id}/models/{engine_id}/{model_id}/check-update",
+            post(workers::check_worker_model_update_handler),
+        )
+        .route(
+            "/workers/{id}/model-downloads",
+            get(workers::list_worker_model_downloads_handler)
+                .post(workers::enqueue_worker_model_download_handler),
+        )
+        .route(
+            "/workers/{id}/model-downloads/{job_id}/pause",
+            post(workers::pause_worker_model_download_handler),
+        )
+        .route(
+            "/workers/{id}/model-downloads/{job_id}/resume",
+            post(workers::resume_worker_model_download_handler),
+        )
+        .route(
+            "/workers/{id}/model-downloads/{job_id}/retry",
+            post(workers::retry_worker_model_download_handler),
+        )
+        .route(
+            "/workers/{id}/model-downloads/{job_id}/cancel",
+            post(workers::cancel_worker_model_download_handler),
+        )
+        .route(
+            "/workers/{id}/storage/gc",
+            post(workers::gc_worker_storage_handler),
+        )
+        .route(
+            "/workers/{id}/tasks",
+            get(workers::list_worker_tasks_handler),
+        )
+        .route(
+            "/workers/{id}/telemetry/history",
+            get(workers::get_worker_telemetry_history_handler),
         )
         .route(
             "/providers",
@@ -384,6 +517,7 @@ fn create_router_inner(
         .route("/stats/series", get(stats_series))
         .route("/stats/models", get(stats_by_model))
         .route("/stats/providers", get(stats_by_provider))
+        .route("/stats/workers", get(stats_by_worker))
         .route("/stats/api-keys", get(stats_by_api_key))
         .route(
             "/performance/recording",
@@ -524,6 +658,7 @@ mod status;
 mod updates;
 mod vendor_plugins;
 mod web;
+mod workers;
 
 use api_keys::*;
 use credential_protection::*;

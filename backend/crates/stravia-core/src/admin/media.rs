@@ -34,6 +34,19 @@ impl MediaAdminHost for AdminHost {
             .map(|_| ())
             .map_err(|_| ())
     }
+    async fn audio_config(&self) -> Result<stravia_media::admin::AudioUnderstandingConfig, ()> {
+        crate::media::stt_bridge::load_audio_config(&self.0.gw.storage)
+            .await
+            .map_err(|_| ())
+    }
+    async fn patch_audio_config(
+        &self,
+        config: stravia_media::admin::AudioUnderstandingConfig,
+    ) -> Result<(), ()> {
+        crate::media::stt_bridge::save_audio_config(&self.0.gw.storage, &config)
+            .await
+            .map_err(|_| ())
+    }
     async fn models(&self) -> Result<Vec<MediaAdminModel>, ()> {
         let mut result = Vec::new();
         for model in self.0.list_models().await.map_err(|_| ())? {
@@ -146,12 +159,15 @@ mod tests {
                 balance: Some("traffic_equalization".into()),
                 targets: vec![crate::db::models::CreateTarget {
                     provider_id: provider.id.clone(),
+                    worker_id: None,
+                    worker_engine_id: None,
                     model: "vision".into(),
                     enabled: true,
                     priority: None,
                     first_token_timeout_ms: None,
                     target_retry_budget: None,
                     target_cooldown_ms: None,
+                    max_queue_wait_ms: None,
                     config_mode: None,
                     thinking_level_map: Vec::new(),
                 }],
@@ -169,23 +185,29 @@ mod tests {
                 targets: vec![
                     crate::db::models::CreateTarget {
                         provider_id: provider.id.clone(),
+                        worker_id: None,
+                        worker_engine_id: None,
                         model: "vision".into(),
                         enabled: true,
                         priority: Some(1),
                         first_token_timeout_ms: None,
                         target_retry_budget: None,
                         target_cooldown_ms: None,
+                        max_queue_wait_ms: None,
                         config_mode: None,
                         thinking_level_map: Vec::new(),
                     },
                     crate::db::models::CreateTarget {
                         provider_id: provider.id.clone(),
+                        worker_id: None,
+                        worker_engine_id: None,
                         model: "text".into(),
                         enabled: true,
                         priority: Some(2),
                         first_token_timeout_ms: None,
                         target_retry_budget: None,
                         target_cooldown_ms: None,
+                        max_queue_wait_ms: None,
                         config_mode: None,
                         thinking_level_map: Vec::new(),
                     },
@@ -227,12 +249,15 @@ mod tests {
             .expect("image-output Provider Model");
         let target = |model: &str| crate::db::models::CreateTarget {
             provider_id: provider.id.clone(),
+            worker_id: None,
+            worker_engine_id: None,
             model: model.into(),
             enabled: true,
             priority: None,
             first_token_timeout_ms: None,
             target_retry_budget: None,
             target_cooldown_ms: None,
+            max_queue_wait_ms: None,
             config_mode: None,
             thinking_level_map: Vec::new(),
         };
@@ -306,6 +331,7 @@ mod tests {
                     enabled: true,
                     model_id: Some(model.id.clone().into()),
                     thinking_level: Some(ThinkingLevel::Max),
+                    ..Default::default()
                 },
             )
             .await
@@ -321,6 +347,7 @@ mod tests {
                     enabled: true,
                     model_id: Some(model.id.clone().into()),
                     thinking_level: Some(ThinkingLevel::Medium),
+                    ..Default::default()
                 },
             )
             .await
@@ -334,6 +361,7 @@ mod tests {
                     enabled: true,
                     model_id: Some(model.id.clone().into()),
                     thinking_level: Some(ThinkingLevel::Medium),
+                    ..Default::default()
                 },
             )
             .await
@@ -354,6 +382,7 @@ mod tests {
                     enabled: true,
                     model_id: Some(audio_model.id.clone().into()),
                     thinking_level: Some(ThinkingLevel::Medium),
+                    ..Default::default()
                 },
             )
             .await

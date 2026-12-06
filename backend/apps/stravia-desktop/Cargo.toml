@@ -14,11 +14,24 @@ desktop-e2e = ["stravia-core/test-support", "dep:tauri-plugin-wdio", "dep:tauri-
 
 [dependencies]
 anyhow = { workspace = true }
+async-trait = { workspace = true }
 axum = { workspace = true }
+base64 = { workspace = true }
+flate2 = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+minisign-verify = "=0.3.0"
 parking_lot = { workspace = true }
+reqwest = { workspace = true }
+semver = { workspace = true }
+sha2 = { workspace = true }
+tar = "0.4"
+uuid = { workspace = true }
+zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
 listeners = { workspace = true }
 local-ip-address = { workspace = true }
 stravia-core = { workspace = true }
+stravia-worker-contract = { workspace = true }
 stravia-runtime-contract = { workspace = true }
 stravia-media = { workspace = true }
 stravia-web-search = { workspace = true }
@@ -32,7 +45,7 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 tauri-plugin-store = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "process", "io-util", "time", "fs"] }
 tauri-plugin-opener = { workspace = true }
 tauri-plugin-process = { workspace = true }
 tauri-plugin-updater = { workspace = true }
@@ -43,10 +56,18 @@ rust-embed = { workspace = true }
 tauri-plugin-wdio = { workspace = true, optional = true }
 tauri-plugin-wdio-webdriver = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { workspace = true, features = [
   "Wdk_System_SystemServices",
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_JobObjects",
   "Win32_System_SystemInformation",
+  "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -56,7 +77,8 @@ tauri-build = { workspace = true }
 time = { workspace = true, features = ["macros"] }
 
 [dev-dependencies]
-reqwest = { workspace = true }
+aws-lc-rs = { workspace = true }
+blake2 = "0.11"
 tokio = { workspace = true, features = ["macros", "time"] }
 
 [lib]

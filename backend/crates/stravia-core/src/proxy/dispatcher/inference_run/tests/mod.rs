@@ -1361,11 +1361,14 @@ async fn configure_route_with_protocol(
         targets.push(CreateTarget {
             enabled: true,
             provider_id: provider.id,
+            worker_id: None,
+            worker_engine_id: None,
             model: "provider-model".into(),
             priority: Some(100_000 - priority as i32),
             first_token_timeout_ms: None,
             target_retry_budget: Some(0),
             target_cooldown_ms: None,
+            max_queue_wait_ms: None,
             config_mode: None,
             thinking_level_map: if protocol == "anthropic-messages" {
                 use crate::thinking::{ThinkingLevelMapping, ThinkingMappingSource};
@@ -1432,15 +1435,9 @@ async fn set_target_retry_budget(gateway: &Gateway, model: &str, budget: i32) {
                         .targets
                         .into_iter()
                         .map(|target| crate::db::models::CreateTarget {
-                            provider_id: target.provider_id().clone().into(),
-                            model: target.model().clone().into(),
-                            enabled: target.enabled,
-                            priority: Some(target.priority),
-                            first_token_timeout_ms: Some(target.first_token_timeout_ms),
                             target_retry_budget: Some(budget),
-                            target_cooldown_ms: Some(target.target_cooldown_ms),
                             config_mode: None,
-                            thinking_level_map: target.thinking_level_map,
+                            ..crate::db::models::CreateTarget::from_target_config(&target)
                         })
                         .collect(),
                 ),
