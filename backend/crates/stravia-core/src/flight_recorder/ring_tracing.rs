@@ -10,9 +10,11 @@ use std::sync::LazyLock;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tracing::{
-    Event, Level, Subscriber,
+    Event, Level, Metadata, Subscriber,
     field::{Field, Visit},
+    level_filters::LevelFilter,
     span::{Attributes, Id, Record},
+    subscriber::Interest,
 };
 use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
 
@@ -197,6 +199,32 @@ fn truncate_scrubbed(raw: &str, max_chars: usize) -> String {
     }
 }
 
+fn is_excluded_target(target: &str) -> bool {
+    target == "stravia::perf" || target == "stravia::sql" || target == "sqlx::query"
+}
+
+fn is_stravia_target(target: &str) -> bool {
+    target == "stravia" || target.starts_with("stravia::") || target.starts_with("stravia_")
+}
+
+fn has_context_id_field(meta: &Metadata<'_>) -> bool {
+    let fields = meta.fields();
+    fields.field("run_id").is_some()
+        || fields.field("op_id").is_some()
+        || fields.field("provider_id").is_some()
+}
+
+fn span_scope_has_context_ids<S>(ctx: &Context<'_, S>) -> bool
+where
+    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+{
+    ctx.lookup_current().is_some_and(|current| {
+        current
+            .scope()
+            .any(|span| span.extensions().get::<SpanContextIds>().is_some())
+    })
+}
+
 /// 挂载到 `tracing_subscriber::Registry` 的非阻塞内存环形日志层。
 pub struct RingTracingLayer;
 
@@ -204,9 +232,67 @@ impl<S> Layer<S> for RingTracingLayer
 where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
 {
+    fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
+        let target = metadata.target();
+        if is_excluded_target(target) {
+            return Interest::never();
+        }
+        let level = *metadata.level();
+        if level == Level::TRACE {
+            return Interest::never();
+        }
+        if metadata.is_span() {
+            if is_stravia_target(target) && has_context_id_field(metadata) {
+                return Interest::always();
+            }
+            return Interest::never();
+        }
+        if level <= Level::WARN {
+            return Interest::always();
+        }
+        if !is_stravia_target(target) {
+            return Interest::never();
+        }
+        if has_context_id_field(metadata) {
+            Interest::always()
+        } else {
+            Interest::sometimes()
+        }
+    }
+
+    fn enabled(&self, metadata: &Metadata<'_>, ctx: Context<'_, S>) -> bool {
+        let target = metadata.target();
+        if is_excluded_target(target) {
+            return false;
+        }
+        let level = *metadata.level();
+        if level == Level::TRACE {
+            return false;
+        }
+        if metadata.is_span() {
+            return is_stravia_target(target) && has_context_id_field(metadata);
+        }
+        if level <= Level::WARN {
+            return true;
+        }
+        if !is_stravia_target(target) {
+            return false;
+        }
+        has_context_id_field(metadata) || span_scope_has_context_ids(&ctx)
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(LevelFilter::DEBUG)
+    }
+
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
-        let target = attrs.metadata().target();
-        if target == "stravia::perf" || target == "stravia::sql" {
+        let meta = attrs.metadata();
+        let target = meta.target();
+        if is_excluded_target(target)
+            || !is_stravia_target(target)
+            || *meta.level() == Level::TRACE
+            || !has_context_id_field(meta)
+        {
             return;
         }
         let mut visitor = ContextVisitor::default();
@@ -224,42 +310,53 @@ where
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+        let Some(span) = ctx.span(id) else {
+            return;
+        };
+        let meta = span.metadata();
+        if !is_stravia_target(meta.target()) || !has_context_id_field(meta) {
+            return;
+        }
         let mut visitor = ContextVisitor::default();
         values.record(&mut visitor);
         if visitor.run_id.is_none() && visitor.op_id.is_none() && visitor.provider_id.is_none() {
             return;
         }
-        if let Some(span) = ctx.span(id) {
-            let mut ext = span.extensions_mut();
-            let entry = ext.get_mut::<SpanContextIds>();
-            if let Some(existing) = entry {
-                if visitor.run_id.is_some() {
-                    existing.run_id = visitor.run_id;
-                }
-                if visitor.op_id.is_some() {
-                    existing.op_id = visitor.op_id;
-                }
-                if visitor.provider_id.is_some() {
-                    existing.provider_id = visitor.provider_id;
-                }
-            } else {
-                ext.insert(SpanContextIds {
-                    run_id: visitor.run_id,
-                    op_id: visitor.op_id,
-                    provider_id: visitor.provider_id,
-                });
+        let mut ext = span.extensions_mut();
+        let entry = ext.get_mut::<SpanContextIds>();
+        if let Some(existing) = entry {
+            if visitor.run_id.is_some() {
+                existing.run_id = visitor.run_id;
             }
+            if visitor.op_id.is_some() {
+                existing.op_id = visitor.op_id;
+            }
+            if visitor.provider_id.is_some() {
+                existing.provider_id = visitor.provider_id;
+            }
+        } else {
+            ext.insert(SpanContextIds {
+                run_id: visitor.run_id,
+                op_id: visitor.op_id,
+                provider_id: visitor.provider_id,
+            });
         }
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let meta = event.metadata();
         let target = meta.target();
-        if target == "stravia::perf" || target == "stravia::sql" || target == "sqlx::query" {
+        if is_excluded_target(target) {
             return;
         }
         let level = *meta.level();
+        if level == Level::TRACE {
+            return;
+        }
         let is_warn_or_error = level <= Level::WARN;
+        if !is_warn_or_error && !is_stravia_target(target) {
+            return;
+        }
 
         let mut span_run_id = None;
         let mut span_op_id = None;
@@ -278,6 +375,15 @@ where
                     }
                 }
             }
+        }
+
+        if !is_warn_or_error
+            && span_run_id.is_none()
+            && span_op_id.is_none()
+            && span_provider_id.is_none()
+            && !has_context_id_field(meta)
+        {
+            return;
         }
 
         let mut visitor = ContextVisitor::default();
@@ -380,5 +486,59 @@ mod tests {
         let (len, bytes) = ring.stats();
         assert!(len <= MAX_RING_ENTRIES);
         assert!(bytes <= MAX_RING_BYTES);
+    }
+
+    #[test]
+    fn ring_tracing_layer_filters_external_low_level_events_and_keeps_context_and_warnings() {
+        use tracing::Subscriber as _;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let subscriber = tracing_subscriber::registry().with(RingTracingLayer);
+        assert_eq!(subscriber.max_level_hint(), Some(LevelFilter::DEBUG));
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let run_id = format!(
+            "ring-filter-test-{}",
+            stravia_runtime_contract::identifier::new_id()
+        );
+
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::trace!(target: "cranelift_codegen::ir", "trace noise");
+            tracing::debug!(target: "cranelift_codegen::ir", "debug noise");
+            tracing::info!(target: "cranelift_codegen::ir", "info noise");
+            tracing::warn!(target: "cranelift_codegen::ir", "external warning {}", run_id);
+
+            let span = tracing::info_span!(
+                target: "stravia_core::test",
+                "scoped_run",
+                run_id = %run_id
+            );
+            let _enter = span.enter();
+            tracing::info!(target: "stravia_core::test", "inside context span");
+            tracing::debug!(target: "cranelift_codegen::ir", "external debug inside span");
+        });
+
+        let snap = snapshot_for_error(
+            Some(&run_id),
+            None,
+            None,
+            chrono::Utc::now().timestamp_millis(),
+        );
+        assert!(
+            snap.iter()
+                .any(|e| e.message == "inside context span" && e.run_id.as_deref() == Some(&run_id)),
+            "expected stravia event inside context span to be captured: {snap:?}"
+        );
+        assert!(
+            snap.iter().any(|e| e.target == "cranelift_codegen::ir"
+                && e.level == "WARN"
+                && e.message.contains(&run_id)),
+            "expected external WARN event in error window to be captured: {snap:?}"
+        );
+        assert!(
+            !snap.iter().any(|e| e.target == "cranelift_codegen::ir"
+                && e.level != "WARN"
+                && e.level != "ERROR"),
+            "external TRACE/DEBUG/INFO events must never enter ring buffer: {snap:?}"
+        );
     }
 }

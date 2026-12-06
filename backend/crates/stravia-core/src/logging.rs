@@ -70,7 +70,8 @@ pub fn init_runtime_logging(
             } else {
                 Interest::never()
             }
-        }),
+        })
+        .with_max_level_hint(tracing::level_filters::LevelFilter::INFO),
     );
     let registry = tracing_subscriber::registry()
         .with(crate::flight_recorder::RingTracingLayer)
