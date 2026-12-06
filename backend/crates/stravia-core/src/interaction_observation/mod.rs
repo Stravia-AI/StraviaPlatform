@@ -3842,15 +3842,23 @@ mod snapshot_tests {
             part_index: (false, 0),
             text: text.into(),
         };
-        // Admission/database work finishes before controlling the publication clock.
-        tokio::time::pause();
         run.record(delta("seed "));
         observation.flush().await?;
         assert!(matches!(
             selected.next().await,
             Some(ObservationUpdate::LiveContent(block)) if block.text == "seed "
         ));
+
+        // Admission/database work finishes before controlling the publication clock.
+        // Align to a fresh 100ms publication boundary: auto-advance jumps directly to
+        // `next_live_publish`, where the writer emits "seed align " and arms `now + 100ms`.
+        tokio::time::pause();
+        run.record(delta("align "));
         observation.flush().await?;
+        assert!(matches!(
+            selected.next().await,
+            Some(ObservationUpdate::LiveContent(block)) if block.text == "seed align "
+        ));
         let started = tokio::time::Instant::now();
         run.record(delta("middle "));
         observation.flush().await?;
@@ -3862,7 +3870,7 @@ mod snapshot_tests {
         assert!(matches!(
             switched.next().await,
             Some(ObservationUpdate::LiveSnapshot { blocks })
-                if blocks[0].text == "seed middle newest "
+                if blocks[0].text == "seed align middle newest "
         ));
         assert!(selected.next().now_or_never().is_none());
         tokio::time::advance(Duration::from_millis(59)).await;
@@ -3873,7 +3881,7 @@ mod snapshot_tests {
         assert!(matches!(
             selected.next().now_or_never(),
             Some(Some(ObservationUpdate::LiveContent(block)))
-                if block.text == "seed middle newest "
+                if block.text == "seed align middle newest "
         ));
         let wait = started.elapsed();
         assert_eq!(wait, Duration::from_millis(100));

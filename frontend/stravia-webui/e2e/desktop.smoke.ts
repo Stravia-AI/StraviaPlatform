@@ -485,6 +485,13 @@ describe('Stravia desktop smoke', () => {
       await expect($('[role="tooltip"]')).toHaveText(expect.stringMatching(/\d(?:\.\d+)? s/))
       await $('a[href="/logs"]').click()
       await $('button[aria-label="Load and show all chains"]').waitForEnabled()
+      // 默认筛选按总轮次数过滤（min_runs = 2）；清除筛选以展示单轮本地观测节点。
+      await $('button*=Filters').click()
+      const filters = await $('[role="dialog"][data-slot="sheet-content"]')
+      await filters.waitForExist()
+      await filters.$('button=Clear filters').click()
+      await filters.$('button=Apply filters').click()
+      await filters.waitForExist({ reverse: true })
       await browser.execute(() => {
         const scopes: Array<{ id: string; status?: number; sse: boolean; aborted: boolean }> = []
         const original = window.fetch.bind(window)
@@ -510,7 +517,9 @@ describe('Stravia desktop smoke', () => {
         const selected = members.find((member) => member.content === content)
         expect(selected).toBeDefined()
         await $('button[aria-label="Load and show all chains"]').click()
-        await $(`.svelte-flow__node[data-id="${selected!.id}"] h3`).click()
+        const node = await $(`.svelte-flow__node[data-id="${selected!.id}"] h3`)
+        await node.waitForExist()
+        await node.click()
         const reopened = await observationDetails()
         await expect(reopened.$('[role="log"]')).toHaveText(expect.stringContaining(content))
         await browser.waitUntil(
