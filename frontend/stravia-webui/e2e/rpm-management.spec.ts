@@ -271,6 +271,7 @@ test('real management persists root and destination RPM limits and queue setting
     purpose: 'inference',
     targets: [
       {
+        backend_kind: 'provider',
         provider_id: provider.id,
         model: 'rpm-upstream',
         enabled: true,

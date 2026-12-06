@@ -2553,8 +2553,7 @@ impl WorkerTelemetryBucketRow {
                 .context("invalid slots_total_max")?,
             slots_used_sum: u64::try_from(self.slots_used_sum)
                 .context("negative slots_used_sum")?,
-            slots_used_max: u32::try_from(self.slots_used_max)
-                .context("invalid slots_used_max")?,
+            slots_used_max: u32::try_from(self.slots_used_max).context("invalid slots_used_max")?,
             active_tasks_sum: u64::try_from(self.active_tasks_sum)
                 .context("negative active_tasks_sum")?,
             active_tasks_max: u32::try_from(self.active_tasks_max)

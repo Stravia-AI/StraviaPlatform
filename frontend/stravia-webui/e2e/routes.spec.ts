@@ -1788,6 +1788,7 @@ test('Destination status reflects runtime state without overwriting the editor d
       {
         id: 'target-one',
         model_id: 'status-route',
+        backend_kind: 'provider',
         provider_id: 'provider',
         model: 'upstream-model',
         route_purposes: ['inference'],
@@ -1845,6 +1846,7 @@ test('Destination status reflects runtime state without overwriting the editor d
         data: [
           {
             target_id: 'target-one',
+            backend_kind: 'provider',
             provider_id: 'provider',
             model: 'upstream-model',
             state: statusMode === 'available' ? 'available' : 'cooling_down',

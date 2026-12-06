@@ -3883,7 +3883,10 @@ mod tests {
                 )
                 .await?
                 .unwrap();
-            assert_eq!(snapshot.interaction.usage.input_tokens, Some(expected_input));
+            assert_eq!(
+                snapshot.interaction.usage.input_tokens,
+                Some(expected_input)
+            );
         }
         Ok(())
     }

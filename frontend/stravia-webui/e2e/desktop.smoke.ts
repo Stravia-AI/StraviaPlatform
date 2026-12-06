@@ -228,10 +228,13 @@ describe('Stravia desktop smoke', () => {
         core.invoke('get_admin_session'),
       )) as DesktopAdminSession
       const invalidRequests = [
-        { targets: [{ provider_id: provider.id, model: 'vision' }] },
-        { purpose: null, targets: [{ provider_id: provider.id, model: 'vision' }] },
-        { purpose: 'audio', targets: [{ provider_id: provider.id, model: 'vision' }] },
-        { purpose: 'image_generation', targets: [{ provider_id: provider.id, model: 'vision' }] },
+        { targets: [{ backend_kind: 'provider', provider_id: provider.id, model: 'vision' }] },
+        { purpose: null, targets: [{ backend_kind: 'provider', provider_id: provider.id, model: 'vision' }] },
+        { purpose: 'audio', targets: [{ backend_kind: 'provider', provider_id: provider.id, model: 'vision' }] },
+        {
+          purpose: 'image_generation',
+          targets: [{ backend_kind: 'provider', provider_id: provider.id, model: 'vision' }],
+        },
       ]
       for (const input of invalidRequests) {
         // Fetch inside the actual WebView using its native authenticated management listener.
@@ -405,7 +408,7 @@ describe('Stravia desktop smoke', () => {
             model_id: `native-observation-${suffix}`,
             purpose: 'inference',
             display_name: 'Native observation',
-            targets: [{ provider_id: service.id, model: 'synthetic' }],
+            targets: [{ backend_kind: 'provider', provider_id: service.id, model: 'synthetic' }],
           }),
         }),
         'Model',
@@ -747,7 +750,7 @@ describe('Stravia desktop smoke', () => {
             model_id: `native-chat-${suffix}`,
             purpose: 'inference',
             display_name: `Native chat ${suffix}`,
-            targets: [{ provider_id: service.id, model: 'native-visual' }],
+            targets: [{ backend_kind: 'provider', provider_id: service.id, model: 'native-visual' }],
           }),
         }),
       )

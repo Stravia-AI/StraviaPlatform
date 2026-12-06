@@ -360,9 +360,15 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
         import psycopg
 
         pg_0036 = (migrations_dir / "postgres/0036_request_recovery.sql").read_text()
-        pg_stats_v50 = pg_0036[pg_0036.index("CREATE VIEW stats_usage_turn_source AS"):].replace(
+        pg_stats_v50 = (
+            pg_0036[pg_0036.index("CREATE VIEW stats_usage_turn_source AS"):pg_0036.index("-- 缺口标记不能随统计写故障回滚；")]
+            + pg_0036[pg_0036.index("-- checkpoint 行被改写时，"):]
+        ).replace(
             "DROP VIEW stats_usage_",
             "DROP VIEW IF EXISTS stats_usage_",
+        ).replace(
+            "CREATE FUNCTION stats_usage_",
+            "CREATE OR REPLACE FUNCTION stats_usage_",
         )
         pg_0025 = (migrations_dir / "postgres/0025_stats_usage_update_guards.sql").read_text()
         pg_turn_update_trigger = pg_0025[
@@ -378,6 +384,20 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
             connection.execute("DROP TABLE worker_telemetry_buckets")
+            connection.execute("DROP TRIGGER stats_model_breakdown_turn_insert ON model_turn_observations")
+            connection.execute("DROP TRIGGER stats_model_breakdown_turn_update ON model_turn_observations")
+            connection.execute("DROP TRIGGER stats_model_breakdown_turn_reclaim ON model_turn_observations")
+            connection.execute("DROP TRIGGER stats_model_breakdown_attempt_insert ON target_attempt_observations")
+            connection.execute("DROP TRIGGER stats_model_breakdown_attempt_update ON target_attempt_observations")
+            connection.execute("DROP TRIGGER stats_model_breakdown_attempt_reclaim ON target_attempt_observations")
+            connection.execute("DROP VIEW stats_model_breakdown_turn_source, stats_model_breakdown_attempt_source")
+            connection.execute("DROP TABLE stats_model_breakdown_checkpoints, stats_model_breakdown_buckets")
+            connection.execute(
+                "DROP FUNCTION stats_model_breakdown_credit(), stats_model_breakdown_delta(),"
+                " stats_model_breakdown_debit(), stats_model_breakdown_turn_refresh(),"
+                " stats_model_breakdown_turn_reclaim(), stats_model_breakdown_attempt_refresh(),"
+                " stats_model_breakdown_attempt_reclaim()"
+            )
             connection.execute("DROP TRIGGER stats_usage_turn_update ON model_turn_observations")
             connection.execute("DROP TRIGGER stats_usage_attempt_update ON target_attempt_observations")
             connection.execute("DROP TRIGGER stats_usage_delta ON stats_usage_checkpoints")
@@ -450,20 +470,6 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
             )
             connection.execute("DROP INDEX turn_nodes_prefix_projection_idx")
             connection.execute("DROP TABLE provider_account_holds")
-            connection.execute("DROP TRIGGER stats_model_breakdown_turn_insert ON model_turn_observations")
-            connection.execute("DROP TRIGGER stats_model_breakdown_turn_update ON model_turn_observations")
-            connection.execute("DROP TRIGGER stats_model_breakdown_turn_reclaim ON model_turn_observations")
-            connection.execute("DROP TRIGGER stats_model_breakdown_attempt_insert ON target_attempt_observations")
-            connection.execute("DROP TRIGGER stats_model_breakdown_attempt_update ON target_attempt_observations")
-            connection.execute("DROP TRIGGER stats_model_breakdown_attempt_reclaim ON target_attempt_observations")
-            connection.execute("DROP VIEW stats_model_breakdown_turn_source, stats_model_breakdown_attempt_source")
-            connection.execute("DROP TABLE stats_model_breakdown_checkpoints, stats_model_breakdown_buckets")
-            connection.execute(
-                "DROP FUNCTION stats_model_breakdown_credit(), stats_model_breakdown_delta(),"
-                " stats_model_breakdown_debit(), stats_model_breakdown_turn_refresh(),"
-                " stats_model_breakdown_turn_reclaim(), stats_model_breakdown_attempt_refresh(),"
-                " stats_model_breakdown_attempt_reclaim()"
-            )
             connection.execute("ALTER TABLE media_derivatives DROP CONSTRAINT media_derivatives_pkey")
             connection.execute("ALTER TABLE media_derivatives DROP COLUMN profile_key")
             connection.execute(
@@ -536,7 +542,10 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
         migration = (migrations_dir / "sqlite/0012_remove_provider_only_targets.sql").read_text()
         target_schema = migration[migration.index("CREATE TABLE model_backends_new"):migration.index("-- RPM")]
         sqlite_0036 = (migrations_dir / "sqlite/0036_request_recovery.sql").read_text()
-        sqlite_stats_v50 = sqlite_0036[sqlite_0036.index("CREATE VIEW stats_usage_turn_source AS"):]
+        sqlite_stats_v50 = (
+            sqlite_0036[sqlite_0036.index("CREATE VIEW stats_usage_turn_source AS"):sqlite_0036.index("-- 缺口标记不能随统计写故障回滚；")]
+            + sqlite_0036[sqlite_0036.index("-- checkpoint 行被改写时，"):]
+        )
         with closing(sqlite3.connect(server.data_dir / "db" / "gateway.db")) as connection, connection:
             versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
             assert versions == [(v,) for v in range(51, 75)], versions

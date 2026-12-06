@@ -64,9 +64,6 @@ pub use gateway::{
     Gateway, GatewayBuilder, GatewayExtensionFactory, GatewayExtensions, PreparedGateway,
     RuntimeStorageKind,
 };
-pub use web_access::{
-    PublicReadFetchPolicyDecision, PublicReadFetchPolicyHook, PublicReadFetchPolicyRequest,
-};
 pub use stravia_media::{
     ExecutionLocation, FALLBACK_WORKER_UNAVAILABLE_TO_LOCAL, MediaOffloadError,
     MediaPreprocessCapability, MediaPreprocessOutcome, MediaPreprocessRequest,
@@ -74,6 +71,9 @@ pub use stravia_media::{
     execute_with_offload_policy,
 };
 pub(crate) use tool_execution::{PreparedMarkerExecution, StartedMarkerDelivery};
+pub use web_access::{
+    PublicReadFetchPolicyDecision, PublicReadFetchPolicyHook, PublicReadFetchPolicyRequest,
+};
 pub use worker::{
     AuthenticatedWorker, CE_MAX_ONLINE_WORKERS, CeSingleWorkerAdmissionPolicy,
     CeWorkerEntitlementProvider, ConsumedStreamDelivery, ControlCloseFrame, ControlFrame,

@@ -191,10 +191,11 @@ impl WorkerSlotState {
                 None
             }
             Some(_) => {
-                let completed = self.pending_telemetry_bucket.replace(
-                    WorkerTelemetryBucketRecord::from_sample(self.worker_id.clone(), &sample),
-                );
-                completed
+                self.pending_telemetry_bucket
+                    .replace(WorkerTelemetryBucketRecord::from_sample(
+                        self.worker_id.clone(),
+                        &sample,
+                    ))
             }
             None => {
                 self.pending_telemetry_bucket = Some(WorkerTelemetryBucketRecord::from_sample(

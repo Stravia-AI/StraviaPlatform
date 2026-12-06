@@ -3842,16 +3842,14 @@ mod snapshot_tests {
             part_index: (false, 0),
             text: text.into(),
         };
+        // Admission/database work finishes before controlling the publication clock.
+        tokio::time::pause();
         run.record(delta("seed "));
         observation.flush().await?;
         assert!(matches!(
             selected.next().await,
             Some(ObservationUpdate::LiveContent(block)) if block.text == "seed "
         ));
-
-        // Admission/database work finishes before controlling the publication clock.
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_millis(100)).await;
         observation.flush().await?;
         let started = tokio::time::Instant::now();
         run.record(delta("middle "));

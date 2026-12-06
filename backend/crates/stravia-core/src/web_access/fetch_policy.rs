@@ -27,9 +27,7 @@ pub enum PublicReadFetchPolicyDecision {
         metadata: BTreeMap<String, String>,
     },
     /// Run Stage 1 built-in HTTP only; forbid Stage 2 escalation even on Stage 1 triggers.
-    Stage1Only {
-        metadata: BTreeMap<String, String>,
-    },
+    Stage1Only { metadata: BTreeMap<String, String> },
     /// Hard fail before any Stage 1 or Stage 2 network call with a safe public message.
     FailClosed {
         public_message: String,

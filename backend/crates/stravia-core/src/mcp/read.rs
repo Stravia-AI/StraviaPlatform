@@ -1060,18 +1060,20 @@ impl ReadTool {
                 preferred_provider_kind,
                 metadata: policy_metadata,
             };
-            return Box::pin(self.deliver_stage2_webpage(
-                active_run_id,
-                stage1.final_url,
-                stravia_web_access::fetch::Stage1EscalationReason::WafChallenge
-                    .as_fallback_reason()
-                    .to_owned(),
-                fetch_context,
-                stage1.attempts,
-                stage1.transferred_bytes,
-                &options,
-                &context,
-            ))
+            return Box::pin(
+                self.deliver_stage2_webpage(
+                    active_run_id,
+                    stage1.final_url,
+                    stravia_web_access::fetch::Stage1EscalationReason::WafChallenge
+                        .as_fallback_reason()
+                        .to_owned(),
+                    fetch_context,
+                    stage1.attempts,
+                    stage1.transferred_bytes,
+                    &options,
+                    &context,
+                ),
+            )
             .await;
         }
 

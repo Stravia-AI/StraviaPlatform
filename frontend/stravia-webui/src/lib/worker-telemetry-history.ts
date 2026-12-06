@@ -8,7 +8,12 @@ import type {
   WorkerTelemetryHistoryWindow,
 } from '#lib/types/worker.js'
 
-export const WORKER_TELEMETRY_WINDOWS = ['1h', '6h', '24h', '7d'] as const satisfies readonly WorkerTelemetryHistoryWindow[]
+export const WORKER_TELEMETRY_WINDOWS = [
+  '1h',
+  '6h',
+  '24h',
+  '7d',
+] as const satisfies readonly WorkerTelemetryHistoryWindow[]
 
 const ONE_HOUR_MS = 3_600_000
 const LIVE_MERGE_INTERVAL_MS = 10_000
@@ -416,22 +421,14 @@ export function applyWorkerTelemetrySseToHistory(
   }
 }
 
-export function formatTelemetryAxisTick(
-  date: Date,
-  window: WorkerTelemetryHistoryWindow,
-  locale: Locale,
-): string {
+export function formatTelemetryAxisTick(date: Date, window: WorkerTelemetryHistoryWindow, locale: Locale): string {
   if (window === '7d') {
     return new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(date)
   }
   return new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit', hour12: false }).format(date)
 }
 
-export function formatTelemetryTooltipTime(
-  date: Date,
-  window: WorkerTelemetryHistoryWindow,
-  locale: Locale,
-): string {
+export function formatTelemetryTooltipTime(date: Date, window: WorkerTelemetryHistoryWindow, locale: Locale): string {
   if (window === '1h') {
     return new Intl.DateTimeFormat(locale, {
       hour: '2-digit',

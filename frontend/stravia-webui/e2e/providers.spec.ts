@@ -540,7 +540,11 @@ test('configured Providers table shows inventory, linked models and cost, and pe
       updated_at: timestamp,
     },
   ]
-  const routeTarget = (providerId: string) => ({ id: `target-${providerId}`, provider_id: providerId })
+  const routeTarget = (providerId: string) => ({
+    id: `target-${providerId}`,
+    backend_kind: 'provider',
+    provider_id: providerId,
+  })
   const usd = { kind: 'usd', symbol: '$' }
   const linkedRoutes = [
     // 同一模型有两个 Target 指向同一供应商，只算一个关联模型。
@@ -1444,6 +1448,7 @@ test('Model specification filters combine all conditions and compose with catalo
       {
         id: 'filter-target',
         model_id: 'filter-route',
+        backend_kind: 'provider',
         provider_id: provider.id,
         model: 'exact-match',
         enabled: true,
@@ -2420,6 +2425,7 @@ test('Provider detail separates connection, inventory, references, and guarded m
       {
         id: 'target-detail',
         model_id: 'route-detail',
+        backend_kind: 'provider',
         provider_id: provider.id,
         model: unavailable.id,
         weight: 100,
@@ -2740,6 +2746,7 @@ for (const locale of ['en-US', 'zh-CN']) {
     const destination = {
       id: 'shortcut-first',
       model_id: 'shortcut-route',
+      backend_kind: 'provider',
       provider_id: provider.id,
       model: 'first-upstream',
       enabled: true,
@@ -2827,6 +2834,7 @@ for (const locale of ['en-US', 'zh-CN']) {
     expect(model.targets).toEqual([retained])
     expect(submittedTargets[2]).toEqual([
       {
+        backend_kind: 'provider',
         provider_id: retained.provider_id,
         model: retained.model,
         enabled: retained.enabled,
@@ -2858,7 +2866,13 @@ test('provider shortcut refreshes a stale destination count before deleting', as
     created_at: '2026-08-17T00:00:00Z',
     updated_at: '2026-08-17T00:00:00Z',
   }
-  const target = { id: 'stale-target', provider_id: provider.id, model: 'upstream', enabled: true }
+  const target = {
+    id: 'stale-target',
+    backend_kind: 'provider',
+    provider_id: provider.id,
+    model: 'upstream',
+    enabled: true,
+  }
   const model = {
     id: 'stale-route',
     model_id: 'stale-model',
@@ -2915,6 +2929,7 @@ test('dependency previews block referenced Provider deletion and explain Route d
       {
         id: 'target-used',
         model_id: 'route-used',
+        backend_kind: 'provider',
         provider_id: provider.id,
         model: 'upstream',
         weight: 100,
@@ -3887,6 +3902,7 @@ test('Linked models list labels both identities and only collapses an upstream I
       {
         id: `target-${id}`,
         model_id: id,
+        backend_kind: 'provider',
         provider_id: provider.id,
         model: upstream,
         weight: 100,

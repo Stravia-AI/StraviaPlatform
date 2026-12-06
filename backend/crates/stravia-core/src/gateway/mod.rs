@@ -35,7 +35,8 @@ pub struct GatewayExtensions {
     pub worker_engine_upstream_source: Option<Arc<dyn crate::worker::WorkerEngineUpstreamSource>>,
     pub media_preprocessor_backend: Option<Arc<dyn stravia_media::MediaPreprocessorBackend>>,
     pub web_provider_factories: Vec<Arc<dyn stravia_web_access::WebProviderFactory>>,
-    pub public_read_fetch_policy_hook: Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>>,
+    pub public_read_fetch_policy_hook:
+        Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>>,
 }
 
 /// Factory invoked with a background-owned [`Gateway`] clone after storage and pools are

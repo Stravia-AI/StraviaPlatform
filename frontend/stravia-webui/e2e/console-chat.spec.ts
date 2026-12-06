@@ -27,7 +27,7 @@ const model = {
   supported_thinking_levels: ['low', 'high'],
   default_thinking_level: 'low',
   supports_image_input: true,
-  targets: [{ enabled: true, provider_id: 'provider-console' }],
+  targets: [{ backend_kind: 'provider', enabled: true, provider_id: 'provider-console' }],
   created_at: '2026-01-01T00:00:00Z',
 }
 const key = {

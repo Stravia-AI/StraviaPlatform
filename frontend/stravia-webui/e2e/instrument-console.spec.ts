@@ -985,6 +985,7 @@ async function stubConnectableConfiguration(page: Page): Promise<void> {
               {
                 id: 'target-gpt',
                 model_id: 'gpt-5',
+                backend_kind: 'provider',
                 provider_id: 'provider-openai',
                 model: 'gpt-5',
                 enabled: true,

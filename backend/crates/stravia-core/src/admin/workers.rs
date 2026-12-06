@@ -849,8 +849,9 @@ impl AdminService {
     ) -> anyhow::Result<WorkerTelemetryHistoryView> {
         let parsed = match window {
             None => WorkerTelemetryHistoryWindow::OneHour,
-            Some(raw) => WorkerTelemetryHistoryWindow::parse(raw)
-                .map_err(WorkerAdminError::InvalidInput)?,
+            Some(raw) => {
+                WorkerTelemetryHistoryWindow::parse(raw).map_err(WorkerAdminError::InvalidInput)?
+            }
         };
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.get_worker_telemetry_history_at(worker_id, parsed, now_ms)

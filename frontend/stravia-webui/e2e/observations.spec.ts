@@ -5229,7 +5229,7 @@ test.describe('Interaction Observation canvas', () => {
     const table = page.getByRole('table', { name: 'Upstream Errors', exact: true })
     await expect(table.getByRole('columnheader')).toHaveText([
       'Time',
-      'Provider',
+      'Execution backend',
       'Upstream model',
       'Route model',
       'Client / API Key',

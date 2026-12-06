@@ -329,7 +329,7 @@ async fn native_tool_feedback_case(stream: bool, caller_tool: &str) -> anyhow::R
         .await?;
     let route = gateway.admin().create_model(serde_json::from_value(json!({
         "model_id": "agy-native-feedback", "purpose": "inference",
-        "targets": [{"provider_id": provider.id, "model": model, "enabled": true, "target_retry_budget": 0}]
+        "targets": [{"backend_kind": "provider", "provider_id": provider.id, "model": model, "enabled": true, "target_retry_budget": 0}]
     }))?).await?;
     let key = gateway
         .admin()

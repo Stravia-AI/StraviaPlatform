@@ -283,7 +283,7 @@ test('real gateway accepts original images and persisted reasoning replay under 
         model_id: 'browser-reasoner',
         purpose: 'inference',
         display_name: 'Browser reasoner',
-        targets: [{ provider_id: serviceId, model: 'synthetic-reasoner' }],
+        targets: [{ backend_kind: 'provider', provider_id: serviceId, model: 'synthetic-reasoner' }],
       }),
     )
     const selectedKeyId = identifier(

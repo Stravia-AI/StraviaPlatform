@@ -55,7 +55,9 @@ def historical_money(view):
 def overview(requests=0, terminal=0, failed=0, upstream=0, upstream_errors=0,
              input_tokens=None, output_tokens=None, cache_read=None,
              cache_write=None, reasoning=None, duration=None, tps=None,
-             recovery_known=0, recovered=0):
+             recovery_known=0, recovered=0,
+             image_count=0, input_characters=0, audio_duration_ms=0,
+             audio_duration_known_count=0):
     return {
         **historical_money("overview"),
         "total_requests": requests,
@@ -66,6 +68,9 @@ def overview(requests=0, terminal=0, failed=0, upstream=0, upstream_errors=0,
         "total_cache_read_tokens": cache_read, "total_cache_write_tokens": cache_write,
         "total_reasoning_tokens": reasoning, "avg_duration_ms": duration,
         "avg_first_token_ms": None, "avg_output_tps": tps,
+        "image_count": image_count, "input_characters": input_characters,
+        "audio_duration_ms": audio_duration_ms,
+        "audio_duration_known_count": audio_duration_known_count,
     }
 
 
@@ -103,6 +108,8 @@ def assert_retained_contract(env, actual):
         "request_count": 2, "total_input_tokens": 8, "total_output_tokens": 0,
         "total_cache_read_tokens": 2, "total_cache_write_tokens": None,
         "total_reasoning_tokens": None, "avg_duration_ms": 200,
+        "image_count": 0, "input_characters": 0,
+        "audio_duration_ms": 0, "audio_duration_known_count": 0,
     }]
     assert actual["providers"] == [{
         **historical_money("providers"),
@@ -341,6 +348,8 @@ def assert_classification_contract(env, actual):
         "request_count": 3, "total_input_tokens": 8, "total_output_tokens": 4,
         "total_cache_read_tokens": 2, "total_cache_write_tokens": 1,
         "total_reasoning_tokens": 0, "avg_duration_ms": 100,
+        "image_count": 0, "input_characters": 0,
+        "audio_duration_ms": 0, "audio_duration_known_count": 0,
     }]
     assert actual["providers"] == [{
         **historical_money("providers"),
@@ -368,6 +377,8 @@ def assert_classification_contract(env, actual):
         "request_count": 1, "total_input_tokens": 6, "total_output_tokens": 3,
         "total_cache_read_tokens": 1, "total_cache_write_tokens": None,
         "total_reasoning_tokens": None, "avg_duration_ms": 300,
+        "image_count": 0, "input_characters": 0,
+        "audio_duration_ms": 0, "audio_duration_known_count": 0,
     }]
     assert stats(env, "providers", start_at=4500000, end_at=5400000) == [{
         **historical_money("providers"),

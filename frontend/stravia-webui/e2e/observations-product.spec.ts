@@ -154,7 +154,7 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
       model_id: 'browser-synthetic',
       purpose: 'inference',
       display_name: 'Browser synthetic',
-      targets: [{ provider_id: service.id, model: 'synthetic' }],
+      targets: [{ backend_kind: 'provider', provider_id: service.id, model: 'synthetic' }],
     })
     const clientKey = await api('/api-keys', 'POST', { name: 'isolated inference key', model_ids: [model.id] })
     const expected = ['Selected A 中文 e\u0301 👩🏽‍💻', 'Selected B safe **Markdown**']

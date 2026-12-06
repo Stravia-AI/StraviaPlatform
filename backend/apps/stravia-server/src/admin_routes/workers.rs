@@ -3005,9 +3005,7 @@ mod tests {
         });
         client_stream
             .sink
-            .send(ControlFrame::Text(
-                serde_json::to_string(&hb)?.into(),
-            ))
+            .send(ControlFrame::Text(serde_json::to_string(&hb)?))
             .await?;
 
         let cap =
@@ -3024,9 +3022,7 @@ mod tests {
             });
         client_stream
             .sink
-            .send(ControlFrame::Text(
-                serde_json::to_string(&cap)?.into(),
-            ))
+            .send(ControlFrame::Text(serde_json::to_string(&cap)?))
             .await?;
 
         // Wait until registry observes both heartbeat and capacity peak.
@@ -3052,8 +3048,10 @@ mod tests {
         // - 3h ago (outside 1h, inside 6h)
         // - 8d ago (older than 7d + 1h grace -> swept by retention)
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let current_min_ms =
-            stravia_core::worker::floor_bucket_start_ms(now_ms, stravia_core::worker::TELEMETRY_BUCKET_MS);
+        let current_min_ms = stravia_core::worker::floor_bucket_start_ms(
+            now_ms,
+            stravia_core::worker::TELEMETRY_BUCKET_MS,
+        );
         let b_20m = stravia_core::worker::WorkerTelemetryBucketRecord {
             worker_id: worker_id.clone(),
             bucket_start_ms: current_min_ms - 20 * 60_000,
@@ -3121,7 +3119,10 @@ mod tests {
         assert_eq!(d1["has_cpu_utilization"], false);
         assert_eq!(d1["retention_days"], 7);
         let p1 = d1["points"].as_array().expect("1h points array");
-        assert!(p1.len() >= 3, "expected stitched DB + Hello + Heartbeat points, got {p1:?}");
+        assert!(
+            p1.len() >= 3,
+            "expected stitched DB + Hello + Heartbeat points, got {p1:?}"
+        );
         assert_eq!(p1[0]["resolution"], "1m");
         assert_eq!(p1[0]["timestamp_ms"], b_20m.bucket_start_ms);
         assert_eq!(p1.last().unwrap()["resolution"], "15s");
@@ -3174,8 +3175,16 @@ mod tests {
             .workers()
             .list_worker_telemetry_buckets(&worker_id, 0, i64::MAX)
             .await?;
-        assert!(remaining.iter().all(|b| b.bucket_start_ms != b_8d.bucket_start_ms));
-        assert!(remaining.iter().any(|b| b.bucket_start_ms == b_3h.bucket_start_ms));
+        assert!(
+            remaining
+                .iter()
+                .all(|b| b.bucket_start_ms != b_8d.bucket_start_ms)
+        );
+        assert!(
+            remaining
+                .iter()
+                .any(|b| b.bucket_start_ms == b_3h.bucket_start_ms)
+        );
 
         // Clean disconnect flushes pending bucket to DB.
         drop(client_stream);
@@ -3183,7 +3192,11 @@ mod tests {
         let after_disconnect = gw
             .storage
             .workers()
-            .list_worker_telemetry_buckets(&worker_id, current_min_ms - 60_000, current_min_ms + 60_000)
+            .list_worker_telemetry_buckets(
+                &worker_id,
+                current_min_ms - 60_000,
+                current_min_ms + 60_000,
+            )
             .await?;
         assert!(
             !after_disconnect.is_empty(),

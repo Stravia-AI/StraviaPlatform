@@ -219,7 +219,8 @@ export function applyWorkerSseToList(
       if (storageSummary && telemetry?.runtime_root_available_bytes != null) {
         storageSummary = { ...storageSummary, runtime_root_available_bytes: telemetry.runtime_root_available_bytes }
       }
-      const activeTasks = telemetry?.active_tasks ?? current.telemetry_summary?.active_tasks ?? current.active_task_count
+      const activeTasks =
+        telemetry?.active_tasks ?? current.telemetry_summary?.active_tasks ?? current.active_task_count
       const queuedTasks = telemetry?.queued_tasks ?? current.telemetry_summary?.queued_tasks ?? 0
       const activeDownloads =
         telemetry?.active_downloads ?? current.telemetry_summary?.active_downloads ?? current.active_download_count

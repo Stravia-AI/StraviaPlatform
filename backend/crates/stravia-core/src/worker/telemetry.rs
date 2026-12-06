@@ -254,7 +254,8 @@ impl WorkerTelemetrySample {
                 .map(|g| g.total_vram_bytes.saturating_sub(g.free_vram_bytes))
                 .fold(0u64, u64::saturating_add)
         });
-        let ram_total_bytes = (hardware.total_memory_bytes > 0).then_some(hardware.total_memory_bytes);
+        let ram_total_bytes =
+            (hardware.total_memory_bytes > 0).then_some(hardware.total_memory_bytes);
         let ram_used_bytes =
             ram_total_bytes.map(|total| total.saturating_sub(hardware.available_memory_bytes));
         let disk_total_bytes = (hardware.storage.runtime_root_total_bytes > 0)
@@ -930,7 +931,13 @@ fn round_2dp(v: f64) -> f64 {
 mod tests {
     use super::*;
 
-    fn sample(ts: i64, vram_gb: u64, util: Option<f64>, ram_gb: u64, slots: u32) -> WorkerTelemetrySample {
+    fn sample(
+        ts: i64,
+        vram_gb: u64,
+        util: Option<f64>,
+        ram_gb: u64,
+        slots: u32,
+    ) -> WorkerTelemetrySample {
         let gib = 1024 * 1024 * 1024;
         WorkerTelemetrySample {
             timestamp_ms: ts,
@@ -958,9 +965,15 @@ mod tests {
         let m1 = m0 + TELEMETRY_BUCKET_MS;
         let m2 = m0 + 2 * TELEMETRY_BUCKET_MS;
 
-        let b0 = WorkerTelemetryBucketRecord::from_sample("w1".into(), &sample(m0 + 10_000, 4, Some(20.0), 16, 1));
+        let b0 = WorkerTelemetryBucketRecord::from_sample(
+            "w1".into(),
+            &sample(m0 + 10_000, 4, Some(20.0), 16, 1),
+        );
         // Minute m1 also exists in DB (e.g., flushed right before restart) AND in ring buffer:
-        let b1 = WorkerTelemetryBucketRecord::from_sample("w1".into(), &sample(m1 + 5_000, 6, Some(30.0), 18, 1));
+        let b1 = WorkerTelemetryBucketRecord::from_sample(
+            "w1".into(),
+            &sample(m1 + 5_000, 6, Some(30.0), 18, 1),
+        );
         let ring = vec![
             sample(m1 + 15_000, 8, Some(50.0), 20, 2),
             sample(m1 + 30_000, 10, Some(80.0), 22, 3),
@@ -980,11 +993,18 @@ mod tests {
 
         assert_eq!(points.len(), 4);
         assert_eq!(points[0].timestamp_ms, m0);
-        assert_eq!(points[0].resolution, WorkerTelemetryPointResolution::Bucket1m);
+        assert_eq!(
+            points[0].resolution,
+            WorkerTelemetryPointResolution::Bucket1m
+        );
         assert_eq!(points[1].timestamp_ms, m1 + 15_000);
         assert_eq!(points[1].resolution, WorkerTelemetryPointResolution::Raw15s);
         assert_eq!(points[3].timestamp_ms, m2 + 5_000);
-        assert!(points.windows(2).all(|w| w[0].timestamp_ms < w[1].timestamp_ms));
+        assert!(
+            points
+                .windows(2)
+                .all(|w| w[0].timestamp_ms < w[1].timestamp_ms)
+        );
     }
 
     #[test]
@@ -995,10 +1015,19 @@ mod tests {
         let r1 = r0 + 5 * TELEMETRY_BUCKET_MS;
 
         // Minute m0: DB has 1 sample (util 20%), pending delta has 1 sample (util 80%) -> exact avg 50%, max 80%.
-        let db_m0 = WorkerTelemetryBucketRecord::from_sample("w1".into(), &sample(m0 + 15_000, 4, Some(20.0), 10, 1));
-        let pending_m0 = WorkerTelemetryBucketRecord::from_sample("w1".into(), &sample(m0 + 45_000, 12, Some(80.0), 30, 3));
+        let db_m0 = WorkerTelemetryBucketRecord::from_sample(
+            "w1".into(),
+            &sample(m0 + 15_000, 4, Some(20.0), 10, 1),
+        );
+        let pending_m0 = WorkerTelemetryBucketRecord::from_sample(
+            "w1".into(),
+            &sample(m0 + 45_000, 12, Some(80.0), 30, 3),
+        );
         // Minute m1 (same 5m window r0): DB has 1 sample (util 50%) -> 5m window avg = (20+80+50)/3 = 50.0, max = 80.0.
-        let db_m1 = WorkerTelemetryBucketRecord::from_sample("w1".into(), &sample(m1 + 10_000, 8, Some(50.0), 20, 2));
+        let db_m1 = WorkerTelemetryBucketRecord::from_sample(
+            "w1".into(),
+            &sample(m1 + 10_000, 8, Some(50.0), 20, 2),
+        );
         // Next 5m window r1: DB has 1 sample with CPU populated (future worker).
         let mut s_cpu = sample(r1 + 10_000, 6, Some(40.0), 16, 1);
         s_cpu.cpu_utilization_percent = Some(63.4);
@@ -1017,7 +1046,10 @@ mod tests {
 
         assert_eq!(points.len(), 2);
         assert_eq!(points[0].timestamp_ms, r0);
-        assert_eq!(points[0].resolution, WorkerTelemetryPointResolution::Rollup5m);
+        assert_eq!(
+            points[0].resolution,
+            WorkerTelemetryPointResolution::Rollup5m
+        );
         assert_eq!(points[0].sample_count, 3);
         assert_eq!(points[0].gpu_utilization_percent_avg, Some(50.0));
         assert_eq!(points[0].gpu_utilization_percent_max, Some(80.0));
@@ -1032,9 +1064,15 @@ mod tests {
     #[test]
     fn capacity_peak_does_not_skew_hardware_averages() {
         let ts = floor_bucket_start_ms(1_700_000_000_000, TELEMETRY_BUCKET_MS) + 10_000;
-        let mut bucket = WorkerTelemetryBucketRecord::from_sample("w1".into(), &sample(ts, 8, Some(40.0), 16, 0));
+        let mut bucket = WorkerTelemetryBucketRecord::from_sample(
+            "w1".into(),
+            &sample(ts, 8, Some(40.0), 16, 0),
+        );
         bucket.record_capacity_peak(ts + 4_000, 4, 3, 2);
-        let point = bucket.to_history_point(bucket.bucket_start_ms, WorkerTelemetryPointResolution::Bucket1m);
+        let point = bucket.to_history_point(
+            bucket.bucket_start_ms,
+            WorkerTelemetryPointResolution::Bucket1m,
+        );
         assert_eq!(point.gpu_utilization_percent_avg, Some(40.0));
         assert_eq!(point.slots_used_max, 3);
         assert_eq!(point.active_tasks_max, 2);

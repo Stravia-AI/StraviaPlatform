@@ -1079,6 +1079,7 @@ async fn grok_discovers_filtered_models_with_parameters_and_forwards_effort() ->
             "model_id": "grok-effort-route",
             "purpose": "inference",
             "targets": [{
+                "backend_kind": "provider",
                 "provider_id": provider.id,
                 "model": "grok-4.6",
                 "enabled": true,
