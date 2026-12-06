@@ -820,7 +820,6 @@ async fn vendor_network_diagnostics_preserve_raw_selected_protocol_ndjson_bytes(
     let directory = tempfile::tempdir()?;
     let gateway = new_gateway(directory.path().to_owned()).await?;
     install(&gateway, "lifecycle-v1.wasm", false).await?;
-    gateway.admin().set_observation_debug(true);
     let mut observations = gateway.admin().observation_subscribe(0);
     let mut upstream = TestUpstream::start().await;
     let target = connection(
@@ -890,7 +889,6 @@ async fn vendor_network_wire_and_observations_only_mask_authorization() -> anyho
     let directory = tempfile::tempdir()?;
     let gateway = new_gateway(directory.path().to_owned()).await?;
     install(&gateway, "lifecycle-v1.wasm", false).await?;
-    gateway.admin().set_observation_debug(true);
     let mut observations = gateway.admin().observation_subscribe(0);
     let mut upstream = TestUpstream::start().await;
     let target = connection(
@@ -1000,7 +998,6 @@ async fn protocol_selection_errors_preserve_diagnostics_but_protect_client_error
     let directory = tempfile::tempdir()?;
     let gateway = new_gateway(directory.path().to_owned()).await?;
     install(&gateway, "lifecycle-v1.wasm", false).await?;
-    gateway.admin().set_observation_debug(true);
     let mut observations = gateway.admin().observation_subscribe(0);
     let mut upstream = TestUpstream::start().await;
     let target = connection(

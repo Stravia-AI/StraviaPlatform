@@ -185,6 +185,7 @@ pub(crate) struct VendorCallContext {
     pub(crate) deadline: Deadline,
     pub(crate) events: Option<mpsc::Sender<VendorEvent>>,
     pub(crate) observer: Option<crate::interaction_observation::RunObserver>,
+    pub(crate) operation_sink: Option<Arc<dyn crate::flight_recorder::OperationSink>>,
     pub(crate) model_turn_id: Option<String>,
     pub(crate) attempt_id: Option<String>,
     pub(crate) websocket_affinity: Option<String>,
@@ -205,6 +206,7 @@ impl VendorCallContext {
             deadline,
             events: None,
             observer: None,
+            operation_sink: None,
             model_turn_id: None,
             model_turn_registration: None,
             attempt_id: None,
@@ -700,6 +702,7 @@ impl Gateway {
                         context.cancellation.clone(),
                         context.deadline.clone(),
                         false,
+                        context.observer.as_ref(),
                     )
                     .await?;
                 let current = self
@@ -825,6 +828,7 @@ impl Gateway {
             &prepared,
             context.cancellation.clone(),
             context.deadline.clone(),
+            context.observer.as_ref(),
         ))
         .await?;
         let refreshed = self
@@ -1248,17 +1252,22 @@ impl Gateway {
             operation.clone(),
             context.cancellation.clone(),
             provider.protocol.clone(),
-        )
-        .with_observer(context.observer.clone())
-        .with_observation_scope(context.model_turn_id.clone(), context.attempt_id.clone())
-        .with_send_admission(context.send_admission.clone())
-        .with_inline_media(context.inline_media.clone())
-        .with_response_continuation_available(context.response_continuation_available.clone())
-        .with_websocket_pool(
-            self.vendor_websocket_pool.clone(),
-            websocket_scope,
-            websocket_affinity,
         );
+        let network = if let Some(sink) = context.operation_sink.clone() {
+            network.with_operation_sink(Some(sink))
+        } else {
+            network.with_observer(context.observer.clone())
+        };
+        let network = network
+            .with_observation_scope(context.model_turn_id.clone(), context.attempt_id.clone())
+            .with_send_admission(context.send_admission.clone())
+            .with_inline_media(context.inline_media.clone())
+            .with_response_continuation_available(context.response_continuation_available.clone())
+            .with_websocket_pool(
+                self.vendor_websocket_pool.clone(),
+                websocket_scope,
+                websocket_affinity,
+            );
         let network = match (provider_id.as_ref(), cookie_fence) {
             (Some(provider_id), Some(fence)) => network.with_cookie_scope(
                 self.vendor_plugins.store.clone(),

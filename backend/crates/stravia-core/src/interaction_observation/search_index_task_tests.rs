@@ -8,9 +8,7 @@ use stravia_runtime_contract::CancellationToken;
 use tokio::sync::{broadcast, mpsc};
 
 use super::{
-    content_refs,
-    manifest_index::DebugTraceIndex,
-    search_index_task,
+    content_refs, search_index_task,
     store::ObservationStore,
     types::{ObservationEvent, ObservationUpdate},
 };
@@ -54,10 +52,10 @@ impl Fixture {
     }
 
     fn store(&self) -> ObservationStore {
-        let traces = Arc::new(DebugTraceIndex::empty(self.directory.path()));
+        let engine = crate::flight_recorder::FlightRecorderEngine::degraded();
         match &self.db {
-            Db::Sqlite(pool) => ObservationStore::Sqlite(pool.clone(), traces),
-            Db::Postgres(pool) => ObservationStore::Postgres(pool.clone(), traces),
+            Db::Sqlite(pool) => ObservationStore::Sqlite(pool.clone(), engine),
+            Db::Postgres(pool) => ObservationStore::Postgres(pool.clone(), engine),
         }
     }
 

@@ -2,6 +2,7 @@
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import DownloadIcon from '@lucide/svelte/icons/download'
+import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import { listen } from '@tauri-apps/api/event'
 import { toast } from 'svelte-sonner'
 import { onDestroy } from 'svelte'
@@ -13,17 +14,21 @@ import RequestFailure from '#lib/components/request-failure.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
-import { Button } from '#lib/components/ui/button/index.js'
+import { Button, buttonVariants } from '#lib/components/ui/button/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 
 const queryClient = useQueryClient()
 const debugQuery = createQuery(() => ({ queryKey: ['observation-debug'], queryFn: admin.observations.debug }))
-let debugConfirmOpen = $state(false)
-let debugClearOpen = $state(false)
-let changingDebug = $state(false)
+const recordingQuery = createQuery(() => ({
+  queryKey: ['performance-recording'],
+  queryFn: admin.performance.recordingState,
+  refetchInterval: (query) => (query.state.data?.enabled ? 5000 : false),
+}))
+let changingRecording = $state(false)
 let clearingDebug = $state(false)
+let clearConfirmOpen = $state(false)
 let downloadingPerformance = $state(false)
 let performanceDownloadHref: string | undefined
 let performanceDownloadDisposed = false
@@ -45,32 +50,39 @@ onDestroy(() => {
   performanceDownloadHref = undefined
 })
 
-async function setDebug(enabled: boolean): Promise<void> {
-  if (changingDebug || debugQuery.isFetching || debugQuery.error || !debugQuery.data) return
-  changingDebug = true
-  try {
-    const confirmed = await admin.observations.setDebug(enabled)
-    queryClient.setQueryData(['observation-debug'], confirmed)
-    debugConfirmOpen = false
-  } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
-  } finally {
-    changingDebug = false
-  }
+function formatRemaining(ms: number | null | undefined): string {
+  const totalSec = ms == null || ms <= 0 ? 0 : Math.ceil(ms / 1000)
+  const mins = Math.floor(totalSec / 60)
+  const secs = totalSec % 60
+  return mins > 0
+    ? m.settings_performance_recording_remaining_min_sec({ mins, secs })
+    : m.settings_performance_recording_remaining_sec({ secs })
 }
 
 async function clearDebugData(): Promise<void> {
-  if (clearingDebug || debugQuery.isFetching || debugQuery.error || !debugQuery.data) return
+  if (clearingDebug) return
   clearingDebug = true
   try {
-    const confirmed = await admin.observations.clearDebug()
-    queryClient.setQueryData(['observation-debug'], confirmed)
-    debugClearOpen = false
-    toast.success(m.observation_debug_cleared())
+    const updated = await admin.observations.clearDebug()
+    queryClient.setQueryData(['observation-debug'], updated)
+    clearConfirmOpen = false
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
   } finally {
     clearingDebug = false
+  }
+}
+
+async function setRecording(enabled: boolean): Promise<void> {
+  if (changingRecording || recordingQuery.error) return
+  changingRecording = true
+  try {
+    const updated = await admin.performance.setRecording(enabled)
+    queryClient.setQueryData(['performance-recording'], updated)
+  } catch (error) {
+    toast.error(localizeBackendErrorMessage(error))
+  } finally {
+    changingRecording = false
   }
 }
 
@@ -90,7 +102,6 @@ async function downloadPerformance(): Promise<void> {
       performanceDownloadUnlisten = await listen<DesktopDownloadFinished>('desktop-download-finished', (event) => {
         if (event.payload.url === href) {
           cancelPerformanceDownload = undefined
-          // The native download completion is the only reliable success signal.
           completed?.resolve(event.payload)
         }
       })
@@ -141,30 +152,59 @@ async function downloadPerformance(): Promise<void> {
 </script>
 
 <SettingsSection id="diagnostics" title={m.settings_diagnostics()}>
-  {#if debugQuery.error}
+  {#if debugQuery.error || recordingQuery.error}
     <div class="p-4">
       <RequestFailure
         title={m.settings_diagnostics_load_failed()}
-        message={localizeBackendErrorMessage(debugQuery.error)}
-        retry={() => void debugQuery.refetch()}
-        retrying={debugQuery.isFetching} />
+        message={localizeBackendErrorMessage(debugQuery.error ?? recordingQuery.error)}
+        retry={() => {
+          void debugQuery.refetch()
+          void recordingQuery.refetch()
+        }}
+        retrying={debugQuery.isFetching || recordingQuery.isFetching} />
     </div>
   {:else if debugQuery.data}
     <SettingRow
+      title={m.settings_diagnostics_flight_recorder()}
+      hint={m.settings_diagnostics_flight_recorder_description({ days: debugQuery.data.retention_days })}
+      value={m.settings_diagnostics_storage_summary({
+        rolling: formatBytes(debugQuery.data.rolling_bytes),
+        pinned: formatBytes(debugQuery.data.pinned_bytes),
+        errors: debugQuery.data.pinned_error_count,
+      })}>
+      <Button
+        variant="outline"
+        size="sm"
+        disabled={clearingDebug}
+        aria-busy={clearingDebug}
+        onclick={() => {
+          clearConfirmOpen = true
+        }}>
+        {#if clearingDebug}
+          <Spinner class="size-3.5" />
+        {:else}
+          <Trash2Icon class="size-3.5" />
+        {/if}
+        {m.observation_clear_debug()}
+      </Button>
+    </SettingRow>
+    <SettingRow
       layout="inline"
-      title={m.settings_diagnostics_debug()}
-      labelFor="diagnostics-debug"
-      description={debugQuery.data.enabled ? m.settings_diagnostics_export_before_off() : undefined}
-      value={debugQuery.data.retained_bytes > 0 ? formatBytes(debugQuery.data.retained_bytes) : undefined}>
-      {#if changingDebug}<Spinner aria-label={m.settings_saving()} />{/if}
+      title={m.settings_performance_recording()}
+      labelFor="diagnostics-performance-recording"
+      hint={m.settings_performance_recording_description()}
+      value={recordingQuery.data?.enabled
+        ? m.settings_performance_recording_active({ remaining: formatRemaining(recordingQuery.data.remaining_ms) })
+        : undefined}>
+      {#if changingRecording}<Spinner aria-label={m.settings_saving()} />{/if}
       <Switch
-        id="diagnostics-debug"
-        bind:checked={
-          () => debugQuery.data?.enabled ?? false,
-          (enabled) => (enabled ? (debugConfirmOpen = true) : void setDebug(false))
-        }
-        disabled={changingDebug || clearingDebug || debugQuery.isFetching}
-        aria-busy={changingDebug} />
+        id="diagnostics-performance-recording"
+        checked={recordingQuery.data?.enabled ?? false}
+        disabled={changingRecording || recordingQuery.isPending}
+        aria-busy={changingRecording}
+        onCheckedChange={(checked: boolean) => {
+          void setRecording(checked)
+        }} />
     </SettingRow>
     <SettingRow title={m.settings_performance_data()}>
       <Button
@@ -172,61 +212,41 @@ async function downloadPerformance(): Promise<void> {
         size="sm"
         disabled={downloadingPerformance}
         aria-busy={downloadingPerformance}
-        onclick={() => void downloadPerformance()}>
-        {#if downloadingPerformance}<Spinner data-icon="inline-start" />{:else}<DownloadIcon
-            data-icon="inline-start" />{/if}
+        onclick={() => {
+          void downloadPerformance()
+        }}>
+        {#if downloadingPerformance}
+          <Spinner class="size-3.5" />
+        {:else}
+          <DownloadIcon class="size-3.5" />
+        {/if}
         {m.settings_diagnostics_download_performance()}
       </Button>
     </SettingRow>
-    {#if debugQuery.data.enabled || debugQuery.data.retained_bytes > 0}
-      <SettingRow title={m.settings_debug_data()}>
-        <Button
-          variant="destructive"
-          size="sm"
-          disabled={clearingDebug || changingDebug || debugQuery.isFetching}
-          onclick={() => (debugClearOpen = true)}>
-          {m.observation_clear_debug()}
-        </Button>
-      </SettingRow>
-    {/if}
   {:else}
     <div class="p-4" aria-busy="true"><Skeleton class="h-9" /></div>
   {/if}
 </SettingsSection>
 
-<AlertDialog.Root bind:open={debugConfirmOpen}>
-  {#if debugQuery.data && !debugQuery.error}<AlertDialog.Content>
-      <AlertDialog.Header>
-        <AlertDialog.Title>{m.observation_enable_debug()}</AlertDialog.Title>
-        <AlertDialog.Description>
-          {m.observation_debug_warning({ retention_days: debugQuery.data.retention_days })}
-        </AlertDialog.Description>
-      </AlertDialog.Header>
-      <AlertDialog.Footer>
-        <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
-        <AlertDialog.Action disabled={changingDebug || debugQuery.isFetching} onclick={() => void setDebug(true)}>
-          {changingDebug ? m.observation_enabling() : m.observation_enable_debug()}
-        </AlertDialog.Action>
-      </AlertDialog.Footer>
-    </AlertDialog.Content>{/if}
-</AlertDialog.Root>
-
-<AlertDialog.Root bind:open={debugClearOpen}>
-  {#if debugQuery.data && !debugQuery.error}<AlertDialog.Content>
-      <AlertDialog.Header>
-        <AlertDialog.Title>{m.observation_clear_debug()}</AlertDialog.Title>
-        <AlertDialog.Description>
-          {m.observation_clear_debug_warning({ retained: formatBytes(debugQuery.data.retained_bytes) })}
-        </AlertDialog.Description>
-      </AlertDialog.Header>
-      <AlertDialog.Footer>
-        <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
-        <AlertDialog.Action
-          variant="destructive"
-          disabled={clearingDebug || debugQuery.isFetching}
-          onclick={() => void clearDebugData()}>
-          {clearingDebug ? m.observation_clearing() : m.observation_clear_debug()}
-        </AlertDialog.Action>
-      </AlertDialog.Footer>
-    </AlertDialog.Content>{/if}
+<AlertDialog.Root bind:open={clearConfirmOpen}>
+  <AlertDialog.Content>
+    <AlertDialog.Header>
+      <AlertDialog.Title>{m.observation_clear_debug()}</AlertDialog.Title>
+      <AlertDialog.Description>
+        {m.observation_clear_debug_warning({ retained: formatBytes(debugQuery.data?.retained_bytes ?? 0) })}
+      </AlertDialog.Description>
+    </AlertDialog.Header>
+    <AlertDialog.Footer>
+      <AlertDialog.Cancel disabled={clearingDebug}>{m.common_cancel()}</AlertDialog.Cancel>
+      <AlertDialog.Action
+        class={buttonVariants({ variant: 'destructive' })}
+        disabled={clearingDebug}
+        aria-busy={clearingDebug}
+        onclick={() => {
+          void clearDebugData()
+        }}>
+        {m.observation_clear_debug()}
+      </AlertDialog.Action>
+    </AlertDialog.Footer>
+  </AlertDialog.Content>
 </AlertDialog.Root>

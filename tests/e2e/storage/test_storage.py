@@ -647,11 +647,6 @@ def test_observation_tool_replay_and_trace_survive_restart(
                 })
                 assert status == 200, body
                 env["auth"] = session.auth_headers()
-            enabled = round_number != 1
-            status, body = http_request("PUT", f"{base}/api/v1/observations/debug", payload={
-                "enabled": enabled, "confirmed": enabled,
-            }, headers=env["auth"])
-            assert status == 200, body
             status, response = http_request("POST", f"{base}/v1/chat/completions", payload={
                 "model": model, "messages": messages, "tools": tools,
             }, headers={"authorization": f"Bearer {key}"})

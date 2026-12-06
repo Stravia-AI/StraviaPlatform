@@ -1,5 +1,4 @@
 use super::{store::ObservationStore, types::ClearHistoryResult};
-use std::collections::HashSet;
 
 const REJECTION_BATCH_SIZE: i64 = 100;
 
@@ -99,9 +98,11 @@ impl ObservationStore {
         name = "observation.maintenance.update_retention",
         skip_all
     )]
-    /// 保留期只影响扫描水位与 Debug manifest；Observation 行不再保存到期时间。
+    /// 保留期只影响扫描水位与 `PlatformOp` 固化到期水位；Observation 行不再保存到期时间。
     pub async fn update_retention(&self, days: u32) -> anyhow::Result<()> {
-        self.debug_trace_index().update_retention(days).await?;
+        self.flight_recorder()
+            .update_platform_retention(days)
+            .await?;
         Ok(())
     }
 
@@ -278,17 +279,18 @@ impl ObservationStore {
                     sqlx::query_scalar("SELECT COUNT(*) FROM rejected_request_observations")
                         .fetch_one(&mut *tx)
                         .await?;
-                let owners: Vec<String> = sqlx::query_scalar("SELECT r.id FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE i.status NOT IN ('running','waiting_client')").fetch_all(&mut *tx).await?;
+                let interactions_to_delete: Vec<String> = sqlx::query_scalar("SELECT id FROM interaction_observations WHERE status NOT IN ('running','waiting_client')").fetch_all(&mut *tx).await?;
                 let rejections: Vec<String> =
                     sqlx::query_scalar("SELECT id FROM rejected_request_observations")
                         .fetch_all(&mut *tx)
                         .await?;
                 tx.commit().await?;
-                self.tombstone_owners(
-                    &owners.into_iter().collect(),
-                    &rejections.into_iter().collect(),
-                )
-                .await?;
+                self.flight_recorder()
+                    .delete_by_owners(
+                        interactions_to_delete.into_iter().collect(),
+                        rejections.into_iter().collect(),
+                    )
+                    .await?;
                 Ok(ClearHistoryResult {
                     deleted_interactions: interactions.max(0) as u64,
                     deleted_rejections: rejected.max(0) as u64,
@@ -303,17 +305,18 @@ impl ObservationStore {
                     sqlx::query_scalar("SELECT COUNT(*) FROM rejected_request_observations")
                         .fetch_one(&mut *tx)
                         .await?;
-                let owners: Vec<String> = sqlx::query_scalar("SELECT r.id FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE i.status NOT IN ('running','waiting_client')").fetch_all(&mut *tx).await?;
+                let interactions_to_delete: Vec<String> = sqlx::query_scalar("SELECT id FROM interaction_observations WHERE status NOT IN ('running','waiting_client')").fetch_all(&mut *tx).await?;
                 let rejections: Vec<String> =
                     sqlx::query_scalar("SELECT id FROM rejected_request_observations")
                         .fetch_all(&mut *tx)
                         .await?;
-                self.tombstone_owners(
-                    &owners.into_iter().collect(),
-                    &rejections.into_iter().collect(),
-                )
-                .await?;
                 tx.commit().await?;
+                self.flight_recorder()
+                    .delete_by_owners(
+                        interactions_to_delete.into_iter().collect(),
+                        rejections.into_iter().collect(),
+                    )
+                    .await?;
                 Ok(ClearHistoryResult {
                     deleted_interactions: interactions.max(0) as u64,
                     deleted_rejections: rejected.max(0) as u64,
@@ -400,96 +403,21 @@ impl ObservationStore {
             }
         }
     }
+    /// 多实例孤儿对账：仅对本地已固化的 DB 归属 ID 批量查库，清理已被其他实例删除的固化文件与无引用 CAS 块。
     pub(super) async fn remove_orphan_manifests(&self) -> anyhow::Result<()> {
-        let runs: Vec<String> = match self {
-            Self::Sqlite(pool, _) => {
-                sqlx::query_scalar("SELECT id FROM inference_run_observations")
-                    .fetch_all(pool)
-                    .await?
-            }
-            Self::Postgres(pool, _) => {
-                sqlx::query_scalar("SELECT id FROM inference_run_observations")
-                    .fetch_all(pool)
-                    .await?
-            }
-        };
-        let rejections: Vec<String> = match self {
-            Self::Sqlite(pool, _) => {
-                sqlx::query_scalar("SELECT id FROM rejected_request_observations")
-                    .fetch_all(pool)
-                    .await?
-            }
-            Self::Postgres(pool, _) => {
-                sqlx::query_scalar("SELECT id FROM rejected_request_observations")
-                    .fetch_all(pool)
-                    .await?
-            }
-        };
-        let runs: HashSet<String> = runs.into_iter().collect();
-        let rejections: HashSet<String> = rejections.into_iter().collect();
-        for entry in self.debug_trace_index().list() {
-            if entry.run_id.as_ref().is_some_and(|id| !runs.contains(id))
-                || entry
-                    .rejection_id
-                    .as_ref()
-                    .is_some_and(|id| !rejections.contains(id))
-            {
-                self.debug_trace_index().remove(&entry.trace_id).await?;
-            }
+        let (pinned_interactions, pinned_rejections) = self.flight_recorder().pinned_db_owner_ids();
+        if pinned_interactions.is_empty() && pinned_rejections.is_empty() {
+            return Ok(());
         }
+        let interaction_vec: Vec<String> = pinned_interactions.into_iter().collect();
+        let rejection_vec: Vec<String> = pinned_rejections.into_iter().collect();
+        let (live_interactions, live_rejections) = self
+            .existing_owner_ids(&interaction_vec, &rejection_vec)
+            .await?;
+        self.flight_recorder()
+            .sweep_orphans(live_interactions, live_rejections)
+            .await?;
         Ok(())
-    }
-    async fn tombstone_owners(
-        &self,
-        runs: &HashSet<String>,
-        rejections: &HashSet<String>,
-    ) -> anyhow::Result<()> {
-        for mut entry in self.debug_trace_index().list() {
-            if entry.run_id.as_ref().is_some_and(|id| runs.contains(id))
-                || entry
-                    .rejection_id
-                    .as_ref()
-                    .is_some_and(|id| rejections.contains(id))
-            {
-                entry.tombstoned = true;
-                self.debug_trace_index().update(entry).await?;
-            }
-        }
-        Ok(())
-    }
-    pub async fn manifest_ids(&self) -> anyhow::Result<(HashSet<String>, HashSet<String>)> {
-        self.debug_trace_index().manifest_ids().await
-    }
-    pub async fn delete_manifests(&self, ids: &[String]) -> anyhow::Result<()> {
-        self.debug_trace_index().delete_manifests(ids).await
-    }
-    pub async fn mark_expired_tombstones(&self, now: i64) -> anyhow::Result<Vec<String>> {
-        let sql = "SELECT r.id FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE i.status<>'running'";
-        let eligible: Vec<String> = match self {
-            Self::Sqlite(pool, _) => sqlx::query_scalar(sql).fetch_all(pool).await?,
-            Self::Postgres(pool, _) => sqlx::query_scalar(sql).fetch_all(pool).await?,
-        };
-        let eligible: HashSet<String> = eligible.into_iter().collect();
-        let mut ids = Vec::new();
-        for mut entry in self.debug_trace_index().list() {
-            let expired = entry.completed_at.is_some() && entry.expires_at <= now;
-            if entry.tombstoned
-                || (expired
-                    && (entry.rejection_id.is_some()
-                        || entry
-                            .run_id
-                            .as_ref()
-                            .is_some_and(|id| eligible.contains(id))))
-            {
-                entry.tombstoned = true;
-                ids.push(entry.trace_id.clone());
-                self.debug_trace_index().update(entry).await?;
-            }
-        }
-        Ok(ids)
-    }
-    pub async fn debug_manifest_counts(&self) -> anyhow::Result<(u64, u64)> {
-        self.debug_trace_index().debug_manifest_counts().await
     }
 }
 

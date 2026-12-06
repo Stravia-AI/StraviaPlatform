@@ -1372,14 +1372,7 @@ describe('Stravia desktop smoke', () => {
   it('captures a rejected request through native Request Records and clears retained diagnostics', async () => {
     const serverPort = (await browser.tauri.execute(({ core }) => core.invoke('get_server_port'))) as number
     await openSettingsGroup('advanced')
-    const debugSwitch = () => $('#diagnostics-debug')
-    await expect(debugSwitch()).toBeEnabled()
-    await expect(debugSwitch()).toHaveAttribute('role', 'switch')
-    await expect(debugSwitch()).toHaveAttribute('aria-checked', 'false')
-    await debugSwitch().click()
-    await expect($('[role="alertdialog"]')).toBeDisplayed()
-    await (await $('[role="alertdialog"]')).$('button=Enable Debug').click()
-    await expect(debugSwitch()).toHaveAttribute('aria-checked', 'true')
+    await expect($('#diagnostics')).toBeDisplayed()
 
     const rejected = await fetch(`http://127.0.0.1:${serverPort}/v1/chat/completions`, {
       method: 'POST',
@@ -1401,9 +1394,6 @@ describe('Stravia desktop smoke', () => {
     await expect(inspector).toHaveText(expect.stringContaining('HTTP 401'))
     await expect(inspector.$('button=Open interaction')).not.toExist()
 
-    await openSettingsGroup('advanced')
-    await debugSwitch().click()
-    await expect(debugSwitch()).toHaveAttribute('aria-checked', 'false')
     await $('a[href="/logs"]').click()
     await expect(browser).toHaveUrl(expect.stringContaining('/logs'))
     await $('button[aria-label="More actions"]').click()

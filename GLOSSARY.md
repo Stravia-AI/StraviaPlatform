@@ -382,9 +382,9 @@
 - **避免混用**：把「错误的请求」与「失败的请求」混称；把「客户端错误」等同于 HTTP 4xx；把「上游成功率」混作「最终成功率」。
 
 ### 线级调试抓包与交互调试包
-- **线级调试抓包（Wire Debug Capture）**：覆盖客户端↔Stravia↔上游四个方向的应用协议级诊断记录（HTTP 字段、body、SSE、WebSocket 消息与时序），不是底层 TCP/TLS 抓包；仅永久遮盖 HTTP `Authorization` 头值，其他凭据、正文与媒体可能保留。
-- **推理运行调试追踪（Inference Run Debug Trace）与清单（Manifest）**：由进程级 Debug 开关（重启不保持）控制生成的单次运行四方向抓包及完整性说明。普通观测在 Debug 关闭时亦采用相同的 `Authorization`-only 过滤标准，但不做完整抓包。
-- **交互调试包（Interaction Debug Bundle）**：管理员导出的版本化 ZIP 诊断包，汇总某次交互当时已落盘的调试追踪并明确标示未捕获或不完整的运行；应按高度敏感数据妥善保管。
+- **线级调试抓包（Wire Debug Capture）**：覆盖客户端↔Stravia↔上游四个方向的应用协议级诊断记录（HTTP 字段、body、SSE、WebSocket 消息与时序），不是底层 TCP/TLS 抓包；仅永久遮盖 HTTP `Authorization`、`X-API-Key`、`X-Goog-API-Key` 头值，OAuth 域在入队前追加字段级确定性脱敏。
+- **常开飞行记录器（Always-On Flight Recorder）**：取代手动 Debug 开关的统一诊断底座，热路径零序列化入队，以 1 小时滚动池（10 分钟分桶）保留全量近期推理与平台级操作（OAuth、模型同步、连接测试、额度采样、插件生命周期、内置 MCP、进程崩溃）Trace，并在失败、被拒、尝试恢复、观测缺口或平台错误时自动固化至 Pinned 区（受 `log_retention_days` 约束）；同时结合共享 Content Store 摘要引用替换与 FastCDC + Zstd CAS 压低落盘体积。
+- **交互/平台调试包（Debug Bundle）**：管理员导出的版本化 ZIP 诊断包，支持 `interaction`、`rejected_request` 与 `platform_op` 三种资源类型，导出时自动将 Content Store 摘要引用与 CAS 分块无损回填还原为标准 JSONL 事件流；应按高度敏感数据妥善保管。
 - **避免混用**：网络抓包（Packet Capture）、完整备份、普通请求观测。
 
 ### 用量、成本与计费

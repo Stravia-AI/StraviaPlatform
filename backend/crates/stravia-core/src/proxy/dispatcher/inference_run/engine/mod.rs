@@ -1366,15 +1366,42 @@ async fn dispatch_round(
         )
     });
     if request_hook_pending {
+        let hook_started = std::time::Instant::now();
         let request_hook_result = inference_run
             .as_mut()
             .expect("buffered Inference Run")
             .on_request_with_provenance(Arc::make_mut(request))
             .await;
+        let hook_duration_ms = hook_started.elapsed().as_millis() as u64;
         let request_hook_result = request_hook_result.map(|outcome| {
             lineage.after_hook(request, &outcome);
             outcome.control
         });
+        if let Some(observer) = ctx
+            .extensions
+            .get::<crate::interaction_observation::RunObserver>()
+        {
+            let action = match &request_hook_result {
+                Ok(stravia_runtime_contract::hook::HookControl::Continue) => "continue",
+                Ok(stravia_runtime_contract::hook::HookControl::Respond(_)) => "respond",
+                Ok(stravia_runtime_contract::hook::HookControl::Reject(_)) => "reject",
+                Ok(stravia_runtime_contract::hook::HookControl::StreamAbort { .. }) => {
+                    "stream_abort"
+                }
+                Err(_) => "error",
+            };
+            observer.record_checkpoint(
+                crate::flight_recorder::DecisionCheckpoint::HookAndRedaction {
+                    hooks: vec![crate::flight_recorder::HookCheckpoint {
+                        hook_id: "request_pipeline".into(),
+                        duration_ms: hook_duration_ms,
+                        action: action.into(),
+                        modified_pointer_paths: Vec::new(),
+                    }],
+                    redaction_rule_hits: Vec::new(),
+                },
+            );
+        }
         match request_hook_result {
             Ok(stravia_runtime_contract::hook::HookControl::Continue) => {}
             Ok(stravia_runtime_contract::hook::HookControl::Respond(response)) => {

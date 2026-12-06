@@ -482,7 +482,6 @@ async fn deferred_concurrent_agents_export_tool_wire_in_their_parent_debug_bundl
         crate::generation_chain::test_chain().await,
     )
     .await;
-    observation.set_debug_enabled(true);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/tool", listener.local_addr()?);
     let barrier = Arc::new(tokio::sync::Barrier::new(4));

@@ -23,15 +23,14 @@ pub(crate) fn provider_oauth_needs_refresh(credential: &OAuthCredential) -> bool
 
 type RefreshKey = (String, String, i64);
 type SharedRefreshResult = Result<OAuthCredential, std::sync::Arc<anyhow::Error>>;
+type RefreshFlightEntry = (
+    String,
+    tokio::sync::watch::Receiver<Option<SharedRefreshResult>>,
+);
 
 #[derive(Default)]
 pub(crate) struct OAuthRefreshRuntime {
-    flights: parking_lot::Mutex<
-        std::collections::HashMap<
-            RefreshKey,
-            tokio::sync::watch::Receiver<Option<SharedRefreshResult>>,
-        >,
-    >,
+    flights: parking_lot::Mutex<std::collections::HashMap<RefreshKey, RefreshFlightEntry>>,
 }
 
 struct RefreshFlight {
@@ -187,6 +186,7 @@ impl AdminService {
             stravia_runtime_contract::CancellationToken::new(),
             stravia_runtime_contract::Deadline::fixed(std::time::Instant::now() + REFRESH_TIMEOUT),
             false,
+            None,
         )
         .await
     }
@@ -197,6 +197,7 @@ impl AdminService {
         pinned: &crate::plugin::execution::PreparedVendorExecution,
         cancellation: stravia_runtime_contract::CancellationToken,
         deadline: stravia_runtime_contract::Deadline,
+        linked_observer: Option<&crate::interaction_observation::RunObserver>,
     ) -> anyhow::Result<()> {
         if pinned.oauth_connection_id().is_some() {
             self.force_refresh_provider_oauth_with_context(
@@ -205,6 +206,7 @@ impl AdminService {
                 cancellation,
                 deadline,
                 true,
+                linked_observer,
             )
             .await?;
             return Ok(());
@@ -267,6 +269,7 @@ impl AdminService {
         cancellation: stravia_runtime_contract::CancellationToken,
         deadline: stravia_runtime_contract::Deadline,
         rejected: bool,
+        linked_observer: Option<&'a crate::interaction_observation::RunObserver>,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<OAuthCredential>> {
         self.force_refresh_provider_oauth_with_context(
             provider_id,
@@ -274,6 +277,7 @@ impl AdminService {
             cancellation,
             deadline,
             rejected,
+            linked_observer,
         )
     }
 
@@ -285,6 +289,7 @@ impl AdminService {
         cancellation: stravia_runtime_contract::CancellationToken,
         deadline: stravia_runtime_contract::Deadline,
         rejected: bool,
+        linked_observer: Option<&'a crate::interaction_observation::RunObserver>,
     ) -> futures::future::BoxFuture<'a, anyhow::Result<OAuthCredential>> {
         Box::pin(async move {
             use stravia_vendor_runtime::RuntimeError;
@@ -330,13 +335,20 @@ impl AdminService {
                 credential.connection_id.clone(),
                 provider.revision,
             );
-            let mut receiver = {
+            let (op_id, mut receiver) = {
                 let mut flights = self.gw.oauth_refresh.flights.lock();
-                if let Some(receiver) = flights.get(&key) {
-                    receiver.clone()
+                if let Some((op_id, receiver)) = flights.get(&key) {
+                    (op_id.clone(), receiver.clone())
                 } else {
+                    let op = self.gw.start_platform_op(
+                        "oauth_refresh",
+                        Some(provider.id.clone()),
+                        Some(provider.name.clone()),
+                    );
+                    op.set_vendor_context(provider.vendor.clone(), None, None);
+                    let op_id = op.op_id().to_owned();
                     let (sender, receiver) = tokio::sync::watch::channel(None);
-                    flights.insert(key.clone(), receiver.clone());
+                    flights.insert(key.clone(), (op_id.clone(), receiver.clone()));
                     let gw = self.gw.background_clone();
                     let pinned = pinned.cloned();
                     let flight = RefreshFlight {
@@ -355,15 +367,42 @@ impl AdminService {
                                     std::time::Instant::now() + REFRESH_TIMEOUT,
                                 ),
                                 rejected,
+                                &op,
                             )
-                            .await
-                            .map_err(std::sync::Arc::new);
-                        sender.send_replace(Some(result));
+                            .await;
+                        match &result {
+                            Ok(_) => op.finish_ok().await,
+                            Err(error) => {
+                                let status = error
+                                    .downcast_ref::<stravia_vendor_runtime::RuntimeError>()
+                                    .and_then(|e| e.upstream_status());
+                                op.finish_error(
+                                    "oauth_refresh_failed",
+                                    error.to_string(),
+                                    status,
+                                    true,
+                                )
+                                .await;
+                            }
+                        }
+                        sender.send_replace(Some(result.map_err(std::sync::Arc::new)));
                         drop(flight);
                     });
-                    receiver
+                    (op_id, receiver)
                 }
             };
+            if let Some(observer) = linked_observer {
+                observer.attach_linked_op(crate::flight_recorder::LinkedPlatformOpRef {
+                    op_id,
+                    domain: "oauth_refresh".into(),
+                    subject_id: Some(provider_id.to_owned()),
+                    reason: if rejected {
+                        "oauth_401_retry".into()
+                    } else {
+                        "oauth_pre_refresh".into()
+                    },
+                });
+            }
             loop {
                 if let Some(result) = receiver.borrow().clone() {
                     return result.map_err(|error| {
@@ -389,6 +428,7 @@ impl AdminService {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_provider_oauth_refresh(
         &self,
         provider: &Provider,
@@ -397,6 +437,7 @@ impl AdminService {
         cancellation: stravia_runtime_contract::CancellationToken,
         deadline: stravia_runtime_contract::Deadline,
         rejected: bool,
+        op: &crate::flight_recorder::PlatformOpHandle,
     ) -> anyhow::Result<OAuthCredential> {
         let provider_id = provider.id.as_str();
         let vendor_id = provider
@@ -407,7 +448,9 @@ impl AdminService {
             .ok_or_else(|| anyhow::anyhow!("provider vendor is missing"))?
             .to_owned();
         let oauth_store = self.gw.storage.oauth_credentials();
-        let context = crate::plugin::VendorCallContext::new(cancellation.clone(), deadline.clone());
+        let mut context =
+            crate::plugin::VendorCallContext::new(cancellation.clone(), deadline.clone());
+        context.operation_sink = Some(std::sync::Arc::new(op.clone()));
         // 获取存储租约前固定组件和连接；Auth 准备不得进入非 Auth 预刷新 gate。
         let prepared = match pinned {
             Some(pinned) => {

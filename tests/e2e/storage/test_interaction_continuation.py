@@ -200,9 +200,6 @@ def exercise_continuation(env: dict[str, Any], protocol: str, mode: str) -> dict
     with continuation_provider(protocol, tool_whitespace=omit_tool_whitespace) as (upstream, received):
         model = f"synthetic-continuation-{protocol}-{mode}"
         route, key = _create_route({**env, "mock": upstream}, model, retry_budget=0, protocol=protocol)
-        status, body = http_request("PUT", f"{env['admin']}/api/v1/observations/debug",
-                                   payload={"enabled": True, "confirmed": True}, headers=env["auth"])
-        assert status == 200, body
         question = "Read synthetic local values, then report completion."
         history: list[dict[str, Any]] = [{"role": "user", "content": question}]
         previous_node: str | None = None

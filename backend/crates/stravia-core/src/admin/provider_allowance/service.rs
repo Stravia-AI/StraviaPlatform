@@ -1211,10 +1211,17 @@ async fn register_allowance_fetch(
                     let initial_oauth_connection_id = current_oauth
                         .as_ref()
                         .map(|credential| credential.connection_id.clone());
-                    let context = VendorCallContext::new(
+                    let op = admin.gw.start_platform_op(
+                        "provider_allowance",
+                        Some(provider_id.clone()),
+                        Some(current.name.clone()),
+                    );
+                    op.set_vendor_context(current.vendor.clone(), None, None);
+                    let mut context = VendorCallContext::new(
                         stravia_runtime_contract::CancellationToken::new(),
                         stravia_runtime_contract::Deadline::fixed(Instant::now() + REQUEST_TIMEOUT),
                     );
+                    context.operation_sink = Some(std::sync::Arc::new(op.clone()));
                     let fetch_started_at = chrono::Utc::now().timestamp_micros();
                     let prepared = admin
                         .gw
@@ -1277,23 +1284,42 @@ async fn register_allowance_fetch(
                                     }
                                     _ => anyhow::bail!("vendor returned a non-allowance result"),
                                 };
-                                let mapped = map_allowance_response(
+                                let (mapped, parse_error) = match map_allowance_response(
                                     &current,
                                     previous.as_ref().map(|entry| &entry.snapshot),
                                     response,
-                                )
-                                .unwrap_or_else(|error| {
-                                    tracing::warn!(
-                                        provider_id = %provider_id,
-                                        error = %error,
-                                        "vendor allowance result was invalid"
-                                    );
-                                    stale_or_error_snapshot(
-                                        &current,
-                                        previous.as_ref().map(|entry| &entry.snapshot),
-                                        safe_error(ProviderAllowanceErrorCategory::InvalidResponse),
+                                ) {
+                                    Ok(snapshot) => (snapshot, None),
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            provider_id = %provider_id,
+                                            error = %error,
+                                            "vendor allowance result was invalid"
+                                        );
+                                        let message = error.to_string();
+                                        (
+                                            stale_or_error_snapshot(
+                                                &current,
+                                                previous.as_ref().map(|entry| &entry.snapshot),
+                                                safe_error(
+                                                    ProviderAllowanceErrorCategory::InvalidResponse,
+                                                ),
+                                            ),
+                                            Some(message),
+                                        )
+                                    }
+                                };
+                                if let Some(message) = parse_error {
+                                    op.finish_error(
+                                        "InvalidResponse".to_owned(),
+                                        message,
+                                        None,
+                                        true,
                                     )
-                                });
+                                    .await;
+                                } else {
+                                    op.finish_ok().await;
+                                }
                                 let fresh_links = mapped
                                     .error
                                     .as_ref()
@@ -1322,6 +1348,7 @@ async fn register_allowance_fetch(
                                     Some(stravia_vendor_runtime::RuntimeError::Cancelled)
                                 ) || error.to_string().contains("vendor operation was cancelled")
                                 {
+                                    op.finish_ok().await;
                                     return Err(error);
                                 }
                                 let category = error_category(&error);
@@ -1333,6 +1360,13 @@ async fn register_allowance_fetch(
                                 let upstream_status = error
                                     .downcast_ref::<stravia_vendor_runtime::RuntimeError>()
                                     .and_then(|runtime_error| runtime_error.upstream_status());
+                                op.finish_error(
+                                    format!("{category:?}"),
+                                    error.to_string(),
+                                    upstream_status,
+                                    true,
+                                )
+                                .await;
                                 tracing::warn!(
                                     provider_id = %provider_id,
                                     category = ?category,

@@ -58,9 +58,9 @@ impl ClientErrorRow {
     fn summary(mut self, store: &ObservationStore) -> anyhow::Result<ClientErrorSummary> {
         if self.debug_status != "none" {
             let trace = if self.kind == "rejection" {
-                store.debug_trace_index().for_rejection(&self.id)
+                store.flight_recorder().for_rejection(&self.id)
             } else {
-                store.debug_trace_index().for_run(&self.id)
+                store.flight_recorder().for_run(&self.id)
             };
             self.debug_status = trace.map_or_else(|| "partial".into(), |trace| trace.status);
         }

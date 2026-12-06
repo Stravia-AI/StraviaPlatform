@@ -780,21 +780,16 @@ def test_deleted_recreated_and_renamed_resources_keep_distinct_history(usage_env
 
 def test_retention_setting_and_debug_cleanup_do_not_reset_usage(usage_env):
     env = usage_env
-    status, body = http_request("PUT", f"{env['admin']}/api/v1/observations/debug", payload={"enabled": True, "confirmed": True}, headers=env["auth"])
-    assert status == 200, body
     _route, key = _create_route(env, "usage-debug-lifecycle")
     status, body = _proxy(env, key, "usage-debug-lifecycle", [{"role": "user", "content": "known"}])
     assert status == 200, body
-    status, body = http_request("DELETE", f"{env['admin']}/api/v1/observations/debug", headers=env["auth"])
-    assert status == 200, body
-    # Debug cleanup serializes observation writes without deleting request facts.
     before = {view: stats(env, view) for view in ("overview", "models", "providers", "api-keys")}
     assert before["overview"]["total_requests"] == 1
     assert_split(before["overview"], terminal=1, failed=0, upstream=1, errors=0)
     assert before["overview"]["total_output_tokens"] == 7
     status, body = http_request("GET", f"{env['admin']}/api/v1/observations/debug", headers=env["auth"])
     assert status == 200, body
-    assert body["data"]["retained_bytes"] == 0
+    assert body["data"]["always_on"] is True
     for days in (30, 7):
         status, body = http_request("PUT", f"{env['admin']}/api/v1/settings/log_retention_days", payload={"value": str(days)}, headers=env["auth"])
         assert status == 200, body

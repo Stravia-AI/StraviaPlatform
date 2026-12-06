@@ -1,7 +1,8 @@
-use super::manifest_index::DebugTraceIndex;
+use crate::flight_recorder::FlightRecorderEngine;
 use anyhow::Context;
 use serde_json::Value;
 use sqlx::{PgPool, Row, SqlitePool};
+use std::collections::{HashMap, HashSet};
 use std::{borrow::Cow, sync::Arc};
 
 use super::content_refs::{text_content, value_content};
@@ -18,8 +19,8 @@ pub(super) const TURN_SEPARATOR: &str = "\n\n";
 
 #[derive(Clone)]
 pub(super) enum ObservationStore {
-    Sqlite(SqlitePool, Arc<DebugTraceIndex>),
-    Postgres(PgPool, Arc<DebugTraceIndex>),
+    Sqlite(SqlitePool, FlightRecorderEngine),
+    Postgres(PgPool, FlightRecorderEngine),
 }
 
 /// Active SQLite group-commit transaction scoped to the single-threaded observation writer task.
@@ -367,19 +368,181 @@ impl ObservationStore {
     pub fn new(
         sqlite: Option<SqlitePool>,
         postgres: Option<PgPool>,
-        index: Arc<DebugTraceIndex>,
+        flight_recorder: FlightRecorderEngine,
     ) -> anyhow::Result<Self> {
         match (sqlite, postgres) {
-            (Some(pool), None) => Ok(Self::Sqlite(pool, index)),
-            (None, Some(pool)) => Ok(Self::Postgres(pool, index)),
+            (Some(pool), None) => Ok(Self::Sqlite(pool, flight_recorder)),
+            (None, Some(pool)) => Ok(Self::Postgres(pool, flight_recorder)),
             _ => anyhow::bail!("interaction observation requires exactly one SQL backend"),
         }
     }
 
-    pub(super) fn debug_trace_index(&self) -> &DebugTraceIndex {
+    pub(super) fn flight_recorder(&self) -> &FlightRecorderEngine {
         match self {
-            Self::Sqlite(_, index) | Self::Postgres(_, index) => index,
+            Self::Sqlite(_, fr) | Self::Postgres(_, fr) => fr,
         }
+    }
+
+    /// 批量按内容摘要从共享数据库 `contents` 表还原原始字节（用于 Bundle Export 无损回填与固化补存）。
+    pub(super) async fn resolve_contents_by_digests(
+        &self,
+        digests: &[[u8; 32]],
+    ) -> anyhow::Result<HashMap<String, Vec<u8>>> {
+        if digests.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::new();
+        for chunk in digests.chunks(200) {
+            let rows: Vec<(Vec<u8>, i64, i64, Vec<u8>)> = match self {
+                Self::Sqlite(pool, _) => {
+                    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                        "SELECT digest, CAST(format AS BIGINT), raw_len, body FROM contents WHERE digest IN (",
+                    );
+                    let mut sep = qb.separated(",");
+                    for d in chunk {
+                        sep.push_bind(d.as_slice());
+                    }
+                    sep.push_unseparated(")");
+                    qb.build_query_as().fetch_all(pool).await?
+                }
+                Self::Postgres(pool, _) => {
+                    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+                        "SELECT digest, CAST(format AS BIGINT), raw_len, body FROM contents WHERE digest IN (",
+                    );
+                    let mut sep = qb.separated(",");
+                    for d in chunk {
+                        sep.push_bind(d.as_slice());
+                    }
+                    sep.push_unseparated(")");
+                    qb.build_query_as().fetch_all(pool).await?
+                }
+            };
+            for (digest_bytes, format_code, raw_len, body) in rows {
+                let hex_key = super::hex(&digest_bytes);
+                if let Ok(decoded) =
+                    crate::content_store::decode_body((0, digest_bytes, format_code, raw_len, body))
+                {
+                    out.insert(hex_key, decoded.bytes);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 校验给定的内容摘要集合中，哪些已经被指定 `interaction_id` 的数据库观测行直接引用保护。
+    /// 未在返回集合中的摘要在 Error Promotion 时必须补存到本地 `pinned/cas/`，防止跨交互删除产生悬空引用。
+    pub(super) async fn content_digests_protected_by_interaction(
+        &self,
+        interaction_id: &str,
+        digests: &[[u8; 32]],
+    ) -> anyhow::Result<HashSet<String>> {
+        if digests.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut protected = HashSet::new();
+        for chunk in digests.chunks(200) {
+            let rows: Vec<Vec<u8>> = match self {
+                Self::Sqlite(pool, _) => {
+                    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                        "SELECT DISTINCT c.digest FROM contents c WHERE c.digest IN (",
+                    );
+                    let mut sep = qb.separated(",");
+                    for d in chunk {
+                        sep.push_bind(d.as_slice());
+                    }
+                    sep.push_unseparated(") AND (EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence WHERE ec.content_id=c.id AND e.interaction_id=");
+                    qb.push_bind(interaction_id);
+                    qb.push(") OR EXISTS(SELECT 1 FROM observation_tool_results tr JOIN observation_events e ON e.sequence=tr.sequence WHERE tr.content_id=c.id AND e.interaction_id=");
+                    qb.push_bind(interaction_id);
+                    qb.push("))");
+                    qb.build_query_scalar().fetch_all(pool).await?
+                }
+                Self::Postgres(pool, _) => {
+                    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+                        "SELECT DISTINCT c.digest FROM contents c WHERE c.digest IN (",
+                    );
+                    let mut sep = qb.separated(",");
+                    for d in chunk {
+                        sep.push_bind(d.as_slice());
+                    }
+                    sep.push_unseparated(") AND (EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence WHERE ec.content_id=c.id AND e.interaction_id=");
+                    qb.push_bind(interaction_id);
+                    qb.push(") OR EXISTS(SELECT 1 FROM observation_tool_results tr JOIN observation_events e ON e.sequence=tr.sequence WHERE tr.content_id=c.id AND e.interaction_id=");
+                    qb.push_bind(interaction_id);
+                    qb.push("))");
+                    qb.build_query_scalar().fetch_all(pool).await?
+                }
+            };
+            for d in rows {
+                protected.insert(super::hex(&d));
+            }
+        }
+        Ok(protected)
+    }
+
+    /// 多实例共享数据库孤儿对账：返回给定本地固化清单归属 ID 中仍在数据库存活的集合。
+    pub(super) async fn existing_owner_ids(
+        &self,
+        interaction_ids: &[String],
+        rejection_ids: &[String],
+    ) -> anyhow::Result<(HashSet<String>, HashSet<String>)> {
+        let mut live_interactions = HashSet::new();
+        for chunk in interaction_ids.chunks(200) {
+            let rows: Vec<String> = match self {
+                Self::Sqlite(pool, _) => {
+                    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                        "SELECT id FROM interaction_observations WHERE id IN (",
+                    );
+                    let mut sep = qb.separated(",");
+                    for id in chunk {
+                        sep.push_bind(id);
+                    }
+                    sep.push_unseparated(")");
+                    qb.build_query_scalar().fetch_all(pool).await?
+                }
+                Self::Postgres(pool, _) => {
+                    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+                        "SELECT id FROM interaction_observations WHERE id IN (",
+                    );
+                    let mut sep = qb.separated(",");
+                    for id in chunk {
+                        sep.push_bind(id);
+                    }
+                    sep.push_unseparated(")");
+                    qb.build_query_scalar().fetch_all(pool).await?
+                }
+            };
+            live_interactions.extend(rows);
+        }
+        let mut live_rejections = HashSet::new();
+        for chunk in rejection_ids.chunks(200) {
+            let rows: Vec<String> = match self {
+                Self::Sqlite(pool, _) => {
+                    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                        "SELECT id FROM rejected_request_observations WHERE id IN (",
+                    );
+                    let mut sep = qb.separated(",");
+                    for id in chunk {
+                        sep.push_bind(id);
+                    }
+                    sep.push_unseparated(")");
+                    qb.build_query_scalar().fetch_all(pool).await?
+                }
+                Self::Postgres(pool, _) => {
+                    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+                        "SELECT id FROM rejected_request_observations WHERE id IN (",
+                    );
+                    let mut sep = qb.separated(",");
+                    for id in chunk {
+                        sep.push_bind(id);
+                    }
+                    sep.push_unseparated(")");
+                    qb.build_query_scalar().fetch_all(pool).await?
+                }
+            };
+            live_rejections.extend(rows);
+        }
+        Ok((live_interactions, live_rejections))
     }
 
     pub(super) fn sqlite_pool(&self) -> Option<&SqlitePool> {
@@ -4674,10 +4837,7 @@ mod tests {
     {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let store = ObservationStore::Sqlite(
-            pool,
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool, FlightRecorderEngine::degraded());
         for (interaction, run, parent, input, output, cache) in [
             ("usage-root", "usage-first", None, Some(11), None, Some(0)),
             (
@@ -4987,10 +5147,7 @@ mod tests {
     async fn confirmed_usage_survives_unknown_and_failed_attempts() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         confirmed_usage_scenario(&store).await?;
         let payloads: Vec<Vec<u8>> = sqlx::query_scalar(
             "SELECT attrs FROM observation_events WHERE kind='target_attempt_finished'",
@@ -5030,10 +5187,7 @@ mod tests {
     {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         confirmed_usage_scenario(&store).await?;
         let totals = |pool: SqlitePool| async move {
             sqlx::query_as::<_, (i64, i64, i64)>(
@@ -5303,10 +5457,7 @@ mod tests {
     async fn pending_tools_replacement_is_atomic_across_batches() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         pending_tools_replacement_scenario(&store).await?;
         delivered_markers_replacement_scenario(&store).await?;
         pool.close().await;
@@ -5317,10 +5468,7 @@ mod tests {
     async fn tail_sources_by_hashes_caps_rows_and_orders_newest_first() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         let total = crate::history_tail::MAX_CANDIDATES + 5;
         for i in 0..total {
             let run_id = format!("run-{i:04}");
@@ -5359,10 +5507,7 @@ mod tests {
     async fn turn_start_sequences_follow_producer_order() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         let tool = [(
             RunEvent::ClientToolResult {
                 tool_id: "call".into(),
@@ -5437,10 +5582,7 @@ mod tests {
     async fn queued_observations_preserve_terminal_order_without_inflating_duration()
     -> anyhow::Result<()> {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
-        let store = ObservationStore::Sqlite(
-            pool,
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool, FlightRecorderEngine::degraded());
         admit_tool_run(&store, "queued", None, "owner").await?;
         // writer 在请求结束后才记录排队事件；耗时仍应使用真实结束时刻。
         let failure = store
@@ -5492,10 +5634,7 @@ mod tests {
     async fn final_failure_survives_user_interruption_but_pure_cancellation_does_not()
     -> anyhow::Result<()> {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         // 固定中断与终态写入的先后顺序，避免用 HTTP 并发时序制造偶发测试。
         for (id, status) in [("failed", "failed"), ("cancelled", "cancelled")] {
             admit_tool_run(&store, id, None, "owner").await?;
@@ -5611,10 +5750,7 @@ mod tests {
     async fn new_user_admission_and_finish_order_preserve_interruption_and_failure()
     -> anyhow::Result<()> {
         let pool = crate::test_support::migrated_sqlite_pool().await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         for (case, waiting, user_first, finish_first, failed, expected) in [
             ("sent-admit-finish", false, false, false, false, "completed"),
             ("sent-finish-admit", false, false, true, false, "completed"),
@@ -5984,10 +6120,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         sibling_result_scenario(
-            &ObservationStore::Sqlite(
-                pool.clone(),
-                Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-            ),
+            &ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded()),
             "sibling",
             "completed",
         )
@@ -6000,10 +6133,7 @@ mod tests {
     async fn foreign_interaction_result_does_not_release_waiting_leaf() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         admit_waiting_scenario_run(&store, "owner", "owner", None).await?;
         store
             .persist_run_event(
@@ -6053,10 +6183,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         sibling_result_scenario(
-            &ObservationStore::Sqlite(
-                pool.clone(),
-                Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-            ),
+            &ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded()),
             "failed-sibling",
             "failed",
         )
@@ -6188,7 +6315,7 @@ mod tests {
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         close_and_priority_scenario(&ObservationStore::Sqlite(
             pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
+            FlightRecorderEngine::degraded(),
         ))
         .await?;
         pool.close().await;
@@ -6200,10 +6327,7 @@ mod tests {
     {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         let handoff = || RunEvent::ClientToolHandoff {
             tool_id: "call".into(),
             name: "probe".into(),
@@ -6495,7 +6619,7 @@ mod tests {
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
         restart_reconciliation_scenario(&ObservationStore::Sqlite(
             pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
+            FlightRecorderEngine::degraded(),
         ))
         .await?;
         pool.close().await;
@@ -6515,10 +6639,8 @@ mod tests {
         )
         .await?;
         let result = async {
-            let store = ObservationStore::Postgres(
-                isolated.pool.clone(),
-                Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-            );
+            let store =
+                ObservationStore::Postgres(isolated.pool.clone(), FlightRecorderEngine::degraded());
             confirmed_usage_scenario(&store).await?;
             sibling_result_scenario(&store, "failed-sibling", "failed").await?;
             restart_reconciliation_scenario(&store).await?;
@@ -6565,10 +6687,7 @@ mod tests {
     async fn content_batches_commit_in_order_and_rollback_together() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         admit_tool_run(&store, "batch", None, "alice").await?;
         let batch = vec![
             (
@@ -6903,10 +7022,7 @@ mod tests {
     {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         interleaved_batch_scenario(&store).await?;
         pool.close().await;
         Ok(())
@@ -6925,10 +7041,8 @@ mod tests {
         )
         .await?;
         let result = async {
-            let store = ObservationStore::Postgres(
-                isolated.pool.clone(),
-                Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-            );
+            let store =
+                ObservationStore::Postgres(isolated.pool.clone(), FlightRecorderEngine::degraded());
             interleaved_batch_scenario(&store).await?;
             pending_tools_replacement_scenario(&store).await?;
             delivered_markers_replacement_scenario(&store).await
@@ -6944,10 +7058,7 @@ mod tests {
     async fn replay_lists_client_visible_content_across_model_turns() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         admit_tool_run(&store, "turns", None, "alice").await?;
         let turn = |id: &str| RunEvent::ModelTurnStarted {
             retention_detached: false,
@@ -6993,10 +7104,7 @@ mod tests {
     async fn unknown_tool_result_breaks_replay_baseline() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         admit_tool_run(&store, "root", None, "alice").await?;
         store
             .persist_run_event(
@@ -7048,10 +7156,7 @@ mod tests {
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         let handoff = || RunEvent::ClientToolHandoff {
             tool_id: "call".into(),
             name: "probe".into(),
@@ -7137,10 +7242,7 @@ mod tests {
         drop(store);
         pool.close().await;
         let pool = crate::db::init_pool(directory.path()).await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         admit_tool_run(&store, "restarted", Some("child"), "alice").await?;
         assert!(
             store_tool_batch(&store, "restarted", vec![result("branch-only", false)])
@@ -7172,10 +7274,7 @@ mod tests {
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         admit_tool_run(&store, "batch-race", None, "alice").await?;
         let mut writer_tx = pool.begin_write().await?;
         sqlx::query("UPDATE inference_run_observations SET last_active_at=2 WHERE id='batch-race'")
@@ -7233,10 +7332,7 @@ mod tests {
     async fn child_admission_waits_for_a_concurrent_sqlite_writer() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         let start = |id: &str| RunStart {
             id: id.into(),
             principal: "test-principal".into(),
@@ -7333,10 +7429,7 @@ mod tests {
     #[tokio::test]
     async fn continuation_admission_supersedes_waiting_parent_run() -> anyhow::Result<()> {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         admit_waiting_scenario_run(&store, "chain", "parent", None).await?;
         finish_scenario_run(&store, "chain", "parent", "waiting_client").await?;
         admit_waiting_scenario_run(&store, "chain", "child", Some("parent")).await?;
@@ -7394,10 +7487,7 @@ mod tests {
     #[tokio::test]
     async fn interrupt_sweep_marks_only_leaf_waits_interrupted() -> anyhow::Result<()> {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         admit_waiting_scenario_run(&store, "swept", "leafwait", None).await?;
         finish_scenario_run(&store, "swept", "leafwait", "waiting_client").await?;
         admit_waiting_scenario_run(&store, "swept", "supwait", None).await?;
@@ -7455,10 +7545,7 @@ mod tests {
     #[tokio::test]
     async fn delayed_terminal_cleanup_preserves_last_request_activity() -> anyhow::Result<()> {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
-        let store = ObservationStore::Sqlite(
-            pool.clone(),
-            Arc::new(DebugTraceIndex::empty(std::path::Path::new("."))),
-        );
+        let store = ObservationStore::Sqlite(pool.clone(), FlightRecorderEngine::degraded());
         // waiting_client Run 的真实活动停在 t=3；连接关闭判定远晚于它。
         admit_waiting_scenario_run(&store, "closed", "closed", None).await?;
         store

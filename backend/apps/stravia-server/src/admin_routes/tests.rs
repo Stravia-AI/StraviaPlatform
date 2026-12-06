@@ -284,7 +284,7 @@ async fn performance_export_requires_admin_and_clears_session_after_debug_is_dis
         .await?;
     assert_eq!(denied_archive.status(), StatusCode::UNAUTHORIZED);
 
-    gateway.admin().set_observation_debug(true);
+    let _ = gateway.admin().set_performance_recording(true, None);
     let subscriber =
         tracing_subscriber::registry().with(stravia_core::performance::PerformanceLayer);
     tracing::subscriber::with_default(subscriber, || {

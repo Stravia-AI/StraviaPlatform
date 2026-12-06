@@ -2588,7 +2588,6 @@ async fn command_code_admin_option_reaches_initialization_and_inference_headers(
         .expect("Command Code provider");
     assert_eq!(provider.vendor_options, r#"{"zdr":true}"#);
 
-    gateway.admin().set_observation_debug(true);
     let mut observations = gateway.admin().observation_subscribe(0);
     let (status, response) = chat(
         gateway.clone(),

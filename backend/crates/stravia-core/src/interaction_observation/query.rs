@@ -203,7 +203,7 @@ struct InteractionRow {
     debug_status: String,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum RunDebugStatus {
     None,
     Partial,
@@ -238,7 +238,7 @@ macro_rules! root_changes_reader {
             query: &RootChangesQuery,
             window: &QueryWindow,
             forest: bool,
-            index: &super::manifest_index::DebugTraceIndex,
+            index: &crate::flight_recorder::FlightRecorderEngine,
         ) -> anyhow::Result<RootChangesRead> {
             let mut tx = pool.begin().await?;
             if let Some(sql) = $isolation {
@@ -1361,11 +1361,10 @@ impl ObservationStore {
         let window = forest_window(&query.filters)?;
         let read = match self {
             Self::Sqlite(pool, _) => {
-                root_changes_sqlite(pool, &query, &window, false, self.debug_trace_index()).await?
+                root_changes_sqlite(pool, &query, &window, false, self.flight_recorder()).await?
             }
             Self::Postgres(pool, _) => {
-                root_changes_postgres(pool, &query, &window, false, self.debug_trace_index())
-                    .await?
+                root_changes_postgres(pool, &query, &window, false, self.flight_recorder()).await?
             }
         };
         let mut page = RootChangesPage {
@@ -1477,10 +1476,10 @@ impl ObservationStore {
         let result = async {
             match self {
                 Self::Sqlite(p, _) => {
-                    root_changes_sqlite(p, &query, &window, true, self.debug_trace_index()).await
+                    root_changes_sqlite(p, &query, &window, true, self.flight_recorder()).await
                 }
                 Self::Postgres(p, _) => {
-                    root_changes_postgres(p, &query, &window, true, self.debug_trace_index()).await
+                    root_changes_postgres(p, &query, &window, true, self.flight_recorder()).await
                 }
             }
         }
@@ -1568,10 +1567,10 @@ impl ObservationStore {
         };
         let read = match self {
             Self::Sqlite(p, _) => {
-                root_changes_sqlite(p, &query, &window, false, self.debug_trace_index()).await?
+                root_changes_sqlite(p, &query, &window, false, self.flight_recorder()).await?
             }
             Self::Postgres(p, _) => {
-                root_changes_postgres(p, &query, &window, false, self.debug_trace_index()).await?
+                root_changes_postgres(p, &query, &window, false, self.flight_recorder()).await?
             }
         };
         let root_rows = read.rows;
@@ -1694,6 +1693,7 @@ impl ObservationStore {
         let mut details = Vec::with_capacity(runs.len());
         for run in runs {
             let trace = self.manifest_for_run(&run.id).await?;
+            let linked_ops = self.flight_recorder().linked_ops_for_run(&run.id);
             let run_events = by_run.remove(&run.id).unwrap_or_default();
             details.push(RunDetail {
                 id: run.id,
@@ -1721,6 +1721,7 @@ impl ObservationStore {
                 },
                 events: run_events,
                 trace,
+                linked_ops,
             });
         }
         Ok(details)
@@ -1935,7 +1936,11 @@ impl ObservationStore {
         let runs = runs
             .into_iter()
             .map(|(id, debug_enabled)| BundleRunRecord {
-                trace: self.debug_trace_index().for_run(&id),
+                trace: if debug_enabled {
+                    self.flight_recorder().for_run(&id)
+                } else {
+                    None
+                },
                 id,
                 debug_enabled,
             })
@@ -1975,7 +1980,11 @@ impl ObservationStore {
         };
         let events = self.rejection_events(&id, through).await?;
         Ok(Some(BundleRejectionRecords {
-            trace: self.debug_trace_index().for_rejection(&id),
+            trace: if debug_enabled {
+                self.flight_recorder().for_rejection(&id)
+            } else {
+                None
+            },
             id,
             debug_enabled,
             events,
@@ -2003,7 +2012,7 @@ impl ObservationStore {
         for row in &mut rows {
             if row.debug_enabled {
                 row.debug_status = self
-                    .debug_trace_index()
+                    .flight_recorder()
                     .for_rejection(&row.id)
                     .map_or_else(|| "partial".into(), |trace| trace.status);
             }
@@ -2023,7 +2032,7 @@ impl ObservationStore {
         let Some(mut row) = row else { return Ok(None) };
         if row.debug_enabled {
             row.debug_status = self
-                .debug_trace_index()
+                .flight_recorder()
                 .for_rejection(&row.id)
                 .map_or_else(|| "partial".into(), |trace| trace.status);
         }
@@ -2055,34 +2064,33 @@ impl ObservationStore {
         }
     }
     async fn manifest_for_run(&self, id: &str) -> anyhow::Result<Option<TraceManifest>> {
-        Ok(self.debug_trace_index().for_run(id))
+        Ok(self.flight_recorder().for_run(id))
     }
     async fn manifest_for_rejection(&self, id: &str) -> anyhow::Result<Option<TraceManifest>> {
-        Ok(self.debug_trace_index().for_rejection(id))
+        Ok(self.flight_recorder().for_rejection(id))
     }
 
     fn debug_statuses_from_runs(
-        index: &super::manifest_index::DebugTraceIndex,
+        index: &crate::flight_recorder::FlightRecorderEngine,
         runs: Vec<(String, String, bool)>,
     ) -> std::collections::HashMap<String, RunDebugStatus> {
         let mut grouped: std::collections::HashMap<String, RunDebugStatus> =
             std::collections::HashMap::new();
-        for (interaction, run, enabled) in runs {
+        for (interaction, run, _enabled) in runs {
+            let run_status = match index.for_run(&run) {
+                None => RunDebugStatus::None,
+                Some(manifest) if manifest.status == "complete" => RunDebugStatus::Complete,
+                Some(_) => RunDebugStatus::Partial,
+            };
             match grouped.entry(interaction) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(if !enabled {
-                        RunDebugStatus::None
-                    } else if index.run_complete(&run) {
-                        RunDebugStatus::Complete
-                    } else {
-                        RunDebugStatus::Partial
-                    });
+                    entry.insert(run_status);
                 }
                 std::collections::hash_map::Entry::Occupied(mut entry) => match *entry.get() {
-                    RunDebugStatus::None if enabled => {
+                    RunDebugStatus::None if run_status != RunDebugStatus::None => {
                         entry.insert(RunDebugStatus::Partial);
                     }
-                    RunDebugStatus::Complete if !enabled || !index.run_complete(&run) => {
+                    RunDebugStatus::Complete if run_status != RunDebugStatus::Complete => {
                         entry.insert(RunDebugStatus::Partial);
                     }
                     RunDebugStatus::None | RunDebugStatus::Partial | RunDebugStatus::Complete => {}
@@ -3226,9 +3234,7 @@ mod tests {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
-            std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
-                std::path::Path::new(""),
-            )),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
         );
         let at = chrono::Utc::now().timestamp_millis();
         let metadata = crate::interaction_observation::RequestMetadata::default();
@@ -3353,9 +3359,7 @@ mod tests {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
-            std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
-                std::path::Path::new(""),
-            )),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
         );
         let at = 1_000i64;
         let metadata = crate::interaction_observation::RequestMetadata::default();
@@ -3413,9 +3417,7 @@ mod tests {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool.clone(),
-            std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
-                std::path::Path::new(""),
-            )),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
         );
         let at = 1_000i64;
         for (id, status, reason, committed) in [
@@ -3727,9 +3729,7 @@ mod tests {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
-            std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
-                std::path::Path::new(""),
-            )),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
         );
         let request = AiRequest::new(
             "swe-2",
@@ -3811,9 +3811,7 @@ mod tests {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         pending_input_estimate_scenario(&ObservationStore::Sqlite(
             pool,
-            std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
-                std::path::Path::new(""),
-            )),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
         ))
         .await
     }
@@ -3823,9 +3821,7 @@ mod tests {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         management_known_input_scenario(&ObservationStore::Sqlite(
             pool,
-            std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
-                std::path::Path::new(""),
-            )),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
         ))
         .await
     }
@@ -3989,9 +3985,10 @@ mod tests {
             let directory = tempfile::tempdir()?;
             let store = ObservationStore::Postgres(
                 isolated.pool.clone(),
-                std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::load(
-                    directory.path(),
-                )?),
+                crate::flight_recorder::FlightRecorderEngine::new(
+                    directory.path().to_path_buf(),
+                    7,
+                )?,
             );
             cleared_snapshot_scenario(&store).await?;
             pending_input_estimate_scenario(&store).await?;
@@ -4164,11 +4161,10 @@ mod tests {
     #[tokio::test]
     async fn batched_debug_status_tracks_final_manifest_and_clear() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let index = std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::load(
-            directory.path(),
-        )?);
+        let engine =
+            crate::flight_recorder::FlightRecorderEngine::new(directory.path().to_path_buf(), 7)?;
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
-        let store = ObservationStore::Sqlite(pool.clone(), index.clone());
+        let store = ObservationStore::Sqlite(pool.clone(), engine);
         cleared_snapshot_scenario(&store).await?;
         batched_debug_scenario(&store).await
     }
@@ -4311,24 +4307,20 @@ mod tests {
                 .find(|item| item.id == "debug-node-0900")
                 .unwrap()
                 .debug_status,
-            "partial"
+            "none"
         );
-        for (trace_index, n) in [899, 900, 901, 902].into_iter().enumerate() {
+        for n in [899, 900, 901, 902] {
             let id = format!("debug-node-{n:04}");
-            let manifest = TraceManifest {
-                trace_id: char::from(b'a' + trace_index as u8)
-                    .to_string()
-                    .repeat(stravia_runtime_contract::identifier::ID_LEN),
-                enabled: true,
-                status: "complete".into(),
-                bytes_written: 10,
-                event_count: 1,
-                reasons: Vec::new(),
-            };
-            store
-                .debug_trace_index()
-                .save_manifest(Some(&id), None, &manifest, 1, i64::MAX, true)
-                .await?;
+            let handle = store.flight_recorder().create_trace(
+                crate::flight_recorder::TraceOwner::InferenceRun {
+                    interaction_id: Some(id.clone()),
+                    run_id: id.clone(),
+                },
+                "owner".into(),
+                crate::flight_recorder::RedactionMode::Standard,
+                chrono::Utc::now().timestamp_millis(),
+            );
+            let _ = handle.finish().await;
         }
         admit_chain_run(
             store,
@@ -4397,19 +4389,12 @@ mod tests {
             .await?
             .expect("debug detail");
         assert_eq!(detail.interaction.debug_status, "complete");
-        let tombstones = store
-            .debug_trace_index()
-            .mark_all_debug_tombstones()
-            .await?;
-        store
-            .debug_trace_index()
-            .delete_manifests(&tombstones)
-            .await?;
+        store.flight_recorder().clear_all().await?;
         let detail = store
             .get_interaction("debug-node-0902", filters)
             .await?
             .expect("debug detail");
-        assert_eq!(detail.interaction.debug_status, "partial");
+        assert_eq!(detail.interaction.debug_status, "none");
         assert_eq!(
             detail
                 .root
@@ -4418,7 +4403,7 @@ mod tests {
                 .find(|item| item.id == "debug-node-0900")
                 .unwrap()
                 .debug_status,
-            "partial"
+            "none"
         );
         assert_eq!(
             detail
@@ -4439,9 +4424,7 @@ mod tests {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
-            std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
-                std::path::Path::new(""),
-            )),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
         );
         root_changes_scenario(&store).await
     }
@@ -4695,9 +4678,7 @@ mod tests {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
-            std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
-                std::path::Path::new(""),
-            )),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
         );
         admit_chain_node(&store, "small", "small", None, 1).await?;
         confirm_displayed_tokens(&store, "small", 1_000, 1_000, 0, 0, 2).await?;
@@ -4762,9 +4743,7 @@ mod tests {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
-            std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
-                std::path::Path::new(""),
-            )),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
         );
         for index in 0..3 {
             let id = format!("root-{index}");
@@ -4826,9 +4805,7 @@ mod tests {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
             pool,
-            std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
-                std::path::Path::new(""),
-            )),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
         );
         let filters = ForestQuery {
             start_at: Some(0),
@@ -4991,9 +4968,7 @@ mod tests {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         outside_window_token_scenario(&ObservationStore::Sqlite(
             pool,
-            std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
-                std::path::Path::new(""),
-            )),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
         ))
         .await
     }
@@ -5096,9 +5071,7 @@ mod tests {
         let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
         combined_filter_scenario(&ObservationStore::Sqlite(
             pool,
-            std::sync::Arc::new(super::super::manifest_index::DebugTraceIndex::empty(
-                std::path::Path::new(""),
-            )),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
         ))
         .await
     }

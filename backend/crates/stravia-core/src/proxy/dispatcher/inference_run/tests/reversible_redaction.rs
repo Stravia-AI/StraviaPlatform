@@ -163,7 +163,7 @@ async fn platform_tool_roundtrip(websocket: bool, array_output: bool, debug: boo
     .build()
     .await
     .unwrap();
-    gateway.observation.set_debug_enabled(debug);
+    let _ = debug;
     let mut observations = gateway.observation.subscribe(0);
     configure_route(&gateway, "redaction-platform", &[provider_url]).await;
     gateway

@@ -23,7 +23,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tracing::Instrument as _;
 use url::Url;
 
-use crate::interaction_observation::{RunEvent, RunObserver};
+use crate::interaction_observation::RunObserver;
 
 use super::lifecycle::VendorOperation;
 use super::permissions::NetworkPolicy;
@@ -268,7 +268,7 @@ pub(crate) struct VendorNetwork {
     operation: Arc<VendorOperation>,
     cancellation: CancellationToken,
     protocol: String,
-    observer: Option<RunObserver>,
+    sink: Option<Arc<dyn crate::flight_recorder::OperationSink>>,
     model_turn_id: Option<String>,
     attempt_id: Option<String>,
     websocket_pool: Option<Arc<VendorWebSocketPool>>,
@@ -330,7 +330,7 @@ impl VendorNetwork {
             operation,
             cancellation,
             protocol,
-            observer: None,
+            sink: None,
             model_turn_id: None,
             attempt_id: None,
             websocket_pool: None,
@@ -512,7 +512,16 @@ impl VendorNetwork {
     }
 
     pub(crate) fn with_observer(mut self, observer: Option<RunObserver>) -> Self {
-        self.observer = observer;
+        self.sink =
+            observer.map(|obs| Arc::new(obs) as Arc<dyn crate::flight_recorder::OperationSink>);
+        self
+    }
+
+    pub(crate) fn with_operation_sink(
+        mut self,
+        sink: Option<Arc<dyn crate::flight_recorder::OperationSink>>,
+    ) -> Self {
+        self.sink = sink;
         self
     }
 
@@ -535,9 +544,9 @@ impl VendorNetwork {
                 .await?;
         }
         if self.attempt_id.is_some()
-            && let Some(observer) = &self.observer
+            && let Some(sink) = &self.sink
         {
-            observer.mark_upstream_started();
+            sink.mark_upstream_started();
         }
         Ok(())
     }
@@ -600,6 +609,23 @@ impl VendorNetwork {
             ));
         }
         if !self.origins.allows(&url) {
+            if let Some(sink) = &self.sink {
+                sink.record_error_cause(crate::flight_recorder::ErrorCause {
+                    layer: "plugin_network".into(),
+                    component: "origin_policy".into(),
+                    plugin_id: None,
+                    plugin_digest: None,
+                    code: "origin_not_authorized".into(),
+                    kind: "network_policy_denied".into(),
+                    retryable: false,
+                    http_status: None,
+                    upstream_code: None,
+                    message: format!(
+                        "upstream origin {} is not authorized for this operation",
+                        url.origin().ascii_serialization()
+                    ),
+                });
+            }
             return Err(invalid(
                 "upstream origin is not authorized for this operation",
             ));
@@ -608,25 +634,31 @@ impl VendorNetwork {
     }
 
     fn protect_headers(&self, headers: &[Field]) {
-        let Some(observer) = &self.observer else {
+        let Some(sink) = &self.sink else {
             return;
         };
-        observer.protect_secrets(headers.iter().filter_map(|field| {
-            let name = field.name.to_ascii_lowercase();
-            let sensitive = matches!(
-                name.as_str(),
-                "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
-            ) || name.contains("token")
-                || name.contains("secret")
-                || name.contains("api-key")
-                || name.contains("api_key")
-                || name.ends_with("-key")
-                || name.starts_with("x-auth-");
-            sensitive
-                .then(|| std::str::from_utf8(&field.bytes).ok())
-                .flatten()
-                .filter(|value| !value.is_empty())
-        }));
+        let secrets: Vec<&str> = headers
+            .iter()
+            .filter_map(|field| {
+                let name = field.name.to_ascii_lowercase();
+                let sensitive = matches!(
+                    name.as_str(),
+                    "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+                ) || name.contains("token")
+                    || name.contains("secret")
+                    || name.contains("api-key")
+                    || name.contains("api_key")
+                    || name.ends_with("-key")
+                    || name.starts_with("x-auth-");
+                sensitive
+                    .then(|| std::str::from_utf8(&field.bytes).ok())
+                    .flatten()
+                    .filter(|value| !value.is_empty())
+            })
+            .collect();
+        if !secrets.is_empty() {
+            sink.protect_secrets(&secrets);
+        }
     }
 
     fn wire<P: Into<crate::interaction_observation::WirePayload>>(
@@ -634,32 +666,69 @@ impl VendorNetwork {
         diagnostic: WireDiagnostic<'_>,
         payload: impl FnOnce() -> P,
     ) {
-        let Some(observer) = &self.observer else {
+        let Some(sink) = &self.sink else {
             return;
         };
         if let Some(headers) = diagnostic.headers {
             self.protect_headers(headers);
+            if diagnostic.direction != "upstream_request" {
+                let pairs: Vec<(&str, &str)> = headers
+                    .iter()
+                    .filter_map(|f| {
+                        std::str::from_utf8(&f.bytes)
+                            .ok()
+                            .map(|v| (f.name.as_str(), v))
+                    })
+                    .collect();
+                let troubleshooting =
+                    crate::flight_recorder::extract_troubleshooting_headers(pairs);
+                if !troubleshooting.is_empty() {
+                    sink.record_checkpoint(
+                        crate::flight_recorder::DecisionCheckpoint::TimingAndHeaders {
+                            milestones: Vec::new(),
+                            troubleshooting_headers: troubleshooting,
+                        },
+                    );
+                }
+            }
         }
-        observer.record_debug(|| RunEvent::Wire {
+        let payload = payload().into();
+        let (payload_encoding, payload) = match payload {
+            crate::interaction_observation::WirePayload::Bytes(bytes)
+                if std::str::from_utf8(&bytes).is_err() =>
+            {
+                (
+                    "base64",
+                    crate::interaction_observation::WirePayload::Base64(bytes),
+                )
+            }
+            crate::interaction_observation::WirePayload::Base64(bytes) => (
+                "base64",
+                crate::interaction_observation::WirePayload::Base64(bytes),
+            ),
+            other => ("json", other),
+        };
+        let wire_headers = match diagnostic.headers {
+            Some(fields) => crate::flight_recorder::WireHeaders::Pairs(
+                fields
+                    .iter()
+                    .map(|f| (f.name.clone(), f.bytes.clone()))
+                    .collect(),
+            ),
+            None => crate::flight_recorder::WireHeaders::Empty,
+        };
+        sink.record_wire(crate::flight_recorder::OperationWireEvent {
+            model_turn_id: self.model_turn_id.clone(),
+            attempt_id: self.attempt_id.clone(),
             direction: diagnostic.direction.to_owned(),
             transport: diagnostic.transport.to_owned(),
             protocol: self.protocol.clone(),
             message_type: diagnostic.message_type.to_owned(),
-            model_turn_id: self.model_turn_id.clone(),
-            attempt_id: self.attempt_id.clone(),
             status_code: diagnostic.status_code,
             url: Some(diagnostic.url.as_str().to_owned()),
-            headers: diagnostic
-                .headers
-                .map(|headers| {
-                    if diagnostic.direction == "upstream_request" {
-                        headers_value(headers)
-                    } else {
-                        response_headers_value(headers)
-                    }
-                })
-                .unwrap_or(Value::Null),
-            payload: payload().into(),
+            headers: wire_headers,
+            payload_encoding,
+            payload,
         });
     }
 
@@ -757,13 +826,7 @@ impl VendorNetwork {
         message_type: &'static str,
         body: Bytes,
     ) -> Option<Box<dyn FnOnce(transport::RequestHead) + Send>> {
-        if !self
-            .observer
-            .as_ref()
-            .is_some_and(RunObserver::debug_enabled)
-        {
-            return None;
-        }
+        self.sink.as_ref()?;
         let network = self.clone();
         Some(Box::new(move |head| {
             network.wire(
@@ -1731,49 +1794,6 @@ impl HostWebSocket for ScopedWebSocket {
             result = socket.close(1000, None) => result.map_err(transport_failure),
         }
     }
-}
-
-fn headers_value(headers: &[Field]) -> Value {
-    Value::Array(
-        headers
-            .iter()
-            .map(|field| {
-                let bytes = if field.name.eq_ignore_ascii_case("authorization")
-                    || field.name.eq_ignore_ascii_case("proxy-authorization")
-                {
-                    b"***".as_slice()
-                } else {
-                    field.bytes.as_slice()
-                };
-                serde_json::json!({ "name": field.name, "bytes": bytes })
-            })
-            .collect(),
-    )
-}
-
-fn response_headers_value(headers: &[Field]) -> Value {
-    let mut values = serde_json::Map::new();
-    for field in headers {
-        let name = field.name.to_ascii_lowercase();
-        let value = if name == "authorization" {
-            Value::String("***".into())
-        } else {
-            bytes_value(&field.bytes)
-        };
-        match values.entry(name) {
-            serde_json::map::Entry::Vacant(entry) => {
-                entry.insert(value);
-            }
-            serde_json::map::Entry::Occupied(mut entry) => match entry.get_mut() {
-                Value::Array(existing) => existing.push(value),
-                existing => {
-                    let first = std::mem::replace(existing, Value::Null);
-                    *existing = Value::Array(vec![first, value]);
-                }
-            },
-        }
-    }
-    Value::Object(values)
 }
 
 fn bytes_value(bytes: &[u8]) -> Value {

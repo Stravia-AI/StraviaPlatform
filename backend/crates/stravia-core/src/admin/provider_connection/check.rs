@@ -95,8 +95,14 @@ pub(super) async fn check_provider_connection(
     input: ProviderConnectionCheckInput,
 ) -> anyhow::Result<ProviderConnectionCheckResult> {
     let started = Instant::now();
-    let context = check_context(started);
-    match input.configuration {
+    let op = admin.gw.start_platform_op(
+        "provider_connection_check",
+        Some(provider_id.to_owned()),
+        None,
+    );
+    let mut context = check_context(started);
+    context.operation_sink = Some(std::sync::Arc::new(op.clone()));
+    let outcome = match input.configuration {
         Some(configuration) => {
             check_draft(
                 admin,
@@ -112,7 +118,24 @@ pub(super) async fn check_provider_connection(
         None => Ok(check_saved(admin, provider_id, started, context)
             .await?
             .result),
+    };
+    match &outcome {
+        Ok(ProviderConnectionCheckResult::Failed { stage, code, .. }) => {
+            op.finish_error(
+                format!("{stage:?}:{code}"),
+                format!("provider connection check failed ({stage:?}/{code})"),
+                None,
+                false,
+            )
+            .await;
+        }
+        Ok(_) => op.finish_ok().await,
+        Err(error) => {
+            op.finish_error("connection_check_error", error.to_string(), None, false)
+                .await;
+        }
     }
+    outcome
 }
 
 async fn check_saved(

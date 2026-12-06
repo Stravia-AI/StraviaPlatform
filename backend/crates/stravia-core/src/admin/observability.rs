@@ -228,8 +228,34 @@ impl AdminService {
         self.gw.observation.debug_state()
     }
 
+    pub fn observation_platform_errors(
+        &self,
+        query: crate::flight_recorder::PlatformErrorQuery,
+    ) -> crate::flight_recorder::PlatformErrorPage {
+        self.gw.observation.query_platform_errors(query)
+    }
+
+    pub fn observation_platform_error(
+        &self,
+        op_id: &str,
+    ) -> Option<crate::flight_recorder::PlatformErrorDetail> {
+        self.gw.observation.get_platform_error(op_id)
+    }
+
+    pub fn performance_recording_state(&self) -> crate::performance::PerformanceRecordingState {
+        crate::performance::recording_state()
+    }
+
+    pub fn set_performance_recording(
+        &self,
+        enabled: bool,
+        duration_secs: Option<u64>,
+    ) -> crate::performance::PerformanceRecordingState {
+        crate::performance::set_recording(enabled, duration_secs)
+    }
+
     pub fn performance_metrics(&self) -> Option<String> {
-        if self.gw.observation.debug_enabled() {
+        if crate::performance::is_recording() {
             crate::performance::record_observation_queue_depth(
                 self.gw.observation.writer_queue_depth(),
             );
@@ -263,10 +289,6 @@ impl AdminService {
         archive.start_file(PERFORMANCE_ARCHIVE_TIMELINE_ENTRY, options)?;
         serde_json::to_writer(&mut archive, &timeline)?;
         Ok(Some(archive.finish()?.into_inner()))
-    }
-
-    pub fn set_observation_debug(&self, enabled: bool) -> DebugState {
-        self.gw.observation.set_debug_enabled(enabled)
     }
 
     pub async fn clear_observation_debug(&self) -> anyhow::Result<DebugState> {

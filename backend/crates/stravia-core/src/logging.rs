@@ -73,6 +73,7 @@ pub fn init_runtime_logging(
         }),
     );
     let registry = tracing_subscriber::registry()
+        .with(crate::flight_recorder::RingTracingLayer)
         .with(perf_layer)
         .with(stdout_layer);
     let installed = match file_layer {

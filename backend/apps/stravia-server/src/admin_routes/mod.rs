@@ -357,9 +357,16 @@ fn create_router_inner(
         )
         .route(
             "/observations/debug",
-            get(observation_debug)
-                .put(update_observation_debug)
-                .delete(clear_observation_debug),
+            get(observation_debug).delete(clear_observation_debug),
+        )
+        .route("/observations/platform-errors", get(platform_error_list))
+        .route(
+            "/observations/platform-errors/{id}",
+            get(platform_error_detail),
+        )
+        .route(
+            "/observations/platform-errors/{id}/debug-bundle-tickets",
+            post(issue_platform_error_bundle_ticket),
         )
         .route(
             "/observations/history",
@@ -378,6 +385,10 @@ fn create_router_inner(
         .route("/stats/models", get(stats_by_model))
         .route("/stats/providers", get(stats_by_provider))
         .route("/stats/api-keys", get(stats_by_api_key))
+        .route(
+            "/performance/recording",
+            get(performance::recording_state).put(performance::update_recording_state),
+        )
         .route("/performance/snapshot", get(performance::metrics))
         .route("/performance/timeline", get(performance::timeline))
         .route("/performance/export", get(performance::export))

@@ -242,13 +242,14 @@ def _create_media_route(env: dict[str, Any], name: str) -> tuple[str, str]:
 
 
 def _set_debug(env: dict[str, Any], enabled: bool) -> None:
+    _ = enabled
     status, body = http_request(
-        "PUT",
+        "GET",
         f"{env['admin']}/api/v1/observations/debug",
-        payload={"enabled": enabled, "confirmed": enabled},
         headers=env["auth"],
     )
     assert status == 200, body
+    assert body["data"]["always_on"] is True
 
 
 def _enable_debug(env: dict[str, Any]) -> None:

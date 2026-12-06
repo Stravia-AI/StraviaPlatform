@@ -662,8 +662,6 @@ def test_observation_trace_failure_cannot_break_native_continuation(stravia_bina
         model = "native-trace-failure"
         route, key = _native_route(env, compaction_provider[0], model)
         source, window = _boundary(env, key, model)
-        status, body = http_request("PUT", f"{env['admin']}/api/v1/observations/debug", payload={"enabled": True, "confirmed": True}, headers=env["auth"])
-        assert status == 200, body
         trace_root = tmp_path / "diagnostics" / "observation-debug"
         trace_root.rename(tmp_path / "observation-debug-before-failure")
         trace_root.write_bytes(b"block managed trace storage")

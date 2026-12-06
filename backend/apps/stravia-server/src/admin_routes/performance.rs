@@ -1,7 +1,33 @@
+use axum::Json;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
 use stravia_core::Gateway;
+
+#[derive(Debug, Deserialize)]
+pub(super) struct PerformanceRecordingUpdate {
+    enabled: bool,
+    #[serde(default)]
+    duration_secs: Option<u64>,
+}
+
+/// 查询按需性能录制状态（独立于常驻飞行记录器）。
+pub(super) async fn recording_state(State(gateway): State<Gateway>) -> Response {
+    Json(serde_json::json!({ "data": gateway.admin().performance_recording_state() }))
+        .into_response()
+}
+
+/// 开启或停止按需性能录制，最长 15 分钟自动停止。
+pub(super) async fn update_recording_state(
+    State(gateway): State<Gateway>,
+    Json(update): Json<PerformanceRecordingUpdate>,
+) -> Response {
+    let state = gateway
+        .admin()
+        .set_performance_recording(update.enabled, update.duration_secs);
+    Json(serde_json::json!({ "data": state })).into_response()
+}
 
 /// Authenticated admin export: Prometheus text exposition format version 0.0.4.
 pub(super) async fn metrics(State(gateway): State<Gateway>) -> Response {

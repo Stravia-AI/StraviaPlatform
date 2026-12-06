@@ -1082,6 +1082,8 @@ pub struct RunDetail {
     pub usage: ConfirmedUsage,
     pub events: Vec<ObservationEvent>,
     pub trace: Option<TraceManifest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_ops: Vec<crate::flight_recorder::LinkedPlatformOpRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1161,8 +1163,12 @@ pub struct RejectionDetail {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DebugState {
-    pub enabled: bool,
+    pub always_on: bool,
+    pub rolling_window_secs: u64,
+    pub rolling_bytes: u64,
+    pub pinned_bytes: u64,
     pub retained_bytes: u64,
+    pub pinned_error_count: u64,
     pub partial_trace_count: u64,
     pub retention_days: u32,
 }
@@ -1179,6 +1185,7 @@ pub struct ClearHistoryResult {
 pub enum BundleResourceKind {
     Interaction,
     RejectedRequest,
+    PlatformOp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
