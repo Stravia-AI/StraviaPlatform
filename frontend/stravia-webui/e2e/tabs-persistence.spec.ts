@@ -248,7 +248,7 @@ test.describe('multi-tab state persistence', () => {
     await page.getByRole('option', { name: '1 hour', exact: true }).click()
     await expect(timeRange).toContainText('1 hour')
 
-    // Open Filter sheet, clear min token slider to 0, select Status = Completed, apply.
+    // Open Filter sheet, clear min rounds slider to All (1), select Status = Completed, apply.
     await page.getByRole('button', { name: /^Filters/ }).click()
     const filterSheet = page.getByRole('dialog')
     await filterSheet.getByRole('button', { name: 'Clear filters', exact: true }).click()
@@ -258,12 +258,12 @@ test.describe('multi-tab state persistence', () => {
 
     await expect.poll(() => forestRequests.at(-1)?.searchParams.get('status')).toBe('completed')
 
-    // Reload: remembered time window (1 hour) and filter (status=completed, minTokens=0) apply on first request.
+    // Reload: remembered time window (1 hour) and filter (status=completed, minRuns=1/all) apply on first request.
     forestRequests.length = 0
     await page.reload()
     await expect.poll(() => forestRequests.length).toBeGreaterThan(0)
     expect(forestRequests[0].searchParams.get('status')).toBe('completed')
-    expect(forestRequests[0].searchParams.get('min_total_tokens')).toBeNull()
+    expect(forestRequests[0].searchParams.get('min_runs')).toBeNull()
     await expect(page.getByRole('combobox', { name: 'Time range' })).toContainText('1 hour')
 
     // Navigate away via sidebar and return via sidebar: still remembered.

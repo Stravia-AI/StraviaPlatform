@@ -815,7 +815,7 @@ export const admin = {
           model: query.model,
           api_key: query.api_key,
           status: query.status,
-          min_tokens: query.min_tokens,
+          min_runs: query.min_runs,
         })}`,
       ),
     interactionEvents: (id: string, query: InteractionEventsQuery) =>

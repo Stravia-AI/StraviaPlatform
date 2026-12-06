@@ -17,7 +17,6 @@ import { toast } from 'svelte-sonner'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
-import { formatCompactCount } from '#lib/format.js'
 import { HIT_HIGHLIGHT_QUERY, HIT_HIGHLIGHT_VALUE } from '#lib/credential-hit-records.js'
 import { credentialRulesQuery, customCredentialRulesQuery } from '#lib/credential-protection-queries.js'
 import { logicalModelOption } from '#lib/logical-model.js'
@@ -28,7 +27,7 @@ import { navigateToBundle, subscribeToInteractionLive, subscribeToObservations }
 import { idNameOption } from '#lib/search-combobox-option.js'
 import {
   isValidObservationRange,
-  OBSERVATION_MIN_TOKEN_STOPS,
+  OBSERVATION_MIN_RUN_STOPS,
   OBSERVATION_PRESET_MINUTES,
   OBSERVATION_TABS,
   ObservationWorkspace,
@@ -127,7 +126,7 @@ interface LogsPersistedViewState {
   modelFilter?: string
   apiKeyFilter?: string
   statusFilter?: ObservationStatusFilter
-  minTokenStop?: number
+  minRunStop?: number
   clientErrorTypeFilter?: ClientErrorType | 'all'
   upstreamErrorOutcomeFilter?: UpstreamErrorOutcome | 'all'
   durationMs?: number
@@ -150,14 +149,14 @@ function parseLogsViewState(value: unknown): LogsPersistedViewState | undefined 
   if (apiKeyFilter) parsed.apiKeyFilter = apiKeyFilter
   const statusFilter = parseEnum(value.statusFilter, OBSERVATION_STATUS_FILTERS)
   if (statusFilter !== undefined) parsed.statusFilter = statusFilter
-  const minTokenStop = parseFiniteNumber(value.minTokenStop)
+  const minRunStop = parseFiniteNumber(value.minRunStop)
   if (
-    minTokenStop !== undefined &&
-    Number.isInteger(minTokenStop) &&
-    minTokenStop >= 0 &&
-    minTokenStop < OBSERVATION_MIN_TOKEN_STOPS.length
+    minRunStop !== undefined &&
+    Number.isInteger(minRunStop) &&
+    minRunStop >= 0 &&
+    minRunStop < OBSERVATION_MIN_RUN_STOPS.length
   ) {
-    parsed.minTokenStop = minTokenStop
+    parsed.minRunStop = minRunStop
   }
   const clientErrorTypeFilter = parseEnum(value.clientErrorTypeFilter, CLIENT_ERROR_TYPE_FILTERS)
   if (clientErrorTypeFilter !== undefined) parsed.clientErrorTypeFilter = clientErrorTypeFilter
@@ -393,7 +392,7 @@ onMount(() => {
         modelFilter: stored.modelFilter,
         apiKeyFilter: stored.apiKeyFilter,
         statusFilter: stored.statusFilter,
-        minTokenStop: stored.minTokenStop,
+        minRunStop: stored.minRunStop,
         clientErrorTypeFilter: stored.clientErrorTypeFilter,
         upstreamErrorOutcomeFilter: stored.upstreamErrorOutcomeFilter,
         durationMs: stored.durationMs,
@@ -446,7 +445,7 @@ $effect(() => {
     modelFilter: ws.modelFilter,
     apiKeyFilter: ws.apiKeyFilter,
     statusFilter: parseEnum(ws.statusFilter, OBSERVATION_STATUS_FILTERS) ?? 'all',
-    minTokenStop: ws.minTokenStop,
+    minRunStop: ws.minRunStop,
     clientErrorTypeFilter: ws.clientErrorTypeFilter,
     upstreamErrorOutcomeFilter: ws.upstreamErrorOutcomeFilter,
     durationMs: ws.durationMs,
@@ -1117,20 +1116,20 @@ async function downloadBundle(): Promise<void> {
             </Select.Root>
           </Field.Field>
           <Field.Field>
-            <Field.FieldLabel for="observation-min-tokens" hint={m.observation_min_tokens_hint()}>
-              {m.observation_min_tokens()}
+            <Field.FieldLabel for="observation-min-runs" hint={m.observation_min_runs_hint()}>
+              {m.observation_min_runs()}
             </Field.FieldLabel>
             <div class="flex items-center gap-3">
               <Slider
-                id="observation-min-tokens"
-                bind:value={() => ws.minTokenStop, (value: number) => ws.setMinTokenStop(value)}
+                id="observation-min-runs"
+                bind:value={() => ws.minRunStop, (value: number) => ws.setMinRunStop(value)}
                 min={0}
-                max={OBSERVATION_MIN_TOKEN_STOPS.length - 1}
+                max={OBSERVATION_MIN_RUN_STOPS.length - 1}
                 step={1}
                 class="flex-1"
-                aria-label={m.observation_min_tokens()} />
+                aria-label={m.observation_min_runs()} />
               <span class="font-technical w-14 shrink-0 text-right text-sm tabular-nums" aria-live="polite">
-                {ws.minTokensFilter > 0 ? formatCompactCount(ws.minTokensFilter) : m.observation_all()}
+                {ws.minRunsFilter > 1 ? ws.minRunsFilter : m.observation_all()}
               </span>
             </div>
           </Field.Field>
