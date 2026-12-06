@@ -39,12 +39,6 @@ pub(crate) fn execute(
         upstream_status: None,
     })?;
     let plan_info = fetch_plan_info(host, &provider, token);
-    let plan_label = plan_info
-        .as_ref()
-        .and_then(|info| info.plan_name.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
     let account_label = provider
         .credentials
         .get("email")
@@ -52,16 +46,37 @@ pub(crate) fn execute(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let billing = billing_from_plan_info(plan_label.as_deref(), plan_info.as_ref());
+
+    Ok(build_allowance_response(
+        &period,
+        plan_info.as_ref(),
+        account_label,
+    ))
+}
+
+pub(crate) fn build_allowance_response(
+    period: &proto::PeriodUsage,
+    plan_info: Option<&proto::PlanInfo>,
+    account_label: Option<String>,
+) -> AllowanceResponse {
+    let plan_label = plan_info
+        .and_then(|info| info.plan_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let billing = billing_from_plan_info(plan_label.as_deref(), plan_info);
     let resets_at_unix_ms = period
         .billing_cycle_end_ms
-        .or_else(|| {
-            plan_info
-                .as_ref()
-                .and_then(|p| p.included_usage_resets_at_ms)
-        })
-        .or_else(|| plan_info.as_ref().and_then(|p| p.billing_cycle_end_ms))
+        .or_else(|| plan_info.and_then(|p| p.included_usage_resets_at_ms))
+        .or_else(|| plan_info.and_then(|p| p.billing_cycle_end_ms))
         .filter(|ms| *ms > 0);
+    let window_seconds = period
+        .billing_cycle_start_ms
+        .zip(period.billing_cycle_end_ms)
+        .and_then(|(start, end)| end.checked_sub(start))
+        .filter(|diff_ms| *diff_ms > 0)
+        .and_then(|diff_ms| u64::try_from(diff_ms / 1000).ok())
+        .filter(|secs| *secs > 0);
 
     let mut allowances = Vec::new();
     if let Some(pu) = &period.plan_usage {
@@ -82,16 +97,17 @@ pub(crate) fn execute(
         };
         let used_percent = pu
             .total_percent_used
+            .filter(|pct| pct.is_finite())
             .map(|pct| format!("{:.2}", pct.clamp(0.0, 100.0)));
         allowances.push(AllowanceItem {
-            key: "plan".into(),
-            label: "Plan Usage".into(),
-            kind: "plan".into(),
+            key: "billing_cycle".into(),
+            label: "Billing cycle".into(),
+            kind: "quota_window".into(),
             used,
             remaining,
             limit,
             used_percent,
-            window_seconds: None,
+            window_seconds,
             resets_at_unix_ms,
             condition: None,
         });
@@ -106,9 +122,9 @@ pub(crate) fn execute(
             .max(0);
         let pct = (f64::from(used_cents) / f64::from(limit_cents) * 100.0).clamp(0.0, 100.0);
         allowances.push(AllowanceItem {
-            key: "spend_limit".into(),
-            label: "On-Demand Spend".into(),
-            kind: "spend".into(),
+            key: "extra_usage".into(),
+            label: "Extra usage".into(),
+            kind: "balance".into(),
             used: Some(usd_amount(used_cents)),
             remaining: Some(usd_amount(rem_cents)),
             limit: Some(usd_amount(limit_cents)),
@@ -119,7 +135,7 @@ pub(crate) fn execute(
         });
     }
 
-    Ok(AllowanceResponse {
+    AllowanceResponse {
         resets: None,
         reset_result: None,
         allowances,
@@ -128,7 +144,7 @@ pub(crate) fn execute(
         account_label,
         billing,
         verification: None,
-    })
+    }
 }
 
 pub(crate) fn connection_check(
@@ -219,7 +235,10 @@ fn billing_from_plan_info(
     plan: Option<&str>,
     info: Option<&proto::PlanInfo>,
 ) -> Option<AllowanceBilling> {
-    let _ = plan?;
+    let plan = plan?.trim();
+    if plan.is_empty() {
+        return None;
+    }
     let price = info
         .and_then(|p| p.included_amount_cents)
         .filter(|v| *v > 0)
@@ -227,6 +246,19 @@ fn billing_from_plan_info(
             amount: format!("{:.2}", f64::from(cents) / 100.0),
             currency: "USD".into(),
         });
+    if price.is_none() {
+        let plan_lower = plan.to_ascii_lowercase();
+        if plan_lower == "free"
+            || plan_lower.starts_with("free ")
+            || plan_lower.contains("trial")
+            || info
+                .and_then(|p| p.price.as_deref())
+                .map(str::trim)
+                .is_some_and(|p| p.eq_ignore_ascii_case("free"))
+        {
+            return None;
+        }
+    }
     Some(AllowanceBilling {
         kind: AllowanceBillingKind::Subscription,
         period: Some(AllowanceBillingPeriod::Month),
@@ -247,5 +279,153 @@ fn status_error(status: u16, body: &[u8]) -> PluginError {
             String::from_utf8_lossy(body)
         ),
         upstream_status: Some(status),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_free_plan_usage_to_quota_window_without_subscription_billing() {
+        let period = proto::PeriodUsage {
+            billing_cycle_start_ms: Some(1_796_468_010_497),
+            billing_cycle_end_ms: Some(1_799_146_410_497),
+            enabled: false,
+            plan_usage: Some(proto::PlanUsage {
+                total_spend: 1,
+                included_spend: 0,
+                bonus_spend: 1,
+                remaining: 0,
+                limit: 0,
+                total_percent_used: Some(0.5),
+            }),
+            spend_limit_usage: Some(proto::SpendLimitUsage {
+                individual_limit: Some(0),
+                individual_used: None,
+                individual_remaining: None,
+            }),
+        };
+        let plan_info = proto::PlanInfo {
+            plan_name: Some("Free".into()),
+            included_amount_cents: None,
+            price: Some("Free".into()),
+            billing_cycle_end_ms: Some(1_799_146_410_497),
+            included_usage_resets_at_ms: None,
+        };
+
+        let response = build_allowance_response(&period, Some(&plan_info), None);
+        assert_eq!(response.plan_label.as_deref(), Some("Free"));
+        assert_eq!(response.billing, None);
+        assert_eq!(response.allowances.len(), 1);
+        let item = &response.allowances[0];
+        assert_eq!(item.key, "billing_cycle");
+        assert_eq!(item.label, "Billing cycle");
+        assert_eq!(item.kind, "quota_window");
+        assert!(item.used.is_none());
+        assert!(item.remaining.is_none());
+        assert!(item.limit.is_none());
+        assert_eq!(item.used_percent.as_deref(), Some("0.50"));
+        assert_eq!(item.window_seconds, Some(2_678_400));
+        assert_eq!(item.resets_at_unix_ms, Some(1_799_146_410_497));
+    }
+
+    #[test]
+    fn maps_pro_plan_and_spend_limit_to_canonical_allowance_kinds() {
+        let period = proto::PeriodUsage {
+            billing_cycle_start_ms: Some(1_796_468_010_497),
+            billing_cycle_end_ms: Some(1_799_146_410_497),
+            enabled: true,
+            plan_usage: Some(proto::PlanUsage {
+                total_spend: 500,
+                included_spend: 500,
+                bonus_spend: 0,
+                remaining: 1500,
+                limit: 2000,
+                total_percent_used: Some(25.0),
+            }),
+            spend_limit_usage: Some(proto::SpendLimitUsage {
+                individual_limit: Some(5000),
+                individual_used: Some(1250),
+                individual_remaining: Some(3750),
+            }),
+        };
+        let plan_info = proto::PlanInfo {
+            plan_name: Some("Pro".into()),
+            included_amount_cents: Some(2000),
+            price: Some("$20/mo".into()),
+            billing_cycle_end_ms: Some(1_799_146_410_497),
+            included_usage_resets_at_ms: None,
+        };
+
+        let response = build_allowance_response(&period, Some(&plan_info), None);
+        assert_eq!(response.plan_label.as_deref(), Some("Pro"));
+        let billing = response.billing.expect("Pro subscription billing");
+        assert_eq!(billing.kind, AllowanceBillingKind::Subscription);
+        assert_eq!(billing.period, Some(AllowanceBillingPeriod::Month));
+        assert_eq!(
+            billing
+                .price
+                .as_ref()
+                .map(|p| (p.amount.as_str(), p.currency.as_str())),
+            Some(("20.00", "USD"))
+        );
+        assert_eq!(response.allowances.len(), 2);
+
+        let cycle = &response.allowances[0];
+        assert_eq!(cycle.key, "billing_cycle");
+        assert_eq!(cycle.kind, "quota_window");
+        assert_eq!(cycle.used.as_ref().map(|a| a.value.as_str()), Some("5.00"));
+        assert_eq!(
+            cycle.remaining.as_ref().map(|a| a.value.as_str()),
+            Some("15.00")
+        );
+        assert_eq!(
+            cycle.limit.as_ref().map(|a| a.value.as_str()),
+            Some("20.00")
+        );
+        assert_eq!(cycle.used_percent.as_deref(), Some("25.00"));
+
+        let extra = &response.allowances[1];
+        assert_eq!(extra.key, "extra_usage");
+        assert_eq!(extra.label, "Extra usage");
+        assert_eq!(extra.kind, "balance");
+        assert_eq!(extra.used.as_ref().map(|a| a.value.as_str()), Some("12.50"));
+        assert_eq!(
+            extra.remaining.as_ref().map(|a| a.value.as_str()),
+            Some("37.50")
+        );
+        assert_eq!(
+            extra.limit.as_ref().map(|a| a.value.as_str()),
+            Some("50.00")
+        );
+        assert_eq!(extra.used_percent.as_deref(), Some("25.00"));
+    }
+
+    #[test]
+    fn filters_non_finite_percent_and_keeps_enterprise_subscription_without_price() {
+        let period = proto::PeriodUsage {
+            billing_cycle_start_ms: None,
+            billing_cycle_end_ms: None,
+            enabled: true,
+            plan_usage: Some(proto::PlanUsage {
+                total_percent_used: Some(f64::NAN),
+                ..Default::default()
+            }),
+            spend_limit_usage: None,
+        };
+        let plan_info = proto::PlanInfo {
+            plan_name: Some("Enterprise".into()),
+            included_amount_cents: None,
+            price: None,
+            billing_cycle_end_ms: None,
+            included_usage_resets_at_ms: None,
+        };
+
+        let response = build_allowance_response(&period, Some(&plan_info), None);
+        assert_eq!(response.allowances[0].used_percent, None);
+        let billing = response.billing.expect("Enterprise subscription");
+        assert_eq!(billing.kind, AllowanceBillingKind::Subscription);
+        assert_eq!(billing.price, None);
     }
 }
