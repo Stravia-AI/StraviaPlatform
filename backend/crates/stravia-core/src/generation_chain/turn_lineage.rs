@@ -546,6 +546,7 @@ impl TurnLineage {
             }
             if lineage.virtual_window.is_some()
                 || lineage.logical_turn.is_some()
+                || lineage.client_conversation.is_some()
                 || lineage.boundary.is_some()
             {
                 return Err(TurnLineageError::AtomicStateUnavailable(
@@ -619,11 +620,16 @@ impl TurnLineage {
             },
             lease,
         };
+        let created_at_ms = chrono::Utc::now().timestamp_millis();
         let logical_turn = LogicalTurn {
             id: admission_id,
-            created_at_ms: chrono::Utc::now().timestamp_millis(),
+            created_at_ms,
         };
         let virtual_window = VirtualWindow::root();
+        let client_conversation = ClientConversation {
+            id: admission_id.to_string(),
+            created_at_ms,
+        };
         let mut lineage = existing.unwrap_or_else(|| Self {
             atomic: None,
             logical_turn: None,
@@ -639,6 +645,9 @@ impl TurnLineage {
         lineage.atomic = Some(atomic);
         lineage.logical_turn = Some(logical_turn);
         lineage.virtual_window = Some(virtual_window);
+        lineage
+            .client_conversation
+            .get_or_insert(client_conversation);
         lineage.compaction = CompactionState::Resolved(resolved);
         Ok(lineage)
     }
@@ -1672,7 +1681,7 @@ mod tests {
         let request = Arc::new(AiRequest::new("route-1", vec![user_item("hi")]));
         let cancellation = CancellationToken::new();
 
-        // Independent `None` path allocates lease + root window + logical turn.
+        // Independent `None` path allocates lease + root window + logical turn + client conversation.
         let admitted = TurnLineage::admit_for_execution(
             None,
             admissions.as_ref(),
@@ -1685,8 +1694,65 @@ mod tests {
         .await
         .expect("independent admission");
         assert!(admitted.atomic_lease().is_some());
-        assert!(admitted.logical_turn().is_some());
+        let logical_turn = admitted.logical_turn().expect("independent logical turn");
         assert!(admitted.virtual_window().is_some());
+        let conversation = admitted
+            .client_conversation()
+            .expect("independent client conversation");
+        assert_eq!(conversation.id, logical_turn.id.to_string());
+        assert_eq!(conversation.created_at_ms, logical_turn.created_at_ms);
+
+        let mut sealed_request = Arc::clone(&request);
+        let (sealed, ()) = admitted
+            .seal_before_redaction(&mut sealed_request, &compaction, &principal, async |_| {
+                Ok::<_, ModelTurnError>(())
+            })
+            .await
+            .expect("independent seal");
+        assert!(sealed.user_prompt_metadata().is_none());
+        let mut metadata = BTreeMap::new();
+        sealed.project_vendor_metadata(&mut metadata, &principal, "provider-1:model-1");
+        assert_eq!(
+            metadata.get("client_conversation_id"),
+            Some(&serde_json::json!(logical_turn.id.to_string()))
+        );
+        assert_eq!(
+            metadata.get("client_conversation_created_at_ms"),
+            Some(&serde_json::json!(logical_turn.created_at_ms))
+        );
+        assert!(metadata.contains_key("context_window_id"));
+        assert!(metadata.contains_key("logical_turn_id"));
+        assert!(metadata.contains_key("session_affinity"));
+
+        // Unleased lineage carrying only client_conversation must also be rejected.
+        let unleased_conversation_only = TurnLineage {
+            atomic: None,
+            logical_turn: None,
+            virtual_window: None,
+            user_prompt: None,
+            client_conversation: Some(ClientConversation {
+                id: "conv-unleased".into(),
+                created_at_ms: 10,
+            }),
+            generation_root_id: None,
+            generation_parent_target: GenerationParentTarget::absent(&principal),
+            compaction_source_generation_id: None,
+            compaction: CompactionState::Unresolved,
+            boundary: None,
+        };
+        let err = TurnLineage::admit_for_execution(
+            Some(unleased_conversation_only),
+            admissions.as_ref(),
+            &plugin_store,
+            &compaction,
+            &principal,
+            &request,
+            &cancellation,
+        )
+        .await
+        .err()
+        .expect("unleased client_conversation rejected");
+        assert_eq!(err.code(), "atomic_state_unavailable");
 
         // Agent lineage created without an atomic store (unit-test mode) must be rejected by LiveModelTurnExecutor.
         let unleased_run = AgentRunLineage::admit(
