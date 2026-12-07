@@ -1208,9 +1208,10 @@ async fn antigravity_acp_prompt_group_generates_unique_config_via_platform_llm()
     Ok(())
 }
 
-#[tokio::test]
-async fn antigravity_429_without_retry_after_skips_same_vendor_without_cooldown_and_caches_exact_request()
--> anyhow::Result<()> {
+async fn assert_antigravity_vendor_invalid_request_routing(
+    key_name: &str,
+    make_bad_response: impl Fn() -> LocalResponse + Send + Sync + 'static,
+) -> anyhow::Result<()> {
     use axum::http::StatusCode;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1219,11 +1220,11 @@ async fn antigravity_429_without_retry_after_skips_same_vendor_without_cooldown_
     let ag_hits_server = Arc::clone(&ag_hits);
     let fallback_hits_server = Arc::clone(&fallback_hits);
     // 预期恰好 5 次真实上游请求：
-    // 1. mixed route 首次坏请求 -> ag-1 (429 无 retry-after)
+    // 1. mixed route 首次坏请求 -> ag-1 (vendor invalid request)
     // 2. mixed route 首次坏请求 -> fallback (200)
     // 3. mixed route 重复坏请求 -> 直接 fallback (200)
     // 4. mixed route 好请求 -> ag-1 (200)
-    // 5. ag-only route 首次坏请求 -> ag-1 (429 无 retry-after)；后续重复坏请求 0 上游请求
+    // 5. ag-only route 首次坏请求 -> ag-1 (vendor invalid request)；后续重复坏请求 0 上游请求
     let server = local_tls_server(5, move |request| {
         if request.path.starts_with("/v1internal:streamGenerateContent") {
             ag_hits_server.fetch_add(1, Ordering::SeqCst);
@@ -1237,19 +1238,7 @@ async fn antigravity_429_without_retry_after_skips_same_vendor_without_cooldown_
                     release: None,
                 }
             } else {
-                LocalResponse {
-                    status: "429 Too Many Requests",
-                    content_type: "application/json",
-                    body: serde_json::to_vec(&json!({
-                        "error": {
-                            "code": 429,
-                            "status": "RESOURCE_EXHAUSTED",
-                            "message": "Resource has been exhausted (e.g. check quota)."
-                        }
-                    }))
-                    .expect("429 fixture JSON"),
-                    release: None,
-                }
+                make_bad_response()
             }
         } else {
             fallback_hits_server.fetch_add(1, Ordering::SeqCst);
@@ -1386,7 +1375,7 @@ async fn antigravity_429_without_retry_after_skips_same_vendor_without_cooldown_
         .admin()
         .create_api_key(CreateApiKey {
             key: None,
-            name: "antigravity-429-invalid-key".into(),
+            name: key_name.into(),
             rpm_limit: None,
             expires_at: None,
             mcp_access_enabled: false,
@@ -1481,4 +1470,43 @@ async fn antigravity_429_without_retry_after_skips_same_vendor_without_cooldown_
     assert_eq!(observed.len(), 5);
     gateway.shutdown().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn antigravity_429_without_retry_after_skips_same_vendor_without_cooldown_and_caches_exact_request()
+-> anyhow::Result<()> {
+    assert_antigravity_vendor_invalid_request_routing("antigravity-429-invalid-key", || {
+        LocalResponse {
+            status: "429 Too Many Requests",
+            content_type: "application/json",
+            body: serde_json::to_vec(&json!({
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "Resource has been exhausted (e.g. check quota)."
+                }
+            }))
+            .expect("429 fixture JSON"),
+            release: None,
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn antigravity_prohibited_content_skips_same_vendor_without_cooldown_and_caches_exact_request()
+-> anyhow::Result<()> {
+    assert_antigravity_vendor_invalid_request_routing(
+        "antigravity-prohibited-content-key",
+        || {
+            let sse = "data: {\"response\":{\"promptFeedback\":{\"blockReason\":\"PROHIBITED_CONTENT\",\"blockReasonMessage\":\"The prompt could not be submitted. The prompt contains sensitive words that violate Google's Generative AI Prohibited Use policy.\"},\"usageMetadata\":{},\"modelVersion\":\"gemini-4-neon\",\"responseId\":\"resp-blocked\"},\"traceId\":\"trace-blocked\",\"metadata\":{}}\r\n\r\n";
+            LocalResponse {
+                status: "200 OK",
+                content_type: "text/event-stream",
+                body: sse.as_bytes().to_vec(),
+                release: None,
+            }
+        },
+    )
+    .await
 }

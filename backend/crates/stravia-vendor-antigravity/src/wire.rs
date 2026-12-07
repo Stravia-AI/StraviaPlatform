@@ -501,6 +501,11 @@ pub(crate) fn read_inference_response(
             return Err(error);
         }
         let mut inner = value.get_mut("response").map(Value::take).unwrap_or(value);
+        if let Some(error) = prompt_block_error(&inner, status)
+            .or_else(|| empty_prohibited_candidate_error(&inner, status))
+        {
+            return Err(error);
+        }
         crate::acp::restore_response_tool_names(&mut inner, tool_name_map)?;
         normalize_final_usage(&mut inner);
         stravia_vendor_common::ensure_native_platform();
@@ -521,6 +526,7 @@ pub(crate) fn read_inference_response(
         .map_err(|err| err.into_response_plugin_error())?;
     let mut framing = EventFraming::default();
     let mut terminal = false;
+    let mut emitted_output = false;
     let mut terminal_deltas = Vec::new();
     while let Some(chunk) = response.read_body()? {
         framing.push(&chunk, |payload| {
@@ -529,7 +535,9 @@ pub(crate) fn read_inference_response(
                 &mut decoder,
                 &mut accumulator,
                 &mut terminal,
+                &mut emitted_output,
                 &mut terminal_deltas,
+                status,
                 payload,
                 &headers,
                 tool_name_map,
@@ -542,7 +550,9 @@ pub(crate) fn read_inference_response(
             &mut decoder,
             &mut accumulator,
             &mut terminal,
+            &mut emitted_output,
             &mut terminal_deltas,
+            status,
             payload,
             &headers,
             tool_name_map,
@@ -593,7 +603,9 @@ fn decode_event(
     decoder: &mut StreamDecoder,
     accumulator: &mut ResponseAccumulator,
     terminal: &mut bool,
+    emitted_output: &mut bool,
     terminal_deltas: &mut Vec<stravia_protocol_contract::protocol::ir::AiStreamDelta>,
+    status: u16,
     payload: &[u8],
     headers: &stravia_vendor_sdk::net::Fields,
     tool_name_map: Option<&crate::acp::ToolNameMap>,
@@ -607,7 +619,19 @@ fn decode_event(
         return Err(error);
     }
     let mut inner = value.get_mut("response").map(Value::take).unwrap_or(value);
+    if let Some(error) = prompt_block_error(&inner, status) {
+        return Err(error);
+    }
+    if !*emitted_output
+        && let Some(error) = empty_prohibited_candidate_error(&inner, status)
+    {
+        return Err(error);
+    }
     crate::acp::restore_response_tool_names(&mut inner, tool_name_map)?;
+    *emitted_output |= inner
+        .get("candidates")
+        .and_then(Value::as_array)
+        .is_some_and(|candidates| candidates.iter().any(candidate_has_substantive_parts));
     *terminal |= inner
         .get("candidates")
         .and_then(Value::as_array)
@@ -631,6 +655,68 @@ fn decode_event(
         .decode_chunk(&event)
         .map_err(|err| err.into_response_plugin_error())?;
     emit_nonterminal_deltas(host, accumulator, &deltas, terminal_deltas)
+}
+
+fn prompt_block_error(inner: &Value, status: u16) -> Option<PluginError> {
+    let reason = inner
+        .pointer("/promptFeedback/blockReason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty() && *reason != "BLOCK_REASON_UNSPECIFIED")?;
+    let message = inner
+        .pointer("/promptFeedback/blockReasonMessage")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Antigravity blocked the prompt ({reason})"));
+    // 与裸 429 无 Retry-After 一致：上游已确定性拒收当前提示词，按同类 Provider
+    // 非法请求处理，由宿主跳过同 vendor 目标、不计重试/冷却并缓存该请求指纹，避免重试风暴。
+    Some(PluginError {
+        kind: ErrorKind::upstream_vendor_invalid_request(),
+        message,
+        upstream_status: Some(status),
+    })
+}
+
+fn empty_prohibited_candidate_error(inner: &Value, status: u16) -> Option<PluginError> {
+    let candidates = inner.get("candidates").and_then(Value::as_array)?;
+    if candidates.is_empty() || candidates.iter().any(candidate_has_substantive_parts) {
+        return None;
+    }
+    let blocked = candidates.iter().find(|candidate| {
+        candidate
+            .get("finishReason")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| reason == "PROHIBITED_CONTENT")
+    })?;
+    let message = blocked
+        .get("finishMessage")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Antigravity blocked the response (PROHIBITED_CONTENT)".to_owned());
+    Some(PluginError {
+        kind: ErrorKind::upstream_vendor_invalid_request(),
+        message,
+        upstream_status: Some(status),
+    })
+}
+
+fn candidate_has_substantive_parts(candidate: &Value) -> bool {
+    candidate
+        .pointer("/content/parts")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| {
+            parts.iter().any(|part| {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    !text.is_empty()
+                } else {
+                    part.as_object().is_some_and(|object| !object.is_empty())
+                }
+            })
+        })
 }
 
 fn emit_nonterminal_deltas(
@@ -3106,5 +3192,80 @@ mod tests {
             gemini_allowed_auto["toolConfig"],
             json!({"functionCallingConfig": {"mode": "AUTO", "allowedFunctionNames": ["lookup"]}})
         );
+    }
+
+    #[test]
+    fn prompt_block_error_maps_block_reasons_to_vendor_invalid_request() {
+        let prohibited = json!({
+            "promptFeedback": {
+                "blockReason": "PROHIBITED_CONTENT",
+                "blockReasonMessage": "The prompt could not be submitted. The prompt contains sensitive words."
+            },
+            "usageMetadata": {},
+            "modelVersion": "gemini-4-neon",
+            "responseId": "resp-1"
+        });
+        let err = prompt_block_error(&prohibited, 200).expect("PROHIBITED_CONTENT error");
+        assert!(err.kind.is_vendor_invalid_request());
+        assert_eq!(err.upstream_status, Some(200));
+        assert_eq!(
+            err.message,
+            "The prompt could not be submitted. The prompt contains sensitive words."
+        );
+
+        let safety_without_message = json!({
+            "promptFeedback": {
+                "blockReason": "SAFETY"
+            }
+        });
+        let err = prompt_block_error(&safety_without_message, 200).expect("SAFETY error");
+        assert!(err.kind.is_vendor_invalid_request());
+        assert_eq!(err.upstream_status, Some(200));
+        assert_eq!(err.message, "Antigravity blocked the prompt (SAFETY)");
+
+        let unspecified = json!({
+            "promptFeedback": {
+                "blockReason": "BLOCK_REASON_UNSPECIFIED"
+            },
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}]
+        });
+        assert!(prompt_block_error(&unspecified, 200).is_none());
+
+        let blank = json!({
+            "promptFeedback": {
+                "blockReason": "   "
+            }
+        });
+        assert!(prompt_block_error(&blank, 200).is_none());
+    }
+
+    #[test]
+    fn empty_prohibited_candidate_error_only_triggers_without_substantive_parts() {
+        let empty_prohibited = json!({
+            "candidates": [{
+                "finishReason": "PROHIBITED_CONTENT",
+                "finishMessage": "Blocked by policy"
+            }]
+        });
+        let err = empty_prohibited_candidate_error(&empty_prohibited, 200)
+            .expect("empty prohibited candidate");
+        assert!(err.kind.is_vendor_invalid_request());
+        assert_eq!(err.upstream_status, Some(200));
+        assert_eq!(err.message, "Blocked by policy");
+
+        let partial_prohibited = json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "partial answer"}]},
+                "finishReason": "PROHIBITED_CONTENT"
+            }]
+        });
+        assert!(empty_prohibited_candidate_error(&partial_prohibited, 200).is_none());
+
+        let normal_stop = json!({
+            "candidates": [{
+                "finishReason": "STOP"
+            }]
+        });
+        assert!(empty_prohibited_candidate_error(&normal_stop, 200).is_none());
     }
 }
