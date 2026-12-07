@@ -243,6 +243,7 @@ const TROUBLESHOOTING_HEADER_ALLOWLIST: &[&str] = &[
     "x-ratelimit-reset-tokens",
     "x-amzn-requestid",
     "x-goog-request-id",
+    "x-cloudaicompanion-trace-id",
     "x-trace-id",
     "traceparent",
 ];
@@ -390,6 +391,7 @@ mod tests {
             ("Authorization", "Bearer secret"),
             ("CF-Ray", "8abc-SJC"),
             ("Retry-After", "30"),
+            ("X-Cloudaicompanion-Trace-Id", "1c1d3ab2817f271"),
             ("Set-Cookie", "session=secret"),
         ];
         let extracted = extract_troubleshooting_headers(headers);
@@ -399,6 +401,10 @@ mod tests {
                 ("x-request-id".to_owned(), "req_123".to_owned()),
                 ("cf-ray".to_owned(), "8abc-SJC".to_owned()),
                 ("retry-after".to_owned(), "30".to_owned()),
+                (
+                    "x-cloudaicompanion-trace-id".to_owned(),
+                    "1c1d3ab2817f271".to_owned()
+                ),
             ]
         );
     }

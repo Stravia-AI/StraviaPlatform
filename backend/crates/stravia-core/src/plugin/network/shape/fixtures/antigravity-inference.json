@@ -7,7 +7,7 @@
     "mode": "acp",
     "run": "run1",
     "captured_at": "2026-12-04T12:21:59.510415+00:00",
-    "invocation": "antigravity acp --disable-telemetry (clientInfo=stravia/1.0, session/prompt \"Reply OK\")",
+    "invocation": "antigravity acp --disable-telemetry (session/prompt \"Reply OK\", no clientInfo)",
     "capture": "独立 HOME/XDG 与空工作区；仅当前进程经 HTTPS_PROXY 信任 loopback TLS MITM 代理的临时 CA，使用合成测试 token 在本地 stub 上游捕获。ClientHello 来自承载该请求的同一连接。",
     "operation": "streamGenerateContent",
     "status": 200,
@@ -372,7 +372,7 @@
       },
       {
         "name": "User-Agent",
-        "value": "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false; host_path=stravia/1.0)"
+        "value": "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false)"
       },
       {
         "name": "Content-Length",
@@ -391,7 +391,7 @@
         "value": "gzip"
       }
     ],
-    "raw_head": "POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: <redacted>\r\nUser-Agent: antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false; host_path=stravia/1.0)\r\nContent-Length: <redacted>\r\nAuthorization: <redacted>\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n"
+    "raw_head": "POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: <redacted>\r\nUser-Agent: antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false)\r\nContent-Length: <redacted>\r\nAuthorization: <redacted>\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n"
   },
   "body_pattern": {
     "envelope_keys": [

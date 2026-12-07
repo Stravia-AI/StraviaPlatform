@@ -12,8 +12,13 @@ pub(crate) trait OperationSink: Send + Sync {
     /// 记录一次线级应用协议收发事件（零阻塞入队）。
     fn record_wire(&self, event: OperationWireEvent);
 
-    /// 记录一条白盒管线检查点。
-    fn record_checkpoint(&self, checkpoint: DecisionCheckpoint);
+    /// 记录一条白盒管线检查点（可携带模型轮次与尝试 ID 以便与线缆事件关联）。
+    fn record_checkpoint(
+        &self,
+        model_turn_id: Option<String>,
+        attempt_id: Option<String>,
+        checkpoint: DecisionCheckpoint,
+    );
 
     /// 记录结构化错误因果链节点。
     fn record_error_cause(&self, cause: ErrorCause);

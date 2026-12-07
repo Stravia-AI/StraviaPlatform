@@ -756,6 +756,7 @@ pub struct RouteAttemptPolicy {
     current_probe: bool,
     current_exception: bool,
     preferred: Option<String>,
+    preferred_source: Option<&'static str>,
 }
 
 impl RouteAttemptPolicy {
@@ -772,30 +773,32 @@ impl RouteAttemptPolicy {
         // virtual clock through it — while `state.now_ms()` floors it so a
         // stale signal can never rewind the cooldown window in production.
         let now_ms = context.now_ms.max(state.now_ms());
-        let preferred = {
+        let (preferred, preferred_source) = {
             let inner = state.inner.lock();
-            context
+            if let Some(target) = context.conversation.as_ref().and_then(|identity| {
+                inner
+                    .conversation_targets
+                    .get(&ConversationAffinityKey {
+                        principal: context.principal.clone(),
+                        route_id: context.route_id.clone(),
+                        identity: identity.clone(),
+                    })
+                    .cloned()
+                    .or_else(|| context.conversation_affinity_target.clone())
+            }) {
+                (Some(target), Some("conversation_affinity"))
+            } else if let Some(target) = context
                 .conversation
-                .as_ref()
-                .and_then(|identity| {
-                    inner
-                        .conversation_targets
-                        .get(&ConversationAffinityKey {
-                            principal: context.principal.clone(),
-                            route_id: context.route_id.clone(),
-                            identity: identity.clone(),
-                        })
-                        .cloned()
-                        .or_else(|| context.conversation_affinity_target.clone())
-                })
-                .or_else(|| {
-                    context
-                        .conversation
-                        .is_none()
-                        .then(|| context.cache_affinity_target.clone())
-                        .flatten()
-                })
-                .or_else(|| context.cooldown.inner.lock().last_selected.clone())
+                .is_none()
+                .then(|| context.cache_affinity_target.clone())
+                .flatten()
+            {
+                (Some(target), Some("cache_affinity"))
+            } else if let Some(target) = context.cooldown.inner.lock().last_selected.clone() {
+                (Some(target), Some("last_selected"))
+            } else {
+                (None, None)
+            }
         };
         let snapshots = snapshot
             .targets
@@ -889,7 +892,15 @@ impl RouteAttemptPolicy {
             current_probe: false,
             current_exception: false,
             preferred,
+            preferred_source,
         }
+    }
+
+    /// 当实际选中的目标匹配本轮路由亲和偏好时，返回命中的亲和来源标签。
+    pub(crate) fn affinity_hit_for(&self, selected_target_key: &str) -> Option<&'static str> {
+        (self.preferred.as_deref() == Some(selected_target_key))
+            .then_some(self.preferred_source)
+            .flatten()
     }
 
     pub fn candidates(&self) -> impl Iterator<Item = &SelectedTarget> {
@@ -3687,6 +3698,56 @@ mod tests {
             state.inner.lock().targets[&key]
                 .worker_reservations
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn affinity_hit_reports_only_matching_selected_target_and_source() {
+        let targets = vec![target("p1", 0), target("p2", 0)];
+        let state = RoutePolicyState::default();
+
+        // 无亲和偏好时，选中任一目标都不报 affinity_hit。
+        let no_affinity = RouteAttemptPolicy::new(
+            "traffic_equalization",
+            &targets,
+            context(0),
+            &RouteSchedulingSnapshot::default(),
+            state.clone(),
+        );
+        assert_eq!(no_affinity.affinity_hit_for("p1:model"), None);
+        assert_eq!(no_affinity.affinity_hit_for("p2:model"), None);
+
+        // 会话亲和指向 p1:model：命中 p1 报 conversation_affinity，failover 到 p2 报 None。
+        let mut conv_ctx = context(0);
+        conv_ctx.conversation = Some(ConversationIdentity::PromptCacheKey("conv-1".into()));
+        conv_ctx.conversation_affinity_target = Some("p1:model".into());
+        let conv_policy = RouteAttemptPolicy::new(
+            "traffic_equalization",
+            &targets,
+            conv_ctx,
+            &RouteSchedulingSnapshot::default(),
+            state.clone(),
+        );
+        assert_eq!(
+            conv_policy.affinity_hit_for("p1:model"),
+            Some("conversation_affinity")
+        );
+        assert_eq!(conv_policy.affinity_hit_for("p2:model"), None);
+
+        // 缓存亲和指向 p2:model：命中 p2 报 cache_affinity，未命中 p1 报 None。
+        let mut cache_ctx = context(0);
+        cache_ctx.cache_affinity_target = Some("p2:model".into());
+        let cache_policy = RouteAttemptPolicy::new(
+            "traffic_equalization",
+            &targets,
+            cache_ctx,
+            &RouteSchedulingSnapshot::default(),
+            state,
+        );
+        assert_eq!(cache_policy.affinity_hit_for("p1:model"), None);
+        assert_eq!(
+            cache_policy.affinity_hit_for("p2:model"),
+            Some("cache_affinity")
         );
     }
 }
