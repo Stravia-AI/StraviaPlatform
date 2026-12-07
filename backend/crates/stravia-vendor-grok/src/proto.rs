@@ -480,10 +480,20 @@ pub(crate) enum RunInferenceServerMessage {
     Other,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CursorErrorDetails {
+    pub(crate) error_code: Option<i32>,
+    pub(crate) title: Option<String>,
+    pub(crate) detail: Option<String>,
+    pub(crate) is_retryable: Option<bool>,
+    pub(crate) provider_status_code: Option<u16>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RunInferenceError {
     pub(crate) code: String,
     pub(crate) message: String,
+    pub(crate) details: Option<CursorErrorDetails>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -621,6 +631,91 @@ fn connect_code_name(code: i32) -> &'static str {
     }
 }
 
+pub(crate) fn error_details_enum_name(code: i32) -> Option<&'static str> {
+    match code {
+        1 => Some("ERROR_BAD_API_KEY"),
+        2 => Some("ERROR_NOT_LOGGED_IN"),
+        3 => Some("ERROR_INVALID_AUTH_ID"),
+        4 => Some("ERROR_NOT_HIGH_ENOUGH_PERMISSIONS"),
+        5 => Some("ERROR_BAD_MODEL_NAME"),
+        7 => Some("ERROR_FREE_USER_RATE_LIMIT_EXCEEDED"),
+        8 => Some("ERROR_PRO_USER_RATE_LIMIT_EXCEEDED"),
+        9 => Some("ERROR_FREE_USER_USAGE_LIMIT"),
+        10 => Some("ERROR_PRO_USER_USAGE_LIMIT"),
+        11 => Some("ERROR_AUTH_TOKEN_NOT_FOUND"),
+        12 => Some("ERROR_AUTH_TOKEN_EXPIRED"),
+        23 => Some("ERROR_PRO_USER_ONLY"),
+        25 => Some("ERROR_TIMEOUT"),
+        36 => Some("ERROR_BAD_REQUEST"),
+        41 => Some("ERROR_RESOURCE_EXHAUSTED"),
+        50 => Some("ERROR_RATE_LIMITED"),
+        51 => Some("ERROR_RATE_LIMITED_CHANGEABLE"),
+        57 => Some("ERROR_PROVIDER_ERROR"),
+        58 => Some("ERROR_MODEL_BLOCKED"),
+        59 => Some("ERROR_INTERNAL"),
+        60 => Some("ERROR_MAX_MODE_REQUIRED"),
+        61 => Some("ERROR_MODEL_NO_LONGER_SUPPORTED"),
+        _ => None,
+    }
+}
+
+/// Decodes `aiserver.v1.ErrorDetails` (`1 error`, `2 details: CustomErrorDetails`).
+pub(crate) fn decode_error_details(bytes: &[u8]) -> Result<CursorErrorDetails, String> {
+    let mut r = ProtoReader::new(bytes);
+    let mut out = CursorErrorDetails::default();
+    while let Some((f, v)) = r.next_field()? {
+        match f {
+            1 => out.error_code = v.as_i32(),
+            2 => {
+                if let Some(cb) = v.as_bytes() {
+                    let mut cr = ProtoReader::new(cb);
+                    while let Some((cf, cv)) = cr.next_field()? {
+                        match cf {
+                            1 => {
+                                if let Some(s) = cv.as_str()
+                                    && !s.trim().is_empty()
+                                {
+                                    out.title = Some(s.trim().to_owned());
+                                }
+                            }
+                            2 => {
+                                if let Some(s) = cv.as_str()
+                                    && !s.trim().is_empty()
+                                {
+                                    out.detail = Some(s.trim().to_owned());
+                                }
+                            }
+                            4 => out.is_retryable = cv.as_bool(),
+                            7 => {
+                                if let Some(entry) = cv.as_bytes() {
+                                    let mut er = ProtoReader::new(entry);
+                                    let mut key = None;
+                                    let mut val = None;
+                                    while let Some((ef, ev)) = er.next_field()? {
+                                        match ef {
+                                            1 => key = ev.as_str(),
+                                            2 => val = ev.as_str(),
+                                            _ => {}
+                                        }
+                                    }
+                                    if key == Some("providerStatusCode")
+                                        && let Some(code) = val.and_then(|s| s.trim().parse().ok())
+                                    {
+                                        out.provider_status_code = Some(code);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 fn decode_invocation_error(bytes: &[u8]) -> Result<RunInferenceError, String> {
     let mut r = ProtoReader::new(bytes);
     let mut err = RunInferenceError::default();
@@ -636,6 +731,26 @@ fn decode_invocation_error(bytes: &[u8]) -> Result<RunInferenceError, String> {
             2 => {
                 if let Some(s) = v.as_str() {
                     err.message = s.to_owned();
+                }
+            }
+            3 => {
+                if let Some(detail_bytes) = v.as_bytes() {
+                    let mut dr = ProtoReader::new(detail_bytes);
+                    let mut type_name = None;
+                    let mut value_bytes = None;
+                    while let Some((df, dv)) = dr.next_field()? {
+                        match df {
+                            1 => type_name = dv.as_str(),
+                            2 => value_bytes = dv.as_bytes(),
+                            _ => {}
+                        }
+                    }
+                    if type_name.is_some_and(|t| t.ends_with("ErrorDetails"))
+                        && let Some(vb) = value_bytes
+                        && let Ok(parsed) = decode_error_details(vb)
+                    {
+                        err.details = Some(parsed);
+                    }
                 }
             }
             _ => {}

@@ -496,8 +496,35 @@ mod tests {
         assert!(!bytes.is_empty());
         let mut r = proto::ProtoReader::new(&bytes);
         let mut fields = Vec::new();
-        while let Some((f, _)) = r.next_field().unwrap() {
+        let mut tool_param_keys = Vec::new();
+        while let Some((f, v)) = r.next_field().unwrap() {
             fields.push(f);
+            if f == 2
+                && let proto::WireField::Bytes(tool_bytes) = v
+            {
+                let mut tr = proto::ProtoReader::new(tool_bytes);
+                while let Some((tf, tv)) = tr.next_field().unwrap() {
+                    if tf == 3
+                        && let proto::WireField::Bytes(struct_bytes) = tv
+                    {
+                        let mut sr = proto::ProtoReader::new(struct_bytes);
+                        while let Some((sf, sv)) = sr.next_field().unwrap() {
+                            if sf == 1
+                                && let proto::WireField::Bytes(entry_bytes) = sv
+                            {
+                                let mut er = proto::ProtoReader::new(entry_bytes);
+                                while let Some((ef, ev)) = er.next_field().unwrap() {
+                                    if ef == 1
+                                        && let Some(k) = ev.as_str()
+                                    {
+                                        tool_param_keys.push(k.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         assert!(fields.contains(&1)); // messages
         assert!(fields.contains(&2)); // tools
@@ -506,6 +533,252 @@ mod tests {
         assert!(!fields.contains(&6)); // invocation_id is run-scoped
         assert!(!fields.contains(&7)); // requested_model is run-scoped
         assert!(!fields.contains(&8)); // conversation_id is run-scoped
+        assert_eq!(
+            tool_param_keys,
+            vec!["jsonSchema".to_owned()],
+            "InferenceAgentTool.parameters must wrap schema in {{\"jsonSchema\": ...}}"
+        );
+    }
+
+    #[test]
+    fn decodes_invocation_end_error_details_with_provider_status_422() {
+        use stravia_protocol_contract::protocol::ir::AiErrorKind;
+
+        let mut map_entry = proto::ProtoWriter::new();
+        map_entry.write_string(1, "providerStatusCode");
+        map_entry.write_string(2, "422");
+        let mut custom = proto::ProtoWriter::new();
+        custom.write_string(1, "Provider Error");
+        custom.write_string(2, "We're having trouble connecting to the model provider.");
+        custom.write_bool_always(4, false);
+        custom.write_message(7, &map_entry.into_bytes());
+        let mut err_details = proto::ProtoWriter::new();
+        err_details.write_i32(1, 57); // ERROR_PROVIDER_ERROR
+        err_details.write_message(2, &custom.into_bytes());
+        let mut detail_wrap = proto::ProtoWriter::new();
+        detail_wrap.write_string(1, "aiserver.v1.ErrorDetails");
+        detail_wrap.write_bytes(2, &err_details.into_bytes());
+        let mut inv_err = proto::ProtoWriter::new();
+        inv_err.write_i32(1, 2); // Unknown
+        inv_err.write_string(2, "Error");
+        inv_err.write_message(3, &detail_wrap.into_bytes());
+        let mut inv_end = proto::ProtoWriter::new();
+        inv_end.write_string(1, "inv-1");
+        inv_end.write_message(2, &inv_err.into_bytes());
+        let mut server_msg = proto::ProtoWriter::new();
+        server_msg.write_message(4, &inv_end.into_bytes());
+
+        let decoded = proto::decode_server_message(&server_msg.into_bytes()).unwrap();
+        let proto::RunInferenceServerMessage::InvocationEnd { error: Some(err) } = decoded else {
+            panic!("expected InvocationEnd with error");
+        };
+        let mut parser = infer::RunInferenceStream::new("inv-1", "grok-4.7");
+        let mut deltas = Vec::new();
+        parser
+            .handle_end(Some(err), &mut |d| {
+                deltas.push(d);
+                Ok(())
+            })
+            .unwrap();
+        let Some(AiStreamDelta::StreamError { error }) = deltas.into_iter().next() else {
+            panic!("expected StreamError delta");
+        };
+        assert_eq!(error.kind, AiErrorKind::InvalidRequest);
+        assert_eq!(error.status_code, Some(422));
+        assert!(error.message.contains("Provider Error"));
+        assert!(error.message.contains("422"));
+    }
+
+    #[test]
+    fn deduplicates_complete_tool_call_snapshot_after_streamed_deltas() {
+        let mut parser = infer::RunInferenceStream::new("inv-tool", "grok-4.7");
+        let mut deltas = Vec::new();
+        let delta_frame = proto::InferenceStreamResponse {
+            tool_call: Some(proto::ToolCallPart {
+                tool_call_id: "call_1".into(),
+                tool_name: "Echo".into(),
+                args_delta: Some(r#"{"text":"stravia-live-ok"}"#.into()),
+                is_complete: false,
+            }),
+            ..Default::default()
+        };
+        let complete_frame = proto::InferenceStreamResponse {
+            tool_call: Some(proto::ToolCallPart {
+                tool_call_id: "call_1".into(),
+                tool_name: "Echo".into(),
+                args_delta: Some(r#"{"text":"stravia-live-ok"}"#.into()),
+                is_complete: true,
+            }),
+            ..Default::default()
+        };
+        parser
+            .handle_response(delta_frame, &mut |d| {
+                deltas.push(d);
+                Ok(())
+            })
+            .unwrap();
+        parser
+            .handle_response(complete_frame, &mut |d| {
+                deltas.push(d);
+                Ok(())
+            })
+            .unwrap();
+
+        let delta_chunks: Vec<&str> = deltas
+            .iter()
+            .filter_map(|d| match d {
+                AiStreamDelta::ToolCallDelta { arguments, .. } => Some(arguments.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(delta_chunks, vec![r#"{"text":"stravia-live-ok"}"#]);
+
+        let completed = deltas
+            .iter()
+            .find_map(|d| match d {
+                AiStreamDelta::ToolCallComplete { tool_call, .. } => Some(tool_call),
+                _ => None,
+            })
+            .expect("expected ToolCallComplete");
+        assert_eq!(completed.arguments, r#"{"text":"stravia-live-ok"}"#);
+    }
+
+    #[test]
+    fn parses_end_stream_free_tier_model_gating_and_resolves_fallback() {
+        use stravia_protocol_contract::protocol::ir::AiErrorKind;
+        use stravia_protocol_contract::thinking::TargetThinkingControl;
+
+        let payload = serde_json::to_vec(&json!({
+            "error": {
+                "code": "resource_exhausted",
+                "message": "Error",
+                "details": [{
+                    "type": "aiserver.v1.ErrorDetails",
+                    "debug": {
+                        "error": "ERROR_RATE_LIMITED_CHANGEABLE",
+                        "details": {
+                            "title": "Model unavailable on Free",
+                            "detail": "Free includes Grok 4.7, Grok 4.6, and Auto with fixed settings. Switch to an included model to continue.",
+                            "isRetryable": false
+                        }
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+        let end_err = infer::check_end_stream_error(&payload).unwrap_err();
+        assert!(end_err.free_tier_gating);
+        assert_eq!(
+            end_err.error.kind.model_error_kind(),
+            Some(AiErrorKind::AuthorizationError)
+        );
+        assert!(end_err.error.message.contains("Model unavailable on Free"));
+        assert!(end_err.error.message.contains("fixed settings"));
+
+        let catalog = serde_json::to_vec(&json!({
+            "models": [{
+                "name": "grok-4.7",
+                "parameterDefinitions": [
+                    {
+                        "id": "context",
+                        "parameterType": { "enumParameter": { "values": [{ "value": "256k" }, { "value": "500k" }] } }
+                    },
+                    {
+                        "id": "reasoning_effort",
+                        "parameterType": { "enumParameter": { "values": [{ "value": "low" }, { "value": "medium" }, { "value": "high" }] } }
+                    }
+                ],
+                "variants": [
+                    {
+                        "parameterValues": [
+                            { "id": "context", "value": "256k" },
+                            { "id": "reasoning_effort", "value": "medium" },
+                            { "id": "fast", "value": "false" }
+                        ],
+                        "isMaxMode": false
+                    },
+                    {
+                        "parameterValues": [
+                            { "id": "context", "value": "256k" },
+                            { "id": "reasoning_effort", "value": "medium" },
+                            { "id": "fast", "value": "true" }
+                        ],
+                        "isMaxMode": false
+                    },
+                    {
+                        "parameterValues": [
+                            { "id": "context", "value": "256k" },
+                            { "id": "reasoning_effort", "value": "high" },
+                            { "id": "fast", "value": "true" }
+                        ],
+                        "isMaxMode": false,
+                        "isDefaultNonMaxConfig": true
+                    }
+                ]
+            }]
+        }))
+        .unwrap();
+        let discovered = discovery::parse_available_models(&catalog).unwrap();
+        let meta = stravia_vendor_sdk::ModelMetadata {
+            id: Some("grok-4.7".into()),
+            family: None,
+            selector: None,
+            capabilities: discovered.models[0].capabilities.clone(),
+            extensions: discovered.models[0].metadata.clone(),
+        };
+
+        let base_req = AiRequest::new(
+            "grok-4.7",
+            vec![AiItem {
+                role: Role::User,
+                content: MessageContent::Text(std::sync::Arc::new("hi".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            }],
+        );
+        let default_res = infer::resolve_requested_model(&base_req, Some(&meta)).unwrap();
+        let fallback = infer::resolve_free_tier_fallback(&base_req, Some(&meta), &default_res)
+            .expect("default high+fast=true should fall back to medium+fast=false on Free");
+        assert!(!fallback.max_mode);
+        assert_eq!(
+            fallback.parameters,
+            vec![
+                proto::ModelParameter {
+                    id: "context".into(),
+                    value: "256k".into()
+                },
+                proto::ModelParameter {
+                    id: "reasoning_effort".into(),
+                    value: "medium".into()
+                },
+                proto::ModelParameter {
+                    id: "fast".into(),
+                    value: "false".into()
+                },
+            ]
+        );
+        // Already at fallback -> no further retry
+        assert!(infer::resolve_free_tier_fallback(&base_req, Some(&meta), &fallback).is_none());
+
+        // Explicit medium (which starts with fast=true) also falls back to medium+fast=false
+        let mut med_req = base_req.clone();
+        med_req.reasoning.target_control = Some(TargetThinkingControl::Effort {
+            value: "medium".into(),
+        });
+        let med_res = infer::resolve_requested_model(&med_req, Some(&meta)).unwrap();
+        assert_eq!(
+            infer::resolve_free_tier_fallback(&med_req, Some(&meta), &med_res),
+            Some(fallback)
+        );
+
+        // Explicit high does not silently downgrade effort
+        let mut high_req = base_req;
+        high_req.reasoning.target_control = Some(TargetThinkingControl::Effort {
+            value: "high".into(),
+        });
+        let high_res = infer::resolve_requested_model(&high_req, Some(&meta)).unwrap();
+        assert!(infer::resolve_free_tier_fallback(&high_req, Some(&meta), &high_res).is_none());
     }
 
     #[test]

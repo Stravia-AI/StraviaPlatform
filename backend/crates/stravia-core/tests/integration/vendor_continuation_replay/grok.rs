@@ -1140,3 +1140,297 @@ async fn grok_discovers_filtered_models_with_parameters_and_forwards_effort() ->
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn grok_wraps_tool_schema_and_falls_back_on_free_tier_gating() -> anyhow::Result<()> {
+    type RequestedModel = (String, bool, Vec<(String, String)>);
+
+    #[derive(Clone, Default)]
+    struct Capture {
+        run_requested: Arc<Mutex<Vec<RequestedModel>>>,
+        req_params: Arc<Mutex<std::collections::HashMap<String, Vec<(String, String)>>>>,
+        tool_param_top_keys: Arc<Mutex<Vec<String>>>,
+        invocations: Arc<Mutex<std::collections::HashMap<String, Arc<tokio::sync::Notify>>>>,
+    }
+
+    let capture = Capture::default();
+    let upstream = {
+        let capture = capture.clone();
+        Router::new().fallback(move |headers: HeaderMap, request: AxumRequest| {
+            let capture = capture.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                let req_id = headers
+                    .get("x-request-id")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                let body = to_bytes(request.into_body(), 4 * 1024 * 1024)
+                    .await
+                    .unwrap();
+                if path == "/aiserver.v1.AiService/AvailableModels" {
+                    let catalog = json!({
+                        "models": [{
+                            "name": "grok-4.7",
+                            "clientDisplayName": "Grok 4.7",
+                            "supportsAgent": true,
+                            "supportsThinking": true,
+                            "contextTokenLimit": 256000,
+                            "parameterDefinitions": [
+                                {
+                                    "id": "context",
+                                    "parameterType": { "enumParameter": { "values": [{ "value": "256k" }] } }
+                                },
+                                {
+                                    "id": "reasoning_effort",
+                                    "parameterType": { "enumParameter": { "values": [{ "value": "medium" }, { "value": "high" }] } }
+                                }
+                            ],
+                            "variants": [
+                                {
+                                    "parameterValues": [
+                                        { "id": "context", "value": "256k" },
+                                        { "id": "reasoning_effort", "value": "medium" },
+                                        { "id": "fast", "value": "false" }
+                                    ],
+                                    "isMaxMode": false
+                                },
+                                {
+                                    "parameterValues": [
+                                        { "id": "context", "value": "256k" },
+                                        { "id": "reasoning_effort", "value": "high" },
+                                        { "id": "fast", "value": "true" }
+                                    ],
+                                    "isMaxMode": false,
+                                    "isDefaultNonMaxConfig": true
+                                }
+                            ]
+                        }]
+                    });
+                    return Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(catalog.to_string()))
+                        .unwrap();
+                }
+                if path == "/aiserver.v1.BidiService/BidiAppend" {
+                    let seqno = proto_field_u64(&body, 3).unwrap_or(0);
+                    if let Some(client_msg) = proto_field_bytes(&body, 4) {
+                        if seqno == 0 {
+                            if let Some(rr) = proto_field_bytes(client_msg, 1)
+                                && let Some(rm) = proto_field_bytes(rr, 3)
+                            {
+                                let decoded = decode_proto_requested_model(rm);
+                                capture
+                                    .req_params
+                                    .lock()
+                                    .insert(req_id.clone(), decoded.2.clone());
+                                capture.run_requested.lock().push(decoded);
+                            }
+                        } else if seqno == 1 {
+                            if let Some(inv) = proto_field_bytes(client_msg, 2)
+                                && let Some(stream_req) = proto_field_bytes(inv, 2)
+                                && let Some(tool_msg) = proto_field_bytes(stream_req, 2)
+                                && let Some(struct_bytes) = proto_field_bytes(tool_msg, 3)
+                                && let Some(entry_bytes) = proto_field_bytes(struct_bytes, 1)
+                                && let Some(key_bytes) = proto_field_bytes(entry_bytes, 1)
+                            {
+                                capture
+                                    .tool_param_top_keys
+                                    .lock()
+                                    .push(String::from_utf8_lossy(key_bytes).into_owned());
+                            }
+                            let notify = {
+                                let mut map = capture.invocations.lock();
+                                map.entry(req_id)
+                                    .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+                                    .clone()
+                            };
+                            notify.notify_one();
+                        }
+                    }
+                    return Response::builder()
+                        .status(200)
+                        .header("content-type", "application/proto")
+                        .body(Body::empty())
+                        .unwrap();
+                }
+                if path == "/aiserver.v1.InferenceService/RunInferenceSSE" {
+                    let params = capture.req_params.lock().get(&req_id).cloned().unwrap_or_default();
+                    let is_free_fixed = params.iter().any(|(k, v)| k == "reasoning_effort" && v == "medium")
+                        && params.iter().any(|(k, v)| k == "fast" && v == "false");
+                    if !is_free_fixed {
+                        let err = json!({
+                            "error": {
+                                "code": "resource_exhausted",
+                                "message": "Error",
+                                "details": [{
+                                    "type": "aiserver.v1.ErrorDetails",
+                                    "debug": {
+                                        "error": "ERROR_RATE_LIMITED_CHANGEABLE",
+                                        "details": {
+                                            "title": "Model unavailable on Free",
+                                            "detail": "Free includes Grok 4.7, Grok 4.6, and Auto with fixed settings. Switch to an included model to continue.",
+                                            "isRetryable": false
+                                        }
+                                    }
+                                }]
+                            }
+                        });
+                        return Response::builder()
+                            .status(200)
+                            .header("content-type", "application/connect+proto")
+                            .body(Body::from(connect_envelope(0x02, err.to_string().as_bytes())))
+                            .unwrap();
+                    }
+                    let notify = {
+                        let mut map = capture.invocations.lock();
+                        map.entry(req_id)
+                            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+                            .clone()
+                    };
+                    let (tx, rx) =
+                        tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
+                    tokio::spawn(async move {
+                        let req_model = proto_len(1, b"grok-4.7");
+                        let mut run_ready = proto_len(1, &req_model);
+                        run_ready.extend(proto_len(17, b"fp-free"));
+                        let _ = tx
+                            .send(Ok(bytes::Bytes::from(connect_envelope(
+                                0x00,
+                                &proto_len(2, &run_ready),
+                            ))))
+                            .await;
+                        notify.notified().await;
+
+                        let txt = proto_len(1, b"FREE_FALLBACK_OK");
+                        let stream_resp = proto_len(1, &txt);
+                        let mut inv_resp = proto_len(1, b"inv-free");
+                        inv_resp.extend(proto_len(2, &stream_resp));
+                        let mut out = connect_envelope(0x00, &proto_len(3, &inv_resp));
+                        let inv_end = proto_len(1, b"inv-free");
+                        out.extend(connect_envelope(0x00, &proto_len(4, &inv_end)));
+                        out.extend(connect_envelope(0x02, b"{}"));
+                        let _ = tx.send(Ok(bytes::Bytes::from(out))).await;
+                    });
+                    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+                    return Response::builder()
+                        .status(200)
+                        .header("content-type", "application/connect+proto")
+                        .body(Body::from_stream(stream))
+                        .unwrap();
+                }
+                Response::builder().status(404).body(Body::empty()).unwrap()
+            }
+        })
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, upstream)
+            .await
+            .expect("serve Grok free-tier fixture");
+    });
+
+    let directory = tempfile::tempdir()?;
+    sqlite_fixture::seed_database(directory.path()).await?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .await?;
+    install_distributed_vendor_plugin(&gateway, "xai-grok").await?;
+    let provider = create_grok_provider(&gateway, "Grok Free".into(), url).await?;
+    gateway.admin().sync_provider_models(&provider.id).await?;
+
+    let route = gateway
+        .admin()
+        .create_model(serde_json::from_value(json!({
+            "model_id": "grok-free-route",
+            "purpose": "inference",
+            "targets": [{
+                "backend_kind": "provider",
+                "provider_id": provider.id,
+                "model": "grok-4.7",
+                "enabled": true,
+                "target_retry_budget": 0
+            }]
+        }))?)
+        .await?;
+    let key = gateway
+        .admin()
+        .create_api_key(serde_json::from_value(json!({
+            "name": "Grok free key",
+            "model_ids": [route.id],
+            "transparent_injection_enabled": false
+        }))?)
+        .await?;
+
+    let response = create_router(gateway.clone())
+        .oneshot(
+            Request::post("/v1/responses")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", key.token))
+                .body(Body::from(
+                    json!({
+                        "model": "grok-free-route",
+                        "stream": false,
+                        "input": [user("hello free tier")],
+                        "tools": [{
+                            "type": "function",
+                            "name": "Echo",
+                            "description": "Echo text",
+                            "parameters": {
+                                "type": "object",
+                                "properties": { "text": { "type": "string" } },
+                                "required": ["text"]
+                            }
+                        }]
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(String::from_utf8_lossy(&bytes).contains("FREE_FALLBACK_OK"));
+
+    let attempted = capture.run_requested.lock().clone();
+    assert_eq!(
+        attempted.len(),
+        2,
+        "expected initial attempt + 1 Free fallback"
+    );
+    assert_eq!(
+        attempted[0].2,
+        vec![
+            ("context".into(), "256k".into()),
+            ("reasoning_effort".into(), "high".into()),
+            ("fast".into(), "true".into()),
+        ]
+    );
+    assert_eq!(
+        attempted[1].2,
+        vec![
+            ("context".into(), "256k".into()),
+            ("reasoning_effort".into(), "medium".into()),
+            ("fast".into(), "false".into()),
+        ]
+    );
+    assert_eq!(
+        capture.tool_param_top_keys.lock().as_slice(),
+        &["jsonSchema".to_owned()],
+        "xai-grok.wasm must wrap InferenceAgentTool.parameters in {{\"jsonSchema\": ...}}"
+    );
+
+    gateway.shutdown().await;
+    server.abort();
+    Ok(())
+}

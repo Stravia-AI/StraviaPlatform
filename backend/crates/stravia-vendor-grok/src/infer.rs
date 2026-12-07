@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use base64::Engine as _;
 use serde_json::{Map, Value};
 use stravia_protocol_contract::protocol::ir::{
     AiError, AiErrorKind, AiItem, AiRequest, AiStreamDelta, ContentBlock, MediaSource,
@@ -19,13 +20,13 @@ use stravia_vendor_sdk::{
 };
 
 use crate::discovery::{
-    DEFAULT_REASONING_PARAMETER_ID, META_DEFAULT_PARAMETERS, META_MAX_MODE_ONLY,
-    META_PARAMETERS_KNOWN, META_REASONING_PARAMETER_ID, META_VARIANTS, StoredModelVariant,
-    default_variant,
+    DEFAULT_REASONING_PARAMETER_ID, EFFORT_PARAMETER_IDS, META_DEFAULT_PARAMETERS,
+    META_MAX_MODE_ONLY, META_PARAMETERS_KNOWN, META_REASONING_PARAMETER_ID, META_VARIANTS,
+    StoredModelVariant, default_variant,
 };
 use crate::proto::{
-    self, ConnectFrameDecoder, InferenceStreamResponse, ModelParameter, ProtoWriter,
-    RoutingMessage, RunInferenceServerMessage,
+    self, ConnectFrameDecoder, CursorErrorDetails, InferenceStreamResponse, ModelParameter,
+    ProtoWriter, RoutingMessage, RunInferenceServerMessage,
 };
 use crate::{
     CURSOR_AGENT_HOST_CLIENT_VERSION, GROK_CLIENT_VERSION, MAX_JSON_BODY, access_token,
@@ -40,13 +41,10 @@ pub(crate) struct ResolvedRequestedModel {
     pub(crate) parameters: Vec<ModelParameter>,
 }
 
-pub(crate) fn resolve_requested_model(
-    request: &AiRequest,
-    metadata: Option<&stravia_vendor_sdk::ModelMetadata>,
-) -> Result<ResolvedRequestedModel, PluginError> {
+fn requested_effort_of(request: &AiRequest) -> (Option<&str>, bool) {
     use stravia_protocol_contract::thinking::{TargetThinkingControl, ThinkingLevel};
 
-    let (requested_effort, explicit_target_control) = match &request.reasoning.target_control {
+    match &request.reasoning.target_control {
         Some(TargetThinkingControl::Hidden) => (None, false),
         Some(TargetThinkingControl::Effort { value }) => {
             let trimmed = value.trim();
@@ -57,7 +55,14 @@ pub(crate) fn resolve_requested_model(
             Some(level) => (Some(level.as_str()), false),
             None => (None, false),
         },
-    };
+    }
+}
+
+pub(crate) fn resolve_requested_model(
+    request: &AiRequest,
+    metadata: Option<&stravia_vendor_sdk::ModelMetadata>,
+) -> Result<ResolvedRequestedModel, PluginError> {
+    let (requested_effort, explicit_target_control) = requested_effort_of(request);
 
     let extensions = metadata.map(|m| &m.extensions);
     let max_mode_only = extensions
@@ -235,6 +240,98 @@ fn solve_parameter_change<'a>(
         })
 }
 
+/// When a Cursor Free account rejects the catalog's default `isDefaultNonMaxConfig`
+/// variant (e.g. `reasoning_effort=high, fast=true`) with "Model unavailable on Free"
+/// before `RunReady`, select the model's fixed Free-tier variant (`medium` effort +
+/// `fast=false`/`speed=default`, non-max mode) without changing models or overriding
+/// an explicit non-medium effort choice.
+pub(crate) fn resolve_free_tier_fallback(
+    request: &AiRequest,
+    metadata: Option<&stravia_vendor_sdk::ModelMetadata>,
+    attempted: &ResolvedRequestedModel,
+) -> Option<ResolvedRequestedModel> {
+    let (requested_effort, _) = requested_effort_of(request);
+    if let Some(effort) = requested_effort
+        && !effort.eq_ignore_ascii_case("medium")
+    {
+        return None;
+    }
+
+    let extensions = metadata.map(|m| &m.extensions);
+    let reasoning_param_id = extensions
+        .and_then(|ext| ext.get(META_REASONING_PARAMETER_ID))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            attempted
+                .parameters
+                .iter()
+                .find(|p| EFFORT_PARAMETER_IDS.contains(&p.id.as_str()))
+                .map(|p| p.id.as_str())
+        });
+    let variants: Vec<StoredModelVariant> = extensions
+        .and_then(|ext| ext.get(META_VARIANTS))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+
+    let is_non_fast = |params: &[ModelParameter]| {
+        params.iter().all(|p| match p.id.as_str() {
+            "fast" => p.value.eq_ignore_ascii_case("false"),
+            "speed" => p.value.eq_ignore_ascii_case("default"),
+            _ => true,
+        })
+    };
+
+    let candidate = if !variants.is_empty() {
+        let non_max: Vec<&StoredModelVariant> = variants
+            .iter()
+            .filter(|v| !v.is_max_mode && is_non_fast(&v.parameters))
+            .collect();
+        let chosen = if let Some(effort_id) = reasoning_param_id {
+            non_max
+                .iter()
+                .copied()
+                .find(|v| {
+                    v.parameters
+                        .iter()
+                        .any(|p| p.id == effort_id && p.value.eq_ignore_ascii_case("medium"))
+                })
+                .or_else(|| non_max.first().copied())
+        } else {
+            non_max.first().copied()
+        }?;
+        ResolvedRequestedModel {
+            max_mode: false,
+            parameters: chosen.parameters.clone(),
+        }
+    } else {
+        let mut params = attempted.parameters.clone();
+        for p in &mut params {
+            match p.id.as_str() {
+                "fast" => p.value = "false".into(),
+                "speed" => p.value = "default".into(),
+                id if Some(id) == reasoning_param_id => p.value = "medium".into(),
+                _ => {}
+            }
+        }
+        ResolvedRequestedModel {
+            max_mode: false,
+            parameters: params,
+        }
+    };
+
+    (candidate != *attempted).then_some(candidate)
+}
+
+enum RunOnceError {
+    BeforeRunReady {
+        error: PluginError,
+        free_tier_gating: bool,
+    },
+    Failed(PluginError),
+}
+
 pub(crate) fn execute(
     host: &GuestHost,
     provider: &ProviderSnapshot,
@@ -252,47 +349,111 @@ pub(crate) fn execute(
     let token = access_token(provider)?;
     let client_key = cursor_client_key(provider);
     let conversation_id = conversation_id_for(provider);
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let invocation_id = uuid::Uuid::new_v4().to_string();
     let base = api_base_url(provider);
 
     let resolved_model = resolve_requested_model(&request, provider.model_metadata.as_ref())?;
-    let run_request_msg =
-        encode_run_request_for(&conversation_id, &model, &resolved_model, &request);
     let stream_request_bytes = encode_inference_stream_request(&request)?;
 
     host.emit_started()?;
+
+    match execute_attempt(
+        host,
+        &base,
+        token,
+        &client_key,
+        &conversation_id,
+        &model,
+        &resolved_model,
+        &request,
+        &stream_request_bytes,
+    ) {
+        Ok(out) => Ok(out),
+        Err(RunOnceError::BeforeRunReady {
+            error,
+            free_tier_gating: true,
+        }) => {
+            if let Some(fallback) = resolve_free_tier_fallback(
+                &request,
+                provider.model_metadata.as_ref(),
+                &resolved_model,
+            ) {
+                execute_attempt(
+                    host,
+                    &base,
+                    token,
+                    &client_key,
+                    &conversation_id,
+                    &model,
+                    &fallback,
+                    &request,
+                    &stream_request_bytes,
+                )
+                .map_err(|err| match err {
+                    RunOnceError::BeforeRunReady { error, .. } | RunOnceError::Failed(error) => {
+                        error
+                    }
+                })
+            } else {
+                Err(error)
+            }
+        }
+        Err(RunOnceError::BeforeRunReady { error, .. } | RunOnceError::Failed(error)) => Err(error),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_attempt(
+    host: &GuestHost,
+    base: &str,
+    token: &str,
+    client_key: &str,
+    conversation_id: &str,
+    model: &str,
+    resolved_model: &ResolvedRequestedModel,
+    request: &AiRequest,
+    stream_request_bytes: &[u8],
+) -> Result<OperationOutput, RunOnceError> {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let invocation_id = uuid::Uuid::new_v4().to_string();
+    let run_request_msg = encode_run_request_for(conversation_id, model, resolved_model, request);
 
     // 1) Queue seqno=0 (RunInferenceRunRequest) before opening RunInferenceSSE so the
     //    server never blocks waiting for the initial client frame before flushing headers.
     bidi_append(
         host,
-        &base,
+        base,
         token,
-        &client_key,
+        client_key,
         &request_id,
         0,
         &run_request_msg,
-    )?;
+    )
+    .map_err(RunOnceError::Failed)?;
 
     // 2) Open the server-streaming RunInferenceSSE response channel.
     let sse_req = stravia_vendor_sdk::net::Request {
         method: "POST".into(),
         url: format!("{base}/aiserver.v1.InferenceService/RunInferenceSSE"),
-        headers: net_fields(streaming_headers(token, &client_key, &request_id)),
+        headers: net_fields(streaming_headers(token, client_key, &request_id)),
         body: proto::encode_connect_frame(&proto::encode_bidi_request_id(&request_id)),
     };
-    let sse_resp = host.http_start(sse_req, &grok_net_options())?;
-    let status = sse_resp.status()?;
+    let sse_resp = host
+        .http_start(sse_req, &grok_net_options())
+        .map_err(RunOnceError::Failed)?;
+    let status = sse_resp.status().map_err(RunOnceError::Failed)?;
     if !(200..300).contains(&status) {
-        let body = read_http_body(&sse_resp, MAX_JSON_BODY)?;
-        return Err(http_status_error("RunInferenceSSE", status, &body));
+        let body = read_http_body(&sse_resp, MAX_JSON_BODY).map_err(RunOnceError::Failed)?;
+        return Err(RunOnceError::Failed(http_status_error(
+            "RunInferenceSSE",
+            status,
+            &body,
+        )));
     }
 
     let mut decoder = ConnectFrameDecoder::new();
-    let mut parser = RunInferenceStream::new(&invocation_id, &model);
+    let mut parser = RunInferenceStream::new(&invocation_id, model);
     let mut output = stravia_vendor_sdk::codec::open_accumulator()
-        .map_err(|err| err.into_response_plugin_error())?;
+        .map_err(|err| RunOnceError::Failed(err.into_response_plugin_error()))?;
 
     let mut emit = |delta: AiStreamDelta| -> Result<(), PluginError> {
         host.emit_delta(&delta)?;
@@ -310,18 +471,27 @@ pub(crate) fn execute(
     };
 
     let mut invoked = false;
-    while let Some(chunk) = sse_resp.read_body()? {
+    while let Some(chunk) = sse_resp.read_body().map_err(RunOnceError::Failed)? {
         decoder.push(&chunk);
-        while let Some(frame) = decoder
-            .next_frame()
-            .map_err(|e| common::plugin_error(ErrorKind::InvalidResponse, e))?
-        {
+        while let Some(frame) = decoder.next_frame().map_err(|e| {
+            RunOnceError::Failed(common::plugin_error(ErrorKind::InvalidResponse, e))
+        })? {
             if frame.is_end_stream() {
-                check_end_stream_error(&frame.payload)?;
+                if let Err(end_err) = check_end_stream_error(&frame.payload) {
+                    return if !invoked {
+                        Err(RunOnceError::BeforeRunReady {
+                            error: end_err.error,
+                            free_tier_gating: end_err.free_tier_gating,
+                        })
+                    } else {
+                        Err(RunOnceError::Failed(end_err.error))
+                    };
+                }
                 continue;
             }
-            let server_msg = proto::decode_server_message(&frame.payload)
-                .map_err(|e| common::plugin_error(ErrorKind::InvalidResponse, e))?;
+            let server_msg = proto::decode_server_message(&frame.payload).map_err(|e| {
+                RunOnceError::Failed(common::plugin_error(ErrorKind::InvalidResponse, e))
+            })?;
             match server_msg {
                 RunInferenceServerMessage::RunReady {
                     resolved_model,
@@ -333,18 +503,23 @@ pub(crate) fn execute(
                     if !invoked {
                         let invoke_msg = proto::encode_client_invoke_model(
                             &invocation_id,
-                            &stream_request_bytes,
+                            stream_request_bytes,
                             &config_fingerprint,
                         );
-                        bidi_append(host, &base, token, &client_key, &request_id, 1, &invoke_msg)?;
+                        bidi_append(host, base, token, client_key, &request_id, 1, &invoke_msg)
+                            .map_err(RunOnceError::Failed)?;
                         invoked = true;
                     }
                 }
                 RunInferenceServerMessage::InvocationResponse { stream_response } => {
-                    parser.handle_response(*stream_response, &mut emit)?;
+                    parser
+                        .handle_response(*stream_response, &mut emit)
+                        .map_err(RunOnceError::Failed)?;
                 }
                 RunInferenceServerMessage::InvocationEnd { error } => {
-                    parser.handle_end(error, &mut emit)?;
+                    parser
+                        .handle_end(error, &mut emit)
+                        .map_err(RunOnceError::Failed)?;
                     break;
                 }
                 RunInferenceServerMessage::Heartbeat | RunInferenceServerMessage::Other => {}
@@ -359,31 +534,32 @@ pub(crate) fn execute(
     }
 
     if !invoked {
-        return Err(common::plugin_error(
+        return Err(RunOnceError::Failed(common::plugin_error(
             ErrorKind::InvalidResponse,
             "Cursor RunInference stream closed before RunReady handshake",
-        ));
+        )));
     }
     if decoder.has_trailing_bytes() && !parser.is_finished() {
-        return Err(common::plugin_error(
+        return Err(RunOnceError::Failed(common::plugin_error(
             ErrorKind::InvalidResponse,
             "truncated ConnectRPC frame on RunInferenceSSE stream",
-        ));
+        )));
     }
 
-    parser.finish(&mut emit)?;
+    parser.finish(&mut emit).map_err(RunOnceError::Failed)?;
 
     // Best-effort FinishRun (seqno=2); ignore transport errors after invocation already completed.
     let finish_msg = proto::encode_client_finish_run(false, true);
-    let _ = bidi_append(host, &base, token, &client_key, &request_id, 2, &finish_msg);
+    let _ = bidi_append(host, base, token, client_key, &request_id, 2, &finish_msg);
 
     let mut complete = output
         .finish()
-        .map_err(|err| err.into_response_plugin_error())?;
+        .map_err(|err| RunOnceError::Failed(err.into_response_plugin_error()))?;
     if complete.model.is_empty() {
-        complete.model = model;
+        complete.model = model.to_owned();
     }
-    host.emit_completed(&complete)?;
+    host.emit_completed(&complete)
+        .map_err(RunOnceError::Failed)?;
     Ok(OperationOutput::Infer(Box::new(complete)))
 }
 
@@ -561,6 +737,10 @@ pub(crate) fn encode_inference_stream_request(request: &AiRequest) -> Result<Vec
     }
 
     // field 2: tools (repeated InferenceAgentTool)
+    // Official `xai-grok-agent-host.cjs` wraps every tool JSON schema with Vercel AI SDK's
+    // `jsonSchema(schema)` before `Struct.fromJsonString(JSON.stringify(tool.parameters))`,
+    // encoding `{ "jsonSchema": { "type": "object", ... } }` on the wire. Sending a bare
+    // schema causes api2.cursor.sh / xAI to reject the invocation with providerStatusCode=422.
     if let Some(tools) = &request.tools {
         for tool in tools {
             let mut tw = ProtoWriter::new();
@@ -568,11 +748,13 @@ pub(crate) fn encode_inference_stream_request(request: &AiRequest) -> Result<Vec
             if let Some(desc) = &tool.description {
                 tw.write_string(2, desc);
             }
-            let params_obj = match &tool.parameters {
-                Value::Object(map) => map.clone(),
-                _ => Map::new(),
+            let schema = match &tool.parameters {
+                Value::Object(map) => Value::Object(map.clone()),
+                _ => serde_json::json!({ "type": "object", "properties": {} }),
             };
-            tw.write_message(3, &proto::encode_struct(&params_obj));
+            let mut wrapped = Map::new();
+            wrapped.insert("jsonSchema".into(), schema);
+            tw.write_message(3, &proto::encode_struct(&wrapped));
             w.write_message(2, &tw.into_bytes());
         }
     }
@@ -998,29 +1180,53 @@ impl RunInferenceStream {
                 })?;
                 index
             };
-            if let Some(delta) = tc.args_delta
+            if tc.is_complete {
+                if let Some(args) = tc.args_delta
+                    && !args.is_empty()
+                {
+                    if self.tools[idx].arguments.is_empty() {
+                        self.tools[idx].arguments.push_str(&args);
+                        emit(AiStreamDelta::ToolCallDelta {
+                            index: idx,
+                            arguments: args,
+                        })?;
+                    } else if self.tools[idx].arguments != args {
+                        // Cursor's final `is_complete=true` frame normally repeats the full
+                        // JSON object; only append when it is an incremental trailing fragment.
+                        if serde_json::from_str::<Value>(&args).is_ok() {
+                            self.tools[idx].arguments = args;
+                        } else {
+                            self.tools[idx].arguments.push_str(&args);
+                            emit(AiStreamDelta::ToolCallDelta {
+                                index: idx,
+                                arguments: args,
+                            })?;
+                        }
+                    }
+                }
+                if !self.tools[idx].completed {
+                    self.tools[idx].completed = true;
+                    let tool = &self.tools[idx];
+                    emit(AiStreamDelta::ToolCallComplete {
+                        index: tool.index,
+                        tool_call: ToolCall {
+                            id: ToolCallId::from(tool.id.clone()),
+                            name: tool.name.clone(),
+                            arguments: if tool.arguments.is_empty() {
+                                "{}".into()
+                            } else {
+                                tool.arguments.clone()
+                            },
+                        },
+                    })?;
+                }
+            } else if let Some(delta) = tc.args_delta
                 && !delta.is_empty()
             {
                 self.tools[idx].arguments.push_str(&delta);
                 emit(AiStreamDelta::ToolCallDelta {
                     index: idx,
                     arguments: delta,
-                })?;
-            }
-            if tc.is_complete && !self.tools[idx].completed {
-                self.tools[idx].completed = true;
-                let tool = &self.tools[idx];
-                emit(AiStreamDelta::ToolCallComplete {
-                    index: tool.index,
-                    tool_call: ToolCall {
-                        id: ToolCallId::from(tool.id.clone()),
-                        name: tool.name.clone(),
-                        arguments: if tool.arguments.is_empty() {
-                            "{}".into()
-                        } else {
-                            tool.arguments.clone()
-                        },
-                    },
                 })?;
             }
         }
@@ -1047,18 +1253,27 @@ impl RunInferenceStream {
         emit: &mut impl FnMut(AiStreamDelta) -> Result<(), PluginError>,
     ) -> Result<(), PluginError> {
         if let Some(err) = error
-            && (!err.message.is_empty() || !err.code.is_empty())
+            && (!err.message.is_empty() || !err.code.is_empty() || err.details.is_some())
         {
             self.finished = true;
-            let kind = classify_error_code(&err.code);
-            let msg = if err.message.is_empty() {
-                err.code
+            let error_name = err
+                .details
+                .as_ref()
+                .and_then(|d| d.error_code)
+                .and_then(proto::error_details_enum_name);
+            let (kind, status_code) =
+                classify_cursor_error(&err.code, error_name, err.details.as_ref());
+            let fallback_msg = if err.message.is_empty() {
+                err.code.as_str()
             } else {
-                err.message
+                err.message.as_str()
             };
-            emit(AiStreamDelta::StreamError {
-                error: AiError::new(kind, msg),
-            })?;
+            let msg = format_cursor_error_message(fallback_msg, err.details.as_ref());
+            let mut ai_err = AiError::new(kind, msg);
+            if let Some(status) = status_code {
+                ai_err = ai_err.with_status(status);
+            }
+            emit(AiStreamDelta::StreamError { error: ai_err })?;
             return Ok(());
         }
         self.emit_completion(emit)
@@ -1126,7 +1341,184 @@ fn classify_error_code(code: &str) -> AiErrorKind {
     }
 }
 
-fn check_end_stream_error(payload: &[u8]) -> Result<(), PluginError> {
+fn is_free_tier_model_gating(
+    error_name: Option<&str>,
+    details: Option<&CursorErrorDetails>,
+) -> bool {
+    let title = details
+        .and_then(|d| d.title.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let detail = details
+        .and_then(|d| d.detail.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let matches_text = title.contains("unavailable on free")
+        || detail.contains("free includes")
+        || (detail.contains("fixed settings") && detail.contains("included model"));
+    if matches_text {
+        return true;
+    }
+    matches!(error_name, Some("ERROR_RATE_LIMITED_CHANGEABLE"))
+        && (title.contains("free") || detail.contains("free"))
+}
+
+fn classify_cursor_error(
+    connect_code: &str,
+    error_name: Option<&str>,
+    details: Option<&CursorErrorDetails>,
+) -> (AiErrorKind, Option<u16>) {
+    let status = details.and_then(|d| d.provider_status_code);
+    if let Some(code) = status {
+        let kind = match code {
+            400 | 422 => AiErrorKind::InvalidRequest,
+            401 => AiErrorKind::AuthenticationError,
+            403 => AiErrorKind::AuthorizationError,
+            429 => AiErrorKind::RateLimitError,
+            408 | 504 => AiErrorKind::Timeout,
+            500 => AiErrorKind::ServerError,
+            501..=599 => AiErrorKind::ServiceUnavailable,
+            _ => classify_error_code(connect_code),
+        };
+        return (kind, Some(code));
+    }
+
+    if is_free_tier_model_gating(error_name, details) {
+        return (AiErrorKind::AuthorizationError, None);
+    }
+
+    let title_lower = details
+        .and_then(|d| d.title.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let detail_lower = details
+        .and_then(|d| d.detail.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if title_lower.contains("high load") || detail_lower.contains("high demand") {
+        return (AiErrorKind::ServiceUnavailable, None);
+    }
+
+    if let Some(name) = error_name {
+        let kind = match name {
+            "ERROR_BAD_API_KEY"
+            | "ERROR_NOT_LOGGED_IN"
+            | "ERROR_INVALID_AUTH_ID"
+            | "ERROR_AUTH_TOKEN_NOT_FOUND"
+            | "ERROR_AUTH_TOKEN_EXPIRED" => AiErrorKind::AuthenticationError,
+            "ERROR_NOT_HIGH_ENOUGH_PERMISSIONS"
+            | "ERROR_PRO_USER_ONLY"
+            | "ERROR_MODEL_BLOCKED"
+            | "ERROR_MODEL_NO_LONGER_SUPPORTED" => AiErrorKind::AuthorizationError,
+            "ERROR_BAD_MODEL_NAME" | "ERROR_BAD_REQUEST" | "ERROR_MAX_MODE_REQUIRED" => {
+                AiErrorKind::InvalidRequest
+            }
+            "ERROR_FREE_USER_USAGE_LIMIT" | "ERROR_PRO_USER_USAGE_LIMIT" => {
+                AiErrorKind::QuotaExceeded
+            }
+            "ERROR_FREE_USER_RATE_LIMIT_EXCEEDED"
+            | "ERROR_PRO_USER_RATE_LIMIT_EXCEEDED"
+            | "ERROR_RATE_LIMITED"
+            | "ERROR_RATE_LIMITED_CHANGEABLE" => AiErrorKind::RateLimitError,
+            "ERROR_TIMEOUT" => AiErrorKind::Timeout,
+            "ERROR_PROVIDER_ERROR" | "ERROR_INTERNAL" => AiErrorKind::ServerError,
+            _ => classify_error_code(connect_code),
+        };
+        return (kind, None);
+    }
+
+    (classify_error_code(connect_code), None)
+}
+
+fn format_cursor_error_message(fallback: &str, details: Option<&CursorErrorDetails>) -> String {
+    let base = match (
+        details.and_then(|d| d.title.as_deref()),
+        details.and_then(|d| d.detail.as_deref()),
+    ) {
+        (Some(title), Some(detail)) => format!("{title}: {detail}"),
+        (Some(title), None) => title.to_owned(),
+        (None, Some(detail)) => detail.to_owned(),
+        (None, None) => fallback.to_owned(),
+    };
+    if let Some(code) = details.and_then(|d| d.provider_status_code) {
+        format!("{base} (provider status {code})")
+    } else {
+        base
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct EndStreamError {
+    pub(crate) error: PluginError,
+    pub(crate) free_tier_gating: bool,
+}
+
+fn extract_json_error_details(err: &Value) -> (Option<String>, Option<CursorErrorDetails>) {
+    let Some(items) = err.get("details").and_then(Value::as_array) else {
+        return (None, None);
+    };
+    for item in items {
+        let is_error_details = item
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.ends_with("ErrorDetails"));
+        if !is_error_details {
+            continue;
+        }
+        if let Some(debug) = item.get("debug").filter(|v| v.is_object()) {
+            let error_name = debug
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let inner = debug.get("details");
+            let title = inner
+                .and_then(|d| d.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let detail = inner
+                .and_then(|d| d.get("detail"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let is_retryable = inner
+                .and_then(|d| d.get("isRetryable"))
+                .and_then(Value::as_bool);
+            let provider_status_code = inner
+                .and_then(|d| d.get("additionalInfo"))
+                .and_then(|m| m.get("providerStatusCode"))
+                .and_then(Value::as_str)
+                .and_then(|s| s.trim().parse().ok());
+            return (
+                error_name,
+                Some(CursorErrorDetails {
+                    error_code: None,
+                    title,
+                    detail,
+                    is_retryable,
+                    provider_status_code,
+                }),
+            );
+        }
+        if let Some(b64) = item.get("value").and_then(Value::as_str)
+            && let Ok(raw) = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64))
+            && let Ok(parsed) = proto::decode_error_details(&raw)
+        {
+            let error_name = parsed
+                .error_code
+                .and_then(proto::error_details_enum_name)
+                .map(str::to_owned);
+            return (error_name, Some(parsed));
+        }
+    }
+    (None, None)
+}
+
+pub(crate) fn check_end_stream_error(payload: &[u8]) -> Result<(), EndStreamError> {
     if payload.is_empty() {
         return Ok(());
     }
@@ -1136,16 +1528,24 @@ fn check_end_stream_error(payload: &[u8]) -> Result<(), PluginError> {
     if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
         let code = err.get("code").and_then(Value::as_str).unwrap_or("unknown");
         let message = err.get("message").and_then(Value::as_str).unwrap_or(code);
+        let (error_name, details) = extract_json_error_details(err);
+        let free_tier_gating = is_free_tier_model_gating(error_name.as_deref(), details.as_ref());
+        let (ai_kind, status_code) =
+            classify_cursor_error(code, error_name.as_deref(), details.as_ref());
         let kind = match code {
-            "unauthenticated" | "permission_denied" => ErrorKind::Auth,
-            "resource_exhausted" => ErrorKind::upstream(Some(AiErrorKind::RateLimitError), None),
+            "unauthenticated" => ErrorKind::Auth,
             "invalid_argument" | "failed_precondition" => ErrorKind::Invalid,
-            _ => ErrorKind::upstream(Some(classify_error_code(code)), None),
+            _ if matches!(ai_kind, AiErrorKind::AuthenticationError) => ErrorKind::Auth,
+            _ => ErrorKind::upstream(Some(ai_kind), None),
         };
-        return Err(PluginError {
-            kind,
-            message: format!("Cursor ConnectRPC error ({code}): {message}"),
-            upstream_status: None,
+        let detail_msg = format_cursor_error_message(message, details.as_ref());
+        return Err(EndStreamError {
+            error: PluginError {
+                kind,
+                message: format!("Cursor ConnectRPC error ({code}): {detail_msg}"),
+                upstream_status: status_code,
+            },
+            free_tier_gating,
         });
     }
     Ok(())
