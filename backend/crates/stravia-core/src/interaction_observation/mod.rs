@@ -3850,6 +3850,14 @@ mod snapshot_tests {
         ));
 
         // Admission/database work finishes before controlling the publication clock.
+        // 停掉无关后台定时器与 flight recorder 文件刷盘，避免暂停时钟下等待后台 OS 线程触发 Tokio auto-advance。
+        if let Some(task) = observation.inner.metrics_upkeep.lock().take() {
+            task.abort();
+        }
+        if let Some(task) = observation.inner.rolling_sweeper.lock().take() {
+            task.abort();
+        }
+        observation.inner.active_traces.lock().clear();
         // Align to a fresh 100ms publication boundary: auto-advance jumps directly to
         // `next_live_publish`, where the writer emits "seed align " and arms `now + 100ms`.
         tokio::time::pause();
