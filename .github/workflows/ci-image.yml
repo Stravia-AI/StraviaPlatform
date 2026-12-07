@@ -7,6 +7,15 @@ on:
       - ".github/docker/ci.Dockerfile"
       - ".github/workflows/ci-image.yml"
   workflow_dispatch:
+    inputs:
+      sync_gcp_only:
+        description: "Skip rebuilding images; only sync existing git.stravia.cn images into GCP GCS OCI cache (127.0.0.1:5000)"
+        type: boolean
+        default: false
+      sync_gcp_cache:
+        description: "Sync published images to GCP GCS OCI cache (127.0.0.1:5000) after build"
+        type: boolean
+        default: true
 
 concurrency:
   group: ci-image-${{ github.ref }}
@@ -15,7 +24,7 @@ concurrency:
 jobs:
   build-ci-image:
     name: Build & publish CI x64 base image
-    if: github.server_url != 'https://github.com'
+    if: github.server_url != 'https://github.com' && !(github.event_name == 'workflow_dispatch' && inputs.sync_gcp_only == true)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -125,3 +134,22 @@ jobs:
             --sbom=false \
             --push \
             .
+
+  sync-gcp-oci-cache:
+    name: Sync CI images to GCP GCS OCI cache (127.0.0.1:5000)
+    needs: [build-ci-image]
+    if: ${{ !cancelled() && github.server_url != 'https://github.com' && (github.event_name != 'workflow_dispatch' || inputs.sync_gcp_cache == true || inputs.sync_gcp_only == true) && (needs.build-ci-image.result == 'success' || needs.build-ci-image.result == 'skipped') }}
+    runs-on: gcp-s
+    timeout-minutes: 20
+    steps:
+      - name: Checkout sync script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Mirror stravia-ci images to GCP GCS OCI registry
+        shell: bash
+        env:
+          REGISTRY_USER: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/sync_gcp_oci_cache.sh x64 macos-cross arm64-desktop nix
