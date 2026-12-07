@@ -215,6 +215,14 @@ impl PlatformToolError {
     }
 }
 
+/// Metadata classifying a Platform Tool call for protocol-level activity cards.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlatformToolActivityMetadata {
+    pub kind: crate::protocol::ir::PlatformToolActivityKind,
+    pub query: Option<String>,
+    pub url: Option<String>,
+}
+
 #[async_trait]
 pub trait PlatformTool: Send + Sync + 'static {
     fn id(&self) -> ToolId;
@@ -229,6 +237,26 @@ pub trait PlatformTool: Send + Sync + 'static {
     }
     fn activity_label(&self) -> &str {
         "Running a platform tool"
+    }
+    /// Optional Tier-2 fallback title derived from stripped tool arguments when
+    /// the model omits or supplies an unsafe `activity_title`. Must not expose
+    /// internal `stravia://` URIs.
+    fn activity_title_fallback(&self, _arguments: &Value) -> Option<String> {
+        None
+    }
+    /// Optional activity classification metadata (`kind`, `query`, `url`) derived
+    /// from stripped tool arguments.
+    fn activity_metadata(&self, _arguments: &Value) -> PlatformToolActivityMetadata {
+        PlatformToolActivityMetadata::default()
+    }
+    /// Optional structured result projection derived from stripped arguments and
+    /// the completed tool result.
+    fn activity_result(
+        &self,
+        _arguments: &Value,
+        _result: &PlatformToolResult,
+    ) -> Option<crate::protocol::ir::PlatformToolActivityResult> {
+        None
     }
     fn execution_limit(&self) -> Option<Duration> {
         None

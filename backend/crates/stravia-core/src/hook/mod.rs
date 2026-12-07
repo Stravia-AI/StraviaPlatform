@@ -1,3 +1,4 @@
+pub(crate) mod activity;
 mod runtime;
 pub mod tool;
 

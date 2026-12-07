@@ -192,6 +192,40 @@ pub(crate) fn ai_response_to_deltas(
                     arguments: call.arguments.clone(),
                 });
             }
+        } else if let Some(activity) = item.platform_tool_activity_ref() {
+            if !activity.hidden {
+                deltas.push(AiStreamDelta::PlatformToolActivityStart {
+                    activity_id: activity.activity_id.clone(),
+                    tool_name: activity.tool_name.clone(),
+                    title: activity.title.clone(),
+                    kind: activity.kind,
+                    query: activity.query.clone(),
+                    url: activity.url.clone(),
+                    history_marker: activity.history_marker.clone(),
+                    output_index: Some(output_index),
+                });
+                for step in &activity.steps {
+                    deltas.push(AiStreamDelta::PlatformToolActivityProgress {
+                        activity_id: activity.activity_id.clone(),
+                        phase: step.phase.clone(),
+                        message: step.message.clone(),
+                        output_index: Some(output_index),
+                    });
+                }
+            }
+            deltas.push(AiStreamDelta::PlatformToolActivityDone {
+                activity_id: activity.activity_id.clone(),
+                tool_name: Some(activity.tool_name.clone()),
+                title: Some(activity.title.clone()),
+                kind: Some(activity.kind),
+                status: activity.status,
+                result: activity.result.clone(),
+                elapsed_ms: activity.elapsed_ms.unwrap_or(0),
+                history_marker: activity.history_marker.clone(),
+                hidden: activity.hidden,
+                output_index: Some(output_index),
+            });
+            continue;
         } else if let Some(raw) = item.unknown_ref() {
             deltas.push(AiStreamDelta::Unknown {
                 raw: raw.to_string(),

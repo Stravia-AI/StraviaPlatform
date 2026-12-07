@@ -210,24 +210,72 @@ pub fn normalize_client_history_item(item: &mut AiItem) {
     let MessageContent::Blocks(blocks) = &mut item.content else {
         return;
     };
-    for block in blocks {
+    let original = std::mem::take(blocks);
+    for block in original {
         match block {
             ContentBlock::Reasoning {
                 summary, content, ..
             } => {
-                let thinking = public_reasoning_text(summary, content);
-                *block = ContentBlock::Thinking {
+                let thinking = public_reasoning_text(&summary, &content);
+                blocks.push(ContentBlock::Thinking {
                     thinking,
                     signature: None,
-                };
+                });
             }
             ContentBlock::Refusal { refusal } => {
-                *block = ContentBlock::Text {
-                    text: std::mem::take(refusal).into(),
+                blocks.push(ContentBlock::Text {
+                    text: refusal.into(),
                     cache_control: None,
-                };
+                });
             }
-            _ => {}
+            ContentBlock::PlatformToolActivity(activity) => {
+                use stravia_runtime_contract::protocol::ir::{
+                    PlatformToolActivityKind, encode_signature_marker,
+                    extract_history_marker_reference, format_activity_lines,
+                };
+                let marker_ref = activity
+                    .history_marker
+                    .as_deref()
+                    .and_then(extract_history_marker_reference);
+                if !activity.hidden
+                    && matches!(
+                        activity.kind,
+                        PlatformToolActivityKind::WebSearch | PlatformToolActivityKind::WebFetch
+                    )
+                {
+                    let (tool_use, tool_result, _) = anthropic_activity_server_blocks(&activity);
+                    let id = tool_use["id"].as_str().unwrap_or_default().to_owned();
+                    let name = tool_use["name"].as_str().unwrap_or("web_search").to_owned();
+                    let input = tool_use["input"].clone();
+                    blocks.push(ContentBlock::ServerToolUse {
+                        id: id.clone().into(),
+                        name,
+                        input,
+                        server_type: Some("server_tool_use".to_owned()),
+                        cache_control: None,
+                    });
+                    if let Some(result_json) = tool_result {
+                        let server_type = result_json["type"].as_str().map(str::to_owned);
+                        blocks.push(ContentBlock::ServerToolResult {
+                            tool_use_id: id.into(),
+                            content: result_json["content"].clone(),
+                            content_kind: None,
+                            server_type,
+                            cache_control: None,
+                        });
+                    }
+                } else {
+                    let thinking = format_activity_lines(&activity);
+                    let signature = marker_ref.map(encode_signature_marker);
+                    if !thinking.is_empty() || signature.is_some() {
+                        blocks.push(ContentBlock::Thinking {
+                            thinking,
+                            signature,
+                        });
+                    }
+                }
+            }
+            other => blocks.push(other),
         }
     }
 }
@@ -303,6 +351,45 @@ impl AnthropicResponseFormatter {
                 // 拒答没有对应的内容块类型；以文本呈现，终止原因由 stop_reason 承载。
                 if !refusal.is_empty() {
                     content.push(serde_json::json!({"type": "text", "text": refusal}));
+                }
+            } else if let Some(activity) = item.platform_tool_activity_ref() {
+                if activity.hidden {
+                    if let Some(reference) = activity.marker_reference() {
+                        content.push(serde_json::json!({
+                            "type": "thinking",
+                            "thinking": "",
+                            "signature": stravia_runtime_contract::protocol::ir::encode_signature_marker(reference),
+                        }));
+                    }
+                } else if matches!(
+                    activity.kind,
+                    stravia_runtime_contract::protocol::ir::PlatformToolActivityKind::WebSearch
+                        | stravia_runtime_contract::protocol::ir::PlatformToolActivityKind::WebFetch
+                ) {
+                    let (tool_use, tool_result, is_search) =
+                        anthropic_activity_server_blocks(activity);
+                    if is_search {
+                        web_search_requests = web_search_requests.saturating_add(1);
+                    }
+                    content.push(tool_use);
+                    if let Some(result_block) = tool_result {
+                        content.push(result_block);
+                    }
+                } else {
+                    let thinking =
+                        stravia_runtime_contract::protocol::ir::format_activity_lines(activity);
+                    let mut block = serde_json::json!({
+                        "type": "thinking",
+                        "thinking": thinking,
+                    });
+                    if let Some(reference) = activity.marker_reference() {
+                        block["signature"] = Value::String(
+                            stravia_runtime_contract::protocol::ir::encode_signature_marker(
+                                reference,
+                            ),
+                        );
+                    }
+                    content.push(block);
                 }
             } else if let Some(call) = item.function_call_ref() {
                 let Ok(input) = serde_json::from_str::<Value>(&call.arguments) else {
@@ -641,6 +728,183 @@ fn parse_anthropic_event(
     }
 }
 
+fn anthropic_server_tool_id(activity_id: &str) -> String {
+    format!(
+        "{}{activity_id}",
+        stravia_runtime_contract::protocol::ir::STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX
+    )
+}
+
+fn anthropic_web_search_result_content(
+    result: Option<&stravia_runtime_contract::protocol::ir::PlatformToolActivityResult>,
+    status: stravia_runtime_contract::protocol::ir::PlatformToolActivityStatus,
+) -> Value {
+    use stravia_runtime_contract::protocol::ir::{
+        PlatformToolActivityResult, PlatformToolActivityStatus,
+    };
+    if let Some(PlatformToolActivityResult::WebSearch {
+        sources,
+        error_code,
+        ..
+    }) = result
+    {
+        if let Some(code) = error_code.as_deref().filter(|code| !code.is_empty()) {
+            return serde_json::json!({
+                "type": "web_search_tool_result_error",
+                "error_code": code,
+            });
+        }
+        return Value::Array(
+            sources
+                .iter()
+                .map(|source| {
+                    let title = source.title.as_deref().unwrap_or(source.url.as_str());
+                    serde_json::json!({
+                        "type": "web_search_result",
+                        "url": source.url,
+                        "title": title,
+                        "encrypted_content": "",
+                        "page_age": source.page_age,
+                    })
+                })
+                .collect(),
+        );
+    }
+    if status == PlatformToolActivityStatus::Failed {
+        serde_json::json!({
+            "type": "web_search_tool_result_error",
+            "error_code": "unavailable",
+        })
+    } else {
+        Value::Array(Vec::new())
+    }
+}
+
+fn anthropic_web_fetch_result_content(
+    url: Option<&str>,
+    result: Option<&stravia_runtime_contract::protocol::ir::PlatformToolActivityResult>,
+    status: stravia_runtime_contract::protocol::ir::PlatformToolActivityStatus,
+) -> Value {
+    use stravia_runtime_contract::protocol::ir::{
+        PlatformToolActivityResult, PlatformToolActivityStatus,
+    };
+    if let Some(PlatformToolActivityResult::WebFetch {
+        url: res_url,
+        title,
+        summary,
+        error_code,
+    }) = result
+    {
+        if let Some(code) = error_code.as_deref().filter(|code| !code.is_empty()) {
+            return serde_json::json!({
+                "type": "web_fetch_tool_result_error",
+                "error_code": code,
+            });
+        }
+        return serde_json::json!({
+            "type": "web_fetch_result",
+            "url": res_url,
+            "content": {
+                "type": "document",
+                "source": {
+                    "type": "text",
+                    "media_type": "text/plain",
+                    "data": summary.as_deref().unwrap_or(""),
+                },
+                "title": title,
+            }
+        });
+    }
+    if status == PlatformToolActivityStatus::Failed {
+        serde_json::json!({
+            "type": "web_fetch_tool_result_error",
+            "error_code": "unavailable",
+        })
+    } else {
+        serde_json::json!({
+            "type": "web_fetch_result",
+            "url": url.unwrap_or(""),
+            "content": {
+                "type": "document",
+                "source": {
+                    "type": "text",
+                    "media_type": "text/plain",
+                    "data": "",
+                },
+                "title": Value::Null,
+            }
+        })
+    }
+}
+
+fn anthropic_activity_server_blocks(
+    activity: &stravia_runtime_contract::protocol::ir::PlatformToolActivity,
+) -> (Value, Option<Value>, bool) {
+    use stravia_runtime_contract::protocol::ir::{
+        PlatformToolActivityKind, PlatformToolActivityStatus,
+    };
+    let tool_use_id = anthropic_server_tool_id(&activity.activity_id);
+    let is_search = activity.kind == PlatformToolActivityKind::WebSearch;
+    let (name, input, result_type) = if is_search {
+        let query = activity
+            .query
+            .as_deref()
+            .filter(|q| !q.is_empty())
+            .unwrap_or(activity.title.as_str());
+        (
+            "web_search",
+            serde_json::json!({"query": query}),
+            "web_search_tool_result",
+        )
+    } else {
+        let url = activity
+            .url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .unwrap_or(activity.title.as_str());
+        (
+            "web_fetch",
+            serde_json::json!({"url": url}),
+            "web_fetch_tool_result",
+        )
+    };
+    let tool_use = serde_json::json!({
+        "type": "server_tool_use",
+        "id": tool_use_id,
+        "name": name,
+        "input": input,
+    });
+    let tool_result = if activity.status == PlatformToolActivityStatus::Running {
+        None
+    } else {
+        let content = if is_search {
+            anthropic_web_search_result_content(activity.result.as_ref(), activity.status)
+        } else {
+            anthropic_web_fetch_result_content(
+                activity.url.as_deref(),
+                activity.result.as_ref(),
+                activity.status,
+            )
+        };
+        Some(serde_json::json!({
+            "type": result_type,
+            "tool_use_id": tool_use_id,
+            "content": content,
+        }))
+    };
+    (tool_use, tool_result, is_search)
+}
+
+struct AnthropicPendingActivity {
+    tool_name: String,
+    title: String,
+    kind: stravia_runtime_contract::protocol::ir::PlatformToolActivityKind,
+    query: Option<String>,
+    url: Option<String>,
+    server_tool_use_emitted: bool,
+    thinking_block_open: bool,
+}
+
 // ── Stream formatter (deltas → Anthropic SSE) ──
 
 pub struct AnthropicStreamFormatter {
@@ -649,10 +913,12 @@ pub struct AnthropicStreamFormatter {
     model: String,
     block_index: usize,
     in_thinking_block: bool,
+    active_thinking_activity_id: Option<String>,
     in_text_block: bool,
     in_tool_block: bool,
     message_started: bool,
     emitted_web_search_requests: u32,
+    pending_activities: std::collections::HashMap<String, AnthropicPendingActivity>,
 }
 
 impl Default for AnthropicStreamFormatter {
@@ -669,10 +935,12 @@ impl AnthropicStreamFormatter {
             model: String::new(),
             block_index: 0,
             in_thinking_block: false,
+            active_thinking_activity_id: None,
             in_text_block: false,
             in_tool_block: false,
             message_started: false,
             emitted_web_search_requests: 0,
+            pending_activities: std::collections::HashMap::new(),
         }
     }
 
@@ -748,6 +1016,402 @@ impl AnthropicStreamFormatter {
                 }
                 AiStreamDelta::ThinkingSignature(signature) => {
                     self.emit_thinking_signature(&mut events, signature);
+                }
+                AiStreamDelta::PlatformToolActivityStart {
+                    activity_id,
+                    tool_name,
+                    title,
+                    kind,
+                    query,
+                    url,
+                    ..
+                } => {
+                    use stravia_runtime_contract::protocol::ir::PlatformToolActivityKind;
+                    self.ensure_message_start(&mut events);
+                    self.close_thinking_block_if_open(&mut events);
+                    self.close_text_block_if_open(&mut events);
+                    self.close_tool_block_if_open(&mut events);
+                    if matches!(
+                        kind,
+                        PlatformToolActivityKind::WebSearch | PlatformToolActivityKind::WebFetch
+                    ) {
+                        let is_search = *kind == PlatformToolActivityKind::WebSearch;
+                        if is_search {
+                            self.emitted_web_search_requests =
+                                self.emitted_web_search_requests.saturating_add(1);
+                        }
+                        let (name, input) = if is_search {
+                            (
+                                "web_search",
+                                serde_json::json!({
+                                    "query": query.as_deref().filter(|q| !q.is_empty()).unwrap_or(title.as_str())
+                                }),
+                            )
+                        } else {
+                            (
+                                "web_fetch",
+                                serde_json::json!({
+                                    "url": url.as_deref().filter(|u| !u.is_empty()).unwrap_or(title.as_str())
+                                }),
+                            )
+                        };
+                        let tool_use_id = anthropic_server_tool_id(activity_id);
+                        events.push(SseEvent::new(
+                            Some("content_block_start"),
+                            serde_json::json!({
+                                "type": "content_block_start",
+                                "index": self.block_index,
+                                "content_block": {
+                                    "type": "server_tool_use",
+                                    "id": tool_use_id,
+                                    "name": name,
+                                    "input": {},
+                                },
+                            })
+                            .to_string(),
+                        ));
+                        events.push(SseEvent::new(
+                            Some("content_block_delta"),
+                            serde_json::json!({
+                                "type": "content_block_delta",
+                                "index": self.block_index,
+                                "delta": {
+                                    "type": "input_json_delta",
+                                    "partial_json": input.to_string(),
+                                },
+                            })
+                            .to_string(),
+                        ));
+                        events.push(SseEvent::new(
+                            Some("content_block_stop"),
+                            serde_json::json!({
+                                "type": "content_block_stop",
+                                "index": self.block_index,
+                            })
+                            .to_string(),
+                        ));
+                        self.block_index += 1;
+                        self.pending_activities.insert(
+                            activity_id.clone(),
+                            AnthropicPendingActivity {
+                                tool_name: tool_name.clone(),
+                                title: title.clone(),
+                                kind: *kind,
+                                query: query.clone(),
+                                url: url.clone(),
+                                server_tool_use_emitted: true,
+                                thinking_block_open: false,
+                            },
+                        );
+                    } else {
+                        self.in_thinking_block = true;
+                        self.active_thinking_activity_id = Some(activity_id.clone());
+                        events.push(SseEvent::new(
+                            Some("content_block_start"),
+                            serde_json::json!({
+                                "type": "content_block_start",
+                                "index": self.block_index,
+                                "content_block": {"type": "thinking", "thinking": ""}
+                            })
+                            .to_string(),
+                        ));
+                        let line =
+                            stravia_runtime_contract::protocol::ir::format_activity_start_line(
+                                tool_name, title,
+                            );
+                        events.push(SseEvent::new(
+                            Some("content_block_delta"),
+                            serde_json::json!({
+                                "type": "content_block_delta",
+                                "index": self.block_index,
+                                "delta": {"type": "thinking_delta", "thinking": line}
+                            })
+                            .to_string(),
+                        ));
+                        self.pending_activities.insert(
+                            activity_id.clone(),
+                            AnthropicPendingActivity {
+                                tool_name: tool_name.clone(),
+                                title: title.clone(),
+                                kind: *kind,
+                                query: query.clone(),
+                                url: url.clone(),
+                                server_tool_use_emitted: false,
+                                thinking_block_open: true,
+                            },
+                        );
+                    }
+                }
+                AiStreamDelta::PlatformToolActivityProgress {
+                    activity_id,
+                    phase,
+                    message,
+                    ..
+                } => {
+                    let progress_tool_name = self
+                        .pending_activities
+                        .get(activity_id)
+                        .filter(|activity| activity.thinking_block_open)
+                        .map(|activity| activity.tool_name.clone());
+                    if let Some(tool_name) = progress_tool_name {
+                        self.ensure_message_start(&mut events);
+                        self.close_text_block_if_open(&mut events);
+                        self.close_tool_block_if_open(&mut events);
+                        let owns_open_block = self.in_thinking_block
+                            && self.active_thinking_activity_id.as_deref()
+                                == Some(activity_id.as_str());
+                        if !owns_open_block {
+                            self.close_thinking_block_if_open(&mut events);
+                            self.in_thinking_block = true;
+                            self.active_thinking_activity_id = Some(activity_id.clone());
+                            events.push(SseEvent::new(
+                                Some("content_block_start"),
+                                serde_json::json!({
+                                    "type": "content_block_start",
+                                    "index": self.block_index,
+                                    "content_block": {"type": "thinking", "thinking": ""}
+                                })
+                                .to_string(),
+                            ));
+                        }
+                        let progress_line =
+                            stravia_runtime_contract::protocol::ir::format_activity_progress_line(
+                                &tool_name,
+                                phase,
+                                message.as_deref(),
+                            );
+                        let line = if owns_open_block {
+                            format!("\n{progress_line}")
+                        } else {
+                            progress_line
+                        };
+                        events.push(SseEvent::new(
+                            Some("content_block_delta"),
+                            serde_json::json!({
+                                "type": "content_block_delta",
+                                "index": self.block_index,
+                                "delta": {"type": "thinking_delta", "thinking": line}
+                            })
+                            .to_string(),
+                        ));
+                    }
+                }
+                AiStreamDelta::PlatformToolActivityDone {
+                    activity_id,
+                    tool_name,
+                    title,
+                    kind,
+                    status,
+                    result,
+                    elapsed_ms,
+                    history_marker,
+                    hidden,
+                    ..
+                } => {
+                    use stravia_runtime_contract::protocol::ir::{
+                        PlatformToolActivityKind, PlatformToolActivityStatus,
+                        encode_signature_marker, extract_history_marker_reference,
+                        format_activity_done_line,
+                    };
+                    let pending = self.pending_activities.remove(activity_id);
+                    let marker_ref = history_marker
+                        .as_deref()
+                        .and_then(extract_history_marker_reference);
+                    if *hidden {
+                        if let Some(reference) = marker_ref {
+                            self.ensure_message_start(&mut events);
+                            self.close_thinking_block_if_open(&mut events);
+                            self.close_text_block_if_open(&mut events);
+                            self.close_tool_block_if_open(&mut events);
+                            self.in_thinking_block = true;
+                            events.push(SseEvent::new(
+                                Some("content_block_start"),
+                                serde_json::json!({
+                                    "type": "content_block_start",
+                                    "index": self.block_index,
+                                    "content_block": {"type": "thinking", "thinking": ""}
+                                })
+                                .to_string(),
+                            ));
+                            self.emit_thinking_signature(
+                                &mut events,
+                                &encode_signature_marker(reference),
+                            );
+                            self.close_thinking_block_if_open(&mut events);
+                        }
+                        continue;
+                    }
+                    let eff_kind = kind
+                        .or_else(|| pending.as_ref().map(|a| a.kind))
+                        .unwrap_or(PlatformToolActivityKind::Generic);
+                    if matches!(
+                        eff_kind,
+                        PlatformToolActivityKind::WebSearch | PlatformToolActivityKind::WebFetch
+                    ) {
+                        let is_search = eff_kind == PlatformToolActivityKind::WebSearch;
+                        let tool_use_id = anthropic_server_tool_id(activity_id);
+                        self.ensure_message_start(&mut events);
+                        self.close_thinking_block_if_open(&mut events);
+                        self.close_text_block_if_open(&mut events);
+                        self.close_tool_block_if_open(&mut events);
+                        if !pending.as_ref().is_some_and(|a| a.server_tool_use_emitted) {
+                            if is_search {
+                                self.emitted_web_search_requests =
+                                    self.emitted_web_search_requests.saturating_add(1);
+                            }
+                            let eff_title = title
+                                .as_deref()
+                                .or_else(|| pending.as_ref().map(|a| a.title.as_str()))
+                                .unwrap_or("");
+                            let (name, input) = if is_search {
+                                let q = pending
+                                    .as_ref()
+                                    .and_then(|a| a.query.as_deref())
+                                    .unwrap_or(eff_title);
+                                ("web_search", serde_json::json!({"query": q}))
+                            } else {
+                                let u = pending
+                                    .as_ref()
+                                    .and_then(|a| a.url.as_deref())
+                                    .unwrap_or(eff_title);
+                                ("web_fetch", serde_json::json!({"url": u}))
+                            };
+                            events.push(SseEvent::new(
+                                Some("content_block_start"),
+                                serde_json::json!({
+                                    "type": "content_block_start",
+                                    "index": self.block_index,
+                                    "content_block": {
+                                        "type": "server_tool_use",
+                                        "id": tool_use_id,
+                                        "name": name,
+                                        "input": {},
+                                    },
+                                })
+                                .to_string(),
+                            ));
+                            events.push(SseEvent::new(
+                                Some("content_block_delta"),
+                                serde_json::json!({
+                                    "type": "content_block_delta",
+                                    "index": self.block_index,
+                                    "delta": {
+                                        "type": "input_json_delta",
+                                        "partial_json": input.to_string(),
+                                    },
+                                })
+                                .to_string(),
+                            ));
+                            events.push(SseEvent::new(
+                                Some("content_block_stop"),
+                                serde_json::json!({
+                                    "type": "content_block_stop",
+                                    "index": self.block_index,
+                                })
+                                .to_string(),
+                            ));
+                            self.block_index += 1;
+                        }
+                        if *status != PlatformToolActivityStatus::Running {
+                            let (result_type, content) = if is_search {
+                                (
+                                    "web_search_tool_result",
+                                    anthropic_web_search_result_content(result.as_ref(), *status),
+                                )
+                            } else {
+                                (
+                                    "web_fetch_tool_result",
+                                    anthropic_web_fetch_result_content(
+                                        pending.as_ref().and_then(|a| a.url.as_deref()),
+                                        result.as_ref(),
+                                        *status,
+                                    ),
+                                )
+                            };
+                            events.push(SseEvent::new(
+                                Some("content_block_start"),
+                                serde_json::json!({
+                                    "type": "content_block_start",
+                                    "index": self.block_index,
+                                    "content_block": {
+                                        "type": result_type,
+                                        "tool_use_id": tool_use_id,
+                                        "content": content,
+                                    },
+                                })
+                                .to_string(),
+                            ));
+                            events.push(SseEvent::new(
+                                Some("content_block_stop"),
+                                serde_json::json!({
+                                    "type": "content_block_stop",
+                                    "index": self.block_index,
+                                })
+                                .to_string(),
+                            ));
+                            self.block_index += 1;
+                        }
+                    } else {
+                        self.ensure_message_start(&mut events);
+                        self.close_text_block_if_open(&mut events);
+                        self.close_tool_block_if_open(&mut events);
+                        let was_open = pending.as_ref().is_some_and(|a| a.thinking_block_open)
+                            && self.in_thinking_block
+                            && self.active_thinking_activity_id.as_deref()
+                                == Some(activity_id.as_str());
+                        if !was_open {
+                            self.close_thinking_block_if_open(&mut events);
+                            self.in_thinking_block = true;
+                            self.active_thinking_activity_id = Some(activity_id.clone());
+                            events.push(SseEvent::new(
+                                Some("content_block_start"),
+                                serde_json::json!({
+                                    "type": "content_block_start",
+                                    "index": self.block_index,
+                                    "content_block": {"type": "thinking", "thinking": ""}
+                                })
+                                .to_string(),
+                            ));
+                        }
+                        if *status != PlatformToolActivityStatus::Running {
+                            let eff_tool = tool_name
+                                .as_deref()
+                                .or_else(|| pending.as_ref().map(|a| a.tool_name.as_str()))
+                                .unwrap_or("Tool");
+                            let eff_title = title
+                                .as_deref()
+                                .or_else(|| pending.as_ref().map(|a| a.title.as_str()))
+                                .unwrap_or("");
+                            let done_line = format_activity_done_line(
+                                eff_tool,
+                                eff_title,
+                                *status,
+                                result.as_ref(),
+                                Some(*elapsed_ms),
+                            );
+                            let delta_text = if was_open {
+                                format!("\n{done_line}")
+                            } else {
+                                done_line
+                            };
+                            events.push(SseEvent::new(
+                                Some("content_block_delta"),
+                                serde_json::json!({
+                                    "type": "content_block_delta",
+                                    "index": self.block_index,
+                                    "delta": {"type": "thinking_delta", "thinking": delta_text}
+                                })
+                                .to_string(),
+                            ));
+                        }
+                        if let Some(reference) = marker_ref {
+                            self.emit_thinking_signature(
+                                &mut events,
+                                &encode_signature_marker(reference),
+                            );
+                        }
+                        self.close_thinking_block_if_open(&mut events);
+                    }
                 }
                 AiStreamDelta::ItemDone { item, .. } => {
                     if let MessageContent::Blocks(blocks) = &item.content {
@@ -1076,6 +1740,7 @@ impl AnthropicStreamFormatter {
         events.push(SseEvent::new(Some("content_block_stop"), stop.to_string()));
         self.block_index += 1;
         self.in_thinking_block = false;
+        self.active_thinking_activity_id = None;
     }
 
     fn close_tool_block_if_open(&mut self, events: &mut Vec<SseEvent>) {

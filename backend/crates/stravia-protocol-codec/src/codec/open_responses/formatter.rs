@@ -91,6 +91,41 @@ impl ResponsesResponseFormatter {
                         }]);
                     }
                     output.push(reasoning);
+                } else if let Some(activity) = item.platform_tool_activity_ref() {
+                    let mut reasoning = serde_json::json!({
+                        "type": "reasoning",
+                        "id": item.id_ref().map(str::to_owned).unwrap_or_else(|| gateway_item_id("rs", resp_id, output.len())),
+                        "summary": if activity.hidden {
+                            Vec::new()
+                        } else {
+                            let summary =
+                                stravia_runtime_contract::protocol::ir::format_activity_lines(activity);
+                            if summary.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![serde_json::json!({
+                                    "type": "summary_text",
+                                    "text": summary
+                                })]
+                            }
+                        }
+                    });
+                    if let Some(marker) = activity.history_marker.as_deref() {
+                        reasoning["encrypted_content"] = Value::String(marker.to_owned());
+                    }
+                    if !activity.hidden {
+                        reasoning["stravia_activity"] = serde_json::json!({
+                            "activity_id": activity.activity_id,
+                            "tool_name": activity.tool_name,
+                            "title": activity.title,
+                            "kind": activity.kind,
+                            "status": activity.status,
+                            "steps": activity.steps,
+                            "result": activity.result,
+                            "elapsed_ms": activity.elapsed_ms,
+                        });
+                    }
+                    output.push(reasoning);
                 } else if let Some(call) = item.function_call_ref() {
                     output.push(serde_json::json!({
                         "type": "function_call",
@@ -247,6 +282,7 @@ pub(crate) fn split_assistant_output(item: &AiItem) -> Option<Vec<AiItem>> {
                     block,
                     ContentBlock::Reasoning { .. }
                         | ContentBlock::Thinking { .. }
+                        | ContentBlock::PlatformToolActivity(_)
                         | ContentBlock::ToolUse { .. }
                 )
             })
@@ -260,6 +296,7 @@ pub(crate) fn split_assistant_output(item: &AiItem) -> Option<Vec<AiItem>> {
                         | ContentBlock::Refusal { .. }
                         | ContentBlock::Reasoning { .. }
                         | ContentBlock::Thinking { .. }
+                        | ContentBlock::PlatformToolActivity(_)
                 )
             })
     });
@@ -290,7 +327,9 @@ pub(crate) fn split_assistant_output(item: &AiItem) -> Option<Vec<AiItem>> {
                 ContentBlock::Text { .. } | ContentBlock::Refusal { .. } => {
                     message.push(block.clone())
                 }
-                ContentBlock::Reasoning { .. } | ContentBlock::Thinking { .. } => {
+                ContentBlock::Reasoning { .. }
+                | ContentBlock::Thinking { .. }
+                | ContentBlock::PlatformToolActivity(_) => {
                     flush(&mut parts, &mut message);
                     parts.push(AiItem {
                         role: Role::Assistant,
@@ -464,7 +503,10 @@ fn output_item_prefix(item: &AiItem) -> Option<&'static str> {
     {
         return Some("msg");
     }
-    if item.reasoning_ref().is_some() || item.thinking_ref().is_some() {
+    if item.reasoning_ref().is_some()
+        || item.thinking_ref().is_some()
+        || item.platform_tool_activity_ref().is_some()
+    {
         return Some("rs");
     }
     if item.function_call_ref().is_some() {

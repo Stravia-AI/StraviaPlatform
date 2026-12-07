@@ -501,6 +501,27 @@ impl Gateway {
         Ok(self.retention.window())
     }
 
+    pub const PLATFORM_TOOL_DISPLAY_SETTING_KEY: &'static str = "platform_tool_display";
+
+    pub async fn load_platform_tool_display(
+        &self,
+    ) -> stravia_runtime_contract::hook::PlatformToolDisplay {
+        use stravia_runtime_contract::hook::PlatformToolDisplay;
+        match self
+            .storage
+            .settings()
+            .get(Self::PLATFORM_TOOL_DISPLAY_SETTING_KEY)
+            .await
+        {
+            Ok(Some(raw)) => PlatformToolDisplay::parse(raw.trim()).unwrap_or_default(),
+            Ok(None) => PlatformToolDisplay::default(),
+            Err(error) => {
+                tracing::warn!(%error, "failed to load platform_tool_display setting; using default");
+                PlatformToolDisplay::default()
+            }
+        }
+    }
+
     /// 统一解析并校验 `artifact_settings` JSON；缺失时返回默认配置。
     pub(crate) fn parse_artifact_settings(
         raw: Option<&str>,

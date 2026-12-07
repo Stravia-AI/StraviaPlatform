@@ -40,6 +40,9 @@ pub fn is_semantic(delta: &AiStreamDelta) -> bool {
             | AiStreamDelta::ThinkingDeltaWithMetadata { .. }
             | AiStreamDelta::ReasoningSummaryDelta { .. }
             | AiStreamDelta::ToolCallDelta { .. }
+            | AiStreamDelta::PlatformToolActivityStart { .. }
+            | AiStreamDelta::PlatformToolActivityProgress { .. }
+            | AiStreamDelta::PlatformToolActivityDone { .. }
     )
 }
 

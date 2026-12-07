@@ -155,6 +155,8 @@ pub enum ContentBlock {
     RedactedThinking {
         data: String,
     },
+    /// Protocol-agnostic Platform Tool activity block (live or terminal).
+    PlatformToolActivity(super::PlatformToolActivity),
 
     // ── Tool calls ────────────────────────────────────────────────────────────
     ToolUse {
@@ -885,6 +887,16 @@ impl AiItem {
         }
     }
 
+    pub fn platform_tool_activity(activity: super::PlatformToolActivity) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![ContentBlock::PlatformToolActivity(activity)]),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }
+    }
+
     pub fn refusal(text: impl Into<String>) -> Self {
         Self {
             role: Role::Assistant,
@@ -1043,6 +1055,26 @@ impl AiItem {
         };
         match blocks.as_slice() {
             [ContentBlock::RedactedThinking { data }] => Some(data),
+            _ => None,
+        }
+    }
+
+    pub fn platform_tool_activity_ref(&self) -> Option<&super::PlatformToolActivity> {
+        let MessageContent::Blocks(blocks) = &self.content else {
+            return None;
+        };
+        match blocks.as_slice() {
+            [ContentBlock::PlatformToolActivity(activity)] => Some(activity),
+            _ => None,
+        }
+    }
+
+    pub fn platform_tool_activity_mut(&mut self) -> Option<&mut super::PlatformToolActivity> {
+        let MessageContent::Blocks(blocks) = &mut self.content else {
+            return None;
+        };
+        match blocks.as_mut_slice() {
+            [ContentBlock::PlatformToolActivity(activity)] => Some(activity),
             _ => None,
         }
     }

@@ -12,6 +12,9 @@ import type {
   ConsoleGeneration,
   ConsoleImageAttachment,
   ConsoleMessage,
+  ConsolePlatformActivityBlock,
+  ConsolePlatformActivityResult,
+  ConsolePlatformActivityStep,
   ConsoleReadOnlyReason,
   ConsoleResponse,
   ConsoleResponsesRequest,
@@ -69,13 +72,99 @@ function hasVisibleThinkingText(activity: ThinkingActivity): boolean {
   return activity.text.trim().length > 0
 }
 
+function parsePlatformActivityResult(raw: unknown): ConsolePlatformActivityResult | undefined {
+  const obj = record(raw)
+  const tag = obj && typeof obj.kind === 'string' ? obj.kind : undefined
+  if (!obj || !tag) return undefined
+  if (tag === 'summary' && typeof obj.summary === 'string') {
+    return { kind: 'summary', summary: obj.summary }
+  }
+  if (tag === 'web_search') {
+    const sources = Array.isArray(obj.sources)
+      ? obj.sources
+          .map((source) => {
+            const entry = record(source)
+            if (!entry || typeof entry.url !== 'string') return null
+            return {
+              url: entry.url,
+              ...(typeof entry.title === 'string' ? { title: entry.title } : {}),
+              ...(typeof entry.page_age === 'string' ? { page_age: entry.page_age } : {}),
+            }
+          })
+          .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+      : []
+    return {
+      kind: 'web_search',
+      ...(typeof obj.query === 'string' ? { query: obj.query } : {}),
+      sources,
+      ...(typeof obj.error_code === 'string' ? { error_code: obj.error_code } : {}),
+    }
+  }
+  if (tag === 'web_fetch' && typeof obj.url === 'string') {
+    return {
+      kind: 'web_fetch',
+      url: obj.url,
+      ...(typeof obj.title === 'string' ? { title: obj.title } : {}),
+      ...(typeof obj.summary === 'string' ? { summary: obj.summary } : {}),
+      ...(typeof obj.error_code === 'string' ? { error_code: obj.error_code } : {}),
+    }
+  }
+  return undefined
+}
+
+function parsePlatformActivityBlock(
+  raw: unknown,
+  id: string,
+  at: number,
+  live: boolean,
+  summaryText?: string,
+): ConsolePlatformActivityBlock | null {
+  const obj = record(raw)
+  if (!obj || typeof obj.tool_name !== 'string' || typeof obj.title !== 'string') return null
+  const activityKind =
+    obj.kind === 'web_search' || obj.kind === 'web_fetch' || obj.kind === 'media_generation' ? obj.kind : 'generic'
+  const status = obj.status === 'completed' || obj.status === 'failed' ? obj.status : 'running'
+  const steps: ConsolePlatformActivityStep[] = Array.isArray(obj.steps)
+    ? obj.steps
+        .map((step): ConsolePlatformActivityStep | null => {
+          const entry = record(step)
+          if (!entry || typeof entry.phase !== 'string') return null
+          return {
+            phase: entry.phase,
+            ...(typeof entry.message === 'string' ? { message: entry.message } : {}),
+          }
+        })
+        .filter((step): step is ConsolePlatformActivityStep => step !== null)
+    : []
+  const result = parsePlatformActivityResult(obj.result)
+  return {
+    kind: 'platform-activity',
+    id,
+    activityId: typeof obj.activity_id === 'string' ? obj.activity_id : id,
+    toolName: obj.tool_name,
+    title: obj.title,
+    activityKind,
+    status,
+    steps,
+    ...(result ? { result } : {}),
+    ...(typeof obj.elapsed_ms === 'number' ? { elapsedMs: obj.elapsed_ms } : {}),
+    ...(summaryText ? { summaryText } : {}),
+    at,
+    live,
+  }
+}
+
 /** 输出项本身提供顺序；旧的中断检查点缺少交错依据，保持其已记录布局。 */
 export function consoleAssistantBlocks(message: ConsoleAssistantMessage): ConsoleOutputBlock[] {
   if (message.status === 'stopped' || message.status === 'failed') {
     if (message.partialBlocks)
       return message.partialBlocks
-        .map((block) => ({ ...block, text: consoleVisibleText(block.text) }))
-        .filter((block) => block.text.trim())
+        .map((block) =>
+          block.kind === 'platform-activity'
+            ? { ...block, live: false }
+            : { ...block, text: consoleVisibleText(block.text) },
+        )
+        .filter((block) => block.kind === 'platform-activity' || block.text.trim())
     const text = consoleVisibleText(message.partialText ?? '')
     return [
       ...consoleReasoningActivities(message),
@@ -86,9 +175,17 @@ export function consoleAssistantBlocks(message: ConsoleAssistantMessage): Consol
     const item = record(output)
     const id = typeof item?.id === 'string' ? item.id : `${message.id}:output:${index}`
     if (item?.type === 'reasoning') {
+      const summaryText = consoleVisibleText(readableParts(item.summary))
+      const platformBlock = parsePlatformActivityBlock(
+        item.stravia_activity,
+        id,
+        Date.parse(message.createdAt),
+        false,
+        summaryText || undefined,
+      )
+      if (platformBlock) return [platformBlock]
       const text =
-        consoleVisibleText(readableParts(item.summary)) ||
-        consoleVisibleText(readableParts(item.content) || readableParts(item.text))
+        summaryText || consoleVisibleText(readableParts(item.content) || readableParts(item.text))
       return text.trim() ? [{ kind: 'thinking', id, at: Date.parse(message.createdAt), text, live: false }] : []
     }
     const text = item?.type === 'message' ? consoleVisibleText(readableParts(item.content)) : ''
@@ -194,6 +291,7 @@ interface ReasoningItem {
   followed: boolean
   summary: Map<number, string>
   content: Map<number, string>
+  platformActivity?: ConsolePlatformActivityBlock
 }
 
 function orderedParts(parts: Map<number, string>): string {
@@ -258,6 +356,16 @@ function updateReasoning(active: ActiveRequest, event: ConsoleResponsesEvent, at
       item.content = new Map(outputItem.content.map((value, partIndex) => [partIndex, readableParts([value])]))
     } else if (typeof outputItem?.text === 'string') item.content = new Map([[0, outputItem.text]])
     item.live = event.type !== 'response.output_item.done' && outputItem?.status !== 'completed'
+    if (outputItem?.stravia_activity !== undefined) {
+      const parsed = parsePlatformActivityBlock(
+        outputItem.stravia_activity,
+        item.id,
+        item.at,
+        item.live,
+        consoleVisibleText(orderedParts(item.summary)) || undefined,
+      )
+      if (parsed) item.platformActivity = parsed
+    }
   } else {
     const parts = summaryEvent ? item.summary : item.content
     const partIndex = (summaryEvent ? event.summary_index : event.content_index) ?? 0
@@ -267,6 +375,13 @@ function updateReasoning(active: ActiveRequest, event: ConsoleResponsesEvent, at
       parts.set(partIndex, event.text)
     } else if (typeof part?.text === 'string') {
       parts.set(partIndex, part.text)
+    }
+    if (item.platformActivity) {
+      item.platformActivity = {
+        ...item.platformActivity,
+        summaryText: consoleVisibleText(orderedParts(item.summary)) || undefined,
+        live: item.live,
+      }
     }
   }
   const ordered = [...active.reasoningItems].sort(([a], [b]) => a - b).map(([, value]) => value)
@@ -876,14 +991,19 @@ export class ConsoleChatController {
           const index = event.output_index ?? Math.max(-1, ...active.reasoningItems.keys()) + 1
           const id = `${message.id}:text:${index}`
           // 已发布快照与 keyed 子块持有旧对象；后续分片必须发布新身份。
+          const previousBlock = active.outputBlocks.get(index)
           active.outputBlocks.set(index, {
             kind: 'text',
             id,
-            text: (active.outputBlocks.get(index)?.text ?? '') + (event.delta ?? ''),
+            text: (previousBlock?.kind === 'text' ? previousBlock.text : '') + (event.delta ?? ''),
           })
           followReasoning(active, event.output_index)
         } else if (updateReasoning(active, event, this.now())) {
           for (const [index, item] of active.reasoningItems) {
+            if (item.platformActivity) {
+              active.outputBlocks.set(index, item.platformActivity)
+              continue
+            }
             const activity = generation.activities.find((activity) => activity.id === item.id)
             if (activity) active.outputBlocks.set(index, activity)
             else active.outputBlocks.delete(index)
@@ -924,7 +1044,7 @@ export class ConsoleChatController {
         message.partialText = consoleVisibleText(generation.text)
         message.partialActivities = generation.activities.map((activity) => ({ ...activity, live: false }))
         message.partialBlocks = generation.blocks.map((block) =>
-          block.kind === 'thinking' ? { ...block, live: false } : { ...block },
+          block.kind === 'thinking' || block.kind === 'platform-activity' ? { ...block, live: false } : { ...block },
         )
         message.partialThinking = message.partialActivities.map((activity) => activity.text).join('\n\n')
         conversation.updatedAt = this.time()

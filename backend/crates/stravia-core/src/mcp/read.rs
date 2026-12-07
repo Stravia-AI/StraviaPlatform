@@ -1815,6 +1815,147 @@ impl PlatformTool for ReadTool {
     fn description(&self) -> Option<&str> {
         Some(DOWNLOAD_DESCRIPTION)
     }
+    fn activity_label(&self) -> &str {
+        "Reading content"
+    }
+    fn activity_title_fallback(&self, arguments: &Value) -> Option<String> {
+        let decoded = decode_read_input(arguments.clone()).ok()?;
+        match parse_read_input(&decoded).ok()? {
+            ReadTarget::Search(search) => {
+                let query = crate::hook::activity::sanitize_activity_title(&search.query)?;
+                Some(format!("Searching: {query}"))
+            }
+            ReadTarget::Resource(resource) => {
+                let target = crate::hook::activity::display_url_host_path(&resource.url)?;
+                Some(format!("Reading {target}"))
+            }
+            ReadTarget::Continuation(_)
+            | ReadTarget::SearchSource(_)
+            | ReadTarget::ToolExecution(_)
+            | ReadTarget::History(_) => None,
+        }
+    }
+    fn activity_metadata(
+        &self,
+        arguments: &Value,
+    ) -> stravia_runtime_contract::hook::PlatformToolActivityMetadata {
+        use stravia_runtime_contract::hook::PlatformToolActivityMetadata;
+        use stravia_runtime_contract::protocol::ir::PlatformToolActivityKind;
+
+        let Ok(decoded) = decode_read_input(arguments.clone()) else {
+            return PlatformToolActivityMetadata::default();
+        };
+        match parse_read_input(&decoded) {
+            Ok(ReadTarget::Search(search)) => PlatformToolActivityMetadata {
+                kind: PlatformToolActivityKind::WebSearch,
+                query: crate::hook::activity::sanitize_activity_title(&search.query),
+                url: None,
+            },
+            Ok(ReadTarget::Resource(resource)) => {
+                let Some(url) = crate::hook::activity::sanitize_public_url(&resource.url) else {
+                    return PlatformToolActivityMetadata::default();
+                };
+                PlatformToolActivityMetadata {
+                    kind: PlatformToolActivityKind::WebFetch,
+                    query: None,
+                    url: Some(url),
+                }
+            }
+            _ => PlatformToolActivityMetadata::default(),
+        }
+    }
+    fn activity_result(
+        &self,
+        arguments: &Value,
+        result: &stravia_runtime_contract::hook::PlatformToolResult,
+    ) -> Option<stravia_runtime_contract::protocol::ir::PlatformToolActivityResult> {
+        use stravia_runtime_contract::protocol::ir::{
+            PlatformToolActivityKind, PlatformToolActivityResult, PlatformToolActivitySearchSource,
+        };
+
+        let meta = self.activity_metadata(arguments);
+        match meta.kind {
+            PlatformToolActivityKind::WebSearch => {
+                let query = meta.query.unwrap_or_default();
+                if result.is_error {
+                    let error_code = result
+                        .content
+                        .pointer("/error/code")
+                        .and_then(Value::as_str);
+                    Some(PlatformToolActivityResult::WebSearch {
+                        query,
+                        sources: Vec::new(),
+                        error_code: Some(
+                            stravia_web_search::platform::anthropic_web_search_error_code(
+                                error_code,
+                            )
+                            .to_owned(),
+                        ),
+                    })
+                } else {
+                    let raw = result
+                        .metadata
+                        .get("stravia_web_search")
+                        .unwrap_or(&result.content);
+                    let sources = stravia_web_search::platform::extract_web_search_sources(raw)
+                        .into_iter()
+                        .filter_map(|source| {
+                            let url = crate::hook::activity::sanitize_public_url(&source.url)?;
+                            let title = source
+                                .title
+                                .as_deref()
+                                .and_then(crate::hook::activity::sanitize_activity_title);
+                            Some(PlatformToolActivitySearchSource {
+                                url,
+                                title,
+                                page_age: None,
+                            })
+                        })
+                        .collect();
+                    Some(PlatformToolActivityResult::WebSearch {
+                        query,
+                        sources,
+                        error_code: None,
+                    })
+                }
+            }
+            PlatformToolActivityKind::WebFetch => {
+                let url = meta.url.unwrap_or_default();
+                if result.is_error {
+                    let error_code = result
+                        .content
+                        .pointer("/error/code")
+                        .and_then(Value::as_str)
+                        .and_then(|code| crate::hook::activity::sanitize_progress_text(code, 64))
+                        .or_else(|| Some("unavailable".to_owned()));
+                    Some(PlatformToolActivityResult::WebFetch {
+                        url,
+                        title: None,
+                        summary: None,
+                        error_code,
+                    })
+                } else {
+                    let title = result
+                        .content
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .and_then(crate::hook::activity::sanitize_activity_title);
+                    let summary = result
+                        .content
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .and_then(|text| crate::hook::activity::sanitize_progress_text(text, 160));
+                    Some(PlatformToolActivityResult::WebFetch {
+                        url,
+                        title,
+                        summary,
+                        error_code: None,
+                    })
+                }
+            }
+            PlatformToolActivityKind::Generic | PlatformToolActivityKind::MediaGeneration => None,
+        }
+    }
     fn parameters(&self) -> Value {
         model_input_schema()
     }

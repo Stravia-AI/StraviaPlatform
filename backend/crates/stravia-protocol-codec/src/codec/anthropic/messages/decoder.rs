@@ -448,8 +448,18 @@ fn decode_message(msg: AnthropicMessage) -> Result<Vec<AiItem>> {
                         signature,
                         ..
                     } => {
-                        if role == Role::Assistant && !thinking.is_empty() {
-                            thinking_texts.push(thinking.clone());
+                        let is_synthetic_marker = signature.as_deref().is_some_and(
+                            stravia_runtime_contract::protocol::ir::is_stravia_signature_marker,
+                        );
+                        if role == Role::Assistant && !is_synthetic_marker && !thinking.is_empty() {
+                            let cleaned =
+                                stravia_runtime_contract::protocol::ir::strip_stravia_activity_lines(
+                                    &thinking,
+                                );
+                            let effective = cleaned.as_deref().unwrap_or(thinking.as_str());
+                            if !effective.is_empty() {
+                                thinking_texts.push(effective.to_owned());
+                            }
                         }
                         content_blocks.push(ContentBlock::Thinking {
                             thinking,

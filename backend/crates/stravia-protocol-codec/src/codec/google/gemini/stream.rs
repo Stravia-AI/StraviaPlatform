@@ -639,6 +639,7 @@ pub struct GoogleStreamFormatter {
     pending_signature: Option<String>,
     thinking_signature_emitted: bool,
     reasoning_has_text: bool,
+    pending_activities: HashMap<String, (String, String)>,
 }
 
 impl Default for GoogleStreamFormatter {
@@ -659,6 +660,7 @@ impl GoogleStreamFormatter {
             pending_signature: None,
             thinking_signature_emitted: false,
             reasoning_has_text: false,
+            pending_activities: HashMap::new(),
         }
     }
 }
@@ -730,6 +732,121 @@ impl GoogleStreamFormatter {
                 AiStreamDelta::ThinkingSignature(signature) => {
                     self.emit_thinking_signature(&mut events, signature);
                     self.thinking_signature_emitted = true;
+                }
+                AiStreamDelta::PlatformToolActivityStart {
+                    activity_id,
+                    tool_name,
+                    title,
+                    ..
+                } => {
+                    self.thinking_signature_emitted = false;
+                    let line = format!(
+                        "{}\n",
+                        stravia_runtime_contract::protocol::ir::format_activity_start_line(
+                            tool_name, title
+                        )
+                    );
+                    self.pending_activities
+                        .insert(activity_id.clone(), (tool_name.clone(), title.clone()));
+                    let chunk = serde_json::json!({
+                        "candidates": [{
+                            "index": self.candidate_index,
+                            "content": {
+                                "role": "model",
+                                "parts": [{"text": line, "thought": true}]
+                            },
+                        }],
+                        "modelVersion": self.model,
+                    });
+                    events.push(SseEvent::new(None, chunk.to_string()));
+                }
+                AiStreamDelta::PlatformToolActivityProgress {
+                    activity_id,
+                    phase,
+                    message,
+                    ..
+                } => {
+                    self.thinking_signature_emitted = false;
+                    let tool_name = self
+                        .pending_activities
+                        .get(activity_id)
+                        .map(|(tool, _)| tool.as_str())
+                        .unwrap_or("Tool");
+                    let line = format!(
+                        "{}\n",
+                        stravia_runtime_contract::protocol::ir::format_activity_progress_line(
+                            tool_name,
+                            phase,
+                            message.as_deref()
+                        )
+                    );
+                    let chunk = serde_json::json!({
+                        "candidates": [{
+                            "index": self.candidate_index,
+                            "content": {
+                                "role": "model",
+                                "parts": [{"text": line, "thought": true}]
+                            },
+                        }],
+                        "modelVersion": self.model,
+                    });
+                    events.push(SseEvent::new(None, chunk.to_string()));
+                }
+                AiStreamDelta::PlatformToolActivityDone {
+                    activity_id,
+                    tool_name,
+                    title,
+                    status,
+                    result,
+                    elapsed_ms,
+                    history_marker,
+                    hidden,
+                    ..
+                } => {
+                    let prev = self.pending_activities.remove(activity_id);
+                    if !*hidden
+                        && *status
+                            != stravia_runtime_contract::protocol::ir::PlatformToolActivityStatus::Running
+                    {
+                        let eff_tool = tool_name
+                            .as_deref()
+                            .or_else(|| prev.as_ref().map(|(tool, _)| tool.as_str()))
+                            .unwrap_or("Tool");
+                        let eff_title = title
+                            .as_deref()
+                            .or_else(|| prev.as_ref().map(|(_, title)| title.as_str()))
+                            .unwrap_or("");
+                        let line = format!(
+                            "{}\n",
+                            stravia_runtime_contract::protocol::ir::format_activity_done_line(
+                                eff_tool,
+                                eff_title,
+                                *status,
+                                result.as_ref(),
+                                Some(*elapsed_ms),
+                            )
+                        );
+                        let chunk = serde_json::json!({
+                            "candidates": [{
+                                "index": self.candidate_index,
+                                "content": {
+                                    "role": "model",
+                                    "parts": [{"text": line, "thought": true}]
+                                },
+                            }],
+                            "modelVersion": self.model,
+                        });
+                        events.push(SseEvent::new(None, chunk.to_string()));
+                    }
+                    if let Some(reference) = history_marker.as_deref().and_then(
+                        stravia_runtime_contract::protocol::ir::extract_history_marker_reference,
+                    ) {
+                        let sig = stravia_runtime_contract::protocol::ir::encode_signature_marker(
+                            reference,
+                        );
+                        self.emit_thinking_signature(&mut events, &sig);
+                        self.thinking_signature_emitted = true;
+                    }
                 }
                 AiStreamDelta::ItemDone { index, item } => {
                     if let Some(call) = item.function_call_ref() {
@@ -969,6 +1086,27 @@ fn google_parts_from_response(resp: &AiResponse) -> Vec<Value> {
                 part["thoughtSignature"] = Value::String(signature.to_owned());
             }
             parts.push(part);
+        } else if let Some(activity) = item.platform_tool_activity_ref() {
+            let text = if activity.hidden {
+                String::new()
+            } else {
+                let lines = stravia_runtime_contract::protocol::ir::format_activity_lines(activity);
+                if lines.is_empty() {
+                    String::new()
+                } else {
+                    format!("{lines}\n")
+                }
+            };
+            let signature = activity
+                .marker_reference()
+                .map(stravia_runtime_contract::protocol::ir::encode_signature_marker);
+            if !text.is_empty() || signature.is_some() {
+                let mut part = serde_json::json!({"text": text, "thought": true});
+                if let Some(signature) = signature {
+                    part["thoughtSignature"] = Value::String(signature);
+                }
+                parts.push(part);
+            }
         } else if let Some(text) = item.output_text_ref()
             && !text.is_empty()
         {

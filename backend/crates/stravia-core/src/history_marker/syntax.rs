@@ -350,14 +350,27 @@ fn scalar_block(kind: &ScalarKind, text: String) -> ContentBlock {
 }
 
 fn parse_scalar(text: &str, kind: ScalarKind) -> Vec<CarrierAtom> {
+    let strip_activity = matches!(
+        kind,
+        ScalarKind::Thinking | ScalarKind::ReasoningSummary | ScalarKind::ReasoningContent
+    );
     let tokens = tokenize_private_syntax(text);
     let mut atoms = Vec::new();
     let mut index = 0;
     while index < tokens.len() {
         match &tokens[index] {
             PrivateToken::Visible(text) => {
-                if !text.is_empty() {
-                    atoms.push(CarrierAtom::Visible(scalar_block(&kind, text.clone())));
+                let effective = if strip_activity {
+                    match stravia_runtime_contract::protocol::ir::strip_stravia_activity_lines(text)
+                    {
+                        Some(cleaned) => cleaned,
+                        None => text.clone(),
+                    }
+                } else {
+                    text.clone()
+                };
+                if !effective.is_empty() {
+                    atoms.push(CarrierAtom::Visible(scalar_block(&kind, effective)));
                 }
                 index += 1;
             }
@@ -502,6 +515,22 @@ pub(crate) fn history_marker_references_iter<'a>(
                             thinking: text,
                             signature: None,
                         } => references.extend(strip_markers(text).1),
+                        ContentBlock::Thinking {
+                            signature: Some(sig),
+                            ..
+                        } => {
+                            if let Some(reference) =
+                                stravia_runtime_contract::protocol::ir::decode_signature_marker(sig)
+                                && valid_reference(reference)
+                            {
+                                references.push(reference.to_owned());
+                            }
+                        }
+                        ContentBlock::ServerToolUse { id, .. } => {
+                            if let Some(reference) = synthetic_server_tool_marker_reference(id) {
+                                references.push(reference.to_owned());
+                            }
+                        }
                         ContentBlock::Reasoning {
                             summary,
                             content,
@@ -520,6 +549,11 @@ pub(crate) fn history_marker_references_iter<'a>(
                                 references.extend(strip_markers(text).1);
                             }
                             references.extend(strip_markers(token).1);
+                        }
+                        ContentBlock::PlatformToolActivity(activity) => {
+                            if let Some(reference) = activity.marker_reference() {
+                                references.push(reference.to_owned());
+                            }
                         }
                         _ => {}
                     }
@@ -630,29 +664,50 @@ fn segment_items(
     }
 }
 
+fn synthetic_server_tool_marker_reference(id: &str) -> Option<&str> {
+    let suffix = id.strip_prefix(
+        stravia_runtime_contract::protocol::ir::STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX,
+    )?;
+    valid_reference(suffix).then_some(suffix)
+}
+
 fn contains_private_syntax(text: &str) -> bool {
     text.contains(HISTORY_MARKER_PREFIX) || text.contains(PROJECTION_DELIMITER_PREFIX)
 }
 
 fn block_needs_parsing(block: &ContentBlock) -> bool {
+    use stravia_runtime_contract::protocol::ir::{
+        STRAVIA_ACTIVITY_LINE_PREFIX, STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX,
+        is_stravia_signature_marker,
+    };
     match block {
         ContentBlock::Text { text, .. } => contains_private_syntax(text),
         ContentBlock::Thinking {
             thinking,
             signature: None,
-        } => contains_private_syntax(thinking),
+        } => contains_private_syntax(thinking) || thinking.contains(STRAVIA_ACTIVITY_LINE_PREFIX),
+        ContentBlock::Thinking {
+            signature: Some(sig),
+            ..
+        } => is_stravia_signature_marker(sig),
         ContentBlock::Reasoning {
             summary,
             content,
             encrypted_content: None,
-        } => summary
-            .iter()
-            .chain(content)
-            .any(|text| contains_private_syntax(text)),
+        } => summary.iter().chain(content).any(|text| {
+            contains_private_syntax(text) || text.contains(STRAVIA_ACTIVITY_LINE_PREFIX)
+        }),
         ContentBlock::Reasoning {
             encrypted_content: Some(token),
             ..
         } => is_history_marker_token(token),
+        ContentBlock::ServerToolUse { id, .. } => id
+            .as_str()
+            .starts_with(STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX),
+        ContentBlock::ServerToolResult { tool_use_id, .. } => tool_use_id
+            .as_str()
+            .starts_with(STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX),
+        ContentBlock::PlatformToolActivity(_) => true,
         _ => false,
     }
 }
@@ -702,7 +757,44 @@ fn parse_item(item: AiItem) -> ParsedItem {
                         signature: None,
                     } => {
                         changed = true;
-                        atoms.extend(parse_scalar(thinking, ScalarKind::Thinking));
+                        let cleaned =
+                            stravia_runtime_contract::protocol::ir::strip_stravia_activity_lines(
+                                thinking,
+                            );
+                        let effective = cleaned.as_deref().unwrap_or(thinking);
+                        if !effective.is_empty() {
+                            atoms.extend(parse_scalar(effective, ScalarKind::Thinking));
+                        }
+                    }
+                    ContentBlock::Thinking {
+                        signature: Some(sig),
+                        ..
+                    } => {
+                        changed = true;
+                        if let Some(reference) =
+                            stravia_runtime_contract::protocol::ir::decode_signature_marker(sig)
+                            && valid_reference(reference)
+                        {
+                            atoms.push(CarrierAtom::Marker(reference.to_owned()));
+                        }
+                    }
+                    ContentBlock::ServerToolUse { id, .. } => {
+                        changed = true;
+                        if let Some(reference) = synthetic_server_tool_marker_reference(id) {
+                            atoms.push(CarrierAtom::Marker(reference.to_owned()));
+                        }
+                    }
+                    ContentBlock::ServerToolResult { .. } => {
+                        changed = true;
+                        // Synthetic pair for ServerToolUse; always stripped so it never reaches upstream.
+                    }
+                    ContentBlock::PlatformToolActivity(activity) => {
+                        changed = true;
+                        if let Some(reference) = activity.marker_reference()
+                            && valid_reference(reference)
+                        {
+                            atoms.push(CarrierAtom::Marker(reference.to_owned()));
+                        }
                     }
                     ContentBlock::Reasoning {
                         summary,
@@ -710,11 +802,41 @@ fn parse_item(item: AiItem) -> ParsedItem {
                         encrypted_content,
                     } => {
                         changed = true;
-                        for text in summary {
-                            atoms.extend(parse_scalar(text, ScalarKind::ReasoningSummary));
-                        }
-                        for text in content {
-                            atoms.extend(parse_scalar(text, ScalarKind::ReasoningContent));
+                        let synthetic_activity_reasoning = encrypted_content
+                            .as_deref()
+                            .is_some_and(is_history_marker_token)
+                            && summary.iter().chain(content).all(|text| {
+                                stravia_runtime_contract::protocol::ir::is_pure_stravia_activity_text(
+                                    text,
+                                )
+                            });
+                        if !synthetic_activity_reasoning {
+                            for text in summary {
+                                let cleaned =
+                                    stravia_runtime_contract::protocol::ir::strip_stravia_activity_lines(
+                                        text,
+                                    );
+                                let effective = cleaned.as_deref().unwrap_or(text);
+                                if !effective.is_empty() {
+                                    atoms.extend(parse_scalar(
+                                        effective,
+                                        ScalarKind::ReasoningSummary,
+                                    ));
+                                }
+                            }
+                            for text in content {
+                                let cleaned =
+                                    stravia_runtime_contract::protocol::ir::strip_stravia_activity_lines(
+                                        text,
+                                    );
+                                let effective = cleaned.as_deref().unwrap_or(text);
+                                if !effective.is_empty() {
+                                    atoms.extend(parse_scalar(
+                                        effective,
+                                        ScalarKind::ReasoningContent,
+                                    ));
+                                }
+                            }
                         }
                         // The token is the item's authoritative reference and follows its preview,
                         // matching the order the projection emitted. A token that names no valid
@@ -725,7 +847,7 @@ fn parse_item(item: AiItem) -> ParsedItem {
                             );
                         }
                     }
-                    _ => unreachable!("Only unsigned textual carriers need parsing"),
+                    _ => unreachable!("Only private/synthetic carriers need parsing"),
                 }
             }
         }
@@ -755,6 +877,22 @@ fn projection_source_text(source: &ContentBlock) -> &str {
             .map(String::as_str)
             .unwrap_or_default(),
         _ => unreachable!("Projection Delimiters only wrap textual carriers"),
+    }
+}
+
+fn strip_redundant_reasoning_meta(
+    meta: &mut Option<Box<stravia_runtime_contract::protocol::ir::AiItemMetadata>>,
+) {
+    let Some(entry) = meta.as_mut() else {
+        return;
+    };
+    for field in ["reasoning_content", "reasoning"] {
+        if entry.get(field).is_some_and(serde_json::Value::is_string) {
+            let _ = entry.remove_extension(field);
+        }
+    }
+    if **entry == stravia_runtime_contract::protocol::ir::AiItemMetadata::default() {
+        *meta = None;
     }
 }
 
@@ -790,12 +928,16 @@ fn legacy_cleaned_item(original: &AiItem, atoms: &[CarrierAtom]) -> Option<AiIte
     } else {
         MessageContent::Blocks(visible)
     };
+    let mut meta = original.meta.clone();
+    if matches!(original.content, MessageContent::Blocks(_)) {
+        strip_redundant_reasoning_meta(&mut meta);
+    }
     Some(AiItem {
         role: original.role,
         content,
         tool_calls: original.tool_calls.clone(),
         tool_call_id: original.tool_call_id.clone(),
-        meta: original.meta.clone(),
+        meta,
     })
 }
 
@@ -844,6 +986,9 @@ async fn materialize_parsed_item(
 ) -> Result<(), HistoryMarkerError> {
     let output_start = context.resolved_items.len();
     let mut meta = original.meta.clone();
+    if matches!(original.content, MessageContent::Blocks(_)) {
+        strip_redundant_reasoning_meta(&mut meta);
+    }
     let mut remaining_calls = original.tool_calls.take().unwrap_or_default();
     for atom in atoms {
         match atom {
@@ -1369,5 +1514,141 @@ mod tests {
         let (cleaned, references) = strip_markers(text);
         assert_eq!(cleaned, "before\npreserved after");
         assert!(references.is_empty());
+    }
+
+    #[test]
+    fn inbound_replay_resolves_and_strips_all_platform_activity_carriers() {
+        use stravia_runtime_contract::protocol::ir::{
+            ContentBlock, STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX, encode_signature_marker,
+        };
+
+        let atoms_of = |item: AiItem| match parse_item(item) {
+            ParsedItem::Parsed { atoms, .. } => atoms,
+            ParsedItem::Unchanged(item) => panic!("expected Parsed, got Unchanged({item:?})"),
+        };
+
+        // 1. Signed Anthropic/Gemini thinking with stravia_sh: prefix resolves marker & strips visible text.
+        let signed_thinking = AiItem {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![ContentBlock::Thinking {
+                thinking: "[Stravia · StraviaGenerate] 生成插画\n✓ 生成插画 (1.2s)".into(),
+                signature: Some(encode_signature_marker(REFERENCE)),
+            }]),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        };
+        assert_eq!(
+            history_marker_references(&[signed_thinking.clone()]),
+            vec![REFERENCE.to_owned()]
+        );
+        let signed_atoms = atoms_of(signed_thinking);
+        assert!(matches!(
+            signed_atoms.as_slice(),
+            [CarrierAtom::Marker(r)] if r == REFERENCE
+        ));
+
+        // 2. Synthetic Anthropic server_tool_use + web_search_tool_result: ServerToolUse resolves marker, result stripped.
+        let server_item = AiItem {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![
+                ContentBlock::ServerToolUse {
+                    id: format!("{STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX}{REFERENCE}")
+                        .into(),
+                    name: "web_search".into(),
+                    input: serde_json::json!({"query": "rust"}),
+                    server_type: Some("server_tool_use".into()),
+                    cache_control: None,
+                },
+                ContentBlock::ServerToolResult {
+                    tool_use_id: format!(
+                        "{STRAVIA_ANTHROPIC_WEB_SEARCH_TOOL_USE_ID_PREFIX}{REFERENCE}"
+                    )
+                    .into(),
+                    server_type: Some("web_search_tool_result".into()),
+                    content: serde_json::json!([]),
+                    content_kind: None,
+                    cache_control: None,
+                },
+            ]),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        };
+        assert_eq!(
+            history_marker_references(&[server_item.clone()]),
+            vec![REFERENCE.to_owned()]
+        );
+        let server_atoms = atoms_of(server_item);
+        assert!(matches!(
+            server_atoms.as_slice(),
+            [CarrierAtom::Marker(r)] if r == REFERENCE
+        ));
+
+        // 3. Unsigned thinking containing mixed real thinking and Stravia activity lines preserves real thinking.
+        let mixed_thinking = AiItem::thinking(
+            "Real chain of thought\n[Stravia · WebSearch] 搜索文档\n[Stravia · WebSearch] ↻ searching\n[Stravia · WebSearch] ✓ 搜索文档 (420ms)\nMore reasoning",
+            None,
+        );
+        let mixed_atoms = atoms_of(mixed_thinking);
+        assert_eq!(mixed_atoms.len(), 1);
+        match &mixed_atoms[0] {
+            CarrierAtom::Visible(ContentBlock::Thinking { thinking, .. }) => {
+                assert_eq!(thinking, "Real chain of thought\nMore reasoning");
+            }
+            other => panic!("expected visible cleaned thinking, got {other:?}"),
+        }
+
+        // 4. Open Responses Reasoning item with encrypted_content marker + pure Stravia summary drops synthetic summary.
+        let responses_item = AiItem::reasoning(
+            vec!["[Stravia · WebSearch] 搜索文档\n[Stravia · WebSearch] ✓ 搜索文档 (420ms)".into()],
+            Vec::new(),
+            Some(render_history_marker_reference(REFERENCE)),
+        );
+        assert_eq!(
+            history_marker_references(&[responses_item.clone()]),
+            vec![REFERENCE.to_owned()]
+        );
+        let responses_atoms = atoms_of(responses_item);
+        assert!(
+            responses_atoms
+                .iter()
+                .any(|atom| matches!(atom, CarrierAtom::Marker(r) if r == REFERENCE))
+        );
+        assert!(
+            !responses_atoms
+                .iter()
+                .any(|atom| matches!(atom, CarrierAtom::Visible(_))),
+            "pure Stravia synthetic reasoning summary must be dropped on replay"
+        );
+
+        // 5. Activity line immediately following a projection delimiter on the same line
+        //    must still be stripped without leaving synthetic visible residue.
+        let glued_thinking = AiItem::thinking(
+            format!(
+                "{}[Stravia · StraviaRead] 检索历史\n[Stravia · StraviaRead] ✓ 检索历史 (4ms)\n<!--sh:{REFERENCE}-->\n",
+                render_preview_projection_span(REFERENCE, 0, "Real private thought."),
+            ),
+            None,
+        );
+        let glued_atoms = atoms_of(glued_thinking);
+        assert!(
+            !glued_atoms.iter().any(|atom| matches!(
+                atom,
+                CarrierAtom::Visible(ContentBlock::Thinking { thinking, .. })
+                    if thinking.contains("[Stravia ·")
+            )),
+            "glued synthetic activity line must be stripped after delimiter tokenization: {glued_atoms:?}"
+        );
+        assert!(
+            glued_atoms
+                .iter()
+                .any(|atom| matches!(atom, CarrierAtom::Projection { reference, .. } if reference == REFERENCE))
+        );
+        assert!(
+            glued_atoms
+                .iter()
+                .any(|atom| matches!(atom, CarrierAtom::Marker(r) if r == REFERENCE))
+        );
     }
 }

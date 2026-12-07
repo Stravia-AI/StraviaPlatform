@@ -55,13 +55,26 @@ impl DetachedPlatformExecution {
         }
     }
 
-    pub(crate) fn activity(&self) -> &str {
+    pub(crate) fn describe_activity(&self) -> crate::hook::activity::ResolvedPlatformToolActivity {
         match &self.handler {
-            DetachedHandler::Registry(tools) => tools
-                .activity_label(&self.call.tool_id)
-                .unwrap_or("Running a platform tool"),
-            DetachedHandler::ToolFeedback => "Reporting an unavailable tool",
+            DetachedHandler::Registry(tools) => {
+                tools.describe_activity(&self.call.tool_id, &self.call.call.arguments)
+            }
+            DetachedHandler::ToolFeedback => crate::hook::activity::ResolvedPlatformToolActivity {
+                title: "Reporting an unavailable tool".to_owned(),
+                kind: stravia_runtime_contract::protocol::ir::PlatformToolActivityKind::Generic,
+                query: None,
+                url: None,
+            },
         }
+    }
+
+    pub(crate) fn with_progress_sink(
+        mut self,
+        progress: Arc<dyn stravia_runtime_contract::hook::ToolProgressSink>,
+    ) -> Self {
+        self.context.progress = Some(progress);
+        self
     }
 
     pub(crate) fn limit(&self) -> std::time::Duration {
@@ -159,6 +172,10 @@ pub(crate) struct StartedMarkerDelivery {
 }
 
 impl StartedMarkerDelivery {
+    pub(crate) fn marker_reference(&self) -> &str {
+        &self.marker_reference
+    }
+
     pub(crate) async fn result(
         &mut self,
     ) -> Result<
@@ -216,9 +233,12 @@ impl Gateway {
     pub(crate) async fn prepare_marker_execution(
         &self,
         principal: &stravia_runtime_contract::Principal,
-        execution: DetachedPlatformExecution,
+        mut execution: DetachedPlatformExecution,
         observer: Option<interaction_observation::RunObserver>,
         model_turn_id: String,
+        progress_tx: Option<
+            tokio::sync::mpsc::Sender<crate::hook::activity::PlatformToolProgressEvent>,
+        >,
     ) -> Result<
         (history_marker::HistoryMarker, PreparedMarkerExecution),
         history_marker::HistoryMarkerError,
@@ -226,6 +246,7 @@ impl Gateway {
         let remaining = execution
             .limit()
             .saturating_sub(execution.accepted_at().elapsed());
+        let activity_title = execution.describe_activity().title;
         let marker = self
             .history_markers
             .create_platform(
@@ -233,11 +254,16 @@ impl Gateway {
                 history_marker::PlatformMarkerInput {
                     tool_id: execution.call().tool_id.to_string(),
                     call: execution.call().call.clone(),
-                    activity: execution.activity().to_owned(),
+                    activity: activity_title,
                     execution_limit: remaining,
                 },
             )
             .await?;
+        if let Some(tx) = progress_tx {
+            execution = execution.with_progress_sink(Arc::new(
+                crate::hook::activity::LiveToolProgressSink::new(marker.reference.clone(), tx),
+            ));
+        }
         let owner_id = stravia_runtime_contract::identifier::new_id();
         if self
             .history_markers

@@ -44,6 +44,29 @@ impl PlatformTool for InternalReadTool {
         )
     }
 
+    fn activity_label(&self) -> &str {
+        self.reader.activity_label()
+    }
+
+    fn activity_title_fallback(&self, arguments: &Value) -> Option<String> {
+        self.reader.activity_title_fallback(arguments)
+    }
+
+    fn activity_metadata(
+        &self,
+        arguments: &Value,
+    ) -> stravia_runtime_contract::hook::PlatformToolActivityMetadata {
+        self.reader.activity_metadata(arguments)
+    }
+
+    fn activity_result(
+        &self,
+        arguments: &Value,
+        result: &stravia_runtime_contract::hook::PlatformToolResult,
+    ) -> Option<stravia_runtime_contract::protocol::ir::PlatformToolActivityResult> {
+        self.reader.activity_result(arguments, result)
+    }
+
     fn parameters(&self) -> Value {
         model_input_schema()
     }

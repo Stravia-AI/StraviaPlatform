@@ -246,7 +246,7 @@ async fn assert_abandoned_inference_delivery(cancel: bool) {
         stravia_runtime_contract::CancellationToken::new(),
     );
     let (marker, execution) = gateway
-        .prepare_marker_execution(&principal, execution, None, "turn".into())
+        .prepare_marker_execution(&principal, execution, None, "turn".into(), None)
         .await
         .unwrap();
     gateway
@@ -355,7 +355,7 @@ async fn marker_delivery_persistence_failure_returns_to_owning_inference_run() {
         stravia_runtime_contract::CancellationToken::new(),
     );
     let (marker, execution) = gateway
-        .prepare_marker_execution(&principal, execution, None, "turn".into())
+        .prepare_marker_execution(&principal, execution, None, "turn".into(), None)
         .await
         .unwrap();
     gateway
@@ -453,7 +453,7 @@ async fn marker_reference_delivery_is_fixed_after_background_completion_and_hook
         stravia_runtime_contract::CancellationToken::new(),
     );
     let (marker, execution) = gateway
-        .prepare_marker_execution(&principal, execution, None, "turn".into())
+        .prepare_marker_execution(&principal, execution, None, "turn".into(), None)
         .await
         .unwrap();
     gateway

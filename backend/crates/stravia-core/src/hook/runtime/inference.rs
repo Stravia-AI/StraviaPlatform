@@ -96,6 +96,7 @@ impl HookRuntime {
             },
             advertised_read_scope: ReadExposureScope::NONE,
             read_declared,
+            inject_activity_title: true,
             skips: Vec::new(),
             stream_leg_open: false,
         })
@@ -129,40 +130,69 @@ pub(crate) struct InferenceRun {
     read_scope: ReadExposureScope,
     advertised_read_scope: ReadExposureScope,
     read_declared: bool,
+    inject_activity_title: bool,
     skips: Vec<HookSkip>,
     stream_leg_open: bool,
 }
 
 impl InferenceRun {
+    pub(crate) fn set_platform_tool_display(
+        &mut self,
+        display: stravia_runtime_contract::hook::PlatformToolDisplay,
+    ) {
+        self.inject_activity_title =
+            display == stravia_runtime_contract::hook::PlatformToolDisplay::Auto;
+    }
+
+    pub(crate) fn platform_activity_result(
+        &self,
+        id: &ToolId,
+        raw_arguments: &str,
+        result: &PlatformToolResult,
+    ) -> Option<stravia_runtime_contract::protocol::ir::PlatformToolActivityResult> {
+        self.tools.activity_result(id, raw_arguments, result)
+    }
+
     pub(crate) async fn finish_marker_deliveries(
         &mut self,
         executions: Vec<crate::StartedMarkerDelivery>,
     ) -> Result<(), crate::history_marker::HistoryMarkerError> {
         for mut execution in executions {
-            let Some(mut result) = execution.result().await? else {
-                execution.finish(None).await?;
-                continue;
-            };
-            let hook_failure = if self.cancellation.is_cancelled() {
-                Some("owning Inference Run disappeared before delivery processing".to_owned())
-            } else {
-                match self.on_tool_result(&mut result).await {
-                    Ok(HookControl::Continue) => None,
-                    Ok(
-                        HookControl::Respond(_)
-                        | HookControl::Reject(_)
-                        | HookControl::StreamAbort { .. },
-                    ) => Some("ToolResult Hook attempted response control".to_owned()),
-                    Err(error) => Some(error.to_string()),
-                }
-            };
-            if let Some(error) = hook_failure {
-                tracing::error!(error, "ToolResult Hook failed for Platform Tool delivery");
-                crate::tool_execution::delivery_processing_error(&mut result);
-            }
-            execution.finish(Some(result)).await?;
+            let raw_result = execution.result().await?;
+            let _ = self.complete_marker_delivery(execution, raw_result).await?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn complete_marker_delivery(
+        &mut self,
+        execution: crate::StartedMarkerDelivery,
+        raw_result: Option<PlatformToolResult>,
+    ) -> Result<Option<PlatformToolResult>, crate::history_marker::HistoryMarkerError> {
+        let Some(mut result) = raw_result else {
+            execution.finish(None).await?;
+            return Ok(None);
+        };
+        let hook_failure = if self.cancellation.is_cancelled() {
+            Some("owning Inference Run disappeared before delivery processing".to_owned())
+        } else {
+            match self.on_tool_result(&mut result).await {
+                Ok(HookControl::Continue) => None,
+                Ok(
+                    HookControl::Respond(_)
+                    | HookControl::Reject(_)
+                    | HookControl::StreamAbort { .. },
+                ) => Some("ToolResult Hook attempted response control".to_owned()),
+                Err(error) => Some(error.to_string()),
+            }
+        };
+        if let Some(error) = hook_failure {
+            tracing::error!(error, "ToolResult Hook failed for Platform Tool delivery");
+            crate::tool_execution::delivery_processing_error(&mut result);
+        }
+        let completed = result.clone();
+        execution.finish(Some(result)).await?;
+        Ok(Some(completed))
     }
 
     pub fn set_route(&mut self, route: RouteContext) {
@@ -290,6 +320,7 @@ impl InferenceRun {
                     specs: &mut self.exposed_tool_specs,
                     read_scope: &mut self.read_scope,
                     advertised_read_scope: &mut self.advertised_read_scope,
+                    inject_activity_title: self.inject_activity_title,
                 },
                 &self.tools,
                 batch,

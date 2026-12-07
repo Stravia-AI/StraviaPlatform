@@ -18,6 +18,7 @@ pub mod error;
 mod ext;
 pub mod native_tools;
 pub mod parameters;
+pub mod platform_tool_activity;
 pub mod repair;
 pub mod request;
 pub mod response;
@@ -45,6 +46,17 @@ pub use native_tools::{
 pub use parameters::{
     AudioOutput, CacheParameters, CacheRetention, CompactionControl, Continuation, Modality,
     ParameterReset, RequestParameters, ServiceTier, SessionParameters, Truncation, Verbosity,
+};
+pub use platform_tool_activity::{
+    ACTIVITY_TITLE_PARAM, MAX_ACTIVITY_TITLE_CHARS, PlatformToolActivity, PlatformToolActivityKind,
+    PlatformToolActivityResult, PlatformToolActivitySearchSource, PlatformToolActivityStatus,
+    PlatformToolActivityStep, STRAVIA_ACTIVITY_LINE_PREFIX,
+    STRAVIA_RESPONSES_ACTIVITY_ITEM_ID_PREFIX, STRAVIA_SIGNATURE_MARKER_PREFIX,
+    decode_signature_marker, encode_signature_marker, extract_history_marker_reference,
+    format_activity_done_line, format_activity_elapsed_ms, format_activity_lines,
+    format_activity_progress_line, format_activity_result_detail, format_activity_start_line,
+    is_pure_stravia_activity_text, is_stravia_activity_line, is_stravia_signature_marker,
+    strip_stravia_activity_lines,
 };
 
 // ── Request ───────────────────────────────────────────────────────────────────

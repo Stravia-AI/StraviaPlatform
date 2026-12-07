@@ -135,7 +135,53 @@ export interface ResponsesTransport {
   }): AsyncIterable<ConsoleResponsesEvent>
 }
 
-export type ConsoleOutputBlock = ThinkingActivity | { kind: 'text'; id: string; text: string }
+export interface ConsolePlatformActivityStep {
+  phase: string
+  message?: string
+}
+
+export interface ConsolePlatformActivitySearchSource {
+  url: string
+  title?: string
+  page_age?: string
+}
+
+export type ConsolePlatformActivityResult =
+  | { kind: 'summary'; summary: string }
+  | {
+      kind: 'web_search'
+      query?: string
+      sources: ConsolePlatformActivitySearchSource[]
+      error_code?: string
+    }
+  | {
+      kind: 'web_fetch'
+      url: string
+      title?: string
+      summary?: string
+      error_code?: string
+    }
+
+export interface ConsolePlatformActivityBlock {
+  kind: 'platform-activity'
+  id: string
+  activityId: string
+  toolName: string
+  title: string
+  activityKind: 'generic' | 'web_search' | 'web_fetch' | 'media_generation'
+  status: 'running' | 'completed' | 'failed'
+  steps: ConsolePlatformActivityStep[]
+  result?: ConsolePlatformActivityResult
+  elapsedMs?: number
+  summaryText?: string
+  at: number
+  live: boolean
+}
+
+export type ConsoleOutputBlock =
+  | ThinkingActivity
+  | ConsolePlatformActivityBlock
+  | { kind: 'text'; id: string; text: string }
 
 export interface ConsoleGeneration {
   text: string

@@ -76,6 +76,22 @@ struct PendingIndexedReasoning {
     encrypted_content: Option<String>,
 }
 
+struct PendingPlatformActivity {
+    activity_id: String,
+    output_index: usize,
+    item_id: String,
+    tool_name: String,
+    title: String,
+    kind: stravia_runtime_contract::protocol::ir::PlatformToolActivityKind,
+    status: stravia_runtime_contract::protocol::ir::PlatformToolActivityStatus,
+    steps: Vec<stravia_runtime_contract::protocol::ir::PlatformToolActivityStep>,
+    result: Option<stravia_runtime_contract::protocol::ir::PlatformToolActivityResult>,
+    elapsed_ms: Option<u64>,
+    summary_text: String,
+    history_marker: Option<String>,
+    hidden: bool,
+}
+
 pub struct ResponsesStreamFormatter {
     resp_id: String,
     msg_id: String,
@@ -111,6 +127,7 @@ pub struct ResponsesStreamFormatter {
     indexed_reasoning: BTreeMap<usize, PendingIndexedReasoning>,
     indexed_messages: BTreeMap<usize, PendingIndexedMessage>,
     indexed_function_outputs: BTreeMap<usize, serde_json::Value>,
+    pending_activities: HashMap<String, PendingPlatformActivity>,
     pending_annotations: Vec<serde_json::Value>,
     response_profile: serde_json::Map<String, serde_json::Value>,
     compaction_requested: bool,
@@ -158,6 +175,7 @@ impl ResponsesStreamFormatter {
             indexed_reasoning: BTreeMap::new(),
             indexed_messages: BTreeMap::new(),
             indexed_function_outputs: BTreeMap::new(),
+            pending_activities: HashMap::new(),
             pending_annotations: Vec::new(),
             response_profile: serde_json::Map::new(),
             compaction_requested: false,
@@ -1207,6 +1225,74 @@ impl ResponsesStreamFormatter {
         ));
     }
 
+    fn seal_platform_activity_item(
+        &mut self,
+        events: &mut Vec<SseEvent>,
+        activity: PendingPlatformActivity,
+    ) {
+        let mut summary = Vec::new();
+        if !activity.summary_text.is_empty() {
+            events.push(SseEvent::new(
+                Some("response.reasoning_summary_text.done"),
+                serde_json::json!({
+                    "type": "response.reasoning_summary_text.done",
+                    "item_id": activity.item_id,
+                    "output_index": activity.output_index,
+                    "summary_index": 0,
+                    "text": activity.summary_text
+                })
+                .to_string(),
+            ));
+            let part = serde_json::json!({
+                "type": "summary_text",
+                "text": activity.summary_text
+            });
+            events.push(SseEvent::new(
+                Some("response.reasoning_summary_part.done"),
+                serde_json::json!({
+                    "type": "response.reasoning_summary_part.done",
+                    "item_id": activity.item_id,
+                    "output_index": activity.output_index,
+                    "summary_index": 0,
+                    "part": part
+                })
+                .to_string(),
+            ));
+            summary.push(part);
+        }
+        let mut item = serde_json::json!({
+            "type": "reasoning",
+            "id": activity.item_id,
+            "summary": summary
+        });
+        if let Some(marker) = activity.history_marker {
+            item["encrypted_content"] = serde_json::Value::String(marker);
+        }
+        if !activity.hidden {
+            item["stravia_activity"] = serde_json::json!({
+                "activity_id": activity.activity_id,
+                "tool_name": activity.tool_name,
+                "title": activity.title,
+                "kind": activity.kind,
+                "status": activity.status,
+                "steps": activity.steps,
+                "result": activity.result,
+                "elapsed_ms": activity.elapsed_ms,
+            });
+        }
+        events.push(SseEvent::new(
+            Some("response.output_item.done"),
+            serde_json::json!({
+                "type": "response.output_item.done",
+                "output_index": activity.output_index,
+                "item": item
+            })
+            .to_string(),
+        ));
+        self.sealed_reasoning_items
+            .insert(activity.output_index, item);
+    }
+
     fn seal_indexed_reasoning_item(
         &mut self,
         events: &mut Vec<SseEvent>,
@@ -1269,6 +1355,13 @@ impl ResponsesStreamFormatter {
         let default_item_status = if failed { "incomplete" } else { "completed" };
 
         self.seal_reasoning_item(&mut events);
+
+        let pending_activities: Vec<_> = std::mem::take(&mut self.pending_activities)
+            .into_values()
+            .collect();
+        for activity in pending_activities {
+            self.seal_platform_activity_item(&mut events, activity);
+        }
 
         for (output_index, reasoning) in std::mem::take(&mut self.indexed_reasoning) {
             self.seal_indexed_reasoning_item(&mut events, output_index, reasoning);
@@ -1583,6 +1676,259 @@ impl ResponsesStreamFormatter {
                 // Native Responses ciphertext arrives on typed Reasoning ItemDone;
                 // a generic Thinking signature belongs to another wire format.
                 AiStreamDelta::ThinkingSignature(_) => {}
+                AiStreamDelta::PlatformToolActivityStart {
+                    activity_id,
+                    tool_name,
+                    title,
+                    kind,
+                    history_marker,
+                    ..
+                } => {
+                    self.finish_unindexed_message(&mut events);
+                    self.ensure_started(&mut events);
+                    self.seal_reasoning_item(&mut events);
+                    let output_index = self.next_output_index;
+                    self.next_output_index += 1;
+                    let item_id =
+                        super::formatter::gateway_item_id("rs", &self.resp_id, output_index);
+                    events.push(SseEvent::new(
+                        Some("response.output_item.added"),
+                        serde_json::json!({
+                            "type": "response.output_item.added",
+                            "output_index": output_index,
+                            "item": {
+                                "type": "reasoning",
+                                "id": item_id,
+                                "summary": [],
+                                "content": [],
+                                "stravia_activity": {
+                                    "activity_id": activity_id,
+                                    "tool_name": tool_name,
+                                    "title": title,
+                                    "kind": kind,
+                                    "status": stravia_runtime_contract::protocol::ir::PlatformToolActivityStatus::Running,
+                                    "steps": [],
+                                    "result": serde_json::Value::Null,
+                                    "elapsed_ms": serde_json::Value::Null,
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ));
+                    events.push(SseEvent::new(
+                        Some("response.reasoning_summary_part.added"),
+                        serde_json::json!({
+                            "type": "response.reasoning_summary_part.added",
+                            "item_id": item_id,
+                            "output_index": output_index,
+                            "summary_index": 0,
+                            "part": {"type": "summary_text", "text": ""}
+                        })
+                        .to_string(),
+                    ));
+                    let start_line =
+                        stravia_runtime_contract::protocol::ir::format_activity_start_line(
+                            tool_name, title,
+                        );
+                    events.push(SseEvent::new(
+                        Some("response.reasoning_summary_text.delta"),
+                        serde_json::json!({
+                            "type": "response.reasoning_summary_text.delta",
+                            "item_id": item_id,
+                            "output_index": output_index,
+                            "summary_index": 0,
+                            "delta": start_line
+                        })
+                        .to_string(),
+                    ));
+                    self.pending_activities.insert(
+                        activity_id.clone(),
+                        PendingPlatformActivity {
+                            activity_id: activity_id.clone(),
+                            output_index,
+                            item_id,
+                            tool_name: tool_name.clone(),
+                            title: title.clone(),
+                            kind: *kind,
+                            status: stravia_runtime_contract::protocol::ir::PlatformToolActivityStatus::Running,
+                            steps: Vec::new(),
+                            result: None,
+                            elapsed_ms: None,
+                            summary_text: start_line,
+                            history_marker: history_marker.clone(),
+                            hidden: false,
+                        },
+                    );
+                }
+                AiStreamDelta::PlatformToolActivityProgress {
+                    activity_id,
+                    phase,
+                    message,
+                    ..
+                } => {
+                    if let Some(activity) = self.pending_activities.get_mut(activity_id) {
+                        activity.steps.push(
+                            stravia_runtime_contract::protocol::ir::PlatformToolActivityStep {
+                                phase: phase.clone(),
+                                message: message.clone(),
+                            },
+                        );
+                        let line = format!(
+                            "\n{}",
+                            stravia_runtime_contract::protocol::ir::format_activity_progress_line(
+                                &activity.tool_name,
+                                phase,
+                                message.as_deref(),
+                            )
+                        );
+                        activity.summary_text.push_str(&line);
+                        events.push(SseEvent::new(
+                            Some("response.reasoning_summary_text.delta"),
+                            serde_json::json!({
+                                "type": "response.reasoning_summary_text.delta",
+                                "item_id": activity.item_id,
+                                "output_index": activity.output_index,
+                                "summary_index": 0,
+                                "delta": line
+                            })
+                            .to_string(),
+                        ));
+                    }
+                }
+                AiStreamDelta::PlatformToolActivityDone {
+                    activity_id,
+                    tool_name,
+                    title,
+                    kind,
+                    status,
+                    result,
+                    elapsed_ms,
+                    history_marker,
+                    hidden,
+                    ..
+                } => {
+                    if let Some(mut activity) = self.pending_activities.remove(activity_id) {
+                        if let Some(name) = tool_name {
+                            activity.tool_name = name.clone();
+                        }
+                        if let Some(title) = title {
+                            activity.title = title.clone();
+                        }
+                        if let Some(kind) = kind {
+                            activity.kind = *kind;
+                        }
+                        activity.status = *status;
+                        activity.result = result.clone();
+                        activity.elapsed_ms = Some(*elapsed_ms);
+                        activity.hidden = *hidden;
+                        if let Some(marker) = history_marker {
+                            activity.history_marker = Some(marker.clone());
+                        }
+                        if !*hidden
+                            && *status
+                                != stravia_runtime_contract::protocol::ir::PlatformToolActivityStatus::Running
+                        {
+                            let done_line = format!(
+                                "\n{}",
+                                stravia_runtime_contract::protocol::ir::format_activity_done_line(
+                                    &activity.tool_name,
+                                    &activity.title,
+                                    *status,
+                                    result.as_ref(),
+                                    Some(*elapsed_ms),
+                                )
+                            );
+                            activity.summary_text.push_str(&done_line);
+                            events.push(SseEvent::new(
+                                Some("response.reasoning_summary_text.delta"),
+                                serde_json::json!({
+                                    "type": "response.reasoning_summary_text.delta",
+                                    "item_id": activity.item_id,
+                                    "output_index": activity.output_index,
+                                    "summary_index": 0,
+                                    "delta": done_line
+                                })
+                                .to_string(),
+                            ));
+                        }
+                        self.seal_platform_activity_item(&mut events, activity);
+                    } else if !*hidden || history_marker.is_some() {
+                        self.finish_unindexed_message(&mut events);
+                        self.ensure_started(&mut events);
+                        self.seal_reasoning_item(&mut events);
+                        let output_index = self.next_output_index;
+                        self.next_output_index += 1;
+                        let item_id =
+                            super::formatter::gateway_item_id("rs", &self.resp_id, output_index);
+                        events.push(SseEvent::new(
+                            Some("response.output_item.added"),
+                            serde_json::json!({
+                                "type": "response.output_item.added",
+                                "output_index": output_index,
+                                "item": {
+                                    "type": "reasoning",
+                                    "id": item_id,
+                                    "summary": [],
+                                    "content": []
+                                }
+                            })
+                            .to_string(),
+                        ));
+                        let mut summary_text = String::new();
+                        if !*hidden {
+                            let eff_tool = tool_name.as_deref().unwrap_or("Tool");
+                            let eff_title = title.as_deref().unwrap_or("");
+                            summary_text =
+                                stravia_runtime_contract::protocol::ir::format_activity_done_line(
+                                    eff_tool,
+                                    eff_title,
+                                    *status,
+                                    result.as_ref(),
+                                    Some(*elapsed_ms),
+                                );
+                            events.push(SseEvent::new(
+                                Some("response.reasoning_summary_part.added"),
+                                serde_json::json!({
+                                    "type": "response.reasoning_summary_part.added",
+                                    "item_id": item_id,
+                                    "output_index": output_index,
+                                    "summary_index": 0,
+                                    "part": {"type": "summary_text", "text": ""}
+                                })
+                                .to_string(),
+                            ));
+                            events.push(SseEvent::new(
+                                Some("response.reasoning_summary_text.delta"),
+                                serde_json::json!({
+                                    "type": "response.reasoning_summary_text.delta",
+                                    "item_id": item_id,
+                                    "output_index": output_index,
+                                    "summary_index": 0,
+                                    "delta": summary_text
+                                })
+                                .to_string(),
+                            ));
+                        }
+                        self.seal_platform_activity_item(
+                            &mut events,
+                            PendingPlatformActivity {
+                                activity_id: activity_id.clone(),
+                                output_index,
+                                item_id,
+                                tool_name: tool_name.clone().unwrap_or_default(),
+                                title: title.clone().unwrap_or_default(),
+                                kind: kind.unwrap_or_default(),
+                                status: *status,
+                                steps: Vec::new(),
+                                result: result.clone(),
+                                elapsed_ms: Some(*elapsed_ms),
+                                summary_text,
+                                history_marker: history_marker.clone(),
+                                hidden: *hidden,
+                            },
+                        );
+                    }
+                }
                 AiStreamDelta::TextDelta(text) => {
                     self.emit_text_delta(&mut events, text, None);
                 }

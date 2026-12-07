@@ -550,6 +550,34 @@ impl StreamRestorer {
                     self.flush_where(|key| key.unindexed(), &mut output);
                 }
             }
+            AiStreamDelta::PlatformToolActivityStart {
+                title, query, url, ..
+            } => {
+                self.flush_where(|key| key.unindexed(), &mut output);
+                text::restore_plain_text(title, mappings, &mut self.used);
+                if let Some(query) = query {
+                    text::restore_plain_text(query, mappings, &mut self.used);
+                }
+                if let Some(url) = url {
+                    text::restore_plain_text(url, mappings, &mut self.used);
+                }
+            }
+            AiStreamDelta::PlatformToolActivityProgress { phase, message, .. } => {
+                self.flush_where(|key| key.unindexed(), &mut output);
+                text::restore_plain_text(phase, mappings, &mut self.used);
+                if let Some(message) = message {
+                    text::restore_plain_text(message, mappings, &mut self.used);
+                }
+            }
+            AiStreamDelta::PlatformToolActivityDone { title, result, .. } => {
+                self.flush_where(|key| key.unindexed(), &mut output);
+                if let Some(title) = title {
+                    text::restore_plain_text(title, mappings, &mut self.used);
+                }
+                if let Some(result) = result {
+                    text::restore_activity_result(result, mappings, &mut self.used);
+                }
+            }
             AiStreamDelta::ThinkingSignature(_)
             | AiStreamDelta::ProtectedThinkingStart { .. }
             | AiStreamDelta::ToolCallNamespace { .. } => {

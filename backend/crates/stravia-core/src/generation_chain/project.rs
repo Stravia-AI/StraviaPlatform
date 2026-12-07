@@ -160,19 +160,37 @@ pub(crate) fn project_client_history(
         // Client history follows Responses OUTPUT, not upstream REQUEST replay rules.
         // Thinking is readable reasoning content, but its signature is not a cipher.
         for item in &mut output {
-            if let MessageContent::Blocks(blocks) = &mut item.content
-                && let [ContentBlock::Thinking { thinking, .. }] = blocks.as_mut_slice()
-            {
-                let content = if thinking.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![std::mem::take(thinking)]
-                };
-                blocks[0] = ContentBlock::Reasoning {
-                    summary: Vec::new(),
-                    content,
-                    encrypted_content: None,
-                };
+            if let MessageContent::Blocks(blocks) = &mut item.content {
+                match blocks.as_mut_slice() {
+                    [ContentBlock::Thinking { thinking, .. }] => {
+                        let content = if thinking.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![std::mem::take(thinking)]
+                        };
+                        blocks[0] = ContentBlock::Reasoning {
+                            summary: Vec::new(),
+                            content,
+                            encrypted_content: None,
+                        };
+                    }
+                    [ContentBlock::PlatformToolActivity(activity)] => {
+                        let summary_text =
+                            stravia_runtime_contract::protocol::ir::format_activity_lines(activity);
+                        let summary = if activity.hidden || summary_text.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![summary_text]
+                        };
+                        let encrypted_content = activity.history_marker.take();
+                        blocks[0] = ContentBlock::Reasoning {
+                            summary,
+                            content: Vec::new(),
+                            encrypted_content,
+                        };
+                    }
+                    _ => {}
+                }
             }
         }
         return Ok(output);
@@ -271,9 +289,12 @@ fn gemini_client_history_output(response: &AiResponse) -> Vec<AiItem> {
     let mut output = generic_client_history_output(response);
     for item in &mut output {
         if let MessageContent::Blocks(blocks) = &mut item.content
-            && blocks
-                .iter()
-                .any(|block| matches!(block, ContentBlock::Reasoning { .. }))
+            && blocks.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Reasoning { .. } | ContentBlock::PlatformToolActivity(_)
+                )
+            })
         {
             let original = std::mem::take(blocks);
             for block in original {
@@ -291,6 +312,21 @@ fn gemini_client_history_output(response: &AiResponse) -> Vec<AiItem> {
                                     signature: None,
                                 }),
                         );
+                    }
+                    ContentBlock::PlatformToolActivity(activity) => {
+                        let thinking =
+                            stravia_runtime_contract::protocol::ir::format_activity_lines(
+                                &activity,
+                            );
+                        let signature = activity
+                            .marker_reference()
+                            .map(stravia_runtime_contract::protocol::ir::encode_signature_marker);
+                        if !thinking.is_empty() || signature.is_some() {
+                            blocks.push(ContentBlock::Thinking {
+                                thinking,
+                                signature,
+                            });
+                        }
                     }
                     other => blocks.push(other),
                 }

@@ -1066,6 +1066,10 @@ fn history_content_block_value(block: &ContentBlock) -> serde_json::Value {
             "type": "refusal",
             "refusal": refusal,
         }),
+        ContentBlock::PlatformToolActivity(activity) => serde_json::json!({
+            "type": "platform_tool_activity",
+            "activity": activity,
+        }),
         ContentBlock::Unknown { raw } => serde_json::json!({
             "type": "unknown",
             "raw": raw,

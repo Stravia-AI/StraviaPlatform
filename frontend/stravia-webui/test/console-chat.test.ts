@@ -15,12 +15,17 @@ import type {
   ConsoleChatPreferences,
   ConsoleChatSnapshot,
   ConsoleConversation,
+  ConsoleOutputBlock,
   ConsoleResponsesEvent,
   ConsoleResponsesRequest,
   ConversationStore,
   ResponsesTransport,
 } from '../src/lib/console-chat-types'
 import type { Route } from '../src/lib/types'
+
+function blockText(block: ConsoleOutputBlock): string {
+  return block.kind === 'platform-activity' ? block.title : block.text
+}
 
 test('console rendered output preserves interleaved item order and hides empty history markers', () => {
   const message = {
@@ -39,12 +44,60 @@ test('console rendered output preserves interleaved item order and hides empty h
     ],
   }
   const blocks = consoleAssistantBlocks(message)
-  expect(blocks.map((block) => block.text)).toEqual(['Thought one', 'Text one', 'Thought two', 'Text two'])
+  expect(blocks.map(blockText)).toEqual(['Thought one', 'Text one', 'Thought two', 'Text two'])
   expect(
-    consoleAssistantBlocks({ ...message, status: 'stopped', partialBlocks: blocks, outputItems: [] }).map(
-      (block) => block.text,
-    ),
-  ).toEqual(blocks.map((block) => block.text))
+    consoleAssistantBlocks({ ...message, status: 'stopped', partialBlocks: blocks, outputItems: [] }).map(blockText),
+  ).toEqual(blocks.map(blockText))
+})
+
+test('console renders structured platform tool activity directly from stravia_activity metadata', () => {
+  const message = {
+    id: 'a-platform',
+    role: 'assistant' as const,
+    status: 'completed' as const,
+    routeId: 'route',
+    thinkingLevel: 'default' as const,
+    createdAt: '2026-01-01T00:00:00Z',
+    outputItems: [
+      {
+        id: 'rs_stravia_act-1',
+        type: 'reasoning',
+        summary: [{ type: 'summary_text', text: '[Stravia · WebSearch] 搜索 Rust 1.88 发布说明' }],
+        stravia_activity: {
+          activity_id: 'act-1',
+          tool_name: 'WebSearch',
+          title: '搜索 Rust 1.88 发布说明',
+          kind: 'web_search',
+          status: 'completed',
+          steps: [{ phase: 'searching', message: 'rust 1.88 release' }],
+          result: {
+            kind: 'web_search',
+            query: 'rust 1.88 release',
+            sources: [{ url: 'https://blog.rust-lang.org/', title: 'Rust Blog' }],
+          },
+          elapsed_ms: 420,
+        },
+      },
+      { id: 'm1', type: 'message', content: [{ text: 'Final answer' }] },
+    ],
+  }
+  const blocks = consoleAssistantBlocks(message)
+  expect(blocks).toHaveLength(2)
+  expect(blocks[0]).toMatchObject({
+    kind: 'platform-activity',
+    activityId: 'act-1',
+    toolName: 'WebSearch',
+    title: '搜索 Rust 1.88 发布说明',
+    activityKind: 'web_search',
+    status: 'completed',
+    elapsedMs: 420,
+    result: {
+      kind: 'web_search',
+      query: 'rust 1.88 release',
+      sources: [{ url: 'https://blog.rust-lang.org/', title: 'Rust Blog' }],
+    },
+  })
+  expect(blocks[1]).toMatchObject({ kind: 'text', text: 'Final answer' })
 })
 
 test('console streaming and saved response expose the same interleaved blocks', async () => {
@@ -58,7 +111,7 @@ test('console streaming and saved response expose the same interleaved blocks', 
   const h = harness({
     onSnapshot: (snapshot) => {
       for (const generation of Object.values(snapshot.generations))
-        snapshots.push((generation.blocks ?? []).map((block) => block.text))
+        snapshots.push((generation.blocks ?? []).map(blockText))
     },
     script: function* () {
       yield { type: 'response.reasoning_summary_text.delta', output_index: 0, item_id: 'r1', delta: 'First thought' }
@@ -74,7 +127,7 @@ test('console streaming and saved response expose the same interleaved blocks', 
   expect(snapshots).toContainEqual(expected)
   const answer = h.controller.snapshot.currentConversation!.messages[1]
   if (answer.role !== 'assistant') throw new Error('Expected assistant')
-  expect(consoleAssistantBlocks(answer).map((block) => block.text)).toEqual(expected)
+  expect(consoleAssistantBlocks(answer).map(blockText)).toEqual(expected)
 })
 
 function key(id = 'key-a', overrides: Partial<ConsoleApiKey> = {}): ConsoleApiKey {

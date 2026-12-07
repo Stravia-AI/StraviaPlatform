@@ -23,6 +23,7 @@ import ConsoleChatActions from '#lib/components/console-chat-actions.svelte'
 import ConsoleChatComposer from '#lib/components/console-chat-composer.svelte'
 import ConsoleResponseProgress from '#lib/components/console-response-progress.svelte'
 import ConversationMessage from '#lib/components/conversation-message.svelte'
+import ConsolePlatformActivity from '#lib/components/console-platform-activity.svelte'
 import ObservationActivity from '#lib/components/observation-activity.svelte'
 import DesktopPortNotice from '#lib/components/desktop-port-notice.svelte'
 import MarkdownContent from '#lib/components/markdown-content.svelte'
@@ -365,7 +366,9 @@ async function submitEdit(id: string) {
           <ConsoleResponseProgress {message} active={Boolean(live)} />
         {/if}
         {#each blocks as block (block.id)}
-          {#if block.kind === 'thinking'}
+          {#if block.kind === 'platform-activity'}
+            <ConsolePlatformActivity {block} />
+          {:else if block.kind === 'thinking'}
             <ObservationActivity
               activity={block}
               expansionPolicy="chat"

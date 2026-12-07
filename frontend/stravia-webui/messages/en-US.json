@@ -3787,5 +3787,16 @@
   "connect_client_web_search_unknown": "To use web search in {client}, enable Stravia web search and grant the selected API Key permission.",
   "connect_codex_web_search_disable_hint": "To disable web search, add this at the top of ~/.codex/config.toml (before any [section]); Stravia preserves it on update:",
   "connect_open_web_search": "Open web search",
-  "connect_edit_key_web_search": "Edit key permissions"
+  "connect_edit_key_web_search": "Edit key permissions",
+  "settings_platform_tool_display": "Platform tool activity display",
+  "settings_platform_tool_display_mode_label": "Display mode",
+  "settings_platform_tool_display_description": "Show live platform tool titles, progress updates, and sanitized summaries in connected clients and Console Chat; switch to Off to keep only invisible history markers.",
+  "settings_platform_tool_display_auto": "Auto",
+  "settings_platform_tool_display_off": "Off",
+  "settings_platform_tool_display_save_failed": "Failed to update display mode",
+  "console_platform_activity_running": "Running",
+  "console_platform_activity_completed": "Completed",
+  "console_platform_activity_failed": "Failed",
+  "console_platform_activity_sources": "Sources",
+  "console_platform_activity_steps": "Progress"
 }

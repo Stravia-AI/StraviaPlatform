@@ -12,6 +12,9 @@ pub mod reasoning;
 pub mod thinking;
 pub mod tool_correlation;
 
+#[cfg(test)]
+mod platform_activity_tests;
+
 use stravia_runtime_contract::protocol::ir::ContentBlock;
 use stravia_runtime_contract::protocol::ir::DocumentSource;
 use stravia_runtime_contract::protocol::ir::MediaSource;
