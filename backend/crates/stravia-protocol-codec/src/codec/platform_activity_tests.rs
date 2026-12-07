@@ -356,18 +356,19 @@ fn openai_compatible_streams_reasoning_content_for_antigravity_and_respects_hidd
     assert!(reasoning_text.contains("↻ fetching"));
     assert!(reasoning_text.contains("✓ 搜索 Rust 1.88 发布说明"));
 
-    // Hidden mode emits zero reasoning_content in non-streaming response.
+    // Hidden mode omits visible `[Stravia · ...]` lines in non-streaming response
+    // while retaining the hidden History Marker so multi-turn replay stays lossless.
     let mut hidden_response = AiResponse::new("chatcmpl_hidden", "gpt-5");
     hidden_response.items = vec![
         AiItem::platform_tool_activity(sample_search_activity(true)),
         AiItem::output_text("Done."),
     ];
     let formatted = OpenAIResponseFormatter.format_response(&hidden_response);
-    assert!(
-        formatted["choices"][0]["message"]
-            .get("reasoning_content")
-            .is_none()
-    );
+    let hidden_reasoning = formatted["choices"][0]["message"]["reasoning_content"]
+        .as_str()
+        .expect("hidden OpenAI response must still carry history_marker");
+    assert!(!hidden_reasoning.contains("[Stravia ·"));
+    assert!(hidden_reasoning.contains(MARKER));
 }
 
 // ── 4. Google Gemini fixture ────────────────────────────────────────────────
@@ -539,5 +540,144 @@ fn anthropic_parallel_generic_tools_isolate_thinking_blocks_and_signatures() {
     assert_ne!(
         signatures[0].0, signatures[1].0,
         "parallel tool signatures must land on distinct thinking blocks"
+    );
+}
+
+#[test]
+fn openai_stream_emits_activity_history_marker_and_separates_from_preceding_thinking() {
+    let reference = "openaiactmarkertest00000001";
+    let mut formatter = OpenAIStreamFormatter::new();
+    let events = formatter.format_deltas(&[
+        AiStreamDelta::MessageStart {
+            id: "chatcmpl_1".into(),
+            model: "m".into(),
+        },
+        AiStreamDelta::ThinkingDelta(
+            "<!--sp:start:thinkingref0000000000000001:0:raw-->Private thought.<!--sp:end:thinkingref0000000000000001:0:raw-->".into(),
+        ),
+        AiStreamDelta::PlatformToolActivityStart {
+            activity_id: reference.into(),
+            tool_name: "StraviaRead".into(),
+            title: "Read history".into(),
+            kind: PlatformToolActivityKind::Generic,
+            query: None,
+            url: None,
+            history_marker: None,
+            output_index: None,
+        },
+        AiStreamDelta::PlatformToolActivityDone {
+            activity_id: reference.into(),
+            tool_name: Some("StraviaRead".into()),
+            title: Some("Read history".into()),
+            kind: Some(PlatformToolActivityKind::Generic),
+            status: PlatformToolActivityStatus::Completed,
+            result: None,
+            elapsed_ms: 42,
+            history_marker: Some(format!("<!--sh:{reference}-->")),
+            hidden: false,
+            output_index: None,
+        },
+        AiStreamDelta::TextDelta("Final answer".into()),
+        AiStreamDelta::Done {
+            stop_reason: "stop".into(),
+        },
+    ]);
+
+    let reasoning: String = events
+        .iter()
+        .filter_map(|ev| serde_json::from_str::<Value>(&ev.data).ok())
+        .filter_map(|v| {
+            v["choices"][0]["delta"]["reasoning_content"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(
+        reasoning.contains("<!--sp:end:thinkingref0000000000000001:0:raw-->\n[Stravia · StraviaRead] Read history\n"),
+        "activity start must begin on its own line after preceding thinking: {reasoning:?}"
+    );
+    assert!(
+        reasoning.contains(&format!("<!--sh:{reference}-->\n")),
+        "OpenAI stream must emit PlatformToolActivity history_marker: {reasoning:?}"
+    );
+
+    // Off mode (hidden: true) must omit visible lines but still emit the marker.
+    let mut hidden_formatter = OpenAIStreamFormatter::new();
+    let hidden_events = hidden_formatter.format_deltas(&[
+        AiStreamDelta::MessageStart {
+            id: "chatcmpl_2".into(),
+            model: "m".into(),
+        },
+        AiStreamDelta::PlatformToolActivityDone {
+            activity_id: reference.into(),
+            tool_name: Some("StraviaRead".into()),
+            title: Some("Read history".into()),
+            kind: Some(PlatformToolActivityKind::Generic),
+            status: PlatformToolActivityStatus::Completed,
+            result: None,
+            elapsed_ms: 15,
+            history_marker: Some(format!("<!--sh:{reference}-->")),
+            hidden: true,
+            output_index: None,
+        },
+        AiStreamDelta::TextDelta("Hidden answer".into()),
+        AiStreamDelta::Done {
+            stop_reason: "stop".into(),
+        },
+    ]);
+    let hidden_reasoning: String = hidden_events
+        .iter()
+        .filter_map(|ev| serde_json::from_str::<Value>(&ev.data).ok())
+        .filter_map(|v| {
+            v["choices"][0]["delta"]["reasoning_content"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(!hidden_reasoning.contains("[Stravia ·"));
+    assert!(
+        hidden_reasoning.contains(&format!("<!--sh:{reference}-->")),
+        "hidden OpenAI activity must still emit history_marker: {hidden_reasoning:?}"
+    );
+}
+
+#[test]
+fn anthropic_decoder_excludes_synthetic_activity_thinking_from_reasoning_meta() {
+    let raw = serde_json::json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 128,
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "[Stravia · StraviaRead] 翻阅历史对话"},
+                    {
+                        "type": "thinking",
+                        "thinking": "[Stravia · StraviaRead] ✓ 翻阅历史对话 (96ms)",
+                        "signature": "stravia_sh:abc123def456ghi789jkl012mno"
+                    },
+                    {"type": "text", "text": "OK"}
+                ]
+            },
+            {"role": "user", "content": "next"}
+        ]
+    });
+    let req = crate::codec::anthropic::messages::decoder::AnthropicDecoder
+        .decode_request(raw)
+        .unwrap();
+    let assistant = req
+        .items
+        .iter()
+        .find(|item| item.role == stravia_runtime_contract::protocol::ir::Role::Assistant)
+        .expect("assistant item");
+    assert!(
+        assistant
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("reasoning_content"))
+            .is_none(),
+        "synthetic Stravia thinking blocks must not populate meta.reasoning_content: {:?}",
+        assistant.meta
     );
 }

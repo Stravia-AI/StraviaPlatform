@@ -1027,7 +1027,7 @@ impl ClientProjectionSession {
         } else {
             Vec::new()
         };
-        let deltas = if activity.hidden && (!publish_marker || self.state.openai_compatible) {
+        let deltas = if activity.hidden && !publish_marker {
             vec![delta]
         } else {
             self.commit_visible(vec![delta])
@@ -1052,20 +1052,29 @@ impl ClientProjectionSession {
             ready.extend(self.upload.flush(&self.principal)?);
         }
         deltas = ready;
-        let has_completed_thinking = deltas.iter().any(|delta| {
-            matches!(
-                delta,
-                AiStreamDelta::ItemDone { item, .. } if is_thinking_item(item)
-            )
-        });
         let mut batches = Vec::new();
         let mut deltas = VecDeque::from(deltas);
         while let Some(delta) = deltas.pop_front() {
-            if !has_completed_thinking
-                && Self::ends_unindexed_thinking(&delta)
+            if Self::ends_unindexed_thinking(&delta)
                 && let Some((index, item)) = self
                     .synthetic_buffered_thinking_item()
                     .or_else(|| self.synthetic_post_text_thinking_item())
+                && !matches!(
+                    &delta,
+                    AiStreamDelta::ItemDone {
+                        index: done_index,
+                        item: done_item,
+                    } if *done_index == index && is_thinking_item(done_item)
+                )
+                && !deltas.iter().any(|queued| {
+                    matches!(
+                        queued,
+                        AiStreamDelta::ItemDone {
+                            index: done_index,
+                            item: done_item,
+                        } if *done_index == index && is_thinking_item(done_item)
+                    )
+                })
             {
                 let (projected, markers) = self.close_live_thinking(index, &item).await?;
                 if !projected.is_empty() {
@@ -1125,7 +1134,6 @@ impl ClientProjectionSession {
             }
         }
         if model_leg_completed
-            && !has_completed_thinking
             && let Some((index, item)) = self
                 .synthetic_buffered_thinking_item()
                 .or_else(|| self.synthetic_post_text_thinking_item())
@@ -5380,6 +5388,55 @@ mod tests {
         assert_eq!(
             activity.marker_reference(),
             Some(platform.reference.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn unindexed_thinking_closes_before_indexed_redacted_thinking_item_done() {
+        let (mut session, _, _) =
+            projection_session_fixture("anthropic-redacted-after-thinking").await;
+        session.begin_model_leg(
+            ThinkingCarrierFacts {
+                indexed: false,
+                may_be_protected: true,
+                stream_unprotected_summaries: false,
+            },
+            Vec::new(),
+            None,
+        );
+        let batches = session
+            .project_live_deltas(
+                vec![
+                    AiStreamDelta::ThinkingDelta("R1 private reasoning.".into()),
+                    AiStreamDelta::ThinkingSignature("EqoBCk_SIG_R1".into()),
+                    AiStreamDelta::ItemDone {
+                        index: 1,
+                        item: AiItem {
+                            role: Role::Assistant,
+                            content: MessageContent::Blocks(vec![ContentBlock::RedactedThinking {
+                                data: "REDACTED_BLOB_1".into(),
+                            }]),
+                            tool_calls: None,
+                            tool_call_id: None,
+                            meta: None,
+                        },
+                    },
+                    AiStreamDelta::Done {
+                        stop_reason: "tool_use".into(),
+                    },
+                ],
+                true,
+            )
+            .await
+            .expect("unindexed thinking followed by indexed redacted_thinking must not deadlock");
+        let refs: Vec<&str> = batches
+            .iter()
+            .flat_map(|batch| batch.references.iter().map(|r| r.reference.as_str()))
+            .collect();
+        assert_eq!(
+            refs.len(),
+            2,
+            "both signed thinking and redacted_thinking must persist distinct markers: {refs:?}"
         );
     }
 }

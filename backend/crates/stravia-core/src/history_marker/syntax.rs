@@ -350,14 +350,27 @@ fn scalar_block(kind: &ScalarKind, text: String) -> ContentBlock {
 }
 
 fn parse_scalar(text: &str, kind: ScalarKind) -> Vec<CarrierAtom> {
+    let strip_activity = matches!(
+        kind,
+        ScalarKind::Thinking | ScalarKind::ReasoningSummary | ScalarKind::ReasoningContent
+    );
     let tokens = tokenize_private_syntax(text);
     let mut atoms = Vec::new();
     let mut index = 0;
     while index < tokens.len() {
         match &tokens[index] {
             PrivateToken::Visible(text) => {
-                if !text.is_empty() {
-                    atoms.push(CarrierAtom::Visible(scalar_block(&kind, text.clone())));
+                let effective = if strip_activity {
+                    match stravia_runtime_contract::protocol::ir::strip_stravia_activity_lines(text)
+                    {
+                        Some(cleaned) => cleaned,
+                        None => text.clone(),
+                    }
+                } else {
+                    text.clone()
+                };
+                if !effective.is_empty() {
+                    atoms.push(CarrierAtom::Visible(scalar_block(&kind, effective)));
                 }
                 index += 1;
             }
@@ -867,6 +880,22 @@ fn projection_source_text(source: &ContentBlock) -> &str {
     }
 }
 
+fn strip_redundant_reasoning_meta(
+    meta: &mut Option<Box<stravia_runtime_contract::protocol::ir::AiItemMetadata>>,
+) {
+    let Some(entry) = meta.as_mut() else {
+        return;
+    };
+    for field in ["reasoning_content", "reasoning"] {
+        if entry.get(field).is_some_and(serde_json::Value::is_string) {
+            let _ = entry.remove_extension(field);
+        }
+    }
+    if **entry == stravia_runtime_contract::protocol::ir::AiItemMetadata::default() {
+        *meta = None;
+    }
+}
+
 fn legacy_cleaned_item(original: &AiItem, atoms: &[CarrierAtom]) -> Option<AiItem> {
     let visible = atoms
         .iter()
@@ -899,12 +928,16 @@ fn legacy_cleaned_item(original: &AiItem, atoms: &[CarrierAtom]) -> Option<AiIte
     } else {
         MessageContent::Blocks(visible)
     };
+    let mut meta = original.meta.clone();
+    if matches!(original.content, MessageContent::Blocks(_)) {
+        strip_redundant_reasoning_meta(&mut meta);
+    }
     Some(AiItem {
         role: original.role,
         content,
         tool_calls: original.tool_calls.clone(),
         tool_call_id: original.tool_call_id.clone(),
-        meta: original.meta.clone(),
+        meta,
     })
 }
 
@@ -953,6 +986,9 @@ async fn materialize_parsed_item(
 ) -> Result<(), HistoryMarkerError> {
     let output_start = context.resolved_items.len();
     let mut meta = original.meta.clone();
+    if matches!(original.content, MessageContent::Blocks(_)) {
+        strip_redundant_reasoning_meta(&mut meta);
+    }
     let mut remaining_calls = original.tool_calls.take().unwrap_or_default();
     for atom in atoms {
         match atom {
@@ -1584,6 +1620,35 @@ mod tests {
                 .iter()
                 .any(|atom| matches!(atom, CarrierAtom::Visible(_))),
             "pure Stravia synthetic reasoning summary must be dropped on replay"
+        );
+
+        // 5. Activity line immediately following a projection delimiter on the same line
+        //    must still be stripped without leaving synthetic visible residue.
+        let glued_thinking = AiItem::thinking(
+            format!(
+                "{}[Stravia · StraviaRead] 检索历史\n[Stravia · StraviaRead] ✓ 检索历史 (4ms)\n<!--sh:{REFERENCE}-->\n",
+                render_preview_projection_span(REFERENCE, 0, "Real private thought."),
+            ),
+            None,
+        );
+        let glued_atoms = atoms_of(glued_thinking);
+        assert!(
+            !glued_atoms.iter().any(|atom| matches!(
+                atom,
+                CarrierAtom::Visible(ContentBlock::Thinking { thinking, .. })
+                    if thinking.contains("[Stravia ·")
+            )),
+            "glued synthetic activity line must be stripped after delimiter tokenization: {glued_atoms:?}"
+        );
+        assert!(
+            glued_atoms
+                .iter()
+                .any(|atom| matches!(atom, CarrierAtom::Projection { reference, .. } if reference == REFERENCE))
+        );
+        assert!(
+            glued_atoms
+                .iter()
+                .any(|atom| matches!(atom, CarrierAtom::Marker(r) if r == REFERENCE))
         );
     }
 }

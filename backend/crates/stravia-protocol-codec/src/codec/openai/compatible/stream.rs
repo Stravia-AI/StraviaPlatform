@@ -203,9 +203,10 @@ impl OpenAIResponseFormatter {
         } else {
             Some("tool_calls")
         };
+        let (reasoning, content) = openai_projected_text_parts(resp);
         let mut message = serde_json::json!({
             "role": "assistant",
-            "content": resp.output_text(),
+            "content": content,
         });
         let refusal = resp.refusal_text();
         if !refusal.is_empty() {
@@ -214,7 +215,6 @@ impl OpenAIResponseFormatter {
                 .expect("message is an object")
                 .insert("refusal".into(), Value::String(refusal));
         }
-        let reasoning = visible_reasoning_text(resp);
         if !reasoning.is_empty() {
             message
                 .as_object_mut()
@@ -285,29 +285,80 @@ impl OpenAIResponseFormatter {
     }
 }
 
-fn visible_reasoning_text(resp: &AiResponse) -> String {
+fn openai_projected_text_parts(resp: &AiResponse) -> (String, String) {
     let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut post_text = false;
     for item in &resp.items {
-        if let Some((text, _)) = item.thinking_ref() {
-            reasoning.push_str(text);
-        } else if let Some((summary, content, _)) = item.reasoning_ref() {
-            for text in summary.iter().chain(content) {
-                reasoning.push_str(text);
-            }
-        } else if let Some(activity) = item.platform_tool_activity_ref()
-            && !activity.hidden
-        {
-            let lines = stravia_runtime_contract::protocol::ir::format_activity_lines(activity);
-            if !lines.is_empty() {
-                if !reasoning.is_empty() && !reasoning.ends_with('\n') {
-                    reasoning.push('\n');
+        if item.role != Role::Assistant {
+            continue;
+        }
+        match &item.content {
+            MessageContent::Text(text) => {
+                if !text.is_empty() {
+                    content.push_str(text);
+                    post_text = true;
                 }
-                reasoning.push_str(&lines);
-                reasoning.push('\n');
+            }
+            MessageContent::Blocks(blocks) => {
+                for block in blocks {
+                    match block {
+                        ContentBlock::Thinking { thinking, .. } => {
+                            reasoning.push_str(thinking);
+                        }
+                        ContentBlock::Reasoning {
+                            summary,
+                            content: r_content,
+                            ..
+                        } => {
+                            for text in summary.iter().chain(r_content) {
+                                reasoning.push_str(text);
+                            }
+                        }
+                        ContentBlock::PlatformToolActivity(activity) => {
+                            if !activity.hidden {
+                                let lines =
+                                    stravia_runtime_contract::protocol::ir::format_activity_lines(
+                                        activity,
+                                    );
+                                if !lines.is_empty() {
+                                    if !reasoning.is_empty() && !reasoning.ends_with('\n') {
+                                        reasoning.push('\n');
+                                    }
+                                    reasoning.push_str(&lines);
+                                    reasoning.push('\n');
+                                }
+                            }
+                            if let Some(marker) = activity
+                                .history_marker
+                                .as_deref()
+                                .filter(|marker| !marker.is_empty())
+                            {
+                                if post_text {
+                                    content.push_str(marker);
+                                    content.push('\n');
+                                } else {
+                                    if !reasoning.is_empty() && !reasoning.ends_with('\n') {
+                                        reasoning.push('\n');
+                                    }
+                                    reasoning.push_str(marker);
+                                    reasoning.push('\n');
+                                }
+                            }
+                        }
+                        ContentBlock::Text { text, .. } => {
+                            if !text.is_empty() {
+                                content.push_str(text);
+                                post_text = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
-    reasoning
+    (reasoning, content)
 }
 
 fn empty_reasoning_metadata(resp: &AiResponse) -> Option<&Value> {
@@ -318,8 +369,7 @@ fn empty_reasoning_metadata(resp: &AiResponse) -> Option<&Value> {
 }
 
 pub fn client_history_output_item(resp: &AiResponse) -> AiItem {
-    let reasoning = visible_reasoning_text(resp);
-    let output = resp.output_text();
+    let (reasoning, output) = openai_projected_text_parts(resp);
     let mut blocks = Vec::with_capacity(2);
     if !reasoning.is_empty() {
         blocks.push(ContentBlock::Thinking {
@@ -791,6 +841,8 @@ pub struct OpenAIStreamFormatter {
     model: String,
     saw_tool_call: bool,
     saw_reasoning: bool,
+    reasoning_ends_with_newline: bool,
+    saw_content_text: bool,
     native_choices_seen: bool,
     native_choice_index: u64,
     pending_done: bool,
@@ -811,11 +863,24 @@ impl OpenAIStreamFormatter {
             model: String::new(),
             saw_tool_call: false,
             saw_reasoning: false,
+            reasoning_ends_with_newline: true,
+            saw_content_text: false,
             native_choices_seen: false,
             native_choice_index: 0,
             pending_done: false,
             pending_activities: std::collections::HashMap::new(),
         }
+    }
+
+    fn format_reasoning_line(&mut self, line: &str) -> String {
+        let prefix = if self.saw_reasoning && !self.reasoning_ends_with_newline {
+            "\n"
+        } else {
+            ""
+        };
+        self.saw_reasoning = true;
+        self.reasoning_ends_with_newline = true;
+        format!("{prefix}{line}\n")
     }
 }
 
@@ -876,7 +941,10 @@ impl OpenAIStreamFormatter {
                 AiStreamDelta::ThinkingDelta(text)
                 | AiStreamDelta::ThinkingDeltaWithMetadata { text, .. }
                 | AiStreamDelta::ReasoningSummaryDelta { text, .. } => {
-                    self.saw_reasoning |= !text.is_empty();
+                    if !text.is_empty() {
+                        self.saw_reasoning = true;
+                        self.reasoning_ends_with_newline = text.ends_with('\n');
+                    }
                     let chunk = serde_json::json!({
                         "id": self.id,
                         "object": "chat.completion.chunk",
@@ -892,13 +960,11 @@ impl OpenAIStreamFormatter {
                     title,
                     ..
                 } => {
-                    self.saw_reasoning = true;
-                    let line = format!(
-                        "{}\n",
+                    let raw_line =
                         stravia_runtime_contract::protocol::ir::format_activity_start_line(
-                            tool_name, title
-                        )
-                    );
+                            tool_name, title,
+                        );
+                    let line = self.format_reasoning_line(&raw_line);
                     self.pending_activities
                         .insert(activity_id.clone(), (tool_name.clone(), title.clone()));
                     let chunk = serde_json::json!({
@@ -915,20 +981,18 @@ impl OpenAIStreamFormatter {
                     message,
                     ..
                 } => {
-                    self.saw_reasoning = true;
                     let tool_name = self
                         .pending_activities
                         .get(activity_id)
                         .map(|(tool, _)| tool.as_str())
                         .unwrap_or("Tool");
-                    let line = format!(
-                        "{}\n",
+                    let raw_line =
                         stravia_runtime_contract::protocol::ir::format_activity_progress_line(
                             tool_name,
                             phase,
-                            message.as_deref()
-                        )
-                    );
+                            message.as_deref(),
+                        );
+                    let line = self.format_reasoning_line(&raw_line);
                     let chunk = serde_json::json!({
                         "id": self.id,
                         "object": "chat.completion.chunk",
@@ -944,6 +1008,7 @@ impl OpenAIStreamFormatter {
                     status,
                     result,
                     elapsed_ms,
+                    history_marker,
                     hidden,
                     ..
                 } => {
@@ -952,7 +1017,6 @@ impl OpenAIStreamFormatter {
                         && *status
                             != stravia_runtime_contract::protocol::ir::PlatformToolActivityStatus::Running
                     {
-                        self.saw_reasoning = true;
                         let eff_tool = tool_name
                             .as_deref()
                             .or_else(|| prev.as_ref().map(|(tool, _)| tool.as_str()))
@@ -961,16 +1025,15 @@ impl OpenAIStreamFormatter {
                             .as_deref()
                             .or_else(|| prev.as_ref().map(|(_, title)| title.as_str()))
                             .unwrap_or("");
-                        let line = format!(
-                            "{}\n",
+                        let raw_line =
                             stravia_runtime_contract::protocol::ir::format_activity_done_line(
                                 eff_tool,
                                 eff_title,
                                 *status,
                                 result.as_ref(),
                                 Some(*elapsed_ms),
-                            )
-                        );
+                            );
+                        let line = self.format_reasoning_line(&raw_line);
                         let chunk = serde_json::json!({
                             "id": self.id,
                             "object": "chat.completion.chunk",
@@ -979,8 +1042,31 @@ impl OpenAIStreamFormatter {
                         });
                         events.push(SseEvent::new(None, chunk.to_string()));
                     }
+                    if let Some(marker) = history_marker
+                        .as_deref()
+                        .filter(|marker| !marker.is_empty())
+                    {
+                        let chunk = if self.saw_content_text {
+                            serde_json::json!({
+                                "id": self.id,
+                                "object": "chat.completion.chunk",
+                                "model": self.model,
+                                "choices": [{"index": self.native_choice_index, "delta": {"content": format!("{marker}\n")}, "finish_reason": null}]
+                            })
+                        } else {
+                            let line = self.format_reasoning_line(marker);
+                            serde_json::json!({
+                                "id": self.id,
+                                "object": "chat.completion.chunk",
+                                "model": self.model,
+                                "choices": [{"index": self.native_choice_index, "delta": {"reasoning_content": line}, "finish_reason": null}]
+                            })
+                        };
+                        events.push(SseEvent::new(None, chunk.to_string()));
+                    }
                 }
                 AiStreamDelta::TextDeltaWithMetadata { text, logprobs, .. } => {
+                    self.saw_content_text |= !text.is_empty();
                     let mut chunk = serde_json::json!({
                         "id": self.id, "object": "chat.completion.chunk", "model": self.model,
                         "choices": [{"index": self.native_choice_index, "delta": {"content": text}, "finish_reason": null}]
@@ -991,6 +1077,7 @@ impl OpenAIStreamFormatter {
                     events.push(SseEvent::new(None, chunk.to_string()));
                 }
                 AiStreamDelta::TextDelta(text) => {
+                    self.saw_content_text |= !text.is_empty();
                     let chunk = serde_json::json!({
                         "id": self.id,
                         "object": "chat.completion.chunk",

@@ -56,7 +56,7 @@ pub fn is_stravia_activity_line(line: &str) -> bool {
     let trimmed = line.trim();
     trimmed
         .strip_prefix(STRAVIA_ACTIVITY_LINE_PREFIX)
-        .is_some_and(|rest| rest.contains("] "))
+        .is_some_and(|rest| rest.ends_with(']') || rest.contains("] "))
 }
 
 /// Strip Stravia-synthesized plain-text activity lines from inbound reasoning text.
