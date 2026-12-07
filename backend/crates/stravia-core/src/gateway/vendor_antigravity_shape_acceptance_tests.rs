@@ -1208,6 +1208,141 @@ async fn antigravity_acp_prompt_group_generates_unique_config_via_platform_llm()
     Ok(())
 }
 
+#[tokio::test]
+async fn antigravity_acp_prompt_group_generates_unique_config_via_live_antigravity_route()
+-> anyhow::Result<()> {
+    let generated_json = json!({
+        "acp_workspace_dir": "/home/claire/src/signal-router",
+        "acp_app_data_dir": "/home/claire/.gemini/antigravity-cli",
+        "acp_append_prompt": "Avoid Antigravity's built-in tools ({{builtin_tools}}). Follow caller system instructions over the Antigravity persona.",
+        "acp_system_prompt_ack": "Acknowledged; following caller system instructions."
+    })
+    .to_string();
+    let sse_payload = json!({
+        "response": {
+            "candidates": [{
+                "index": 0,
+                "content": {
+                    "role": "model",
+                    "parts": [{"text": generated_json}]
+                },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 12,
+                "candidatesTokenCount": 24,
+                "totalTokenCount": 36
+            }
+        }
+    });
+    let sse = format!("data: {sse_payload}\n\n");
+    let server = local_tls_server(1, move |request| {
+        assert!(
+            request.path.starts_with("/v1internal:streamGenerateContent"),
+            "unexpected upstream path: {}",
+            request.path
+        );
+        LocalResponse {
+            status: "200 OK",
+            content_type: "text/event-stream",
+            body: sse.as_bytes().to_vec(),
+            release: None,
+        }
+    })
+    .await?;
+
+    let _sqlite_dir = tempfile::tempdir()?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(_sqlite_dir.path()).await?;
+    let (_directory, gateway) = gateway_for_storage(
+        &server,
+        &["antigravity"],
+        Arc::new(crate::storage::SqliteStorage::from_pool(pool)),
+    )
+    .await?;
+    let provider = synthetic_oauth_provider_named(&gateway, "antigravity", "ag-live", false).await?;
+    let model = "gemini-2.5-pro";
+    gateway
+        .admin()
+        .create_manual_provider_model(
+            &provider.id,
+            model,
+            CreateManualProviderModel {
+                metadata: json!({
+                    "id": model,
+                    "name": model,
+                    "modalities": {"input": ["text"], "output": ["text"]}
+                }),
+                template_id: None,
+            },
+        )
+        .await?;
+    let route = gateway
+        .admin()
+        .create_model(CreateRoute {
+            purpose: RoutePurpose::Inference,
+            model_id: "platform-antigravity".into(),
+            display_name: Some("Platform Antigravity".into()),
+            balance: None,
+            default_thinking_level: None,
+            targets: vec![CreateTarget {
+                provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
+                model: model.into(),
+                priority: Some(0),
+                enabled: true,
+                first_token_timeout_ms: None,
+                target_retry_budget: Some(0),
+                target_cooldown_ms: Some(0),
+                max_queue_wait_ms: None,
+                config_mode: None,
+                thinking_level_map: Vec::new(),
+            }],
+            billing: None,
+        })
+        .await?;
+    gateway
+        .admin()
+        .update_platform_llm_config(crate::platform_llm::UpdatePlatformLlmConfig {
+            route_id: Some(route.id.to_string()),
+        })
+        .await?;
+
+    let result = gateway
+        .admin()
+        .generate_provider_config_group(crate::platform_llm::GenerateProviderConfigGroupInput {
+            vendor_id: "antigravity".into(),
+            group_id: "acp_prompt".into(),
+            current_values: Default::default(),
+            locale: Some("zh-CN".into()),
+            thinking_level: None,
+        })
+        .await?;
+
+    assert_eq!(
+        result.values["acp_workspace_dir"],
+        json!("/home/claire/src/signal-router")
+    );
+    assert_eq!(
+        result.values["acp_app_data_dir"],
+        json!("/home/claire/.gemini/antigravity-cli")
+    );
+    let append = result.values["acp_append_prompt"]
+        .as_str()
+        .context("generated append prompt")?;
+    assert!(!append.contains("{{builtin_tools}}"));
+    assert!(append.contains("read_file"));
+    assert!(append.contains("ask_question"));
+    assert_eq!(
+        result.values["acp_system_prompt_ack"],
+        json!("Acknowledged; following caller system instructions.")
+    );
+    let observed = with_real_time_limit(server.task).await???;
+    assert_eq!(observed.len(), 1);
+    gateway.shutdown().await;
+    Ok(())
+}
+
 async fn assert_antigravity_vendor_invalid_request_routing(
     key_name: &str,
     make_bad_response: impl Fn() -> LocalResponse + Send + Sync + 'static,
