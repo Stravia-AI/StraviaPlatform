@@ -40,29 +40,40 @@ jobs:
           REGISTRY_USER: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
           REGISTRY_TOKEN: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          printf '%s\n' "${REGISTRY_TOKEN}" | docker login "${REGISTRY_HOST}" -u "${REGISTRY_USER}" --password-stdin
+          bash .github/scripts/retry_transient.sh \
+            --attempts 4 \
+            --base-delay 5 \
+            --label "docker login ${REGISTRY_HOST}" \
+            --stdin-env REGISTRY_TOKEN \
+            -- \
+            docker login "${REGISTRY_HOST}" -u "${REGISTRY_USER}" --password-stdin
 
       - name: Build and push git.stravia.cn/stravia/stravia-ci:x64
         env:
           IMAGE: git.stravia.cn/stravia/stravia-ci
           SHORT_SHA: ${{ github.sha }}
         run: |
-          docker buildx build \
-            --platform linux/amd64 \
-            --file .github/docker/ci.Dockerfile \
-            --target x64 \
-            --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu/ \
-            --build-arg APT_MIRROR_PORTS=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ \
-            --build-arg NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
-            --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
-            --cache-from=type=registry,ref=${IMAGE}:buildcache \
-            --cache-to=type=registry,ref=${IMAGE}:buildcache,mode=max \
-            --tag "${IMAGE}:x64" \
-            --tag "${IMAGE}:x64-${SHORT_SHA:0:12}" \
-            --provenance=false \
-            --sbom=false \
-            --push \
-            .
+          bash .github/scripts/retry_transient.sh \
+            --attempts 4 \
+            --base-delay 10 \
+            --label "docker buildx push ${IMAGE}:x64" \
+            -- \
+            docker buildx build \
+              --platform linux/amd64 \
+              --file .github/docker/ci.Dockerfile \
+              --target x64 \
+              --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu/ \
+              --build-arg APT_MIRROR_PORTS=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ \
+              --build-arg NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
+              --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+              --cache-from=type=registry,ref=${IMAGE}:buildcache \
+              --cache-to=type=registry,ref=${IMAGE}:buildcache,mode=max \
+              --tag "${IMAGE}:x64" \
+              --tag "${IMAGE}:x64-${SHORT_SHA:0:12}" \
+              --provenance=false \
+              --sbom=false \
+              --push \
+              .
 
       - name: Build and push git.stravia.cn/stravia/stravia-ci:macos-cross
         env:
@@ -71,69 +82,84 @@ jobs:
           MACOS_SDK_URL: ${{ vars.MACOS_SDK_URL || 'https://github.com/joseluisq/macosx-sdks/releases/download/15.5/MacOSX15.5.sdk.tar.xz' }}
           MACOS_SDK_SHA256: ${{ vars.MACOS_SDK_SHA256 || 'c15cf0f3f17d714d1aa5a642da8e118db53d79429eb015771ba816aa7c6c1cbd' }}
         run: |
-          docker buildx build \
-            --platform linux/amd64 \
-            --file .github/docker/ci.Dockerfile \
-            --target macos-cross \
-            --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu/ \
-            --build-arg APT_MIRROR_PORTS=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ \
-            --build-arg NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
-            --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
-            --build-arg "MACOS_SDK_URL=${MACOS_SDK_URL}" \
-            --build-arg "MACOS_SDK_SHA256=${MACOS_SDK_SHA256}" \
-            --cache-from=type=registry,ref=${IMAGE}:buildcache \
-            --cache-from=type=registry,ref=${IMAGE}:buildcache-macos-cross \
-            --cache-to=type=registry,ref=${IMAGE}:buildcache-macos-cross,mode=max \
-            --tag "${IMAGE}:macos-cross" \
-            --tag "${IMAGE}:macos-cross-${SHORT_SHA:0:12}" \
-            --provenance=false \
-            --sbom=false \
-            --push \
-            .
+          bash .github/scripts/retry_transient.sh \
+            --attempts 4 \
+            --base-delay 10 \
+            --label "docker buildx push ${IMAGE}:macos-cross" \
+            -- \
+            docker buildx build \
+              --platform linux/amd64 \
+              --file .github/docker/ci.Dockerfile \
+              --target macos-cross \
+              --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu/ \
+              --build-arg APT_MIRROR_PORTS=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ \
+              --build-arg NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
+              --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+              --build-arg "MACOS_SDK_URL=${MACOS_SDK_URL}" \
+              --build-arg "MACOS_SDK_SHA256=${MACOS_SDK_SHA256}" \
+              --cache-from=type=registry,ref=${IMAGE}:buildcache \
+              --cache-from=type=registry,ref=${IMAGE}:buildcache-macos-cross \
+              --cache-to=type=registry,ref=${IMAGE}:buildcache-macos-cross,mode=max \
+              --tag "${IMAGE}:macos-cross" \
+              --tag "${IMAGE}:macos-cross-${SHORT_SHA:0:12}" \
+              --provenance=false \
+              --sbom=false \
+              --push \
+              .
 
       - name: Build and push git.stravia.cn/stravia/stravia-ci:arm64-desktop
         env:
           IMAGE: git.stravia.cn/stravia/stravia-ci
           SHORT_SHA: ${{ github.sha }}
         run: |
-          docker buildx build \
-            --platform linux/amd64 \
-            --file .github/docker/ci.Dockerfile \
-            --target arm64-desktop \
-            --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu/ \
-            --build-arg APT_MIRROR_PORTS=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ \
-            --build-arg NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
-            --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
-            --cache-from=type=registry,ref=${IMAGE}:buildcache \
-            --cache-from=type=registry,ref=${IMAGE}:buildcache-arm64-desktop \
-            --cache-to=type=registry,ref=${IMAGE}:buildcache-arm64-desktop,mode=max \
-            --tag "${IMAGE}:arm64-desktop" \
-            --tag "${IMAGE}:arm64-desktop-${SHORT_SHA:0:12}" \
-            --provenance=false \
-            --sbom=false \
-            --push \
-            .
+          bash .github/scripts/retry_transient.sh \
+            --attempts 4 \
+            --base-delay 10 \
+            --label "docker buildx push ${IMAGE}:arm64-desktop" \
+            -- \
+            docker buildx build \
+              --platform linux/amd64 \
+              --file .github/docker/ci.Dockerfile \
+              --target arm64-desktop \
+              --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu/ \
+              --build-arg APT_MIRROR_PORTS=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/ \
+              --build-arg NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
+              --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+              --cache-from=type=registry,ref=${IMAGE}:buildcache \
+              --cache-from=type=registry,ref=${IMAGE}:buildcache-arm64-desktop \
+              --cache-to=type=registry,ref=${IMAGE}:buildcache-arm64-desktop,mode=max \
+              --tag "${IMAGE}:arm64-desktop" \
+              --tag "${IMAGE}:arm64-desktop-${SHORT_SHA:0:12}" \
+              --provenance=false \
+              --sbom=false \
+              --push \
+              .
 
       - name: Build and push git.stravia.cn/stravia/stravia-ci:nix
         env:
           IMAGE: git.stravia.cn/stravia/stravia-ci
           SHORT_SHA: ${{ github.sha }}
         run: |
-          docker buildx build \
-            --platform linux/amd64 \
-            --file .github/docker/ci.Dockerfile \
-            --target nix \
-            --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu/ \
-            --build-arg NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
-            --build-arg "NIX_SUBSTITUTER_MIRROR=https://mirror.sjtu.edu.cn/nix-channels/store?priority=25" \
-            --cache-from="type=registry,ref=${IMAGE}:buildcache-nix" \
-            --cache-to="type=registry,ref=${IMAGE}:buildcache-nix,mode=max" \
-            --tag "${IMAGE}:nix" \
-            --tag "${IMAGE}:nix-${SHORT_SHA:0:12}" \
-            --provenance=false \
-            --sbom=false \
-            --push \
-            .
+          bash .github/scripts/retry_transient.sh \
+            --attempts 4 \
+            --base-delay 10 \
+            --label "docker buildx push ${IMAGE}:nix" \
+            -- \
+            docker buildx build \
+              --platform linux/amd64 \
+              --file .github/docker/ci.Dockerfile \
+              --target nix \
+              --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu/ \
+              --build-arg NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release \
+              --build-arg "NIX_SUBSTITUTER_MIRROR=https://mirror.sjtu.edu.cn/nix-channels/store?priority=25" \
+              --cache-from="type=registry,ref=${IMAGE}:buildcache-nix" \
+              --cache-to="type=registry,ref=${IMAGE}:buildcache-nix,mode=max" \
+              --tag "${IMAGE}:nix" \
+              --tag "${IMAGE}:nix-${SHORT_SHA:0:12}" \
+              --provenance=false \
+              --sbom=false \
+              --push \
+              .
 
   sync-gcp-oci-cache:
     name: Sync CI images to GCP GCS OCI cache (127.0.0.1:5000)

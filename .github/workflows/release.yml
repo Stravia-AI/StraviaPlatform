@@ -1899,7 +1899,12 @@ jobs:
           set -euo pipefail
           [[ -n "${GITHUB_TOKEN}" ]] || { echo 'Missing RELEASE_GITHUB_TOKEN secret' >&2; exit 1; }
           auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')"
-          git -c "http.extraheader=${auth_header}" push \
+          bash .github/scripts/retry_transient.sh \
+            --attempts 4 \
+            --base-delay 5 \
+            --label "git push tag ${TAG_NAME}" \
+            -- \
+            git -c "http.extraheader=${auth_header}" push \
             "${GITHUB_RELEASE_SERVER_URL}/${GITHUB_REPOSITORY}.git" \
             "refs/tags/${TAG_NAME}:refs/tags/${TAG_NAME}"
 
@@ -2003,7 +2008,13 @@ jobs:
         run: |
           set -euo pipefail
           [[ -n "${REGISTRY_PASS}" ]] || { echo 'Missing CONTAINER_REGISTRY_TOKEN (or RELEASE_GITHUB_TOKEN) secret' >&2; exit 1; }
-          printf '%s\n' "${REGISTRY_PASS}" | docker login "${CONTAINER_REGISTRY}" -u "${REGISTRY_USER}" --password-stdin
+          bash .github/scripts/retry_transient.sh \
+            --attempts 4 \
+            --base-delay 5 \
+            --label "docker login ${CONTAINER_REGISTRY}" \
+            --stdin-env REGISTRY_PASS \
+            -- \
+            docker login "${CONTAINER_REGISTRY}" -u "${REGISTRY_USER}" --password-stdin
 
       - name: Build and push multi-architecture image from prebuilt Linux binaries
         shell: bash
@@ -2015,26 +2026,36 @@ jobs:
         run: |
           set -euo pipefail
           image_name="${IMAGE_NAME,,}"
-          docker buildx build \
-            --file .github/docker/release.Dockerfile \
-            --platform linux/amd64,linux/arm64 \
-            --push \
-            --provenance=false \
-            --sbom=false \
-            --label "org.opencontainers.image.source=${GITHUB_RELEASE_SERVER_URL}/${GITHUB_RELEASE_REPOSITORY}" \
-            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            --label "org.opencontainers.image.version=${VERSION}" \
-            --label "org.opencontainers.image.licenses=AGPL-3.0-only" \
-            --tag "${image_name}:${VERSION}" \
-            docker-context
+          bash .github/scripts/retry_transient.sh \
+            --attempts 4 \
+            --base-delay 10 \
+            --label "docker buildx push ${image_name}:${VERSION}" \
+            -- \
+            docker buildx build \
+              --file .github/docker/release.Dockerfile \
+              --platform linux/amd64,linux/arm64 \
+              --push \
+              --provenance=false \
+              --sbom=false \
+              --label "org.opencontainers.image.source=${GITHUB_RELEASE_SERVER_URL}/${GITHUB_RELEASE_REPOSITORY}" \
+              --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+              --label "org.opencontainers.image.version=${VERSION}" \
+              --label "org.opencontainers.image.licenses=AGPL-3.0-only" \
+              --tag "${image_name}:${VERSION}" \
+              docker-context
 
           if [[ "${PRERELEASE}" == "false" ]]; then
             # Server-side multi-arch manifest aliases avoid BuildKit stalling on extra tag uploads.
-            docker buildx imagetools create \
-              --tag "${image_name}:${MAJOR}.${MINOR}" \
-              --tag "${image_name}:${MAJOR}" \
-              --tag "${image_name}:latest" \
-              "${image_name}:${VERSION}"
+            bash .github/scripts/retry_transient.sh \
+              --attempts 4 \
+              --base-delay 5 \
+              --label "docker imagetools create ${image_name}:${VERSION}" \
+              -- \
+              docker buildx imagetools create \
+                --tag "${image_name}:${MAJOR}.${MINOR}" \
+                --tag "${image_name}:${MAJOR}" \
+                --tag "${image_name}:latest" \
+                "${image_name}:${VERSION}"
           fi
 
   # Build the x86_64-linux NixOS server package in parallel with other platform builds

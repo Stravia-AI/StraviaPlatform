@@ -16,6 +16,7 @@ in parallel while waiting on a reused `dev` CI run:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -256,7 +257,7 @@ def _fetch_with_retries(url: str, *, api_url: str, token: str, retries: int) -> 
             if exc.code not in TRANSIENT_HTTP_CODES or attempt + 1 >= retries:
                 raise
             last_error = exc
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
             if attempt + 1 >= retries:
                 raise
             last_error = exc
@@ -401,7 +402,7 @@ def wait_for_reused_run(
             )
             sleep_fn(poll_interval)
             continue
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
             if elapsed >= timeout_seconds:
                 print(
                     f"ERROR: failed to query reused CI run #{run_id} before timeout: {exc}",

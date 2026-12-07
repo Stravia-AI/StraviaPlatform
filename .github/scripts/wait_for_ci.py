@@ -9,6 +9,7 @@ Supports both Forgejo Actions and GitHub Actions REST API schemas.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -116,7 +117,7 @@ def wait_for_ci(
         elapsed = time.monotonic() - started
         try:
             runs = fetch_workflow_runs(api_url, repository, token)
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, json.JSONDecodeError) as exc:
             if elapsed >= timeout_seconds:
                 print(f"ERROR: failed to query CI status before timeout: {exc}", file=sys.stderr)
                 return 1
