@@ -935,6 +935,9 @@ fn execute_inner(
                     }
                     Err(failure) => {
                         if let Some(observer) = input.observer.as_ref() {
+                            let retryable = !failure.vendor_invalid_request
+                                && !request_level_failure(&failure)
+                                && failure_kind(&failure).is_some_and(|kind| kind.is_retryable());
                             observer.record_error_cause(crate::flight_recorder::ErrorCause {
                                 layer: "routing".into(),
                                 component: crate::router::selector::selected_target_key(&target),
@@ -942,7 +945,7 @@ fn execute_inner(
                                 plugin_digest: None,
                                 code: failure.error.code.clone(),
                                 kind: "attempt_failure".into(),
-                                retryable: true,
+                                retryable,
                                 http_status: failure.error.upstream_status,
                                 upstream_code: None,
                                 message: failure.error.message.clone(),
