@@ -25,9 +25,9 @@ use stravia_vendor_sdk::VendorGuest;
 use stravia_vendor_sdk::{
     AuthDescriptor, AuthFlow, AuthManualInput, AuthManualInputType, CANONICAL_FORMAT_VERSION,
     Capability, ChannelDescriptor, ConfigField, ConfigFieldKind, ConfigGroup, ConfigGroupGenerator,
-    ConfigGroupGeneratorPlaceholder, DataCompatibility, ErrorKind, FieldCondition, GuestHost,
-    NetworkDeclaration, Operation, OperationInput, OperationOutput, OriginDeclaration, PluginError,
-    ProviderDescriptor, ProviderSnapshot, VendorDescriptor, VendorKind,
+    DataCompatibility, ErrorKind, FieldCondition, GuestHost, NetworkDeclaration, Operation,
+    OperationInput, OperationOutput, OriginDeclaration, PluginError, ProviderDescriptor,
+    ProviderSnapshot, VendorDescriptor, VendorKind,
 };
 
 const VENDOR_ID: &str = "antigravity";
@@ -107,15 +107,7 @@ pub fn descriptor() -> VendorDescriptor {
                     label: messages::acp_prompt_generator_label(),
                     description: Some(messages::acp_prompt_generator_description()),
                     prompt: acp::CONFIG_GENERATOR_PROMPT.into(),
-                    placeholders: vec![ConfigGroupGeneratorPlaceholder {
-                        field: ACP_APPEND_PROMPT_OPTION.into(),
-                        token: acp::BUILTIN_TOOLS_PLACEHOLDER.into(),
-                        items: acp::builtin_tool_names(),
-                        separators: acp::BUILTIN_TOOL_LIST_SEPARATORS
-                            .into_iter()
-                            .map(str::to_owned)
-                            .collect(),
-                    }],
+                    placeholders: Vec::new(),
                 }),
             }],
             // `api_backend` 暂不暴露到管理端 config_fields：当前上游 `enable-inference-traffic-migration`
@@ -142,7 +134,7 @@ pub fn descriptor() -> VendorDescriptor {
                     description: Some(messages::acp_workspace_dir_description()),
                     kind: ConfigFieldKind::String { multiline: false },
                     required: false,
-                    default_json: Some(acp::DEFAULT_WORKSPACE_DIR.into()),
+                    default_json: None,
                     group: Some(ACP_PROMPT_GROUP.into()),
                     secret: false,
                     min: None,
@@ -160,7 +152,7 @@ pub fn descriptor() -> VendorDescriptor {
                     description: Some(messages::acp_app_data_dir_description()),
                     kind: ConfigFieldKind::String { multiline: false },
                     required: false,
-                    default_json: Some(acp::DEFAULT_APP_DATA_DIR.into()),
+                    default_json: None,
                     group: Some(ACP_PROMPT_GROUP.into()),
                     secret: false,
                     min: None,
@@ -178,7 +170,7 @@ pub fn descriptor() -> VendorDescriptor {
                     description: Some(messages::acp_append_prompt_description()),
                     kind: ConfigFieldKind::String { multiline: true },
                     required: false,
-                    default_json: Some(acp::DEFAULT_APPEND_PROMPT.into()),
+                    default_json: None,
                     group: Some(ACP_PROMPT_GROUP.into()),
                     secret: false,
                     min: None,
@@ -196,7 +188,7 @@ pub fn descriptor() -> VendorDescriptor {
                     description: Some(messages::acp_system_prompt_ack_description()),
                     kind: ConfigFieldKind::String { multiline: false },
                     required: false,
-                    default_json: Some(acp::DEFAULT_SYSTEM_PROMPT_ACK.into()),
+                    default_json: None,
                     group: Some(ACP_PROMPT_GROUP.into()),
                     secret: false,
                     min: None,

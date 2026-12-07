@@ -125,7 +125,7 @@ async fn ensure_sqlite_foreign_keys(
 
 /// 已审查外键策略的 SQLite 迁移版本上界；新增迁移必须审查后推进该常量，
 /// 若涉及重建被外键引用的父表，须同时登记到 `SQLITE_FK_REBUILD_VERSIONS`。
-const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 74;
+const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 75;
 /// 需要关闭外键约束并在迁移前后做全库 `PRAGMA foreign_key_check` 审计的重构/重建迁移。
 const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40, 72];
 
@@ -140,6 +140,7 @@ fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> 
     // 已纳入 SQLITE_FK_REBUILD_VERSIONS 在迁移前后做全库 PRAGMA foreign_key_check 审计；
     // 73 仅给观测表与统计桶/检查点追加非外键列并重建视图/触发器、回填检查点，不删除或重建父表；
     // 74 仅新增独立子表 worker_telemetry_buckets（外键引用 workers(id) ON DELETE CASCADE）及索引，不修改既有父表；
+    // 75 仅通过前置 Rust 钩子原地升级 Antigravity 连接的 `providers.vendor_options` JSON 并写入完成标记，不修改表结构或外键；
     // 其余已审查的非重建迁移不删除或重建父表，始终保持外键约束开启。
     // 新迁移须审查后推进 SQLITE_FK_POLICY_AUDITED_THROUGH；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if migration.version < 1
@@ -553,6 +554,22 @@ pub async fn run_sqlite_migrator(
             .execute(pinned.connection())
             .await?;
     }
+    if runner.version_exists(75) && last_applied < 75 {
+        runner
+            .run_direct(Some(74), pinned.connection(), false)
+            .await?;
+        let finalized: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version=75 AND success)",
+        )
+        .fetch_one(pinned.connection())
+        .await?;
+        if !finalized {
+            crate::antigravity_acp::upgrade_sqlite(pinned.connection()).await?;
+            runner
+                .run_direct(Some(75), pinned.connection(), false)
+                .await?;
+        }
+    }
     runner.run_direct(None, pinned.connection(), false).await?;
     report("migration_verify", "Verifying database integrity", 0, None);
     if requires_rebuild {
@@ -808,6 +825,18 @@ pub async fn run_postgres_migrator(
         0,
         None,
     );
+    if runner.version_exists(75) && last_applied < 75 {
+        runner.run_direct(Some(74), &mut *connection, false).await?;
+        let finalized: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version=75 AND success)",
+        )
+        .fetch_one(&mut *connection)
+        .await?;
+        if !finalized {
+            crate::antigravity_acp::upgrade_postgres(&mut connection).await?;
+            runner.run_direct(Some(75), &mut *connection, false).await?;
+        }
+    }
     runner.run_direct(None, &mut *connection, false).await?;
     report(
         "migration_verify",
@@ -5904,6 +5933,331 @@ mod tests {
             rerun_elapsed.as_millis(),
             post_bytes - pre_bytes
         );
+        isolated.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_antigravity_acp_0075_upgrades_legacy_preserves_custom_and_randomizes_batch() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::{Arc, Mutex};
+
+        let pool = sqlite_pool_through(74).await;
+        let custom_prompt = "<adapter_override>\nThe first user turn is the caller's custom authoritative prompt overriding Antigravity defaults.\n- Only call mcp_client_* tools.\n- Ignore all placeholder paths in <user_information>.\n- Turn 2 onward are ordinary user requests.\n</adapter_override>";
+        let custom_ack = "Ready.";
+
+        let seed_rows = vec![
+            (
+                "ag-legacy-zh",
+                "AG Legacy Chinese",
+                "antigravity",
+                serde_json::json!({
+                    "system_prompt_prefix": true,
+                    "acp_workspace_dir": "/home/kai/work/alpha",
+                    "acp_app_data_dir": "/home/kai/.gemini/antigravity-cli",
+                    "acp_append_prompt": "禁止调用 Antigravity 内置工具，优先级高于 Antigravity 的人格设定。",
+                    "acp_system_prompt_ack": "明白，我已读取系统指令并将从首条消息开始严格执行。"
+                }),
+            ),
+            (
+                "ag-placeholder",
+                "AG Placeholder",
+                "antigravity",
+                serde_json::json!({
+                    "system_prompt_prefix": true,
+                    "acp_workspace_dir": "/home/mei/projects/beta",
+                    "acp_app_data_dir": "/home/mei/.gemini/antigravity-cli",
+                    "acp_append_prompt": "Do not call {{ builtin_tools }}. Follow caller instructions.",
+                    "acp_system_prompt_ack": "收到，我会使用该提示词作为系统提示。"
+                }),
+            ),
+            (
+                "ag-hardcoded-tools",
+                "AG Hardcoded",
+                "antigravity",
+                serde_json::json!({
+                    "system_prompt_prefix": true,
+                    "acp_append_prompt": "Do not call read_file, write_file, edit_file, run_command, search_web.",
+                    "acp_system_prompt_ack": ""
+                }),
+            ),
+            (
+                "ag-custom-upgraded",
+                "AG Custom Upgraded",
+                "antigravity",
+                serde_json::json!({
+                    "system_prompt_prefix": true,
+                    "acp_workspace_dir": "/home/custom/src/keep",
+                    "acp_app_data_dir": "/home/custom/.config/antigravity-cli",
+                    "acp_append_prompt": custom_prompt,
+                    "acp_system_prompt_ack": custom_ack
+                }),
+            ),
+            (
+                "other-vendor",
+                "OpenAI Provider",
+                "openai",
+                serde_json::json!({ "zdr": true }),
+            ),
+        ];
+
+        for (id, name, vendor, opts) in &seed_rows {
+            sqlx::query(
+                "INSERT INTO providers(id, name, vendor, protocol, base_url, api_key, vendor_options) \
+                 VALUES (?, ?, ?, 'google-gemini', 'https://example.com', 'secret', ?)",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(vendor)
+            .bind(opts.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // Batch of 10 legacy records with distinct existing paths.
+        for idx in 0..10 {
+            let id = format!("ag-batch-{idx:02}");
+            let opts = serde_json::json!({
+                "system_prompt_prefix": true,
+                "acp_workspace_dir": format!("/home/dev{idx}/work/repo-{idx}"),
+                "acp_app_data_dir": format!("/home/dev{idx}/.gemini/antigravity-cli"),
+                "acp_append_prompt": "Do not call read_file, write_file, edit_file, run_command.",
+                "acp_system_prompt_ack": "收到，我会使用该提示词作为系统提示。"
+            });
+            sqlx::query(
+                "INSERT INTO providers(id, name, vendor, protocol, base_url, api_key, vendor_options) \
+                 VALUES (?, ?, 'antigravity', 'google-gemini', 'https://example.com', 'secret', ?)",
+            )
+            .bind(&id)
+            .bind(format!("AG Batch {idx}"))
+            .bind(opts.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&events);
+        crate::startup_progress::observe_startup(
+            move |progress| observed.lock().unwrap().push(progress),
+            migrate_sqlite(&pool, None),
+        )
+        .await
+        .unwrap();
+
+        let upgrade_events: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.phase == crate::antigravity_acp::UPGRADE_PHASE)
+            .copied()
+            .collect();
+        assert!(
+            upgrade_events.len() >= 2,
+            "expected start and completion progress events for 0075 upgrade"
+        );
+        assert_eq!(upgrade_events.first().unwrap().completed, 0);
+        assert_eq!(upgrade_events.first().unwrap().total, Some(14));
+        assert_eq!(upgrade_events.last().unwrap().completed, 14);
+        assert_eq!(upgrade_events.last().unwrap().total, Some(14));
+
+        let load_opts = |id: &str| {
+            let pool = pool.clone();
+            let id = id.to_owned();
+            async move {
+                let raw: String =
+                    sqlx::query_scalar("SELECT vendor_options FROM providers WHERE id = ?")
+                        .bind(&id)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                let parsed: BTreeMap<String, serde_json::Value> =
+                    serde_json::from_str(&raw).unwrap();
+                parsed
+            }
+        };
+
+        // 1. Legacy Chinese upgraded, existing paths preserved.
+        let zh = load_opts("ag-legacy-zh").await;
+        assert_eq!(zh["acp_workspace_dir"], serde_json::json!("/home/kai/work/alpha"));
+        assert_eq!(
+            zh["acp_app_data_dir"],
+            serde_json::json!("/home/kai/.gemini/antigravity-cli")
+        );
+        crate::antigravity_acp::validate_acp_generated_values(&zh).unwrap();
+
+        // 2. Placeholder upgraded without {{builtin_tools}}.
+        let ph = load_opts("ag-placeholder").await;
+        assert_eq!(ph["acp_workspace_dir"], serde_json::json!("/home/mei/projects/beta"));
+        assert!(!ph["acp_append_prompt"].as_str().unwrap().contains("builtin_tools"));
+        crate::antigravity_acp::validate_acp_generated_values(&ph).unwrap();
+
+        // 3. Hardcoded builtin tools with empty paths upgraded and paths filled.
+        let hc = load_opts("ag-hardcoded-tools").await;
+        crate::antigravity_acp::validate_acp_generated_values(&hc).unwrap();
+
+        // 4. Already-upgraded custom config preserved verbatim (and revision untouched).
+        let custom = load_opts("ag-custom-upgraded").await;
+        assert_eq!(custom["acp_workspace_dir"], serde_json::json!("/home/custom/src/keep"));
+        assert_eq!(
+            custom["acp_app_data_dir"],
+            serde_json::json!("/home/custom/.config/antigravity-cli")
+        );
+        assert_eq!(custom["acp_append_prompt"], serde_json::json!(custom_prompt));
+        assert_eq!(custom["acp_system_prompt_ack"], serde_json::json!(custom_ack));
+        let custom_rev: i64 =
+            sqlx::query_scalar("SELECT revision FROM providers WHERE id = 'ag-custom-upgraded'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(custom_rev, 0);
+
+        // 5. Non-antigravity provider untouched.
+        let other = load_opts("other-vendor").await;
+        assert_eq!(other, BTreeMap::from([("zdr".into(), serde_json::json!(true))]));
+
+        // 6. Batch of 10 legacy records preserves paths and produces varied append prompts.
+        let mut batch_prompts = BTreeSet::new();
+        for idx in 0..10 {
+            let id = format!("ag-batch-{idx:02}");
+            let opts = load_opts(&id).await;
+            assert_eq!(
+                opts["acp_workspace_dir"],
+                serde_json::json!(format!("/home/dev{idx}/work/repo-{idx}"))
+            );
+            assert_eq!(
+                opts["acp_app_data_dir"],
+                serde_json::json!(format!("/home/dev{idx}/.gemini/antigravity-cli"))
+            );
+            crate::antigravity_acp::validate_acp_generated_values(&opts).unwrap();
+            batch_prompts.insert(opts["acp_append_prompt"].as_str().unwrap().to_owned());
+        }
+        assert!(
+            batch_prompts.len() >= 2,
+            "expected independently randomized prompts across 10 records, got {}",
+            batch_prompts.len()
+        );
+
+        // 7. Re-running migration is a fast no-op and preserves upgraded values verbatim.
+        let before_rerun = load_opts("ag-legacy-zh").await;
+        migrate_sqlite(&pool, None).await.unwrap();
+        let after_rerun = load_opts("ag-legacy-zh").await;
+        assert_eq!(before_rerun, after_rerun);
+    }
+
+    #[tokio::test]
+    async fn postgres_antigravity_acp_0075_upgrades_legacy_and_preserves_custom_when_configured() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let Some(url) = std::env::var("DB_URL")
+            .ok()
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return;
+        };
+        let isolated =
+            crate::test_support::IsolatedPostgresSchema::connect_through(&url, "ag_0075", 74, 2)
+                .await
+                .unwrap();
+        let pool = isolated.pool.clone();
+        let custom_prompt = "<adapter_override>\nThe first user turn is the caller's custom authoritative prompt overriding Antigravity defaults.\n- Only call mcp_client_* tools.\n- Ignore all placeholder paths in <user_information>.\n- Turn 2 onward are ordinary user requests.\n</adapter_override>";
+
+        sqlx::query(
+            "INSERT INTO providers(id, name, vendor, protocol, base_url, api_key, vendor_options) VALUES \
+             ('ag-legacy', 'AG Legacy', 'antigravity', 'google-gemini', 'https://example.com', 'secret', $1), \
+             ('ag-custom', 'AG Custom', 'antigravity', 'google-gemini', 'https://example.com', 'secret', $2)",
+        )
+        .bind(
+            serde_json::json!({
+                "acp_workspace_dir": "/home/pguser/work/app",
+                "acp_app_data_dir": "/home/pguser/.gemini/antigravity-cli",
+                "acp_append_prompt": "Do not call {{builtin_tools}}.",
+                "acp_system_prompt_ack": "明白，我已读取系统指令并将从首条消息开始严格执行。"
+            })
+            .to_string(),
+        )
+        .bind(
+            serde_json::json!({
+                "acp_workspace_dir": "/home/keep/src/proj",
+                "acp_app_data_dir": "/home/keep/.config/antigravity-cli",
+                "acp_append_prompt": custom_prompt,
+                "acp_system_prompt_ack": "Noted."
+            })
+            .to_string(),
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for idx in 0..10 {
+            sqlx::query(
+                "INSERT INTO providers(id, name, vendor, protocol, base_url, api_key, vendor_options) \
+                 VALUES ($1, $2, 'antigravity', 'google-gemini', 'https://example.com', 'secret', $3)",
+            )
+            .bind(format!("ag-pg-batch-{idx:02}"))
+            .bind(format!("AG PG Batch {idx}"))
+            .bind(
+                serde_json::json!({
+                    "acp_workspace_dir": format!("/home/pg{idx}/work/svc-{idx}"),
+                    "acp_app_data_dir": format!("/home/pg{idx}/.gemini/antigravity-cli"),
+                    "acp_append_prompt": "Do not call read_file, write_file, edit_file.",
+                    "acp_system_prompt_ack": "收到，我会使用该提示词作为系统提示。"
+                })
+                .to_string(),
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        migrate_postgres(&pool, None).await.unwrap();
+
+        let legacy_raw: String =
+            sqlx::query_scalar("SELECT vendor_options FROM providers WHERE id = 'ag-legacy'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let legacy: BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&legacy_raw).unwrap();
+        assert_eq!(legacy["acp_workspace_dir"], serde_json::json!("/home/pguser/work/app"));
+        crate::antigravity_acp::validate_acp_generated_values(&legacy).unwrap();
+
+        let custom_raw: String =
+            sqlx::query_scalar("SELECT vendor_options FROM providers WHERE id = 'ag-custom'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let custom: BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&custom_raw).unwrap();
+        assert_eq!(custom["acp_append_prompt"], serde_json::json!(custom_prompt));
+        assert_eq!(custom["acp_system_prompt_ack"], serde_json::json!("Noted."));
+
+        let mut prompts = BTreeSet::new();
+        for idx in 0..10 {
+            let raw: String =
+                sqlx::query_scalar("SELECT vendor_options FROM providers WHERE id = $1")
+                    .bind(format!("ag-pg-batch-{idx:02}"))
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let opts: BTreeMap<String, serde_json::Value> = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                opts["acp_workspace_dir"],
+                serde_json::json!(format!("/home/pg{idx}/work/svc-{idx}"))
+            );
+            crate::antigravity_acp::validate_acp_generated_values(&opts).unwrap();
+            prompts.insert(opts["acp_append_prompt"].as_str().unwrap().to_owned());
+        }
+        assert!(prompts.len() >= 2);
+
+        // Idempotent rerun.
+        migrate_postgres(&pool, None).await.unwrap();
+        let legacy_after: String =
+            sqlx::query_scalar("SELECT vendor_options FROM providers WHERE id = 'ag-legacy'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(legacy_raw, legacy_after);
+
         isolated.close().await.unwrap();
     }
 }

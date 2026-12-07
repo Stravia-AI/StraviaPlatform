@@ -93,6 +93,10 @@ pub struct GenerateProviderConfigGroupInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerateProviderConfigGroupResult {
     pub values: BTreeMap<String, Value>,
+    /// True when the Platform Task Model failed validation or execution after retry
+    /// and the host fell back to a deterministic local randomized template.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback_applied: bool,
 }
 
 /// Specification for a single platform-internal text generation task.
