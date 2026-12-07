@@ -36,7 +36,7 @@ pub(crate) const UPDATER_URL_ENV: &str = "STRAVIA_UPDATER_URL";
 /// - Distinct from the plugin catalog distribution key (`ADR-0091`, `stravia-core`).
 /// - Used exclusively to authenticate `stravia-worker` core releases and EE `iris-bundle` packages.
 pub(crate) const OFFICIAL_WORKER_RUNTIME_MINISIGN_PUBLIC_KEY: &str =
-    "RWRTV1JUUEswMXN0cmF2aWEtd29ya2VyLXJ1bnRpbWUtbWluaXNpZ24x";
+    "RWR7jp4AmbaAFwWp2lgZ0L9yQK2l26ffRmY2gDJv7i2SaSN26ql0CZWt";
 
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 4 * 1024;
