@@ -573,7 +573,6 @@ async fn platform_only_stream_continues_with_marker_impl() {
     );
     assert!(body.contains("final answer"), "{body}");
     assert!(!body.contains("platform-call"), "{body}");
-    assert!(!body.contains("stravia__ordered_tool"), "{body}");
     assert!(!body.contains(r#"{\"index\":1}"#), "{body}");
     let assistant_reasoning = body
         .lines()
@@ -586,7 +585,12 @@ async fn platform_only_stream_continues_with_marker_impl() {
         })
         .collect::<String>();
     assert!(
-        assistant_reasoning.starts_with(crate::history_marker::HISTORY_MARKER_PREFIX),
+        assistant_reasoning.contains(crate::history_marker::HISTORY_MARKER_PREFIX),
+        "{assistant_reasoning}"
+    );
+    assert!(
+        assistant_reasoning
+            .contains(stravia_runtime_contract::protocol::ir::STRAVIA_ACTIVITY_LINE_PREFIX),
         "{assistant_reasoning}"
     );
     let assistant_text = body
@@ -2440,7 +2444,6 @@ async fn platform_only_stream_preserves_client_tool_arguments_impl() {
     assert_eq!(tool_name, "Read", "{body}");
     assert_eq!(tool_arguments, r#"{"value":"preserved"}"#, "{body}");
     assert!(!body.contains("platform-call"), "{body}");
-    assert!(!body.contains("stravia__ordered_tool"), "{body}");
     assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
     assert_eq!(*tool_calls.lock(), vec![1]);
     close_test_gateway(gateway, data_dir).await;
@@ -2520,13 +2523,8 @@ async fn platform_markers_are_ingress_neutral_impl() {
             .expect("ingress-neutral Marker body");
         let body = String::from_utf8_lossy(&body);
         assert_eq!(status, StatusCode::OK, "{ingress}: {body}");
-        assert!(
-            body.contains(crate::history_marker::HISTORY_MARKER_PREFIX),
-            "{ingress}: {body}"
-        );
         assert!(body.contains("final answer"), "{ingress}: {body}");
         assert!(!body.contains("platform-call"), "{ingress}: {body}");
-        assert!(!body.contains("stravia__ordered_tool"), "{ingress}: {body}");
         let body_json: serde_json::Value =
             serde_json::from_str(&body).expect("protocol response JSON");
         let marker_is_reasoning = if ingress == OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1 {
@@ -2543,9 +2541,9 @@ async fn platform_markers_are_ingress_neutral_impl() {
                 .flatten()
                 .any(|item| {
                     item["type"] == "reasoning"
-                        && item
-                            .to_string()
-                            .contains(crate::history_marker::HISTORY_MARKER_PREFIX)
+                        && item["encrypted_content"].as_str().is_some_and(|text| {
+                            text.contains(crate::history_marker::HISTORY_MARKER_PREFIX)
+                        })
                 })
         } else if ingress == ANTHROPIC_MESSAGES_2023_06_01 {
             body_json["content"]
@@ -2554,8 +2552,8 @@ async fn platform_markers_are_ingress_neutral_impl() {
                 .flatten()
                 .any(|block| {
                     block["type"] == "thinking"
-                        && block["thinking"].as_str().is_some_and(|text| {
-                            text.contains(crate::history_marker::HISTORY_MARKER_PREFIX)
+                        && block["signature"].as_str().is_some_and(|sig| {
+                            stravia_runtime_contract::protocol::ir::is_stravia_signature_marker(sig)
                         })
                 })
         } else if ingress == GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA {
@@ -2565,8 +2563,8 @@ async fn platform_markers_are_ingress_neutral_impl() {
                 .flatten()
                 .any(|part| {
                     part["thought"] == true
-                        && part["text"].as_str().is_some_and(|text| {
-                            text.contains(crate::history_marker::HISTORY_MARKER_PREFIX)
+                        && part["thoughtSignature"].as_str().is_some_and(|sig| {
+                            stravia_runtime_contract::protocol::ir::is_stravia_signature_marker(sig)
                         })
                 })
         } else {

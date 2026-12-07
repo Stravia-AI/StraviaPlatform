@@ -622,9 +622,7 @@ fn decode_event(
     if let Some(error) = prompt_block_error(&inner, status) {
         return Err(error);
     }
-    if !*emitted_output
-        && let Some(error) = empty_prohibited_candidate_error(&inner, status)
-    {
+    if !*emitted_output && let Some(error) = empty_prohibited_candidate_error(&inner, status) {
         return Err(error);
     }
     crate::acp::restore_response_tool_names(&mut inner, tool_name_map)?;

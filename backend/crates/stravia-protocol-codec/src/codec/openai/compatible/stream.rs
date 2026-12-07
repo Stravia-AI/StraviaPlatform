@@ -316,7 +316,7 @@ fn openai_projected_text_parts(resp: &AiResponse) -> (String, String) {
                             }
                         }
                         ContentBlock::PlatformToolActivity(activity) => {
-                            if !activity.hidden {
+                            if !activity.hidden && !post_text {
                                 let lines =
                                     stravia_runtime_contract::protocol::ir::format_activity_lines(
                                         activity,
@@ -346,11 +346,9 @@ fn openai_projected_text_parts(resp: &AiResponse) -> (String, String) {
                                 }
                             }
                         }
-                        ContentBlock::Text { text, .. } => {
-                            if !text.is_empty() {
-                                content.push_str(text);
-                                post_text = true;
-                            }
+                        ContentBlock::Text { text, .. } if !text.is_empty() => {
+                            content.push_str(text);
+                            post_text = true;
                         }
                         _ => {}
                     }
@@ -960,20 +958,22 @@ impl OpenAIStreamFormatter {
                     title,
                     ..
                 } => {
-                    let raw_line =
-                        stravia_runtime_contract::protocol::ir::format_activity_start_line(
-                            tool_name, title,
-                        );
-                    let line = self.format_reasoning_line(&raw_line);
                     self.pending_activities
                         .insert(activity_id.clone(), (tool_name.clone(), title.clone()));
-                    let chunk = serde_json::json!({
-                        "id": self.id,
-                        "object": "chat.completion.chunk",
-                        "model": self.model,
-                        "choices": [{"index": self.native_choice_index, "delta": {"reasoning_content": line}, "finish_reason": null}]
-                    });
-                    events.push(SseEvent::new(None, chunk.to_string()));
+                    if !self.saw_content_text {
+                        let raw_line =
+                            stravia_runtime_contract::protocol::ir::format_activity_start_line(
+                                tool_name, title,
+                            );
+                        let line = self.format_reasoning_line(&raw_line);
+                        let chunk = serde_json::json!({
+                            "id": self.id,
+                            "object": "chat.completion.chunk",
+                            "model": self.model,
+                            "choices": [{"index": self.native_choice_index, "delta": {"reasoning_content": line}, "finish_reason": null}]
+                        });
+                        events.push(SseEvent::new(None, chunk.to_string()));
+                    }
                 }
                 AiStreamDelta::PlatformToolActivityProgress {
                     activity_id,
@@ -981,25 +981,27 @@ impl OpenAIStreamFormatter {
                     message,
                     ..
                 } => {
-                    let tool_name = self
-                        .pending_activities
-                        .get(activity_id)
-                        .map(|(tool, _)| tool.as_str())
-                        .unwrap_or("Tool");
-                    let raw_line =
-                        stravia_runtime_contract::protocol::ir::format_activity_progress_line(
-                            tool_name,
-                            phase,
-                            message.as_deref(),
-                        );
-                    let line = self.format_reasoning_line(&raw_line);
-                    let chunk = serde_json::json!({
-                        "id": self.id,
-                        "object": "chat.completion.chunk",
-                        "model": self.model,
-                        "choices": [{"index": self.native_choice_index, "delta": {"reasoning_content": line}, "finish_reason": null}]
-                    });
-                    events.push(SseEvent::new(None, chunk.to_string()));
+                    if !self.saw_content_text {
+                        let tool_name = self
+                            .pending_activities
+                            .get(activity_id)
+                            .map(|(tool, _)| tool.as_str())
+                            .unwrap_or("Tool");
+                        let raw_line =
+                            stravia_runtime_contract::protocol::ir::format_activity_progress_line(
+                                tool_name,
+                                phase,
+                                message.as_deref(),
+                            );
+                        let line = self.format_reasoning_line(&raw_line);
+                        let chunk = serde_json::json!({
+                            "id": self.id,
+                            "object": "chat.completion.chunk",
+                            "model": self.model,
+                            "choices": [{"index": self.native_choice_index, "delta": {"reasoning_content": line}, "finish_reason": null}]
+                        });
+                        events.push(SseEvent::new(None, chunk.to_string()));
+                    }
                 }
                 AiStreamDelta::PlatformToolActivityDone {
                     activity_id,
@@ -1013,7 +1015,8 @@ impl OpenAIStreamFormatter {
                     ..
                 } => {
                     let prev = self.pending_activities.remove(activity_id);
-                    if !*hidden
+                    if !self.saw_content_text
+                        && !*hidden
                         && *status
                             != stravia_runtime_contract::protocol::ir::PlatformToolActivityStatus::Running
                     {

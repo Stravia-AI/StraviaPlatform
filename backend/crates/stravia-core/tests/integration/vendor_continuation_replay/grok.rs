@@ -1144,11 +1144,12 @@ async fn grok_discovers_filtered_models_with_parameters_and_forwards_effort() ->
 #[tokio::test]
 async fn grok_wraps_tool_schema_and_falls_back_on_free_tier_gating() -> anyhow::Result<()> {
     type RequestedModel = (String, bool, Vec<(String, String)>);
+    type RequestParamsMap = std::collections::HashMap<String, Vec<(String, String)>>;
 
     #[derive(Clone, Default)]
     struct Capture {
         run_requested: Arc<Mutex<Vec<RequestedModel>>>,
-        req_params: Arc<Mutex<std::collections::HashMap<String, Vec<(String, String)>>>>,
+        req_params: Arc<Mutex<RequestParamsMap>>,
         tool_param_top_keys: Arc<Mutex<Vec<String>>>,
         invocations: Arc<Mutex<std::collections::HashMap<String, Arc<tokio::sync::Notify>>>>,
     }

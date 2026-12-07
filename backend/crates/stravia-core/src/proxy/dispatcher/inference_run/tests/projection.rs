@@ -1535,11 +1535,15 @@ async fn platform_stream_projection_matrix_for_registered_generation_ingresses()
                 );
             }
             assert_eq!(runs[1].1, "C1", "{ingress}: {body}");
+            let has_platform_marker = if ingress == OPEN_RESPONSES_2026_04_24 {
+                body.contains(crate::history_marker::HISTORY_MARKER_PREFIX)
+            } else {
+                body.contains(
+                    stravia_runtime_contract::protocol::ir::STRAVIA_SIGNATURE_MARKER_PREFIX,
+                )
+            };
             assert!(
-                runs[2]
-                    .1
-                    .contains(crate::history_marker::HISTORY_MARKER_PREFIX)
-                    && runs[2].1.contains("R2"),
+                has_platform_marker && runs[2].1.contains("R2"),
                 "{ingress}: {body}"
             );
             assert_eq!(runs[3].1, "C2", "{ingress}: {body}");

@@ -587,7 +587,10 @@ impl NamespaceToolProjection {
                 .flat_to_origin
                 .keys()
                 .any(|flat| flat.starts_with(prefix))
-                || self.custom_tools.iter().any(|name| name.starts_with(prefix)))
+                || self
+                    .custom_tools
+                    .iter()
+                    .any(|name| name.starts_with(prefix)))
     }
 
     /// Returns true if any projected name strictly extends `prefix`.
@@ -1038,7 +1041,10 @@ impl NamespaceStreamRestorer {
 
     fn emit_pending(&mut self, index: usize, start: PendingToolStart) -> Vec<AiStreamDelta> {
         let is_custom = self.projection.is_custom(&start.name);
-        let resolved = self.projection.resolve(&start.name).map(|(ns, local)| (ns.to_owned(), local.to_owned()));
+        let resolved = self
+            .projection
+            .resolve(&start.name)
+            .map(|(ns, local)| (ns.to_owned(), local.to_owned()));
 
         let mut out = Vec::with_capacity(3);
         if is_custom {
@@ -1174,7 +1180,7 @@ fn scan_input_value_prefix(buf: &str) -> PrefixScan {
     const KEY: &[u8] = b"\"input\"";
     let avail = bytes.len() - i;
     let cmp_len = avail.min(KEY.len());
-    if &bytes[i..i + cmp_len] != &KEY[..cmp_len] {
+    if bytes[i..i + cmp_len] != KEY[..cmp_len] {
         return PrefixScan::Mismatch;
     }
     if avail < KEY.len() {
@@ -1390,9 +1396,8 @@ fn check_plain_history_collision(
     is_custom: bool,
     origins: &HashMap<String, ToolOrigin>,
 ) -> Result<(), NamespaceToolError> {
-    if let Some(
-        existing @ (ToolOrigin::Namespaced { .. } | ToolOrigin::NamespacedCustom { .. }),
-    ) = origins.get(call_name)
+    if let Some(existing @ (ToolOrigin::Namespaced { .. } | ToolOrigin::NamespacedCustom { .. })) =
+        origins.get(call_name)
     {
         let incoming = if is_custom {
             ToolOrigin::PlainCustom(call_name.to_owned())

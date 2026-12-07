@@ -1070,7 +1070,10 @@ fn decode_message_item(item: &Value, allow_video: bool) -> Result<Option<AiItem>
                         let detail = match object.get("detail") {
                             None | Some(Value::Null) => None,
                             Some(Value::String(detail))
-                                if matches!(detail.as_str(), "low" | "high" | "auto" | "original") =>
+                                if matches!(
+                                    detail.as_str(),
+                                    "low" | "high" | "auto" | "original"
+                                ) =>
                             {
                                 Some(detail.clone())
                             }

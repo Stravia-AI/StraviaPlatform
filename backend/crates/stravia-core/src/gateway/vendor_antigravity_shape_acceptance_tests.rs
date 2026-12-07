@@ -1238,7 +1238,9 @@ async fn antigravity_acp_prompt_group_generates_unique_config_via_live_antigravi
     let sse = format!("data: {sse_payload}\n\n");
     let server = local_tls_server(1, move |request| {
         assert!(
-            request.path.starts_with("/v1internal:streamGenerateContent"),
+            request
+                .path
+                .starts_with("/v1internal:streamGenerateContent"),
             "unexpected upstream path: {}",
             request.path
         );
@@ -1259,7 +1261,8 @@ async fn antigravity_acp_prompt_group_generates_unique_config_via_live_antigravi
         Arc::new(crate::storage::SqliteStorage::from_pool(pool)),
     )
     .await?;
-    let provider = synthetic_oauth_provider_named(&gateway, "antigravity", "ag-live", false).await?;
+    let provider =
+        synthetic_oauth_provider_named(&gateway, "antigravity", "ag-live", false).await?;
     let model = "gemini-2.5-pro";
     gateway
         .admin()

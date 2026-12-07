@@ -296,7 +296,7 @@ async fn platform_tool_remote_bytes_and_header_redaction_survive_bundle_export()
     let mut readme = None::<String>;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
-        let name = entry.name()?.to_owned();
+        let name = entry.name()?.into_owned();
         if name == "manifest.json" {
             let mut text = String::new();
             entry.read_to_string(&mut text)?;
