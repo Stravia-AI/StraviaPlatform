@@ -50,6 +50,8 @@ const ROLLING_RESPONSES_EVENT_TYPES: &[&str] = &[
     "response.metadata",
     "response.reasoning_text.delta",
     "response.reasoning_text.done",
+    "response.custom_tool_call_input.delta",
+    "response.custom_tool_call_input.done",
     "response.image_generation_call.in_progress",
     "response.image_generation_call.generating",
     "response.image_generation_call.completed",
@@ -140,7 +142,10 @@ fn validate_core_output_item(item: &Value) -> Result<()> {
         .get("type")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("output item type is missing"))?;
-    if !matches!(item_type, "message" | "function_call" | "reasoning") {
+    if !matches!(
+        item_type,
+        "message" | "function_call" | "custom_tool_call" | "reasoning"
+    ) {
         return Ok(());
     }
     required_non_empty_output_string(object, "id", item_type)?;
@@ -185,6 +190,14 @@ fn validate_core_output_item(item: &Value) -> Result<()> {
             required_non_empty_output_string(object, "name", item_type)?;
             if object.get("arguments").and_then(Value::as_str).is_none() {
                 anyhow::bail!("output item function_call missing arguments");
+            }
+        }
+        "custom_tool_call" => {
+            require_output_status(object, item_type)?;
+            required_non_empty_output_string(object, "call_id", item_type)?;
+            required_non_empty_output_string(object, "name", item_type)?;
+            if object.get("input").and_then(Value::as_str).is_none() {
+                anyhow::bail!("output item custom_tool_call missing input");
             }
         }
         "reasoning" => {
@@ -519,7 +532,39 @@ impl ResponsesResponseParser {
                             item,
                         ));
                     }
-                    "compaction" | "compaction_trigger" | "function_call_output" => {
+                    "custom_tool_call" => {
+                        let call_id = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let name = item
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let input = item
+                            .get("input")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| anyhow::anyhow!("custom_tool_call missing input"))?
+                            .to_string();
+                        if call_id.is_empty() || name.is_empty() {
+                            anyhow::bail!("custom_tool_call requires non-empty call_id and name");
+                        }
+                        saw_tool_call = true;
+                        let mut canonical = AiItem::function_call(ToolCall {
+                            id: (call_id).into(),
+                            name,
+                            arguments: input,
+                        });
+                        crate::codec::namespace_tools::set_item_custom_tool(&mut canonical, true);
+                        items.push(with_wire_metadata(canonical, item));
+                    }
+                    "compaction"
+                    | "compaction_trigger"
+                    | "function_call_output"
+                    | "custom_tool_call_output" => {
                         let canonical =
                             crate::codec::open_responses::decoder::decode_input_item(item)?
                                 .ok_or_else(|| {
@@ -1085,6 +1130,22 @@ impl ResponsesStreamParser {
                     });
                 }
             }
+            "response.custom_tool_call_input.delta" => {
+                let (index, item_type) = self.open_item_for_event(payload)?;
+                if item_type != "custom_tool_call" {
+                    anyhow::bail!(
+                        "custom tool call input delta references no open custom_tool_call item"
+                    );
+                }
+                let input = required_stream_text(payload, "delta", event)?;
+                if !input.is_empty() {
+                    self.streamed_tool_call_argument_indexes.insert(index);
+                    deltas.push(AiStreamDelta::ToolCallDelta {
+                        index,
+                        arguments: input.to_owned(),
+                    });
+                }
+            }
             "response.image_generation_call.in_progress"
             | "response.image_generation_call.generating"
             | "response.image_generation_call.completed"
@@ -1130,11 +1191,19 @@ impl ResponsesStreamParser {
                 {
                     anyhow::bail!("function_call arguments are missing");
                 }
+                if event == "response.output_item.done"
+                    && item_type == "custom_tool_call"
+                    && item.get("input").and_then(Value::as_str).is_none()
+                {
+                    anyhow::bail!("custom_tool_call input is missing");
+                }
                 if !matches!(
                     item_type,
                     "message"
                         | "function_call"
                         | "function_call_output"
+                        | "custom_tool_call"
+                        | "custom_tool_call_output"
                         | "reasoning"
                         | "compaction"
                         | "compaction_trigger"
@@ -1219,18 +1288,19 @@ impl ResponsesStreamParser {
                         raw: item.to_string(),
                     });
                 }
-                if item_type == "function_call" {
+                if item_type == "function_call" || item_type == "custom_tool_call" {
+                    let is_custom = item_type == "custom_tool_call";
                     let call_id = item
                         .get("call_id")
                         .and_then(Value::as_str)
                         .filter(|value| !value.is_empty())
-                        .ok_or_else(|| anyhow::anyhow!("function_call call_id is missing"))?
+                        .ok_or_else(|| anyhow::anyhow!("{item_type} call_id is missing"))?
                         .to_owned();
                     let name = item
                         .get("name")
                         .and_then(Value::as_str)
                         .filter(|value| !value.is_empty())
-                        .ok_or_else(|| anyhow::anyhow!("function_call name is missing"))?
+                        .ok_or_else(|| anyhow::anyhow!("{item_type} name is missing"))?
                         .to_owned();
                     let namespace = item
                         .get("namespace")
@@ -1239,6 +1309,9 @@ impl ResponsesStreamParser {
                         .filter(|value| !value.is_empty())
                         .map(str::to_owned);
                     if self.started_tool_call_indexes.insert(index) {
+                        if is_custom {
+                            deltas.push(AiStreamDelta::ToolCallCustom { index });
+                        }
                         if let Some(namespace) = namespace {
                             deltas.push(AiStreamDelta::ToolCallNamespace { index, namespace });
                         }
@@ -1248,9 +1321,10 @@ impl ResponsesStreamParser {
                             name,
                         });
                     }
+                    let payload_field = if is_custom { "input" } else { "arguments" };
                     if event == "response.output_item.done"
                         && !self.streamed_tool_call_argument_indexes.contains(&index)
-                        && let Some(arguments) = item.get("arguments").and_then(Value::as_str)
+                        && let Some(arguments) = item.get(payload_field).and_then(Value::as_str)
                         && !arguments.is_empty()
                     {
                         self.streamed_tool_call_argument_indexes.insert(index);
@@ -1522,6 +1596,13 @@ impl ResponsesStreamParser {
                     anyhow::bail!("{event} references no open function_call item");
                 }
                 required_stream_text(payload, "arguments", event)?;
+            }
+            "response.custom_tool_call_input.done" => {
+                let (_, item_type) = self.open_item_for_event(payload)?;
+                if item_type != "custom_tool_call" {
+                    anyhow::bail!("{event} references no open custom_tool_call item");
+                }
+                required_stream_text(payload, "input", event)?;
             }
             "response.queued" => {}
             _ => unreachable!("dated event allowlist and match must stay aligned"),

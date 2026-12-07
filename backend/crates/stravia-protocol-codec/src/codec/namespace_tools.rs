@@ -17,11 +17,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::{Map, Value};
 use stravia_runtime_contract::protocol::ir::{
     AiItem, AiItemAudience, AiItemProvenance, AiRequest, AiResponse, AiStreamDelta, ContentBlock,
-    MessageContent, NamespaceMember, NativeTool, Role, ToolCall, ToolChoice, ToolSpec,
+    CustomTool, MessageContent, NamespaceMember, NativeTool, Role, ToolCall, ToolChoice, ToolSpec,
 };
 
 pub const OPEN_RESPONSES_ITEM_FIELDS_META: &str = "__open_responses_item_fields";
+pub const OPEN_RESPONSES_CUSTOM_TOOL_META: &str = "__open_responses_custom_tool";
 pub const NAMESPACE_WIRE_FIELD: &str = "namespace";
+const CUSTOM_TOOL_INPUT_FIELD: &str = "input";
+const CUSTOM_TOOL_FREEFORM_HINT: &str =
+    "This tool takes freeform text. Put the complete raw text in the \"input\" string argument.";
 const MAX_FLAT_TOOL_NAME_LEN: usize = 64;
 const MAX_HASHED_LOCAL_LEN: usize = 32;
 const HASH_PREFIX_HEX_LEN: usize = 12;
@@ -61,15 +65,117 @@ impl NamespaceToolError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ToolOrigin {
     Plain(String),
+    PlainCustom(String),
     Namespaced { namespace: String, name: String },
+    NamespacedCustom { namespace: String, name: String },
 }
 
 impl ToolOrigin {
     fn describe(&self) -> String {
         match self {
             Self::Plain(name) => format!("plain tool '{name}'"),
+            Self::PlainCustom(name) => format!("custom tool '{name}'"),
             Self::Namespaced { namespace, name } => format!("tool '{namespace}.{name}'"),
+            Self::NamespacedCustom { namespace, name } => {
+                format!("custom tool '{namespace}.{name}'")
+            }
         }
+    }
+}
+
+/// Returns whether a canonical `AiItem` represents an Open Responses custom tool call or output.
+pub fn is_custom_tool_item(item: &AiItem) -> bool {
+    item.meta
+        .as_ref()
+        .and_then(|meta| meta.get(OPEN_RESPONSES_CUSTOM_TOOL_META))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+/// Mark or unmark a canonical `AiItem` as an Open Responses custom tool call or output.
+pub fn set_item_custom_tool(item: &mut AiItem, custom: bool) {
+    if custom {
+        item.meta
+            .get_or_insert_with(Default::default)
+            .insert_extension(OPEN_RESPONSES_CUSTOM_TOOL_META, Value::Bool(true))
+            .expect("custom tool marker extension is not reserved");
+    } else if let Some(meta) = item.meta.as_mut() {
+        let _ = meta.remove_extension(OPEN_RESPONSES_CUSTOM_TOOL_META);
+    }
+}
+
+/// Wrap raw freeform custom tool input text in `{"input": "..."}` JSON object arguments
+/// required by function-only non-Responses upstreams (Gemini, Anthropic, OpenAI Chat, Bedrock).
+pub fn wrap_custom_tool_input(raw_input: &str) -> String {
+    serde_json::json!({ CUSTOM_TOOL_INPUT_FIELD: raw_input }).to_string()
+}
+
+/// Unwrap projected `{"input": "..."}` JSON function arguments back into raw freeform text.
+///
+/// Fallback order when an upstream model deviates from the projected schema:
+/// 1. `{"input": "<str>"}` → `<str>`
+/// 2. Single-key object `{"<any>": "<str>"}` → `<str>`
+/// 3. Bare JSON string `"<str>"` → `<str>`
+/// 4. Original string unchanged (lossless fallback).
+pub fn unwrap_custom_tool_input(arguments: &str) -> String {
+    match serde_json::from_str::<Value>(arguments) {
+        Ok(value) => unwrap_custom_tool_input_value(&value).unwrap_or_else(|| arguments.to_owned()),
+        Err(_) => arguments.to_owned(),
+    }
+}
+
+fn unwrap_custom_tool_input_value(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            if let Some(input) = map.get(CUSTOM_TOOL_INPUT_FIELD).and_then(Value::as_str) {
+                return Some(input.to_owned());
+            }
+            if map.len() == 1
+                && let Some(only) = map.values().next().and_then(Value::as_str)
+            {
+                return Some(only.to_owned());
+            }
+            None
+        }
+        Value::String(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+fn custom_tool_to_spec(name: String, tool: CustomTool, ns_desc: Option<&str>) -> ToolSpec {
+    let mut sections: Vec<String> = Vec::new();
+    if let Some(desc) = merge_descriptions(ns_desc, tool.description.as_deref()) {
+        sections.push(desc);
+    }
+    if let Some(grammar) = tool.grammar {
+        let definition = grammar.definition.trim();
+        if !definition.is_empty() {
+            let syntax = grammar.syntax.trim();
+            if syntax.is_empty() {
+                sections.push(format!("Grammar:\n{definition}"));
+            } else {
+                sections.push(format!("Grammar ({syntax}):\n{definition}"));
+            }
+        }
+    }
+    sections.push(CUSTOM_TOOL_FREEFORM_HINT.to_owned());
+
+    // Deliberately omit `additionalProperties` for Gemini functionDeclaration compatibility.
+    ToolSpec {
+        name,
+        description: Some(sections.join("\n\n")),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "input": {
+                    "type": "string",
+                    "description": "Raw freeform text input for the tool."
+                }
+            },
+            "required": ["input"]
+        }),
+        strict: None,
+        defer_loading: tool.defer_loading,
     }
 }
 
@@ -178,10 +284,12 @@ pub fn flatten_tool_name(namespace: &str, name: &str) -> String {
     format!("{ns_prefix}_{hash12}__{name_part}")
 }
 
-/// Per-leg bidirectional projection table for flattened tool namespaces.
+/// Per-leg bidirectional projection table for flattened tool namespaces and
+/// freeform custom tools projected to standard function tools.
 #[derive(Debug, Clone, Default)]
 pub struct NamespaceToolProjection {
     flat_to_origin: HashMap<String, (String, String)>,
+    custom_tools: HashSet<String>,
 }
 
 impl NamespaceToolProjection {
@@ -191,17 +299,18 @@ impl NamespaceToolProjection {
             .parameters
             .native_tools
             .iter()
-            .any(|tool| matches!(tool, NativeTool::Namespace(_)))
+            .any(|tool| matches!(tool, NativeTool::Namespace(_) | NativeTool::Custom(_)))
             || request
                 .items
                 .iter()
-                .any(|item| item_namespace(item).is_some())
+                .any(|item| item_namespace(item).is_some() || is_custom_tool_item(item))
     }
 
-    /// Flatten all `NativeTool::Namespace` declarations, historical namespaced calls,
-    /// and matching `tool_choice` references on `request` for a non-Responses egress leg.
+    /// Flatten all `NativeTool::Namespace` and `NativeTool::Custom` declarations,
+    /// historical namespaced/custom calls, and matching `tool_choice` references on
+    /// `request` for a non-Responses egress leg.
     ///
-    /// Returns `Ok(None)` when no flattened names are active (including empty namespaces).
+    /// Returns `Ok(None)` when no flattened or custom tool projections are active.
     /// Fails closed on any flat-name collision or ambiguous `tool_choice`.
     pub fn flatten_request(request: &mut AiRequest) -> Result<Option<Self>, NamespaceToolError> {
         if !Self::needs_flattening(request) {
@@ -211,6 +320,7 @@ impl NamespaceToolProjection {
         let mut origins: HashMap<String, ToolOrigin> = HashMap::new();
         let mut flat_to_origin: HashMap<String, (String, String)> = HashMap::new();
         let mut local_to_flats: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut custom_tools: HashSet<String> = HashSet::new();
 
         // 1. Register plain top-level function tools first.
         if let Some(tools) = &request.tools {
@@ -221,71 +331,132 @@ impl NamespaceToolProjection {
             }
         }
 
-        // 2. Extract and flatten NativeTool::Namespace function members.
+        // 2. Extract and project NativeTool::Custom and NativeTool::Namespace members.
         let mut remaining_native_tools = Vec::with_capacity(request.parameters.native_tools.len());
         let mut flattened_tools: Vec<ToolSpec> = Vec::new();
         for native_tool in std::mem::take(&mut request.parameters.native_tools) {
-            let NativeTool::Namespace(namespace) = native_tool else {
-                remaining_native_tools.push(native_tool);
-                continue;
-            };
-            let ns_name = namespace.name.trim().to_owned();
-            if ns_name.is_empty() {
-                return Err(NamespaceToolError::InvalidNamespace {
-                    reason: "namespace name must be non-empty".into(),
-                });
-            }
-            let ns_desc = namespace
-                .description
-                .as_deref()
-                .map(str::trim)
-                .filter(|d| !d.is_empty());
-
-            for member in namespace.tools {
-                let NamespaceMember::Function(mut spec) = member else {
-                    // Custom tools inside a namespace follow existing non-Responses degradation.
-                    continue;
-                };
-                let local_name = spec.name.trim().to_owned();
-                if local_name.is_empty() {
-                    return Err(NamespaceToolError::InvalidNamespace {
-                        reason: format!(
-                            "namespace '{ns_name}' contains a function with empty name"
-                        ),
-                    });
-                }
-                let flat = flatten_tool_name(&ns_name, &local_name);
-                let origin = ToolOrigin::Namespaced {
-                    namespace: ns_name.clone(),
-                    name: local_name.clone(),
-                };
-                if let Some(existing) = origins.get(&flat) {
-                    if existing != &origin {
-                        return Err(NamespaceToolError::Collision {
-                            flat_name: flat,
-                            existing: existing.describe(),
-                            incoming: origin.describe(),
+            match native_tool {
+                NativeTool::Custom(custom) => {
+                    let name = custom.name.trim().to_owned();
+                    if name.is_empty() {
+                        return Err(NamespaceToolError::InvalidNamespace {
+                            reason: "custom tool name must be non-empty".into(),
                         });
                     }
-                    // Duplicate identical declaration in the same namespace: keep once.
-                    continue;
+                    let origin = ToolOrigin::PlainCustom(name.clone());
+                    if let Some(existing) = origins.get(&name) {
+                        if existing != &origin {
+                            return Err(NamespaceToolError::Collision {
+                                flat_name: name,
+                                existing: existing.describe(),
+                                incoming: origin.describe(),
+                            });
+                        }
+                        continue;
+                    }
+                    origins.insert(name.clone(), origin);
+                    custom_tools.insert(name.clone());
+                    flattened_tools.push(custom_tool_to_spec(name, custom, None));
                 }
-                origins.insert(flat.clone(), origin);
-                flat_to_origin.insert(flat.clone(), (ns_name.clone(), local_name.clone()));
-                local_to_flats
-                    .entry(local_name)
-                    .or_default()
-                    .push((ns_name.clone(), flat.clone()));
+                NativeTool::Namespace(namespace) => {
+                    let ns_name = namespace.name.trim().to_owned();
+                    if ns_name.is_empty() {
+                        return Err(NamespaceToolError::InvalidNamespace {
+                            reason: "namespace name must be non-empty".into(),
+                        });
+                    }
+                    let ns_desc = namespace
+                        .description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty());
 
-                spec.name = flat;
-                spec.description = merge_descriptions(ns_desc, spec.description.as_deref());
-                flattened_tools.push(spec);
+                    for member in namespace.tools {
+                        match member {
+                            NamespaceMember::Function(mut spec) => {
+                                let local_name = spec.name.trim().to_owned();
+                                if local_name.is_empty() {
+                                    return Err(NamespaceToolError::InvalidNamespace {
+                                        reason: format!(
+                                            "namespace '{ns_name}' contains a function with empty name"
+                                        ),
+                                    });
+                                }
+                                let flat = flatten_tool_name(&ns_name, &local_name);
+                                let origin = ToolOrigin::Namespaced {
+                                    namespace: ns_name.clone(),
+                                    name: local_name.clone(),
+                                };
+                                if let Some(existing) = origins.get(&flat) {
+                                    if existing != &origin {
+                                        return Err(NamespaceToolError::Collision {
+                                            flat_name: flat,
+                                            existing: existing.describe(),
+                                            incoming: origin.describe(),
+                                        });
+                                    }
+                                    continue;
+                                }
+                                origins.insert(flat.clone(), origin);
+                                flat_to_origin
+                                    .insert(flat.clone(), (ns_name.clone(), local_name.clone()));
+                                local_to_flats
+                                    .entry(local_name)
+                                    .or_default()
+                                    .push((ns_name.clone(), flat.clone()));
+
+                                spec.name = flat;
+                                spec.description =
+                                    merge_descriptions(ns_desc, spec.description.as_deref());
+                                flattened_tools.push(spec);
+                            }
+                            NamespaceMember::Custom(custom) => {
+                                let local_name = custom.name.trim().to_owned();
+                                if local_name.is_empty() {
+                                    return Err(NamespaceToolError::InvalidNamespace {
+                                        reason: format!(
+                                            "namespace '{ns_name}' contains a custom tool with empty name"
+                                        ),
+                                    });
+                                }
+                                let flat = flatten_tool_name(&ns_name, &local_name);
+                                let origin = ToolOrigin::NamespacedCustom {
+                                    namespace: ns_name.clone(),
+                                    name: local_name.clone(),
+                                };
+                                if let Some(existing) = origins.get(&flat) {
+                                    if existing != &origin {
+                                        return Err(NamespaceToolError::Collision {
+                                            flat_name: flat,
+                                            existing: existing.describe(),
+                                            incoming: origin.describe(),
+                                        });
+                                    }
+                                    continue;
+                                }
+                                origins.insert(flat.clone(), origin);
+                                flat_to_origin
+                                    .insert(flat.clone(), (ns_name.clone(), local_name.clone()));
+                                local_to_flats
+                                    .entry(local_name)
+                                    .or_default()
+                                    .push((ns_name.clone(), flat.clone()));
+                                custom_tools.insert(flat.clone());
+                                flattened_tools.push(custom_tool_to_spec(flat, custom, ns_desc));
+                            }
+                        }
+                    }
+                }
+                other => {
+                    remaining_native_tools.push(other);
+                }
             }
         }
         request.parameters.native_tools = remaining_native_tools;
 
-        // 3. Flatten historical namespaced tool calls and check plain calls for collisions.
+        // 3. Flatten historical namespaced/custom tool calls and check plain calls for collisions.
         for item in &mut request.items {
+            let is_custom = is_custom_tool_item(item);
             let ns_owned = item_namespace(item).map(str::to_owned);
             if let Some(ns_name) = ns_owned {
                 if let Some(calls) = item.tool_calls.as_mut() {
@@ -293,39 +464,64 @@ impl NamespaceToolProjection {
                         let flat = register_namespaced_history_call(
                             &ns_name,
                             &call.name,
+                            is_custom,
                             &mut origins,
                             &mut flat_to_origin,
                         )?;
-                        call.name = flat;
+                        call.name = flat.clone();
+                        if is_custom {
+                            call.arguments = wrap_custom_tool_input(&call.arguments);
+                            custom_tools.insert(flat);
+                        }
                     }
                 }
                 if let MessageContent::Blocks(blocks) = &mut item.content {
                     for block in blocks {
-                        if let ContentBlock::ToolUse { name, .. } = block {
+                        if let ContentBlock::ToolUse { name, input, .. } = block {
                             let flat = register_namespaced_history_call(
                                 &ns_name,
                                 name,
+                                is_custom,
                                 &mut origins,
                                 &mut flat_to_origin,
                             )?;
-                            *name = flat;
+                            *name = flat.clone();
+                            if is_custom {
+                                wrap_custom_tool_use_value(input);
+                                custom_tools.insert(flat);
+                            }
                         }
                     }
                 }
                 clear_item_namespace(item);
             } else {
-                if let Some(calls) = &item.tool_calls {
+                if let Some(calls) = item.tool_calls.as_mut() {
                     for call in calls {
-                        check_plain_history_collision(&call.name, &origins)?;
-                    }
-                }
-                if let MessageContent::Blocks(blocks) = &item.content {
-                    for block in blocks {
-                        if let ContentBlock::ToolUse { name, .. } = block {
-                            check_plain_history_collision(name, &origins)?;
+                        check_plain_history_collision(&call.name, is_custom, &origins)?;
+                        if is_custom {
+                            call.arguments = wrap_custom_tool_input(&call.arguments);
+                            if !matches!(origins.get(&call.name), Some(ToolOrigin::Plain(_))) {
+                                custom_tools.insert(call.name.clone());
+                            }
                         }
                     }
                 }
+                if let MessageContent::Blocks(blocks) = &mut item.content {
+                    for block in blocks {
+                        if let ContentBlock::ToolUse { name, input, .. } = block {
+                            check_plain_history_collision(name, is_custom, &origins)?;
+                            if is_custom {
+                                wrap_custom_tool_use_value(input);
+                                if !matches!(origins.get(name), Some(ToolOrigin::Plain(_))) {
+                                    custom_tools.insert(name.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if is_custom {
+                set_item_custom_tool(item, false);
             }
         }
 
@@ -361,10 +557,13 @@ impl NamespaceToolProjection {
             }
         }
 
-        if flat_to_origin.is_empty() {
+        if flat_to_origin.is_empty() && custom_tools.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(Self { flat_to_origin }))
+            Ok(Some(Self {
+                flat_to_origin,
+                custom_tools,
+            }))
         }
     }
 
@@ -375,23 +574,42 @@ impl NamespaceToolProjection {
             .map(|(ns, local)| (ns.as_str(), local.as_str()))
     }
 
-    /// Returns true if any flattened name in the table starts with `prefix` (used only for
+    /// Returns true if `flat_name` corresponds to a projected freeform custom tool.
+    pub fn is_custom(&self, flat_name: &str) -> bool {
+        self.custom_tools.contains(flat_name)
+    }
+
+    /// Returns true if any projected name in the table starts with `prefix` (used only for
     /// rare split-chunk streaming tool names).
     pub fn has_flat_prefix(&self, prefix: &str) -> bool {
         !prefix.is_empty()
-            && self
+            && (self
                 .flat_to_origin
                 .keys()
                 .any(|flat| flat.starts_with(prefix))
+                || self.custom_tools.iter().any(|name| name.starts_with(prefix)))
     }
 
-    /// Restore all flattened tool calls inside a completed `AiResponse`.
+    /// Returns true if any projected name strictly extends `prefix`.
+    fn has_strict_flat_prefix(&self, prefix: &str) -> bool {
+        !prefix.is_empty()
+            && (self
+                .flat_to_origin
+                .keys()
+                .any(|flat| flat.len() > prefix.len() && flat.starts_with(prefix))
+                || self
+                    .custom_tools
+                    .iter()
+                    .any(|name| name.len() > prefix.len() && name.starts_with(prefix)))
+    }
+
+    /// Restore all flattened/custom tool calls inside a completed `AiResponse`.
     ///
     /// If a single assistant `AiItem` carries mixed blocks or multiple tool calls
-    /// containing any restored namespaced tool, it is split into order-preserving
-    /// canonical items so each `function_call` carries its own independent `namespace`.
+    /// containing any restored namespaced or custom tool, it is split into order-preserving
+    /// canonical items so each call carries its own independent metadata.
     pub fn restore_response(&self, response: &mut AiResponse) {
-        if self.flat_to_origin.is_empty() {
+        if self.flat_to_origin.is_empty() && self.custom_tools.is_empty() {
             return;
         }
         let original = std::mem::take(&mut response.items);
@@ -404,14 +622,25 @@ impl NamespaceToolProjection {
 
     /// Restore a single `AiItem` in place (used for streaming `ItemDone` deltas).
     pub fn restore_item(&self, item: &mut AiItem) {
-        if self.flat_to_origin.is_empty() {
+        if self.flat_to_origin.is_empty() && self.custom_tools.is_empty() {
             return;
         }
         let mut restored_namespace: Option<String> = None;
         let mut multiple_namespaces = false;
+        let mut any_custom = false;
+        let mut all_custom = true;
+        let mut saw_call = false;
 
         if let Some(calls) = item.tool_calls.as_mut() {
             for call in calls {
+                saw_call = true;
+                let is_custom = self.is_custom(&call.name);
+                if is_custom {
+                    call.arguments = unwrap_custom_tool_input(&call.arguments);
+                    any_custom = true;
+                } else {
+                    all_custom = false;
+                }
                 if let Some((ns, local)) = self.resolve(&call.name) {
                     call.name = local.to_owned();
                     record_single_namespace(&mut restored_namespace, &mut multiple_namespaces, ns);
@@ -420,16 +649,33 @@ impl NamespaceToolProjection {
         }
         if let MessageContent::Blocks(blocks) = &mut item.content {
             for block in blocks {
-                if let ContentBlock::ToolUse { name, .. } = block
-                    && let Some((ns, local)) = self.resolve(name)
-                {
-                    *name = local.to_owned();
-                    record_single_namespace(&mut restored_namespace, &mut multiple_namespaces, ns);
+                if let ContentBlock::ToolUse { name, input, .. } = block {
+                    saw_call = true;
+                    let is_custom = self.is_custom(name);
+                    if is_custom {
+                        if let Some(unwrapped) = unwrap_custom_tool_input_value(input) {
+                            *input = Value::String(unwrapped);
+                        }
+                        any_custom = true;
+                    } else {
+                        all_custom = false;
+                    }
+                    if let Some((ns, local)) = self.resolve(name) {
+                        *name = local.to_owned();
+                        record_single_namespace(
+                            &mut restored_namespace,
+                            &mut multiple_namespaces,
+                            ns,
+                        );
+                    }
                 }
             }
         }
         if !multiple_namespaces && let Some(ns) = restored_namespace {
             set_item_namespace(item, &ns);
+        }
+        if saw_call && any_custom && all_custom {
+            set_item_custom_tool(item, true);
         }
     }
 
@@ -443,7 +689,10 @@ impl NamespaceToolProjection {
             .as_deref()
             .into_iter()
             .flatten()
-            .any(|call| self.flat_to_origin.contains_key(&call.name));
+            .any(|call| {
+                self.flat_to_origin.contains_key(&call.name)
+                    || self.custom_tools.contains(&call.name)
+            });
         if in_tool_calls {
             return true;
         }
@@ -451,7 +700,8 @@ impl NamespaceToolProjection {
             MessageContent::Blocks(blocks) => blocks.iter().any(|block| {
                 matches!(
                     block,
-                    ContentBlock::ToolUse { name, .. } if self.flat_to_origin.contains_key(name)
+                    ContentBlock::ToolUse { name, .. }
+                        if self.flat_to_origin.contains_key(name) || self.custom_tools.contains(name)
                 )
             }),
             MessageContent::Text(_) => false,
@@ -544,14 +794,21 @@ impl NamespaceToolProjection {
                         } => {
                             flush_message(&mut parts, &mut message);
                             if represented_calls.insert(id.clone()) {
+                                let is_custom = self.is_custom(&name);
                                 let (ns, local) = match self.resolve(&name) {
                                     Some((ns, local)) => (Some(ns), local.to_owned()),
                                     None => (None, name),
                                 };
+                                let arguments = if is_custom {
+                                    unwrap_custom_tool_input_value(&input)
+                                        .unwrap_or_else(|| input.to_string())
+                                } else {
+                                    input.to_string()
+                                };
                                 let mut fc = AiItem::function_call(ToolCall {
                                     id,
                                     name: local,
-                                    arguments: input.to_string(),
+                                    arguments,
                                 });
                                 fc.set_graph_metadata(
                                     None,
@@ -561,6 +818,9 @@ impl NamespaceToolProjection {
                                 );
                                 if let Some(ns) = ns {
                                     set_item_namespace(&mut fc, ns);
+                                }
+                                if is_custom {
+                                    set_item_custom_tool(&mut fc, true);
                                 }
                                 parts.push(fc);
                             }
@@ -584,6 +844,10 @@ impl NamespaceToolProjection {
         if let Some(calls) = item.tool_calls {
             for mut call in calls {
                 if represented_calls.insert(call.id.clone()) {
+                    let is_custom = self.is_custom(&call.name);
+                    if is_custom {
+                        call.arguments = unwrap_custom_tool_input(&call.arguments);
+                    }
                     let ns = if let Some((ns, local)) = self.resolve(&call.name) {
                         call.name = local.to_owned();
                         Some(ns)
@@ -600,6 +864,9 @@ impl NamespaceToolProjection {
                     if let Some(ns) = ns {
                         set_item_namespace(&mut fc, ns);
                     }
+                    if is_custom {
+                        set_item_custom_tool(&mut fc, true);
+                    }
                     parts.push(fc);
                 }
             }
@@ -615,13 +882,16 @@ struct PendingToolStart {
     name: String,
 }
 
-/// Stateful per-attempt stream restorer that converts flattened tool names back
-/// into `ToolCallNamespace` + local `ToolCallStart` / `ToolCallComplete` / `ItemDone`.
+/// Stateful per-attempt stream restorer that converts flattened/projected tool calls
+/// back into `ToolCallCustom` / `ToolCallNamespace` + local `ToolCallStart` /
+/// unwrapped `ToolCallDelta` / `ToolCallComplete` / `ItemDone`.
 #[derive(Debug)]
 pub struct NamespaceStreamRestorer {
     projection: NamespaceToolProjection,
     pending_starts: BTreeMap<usize, PendingToolStart>,
     emitted_namespaces: HashSet<usize>,
+    emitted_custom: HashSet<usize>,
+    custom_unwrappers: BTreeMap<usize, CustomInputStreamUnwrapper>,
 }
 
 impl NamespaceStreamRestorer {
@@ -630,6 +900,8 @@ impl NamespaceStreamRestorer {
             projection,
             pending_starts: BTreeMap::new(),
             emitted_namespaces: HashSet::new(),
+            emitted_custom: HashSet::new(),
+            custom_unwrappers: BTreeMap::new(),
         }
     }
 
@@ -652,20 +924,10 @@ impl NamespaceStreamRestorer {
                 }
                 pending.name.push_str(&name);
 
-                if let Some((ns, local)) = self.projection.resolve(&pending.name) {
-                    let mut out = Vec::with_capacity(2);
-                    if self.emitted_namespaces.insert(index) {
-                        out.push(AiStreamDelta::ToolCallNamespace {
-                            index,
-                            namespace: ns.to_owned(),
-                        });
-                    }
-                    out.push(AiStreamDelta::ToolCallStart {
-                        index,
-                        id: pending.id,
-                        name: local.to_owned(),
-                    });
-                    return out;
+                let is_exact = self.projection.resolve(&pending.name).is_some()
+                    || self.projection.is_custom(&pending.name);
+                if is_exact && !self.projection.has_strict_flat_prefix(&pending.name) {
+                    return self.emit_pending(index, pending);
                 }
 
                 if self.projection.has_flat_prefix(&pending.name) {
@@ -681,15 +943,33 @@ impl NamespaceStreamRestorer {
             }
             AiStreamDelta::ToolCallDelta { index, arguments } => {
                 let mut out = self.flush_index(index);
-                out.push(AiStreamDelta::ToolCallDelta { index, arguments });
+                if let Some(unwrapper) = self.custom_unwrappers.get_mut(&index) {
+                    let decoded = unwrapper.push(&arguments);
+                    if !decoded.is_empty() {
+                        out.push(AiStreamDelta::ToolCallDelta {
+                            index,
+                            arguments: decoded,
+                        });
+                    }
+                } else {
+                    out.push(AiStreamDelta::ToolCallDelta { index, arguments });
+                }
                 out
             }
             AiStreamDelta::ToolCallComplete {
                 index,
                 mut tool_call,
             } => {
-                let mut out = Vec::with_capacity(2);
+                let mut out = Vec::with_capacity(3);
                 let _ = self.pending_starts.remove(&index);
+                let had_unwrapper = self.custom_unwrappers.remove(&index).is_some();
+                let is_custom = self.projection.is_custom(&tool_call.name) || had_unwrapper;
+                if is_custom {
+                    tool_call.arguments = unwrap_custom_tool_input(&tool_call.arguments);
+                    if self.emitted_custom.insert(index) {
+                        out.push(AiStreamDelta::ToolCallCustom { index });
+                    }
+                }
                 if let Some((ns, local)) = self.projection.resolve(&tool_call.name) {
                     tool_call.name = local.to_owned();
                     if self.emitted_namespaces.insert(index) {
@@ -704,6 +984,15 @@ impl NamespaceStreamRestorer {
             }
             AiStreamDelta::ItemDone { index, mut item } => {
                 let mut out = self.flush_index(index);
+                if let Some(unwrapper) = self.custom_unwrappers.remove(&index)
+                    && let Some(rem) = unwrapper.finish()
+                    && !rem.is_empty()
+                {
+                    out.push(AiStreamDelta::ToolCallDelta {
+                        index,
+                        arguments: rem,
+                    });
+                }
                 self.projection.restore_item(&mut item);
                 out.push(AiStreamDelta::ItemDone { index, item });
                 out
@@ -722,9 +1011,20 @@ impl NamespaceStreamRestorer {
 
     pub fn finish(&mut self) -> Vec<AiStreamDelta> {
         let pending = std::mem::take(&mut self.pending_starts);
-        let mut out = Vec::with_capacity(pending.len());
+        let unwrappers = std::mem::take(&mut self.custom_unwrappers);
+        let mut out = Vec::with_capacity(pending.len() + unwrappers.len());
         for (index, start) in pending {
             out.extend(self.emit_pending(index, start));
+        }
+        for (index, unwrapper) in unwrappers {
+            if let Some(rem) = unwrapper.finish()
+                && !rem.is_empty()
+            {
+                out.push(AiStreamDelta::ToolCallDelta {
+                    index,
+                    arguments: rem,
+                });
+            }
         }
         out
     }
@@ -737,26 +1037,317 @@ impl NamespaceStreamRestorer {
     }
 
     fn emit_pending(&mut self, index: usize, start: PendingToolStart) -> Vec<AiStreamDelta> {
-        if let Some((ns, local)) = self.projection.resolve(&start.name) {
-            let mut out = Vec::with_capacity(2);
+        let is_custom = self.projection.is_custom(&start.name);
+        let resolved = self.projection.resolve(&start.name).map(|(ns, local)| (ns.to_owned(), local.to_owned()));
+
+        let mut out = Vec::with_capacity(3);
+        if is_custom {
+            if self.emitted_custom.insert(index) {
+                out.push(AiStreamDelta::ToolCallCustom { index });
+            }
+            self.custom_unwrappers
+                .entry(index)
+                .or_insert_with(CustomInputStreamUnwrapper::new);
+        }
+        let emitted_name = if let Some((ns, local)) = resolved {
             if self.emitted_namespaces.insert(index) {
                 out.push(AiStreamDelta::ToolCallNamespace {
                     index,
-                    namespace: ns.to_owned(),
+                    namespace: ns,
                 });
             }
-            out.push(AiStreamDelta::ToolCallStart {
-                index,
-                id: start.id,
-                name: local.to_owned(),
-            });
-            out
+            local
         } else {
-            vec![AiStreamDelta::ToolCallStart {
-                index,
-                id: start.id,
-                name: start.name,
-            }]
+            start.name
+        };
+        out.push(AiStreamDelta::ToolCallStart {
+            index,
+            id: start.id,
+            name: emitted_name,
+        });
+        out
+    }
+}
+
+/// Incremental JSON string extractor for streaming projected custom tool arguments
+/// (`{"input": "<escaped freeform text>"}` → raw freeform deltas).
+///
+/// Streams unescaped characters immediately once `{"input":"` is recognized, handles
+/// arbitrary chunk splits across escape sequences and UTF-16 surrogate pairs, and falls
+/// back losslessly to whole-payload `unwrap_custom_tool_input` if the upstream emits
+/// an unexpected JSON shape (e.g. a different key name or extra leading keys).
+#[derive(Debug)]
+enum CustomInputStreamUnwrapper {
+    SeekingPrefix(String),
+    Streaming(JsonStringUnescaper),
+    Done,
+    Fallback(String),
+}
+
+impl CustomInputStreamUnwrapper {
+    fn new() -> Self {
+        Self::SeekingPrefix(String::new())
+    }
+
+    fn push(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        match self {
+            Self::SeekingPrefix(buf) => {
+                buf.push_str(chunk);
+                match scan_input_value_prefix(buf) {
+                    PrefixScan::NeedMore => String::new(),
+                    PrefixScan::Matched { value_offset } => {
+                        let tail = buf[value_offset..].to_owned();
+                        let mut unescaper = JsonStringUnescaper::default();
+                        let (out, finished) = unescaper.push(&tail);
+                        *self = if finished {
+                            Self::Done
+                        } else {
+                            Self::Streaming(unescaper)
+                        };
+                        out
+                    }
+                    PrefixScan::Mismatch => {
+                        let raw = std::mem::take(buf);
+                        *self = Self::Fallback(raw);
+                        String::new()
+                    }
+                }
+            }
+            Self::Streaming(unescaper) => {
+                let (out, finished) = unescaper.push(chunk);
+                if finished {
+                    *self = Self::Done;
+                }
+                out
+            }
+            Self::Done => String::new(),
+            Self::Fallback(buf) => {
+                buf.push_str(chunk);
+                String::new()
+            }
+        }
+    }
+
+    fn finish(self) -> Option<String> {
+        match self {
+            Self::SeekingPrefix(buf) | Self::Fallback(buf) if !buf.is_empty() => {
+                Some(unwrap_custom_tool_input(&buf))
+            }
+            Self::Streaming(unescaper) => {
+                let rem = unescaper.finish();
+                (!rem.is_empty()).then_some(rem)
+            }
+            _ => None,
+        }
+    }
+}
+
+enum PrefixScan {
+    NeedMore,
+    Matched { value_offset: usize },
+    Mismatch,
+}
+
+/// Match `^\s*\{\s*"input"\s*:\s*"` incrementally.
+fn scan_input_value_prefix(buf: &str) -> PrefixScan {
+    let bytes = buf.as_bytes();
+    let mut i = 0;
+    let skip_ws = |idx: &mut usize| {
+        while *idx < bytes.len() && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+
+    skip_ws(&mut i);
+    if i >= bytes.len() {
+        return PrefixScan::NeedMore;
+    }
+    if bytes[i] != b'{' {
+        return PrefixScan::Mismatch;
+    }
+    i += 1;
+
+    skip_ws(&mut i);
+    const KEY: &[u8] = b"\"input\"";
+    let avail = bytes.len() - i;
+    let cmp_len = avail.min(KEY.len());
+    if &bytes[i..i + cmp_len] != &KEY[..cmp_len] {
+        return PrefixScan::Mismatch;
+    }
+    if avail < KEY.len() {
+        return PrefixScan::NeedMore;
+    }
+    i += KEY.len();
+
+    skip_ws(&mut i);
+    if i >= bytes.len() {
+        return PrefixScan::NeedMore;
+    }
+    if bytes[i] != b':' {
+        return PrefixScan::Mismatch;
+    }
+    i += 1;
+
+    skip_ws(&mut i);
+    if i >= bytes.len() {
+        return PrefixScan::NeedMore;
+    }
+    if bytes[i] != b'"' {
+        return PrefixScan::Mismatch;
+    }
+    PrefixScan::Matched {
+        value_offset: i + 1,
+    }
+}
+
+#[derive(Debug, Default)]
+struct JsonStringUnescaper {
+    mode: UnescapeMode,
+    pending_high_surrogate: Option<u16>,
+}
+
+#[derive(Debug, Default)]
+enum UnescapeMode {
+    #[default]
+    Normal,
+    Escaped,
+    Unicode {
+        hex: [u8; 4],
+        len: usize,
+    },
+}
+
+impl JsonStringUnescaper {
+    fn push(&mut self, chunk: &str) -> (String, bool) {
+        let mut out = String::with_capacity(chunk.len());
+        for ch in chunk.chars() {
+            match &mut self.mode {
+                UnescapeMode::Normal => match ch {
+                    '"' => {
+                        self.flush_surrogate(&mut out);
+                        return (out, true);
+                    }
+                    '\\' => {
+                        self.mode = UnescapeMode::Escaped;
+                    }
+                    other => {
+                        self.flush_surrogate(&mut out);
+                        out.push(other);
+                    }
+                },
+                UnescapeMode::Escaped => match ch {
+                    'u' => {
+                        self.mode = UnescapeMode::Unicode {
+                            hex: [0; 4],
+                            len: 0,
+                        };
+                    }
+                    simple => {
+                        self.flush_surrogate(&mut out);
+                        match simple {
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            '/' => out.push('/'),
+                            'b' => out.push('\u{0008}'),
+                            'f' => out.push('\u{000C}'),
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            other => {
+                                out.push('\\');
+                                out.push(other);
+                            }
+                        }
+                        self.mode = UnescapeMode::Normal;
+                    }
+                },
+                UnescapeMode::Unicode { hex, len } => {
+                    if ch.is_ascii_hexdigit() {
+                        hex[*len] = ch as u8;
+                        *len += 1;
+                        if *len == 4 {
+                            let code = parse_hex4(*hex);
+                            self.mode = UnescapeMode::Normal;
+                            self.push_utf16_unit(code, &mut out);
+                        }
+                    } else {
+                        // Malformed \u escape: flush raw prefix and continue cleanly.
+                        let prefix = std::str::from_utf8(&hex[..*len]).unwrap_or("").to_owned();
+                        self.mode = UnescapeMode::Normal;
+                        self.flush_surrogate(&mut out);
+                        out.push_str("\\u");
+                        out.push_str(&prefix);
+                        if ch == '"' {
+                            return (out, true);
+                        } else if ch == '\\' {
+                            self.mode = UnescapeMode::Escaped;
+                        } else {
+                            out.push(ch);
+                        }
+                    }
+                }
+            }
+        }
+        (out, false)
+    }
+
+    fn finish(mut self) -> String {
+        let mut out = String::new();
+        self.flush_surrogate(&mut out);
+        out
+    }
+
+    fn flush_surrogate(&mut self, out: &mut String) {
+        if self.pending_high_surrogate.take().is_some() {
+            out.push('\u{FFFD}');
+        }
+    }
+
+    fn push_utf16_unit(&mut self, unit: u16, out: &mut String) {
+        if let Some(high) = self.pending_high_surrogate.take() {
+            if (0xDC00..=0xDFFF).contains(&unit) {
+                let cp = 0x10000 + (((high as u32 - 0xD800) << 10) | (unit as u32 - 0xDC00));
+                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                return;
+            }
+            out.push('\u{FFFD}');
+        }
+        if (0xD800..=0xDBFF).contains(&unit) {
+            self.pending_high_surrogate = Some(unit);
+        } else {
+            out.push(char::from_u32(unit as u32).unwrap_or('\u{FFFD}'));
+        }
+    }
+}
+
+fn parse_hex4(bytes: [u8; 4]) -> u16 {
+    let mut value = 0u16;
+    for byte in bytes {
+        let nibble = match byte {
+            b'0'..=b'9' => (byte - b'0') as u16,
+            b'a'..=b'f' => (byte - b'a' + 10) as u16,
+            b'A'..=b'F' => (byte - b'A' + 10) as u16,
+            _ => 0,
+        };
+        value = (value << 4) | nibble;
+    }
+    value
+}
+
+fn wrap_custom_tool_use_value(input: &mut Value) {
+    match input {
+        Value::String(text) => {
+            *input = serde_json::json!({ CUSTOM_TOOL_INPUT_FIELD: text.clone() });
+        }
+        Value::Object(map)
+            if map
+                .get(CUSTOM_TOOL_INPUT_FIELD)
+                .is_some_and(Value::is_string) => {}
+        other => {
+            *other = serde_json::json!({ CUSTOM_TOOL_INPUT_FIELD: other.to_string() });
         }
     }
 }
@@ -764,13 +1355,21 @@ impl NamespaceStreamRestorer {
 fn register_namespaced_history_call(
     ns_name: &str,
     local_name: &str,
+    is_custom: bool,
     origins: &mut HashMap<String, ToolOrigin>,
     flat_to_origin: &mut HashMap<String, (String, String)>,
 ) -> Result<String, NamespaceToolError> {
     let flat = flatten_tool_name(ns_name, local_name);
-    let origin = ToolOrigin::Namespaced {
-        namespace: ns_name.to_owned(),
-        name: local_name.to_owned(),
+    let origin = if is_custom {
+        ToolOrigin::NamespacedCustom {
+            namespace: ns_name.to_owned(),
+            name: local_name.to_owned(),
+        }
+    } else {
+        ToolOrigin::Namespaced {
+            namespace: ns_name.to_owned(),
+            name: local_name.to_owned(),
+        }
     };
     if let Some(existing) = origins.get(&flat)
         && existing != &origin
@@ -788,13 +1387,22 @@ fn register_namespaced_history_call(
 
 fn check_plain_history_collision(
     call_name: &str,
+    is_custom: bool,
     origins: &HashMap<String, ToolOrigin>,
 ) -> Result<(), NamespaceToolError> {
-    if let Some(existing @ ToolOrigin::Namespaced { .. }) = origins.get(call_name) {
+    if let Some(
+        existing @ (ToolOrigin::Namespaced { .. } | ToolOrigin::NamespacedCustom { .. }),
+    ) = origins.get(call_name)
+    {
+        let incoming = if is_custom {
+            ToolOrigin::PlainCustom(call_name.to_owned())
+        } else {
+            ToolOrigin::Plain(call_name.to_owned())
+        };
         return Err(NamespaceToolError::Collision {
             flat_name: call_name.to_owned(),
             existing: existing.describe(),
-            incoming: ToolOrigin::Plain(call_name.to_owned()).describe(),
+            incoming: incoming.describe(),
         });
     }
     Ok(())
@@ -806,7 +1414,10 @@ fn rewrite_tool_choice_name(
     flat_to_origin: &HashMap<String, (String, String)>,
     local_to_flats: &HashMap<String, Vec<(String, String)>>,
 ) -> Result<String, NamespaceToolError> {
-    if matches!(origins.get(name), Some(ToolOrigin::Plain(_))) {
+    if matches!(
+        origins.get(name),
+        Some(ToolOrigin::Plain(_) | ToolOrigin::PlainCustom(_))
+    ) {
         return Ok(name.to_owned());
     }
     if flat_to_origin.contains_key(name) {
@@ -1232,5 +1843,215 @@ mod tests {
             AiStreamDelta::ToolCallStart { index: 0, id, name }
                 if id == "call_s1" && name == "spawn_agent"
         ));
+    }
+
+    #[test]
+    fn custom_tool_projection_wraps_history_and_unwraps_buffered_and_streamed_calls() {
+        use stravia_runtime_contract::protocol::ir::ToolGrammar;
+
+        let patch_text = "*** Begin Patch\n*** Update File: foo.rs\n@@\n-a\n+b\n*** End Patch";
+        let mut hist_call = AiItem::function_call(ToolCall {
+            id: "call_patch_1".into(),
+            name: "apply_patch".into(),
+            arguments: patch_text.into(),
+        });
+        set_item_custom_tool(&mut hist_call, true);
+        let mut hist_out = AiItem {
+            role: Role::Tool,
+            content: MessageContent::Text("Success".to_owned().into()),
+            tool_calls: None,
+            tool_call_id: Some("call_patch_1".into()),
+            meta: None,
+        };
+        set_item_custom_tool(&mut hist_out, true);
+
+        let mut req = AiRequest::new("gemini-2.5-pro", vec![hist_call, hist_out]);
+        req.parameters
+            .native_tools
+            .push(NativeTool::Custom(CustomTool {
+                name: "apply_patch".into(),
+                description: Some("Edit files using V4A diff".into()),
+                defer_loading: None,
+                grammar: Some(ToolGrammar {
+                    syntax: "lark".into(),
+                    definition: "start: /\\*\\*\\* Begin Patch/".into(),
+                }),
+            }));
+        req.parameters
+            .native_tools
+            .push(NativeTool::Namespace(ToolNamespace {
+                name: "fs".into(),
+                description: Some("Filesystem".into()),
+                tools: vec![NamespaceMember::Custom(CustomTool {
+                    name: "write_patch".into(),
+                    description: Some("Apply scoped patch".into()),
+                    defer_loading: None,
+                    grammar: None,
+                })],
+            }));
+        req.tool_choice = Some(ToolChoice::Named {
+            name: "apply_patch".into(),
+        });
+
+        let proj = NamespaceToolProjection::flatten_request(&mut req)
+            .expect("flatten succeeds")
+            .expect("projection active");
+
+        // Native tools removed and projected to function ToolSpecs without additionalProperties.
+        assert!(req.parameters.native_tools.is_empty());
+        let tools = req.tools.as_ref().expect("tools populated");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].name, "apply_patch");
+        assert!(tools[0].parameters.get("additionalProperties").is_none());
+        assert_eq!(tools[0].parameters["required"], json!(["input"]));
+        assert!(
+            tools[0]
+                .description
+                .as_deref()
+                .unwrap()
+                .contains("Grammar (lark):")
+        );
+        assert_eq!(tools[1].name, "fs__write_patch");
+        assert!(tools[1].parameters.get("additionalProperties").is_none());
+
+        // Historical custom_tool_call arguments wrapped into JSON object; custom markers cleared.
+        assert!(!is_custom_tool_item(&req.items[0]));
+        assert!(!is_custom_tool_item(&req.items[1]));
+        let wrapped: Value =
+            serde_json::from_str(&req.items[0].function_call_ref().unwrap().arguments)
+                .expect("wrapped arguments must be valid JSON object");
+        assert_eq!(wrapped, json!({ "input": patch_text }));
+
+        // Buffered response restoration splits mixed item and restores custom + namespace metadata.
+        let mut resp = AiResponse::new("resp_c1", "gemini-2.5-pro");
+        resp.items.push(AiItem {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![
+                ContentBlock::Text {
+                    text: "Patching".to_owned().into(),
+                    cache_control: None,
+                },
+                ContentBlock::ToolUse {
+                    id: "call_2".into(),
+                    name: "apply_patch".into(),
+                    input: json!({ "input": patch_text }),
+                    cache_control: None,
+                },
+                ContentBlock::ToolUse {
+                    id: "call_3".into(),
+                    name: "fs__write_patch".into(),
+                    input: json!({ "input": "scoped raw" }),
+                    cache_control: None,
+                },
+            ]),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        });
+        proj.restore_response(&mut resp);
+        assert_eq!(resp.items.len(), 3);
+        assert!(is_custom_tool_item(&resp.items[1]));
+        assert_eq!(
+            resp.items[1].function_call_ref().unwrap().arguments,
+            patch_text
+        );
+        assert!(is_custom_tool_item(&resp.items[2]));
+        assert_eq!(item_namespace(&resp.items[2]), Some("fs"));
+        assert_eq!(
+            resp.items[2].function_call_ref().unwrap().name,
+            "write_patch"
+        );
+        assert_eq!(
+            resp.items[2].function_call_ref().unwrap().arguments,
+            "scoped raw"
+        );
+
+        // Streaming restoration: incremental JSON string unescaping across split escapes & surrogate pairs.
+        let mut restorer = proj.clone().into_stream_restorer();
+        let start_deltas = restorer.push(AiStreamDelta::ToolCallStart {
+            index: 0,
+            id: "call_s".into(),
+            name: "apply_patch".into(),
+        });
+        assert!(matches!(
+            start_deltas.as_slice(),
+            [
+                AiStreamDelta::ToolCallCustom { index: 0 },
+                AiStreamDelta::ToolCallStart { index: 0, id, name }
+            ] if id == "call_s" && name == "apply_patch"
+        ));
+
+        let chunks = [
+            "{\"in",
+            "put\": \"line1\\",
+            "n\\\"q\\\"\\uD83D",
+            "\\uDE00\\t\\\\end\"}",
+        ];
+        let mut streamed = String::new();
+        for chunk in chunks {
+            for delta in restorer.push(AiStreamDelta::ToolCallDelta {
+                index: 0,
+                arguments: chunk.into(),
+            }) {
+                if let AiStreamDelta::ToolCallDelta { arguments, .. } = delta {
+                    streamed.push_str(&arguments);
+                }
+            }
+        }
+        for delta in restorer.finish() {
+            if let AiStreamDelta::ToolCallDelta { arguments, .. } = delta {
+                streamed.push_str(&arguments);
+            }
+        }
+        assert_eq!(streamed, "line1\n\"q\"😀\t\\end");
+
+        // Fallback streaming when model deviates from `"input"` key name.
+        let mut fallback_restorer = proj.into_stream_restorer();
+        let _ = fallback_restorer.push(AiStreamDelta::ToolCallStart {
+            index: 0,
+            id: "call_fb".into(),
+            name: "apply_patch".into(),
+        });
+        let mut fb_text = String::new();
+        for chunk in ["{\"patch\": \"hi\\n", "there\"}"] {
+            for delta in fallback_restorer.push(AiStreamDelta::ToolCallDelta {
+                index: 0,
+                arguments: chunk.into(),
+            }) {
+                if let AiStreamDelta::ToolCallDelta { arguments, .. } = delta {
+                    fb_text.push_str(&arguments);
+                }
+            }
+        }
+        assert!(fb_text.is_empty(), "fallback buffers until completion");
+        for delta in fallback_restorer.finish() {
+            if let AiStreamDelta::ToolCallDelta { arguments, .. } = delta {
+                fb_text.push_str(&arguments);
+            }
+        }
+        assert_eq!(fb_text, "hi\nthere");
+    }
+
+    #[test]
+    fn custom_tool_collision_with_plain_function_fails_closed() {
+        let mut req = AiRequest::new("gemini-2.5-pro", vec![]);
+        req.tools = Some(vec![ToolSpec {
+            name: "apply_patch".into(),
+            description: None,
+            parameters: json!({"type": "object"}),
+            strict: None,
+            defer_loading: None,
+        }]);
+        req.parameters
+            .native_tools
+            .push(NativeTool::Custom(CustomTool {
+                name: "apply_patch".into(),
+                description: None,
+                defer_loading: None,
+                grammar: None,
+            }));
+        let err = NamespaceToolProjection::flatten_request(&mut req)
+            .expect_err("custom tool colliding with plain function must fail closed");
+        assert_eq!(err.error_code(), "tool_namespace_collision");
     }
 }

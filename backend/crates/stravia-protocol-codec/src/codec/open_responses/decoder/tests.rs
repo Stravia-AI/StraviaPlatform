@@ -788,3 +788,72 @@ fn anonymous_function_call_output_without_call_id_or_name_still_fails_closed() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn input_image_detail_original_is_accepted_and_preserved() {
+    let req = ResponsesDecoder
+        .decode_request(serde_json::json!({
+            "model": "gpt-5.4",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_image",
+                        "image_url": "data:image/png;base64,aW1hZ2U=",
+                        "detail": "original"
+                    }
+                ]
+            }]
+        }))
+        .expect("detail=original should decode");
+    let MessageContent::Blocks(blocks) = &req.items[0].content else {
+        panic!("expected blocks");
+    };
+    assert!(matches!(
+        &blocks[0],
+        ContentBlock::Image {
+            detail: Some(detail),
+            ..
+        } if detail == "original"
+    ));
+}
+
+#[test]
+fn paired_custom_tool_call_and_output_decode_with_custom_marker() {
+    use crate::codec::namespace_tools::is_custom_tool_item;
+
+    let patch = "*** Begin Patch\n*** Update File: lib.rs\n@@\n-old\n+new\n*** End Patch";
+    let req = ResponsesDecoder
+        .decode_request(serde_json::json!({
+            "model": "gpt-5.4",
+            "input": [
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_patch_42",
+                    "name": "apply_patch",
+                    "input": patch
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_patch_42",
+                    "output": "Success. Updated 1 file."
+                }
+            ]
+        }))
+        .expect("paired custom_tool_call and custom_tool_call_output should decode");
+
+    assert_eq!(req.items.len(), 2);
+    assert!(is_custom_tool_item(&req.items[0]));
+    let call = req.items[0]
+        .function_call_ref()
+        .expect("custom_tool_call decoded as function_call item");
+    assert_eq!(call.id.as_str(), "call_patch_42");
+    assert_eq!(call.name, "apply_patch");
+    assert_eq!(call.arguments, patch);
+
+    assert!(is_custom_tool_item(&req.items[1]));
+    assert_eq!(req.items[1].role, Role::Tool);
+    assert_eq!(req.items[1].tool_call_id.as_deref(), Some("call_patch_42"));
+    assert_eq!(req.items[1].content.to_text(), "Success. Updated 1 file.");
+}

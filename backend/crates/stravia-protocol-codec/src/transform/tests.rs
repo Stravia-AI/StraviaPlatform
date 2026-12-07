@@ -5331,3 +5331,207 @@ fn responses_namespace_collision_fails_closed_on_non_responses_egress() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn responses_custom_tool_and_original_image_detail_roundtrip_and_cross_protocol_project() {
+    use crate::accumulator::StreamResponseAccumulator;
+    use crate::codec::namespace_tools::{NamespaceToolProjection, is_custom_tool_item};
+
+    let patch = "*** Begin Patch\n*** Update File: main.rs\n@@\n-a\n+b\n*** End Patch";
+    let raw_request = json!({
+        "model": "gemini-2.5-pro",
+        "stream": true,
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Fix this screenshot"},
+                    {
+                        "type": "input_image",
+                        "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                        "detail": "original"
+                    }
+                ]
+            },
+            {
+                "type": "custom_tool_call",
+                "call_id": "call_patch_1",
+                "name": "apply_patch",
+                "input": patch
+            },
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "call_patch_1",
+                "output": "Success."
+            }
+        ],
+        "tools": [
+            {
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "Use apply_patch to edit files",
+                "format": {
+                    "type": "grammar",
+                    "syntax": "lark",
+                    "definition": "start: /\\*\\*\\* Begin Patch/"
+                }
+            }
+        ],
+        "tool_choice": {"type": "custom", "name": "apply_patch"}
+    });
+
+    // 1. Same-protocol Open Responses preserves detail="original", custom_tool_call, custom_tool_call_output.
+    let same_pair = ProtocolTransform::global()
+        .bind(OPEN_RESPONSES_2026_04_24, OPEN_RESPONSES_2026_04_24)
+        .expect("same-protocol pair");
+    let same_req = same_pair
+        .decode_request(raw_request.clone())
+        .expect("decode responses request");
+    let same_encoded = same_pair
+        .encode_request(same_req)
+        .expect("encode same-protocol responses request");
+    assert_eq!(
+        same_encoded.body["input"][0]["content"][1]["detail"],
+        "original"
+    );
+    assert_eq!(same_encoded.body["input"][1]["type"], "custom_tool_call");
+    assert_eq!(same_encoded.body["input"][1]["input"], patch);
+    assert_eq!(
+        same_encoded.body["input"][2]["type"],
+        "custom_tool_call_output"
+    );
+    assert_eq!(same_encoded.body["tools"][0]["type"], "custom");
+    assert_eq!(same_encoded.body["tool_choice"]["type"], "custom");
+
+    // 2. Cross-protocol Google Gemini: functionDeclaration has no additionalProperties,
+    // historical custom_tool_call is NOT dropped and encodes as functionCall.args={"input": patch}.
+    let gemini_pair = ProtocolTransform::global()
+        .bind(
+            OPEN_RESPONSES_2026_04_24,
+            GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+        )
+        .expect("responses->gemini pair");
+    let gemini_req = gemini_pair
+        .decode_request(raw_request.clone())
+        .expect("decode for gemini");
+    let encoded_gemini = gemini_pair
+        .encode_request(gemini_req)
+        .expect("encode gemini request");
+    let decl = &encoded_gemini.body["tools"][0]["functionDeclarations"][0];
+    assert_eq!(decl["name"], "apply_patch");
+    assert!(decl["parameters"].get("additionalProperties").is_none());
+    let model_turn_part = &encoded_gemini.body["contents"][1]["parts"][0];
+    assert_eq!(model_turn_part["functionCall"]["name"], "apply_patch");
+    assert_eq!(
+        model_turn_part["functionCall"]["args"]["input"],
+        patch,
+        "Gemini must receive wrapped JSON object args instead of dropping freeform text"
+    );
+    let tool_resp_part = &encoded_gemini.body["contents"][2]["parts"][0];
+    assert_eq!(tool_resp_part["functionResponse"]["name"], "apply_patch");
+
+    // 3. Cross-protocol OpenAI Chat Completions: detail="original" downgrades to "high".
+    let chat_pair = ProtocolTransform::global()
+        .bind(
+            OPEN_RESPONSES_2026_04_24,
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        )
+        .expect("responses->chat pair");
+    let chat_req = chat_pair
+        .decode_request(raw_request.clone())
+        .expect("decode for chat");
+    let encoded_chat = chat_pair
+        .encode_request(chat_req)
+        .expect("encode chat request");
+    assert_eq!(
+        encoded_chat.body["messages"][0]["content"][1]["image_url"]["detail"],
+        "high"
+    );
+
+    // 4. Cross-protocol Anthropic Messages: encodes wrapped JSON object & unwraps SSE stream back to custom_tool_call.
+    let anthropic_pair = ProtocolTransform::global()
+        .bind(OPEN_RESPONSES_2026_04_24, ANTHROPIC_MESSAGES_2023_06_01)
+        .expect("responses->anthropic pair");
+    let mut anthropic_req = anthropic_pair
+        .decode_request(raw_request)
+        .expect("decode for anthropic");
+    let projection = NamespaceToolProjection::flatten_request(&mut anthropic_req)
+        .expect("flatten for anthropic")
+        .expect("projection active");
+    let encoded_anthropic = anthropic_pair
+        .encode_request(anthropic_req)
+        .expect("encode anthropic request");
+    assert_eq!(
+        encoded_anthropic.body["messages"][1]["content"][0]["input"]["input"],
+        patch
+    );
+
+    let mut decoder = ProtocolTransform::global()
+        .decode_stream(ANTHROPIC_MESSAGES_2023_06_01)
+        .expect("anthropic stream decoder");
+    let sse = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_c1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_p1\",\"name\":\"apply_patch\",\"input\":{}}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"input\\\":\\\"*** Begin Patch\\\\n\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"*** End Patch\\\"}\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    );
+    let mut raw_deltas = decoder.decode_chunk(sse.as_bytes()).expect("decode sse");
+    raw_deltas.extend(decoder.finish().expect("finish sse"));
+
+    let mut restorer = projection.into_stream_restorer();
+    let mut restored_deltas = Vec::new();
+    for delta in raw_deltas {
+        restored_deltas.extend(restorer.push(delta));
+    }
+    restored_deltas.extend(restorer.finish());
+
+    let mut acc = StreamResponseAccumulator::default();
+    acc.apply_all(&restored_deltas);
+    let accumulated = acc.into_ai_response();
+    assert!(is_custom_tool_item(&accumulated.items[0]));
+    assert_eq!(
+        accumulated.items[0].function_call_ref().unwrap().arguments,
+        "*** Begin Patch\n*** End Patch"
+    );
+
+    let mut encoder = anthropic_pair
+        .stream()
+        .expect("responses->anthropic stream session")
+        .into_parts()
+        .1;
+    let mut sse_events = encoder
+        .encode_deltas(&restored_deltas)
+        .expect("encode deltas");
+    sse_events.extend(encoder.finish().expect("finish stream"));
+
+    let parsed: Vec<Value> = sse_events
+        .iter()
+        .filter_map(|ev| serde_json::from_str(&ev.data).ok())
+        .collect();
+    assert!(parsed.iter().any(|v| {
+        v["type"] == "response.output_item.added" && v["item"]["type"] == "custom_tool_call"
+    }));
+    assert!(
+        parsed
+            .iter()
+            .any(|v| v["type"] == "response.custom_tool_call_input.delta")
+    );
+    let input_done = parsed
+        .iter()
+        .find(|v| v["type"] == "response.custom_tool_call_input.done")
+        .expect("custom_tool_call_input.done emitted");
+    assert_eq!(input_done["input"], "*** Begin Patch\n*** End Patch");
+    let completed = parsed
+        .iter()
+        .find(|v| v["type"] == "response.completed")
+        .expect("response.completed emitted");
+    assert_eq!(completed["response"]["output"][0]["type"], "custom_tool_call");
+    assert_eq!(
+        completed["response"]["output"][0]["input"],
+        "*** Begin Patch\n*** End Patch"
+    );
+}

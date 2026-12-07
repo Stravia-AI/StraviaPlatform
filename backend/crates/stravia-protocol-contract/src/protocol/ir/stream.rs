@@ -64,6 +64,9 @@ pub enum StreamDelta {
     ThinkingSignature(String),
     /// Namespace of an upcoming or active tool call (`function_call.namespace`).
     ToolCallNamespace { index: usize, namespace: String },
+    /// Marks an upcoming or active tool call as an Open Responses `custom_tool_call`
+    /// whose incremental payload is raw freeform `input` text rather than JSON `arguments`.
+    ToolCallCustom { index: usize },
     /// A tool call is starting.
     ToolCallStart {
         index: usize,
@@ -154,6 +157,7 @@ impl StreamDelta {
             Self::ReasoningSummaryDelta { .. } => "reasoning_summary_delta",
             Self::ThinkingSignature(_) => "thinking_signature",
             Self::ToolCallNamespace { .. } => "tool_call_namespace",
+            Self::ToolCallCustom { .. } => "tool_call_custom",
             Self::ToolCallStart { .. } => "tool_call_start",
             Self::ToolCallDelta { .. } => "tool_call_delta",
             Self::ToolCallComplete { .. } => "tool_call_complete",
@@ -187,6 +191,7 @@ mod tests {
                 index: 0,
                 namespace: "multi_agent_v1".into(),
             },
+            StreamDelta::ToolCallCustom { index: 0 },
             StreamDelta::ToolCallStart {
                 index: 0,
                 id: "c".into(),

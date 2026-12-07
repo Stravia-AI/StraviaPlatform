@@ -834,7 +834,13 @@ fn encode_content_block_for_openai(b: ContentBlock) -> Value {
             let url = media_source_to_url(source);
             let mut image_url = object([("url", Value::String(url))]);
             if let Some(detail) = detail {
-                image_url["detail"] = Value::String(detail);
+                // Chat Completions accepts low | high | auto; Responses' high-fidelity "original" degrades to "high".
+                let normalized = if detail == "original" {
+                    "high".to_owned()
+                } else {
+                    detail
+                };
+                image_url["detail"] = Value::String(normalized);
             }
             object([
                 ("type", Value::String("image_url".into())),

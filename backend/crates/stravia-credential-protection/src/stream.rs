@@ -304,16 +304,18 @@ impl Field {
 struct PendingField {
     plain: ReferenceScanner,
     json: JsonScanner,
+    plain_tool: bool,
     template: AiStreamDelta,
 }
 
 impl PendingField {
     fn finish(mut self) -> Option<AiStreamDelta> {
-        let output = if matches!(self.template, AiStreamDelta::ToolCallDelta { .. }) {
-            self.json.finish()
-        } else {
-            std::mem::take(&mut self.plain.spelling)
-        };
+        let output =
+            if matches!(self.template, AiStreamDelta::ToolCallDelta { .. }) && !self.plain_tool {
+                self.json.finish()
+            } else {
+                std::mem::take(&mut self.plain.spelling)
+            };
         if output.is_empty() {
             return None;
         }
@@ -431,6 +433,7 @@ pub struct StreamRestorer {
     unindexed: Option<Field>,
     used: BTreeSet<String>,
     tool_ids: BTreeMap<usize, String>,
+    custom_tool_indices: BTreeSet<usize>,
 }
 
 impl StreamRestorer {
@@ -475,13 +478,18 @@ impl StreamRestorer {
             if key.unindexed() {
                 self.unindexed = Some(key);
             }
+            let plain_tool = key.kind == 5
+                && key
+                    .output
+                    .is_some_and(|index| self.custom_tool_indices.contains(&index));
             let pending = self.fields.entry(key).or_insert_with(|| PendingField {
                 plain: ReferenceScanner::default(),
                 json: JsonScanner::default(),
+                plain_tool,
                 template: empty_template(&delta),
             });
             let input = delta_text(&mut delta).expect("readable delta");
-            if key.kind == 5 {
+            if key.kind == 5 && !pending.plain_tool {
                 if let Cow::Owned(restored) = pending.json.push(input, mappings, &mut self.used)? {
                     *input = restored;
                 }
@@ -509,12 +517,20 @@ impl StreamRestorer {
                     self.tool_ids.insert(*index, id.clone());
                 }
             }
+            AiStreamDelta::ToolCallCustom { index } => {
+                self.flush_where(|key| key.unindexed(), &mut output);
+                self.custom_tool_indices.insert(*index);
+            }
             AiStreamDelta::ToolCallComplete { index, tool_call } => {
                 self.flush_where(
                     |key| key.kind == 5 && key.output == Some(*index),
                     &mut output,
                 );
-                text::restore_arguments(&mut tool_call.arguments, mappings, &mut self.used)?;
+                if self.custom_tool_indices.remove(index) {
+                    text::restore_plain_text(&mut tool_call.arguments, mappings, &mut self.used);
+                } else {
+                    text::restore_arguments(&mut tool_call.arguments, mappings, &mut self.used)?;
+                }
                 self.tool_ids.remove(index);
             }
             AiStreamDelta::ItemDone { index, item } => {
@@ -590,6 +606,7 @@ impl StreamRestorer {
             | AiStreamDelta::MessageStart { .. } => {
                 self.flush_where(|_| true, &mut output);
                 self.tool_ids.clear();
+                self.custom_tool_indices.clear();
             }
             _ => {}
         }
@@ -748,5 +765,50 @@ mod tests {
             assert_eq!(output, expected, "split at {split}");
             assert_eq!(restorer.take_restored_references(), [reference]);
         }
+    }
+
+    #[test]
+    fn custom_tool_call_restores_plain_text_without_json_escaping() {
+        let reference = "<!--sr:abcdefghijklmnopqrstuvwxyzab-->";
+        let mappings = [Mapping {
+            reference: reference.into(),
+            secret: "sk-live-\"quoted\"\nline".into(),
+            rule_ids: Default::default(),
+            last_detected_at: 0,
+        }];
+        let mut restorer = StreamRestorer::new();
+        let mut output = String::new();
+        for delta in [
+            AiStreamDelta::ToolCallCustom { index: 0 },
+            AiStreamDelta::ToolCallStart {
+                index: 0,
+                id: "call_1".into(),
+                name: "apply_patch".into(),
+            },
+            AiStreamDelta::ToolCallDelta {
+                index: 0,
+                arguments: format!("*** Begin Patch\n+TOKEN={reference}\n"),
+            },
+            AiStreamDelta::ToolCallDelta {
+                index: 0,
+                arguments: "*** End Patch".into(),
+            },
+        ] {
+            for restored in restorer.push(delta, &mappings).unwrap() {
+                if let AiStreamDelta::ToolCallDelta { arguments, .. } = restored {
+                    output.push_str(&arguments);
+                }
+            }
+        }
+        for restored in restorer.finish(&mappings).unwrap() {
+            if let AiStreamDelta::ToolCallDelta { arguments, .. } = restored {
+                output.push_str(&arguments);
+            }
+        }
+        assert_eq!(
+            output,
+            "*** Begin Patch\n+TOKEN=sk-live-\"quoted\"\nline\n*** End Patch"
+        );
+        assert_eq!(restorer.take_restored_references(), [reference]);
     }
 }

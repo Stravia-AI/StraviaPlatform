@@ -66,6 +66,7 @@ pub struct StreamResponseAccumulator {
     items: Vec<AccumulatedItem>,
     tool_calls: Vec<Option<ToolCall>>,
     tool_call_namespaces: BTreeMap<usize, String>,
+    custom_tool_calls: std::collections::BTreeSet<usize>,
     completed_items: BTreeMap<usize, AiItem>,
     item_closed: bool,
     indexed_text: BTreeMap<(usize, usize), String>,
@@ -359,6 +360,9 @@ impl StreamResponseAccumulator {
                 .push_str(text),
             AiStreamDelta::ToolCallNamespace { index, namespace } => {
                 self.tool_call_namespaces.insert(*index, namespace.clone());
+            }
+            AiStreamDelta::ToolCallCustom { index } => {
+                self.custom_tool_calls.insert(*index);
             }
             AiStreamDelta::ToolCallStart { index, id, name } => {
                 ensure_tool_index(&mut self.tool_calls, *index);
@@ -676,6 +680,7 @@ impl StreamResponseAccumulator {
             items,
             tool_calls,
             tool_call_namespaces,
+            custom_tool_calls,
             completed_items,
             item_closed: _,
             indexed_text,
@@ -713,6 +718,9 @@ impl StreamResponseAccumulator {
                         if let Some(namespace) = tool_call_namespaces.get(&index) {
                             crate::codec::namespace_tools::set_item_namespace(&mut item, namespace);
                         }
+                        if custom_tool_calls.contains(&index) {
+                            crate::codec::namespace_tools::set_item_custom_tool(&mut item, true);
+                        }
                         indexed_tools.insert(index, item);
                         if collect_ordinals {
                             tool_ordinals.insert(index, derived_ordinals[&source_index]);
@@ -720,9 +728,12 @@ impl StreamResponseAccumulator {
                     }
                 }
                 item => {
-                    if let Some(item) =
-                        accumulated_item_to_ai(item, &tool_calls, &tool_call_namespaces)
-                    {
+                    if let Some(item) = accumulated_item_to_ai(
+                        item,
+                        &tool_calls,
+                        &tool_call_namespaces,
+                        &custom_tool_calls,
+                    ) {
                         derived.push(item);
                         if collect_ordinals {
                             derived_ids.push(derived_ordinals[&source_index]);
@@ -1048,6 +1059,7 @@ fn accumulated_item_to_ai(
     item: AccumulatedItem,
     tool_calls: &[Option<ToolCall>],
     tool_call_namespaces: &BTreeMap<usize, String>,
+    custom_tool_calls: &std::collections::BTreeSet<usize>,
 ) -> Option<AiItem> {
     match item {
         AccumulatedItem::Text(text) if !text.is_empty() => Some(AiItem::output_text(text)),
@@ -1086,6 +1098,9 @@ fn accumulated_item_to_ai(
                 let mut item = AiItem::function_call(call);
                 if let Some(namespace) = tool_call_namespaces.get(&index) {
                     crate::codec::namespace_tools::set_item_namespace(&mut item, namespace);
+                }
+                if custom_tool_calls.contains(&index) {
+                    crate::codec::namespace_tools::set_item_custom_tool(&mut item, true);
                 }
                 item
             }),

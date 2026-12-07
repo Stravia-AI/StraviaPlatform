@@ -99,8 +99,13 @@ impl ResponsesEncoder {
                 continue;
             }
             if item.role == Role::Tool {
+                let output_type = if crate::codec::namespace_tools::is_custom_tool_item(&item) {
+                    "custom_tool_call_output"
+                } else {
+                    "function_call_output"
+                };
                 let mut output = serde_json::json!({
-                    "type": "function_call_output",
+                    "type": output_type,
                 });
                 output["call_id"] =
                     Value::String(item.tool_call_id.take().unwrap_or_default().into_string());
@@ -160,13 +165,25 @@ impl ResponsesEncoder {
 
             if let Some(tool_calls) = item.tool_calls.take() {
                 let single_call = tool_calls.len() == 1;
+                let is_custom = crate::codec::namespace_tools::is_custom_tool_item(&item);
                 for tool_call in tool_calls {
-                    let mut call = serde_json::json!({
-                        "type": "function_call",
-                    });
-                    call["call_id"] = Value::String(tool_call.id.into_string());
-                    call["name"] = Value::String(tool_call.name);
-                    call["arguments"] = Value::String(tool_call.arguments);
+                    let mut call = if is_custom {
+                        let mut obj = serde_json::json!({
+                            "type": "custom_tool_call",
+                        });
+                        obj["call_id"] = Value::String(tool_call.id.into_string());
+                        obj["name"] = Value::String(tool_call.name);
+                        obj["input"] = Value::String(tool_call.arguments);
+                        obj
+                    } else {
+                        let mut obj = serde_json::json!({
+                            "type": "function_call",
+                        });
+                        obj["call_id"] = Value::String(tool_call.id.into_string());
+                        obj["name"] = Value::String(tool_call.name);
+                        obj["arguments"] = Value::String(tool_call.arguments);
+                        obj
+                    };
                     if single_call {
                         insert_owned_item_metadata(&mut call, &mut item, true);
                     }
@@ -909,12 +926,19 @@ fn normalize_tool_output_part(mut part: Value, response: bool) -> Option<Value> 
         _ => return None,
     };
     object.retain(|key, _| fields.contains(&key.as_str()));
-    if object.get("detail").is_some_and(|detail| {
-        !detail
-            .as_str()
-            .is_some_and(|value| matches!(value, "low" | "high" | "auto"))
-    }) {
-        object.remove("detail");
+    match object.get("detail").and_then(Value::as_str) {
+        Some("low" | "high" | "auto") => {}
+        Some("original") if !response => {}
+        Some("original") => {
+            object.insert("detail".into(), Value::String("high".into()));
+        }
+        Some(_) => {
+            object.remove("detail");
+        }
+        None if object.contains_key("detail") => {
+            object.remove("detail");
+        }
+        None => {}
     }
     if object
         .get("filename")
@@ -973,7 +997,7 @@ pub(crate) fn tool_output_representable(content: &MessageContent) -> bool {
                 matches!(source, MediaSource::Base64 { .. } | MediaSource::Url(_))
                     && detail
                         .as_deref()
-                        .is_none_or(|detail| matches!(detail, "low" | "high" | "auto"))
+                        .is_none_or(|detail| matches!(detail, "low" | "high" | "auto" | "original"))
             }
             ContentBlock::File { source, .. } => {
                 matches!(source, MediaSource::Base64 { .. } | MediaSource::Url(_))

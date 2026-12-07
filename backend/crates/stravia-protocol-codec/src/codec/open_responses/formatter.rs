@@ -127,21 +127,38 @@ impl ResponsesResponseFormatter {
                     }
                     output.push(reasoning);
                 } else if let Some(call) = item.function_call_ref() {
-                    output.push(serde_json::json!({
-                        "type": "function_call",
-                        "id": item.id_ref().map(str::to_owned).unwrap_or_else(|| gateway_item_id("fc", resp_id, output.len())),
-                        "call_id": call.id,
-                        "name": call.name,
-                        "arguments": call.arguments,
-                        "status": item.status().map(|status| status.as_str()).unwrap_or("completed")
-                    }));
+                    if crate::codec::namespace_tools::is_custom_tool_item(item) {
+                        output.push(serde_json::json!({
+                            "type": "custom_tool_call",
+                            "id": item.id_ref().map(str::to_owned).unwrap_or_else(|| gateway_item_id("ctc", resp_id, output.len())),
+                            "call_id": call.id,
+                            "name": call.name,
+                            "input": call.arguments,
+                            "status": item.status().map(|status| status.as_str()).unwrap_or("completed")
+                        }));
+                    } else {
+                        output.push(serde_json::json!({
+                            "type": "function_call",
+                            "id": item.id_ref().map(str::to_owned).unwrap_or_else(|| gateway_item_id("fc", resp_id, output.len())),
+                            "call_id": call.id,
+                            "name": call.name,
+                            "arguments": call.arguments,
+                            "status": item.status().map(|status| status.as_str()).unwrap_or("completed")
+                        }));
+                    }
                 } else if let Some((call_id, content)) = item.function_call_output_ref() {
                     let Some(output_value) = function_output_value(content) else {
                         continue;
                     };
+                    let is_custom = crate::codec::namespace_tools::is_custom_tool_item(item);
+                    let (wire_type, prefix) = if is_custom {
+                        ("custom_tool_call_output", "ctco")
+                    } else {
+                        ("function_call_output", "fco")
+                    };
                     output.push(serde_json::json!({
-                        "type": "function_call_output",
-                        "id": item.id_ref().map(str::to_owned).unwrap_or_else(|| gateway_item_id("fco", resp_id, output.len())),
+                        "type": wire_type,
+                        "id": item.id_ref().map(str::to_owned).unwrap_or_else(|| gateway_item_id(prefix, resp_id, output.len())),
                         "call_id": call_id,
                         "output": output_value,
                         "status": item.status().map(|status| status.as_str()).unwrap_or("completed")
@@ -510,10 +527,22 @@ fn output_item_prefix(item: &AiItem) -> Option<&'static str> {
         return Some("rs");
     }
     if item.function_call_ref().is_some() {
-        return Some("fc");
+        return Some(
+            if crate::codec::namespace_tools::is_custom_tool_item(item) {
+                "ctc"
+            } else {
+                "fc"
+            },
+        );
     }
     if item.function_call_output_ref().is_some() {
-        return Some("fco");
+        return Some(
+            if crate::codec::namespace_tools::is_custom_tool_item(item) {
+                "ctco"
+            } else {
+                "fco"
+            },
+        );
     }
     if item.unknown_ref().is_some() {
         return Some("item");
@@ -523,7 +552,7 @@ fn output_item_prefix(item: &AiItem) -> Option<&'static str> {
 
 pub fn response_id_from_gateway_item_id(item_id: &str) -> Option<String> {
     let (prefix, remainder) = item_id.split_once('_')?;
-    if !matches!(prefix, "msg" | "rs" | "fc" | "fco" | "item") {
+    if !matches!(prefix, "msg" | "rs" | "fc" | "fco" | "ctc" | "ctco" | "item") {
         return None;
     }
     let (response_id, output_index) = remainder.rsplit_once('_')?;

@@ -35,20 +35,32 @@ struct PendingFunctionCall {
     name: String,
     namespace: Option<String>,
     arguments: String,
+    is_custom: bool,
     status: Option<AiItemStatus>,
     done_emitted: bool,
 }
 
 impl PendingFunctionCall {
     fn to_wire_item(&self, default_status: &str) -> serde_json::Value {
-        let mut item = serde_json::json!({
-            "type": "function_call",
-            "id": self.item_id,
-            "call_id": self.call_id,
-            "name": self.name,
-            "arguments": self.arguments,
-            "status": self.status.map(AiItemStatus::as_str).unwrap_or(default_status)
-        });
+        let mut item = if self.is_custom {
+            serde_json::json!({
+                "type": "custom_tool_call",
+                "id": self.item_id,
+                "call_id": self.call_id,
+                "name": self.name,
+                "input": self.arguments,
+                "status": self.status.map(AiItemStatus::as_str).unwrap_or(default_status)
+            })
+        } else {
+            serde_json::json!({
+                "type": "function_call",
+                "id": self.item_id,
+                "call_id": self.call_id,
+                "name": self.name,
+                "arguments": self.arguments,
+                "status": self.status.map(AiItemStatus::as_str).unwrap_or(default_status)
+            })
+        };
         if let Some(namespace) = &self.namespace {
             item["namespace"] = serde_json::Value::String(namespace.clone());
         }
@@ -120,6 +132,7 @@ pub struct ResponsesStreamFormatter {
     sealed_reasoning_items: BTreeMap<usize, serde_json::Value>,
     tool_index_map: HashMap<usize, usize>,
     pending_tool_namespaces: HashMap<usize, String>,
+    pending_custom_tools: std::collections::HashSet<usize>,
     tool_calls: Vec<PendingFunctionCall>,
     standalone_items: Vec<PendingOutputItem>,
     completed_message_content: HashMap<usize, Vec<serde_json::Value>>,
@@ -168,6 +181,7 @@ impl ResponsesStreamFormatter {
             sealed_reasoning_items: BTreeMap::new(),
             tool_index_map: HashMap::new(),
             pending_tool_namespaces: HashMap::new(),
+            pending_custom_tools: std::collections::HashSet::new(),
             tool_calls: Vec::new(),
             standalone_items: Vec::new(),
             completed_message_content: HashMap::new(),
@@ -1203,16 +1217,29 @@ impl ResponsesStreamFormatter {
         }
         call.done_emitted = true;
         let call = &self.tool_calls[pos];
-        events.push(SseEvent::new(
-            Some("response.function_call_arguments.done"),
-            serde_json::json!({
-                "type": "response.function_call_arguments.done",
-                "item_id": call.item_id,
-                "output_index": call.output_index,
-                "arguments": call.arguments
-            })
-            .to_string(),
-        ));
+        if call.is_custom {
+            events.push(SseEvent::new(
+                Some("response.custom_tool_call_input.done"),
+                serde_json::json!({
+                    "type": "response.custom_tool_call_input.done",
+                    "item_id": call.item_id,
+                    "output_index": call.output_index,
+                    "input": call.arguments
+                })
+                .to_string(),
+            ));
+        } else {
+            events.push(SseEvent::new(
+                Some("response.function_call_arguments.done"),
+                serde_json::json!({
+                    "type": "response.function_call_arguments.done",
+                    "item_id": call.item_id,
+                    "output_index": call.output_index,
+                    "arguments": call.arguments
+                })
+                .to_string(),
+            ));
+        }
         let item = call.to_wire_item("completed");
         events.push(SseEvent::new(
             Some("response.output_item.done"),
@@ -1371,16 +1398,29 @@ impl ResponsesStreamFormatter {
             if call.done_emitted {
                 continue;
             }
-            let arguments_done = serde_json::json!({
-                "type": "response.function_call_arguments.done",
-                "item_id": call.item_id,
-                "output_index": call.output_index,
-                "arguments": call.arguments
-            });
-            events.push(SseEvent::new(
-                Some("response.function_call_arguments.done"),
-                arguments_done.to_string(),
-            ));
+            if call.is_custom {
+                let input_done = serde_json::json!({
+                    "type": "response.custom_tool_call_input.done",
+                    "item_id": call.item_id,
+                    "output_index": call.output_index,
+                    "input": call.arguments
+                });
+                events.push(SseEvent::new(
+                    Some("response.custom_tool_call_input.done"),
+                    input_done.to_string(),
+                ));
+            } else {
+                let arguments_done = serde_json::json!({
+                    "type": "response.function_call_arguments.done",
+                    "item_id": call.item_id,
+                    "output_index": call.output_index,
+                    "arguments": call.arguments
+                });
+                events.push(SseEvent::new(
+                    Some("response.function_call_arguments.done"),
+                    arguments_done.to_string(),
+                ));
+            }
         }
         for call in &self.tool_calls {
             if call.done_emitted {
@@ -1993,11 +2033,21 @@ impl ResponsesStreamFormatter {
                             .insert(*index, namespace.clone());
                     }
                 }
+                AiStreamDelta::ToolCallCustom { index } => {
+                    if let Some(pos) = self.tool_index_map.get(index).copied()
+                        && let Some(call) = self.tool_calls.get_mut(pos)
+                    {
+                        call.is_custom = true;
+                    } else {
+                        self.pending_custom_tools.insert(*index);
+                    }
+                }
                 AiStreamDelta::ToolCallStart { index, id, name } => {
                     self.finish_unindexed_message(&mut events);
                     self.ensure_started(&mut events);
                     self.seal_reasoning_item(&mut events);
                     let namespace = self.pending_tool_namespaces.remove(index);
+                    let is_custom = self.pending_custom_tools.remove(index);
                     if let Some(pos) = self.tool_index_map.get(index).copied()
                         && let Some(call) = self.tool_calls.get_mut(pos)
                     {
@@ -2007,11 +2057,18 @@ impl ResponsesStreamFormatter {
                         if call.namespace.is_none() && namespace.is_some() {
                             call.namespace = namespace;
                         }
+                        if is_custom {
+                            call.is_custom = true;
+                        }
                         continue;
                     }
                     let output_index = self.next_output_index;
                     self.next_output_index += 1;
-                    let item_id = gateway_item_id("fc", &self.resp_id, output_index);
+                    let item_id = gateway_item_id(
+                        if is_custom { "ctc" } else { "fc" },
+                        &self.resp_id,
+                        output_index,
+                    );
                     let call_id = if id.is_empty() {
                         stravia_runtime_contract::identifier::new_id()
                     } else {
@@ -2026,18 +2083,30 @@ impl ResponsesStreamFormatter {
                         name: name.clone(),
                         namespace: namespace.clone(),
                         arguments: String::new(),
+                        is_custom,
                         status: None,
                         done_emitted: false,
                     });
 
-                    let mut added_item = serde_json::json!({
-                        "type": "function_call",
-                        "id": item_id,
-                        "call_id": call_id,
-                        "name": name,
-                        "arguments": "",
-                        "status": "in_progress"
-                    });
+                    let mut added_item = if is_custom {
+                        serde_json::json!({
+                            "type": "custom_tool_call",
+                            "id": item_id,
+                            "call_id": call_id,
+                            "name": name,
+                            "input": "",
+                            "status": "in_progress"
+                        })
+                    } else {
+                        serde_json::json!({
+                            "type": "function_call",
+                            "id": item_id,
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": "",
+                            "status": "in_progress"
+                        })
+                    };
                     if let Some(namespace) = namespace {
                         added_item["namespace"] = serde_json::Value::String(namespace);
                     }
@@ -2056,16 +2125,18 @@ impl ResponsesStreamFormatter {
                         && let Some(call) = self.tool_calls.get_mut(pos)
                     {
                         call.arguments.push_str(arguments);
+                        let event_type = if call.is_custom {
+                            "response.custom_tool_call_input.delta"
+                        } else {
+                            "response.function_call_arguments.delta"
+                        };
                         let ev = serde_json::json!({
-                            "type": "response.function_call_arguments.delta",
+                            "type": event_type,
                             "item_id": call.item_id,
                             "output_index": call.output_index,
                             "delta": arguments
                         });
-                        events.push(SseEvent::new(
-                            Some("response.function_call_arguments.delta"),
-                            ev.to_string(),
-                        ));
+                        events.push(SseEvent::new(Some(event_type), ev.to_string()));
                     }
                 }
                 AiStreamDelta::ToolCallComplete { index, tool_call } => {
@@ -2201,6 +2272,7 @@ impl ResponsesStreamFormatter {
                                     Some("message") => "msg",
                                     Some("reasoning") => "rs",
                                     Some("function_call") => "fc",
+                                    Some("custom_tool_call") => "ctc",
                                     _ => unreachable!(
                                         "assistant projection has native output carriers"
                                     ),
@@ -2311,14 +2383,20 @@ impl ResponsesStreamFormatter {
                         self.ensure_started(&mut events);
                         self.seal_reasoning_item(&mut events);
                         self.next_output_index = self.next_output_index.max(*index + 1);
-                        let item_id = gateway_item_id("fco", &self.resp_id, *index);
+                        let is_custom = crate::codec::namespace_tools::is_custom_tool_item(item);
+                        let (wire_type, prefix) = if is_custom {
+                            ("custom_tool_call_output", "ctco")
+                        } else {
+                            ("function_call_output", "fco")
+                        };
+                        let item_id = gateway_item_id(prefix, &self.resp_id, *index);
                         events.push(SseEvent::new(
                             Some("response.output_item.added"),
                             serde_json::json!({
                                 "type": "response.output_item.added",
                                 "output_index": index,
                                 "item": {
-                                    "type": "function_call_output",
+                                    "type": wire_type,
                                     "id": item_id.clone(),
                                     "call_id": call_id,
                                     "output": output.clone(),
@@ -2330,7 +2408,7 @@ impl ResponsesStreamFormatter {
                         self.indexed_function_outputs.insert(
                             *index,
                             serde_json::json!({
-                                "type": "function_call_output",
+                                "type": wire_type,
                                 "id": item_id,
                                 "call_id": call_id,
                                 "output": output,

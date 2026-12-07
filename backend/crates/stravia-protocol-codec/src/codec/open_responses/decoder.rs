@@ -599,6 +599,7 @@ pub(super) fn set_input_graph_metadata(item: &mut AiItem, wire: &Value) {
                         | "call_id"
                         | "name"
                         | "arguments"
+                        | "input"
                         | "output"
                         | "phase"
                         | "stravia_activity"
@@ -734,16 +735,17 @@ pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
         {
             Ok(Some(decode_standalone_tool_output(item, item_type)?))
         }
-        "function_call_output" => {
+        "function_call_output" | "custom_tool_call_output" => {
+            let is_custom = item_type == "custom_tool_call_output";
             let call_id = item
                 .get("call_id")
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("function_call_output missing 'call_id'"))?
+                .ok_or_else(|| anyhow::anyhow!("{item_type} missing 'call_id'"))?
                 .to_string();
             let output = item
                 .get("output")
-                .ok_or_else(|| anyhow::anyhow!("function_call_output missing 'output'"))?;
+                .ok_or_else(|| anyhow::anyhow!("{item_type} missing 'output'"))?;
             let content = match output {
                 Value::String(text) => MessageContent::Text(text.clone().into()),
                 Value::Array(_) => {
@@ -754,21 +756,58 @@ pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
                         }),
                         true,
                     )?
-                    .ok_or_else(|| anyhow::anyhow!("function_call_output content array is empty"))?
+                    .ok_or_else(|| anyhow::anyhow!("{item_type} content array is empty"))?
                     .content
                 }
-                _ => anyhow::bail!("function_call_output 'output' must be a string or array"),
+                _ => anyhow::bail!("{item_type} 'output' must be a string or array"),
             };
-            Ok(Some(
-                AiItem {
-                    role: Role::Tool,
-                    content,
-                    tool_calls: None,
-                    tool_call_id: Some((call_id).into()),
-                    meta: None,
-                }
-                .with_plain_tool_text_kind(),
-            ))
+            let mut decoded = AiItem {
+                role: Role::Tool,
+                content,
+                tool_calls: None,
+                tool_call_id: Some((call_id).into()),
+                meta: None,
+            }
+            .with_plain_tool_text_kind();
+            if is_custom {
+                crate::codec::namespace_tools::set_item_custom_tool(&mut decoded, true);
+            }
+            Ok(Some(decoded))
+        }
+
+        "custom_tool_call" => {
+            let call_id = item
+                .get("call_id")
+                .or_else(|| item.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let input = item
+                .get("input")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("custom_tool_call missing string 'input'"))?
+                .to_string();
+            if call_id.trim().is_empty() || name.trim().is_empty() {
+                anyhow::bail!("custom_tool_call requires non-empty call_id and name");
+            }
+            let mut decoded = AiItem {
+                role: Role::Assistant,
+                content: MessageContent::Text(String::new().into()),
+                tool_calls: Some(vec![ToolCall {
+                    id: (call_id).into(),
+                    name,
+                    arguments: input,
+                }]),
+                tool_call_id: None,
+                meta: None,
+            };
+            crate::codec::namespace_tools::set_item_custom_tool(&mut decoded, true);
+            Ok(Some(decoded))
         }
 
         "function_call" => {
@@ -1031,13 +1070,13 @@ fn decode_message_item(item: &Value, allow_video: bool) -> Result<Option<AiItem>
                         let detail = match object.get("detail") {
                             None | Some(Value::Null) => None,
                             Some(Value::String(detail))
-                                if matches!(detail.as_str(), "low" | "high" | "auto") =>
+                                if matches!(detail.as_str(), "low" | "high" | "auto" | "original") =>
                             {
                                 Some(detail.clone())
                             }
                             Some(Value::String(_)) => {
                                 anyhow::bail!(
-                                    "Responses input_image detail must be low, high, or auto"
+                                    "Responses input_image detail must be low, high, auto, or original"
                                 )
                             }
                             Some(_) => {
