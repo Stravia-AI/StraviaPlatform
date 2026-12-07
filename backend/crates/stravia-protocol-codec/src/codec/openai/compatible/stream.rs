@@ -316,19 +316,6 @@ fn openai_projected_text_parts(resp: &AiResponse) -> (String, String) {
                             }
                         }
                         ContentBlock::PlatformToolActivity(activity) => {
-                            if !activity.hidden && !post_text {
-                                let lines =
-                                    stravia_runtime_contract::protocol::ir::format_activity_lines(
-                                        activity,
-                                    );
-                                if !lines.is_empty() {
-                                    if !reasoning.is_empty() && !reasoning.ends_with('\n') {
-                                        reasoning.push('\n');
-                                    }
-                                    reasoning.push_str(&lines);
-                                    reasoning.push('\n');
-                                }
-                            }
                             if let Some(marker) = activity
                                 .history_marker
                                 .as_deref()
@@ -342,6 +329,19 @@ fn openai_projected_text_parts(resp: &AiResponse) -> (String, String) {
                                         reasoning.push('\n');
                                     }
                                     reasoning.push_str(marker);
+                                    reasoning.push('\n');
+                                }
+                            }
+                            if !activity.hidden && !post_text {
+                                let lines =
+                                    stravia_runtime_contract::protocol::ir::format_activity_lines(
+                                        activity,
+                                    );
+                                if !lines.is_empty() {
+                                    if !reasoning.is_empty() && !reasoning.ends_with('\n') {
+                                        reasoning.push('\n');
+                                    }
+                                    reasoning.push_str(&lines);
                                     reasoning.push('\n');
                                 }
                             }
@@ -983,6 +983,13 @@ impl OpenAIStreamFormatter {
                 } => {
                     self.pending_activities
                         .insert(activity_id.clone(), (tool_name.clone(), title.clone()));
+                    if let Some(marker) = history_marker
+                        .as_deref()
+                        .filter(|marker| !marker.is_empty())
+                    {
+                        self.emit_activity_marker(marker, &mut events);
+                        self.emitted_activity_markers.insert(activity_id.clone());
+                    }
                     if !self.saw_content_text {
                         let raw_line =
                             stravia_runtime_contract::protocol::ir::format_activity_start_line(
@@ -996,13 +1003,6 @@ impl OpenAIStreamFormatter {
                             "choices": [{"index": self.native_choice_index, "delta": {"reasoning_content": line}, "finish_reason": null}]
                         });
                         events.push(SseEvent::new(None, chunk.to_string()));
-                    }
-                    if let Some(marker) = history_marker
-                        .as_deref()
-                        .filter(|marker| !marker.is_empty())
-                    {
-                        self.emit_activity_marker(marker, &mut events);
-                        self.emitted_activity_markers.insert(activity_id.clone());
                     }
                 }
                 AiStreamDelta::PlatformToolActivityProgress {
