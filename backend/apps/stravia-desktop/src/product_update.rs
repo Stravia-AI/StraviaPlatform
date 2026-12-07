@@ -13,10 +13,7 @@ use stravia_core::config::SystemProxySource;
 use stravia_core::outbound_proxy::{ResolvedOutboundProxy, update_proxy_mode};
 #[cfg(any(test, not(feature = "desktop-e2e")))]
 use stravia_core::storage::SettingsStore;
-#[cfg(all(
-    not(feature = "desktop-e2e"),
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(not(feature = "desktop-e2e"))]
 use tauri::Manager;
 use tauri::{AppHandle, Emitter, State};
 #[cfg(not(feature = "desktop-e2e"))]
