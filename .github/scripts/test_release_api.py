@@ -3,13 +3,16 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_api as api  # noqa: E402
@@ -168,6 +171,97 @@ class ReleaseApiTests(unittest.TestCase):
 
         api.publish_release(client, "v1.0.0", False)
         self.assertFalse(MockForgeHandler.state["release"]["draft"])
+
+    def test_request_json_retries_transient_disconnect_and_502(self) -> None:
+        client = api.ReleaseClient(
+            self.api_url,
+            "o/r",
+            "ghp_tok",
+            platform="github",
+            max_attempts=3,
+            base_delay=0.0,
+        )
+        MockForgeHandler.state["release"] = {
+            "id": 42,
+            "tag_name": "v1.0.0",
+            "draft": True,
+            "body": "ok",
+            "upload_url": f"http://127.0.0.1:{self.server.server_port}/uploads/42/assets{{?name,label}}",
+        }
+        real_urlopen = api.urllib.request.urlopen
+        calls = {"n": 0}
+
+        def flaky_urlopen(req, timeout=60):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise http.client.RemoteDisconnected("Remote end closed connection without response")
+            if calls["n"] == 2:
+                raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", {}, None)
+            return real_urlopen(req, timeout=timeout)
+
+        with mock.patch.object(api.urllib.request, "urlopen", side_effect=flaky_urlopen):
+            release = client.request_json("GET", "/releases/tags/v1.0.0")
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(release["id"], 42)
+
+    def test_request_json_fails_fast_on_non_transient_401(self) -> None:
+        client = api.ReleaseClient(
+            self.api_url,
+            "o/r",
+            "ghp_tok",
+            platform="github",
+            max_attempts=4,
+            base_delay=0.0,
+        )
+        calls = {"n": 0}
+
+        def unauthorized(req, timeout=60):
+            calls["n"] += 1
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
+
+        with mock.patch.object(api.urllib.request, "urlopen", side_effect=unauthorized):
+            with self.assertRaises(RuntimeError):
+                client.request_json("GET", "/releases/tags/v1.0.0")
+        self.assertEqual(calls["n"], 1)
+
+    def test_upload_asset_cleans_partial_asset_after_disconnect(self) -> None:
+        MockForgeHandler.state["assets"] = []
+        client = api.ReleaseClient(
+            self.api_url,
+            "o/r",
+            "ghp_tok",
+            platform="github",
+            max_attempts=3,
+            base_delay=0.0,
+        )
+        release = {
+            "id": 42,
+            "tag_name": "v1.0.0",
+            "draft": True,
+            "body": "notes",
+            "upload_url": f"http://127.0.0.1:{self.server.server_port}/uploads/42/assets{{?name,label}}",
+        }
+        real_urlopen = api.urllib.request.urlopen
+        upload_attempts = {"n": 0}
+
+        def flaky_upload(req, timeout=60):
+            if "/uploads/42/assets" in req.full_url:
+                upload_attempts["n"] += 1
+                if upload_attempts["n"] == 1:
+                    # Simulate GitHub leaving a partial starter asset behind on disconnect.
+                    MockForgeHandler.state["assets"].append({"id": 99, "name": "bundle.tar.gz"})
+                    raise ConnectionResetError("Connection reset by peer")
+            return real_urlopen(req, timeout=timeout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asset = Path(tmp) / "bundle.tar.gz"
+            asset.write_bytes(b"payload")
+            with mock.patch.object(api.urllib.request, "urlopen", side_effect=flaky_upload):
+                client.upload_asset(release, asset)
+
+        self.assertEqual(upload_attempts["n"], 2)
+        self.assertEqual(MockForgeHandler.state["deleted_github"], [99])
+        self.assertEqual(MockForgeHandler.state["uploaded_github"], [("bundle.tar.gz", b"payload")])
 
 
 if __name__ == "__main__":

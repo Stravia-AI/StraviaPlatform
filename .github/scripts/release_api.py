@@ -8,17 +8,28 @@ both GitHub Actions and Forgejo Actions without `gh` or `tea` CLI dependencies.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import mimetypes
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+TRANSIENT_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
+TRANSIENT_NETWORK_ERRORS = (
+    urllib.error.URLError,
+    http.client.HTTPException,
+    TimeoutError,
+    OSError,
+)
 
 STALE_PLUGIN_ASSET_PREFIX = "stravia-vendor-"
 STALE_PLUGIN_ASSET_SUFFIX = ".wasm.zst"
@@ -54,11 +65,28 @@ class ReleaseClient:
         repository: str,
         token: str,
         platform: str = "auto",
+        max_attempts: int = 4,
+        base_delay: float = 3.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.api_url = api_url.rstrip("/")
         self.base_url = f"{self.api_url}/repos/{repository}"
         self.token = token
         self.platform = detect_platform(self.api_url, platform)
+        self.max_attempts = max(1, max_attempts)
+        self.base_delay = max(0.0, base_delay)
+        self._sleep = sleep_fn
+
+    def _backoff(self, attempt: int, action: str, reason: object) -> None:
+        delay = self.base_delay * attempt
+        print(
+            f"[release_api] transient error during {action} "
+            f"(attempt {attempt}/{self.max_attempts}): {reason}; retrying in {delay:.1f}s...",
+            file=sys.stderr,
+            flush=True,
+        )
+        if delay > 0:
+            self._sleep(delay)
 
     def _headers(self, content_type: str | None = "application/json") -> dict[str, str]:
         if self.platform == "github":
@@ -84,26 +112,37 @@ class ReleaseClient:
         allow_404: bool = False,
     ) -> Any:
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        req = urllib.request.Request(
-            f"{self.base_url}{path}",
-            data=data,
-            headers=self._headers("application/json" if data is not None else None),
-            method=method,
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                body = resp.read()
-                return json.loads(body.decode("utf-8")) if body else None
-        except urllib.error.HTTPError as err:
+        headers = self._headers("application/json" if data is not None else None)
+        url = f"{self.base_url}{path}"
+
+        for attempt in range(1, self.max_attempts + 1):
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
-                if allow_404 and err.code == 404:
-                    return None
-                detail = err.read().decode("utf-8", errors="replace")
-            finally:
-                err.close()
-            raise RuntimeError(
-                f"{self.platform} API {method} {path} failed ({err.code}): {detail}"
-            ) from err
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    body = resp.read()
+                    return json.loads(body.decode("utf-8")) if body else None
+            except urllib.error.HTTPError as err:
+                try:
+                    if allow_404 and err.code == 404:
+                        return None
+                    detail = err.read().decode("utf-8", errors="replace")
+                finally:
+                    err.close()
+                if err.code in TRANSIENT_HTTP_CODES and attempt < self.max_attempts:
+                    self._backoff(attempt, f"{method} {path}", f"HTTP {err.code}")
+                    continue
+                raise RuntimeError(
+                    f"{self.platform} API {method} {path} failed ({err.code}): {detail}"
+                ) from err
+            except TRANSIENT_NETWORK_ERRORS as err:
+                if attempt < self.max_attempts:
+                    self._backoff(attempt, f"{method} {path}", err)
+                    continue
+                raise RuntimeError(
+                    f"{self.platform} API {method} {path} failed after {attempt} attempts: {err}"
+                ) from err
+
+        raise AssertionError("unreachable")
 
     def get_release_by_tag(self, tag: str) -> dict[str, Any] | None:
         encoded = urllib.parse.quote(tag, safe="")
@@ -120,17 +159,28 @@ class ReleaseClient:
     def create_release(
         self, tag: str, title: str, body: str, draft: bool, prerelease: bool
     ) -> dict[str, Any]:
-        return self.request_json(
-            "POST",
-            "/releases",
-            payload={
-                "tag_name": tag,
-                "name": title,
-                "body": body,
-                "draft": draft,
-                "prerelease": prerelease,
-            },
-        )
+        payload = {
+            "tag_name": tag,
+            "name": title,
+            "body": body,
+            "draft": draft,
+            "prerelease": prerelease,
+        }
+        try:
+            return self.request_json("POST", "/releases", payload=payload)
+        except RuntimeError:
+            # A disconnect after the server already created the draft can surface
+            # as HTTP 422 (already_exists) on retry; reconcile with the created draft.
+            existing = self.get_release_by_tag(tag)
+            if existing is not None:
+                return self.update_release(
+                    release_id=int(existing["id"]),
+                    draft=draft,
+                    prerelease=prerelease,
+                    title=title,
+                    body=body,
+                )
+            raise
 
     def update_release(
         self,
@@ -160,11 +210,17 @@ class ReleaseClient:
         else:
             self.request_json("DELETE", f"/releases/{release_id}/assets/{asset_id}")
 
+    def _delete_named_asset_if_present(self, release_id: int, filename: str) -> None:
+        for asset in self.list_assets(release_id):
+            if str(asset.get("name", "")) == filename:
+                self.delete_asset(release_id, int(asset["id"]))
+
     def upload_asset(self, release: dict[str, Any], file_path: Path) -> dict[str, Any]:
         filename = file_path.name
         mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
         file_bytes = file_path.read_bytes()
         encoded_name = urllib.parse.quote(filename, safe="")
+        release_id = int(release["id"])
 
         if self.platform == "github":
             upload_template = release.get("upload_url")
@@ -172,40 +228,48 @@ class ReleaseClient:
                 raise RuntimeError("GitHub release payload missing upload_url")
             upload_base = re.sub(r"\{[^}]*\}$", "", str(upload_template))
             url = f"{upload_base}?name={encoded_name}"
-            req = urllib.request.Request(
-                url,
-                data=file_bytes,
-                headers=self._headers(mime_type),
-                method="POST",
-            )
+            data = file_bytes
+            headers = self._headers(mime_type)
         else:
-            release_id = int(release["id"])
             boundary = f"----StraviaRelease{uuid.uuid4().hex}"
-            body = (
+            data = (
                 f"--{boundary}\r\n"
                 f'Content-Disposition: form-data; name="attachment"; filename="{filename}"\r\n'
                 f"Content-Type: {mime_type}\r\n\r\n"
             ).encode("utf-8") + file_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
             url = f"{self.base_url}/releases/{release_id}/assets?name={encoded_name}"
-            req = urllib.request.Request(
-                url,
-                data=body,
-                headers=self._headers(f"multipart/form-data; boundary={boundary}"),
-                method="POST",
-            )
+            headers = self._headers(f"multipart/form-data; boundary={boundary}")
 
-        try:
-            with urllib.request.urlopen(req, timeout=300) as resp:
-                resp_body = resp.read()
-                return json.loads(resp_body.decode("utf-8")) if resp_body else {}
-        except urllib.error.HTTPError as err:
+        for attempt in range(1, self.max_attempts + 1):
+            if attempt > 1:
+                # A dropped upload on GitHub can leave a partial "starter" asset behind
+                # that would reject subsequent uploads with HTTP 422 already_exists.
+                self._delete_named_asset_if_present(release_id, filename)
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
             try:
-                detail = err.read().decode("utf-8", errors="replace")
-            finally:
-                err.close()
-            raise RuntimeError(
-                f"Uploading asset {filename} ({self.platform}) failed ({err.code}): {detail}"
-            ) from err
+                with urllib.request.urlopen(req, timeout=300) as resp:
+                    resp_body = resp.read()
+                    return json.loads(resp_body.decode("utf-8")) if resp_body else {}
+            except urllib.error.HTTPError as err:
+                try:
+                    detail = err.read().decode("utf-8", errors="replace")
+                finally:
+                    err.close()
+                if err.code in TRANSIENT_HTTP_CODES and attempt < self.max_attempts:
+                    self._backoff(attempt, f"upload {filename}", f"HTTP {err.code}")
+                    continue
+                raise RuntimeError(
+                    f"Uploading asset {filename} ({self.platform}) failed ({err.code}): {detail}"
+                ) from err
+            except TRANSIENT_NETWORK_ERRORS as err:
+                if attempt < self.max_attempts:
+                    self._backoff(attempt, f"upload {filename}", err)
+                    continue
+                raise RuntimeError(
+                    f"Uploading asset {filename} ({self.platform}) failed after {attempt} attempts: {err}"
+                ) from err
+
+        raise AssertionError("unreachable")
 
 
 def get_release_notes(client: ReleaseClient, tag: str) -> str | None:
