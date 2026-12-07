@@ -845,6 +845,7 @@ pub struct OpenAIStreamFormatter {
     native_choice_index: u64,
     pending_done: bool,
     pending_activities: std::collections::HashMap<String, (String, String)>,
+    emitted_activity_markers: std::collections::HashSet<String>,
 }
 
 impl Default for OpenAIStreamFormatter {
@@ -867,6 +868,7 @@ impl OpenAIStreamFormatter {
             native_choice_index: 0,
             pending_done: false,
             pending_activities: std::collections::HashMap::new(),
+            emitted_activity_markers: std::collections::HashSet::new(),
         }
     }
 
@@ -879,6 +881,26 @@ impl OpenAIStreamFormatter {
         self.saw_reasoning = true;
         self.reasoning_ends_with_newline = true;
         format!("{prefix}{line}\n")
+    }
+
+    fn emit_activity_marker(&mut self, marker: &str, events: &mut Vec<SseEvent>) {
+        let chunk = if self.saw_content_text {
+            serde_json::json!({
+                "id": self.id,
+                "object": "chat.completion.chunk",
+                "model": self.model,
+                "choices": [{"index": self.native_choice_index, "delta": {"content": format!("{marker}\n")}, "finish_reason": null}]
+            })
+        } else {
+            let line = self.format_reasoning_line(marker);
+            serde_json::json!({
+                "id": self.id,
+                "object": "chat.completion.chunk",
+                "model": self.model,
+                "choices": [{"index": self.native_choice_index, "delta": {"reasoning_content": line}, "finish_reason": null}]
+            })
+        };
+        events.push(SseEvent::new(None, chunk.to_string()));
     }
 }
 
@@ -956,6 +978,7 @@ impl OpenAIStreamFormatter {
                     activity_id,
                     tool_name,
                     title,
+                    history_marker,
                     ..
                 } => {
                     self.pending_activities
@@ -973,6 +996,13 @@ impl OpenAIStreamFormatter {
                             "choices": [{"index": self.native_choice_index, "delta": {"reasoning_content": line}, "finish_reason": null}]
                         });
                         events.push(SseEvent::new(None, chunk.to_string()));
+                    }
+                    if let Some(marker) = history_marker
+                        .as_deref()
+                        .filter(|marker| !marker.is_empty())
+                    {
+                        self.emit_activity_marker(marker, &mut events);
+                        self.emitted_activity_markers.insert(activity_id.clone());
                     }
                 }
                 AiStreamDelta::PlatformToolActivityProgress {
@@ -1045,27 +1075,13 @@ impl OpenAIStreamFormatter {
                         });
                         events.push(SseEvent::new(None, chunk.to_string()));
                     }
-                    if let Some(marker) = history_marker
-                        .as_deref()
-                        .filter(|marker| !marker.is_empty())
+                    let already_emitted = self.emitted_activity_markers.remove(activity_id);
+                    if !already_emitted
+                        && let Some(marker) = history_marker
+                            .as_deref()
+                            .filter(|marker| !marker.is_empty())
                     {
-                        let chunk = if self.saw_content_text {
-                            serde_json::json!({
-                                "id": self.id,
-                                "object": "chat.completion.chunk",
-                                "model": self.model,
-                                "choices": [{"index": self.native_choice_index, "delta": {"content": format!("{marker}\n")}, "finish_reason": null}]
-                            })
-                        } else {
-                            let line = self.format_reasoning_line(marker);
-                            serde_json::json!({
-                                "id": self.id,
-                                "object": "chat.completion.chunk",
-                                "model": self.model,
-                                "choices": [{"index": self.native_choice_index, "delta": {"reasoning_content": line}, "finish_reason": null}]
-                            })
-                        };
-                        events.push(SseEvent::new(None, chunk.to_string()));
+                        self.emit_activity_marker(marker, &mut events);
                     }
                 }
                 AiStreamDelta::TextDeltaWithMetadata { text, logprobs, .. } => {
