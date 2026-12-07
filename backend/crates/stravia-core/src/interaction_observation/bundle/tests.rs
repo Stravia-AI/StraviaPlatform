@@ -965,9 +965,9 @@ async fn bundle_exports_operation_sink_reconciliation_scoped_checkpoints_and_red
 
     assert_eq!(
         manifest["redaction"]["replacement"],
-        "<REDACTED:{kind}:len={n}:fp={8-hex}>"
+        "<REDACTED:{kind}:len={len}:fp={fp}>"
     );
-    assert!(readme.contains("<REDACTED:{kind}:len={n}:fp={8-hex}>"));
+    assert!(readme.contains("<REDACTED:{kind}:len={len}:fp={fp}>"));
     assert!(!readme.contains("replaced with ***"));
 
     let scoped_headers = records
