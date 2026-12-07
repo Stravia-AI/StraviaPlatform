@@ -51,6 +51,7 @@
           inherit rustToolchain;
           craneLib = crane.mkLib pkgs;
           bun2nix = generatorFor system;
+          bun2nixCacheEntryCreator = bun2nix.packages.${system}.cacheEntryCreator;
           bun = pkgs.bun;
         };
       winVmFor = system: import ./nix/win-vm { pkgs = packagesFor system; };
@@ -117,6 +118,11 @@
             diff -u ${./nix/bun.nix} bun.nix
             touch "$out"
           '';
+          bun-cache = import ./nix/tests/bun-cache.nix {
+            inherit pkgs;
+            bun2nix = generator;
+            cacheEntryCreator = bun2nix.packages.${system}.cacheEntryCreator;
+          };
           service = import ./nix/tests/service.nix {
             inherit pkgs self;
             serverPackage = self.packages.${system}.stravia-server;

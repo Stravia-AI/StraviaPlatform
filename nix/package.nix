@@ -4,6 +4,7 @@
   stdenvAdapters,
   bun,
   bun2nix,
+  bun2nixCacheEntryCreator,
   rustPlatform,
   rustToolchain,
   craneLib,
@@ -298,10 +299,11 @@ let
     pname = "stravia-webui";
     inherit version;
     src = webSource;
-    bunDeps = bun2nix.fetchBunDeps {
-      bunNix = ./bun.nix;
-      overrides = (bun2nix.patchedDependenciesToOverrides { inherit patchedDependencies; }) // {
-        "stravia-webui" = _: webuiPkgMeta;
+    bunDeps = callPackage ./bun-cache.nix {
+      inherit bun patchedDependencies;
+      cacheEntryCreator = bun2nixCacheEntryCreator;
+      packages = (callPackage ./bun.nix { }) // {
+        "stravia-webui" = webuiPkgMeta;
       };
     };
     nativeBuildInputs = [
