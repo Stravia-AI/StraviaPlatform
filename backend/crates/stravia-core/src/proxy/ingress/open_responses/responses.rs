@@ -86,17 +86,20 @@ pub async fn handler(
         Ok(request) => request,
         Err(error) => {
             tracing::debug!(error = %error, "rejected incompatible Open Responses request");
-            return observation::reject(
-                observer,
-                "decode",
+            let mut response = protocol_error(
+                StatusCode::BAD_REQUEST,
                 "invalid_request",
-                protocol_error(
-                    StatusCode::BAD_REQUEST,
+                None,
+                "Request body is not a compatible Responses request.",
+            );
+            response.extensions_mut().insert(
+                crate::interaction_observation::FailureDiagnostic::platform(
                     "invalid_request",
-                    None,
-                    "Request body is not a compatible Responses request.",
+                    error.to_string(),
+                    StatusCode::BAD_REQUEST.as_u16(),
                 ),
             );
+            return observation::reject(observer, "decode", "invalid_request", response);
         }
     };
     if let Err((param, message)) =

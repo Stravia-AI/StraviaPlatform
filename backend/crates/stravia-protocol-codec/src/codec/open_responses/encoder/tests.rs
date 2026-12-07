@@ -1116,6 +1116,23 @@ fn tool_output_parts_follow_dated_request_and_response_media_shapes() {
     ] {
         assert!(!response_tool_output_part(&invalid));
     }
+
+    let original_part = serde_json::json!({
+        "type": "input_image",
+        "image_url": "https://example.test/image.png",
+        "detail": "original"
+    });
+    assert!(request_tool_output_part(&original_part));
+    assert_eq!(
+        normalize_tool_output_part(original_part.clone(), false)
+            .expect("request part kept")["detail"],
+        "original"
+    );
+    assert_eq!(
+        normalize_tool_output_part(original_part, true).expect("response part downgraded")
+            ["detail"],
+        "high"
+    );
 }
 
 #[test]

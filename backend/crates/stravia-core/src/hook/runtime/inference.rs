@@ -613,10 +613,11 @@ impl InferenceRun {
         let mut classified = ClassifiedToolCalls::default();
         let feedback_alias = self.negotiated_tool_feedback_alias();
         for item in &response.items {
-            let is_namespaced =
-                stravia_protocol_codec::codec::namespace_tools::item_namespace(item).is_some();
+            let is_client_only =
+                stravia_protocol_codec::codec::namespace_tools::item_namespace(item).is_some()
+                    || stravia_protocol_codec::codec::namespace_tools::is_custom_tool_item(item);
             for call in item.tool_calls.as_deref().into_iter().flatten() {
-                if !is_namespaced {
+                if !is_client_only {
                     let tool_id = if feedback_alias == Some(call.name.as_str()) {
                         Some(ToolId::new(call.name.as_str()))
                     } else {

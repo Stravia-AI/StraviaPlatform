@@ -1429,6 +1429,7 @@ impl ClientProjectionSession {
                 output_index: None, ..
             } => Some(UnindexedItemKind::Thinking),
             AiStreamDelta::ToolCallNamespace { .. }
+            | AiStreamDelta::ToolCallCustom { .. }
             | AiStreamDelta::ToolCallStart { .. }
             | AiStreamDelta::ToolCallDelta { .. }
             | AiStreamDelta::ToolCallComplete { .. } => Some(UnindexedItemKind::Tool),
@@ -1520,7 +1521,8 @@ impl ClientProjectionSession {
         let mut visible = Vec::new();
         for delta in deltas {
             match &delta {
-                AiStreamDelta::ToolCallNamespace { index, .. } => {
+                AiStreamDelta::ToolCallNamespace { index, .. }
+                | AiStreamDelta::ToolCallCustom { index } => {
                     self.namespaced_tool_indices.insert(*index);
                 }
                 AiStreamDelta::ToolCallStart { index, name, .. } => {
@@ -1598,7 +1600,10 @@ impl ClientProjectionSession {
                 AiStreamDelta::ItemDone { index, item } => {
                     let is_namespaced = self.namespaced_tool_indices.contains(index)
                         || stravia_protocol_codec::codec::namespace_tools::item_namespace(item)
-                            .is_some();
+                            .is_some()
+                        || stravia_protocol_codec::codec::namespace_tools::is_custom_tool_item(
+                            item,
+                        );
                     let platform = !is_namespaced
                         && item
                             .function_call_ref()
@@ -1639,7 +1644,10 @@ impl ClientProjectionSession {
                 AiStreamDelta::ItemDone { index, item } => {
                     let is_namespaced = self.namespaced_tool_indices.contains(index)
                         || stravia_protocol_codec::codec::namespace_tools::item_namespace(item)
-                            .is_some();
+                            .is_some()
+                        || stravia_protocol_codec::codec::namespace_tools::is_custom_tool_item(
+                            item,
+                        );
                     let hidden = self.platform_tool_indices.contains(index)
                         || (!is_namespaced
                             && item

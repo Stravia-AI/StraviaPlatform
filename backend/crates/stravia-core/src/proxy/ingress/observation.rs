@@ -201,6 +201,8 @@ pub(crate) fn record_unknown_fields(
             "prompt_cache_retention",
             "safety_identifier",
             "context_management",
+            "client_metadata",
+            "generate",
             "prompt",
         ],
     };
