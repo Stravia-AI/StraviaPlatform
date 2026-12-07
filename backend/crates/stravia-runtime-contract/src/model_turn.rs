@@ -3,6 +3,9 @@ use futures::Stream;
 use std::pin::Pin;
 
 #[derive(Debug, Clone)]
+// `Delta` 是流式热路径变体（每轮触发数百至数千次），保持内联避免逐分片堆分配；
+// `Completed` 与 `Compacted` 为每轮仅一次的冷路径终态变体，已通过 `Box` 间接存储。
+#[allow(clippy::large_enum_variant)]
 pub enum CanonicalEvent {
     Delta(AiStreamDelta),
     Completed(Box<AiResponse>),

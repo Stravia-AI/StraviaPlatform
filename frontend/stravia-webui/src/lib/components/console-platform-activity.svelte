@@ -12,11 +12,7 @@ import * as Collapsible from '#lib/components/ui/collapsible/index.js'
 import * as Marker from '#lib/components/ui/marker/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 
-let {
-  block,
-}: {
-  block: ConsolePlatformActivityBlock
-} = $props()
+let { block }: { block: ConsolePlatformActivityBlock } = $props()
 
 const contentId = $props.id()
 let open = $state(false)

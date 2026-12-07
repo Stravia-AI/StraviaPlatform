@@ -55,6 +55,10 @@ impl DetachedPlatformExecution {
         }
     }
 
+    pub(crate) fn is_always_hidden(&self) -> bool {
+        matches!(self.handler, DetachedHandler::ToolFeedback)
+    }
+
     pub(crate) fn describe_activity(&self) -> crate::hook::activity::ResolvedPlatformToolActivity {
         match &self.handler {
             DetachedHandler::Registry(tools) => {

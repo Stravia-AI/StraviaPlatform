@@ -1247,6 +1247,15 @@ fn item_block_representable(
                             | Protocol::AnthropicMessages
                     )
                     && matches!(block, ContentBlock::Refusal { .. })
+                || output
+                    && matches!(
+                        target,
+                        Protocol::OpenResponses
+                            | Protocol::OpenAICompatible
+                            | Protocol::AnthropicMessages
+                            | Protocol::GoogleGemini
+                    )
+                    && matches!(block, ContentBlock::PlatformToolActivity(_))
         }
     };
     keep && (!output
@@ -1258,6 +1267,7 @@ fn item_block_representable(
                 | ContentBlock::ToolUse { .. }
                 | ContentBlock::Reasoning { .. }
                 | ContentBlock::Thinking { .. }
+                | ContentBlock::PlatformToolActivity(_)
                 | ContentBlock::Compaction { .. }
                 | ContentBlock::CompactionTrigger { .. }
         ))
@@ -1463,6 +1473,7 @@ fn open_responses_output_item_representable(
                             | stravia_runtime_contract::protocol::ir::ContentBlock::ToolUse { .. }
                             | stravia_runtime_contract::protocol::ir::ContentBlock::Reasoning { .. }
                             | stravia_runtime_contract::protocol::ir::ContentBlock::Thinking { .. }
+                            | stravia_runtime_contract::protocol::ir::ContentBlock::PlatformToolActivity(_)
                     )
                 })),
     }

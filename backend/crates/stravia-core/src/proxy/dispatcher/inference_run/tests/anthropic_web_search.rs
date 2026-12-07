@@ -631,7 +631,9 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
         assert_eq!(recorded[1]["tool_choice"], json!({"type": "auto"}));
     }
 
-    // Collect any thinking marker text emitted in Turn 1 SSE for Turn 2 multi-turn replay.
+    // Under ADR-0113, Anthropic WebSearch carries its Platform History Marker
+    // directly in `server_tool_use.id` (`srvtoolu_stravia_<ref>`), not as a raw
+    // `<!--sh:...-->` thinking block.
     let marker_thinking: String = events
         .iter()
         .filter(|(ev, data)| {
@@ -640,11 +642,11 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
         .filter_map(|(_, data)| data["delta"]["thinking"].as_str())
         .collect();
     assert!(
-        marker_thinking.contains("<!--sh:"),
-        "hidden search round must project a Platform History Marker in thinking: {events:?}"
+        !marker_thinking.contains("<!--sh:"),
+        "WebSearch marker must travel via server_tool_use.id, not raw thinking comment: {events:?}"
     );
 
-    // Turn 2: Client replays Turn 1's full content (thinking marker + synthetic server blocks + text).
+    // Turn 2: Client replays Turn 1's full content (synthetic server blocks + text).
     let replay_response = router
         .oneshot(
             Request::post("/v1/messages")
@@ -668,7 +670,6 @@ async fn claude_code_anthropic_streaming_native_web_search_and_multiturn_replay(
                             {
                                 "role": "assistant",
                                 "content": [
-                                    {"type": "thinking", "thinking": marker_thinking},
                                     {
                                         "type": "server_tool_use",
                                         "id": server_use_id,

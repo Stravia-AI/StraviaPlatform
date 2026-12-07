@@ -1124,13 +1124,11 @@ fn tool_output_parts_follow_dated_request_and_response_media_shapes() {
     });
     assert!(request_tool_output_part(&original_part));
     assert_eq!(
-        normalize_tool_output_part(original_part.clone(), false)
-            .expect("request part kept")["detail"],
+        normalize_tool_output_part(original_part.clone(), false).expect("request part kept")["detail"],
         "original"
     );
     assert_eq!(
-        normalize_tool_output_part(original_part, true).expect("response part downgraded")
-            ["detail"],
+        normalize_tool_output_part(original_part, true).expect("response part downgraded")["detail"],
         "high"
     );
 }

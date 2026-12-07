@@ -963,7 +963,9 @@ impl ClientProjectionSession {
         let post_text = self.state.post_text_started();
         self.live_platform_carriers
             .insert(prepared.marker().reference.clone(), post_text);
-        if self.platform_tool_display == stravia_runtime_contract::hook::PlatformToolDisplay::Off {
+        if self.platform_tool_display == stravia_runtime_contract::hook::PlatformToolDisplay::Off
+            || prepared.is_always_hidden()
+        {
             return ProjectedDeltaBatch {
                 deltas: Vec::new(),
                 references: Vec::new(),
@@ -1940,41 +1942,44 @@ impl ClientProjectionSession {
 
             if let Some(calls) = item.tool_calls.take() {
                 for call in calls {
-                    let mut call_item = if let Some(prepared_marker) =
-                        by_call_id.get(call.id.as_str())
-                    {
-                        let marker = prepared_marker.marker();
-                        let live_marker_post_text =
-                            self.live_platform_carriers.remove(&marker.reference);
-                        let marker_post_text = live_marker_post_text.unwrap_or(post_text);
-                        if marker_post_text != post_text {
-                            return Err(HistoryMarkerError::InvalidPayload);
-                        }
-                        if is_platform_only {
-                            if live_marker_post_text.is_none() && !hidden {
-                                staged_deltas.push(prepared_marker.to_start_delta());
-                                staged_references.push(ProjectedMarkerReference {
-                                    reference: marker.reference.clone(),
-                                    platform: true,
-                                });
+                    let mut call_item =
+                        if let Some(prepared_marker) = by_call_id.get(call.id.as_str()) {
+                            let marker = prepared_marker.marker();
+                            let marker_hidden = hidden || prepared_marker.is_always_hidden();
+                            let live_marker_post_text =
+                                self.live_platform_carriers.remove(&marker.reference);
+                            let marker_post_text = live_marker_post_text.unwrap_or(post_text);
+                            if marker_post_text != post_text {
+                                return Err(HistoryMarkerError::InvalidPayload);
                             }
+                            if is_platform_only {
+                                if live_marker_post_text.is_none() && !marker_hidden {
+                                    staged_deltas.push(prepared_marker.to_start_delta());
+                                    staged_references.push(ProjectedMarkerReference {
+                                        reference: marker.reference.clone(),
+                                        platform: true,
+                                    });
+                                }
+                            } else {
+                                if live_marker_post_text.is_none() && !marker_hidden {
+                                    staged_deltas.push(prepared_marker.to_start_delta());
+                                }
+                                staged_deltas
+                                    .push(prepared_marker.to_running_done_delta(marker_hidden));
+                                if live_marker_post_text.is_none() || marker_hidden {
+                                    staged_references.push(ProjectedMarkerReference {
+                                        reference: marker.reference.clone(),
+                                        platform: true,
+                                    });
+                                }
+                            }
+                            AiItem::platform_tool_activity(
+                                prepared_marker.to_running_activity(marker_hidden),
+                            )
                         } else {
-                            if live_marker_post_text.is_none() && !hidden {
-                                staged_deltas.push(prepared_marker.to_start_delta());
-                            }
-                            staged_deltas.push(prepared_marker.to_running_done_delta(hidden));
-                            if live_marker_post_text.is_none() || hidden {
-                                staged_references.push(ProjectedMarkerReference {
-                                    reference: marker.reference.clone(),
-                                    platform: true,
-                                });
-                            }
-                        }
-                        AiItem::platform_tool_activity(prepared_marker.to_running_activity(hidden))
-                    } else {
-                        self.staged_upload_items.insert(projected.len());
-                        AiItem::function_call(call)
-                    };
+                            self.staged_upload_items.insert(projected.len());
+                            AiItem::function_call(call)
+                        };
                     call_item.meta = meta.take();
                     projected.push(call_item);
                 }

@@ -148,19 +148,8 @@ export interface ConsolePlatformActivitySearchSource {
 
 export type ConsolePlatformActivityResult =
   | { kind: 'summary'; summary: string }
-  | {
-      kind: 'web_search'
-      query?: string
-      sources: ConsolePlatformActivitySearchSource[]
-      error_code?: string
-    }
-  | {
-      kind: 'web_fetch'
-      url: string
-      title?: string
-      summary?: string
-      error_code?: string
-    }
+  | { kind: 'web_search'; query?: string; sources: ConsolePlatformActivitySearchSource[]; error_code?: string }
+  | { kind: 'web_fetch'; url: string; title?: string; summary?: string; error_code?: string }
 
 export interface ConsolePlatformActivityBlock {
   kind: 'platform-activity'
@@ -179,9 +168,7 @@ export interface ConsolePlatformActivityBlock {
 }
 
 export type ConsoleOutputBlock =
-  | ThinkingActivity
-  | ConsolePlatformActivityBlock
-  | { kind: 'text'; id: string; text: string }
+  ThinkingActivity | ConsolePlatformActivityBlock | { kind: 'text'; id: string; text: string }
 
 export interface ConsoleGeneration {
   text: string

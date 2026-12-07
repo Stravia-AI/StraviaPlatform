@@ -272,6 +272,7 @@ impl PlatformOnlyContinuation {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn finish(
         mut self,
         context: &CompletionContext,
@@ -353,6 +354,7 @@ impl PlatformOnlyContinuation {
         let hidden = projection.platform_tool_display()
             == stravia_runtime_contract::hook::PlatformToolDisplay::Off;
         for (prepared, segment) in self.markers.iter().zip(terminal.iter()) {
+            let marker_hidden = hidden || prepared.is_always_hidden();
             let reference = prepared.marker.reference.as_str();
             let elapsed_ms = prepared.started_at.elapsed().as_millis() as u64;
             let (is_error, activity_result) = if let Some(result) = completed_results.get(reference)
@@ -390,11 +392,12 @@ impl PlatformOnlyContinuation {
                 activity.status = status;
                 activity.result = activity_result;
                 activity.elapsed_ms = Some(elapsed_ms);
-                activity.hidden = hidden;
+                activity.hidden = marker_hidden;
                 updated_activity = Some(activity.clone());
             }
             if let Some(activity) = updated_activity {
-                let done_batch = projection.project_platform_activity_done(&activity, hidden);
+                let done_batch =
+                    projection.project_platform_activity_done(&activity, marker_hidden);
                 if progress_disrupted
                     || !matches!(
                         ops.emit_staged(projection, done_batch, emit_live).await,
@@ -545,6 +548,7 @@ pub(super) struct PreparedPlatformMarker {
     marker: HistoryMarker,
     activity: crate::hook::activity::ResolvedPlatformToolActivity,
     started_at: std::time::Instant,
+    always_hidden: bool,
 }
 
 impl PreparedPlatformMarker {
@@ -563,7 +567,12 @@ impl PreparedPlatformMarker {
                 url: None,
             },
             started_at: std::time::Instant::now(),
+            always_hidden: false,
         }
+    }
+
+    pub(super) fn is_always_hidden(&self) -> bool {
+        self.always_hidden
     }
 
     pub(super) fn call_id(&self) -> &str {
@@ -664,6 +673,7 @@ pub(super) async fn prepare_platform_markers(
         let tool_name = execution.call().call.name.clone();
         let raw_arguments = execution.call().call.arguments.clone();
         let activity = execution.describe_activity();
+        let always_hidden = execution.is_always_hidden();
         let started_at = std::time::Instant::now();
         let (marker, execution) = context
             .gateway
@@ -684,6 +694,7 @@ pub(super) async fn prepare_platform_markers(
             marker,
             activity,
             started_at,
+            always_hidden,
         });
     }
     Ok((prepared, jobs))

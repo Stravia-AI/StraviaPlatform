@@ -129,10 +129,7 @@ function parsePlatformActivityBlock(
         .map((step): ConsolePlatformActivityStep | null => {
           const entry = record(step)
           if (!entry || typeof entry.phase !== 'string') return null
-          return {
-            phase: entry.phase,
-            ...(typeof entry.message === 'string' ? { message: entry.message } : {}),
-          }
+          return { phase: entry.phase, ...(typeof entry.message === 'string' ? { message: entry.message } : {}) }
         })
         .filter((step): step is ConsolePlatformActivityStep => step !== null)
     : []
@@ -184,8 +181,7 @@ export function consoleAssistantBlocks(message: ConsoleAssistantMessage): Consol
         summaryText || undefined,
       )
       if (platformBlock) return [platformBlock]
-      const text =
-        summaryText || consoleVisibleText(readableParts(item.content) || readableParts(item.text))
+      const text = summaryText || consoleVisibleText(readableParts(item.content) || readableParts(item.text))
       return text.trim() ? [{ kind: 'thinking', id, at: Date.parse(message.createdAt), text, live: false }] : []
     }
     const text = item?.type === 'message' ? consoleVisibleText(readableParts(item.content)) : ''

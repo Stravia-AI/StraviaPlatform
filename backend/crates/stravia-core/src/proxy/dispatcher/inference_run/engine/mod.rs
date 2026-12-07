@@ -631,6 +631,7 @@ fn prepare_orchestration<'a>(
             .expect("Inference Run ingress observer");
         ingress_observer.set_model(&request.model);
         let mut request = request;
+        request.meta.source_protocol.get_or_insert(ingress);
         request.normalize_parameters();
         crate::model_turn::normalize_request_headers(&mut request, |name| {
             headers.get(name).and_then(|value| value.to_str().ok())

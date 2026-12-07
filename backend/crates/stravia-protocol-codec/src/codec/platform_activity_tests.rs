@@ -639,6 +639,71 @@ fn openai_stream_emits_activity_history_marker_and_separates_from_preceding_thin
         hidden_reasoning.contains(&format!("<!--sh:{reference}-->")),
         "hidden OpenAI activity must still emit history_marker: {hidden_reasoning:?}"
     );
+
+    // Start delta carrying history_marker must flush it immediately (for mid-execution disconnect recovery)
+    // and Done carrying the same marker must not duplicate it.
+    let mut start_marker_formatter = OpenAIStreamFormatter::new();
+    let start_events = start_marker_formatter.format_deltas(&[
+        AiStreamDelta::MessageStart {
+            id: "chatcmpl_3".into(),
+            model: "m".into(),
+        },
+        AiStreamDelta::PlatformToolActivityStart {
+            activity_id: reference.into(),
+            tool_name: "StraviaGenerate".into(),
+            title: "Generating image".into(),
+            kind: PlatformToolActivityKind::Generic,
+            query: None,
+            url: None,
+            history_marker: Some(format!("<!--sh:{reference}-->")),
+            output_index: None,
+        },
+    ]);
+    let start_reasoning: String = start_events
+        .iter()
+        .filter_map(|ev| serde_json::from_str::<Value>(&ev.data).ok())
+        .filter_map(|v| {
+            v["choices"][0]["delta"]["reasoning_content"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(
+        start_reasoning
+            .matches(&format!("<!--sh:{reference}-->"))
+            .count(),
+        1,
+        "start delta must publish history_marker immediately: {start_reasoning:?}"
+    );
+    let done_events =
+        start_marker_formatter.format_deltas(&[AiStreamDelta::PlatformToolActivityDone {
+            activity_id: reference.into(),
+            tool_name: Some("StraviaGenerate".into()),
+            title: Some("Generating image".into()),
+            kind: Some(PlatformToolActivityKind::Generic),
+            status: PlatformToolActivityStatus::Completed,
+            result: None,
+            elapsed_ms: 80,
+            history_marker: Some(format!("<!--sh:{reference}-->")),
+            hidden: false,
+            output_index: None,
+        }]);
+    let done_reasoning: String = done_events
+        .iter()
+        .filter_map(|ev| serde_json::from_str::<Value>(&ev.data).ok())
+        .filter_map(|v| {
+            v["choices"][0]["delta"]["reasoning_content"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(
+        done_reasoning
+            .matches(&format!("<!--sh:{reference}-->"))
+            .count(),
+        0,
+        "done delta must not duplicate history_marker already published on start: {done_reasoning:?}"
+    );
 }
 
 #[test]

@@ -5424,8 +5424,7 @@ fn responses_custom_tool_and_original_image_detail_roundtrip_and_cross_protocol_
     let model_turn_part = &encoded_gemini.body["contents"][1]["parts"][0];
     assert_eq!(model_turn_part["functionCall"]["name"], "apply_patch");
     assert_eq!(
-        model_turn_part["functionCall"]["args"]["input"],
-        patch,
+        model_turn_part["functionCall"]["args"]["input"], patch,
         "Gemini must receive wrapped JSON object args instead of dropping freeform text"
     );
     let tool_resp_part = &encoded_gemini.body["contents"][2]["parts"][0];
@@ -5529,7 +5528,10 @@ fn responses_custom_tool_and_original_image_detail_roundtrip_and_cross_protocol_
         .iter()
         .find(|v| v["type"] == "response.completed")
         .expect("response.completed emitted");
-    assert_eq!(completed["response"]["output"][0]["type"], "custom_tool_call");
+    assert_eq!(
+        completed["response"]["output"][0]["type"],
+        "custom_tool_call"
+    );
     assert_eq!(
         completed["response"]["output"][0]["input"],
         "*** Begin Patch\n*** End Patch"

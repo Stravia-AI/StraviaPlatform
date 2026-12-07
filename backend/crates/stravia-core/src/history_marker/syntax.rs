@@ -1539,7 +1539,7 @@ mod tests {
             meta: None,
         };
         assert_eq!(
-            history_marker_references(&[signed_thinking.clone()]),
+            history_marker_references(std::slice::from_ref(&signed_thinking)),
             vec![REFERENCE.to_owned()]
         );
         let signed_atoms = atoms_of(signed_thinking);
@@ -1576,7 +1576,7 @@ mod tests {
             meta: None,
         };
         assert_eq!(
-            history_marker_references(&[server_item.clone()]),
+            history_marker_references(std::slice::from_ref(&server_item)),
             vec![REFERENCE.to_owned()]
         );
         let server_atoms = atoms_of(server_item);
@@ -1606,7 +1606,7 @@ mod tests {
             Some(render_history_marker_reference(REFERENCE)),
         );
         assert_eq!(
-            history_marker_references(&[responses_item.clone()]),
+            history_marker_references(std::slice::from_ref(&responses_item)),
             vec![REFERENCE.to_owned()]
         );
         let responses_atoms = atoms_of(responses_item);

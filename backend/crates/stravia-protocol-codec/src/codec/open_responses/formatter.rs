@@ -552,7 +552,10 @@ fn output_item_prefix(item: &AiItem) -> Option<&'static str> {
 
 pub fn response_id_from_gateway_item_id(item_id: &str) -> Option<String> {
     let (prefix, remainder) = item_id.split_once('_')?;
-    if !matches!(prefix, "msg" | "rs" | "fc" | "fco" | "ctc" | "ctco" | "item") {
+    if !matches!(
+        prefix,
+        "msg" | "rs" | "fc" | "fco" | "ctc" | "ctco" | "item"
+    ) {
         return None;
     }
     let (response_id, output_index) = remainder.rsplit_once('_')?;
