@@ -5033,3 +5033,128 @@ async fn acp_1_5_24_alignment_prefixes_restores_colliding_tools_preserves_signed
 
     server.abort();
 }
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires task build:vendors:all"]
+async fn claude_multi_thought_with_narration_collapses_to_single_signed_thinking_block() {
+    use base64::Engine as _;
+    use stravia_runtime_contract::protocol::ir::request::{
+        AiItem, AiRequest, MessageContent, Role, ToolCall,
+    };
+
+    let fixture = Arc::new(Fixture::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app = Router::new()
+        .fallback(upstream)
+        .with_state(Arc::clone(&fixture));
+    let services = Arc::new(Services {
+        root: format!("http://{}", listener.local_addr().unwrap()),
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        state: Mutex::new(None),
+        conversation: Arc::new(FixtureCell(Mutex::new(StateSnapshot {
+            revision: 0,
+            payload: None,
+        }))),
+        fail_conversation: AtomicBool::new(false),
+        deltas: Mutex::new(Vec::new()),
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (runtime, plugin) = load_plugin().await;
+    let mut provider = provider();
+    provider.model = Some("claude-opus-5-5-medium".into());
+    provider.model_metadata = Some(stravia_vendor_sdk::ModelMetadata {
+        extensions: BTreeMap::from([(
+            "antigravity".into(),
+            json!({
+                "default": "claude-opus-5-5-medium",
+                "variants": [{
+                    "id": "claude-opus-5-5-medium",
+                    "metadata": {
+                        "modelProvider": 3,
+                        "apiProvider": 26,
+                        "supportsThinking": true
+                    }
+                }]
+            }),
+        )]),
+        ..Default::default()
+    });
+    provider.credentials = BTreeMap::from([
+        ("access_token".into(), json!("test-token")),
+        ("project_id".into(), json!("test-project")),
+    ]);
+    provider
+        .options
+        .insert("system_prompt_prefix".into(), json!(false));
+
+    // 双层 Base64 模拟 CCPA Claude thinking / narration 签名，绕过冷启动跨家族误剥离。
+    let claude_sig = |label: &str| {
+        let inner_b64 = base64::engine::general_purpose::STANDARD
+            .encode(format!("claude-{label}-payload-padding-0123456789abcdef"));
+        base64::engine::general_purpose::STANDARD.encode(inner_b64.as_bytes())
+    };
+    let thinking_sig = claude_sig("thinking");
+    let narration_sig = claude_sig("narration");
+
+    let request = AiRequest::new(
+        "claude-opus-5-5-medium",
+        vec![
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text("Read file".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            AiItem::thinking("Primary thinking.", Some(thinking_sig.clone())),
+            AiItem::thinking("Narration update.", Some(narration_sig)),
+            AiItem::function_call(ToolCall {
+                id: "toolu_1".into(),
+                name: "exec_command".into(),
+                arguments: r#"{"cmd":"ls"}"#.into(),
+            }),
+            AiItem {
+                role: Role::Tool,
+                content: MessageContent::Text("ok".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: Some("toolu_1".into()),
+                meta: None,
+            },
+        ],
+    );
+
+    let OperationOutput::Infer(output) = run(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Infer { provider, request },
+    )
+    .await
+    .unwrap() else {
+        panic!("inference output")
+    };
+    assert_eq!(output.output_text(), "真实 HTTP 冒烟");
+    let received = fixture.received.lock();
+    let (_, _, bytes) = received
+        .iter()
+        .rev()
+        .find(|(url, _, _)| url.starts_with("/v1internal:streamGenerateContent"))
+        .unwrap();
+    let envelope: Value = serde_json::from_slice(bytes).unwrap();
+    let model_parts = envelope["request"]["contents"][1]["parts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        model_parts,
+        &vec![
+            json!({"text": "Primary thinking.", "thought": true}),
+            json!({
+                "functionCall": {"id": "toolu_1", "name": "exec_command", "args": {"cmd": "ls"}},
+                "thoughtSignature": thinking_sig
+            }),
+        ]
+    );
+    server.abort();
+}

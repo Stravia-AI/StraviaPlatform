@@ -292,9 +292,24 @@ async fn platform_tool_remote_bytes_and_header_redaction_survive_bundle_export()
     }
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
     let mut records = Vec::<Value>::new();
+    let mut manifest = None::<Value>;
+    let mut readme = None::<String>;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
-        if !entry.name()?.ends_with("events.jsonl") {
+        let name = entry.name()?.to_owned();
+        if name == "manifest.json" {
+            let mut text = String::new();
+            entry.read_to_string(&mut text)?;
+            manifest = Some(serde_json::from_str(&text)?);
+            continue;
+        }
+        if name == "README.txt" {
+            let mut text = String::new();
+            entry.read_to_string(&mut text)?;
+            readme = Some(text);
+            continue;
+        }
+        if !name.ends_with("events.jsonl") {
             continue;
         }
         let mut text = String::new();
@@ -305,6 +320,14 @@ async fn platform_tool_remote_bytes_and_header_redaction_survive_bundle_export()
             records.push(serde_json::from_str(line)?);
         }
     }
+    let manifest = manifest.expect("bundle manifest.json");
+    assert_eq!(
+        manifest["redaction"]["replacement"],
+        "<REDACTED:{kind}:len={len}:fp={fp}>"
+    );
+    let readme = readme.expect("bundle README.txt");
+    assert!(readme.contains("<REDACTED:{kind}:len={len}:fp={fp}>"));
+    assert!(!readme.contains("replaced with ***"));
     let outgoing = records
         .iter()
         .filter(|record| record["direction"] == "upstream_request")

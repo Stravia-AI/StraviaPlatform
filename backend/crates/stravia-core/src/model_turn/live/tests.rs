@@ -718,4 +718,32 @@ fn vendor_invalid_request_preserves_upstream_429_diagnostic_and_maps_client_400(
         failure.diagnostic.message.as_deref(),
         Some("Resource has been exhausted (e.g. check quota).")
     );
+    assert!(!super::attempt_failure_retryable(&failure));
+}
+
+#[test]
+fn attempt_failure_retryable_matches_routing_classification() {
+    let invalid_400 = super::AttemptFailure::upstream(
+        stravia_runtime_contract::protocol::ir::AiErrorKind::InvalidRequest,
+        Some(400),
+        "upstream_error",
+        "messages.63.content.1.thinking.signature: Field required",
+        None,
+    );
+    assert!(!super::attempt_failure_retryable(&invalid_400));
+
+    let rate_limit_429 = super::AttemptFailure::upstream(
+        stravia_runtime_contract::protocol::ir::AiErrorKind::RateLimitError,
+        Some(429),
+        "upstream_rate_limited",
+        "Too Many Requests",
+        None,
+    );
+    assert!(super::attempt_failure_retryable(&rate_limit_429));
+
+    let reroutable = super::AttemptFailure::reroutable("provider_auth_error", "token expired");
+    assert!(super::attempt_failure_retryable(&reroutable));
+
+    let terminal = super::AttemptFailure::terminal("invalid_request", "bad input");
+    assert!(!super::attempt_failure_retryable(&terminal));
 }
