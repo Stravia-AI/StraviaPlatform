@@ -850,7 +850,7 @@ async fn search_discovery_grounding_and_errors_at_real_http_boundary() {
         assert_eq!(headers["authorization"], "Bearer test-token");
         assert_eq!(
             headers["user-agent"],
-            "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false; host_path=stravia/1.0)"
+            "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false)"
         );
         assert_eq!(headers["accept-encoding"], "gzip");
         assert!(!headers.contains_key("transfer-encoding"));
@@ -1068,7 +1068,7 @@ async fn native_images_preserve_selected_model_and_references_at_real_http_bound
         assert_eq!(headers["authorization"], "Bearer test-token");
         assert_eq!(
             headers["user-agent"],
-            "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false; host_path=stravia/1.0)"
+            "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false)"
         );
         assert_eq!(headers["accept-encoding"], "gzip");
         assert!(!headers.contains_key("transfer-encoding"));
@@ -2269,7 +2269,7 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
         assert_eq!(headers["accept-encoding"], "gzip");
         assert_eq!(
             headers["user-agent"],
-            "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false; host_path=stravia/1.0)"
+            "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false)"
         );
         let body: Value = serde_json::from_slice(body).unwrap();
         assert_eq!(body["project"], "test-project");

@@ -62,6 +62,7 @@ pub(crate) const REASON_WRITER_OVERFLOW: &str = "writer_overflow";
 pub(crate) const REASON_STORAGE_ERROR: &str = "storage_error";
 pub(crate) const REASON_WIRE_CAPTURE_LIMIT: &str = "wire_capture_limit";
 pub(crate) const REASON_DEBUG_DATA_CLEARED: &str = "debug_data_cleared";
+pub(crate) const REASON_RECOVERED_ATTEMPT_TRIMMED: &str = "recovered_attempt_trimmed";
 
 /// 统一 `OperationTrace` 归属模型（覆盖推理运行、被拒请求与全平台操作）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -827,6 +828,26 @@ impl FlightRecorderEngine {
         if let Some(tid) = idx.pinned_by_run.get(run_id)
             && let Some(m) = idx.pinned_manifests.get(tid)
         {
+            // 若固化副本因 RecoveredRequest 被裁剪，而 Rolling 热池内仍保留完整未裁剪的帧，
+            // 优先返回完整 Rolling 清单以与 `build_snapshot` 导出内容保持一致。
+            let trimmed_pinned = m
+                .reasons
+                .iter()
+                .any(|reason| reason == REASON_RECOVERED_ATTEMPT_TRIMMED);
+            if trimmed_pinned
+                && let Some(rolling_tid) = idx.rolling_by_run.get(run_id)
+                && let Some(rm) = idx.rolling_traces.get(rolling_tid)
+                && !rm.buckets.is_empty()
+            {
+                return Some(TraceManifest {
+                    trace_id: rm.trace_id.clone(),
+                    enabled: true,
+                    status: rm.status.clone(),
+                    bytes_written: rm.bytes_written,
+                    event_count: rm.event_count,
+                    reasons: rm.reasons.clone(),
+                });
+            }
             return Some(m.to_trace_manifest());
         }
         if let Some(tid) = idx.rolling_by_run.get(run_id)
@@ -894,7 +915,26 @@ impl FlightRecorderEngine {
         let partial_pinned = idx
             .pinned_manifests
             .values()
-            .filter(|m| m.status == "partial")
+            .filter(|m| {
+                if m.status != "partial" {
+                    return false;
+                }
+                if let Some(rm) = idx.rolling_traces.get(&m.trace_id) {
+                    // Rolling 仍保留同一 Trace 时：已由 partial_rolling 计数，或 Rolling 完整副本
+                    // 优先于被裁剪的 RecoveredRequest 固化副本，均不重复记入 partial_pinned。
+                    if rm.status == "partial" {
+                        return false;
+                    }
+                    if m.reasons
+                        .iter()
+                        .any(|reason| reason == REASON_RECOVERED_ATTEMPT_TRIMMED)
+                        && !rm.buckets.is_empty()
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
             .count() as u64;
         let partial_rolling = idx
             .rolling_traces
@@ -2151,29 +2191,65 @@ impl RecorderWorker {
         trace_id: &str,
         through_sequence: i64,
     ) -> io::Result<FlightTraceSnapshot> {
-        // 优先从 Pinned 固化区读取；未固化则在 Rolling 池读取。
         let pinned_path = self
             .pinned_dir
             .join(PINNED_TRACES_SUBDIR)
             .join(format!("{trace_id}.bin"));
-        if pinned_path.is_file() {
-            let mut frames = Vec::new();
-            let file = File::open(&pinned_path)?;
-            let bytes = file.metadata()?.len();
-            let mut reader = BufReader::new(file);
-            while let Some((_tid, frame)) = decode_binary_frame(&mut reader)? {
-                if frame.sequence() <= through_sequence {
-                    frames.push(frame);
-                }
-            }
-            let cas_locations = self.resolve_pinned_cas_sources(&frames);
-            return Ok(FlightTraceSnapshot {
-                bytes,
-                frames,
-                cas_locations,
+        let prefer_rolling_over_pinned = self
+            .index
+            .read()
+            .pinned_manifests
+            .get(trace_id)
+            .is_some_and(|m| {
+                m.promotion_reason == PromotionReason::RecoveredRequest
+                    || m.reasons
+                        .iter()
+                        .any(|reason| reason == REASON_RECOVERED_ATTEMPT_TRIMMED)
             });
+
+        // 若 Pinned 副本因 RecoveredRequest 经过裁剪，而 Rolling 热池内仍保留完整帧，
+        // 优先从 Rolling 导出完整快照；Rolling 过期淘汰后再回退到裁剪后的 Pinned 副本。
+        if prefer_rolling_over_pinned
+            && let Ok(rolling) = self.build_rolling_snapshot(trace_id, through_sequence)
+            && !rolling.frames.is_empty()
+        {
+            return Ok(rolling);
         }
 
+        if pinned_path.is_file() {
+            return self.build_pinned_snapshot(&pinned_path, through_sequence);
+        }
+
+        self.build_rolling_snapshot(trace_id, through_sequence)
+    }
+
+    fn build_pinned_snapshot(
+        &self,
+        pinned_path: &Path,
+        through_sequence: i64,
+    ) -> io::Result<FlightTraceSnapshot> {
+        let mut frames = Vec::new();
+        let file = File::open(pinned_path)?;
+        let bytes = file.metadata()?.len();
+        let mut reader = BufReader::new(file);
+        while let Some((_tid, frame)) = decode_binary_frame(&mut reader)? {
+            if frame.sequence() <= through_sequence {
+                frames.push(frame);
+            }
+        }
+        let cas_locations = self.resolve_pinned_cas_sources(&frames);
+        Ok(FlightTraceSnapshot {
+            bytes,
+            frames,
+            cas_locations,
+        })
+    }
+
+    fn build_rolling_snapshot(
+        &self,
+        trace_id: &str,
+        through_sequence: i64,
+    ) -> io::Result<FlightTraceSnapshot> {
         let buckets = self
             .index
             .read()
@@ -2301,6 +2377,7 @@ impl RecorderWorker {
             .cloned();
 
         // 若为 RecoveredRequest，只固化失败尝试、决策检查点、错误因果链与请求骨架，不固化后续正常的长流式输出。
+        let original_frame_count = snapshot.frames.len();
         let mut frames: Vec<StoredFrame> = if request.reason == PromotionReason::RecoveredRequest
             && let Some(failed_attempts) = &request.failed_attempt_ids
         {
@@ -2341,6 +2418,7 @@ impl RecorderWorker {
         } else {
             snapshot.frames
         };
+        let trimmed_for_recovery = frames.len() < original_frame_count;
 
         // 校验并补存未受当前 interaction_id 保护的 Content Store 正文到 `pinned/cas/`，防止固化引用悬空。
         let principal = rolling_meta
@@ -2516,21 +2594,22 @@ impl RecorderWorker {
             })
             .sum();
 
-        let (status, reasons, created_at, completed_at) = match rolling_meta {
-            Some(meta) => {
-                let status = if meta.reasons.is_empty() {
-                    "complete".to_owned()
-                } else {
-                    "partial".to_owned()
-                };
-                (status, meta.reasons, meta.created_at, meta.completed_at)
-            }
-            None => (
-                "complete".to_owned(),
-                Vec::new(),
-                request.pinned_at,
-                Some(request.pinned_at),
-            ),
+        let (mut reasons, created_at, completed_at) = match rolling_meta {
+            Some(meta) => (meta.reasons, meta.created_at, meta.completed_at),
+            None => (Vec::new(), request.pinned_at, Some(request.pinned_at)),
+        };
+        if trimmed_for_recovery
+            && !reasons
+                .iter()
+                .any(|reason| reason == REASON_RECOVERED_ATTEMPT_TRIMMED)
+        {
+            reasons.push(REASON_RECOVERED_ATTEMPT_TRIMMED.to_owned());
+            reasons.sort();
+        }
+        let status = if reasons.is_empty() {
+            "complete".to_owned()
+        } else {
+            "partial".to_owned()
         };
 
         let manifest = PinnedManifest {

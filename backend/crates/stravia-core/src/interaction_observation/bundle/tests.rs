@@ -865,3 +865,335 @@ async fn bundle_status_completes_when_retried_attempt_folds_into_model_turn_fini
     pool.close().await;
     Ok(())
 }
+
+async fn download_bundle_parts(
+    observation: &InteractionObservation,
+    ticket: &DownloadTicket,
+) -> anyhow::Result<(Value, Value, String, Vec<Value>)> {
+    use std::io::Read;
+
+    let token = ticket
+        .download_url
+        .rsplit('/')
+        .next()
+        .expect("ticket token");
+    let mut stream = observation.consume_bundle_ticket(token).await?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        bytes.extend_from_slice(&chunk?);
+    }
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+    let manifest = serde_json::from_reader(archive.by_name("manifest.json")?)?;
+    let summary = serde_json::from_reader(archive.by_name("interaction.json")?)?;
+    let mut readme = String::new();
+    archive.by_name("README.txt")?.read_to_string(&mut readme)?;
+    let mut records = Vec::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        if !entry.name()?.ends_with("events.jsonl") {
+            continue;
+        }
+        let mut text = String::new();
+        entry.read_to_string(&mut text)?;
+        for line in text.lines() {
+            records.push(serde_json::from_str(line)?);
+        }
+    }
+    Ok((manifest, summary, readme, records))
+}
+
+#[tokio::test]
+async fn bundle_exports_operation_sink_reconciliation_scoped_checkpoints_and_redaction_contract()
+-> anyhow::Result<()> {
+    use crate::flight_recorder::{
+        DecisionCheckpoint, OperationSink, OperationWireEvent, WireHeaders,
+    };
+
+    let (_directory, pool, observation) = fixture().await?;
+    let run = admit(&observation, "sink-reconciliation-run", None);
+    OperationSink::record_checkpoint(
+        &run,
+        Some("turn-sink".into()),
+        Some("att-sink".into()),
+        DecisionCheckpoint::TimingAndHeaders {
+            milestones: Vec::new(),
+            troubleshooting_headers: vec![(
+                "x-cloudaicompanion-trace-id".into(),
+                "1c1d3ab2817f271".into(),
+            )],
+        },
+    );
+    OperationSink::record_wire(
+        &run,
+        OperationWireEvent {
+            model_turn_id: Some("turn-sink".into()),
+            attempt_id: Some("att-sink".into()),
+            direction: "upstream_response".into(),
+            transport: "http".into(),
+            protocol: "google-gemini/generate-content/v1beta".into(),
+            message_type: "response_headers".into(),
+            status_code: Some(200),
+            url: Some("https://daily-cloudcode-pa.googleapis.com".into()),
+            headers: WireHeaders::Empty,
+            payload_encoding: "json",
+            payload: WirePayload::Json(Value::Null),
+        },
+    );
+    OperationSink::record_wire(
+        &run,
+        OperationWireEvent {
+            model_turn_id: Some("turn-sink".into()),
+            attempt_id: Some("att-sink".into()),
+            direction: "upstream_response".into(),
+            transport: "http".into(),
+            protocol: "google-gemini/generate-content/v1beta".into(),
+            message_type: "body_chunk".into(),
+            status_code: None,
+            url: None,
+            headers: WireHeaders::Empty,
+            payload_encoding: "json",
+            payload: WirePayload::Bytes(bytes::Bytes::from_static(b"data: {\"ok\":true}\n\n")),
+        },
+    );
+    run.record_debug(|| RunEvent::Wire {
+        model_turn_id: None,
+        attempt_id: None,
+        direction: "platform_to_client".into(),
+        transport: "http".into(),
+        protocol: "responses".into(),
+        message_type: "response_head".into(),
+        status_code: Some(200),
+        url: None,
+        headers: WireHeaders::Empty,
+        payload: WirePayload::Json(Value::Null),
+    });
+    run.record_debug(|| RunEvent::Wire {
+        model_turn_id: None,
+        attempt_id: None,
+        direction: "platform_to_client".into(),
+        transport: "http".into(),
+        protocol: "responses".into(),
+        message_type: "body_chunk".into(),
+        status_code: None,
+        url: None,
+        headers: WireHeaders::Empty,
+        payload: WirePayload::Bytes(bytes::Bytes::from_static(b"data: [DONE]\n\n")),
+    });
+    finish(&run, "completed", Some("sink-gen"));
+    drop(run);
+
+    let issued = ticket(&observation).await?;
+    let (manifest, _summary, readme, records) =
+        download_bundle_parts(&observation, &issued).await?;
+
+    assert_eq!(
+        manifest["redaction"]["replacement"],
+        "<REDACTED:{kind}:len={len}:fp={fp}>"
+    );
+    assert!(readme.contains("<REDACTED:{kind}:len={len}:fp={fp}>"));
+    assert!(!readme.contains("replaced with ***"));
+
+    let scoped_headers = records
+        .iter()
+        .find(|r| {
+            r["layer"] == "checkpoint"
+                && r["payload"]["checkpoint"] == "timing_and_headers"
+                && r["payload"]["troubleshooting_headers"].is_array()
+        })
+        .expect("troubleshooting_headers checkpoint");
+    assert_eq!(scoped_headers["model_turn_id"], "turn-sink");
+    assert_eq!(scoped_headers["attempt_id"], "att-sink");
+
+    let reconciliation = records
+        .iter()
+        .find(|r| {
+            r["layer"] == "checkpoint" && r["payload"]["checkpoint"] == "protocol_and_projection"
+        })
+        .expect("protocol_and_projection checkpoint")["payload"]["stream_event_reconciliation"]
+        .clone();
+    assert_eq!(
+        reconciliation["upstream_counts"],
+        serde_json::json!({"body_chunk": 1, "response_headers": 1})
+    );
+    assert_eq!(
+        reconciliation["client_projected_counts"],
+        serde_json::json!({"body_chunk": 1, "response_head": 1})
+    );
+
+    observation.shutdown().await;
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bundle_recovered_request_serves_full_rolling_then_marks_partial_after_sweep()
+-> anyhow::Result<()> {
+    use crate::flight_recorder::{OperationSink, OperationWireEvent, WireHeaders};
+
+    let (_directory, pool, observation) = fixture().await?;
+    let run = admit(&observation, "recovered-bundle-run", None);
+    run.record(RunEvent::ModelTurnStarted {
+        retention_detached: false,
+        model_turn_id: "turn-rec".into(),
+        route_id: "route".into(),
+        route_purpose: None,
+        model_display_name: None,
+        estimated_input_tokens: None,
+    });
+    run.record(RunEvent::TargetAttemptStarted {
+        model_turn_id: "turn-rec".into(),
+        attempt_id: "att-fail".into(),
+        target_id: "target-1".into(),
+        backend_kind: crate::db::identity::BackendKind::Provider,
+        provider_id: Some("prov-1".into()),
+        provider_name: Some("Prov 1".into()),
+        worker_id: None,
+        worker_name: None,
+        engine_id: None,
+        route_purpose: None,
+        upstream_model: "model".into(),
+        protocol: "google-gemini/generate-content/v1beta".into(),
+        upstream_url: "http://127.0.0.1".into(),
+        cost_basis: None,
+    });
+    OperationSink::record_wire(
+        &run,
+        OperationWireEvent {
+            model_turn_id: Some("turn-rec".into()),
+            attempt_id: Some("att-fail".into()),
+            direction: "upstream_response".into(),
+            transport: "http".into(),
+            protocol: "google-gemini/generate-content/v1beta".into(),
+            message_type: "body_chunk".into(),
+            status_code: Some(403),
+            url: Some("http://127.0.0.1".into()),
+            headers: WireHeaders::Empty,
+            payload_encoding: "json",
+            payload: WirePayload::Bytes(bytes::Bytes::from_static(b"{\"error\":\"held\"}")),
+        },
+    );
+    run.record(RunEvent::TargetAttemptFinished {
+        model_turn_id: "turn-rec".into(),
+        attempt_id: "att-fail".into(),
+        status: "failed".into(),
+        status_code: Some(403),
+        error_code: Some("provider_account_held".into()),
+        error: None,
+        duration_ms: 10,
+        first_token_ms: None,
+        usage: None,
+        amounts: None,
+    });
+    run.record(RunEvent::TargetAttemptStarted {
+        model_turn_id: "turn-rec".into(),
+        attempt_id: "att-ok".into(),
+        target_id: "target-2".into(),
+        backend_kind: crate::db::identity::BackendKind::Provider,
+        provider_id: Some("prov-2".into()),
+        provider_name: Some("Prov 2".into()),
+        worker_id: None,
+        worker_name: None,
+        engine_id: None,
+        route_purpose: None,
+        upstream_model: "model".into(),
+        protocol: "google-gemini/generate-content/v1beta".into(),
+        upstream_url: "http://127.0.0.1".into(),
+        cost_basis: None,
+    });
+    OperationSink::record_wire(
+        &run,
+        OperationWireEvent {
+            model_turn_id: Some("turn-rec".into()),
+            attempt_id: Some("att-ok".into()),
+            direction: "upstream_response".into(),
+            transport: "http".into(),
+            protocol: "google-gemini/generate-content/v1beta".into(),
+            message_type: "body_chunk".into(),
+            status_code: None,
+            url: None,
+            headers: WireHeaders::Empty,
+            payload_encoding: "json",
+            payload: WirePayload::Bytes(bytes::Bytes::from_static(b"data: {\"ok\":true}\n\n")),
+        },
+    );
+    run.record_debug(|| RunEvent::Wire {
+        model_turn_id: None,
+        attempt_id: None,
+        direction: "platform_to_client".into(),
+        transport: "http".into(),
+        protocol: "responses".into(),
+        message_type: "body_chunk".into(),
+        status_code: None,
+        url: None,
+        headers: WireHeaders::Empty,
+        payload: WirePayload::Bytes(bytes::Bytes::from_static(b"data: {\"type\":\"done\"}\n\n")),
+    });
+    run.record(RunEvent::TargetAttemptFinished {
+        model_turn_id: "turn-rec".into(),
+        attempt_id: "att-ok".into(),
+        status: "completed".into(),
+        status_code: Some(200),
+        error_code: None,
+        error: None,
+        duration_ms: 15,
+        first_token_ms: Some(5),
+        usage: None,
+        amounts: None,
+    });
+    run.record(RunEvent::ModelTurnFinished {
+        retention_detached: false,
+        model_turn_id: "turn-rec".into(),
+        status: "completed".into(),
+    });
+    finish(&run, "completed", Some("rec-gen"));
+    // RunObserver 在 Drop 时才发送 WriterCommand::Finalize 触发 trace.finish() 与 RecoveredRequest 固化。
+    drop(run);
+
+    // 1. Rolling 窗口内导出：保留完整 attempt 2 上游响应与客户端 body_chunk，completeness 为 complete。
+    let live_ticket = ticket(&observation).await?;
+    let (live_manifest, _, _, live_records) =
+        download_bundle_parts(&observation, &live_ticket).await?;
+    assert_eq!(live_manifest["completeness"], "complete");
+    assert_eq!(live_manifest["runs"][0]["capture_status"], "complete");
+    assert_eq!(live_manifest["runs"][0]["reasons"], serde_json::json!([]));
+    assert!(live_records.iter().any(|r| r["attempt_id"] == "att-fail"));
+    assert!(live_records.iter().any(|r| r["attempt_id"] == "att-ok"));
+    assert!(
+        live_records.iter().any(|r| {
+            r["direction"] == "platform_to_client" && r["message_type"] == "body_chunk"
+        })
+    );
+
+    // 2. Rolling 窗口淘汰后导出：回退至裁剪版 Pinned 副本，如实标为 partial + recovered_attempt_trimmed。
+    let future_ms = chrono::Utc::now().timestamp_millis() + 3 * 60 * 60 * 1000;
+    let removed = observation
+        .inner
+        .flight_recorder
+        .sweep_rolling(future_ms)
+        .await?;
+    assert!(removed >= 1);
+    let trimmed_ticket = ticket(&observation).await?;
+    let (trimmed_manifest, _, _, trimmed_records) =
+        download_bundle_parts(&observation, &trimmed_ticket).await?;
+    assert_eq!(trimmed_manifest["completeness"], "partial");
+    assert_eq!(trimmed_manifest["runs"][0]["capture_status"], "partial");
+    assert_eq!(
+        trimmed_manifest["runs"][0]["reasons"],
+        serde_json::json!(["recovered_attempt_trimmed"])
+    );
+    assert!(
+        trimmed_records
+            .iter()
+            .any(|r| r["attempt_id"] == "att-fail")
+    );
+    assert!(!trimmed_records.iter().any(|r| r["attempt_id"] == "att-ok"));
+    assert!(
+        !trimmed_records.iter().any(|r| {
+            r["direction"] == "platform_to_client" && r["message_type"] == "body_chunk"
+        })
+    );
+
+    observation.shutdown().await;
+    pool.close().await;
+    Ok(())
+}

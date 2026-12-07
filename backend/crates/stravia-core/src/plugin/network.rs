@@ -684,6 +684,8 @@ impl VendorNetwork {
                     crate::flight_recorder::extract_troubleshooting_headers(pairs);
                 if !troubleshooting.is_empty() {
                     sink.record_checkpoint(
+                        self.model_turn_id.clone(),
+                        self.attempt_id.clone(),
                         crate::flight_recorder::DecisionCheckpoint::TimingAndHeaders {
                             milestones: Vec::new(),
                             troubleshooting_headers: troubleshooting,

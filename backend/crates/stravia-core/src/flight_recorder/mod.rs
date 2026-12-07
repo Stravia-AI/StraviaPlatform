@@ -353,8 +353,14 @@ impl OperationSink for PlatformOpHandle {
             .record_at(event.into_raw(0, now, None, None), now);
     }
 
-    fn record_checkpoint(&self, checkpoint: DecisionCheckpoint) {
-        self.trace.record_checkpoint(None, None, checkpoint);
+    fn record_checkpoint(
+        &self,
+        model_turn_id: Option<String>,
+        attempt_id: Option<String>,
+        checkpoint: DecisionCheckpoint,
+    ) {
+        self.trace
+            .record_checkpoint(model_turn_id, attempt_id, checkpoint);
     }
 
     fn record_error_cause(&self, cause: ErrorCause) {
@@ -670,7 +676,7 @@ mod tests {
         }
         let _ = trace.finish_at(t0 + 500).await;
 
-        engine
+        let pinned_manifest = engine
             .pin_trace(PinRequest {
                 trace_id: trace.trace_id().to_owned(),
                 owner: TraceOwner::InferenceRun {
@@ -696,6 +702,45 @@ mod tests {
             })
             .await
             .unwrap();
+        assert_eq!(pinned_manifest.status, "partial");
+        assert_eq!(
+            pinned_manifest.reasons,
+            vec![crate::flight_recorder::storage::REASON_RECOVERED_ATTEMPT_TRIMMED]
+        );
+
+        // Rolling 热池尚未过期时：优先返回完整未裁剪的 Rolling 快照与清单。
+        let live_manifest = engine.for_run("run-rec").expect("live rolling manifest");
+        assert_eq!(live_manifest.status, "complete");
+        assert!(live_manifest.reasons.is_empty());
+        assert_eq!(engine.debug_state(7).partial_trace_count, 0);
+
+        let live_snap = engine.snapshot(trace.trace_id(), i64::MAX).await.unwrap();
+        let mut live_records = Vec::new();
+        materialize_snapshot_records(
+            &live_snap,
+            |_, _| Ok(None),
+            |val| {
+                live_records.push(val);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(live_records.len(), 21);
+        assert!(live_records.iter().any(|r| r["attempt_id"] == "att-ok"));
+
+        // Rolling 热池淘汰后：回退到裁剪后的 Pinned 副本，并如实标记 partial + recovered_attempt_trimmed。
+        let removed = engine
+            .sweep_rolling(t0 + ROLLING_RETENTION_MS + ROLLING_BUCKET_MS + 1)
+            .await
+            .unwrap();
+        assert!(removed >= 1);
+        let trimmed_manifest = engine.for_run("run-rec").expect("trimmed pinned manifest");
+        assert_eq!(trimmed_manifest.status, "partial");
+        assert_eq!(
+            trimmed_manifest.reasons,
+            vec![crate::flight_recorder::storage::REASON_RECOVERED_ATTEMPT_TRIMMED]
+        );
+        assert_eq!(engine.debug_state(7).partial_trace_count, 1);
 
         let snap = engine.snapshot(trace.trace_id(), i64::MAX).await.unwrap();
         let mut records = Vec::new();

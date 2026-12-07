@@ -42,7 +42,7 @@ pub(crate) const API_BACKEND_OPTION: &str = "api_backend";
 pub(crate) const BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
 pub(crate) const PROD_BASE_URL: &str = "https://cloudcode-pa.googleapis.com";
 pub(crate) const AICODE_BASE_URL: &str = "https://aicode.googleapis.com";
-const CLI_USER_AGENT: &str = "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false; host_path=stravia/1.0)";
+const CLI_USER_AGENT: &str = "antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer; datacollection_opt_in=false)";
 
 pub fn descriptor() -> VendorDescriptor {
     let capabilities = BTreeSet::from([

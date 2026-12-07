@@ -1542,8 +1542,29 @@ impl RunObserver {
         self.record(event());
     }
     pub(crate) fn record_checkpoint(&self, checkpoint: DecisionCheckpoint) {
+        self.record_scoped_checkpoint(None, None, checkpoint);
+    }
+    pub(crate) fn record_scoped_checkpoint(
+        &self,
+        model_turn_id: Option<String>,
+        attempt_id: Option<String>,
+        checkpoint: DecisionCheckpoint,
+    ) {
         if let Some(trace) = &self.inner.trace {
-            trace.record_checkpoint(None, None, checkpoint);
+            trace.record_checkpoint(model_turn_id, attempt_id, checkpoint);
+        }
+    }
+    fn record_wire_reconciliation(&self, direction: &str, message_type: &str) {
+        if matches!(direction, "upstream_to_platform" | "upstream_response") {
+            let mut rec = self.inner.stream_reconciliation.lock();
+            *rec.upstream_counts
+                .entry(message_type.to_owned())
+                .or_insert(0) += 1;
+        } else if direction == "platform_to_client" {
+            let mut rec = self.inner.stream_reconciliation.lock();
+            *rec.client_projected_counts
+                .entry(message_type.to_owned())
+                .or_insert(0) += 1;
         }
     }
     pub(crate) fn record_error_cause(&self, cause: ErrorCause) {
@@ -1714,18 +1735,7 @@ impl RunObserver {
             ..
         } = &event
         {
-            if matches!(
-                direction.as_str(),
-                "upstream_to_platform" | "upstream_response"
-            ) {
-                let mut rec = self.inner.stream_reconciliation.lock();
-                *rec.upstream_counts.entry(message_type.clone()).or_insert(0) += 1;
-            } else if direction == "platform_to_client" {
-                let mut rec = self.inner.stream_reconciliation.lock();
-                *rec.client_projected_counts
-                    .entry(message_type.clone())
-                    .or_insert(0) += 1;
-            }
+            self.record_wire_reconciliation(direction, message_type);
             if let Some(trace) = &self.inner.trace {
                 // Wire Debug applies its Authorization-only policy inside the Trace queue.
                 // Ordinary Observation redaction must not rewrite raw wire content first.
@@ -2026,6 +2036,7 @@ impl crate::flight_recorder::OperationSink for RunObserver {
     fn record_wire(&self, event: crate::flight_recorder::OperationWireEvent) {
         let _active =
             crate::flight_recorder::ActiveOpGuard::enter(Some(self.inner.run_id.clone()), None);
+        self.record_wire_reconciliation(&event.direction, &event.message_type);
         if let Some(trace) = &self.inner.trace {
             let now = chrono::Utc::now().timestamp_millis();
             let sequence = self
@@ -2041,8 +2052,13 @@ impl crate::flight_recorder::OperationSink for RunObserver {
         }
     }
 
-    fn record_checkpoint(&self, checkpoint: DecisionCheckpoint) {
-        RunObserver::record_checkpoint(self, checkpoint);
+    fn record_checkpoint(
+        &self,
+        model_turn_id: Option<String>,
+        attempt_id: Option<String>,
+        checkpoint: DecisionCheckpoint,
+    ) {
+        RunObserver::record_scoped_checkpoint(self, model_turn_id, attempt_id, checkpoint);
     }
 
     fn record_error_cause(&self, cause: ErrorCause) {

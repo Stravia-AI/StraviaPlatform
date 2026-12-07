@@ -889,18 +889,20 @@ fn execute_inner(
                                     }
                                 })
                                 .collect();
-                            observer.record_checkpoint(
+                            let selected_target_id =
+                                crate::router::selector::selected_target_key(&target);
+                            let affinity_hit = attempts
+                                .affinity_hit_for(&selected_target_id)
+                                .map(str::to_owned);
+                            observer.record_scoped_checkpoint(
+                                Some(model_turn_id.clone()),
+                                None,
                                 crate::flight_recorder::DecisionCheckpoint::RoutingSelection {
                                     route_id: route.model_id.to_string(),
                                     strategy: Some(route.balance.clone()),
-                                    affinity_hit: prepared
-                                        .websocket_affinity
-                                        .as_ref()
-                                        .map(|_| "session_affinity".to_owned()),
+                                    affinity_hit,
                                     candidates,
-                                    selected_target_id: Some(
-                                        crate::router::selector::selected_target_key(&target),
-                                    ),
+                                    selected_target_id: Some(selected_target_id),
                                     failover_reason: last_error
                                         .as_ref()
                                         .map(|prev| prev.error.code.clone()),
