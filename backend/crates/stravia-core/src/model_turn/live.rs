@@ -935,9 +935,6 @@ fn execute_inner(
                     }
                     Err(failure) => {
                         if let Some(observer) = input.observer.as_ref() {
-                            let retryable = !failure.vendor_invalid_request
-                                && !request_level_failure(&failure)
-                                && failure_kind(&failure).is_some_and(|kind| kind.is_retryable());
                             observer.record_error_cause(crate::flight_recorder::ErrorCause {
                                 layer: "routing".into(),
                                 component: crate::router::selector::selected_target_key(&target),
@@ -945,8 +942,11 @@ fn execute_inner(
                                 plugin_digest: None,
                                 code: failure.error.code.clone(),
                                 kind: "attempt_failure".into(),
-                                retryable,
-                                http_status: failure.error.upstream_status,
+                                retryable: attempt_failure_retryable(&failure),
+                                http_status: failure
+                                    .error
+                                    .upstream_status
+                                    .or(failure.diagnostic.status_code),
                                 upstream_code: None,
                                 message: failure.error.message.clone(),
                             });
@@ -3114,6 +3114,22 @@ fn request_level_failure(failure: &AttemptFailure) -> bool {
             AiError::is_request_error_evidence(kind, failure.error.upstream_body.as_deref())
                 || AiError::is_request_error_evidence(kind, diagnostic.as_ref())
         })
+}
+
+fn attempt_failure_retryable(failure: &AttemptFailure) -> bool {
+    if matches!(
+        failure.error.code.as_str(),
+        "target_rpm_busy" | "target_ineligible" | "target_purpose_mismatch"
+    ) {
+        return true;
+    }
+    if !failure.is_upstream() {
+        return failure.try_next_target;
+    }
+    if failure.vendor_invalid_request || request_level_failure(failure) {
+        return false;
+    }
+    failure_kind(failure).is_some_and(|kind| kind.is_retryable())
 }
 
 fn target_namespace(

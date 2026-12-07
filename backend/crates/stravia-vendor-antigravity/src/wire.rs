@@ -345,7 +345,7 @@ pub(crate) fn infer(
     let (reservation, lifecycle_labels) = crate::lifecycle::Reservation::begin(lifecycle_input)?;
     strip_tampered_thought_signatures(&mut body, &lifecycle_labels.signed_turns);
     strip_cross_model_thought_signatures(&mut body, &lifecycle_labels.signed_turns, is_claude);
-    align_model_thought_signatures(&mut body);
+    align_model_thought_signatures(&mut body, is_claude);
     strip_unsigned_thoughts(&mut body);
     let include_thoughts = body
         .pointer("/generationConfig/thinkingConfig/includeThoughts")
@@ -1189,11 +1189,98 @@ fn strip_cross_model_thought_signatures(
     }
 }
 
-// 对齐官方 CLI 1.5.19 ccpa.attachMasterMessageThoughtSignature：
-// 同一条 model content 中若 thought part 携带主 thoughtSignature，官方 CLI 会将其
-// 迁移到首条非 thought 且非 functionCall 的可见 part（如正文 text）；若无可见 part，
-// 则迁移到首条无签名的 functionCall；若全轮仅有 thought part，则保留在 thought part。
-fn align_model_thought_signatures(body: &mut Value) {
+fn is_empty_thought_part(part: &Value) -> bool {
+    part.as_object().is_some_and(|fields| {
+        fields.get("thought") == Some(&Value::Bool(true))
+            && fields
+                .get("text")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+    })
+}
+
+// CCPA 的 Gemini->Vertex Anthropic 转换器在单条 model content 内只为首个 thinking 块挂载
+// 一份 signature，且拒绝空文本 thinking（thinking.thinking: Field required）；当模型单轮
+// 产出多个 thought: true 部件（如 Claude Opus 5.5 的 thinking + narration 双签名或拆分
+// reasoning）时，必须先收敛为至多一条 thought: true 部件，避免第 2 条起触发
+// `messages.<N>.content.<K>.thinking.signature: Field required`。
+fn collapse_claude_model_thoughts(parts: &mut Vec<Value>) {
+    let thought_indices: Vec<usize> = parts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, part)| {
+            (part.get("thought") == Some(&Value::Bool(true))).then_some(index)
+        })
+        .collect();
+    if thought_indices.len() <= 1 {
+        return;
+    }
+
+    let signed_thoughts: Vec<usize> = thought_indices
+        .iter()
+        .copied()
+        .filter(|&index| {
+            parts[index]
+                .get("thoughtSignature")
+                .and_then(Value::as_str)
+                .is_some_and(|sig| !sig.is_empty())
+        })
+        .collect();
+
+    if !signed_thoughts.is_empty() {
+        // 优先保留首条非空且带签名的 thought（如主 thinking 而非后续 narration），
+        // 保持与原签名对应的精确思考文本；若所有带签名 thought 均为空占位，则借用首条非空 thought 文本。
+        let keep = signed_thoughts
+            .iter()
+            .copied()
+            .find(|&index| !is_empty_thought_part(&parts[index]))
+            .unwrap_or(signed_thoughts[0]);
+        if is_empty_thought_part(&parts[keep])
+            && let Some(fallback_text) = thought_indices.iter().find_map(|&index| {
+                parts[index]
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned)
+            })
+            && let Some(fields) = parts[keep].as_object_mut()
+        {
+            fields.insert("text".into(), Value::String(fallback_text));
+        }
+        let mut idx = 0;
+        parts.retain(|part| {
+            let current = idx;
+            idx += 1;
+            current == keep || part.get("thought") != Some(&Value::Bool(true))
+        });
+    } else {
+        // 所有 thought 均无内联签名（签名已在后续 text / functionCall 上，或待 strip_unsigned_thoughts 清理）：
+        // 合并为单条 thought: true 部件，避免向 Claude 发出多个 thinking 块。
+        let keep = thought_indices[0];
+        let mut merged = String::new();
+        for &index in &thought_indices {
+            if let Some(text) = parts[index].get("text").and_then(Value::as_str) {
+                merged.push_str(text);
+            }
+        }
+        if let Some(fields) = parts[keep].as_object_mut() {
+            fields.insert("text".into(), Value::String(merged));
+        }
+        let mut idx = 0;
+        parts.retain(|part| {
+            let current = idx;
+            idx += 1;
+            current == keep || part.get("thought") != Some(&Value::Bool(true))
+        });
+    }
+}
+
+// 对齐官方 CLI 1.5.19/1.5.25 ccpa.attachMasterMessageThoughtSignature：
+// 1. Claude 目标先收敛同条 model content 中的多个 thought: true 部件（CCPA 仅支持单条 thinking 块）；
+// 2. 若 thought part 携带主 thoughtSignature，官方 CLI 会将其迁移到首条非 thought 且非
+//    functionCall 的可见 part（如正文 text）；若无可见 part，则迁移到首条无签名的 functionCall；
+//    若全轮仅有 thought part，则保留在 thought part。
+fn align_model_thought_signatures(body: &mut Value, is_claude: bool) {
     let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) else {
         return;
     };
@@ -1204,6 +1291,9 @@ fn align_model_thought_signatures(body: &mut Value) {
         let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
             continue;
         };
+        if is_claude {
+            collapse_claude_model_thoughts(parts);
+        }
         let mut source_indices = Vec::new();
         for (index, part) in parts.iter().enumerate() {
             if part.get("thought") == Some(&Value::Bool(true))
@@ -1238,6 +1328,9 @@ fn align_model_thought_signatures(body: &mut Value) {
             .and_then(Value::as_str)
             .is_some_and(|sig| !sig.is_empty());
         if target_has_signature {
+            if is_claude && is_empty_thought_part(&parts[source]) {
+                parts.remove(source);
+            }
             continue;
         }
         let Some(signature) = parts[source]
@@ -2625,7 +2718,7 @@ mod tests {
             ]
         });
 
-        align_model_thought_signatures(&mut body);
+        align_model_thought_signatures(&mut body, false);
 
         assert_eq!(
             body["contents"],
@@ -2664,6 +2757,110 @@ mod tests {
                     "parts": [
                         {"text": "Plan.", "thought": true, "thoughtSignature": "SIG_THOUGHT"},
                         {"functionCall": {"id": "c4", "name": "read", "args": {}}, "thoughtSignature": "SIG_EXISTING"}
+                    ]
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn align_model_thought_signatures_collapses_claude_multi_thought_turns() {
+        let mut body = json!({
+            "contents": [
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Primary thinking.", "thought": true, "thoughtSignature": "SIG_THINKING"},
+                        {"text": "Narration update.", "thought": true, "thoughtSignature": "SIG_NARRATION"},
+                        {"functionCall": {"id": "c1", "name": "exec_command", "args": {"cmd": "ls"}}}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Thought A.", "thought": true, "thoughtSignature": "SIG_A"},
+                        {"text": "Visible text."},
+                        {"text": "Thought B.", "thought": true, "thoughtSignature": "SIG_B"},
+                        {"functionCall": {"id": "c2", "name": "read", "args": {}}}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Part 1. ", "thought": true},
+                        {"text": "Part 2.", "thought": true},
+                        {"functionCall": {"id": "c3", "name": "read", "args": {}}, "thoughtSignature": "SIG_LATE"}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Unsigned first.", "thought": true},
+                        {"text": "Signed second.", "thought": true, "thoughtSignature": "SIG_SECOND"},
+                        {"functionCall": {"id": "c4", "name": "read", "args": {}}}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Only A.", "thought": true, "thoughtSignature": "SIG_ONLY_A"},
+                        {"text": "Only B.", "thought": true, "thoughtSignature": "SIG_ONLY_B"}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "", "thought": true, "thoughtSignature": "SIG_EMPTY"},
+                        {"functionCall": {"id": "c5", "name": "read", "args": {}}, "thoughtSignature": "SIG_FC_EXISTING"}
+                    ]
+                }
+            ]
+        });
+
+        align_model_thought_signatures(&mut body, true);
+
+        assert_eq!(
+            body["contents"],
+            json!([
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Primary thinking.", "thought": true},
+                        {"functionCall": {"id": "c1", "name": "exec_command", "args": {"cmd": "ls"}}, "thoughtSignature": "SIG_THINKING"}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Thought A.", "thought": true},
+                        {"text": "Visible text.", "thoughtSignature": "SIG_A"},
+                        {"functionCall": {"id": "c2", "name": "read", "args": {}}}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Part 1. Part 2.", "thought": true},
+                        {"functionCall": {"id": "c3", "name": "read", "args": {}}, "thoughtSignature": "SIG_LATE"}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Signed second.", "thought": true},
+                        {"functionCall": {"id": "c4", "name": "read", "args": {}}, "thoughtSignature": "SIG_SECOND"}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Only A.", "thought": true, "thoughtSignature": "SIG_ONLY_A"}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"id": "c5", "name": "read", "args": {}}, "thoughtSignature": "SIG_FC_EXISTING"}
                     ]
                 }
             ])
