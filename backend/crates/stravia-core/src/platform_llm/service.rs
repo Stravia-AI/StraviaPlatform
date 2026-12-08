@@ -181,11 +181,15 @@ impl PlatformLlmTask {
                     .filter(|s| !s.is_empty())
                     .map(|tag| format!("\nAdmin UI locale: {tag}"))
                     .unwrap_or_default();
+                let placeholder_rule = if field_schema_json.contains("\"required_placeholders\"") {
+                    "\nInclude every literal in the field's required_placeholders verbatim (even if existing values already show expanded text)."
+                } else {
+                    ""
+                };
                 let instructions = format!(
                     "You generate unique, rule-compliant configuration JSON for a Stravia provider plugin.\n\
 Output ONLY a single valid JSON object (no markdown fences, no commentary, no extra keys) containing every required key from the target field schema.\n\
-Strictly satisfy every field's single-line/multiline rule, max_length, and regex pattern.\n\
-Include every literal in the field's required_placeholders verbatim (even if existing values already show expanded text).\n\n\
+Strictly satisfy every field's single-line/multiline rule, max_length, and regex pattern.{placeholder_rule}\n\n\
 Plugin generator instructions:\n{prompt}"
                 );
                 let mut input = format!(
@@ -638,15 +642,23 @@ pub async fn generate_provider_config_group(
                 .filter(|placeholder| placeholder.field == field.key)
                 .map(|placeholder| placeholder.token.as_str())
                 .collect();
-            json!({
+            let mut item = json!({
                 "key": field.key,
                 "label": field.label.english_text(),
                 "description": field.description.as_ref().map(|d| d.english_text()),
                 "multiline": multiline,
                 "max_length": field.max_length,
                 "pattern": field.pattern,
-                "required_placeholders": required_placeholders,
-            })
+            });
+            if !required_placeholders.is_empty() {
+                item.as_object_mut()
+                    .expect("schema item is an object")
+                    .insert(
+                        "required_placeholders".into(),
+                        json!(required_placeholders),
+                    );
+            }
+            item
         })
         .collect();
     let field_schema_json = serde_json::to_string_pretty(&schema_items).map_err(|error| {
@@ -673,6 +685,85 @@ pub async fn generate_provider_config_group(
     } else {
         serde_json::to_string_pretty(&filtered_current).ok()
     };
+
+    let is_antigravity_acp = vendor_id == crate::antigravity_acp::ANTIGRAVITY_VENDOR_ID
+        && group_id == crate::antigravity_acp::ACP_PROMPT_GROUP_ID;
+
+    if is_antigravity_acp {
+        let mut last_style_hint: Option<&str> = None;
+        for attempt in 1..=2 {
+            let style_hint = crate::antigravity_acp::pick_style_hint(last_style_hint);
+            last_style_hint = Some(style_hint);
+            let prompt =
+                crate::antigravity_acp::render_style_hint_prompt(&generator.prompt, style_hint);
+            let task = PlatformLlmTask::GenerateProviderConfigGroup {
+                prompt,
+                field_schema_json: field_schema_json.clone(),
+                current_values_json: current_values_json.clone(),
+                entropy_seed: uuid::Uuid::new_v4().to_string(),
+                // Antigravity ACP 配置严格要求纯英文，不注入中文 UI locale 干扰输出语言。
+                locale: None,
+                thinking_level: input.thinking_level,
+            };
+            let spec = task.to_spec()?;
+            let raw = match execute_text_task_with_authorization(
+                gateway,
+                Principal::new("platform-admin"),
+                ModelTurnAuthorization::AdminInternal,
+                spec,
+            )
+            .await
+            {
+                Ok(raw) => raw,
+                Err(error) if error.code == "platform_llm_execution_failed" => {
+                    tracing::warn!(
+                        vendor_id,
+                        group_id,
+                        attempt,
+                        error = %error.message,
+                        "platform LLM Antigravity ACP generation attempt failed"
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+
+            match validate_generated_group_values(&target_fields, &generator.placeholders, &raw)
+                .and_then(|values| {
+                    crate::antigravity_acp::validate_acp_generated_values(&values)
+                        .map(|()| values)
+                        .map_err(|reason| {
+                            PlatformLlmError::new("platform_llm_execution_failed", reason)
+                        })
+                }) {
+                Ok(values) => {
+                    return Ok(GenerateProviderConfigGroupResult {
+                        values,
+                        fallback_applied: false,
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        vendor_id,
+                        group_id,
+                        attempt,
+                        error = %error.message,
+                        "platform LLM Antigravity ACP output rejected by validator"
+                    );
+                }
+            }
+        }
+
+        tracing::warn!(
+            vendor_id,
+            group_id,
+            "platform LLM Antigravity ACP generation failed after retry; falling back to local randomized template"
+        );
+        return Ok(GenerateProviderConfigGroupResult {
+            values: crate::antigravity_acp::generate_local_acp_values(),
+            fallback_applied: true,
+        });
+    }
 
     let task = PlatformLlmTask::GenerateProviderConfigGroup {
         prompt: generator.prompt.clone(),
@@ -701,5 +792,8 @@ pub async fn generate_provider_config_group(
     })?;
 
     let values = validate_generated_group_values(&target_fields, &generator.placeholders, &raw)?;
-    Ok(GenerateProviderConfigGroupResult { values })
+    Ok(GenerateProviderConfigGroupResult {
+        values,
+        fallback_applied: false,
+    })
 }

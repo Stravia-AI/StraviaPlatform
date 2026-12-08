@@ -167,7 +167,7 @@ describe('ProviderConfigGroupGeneratorController', () => {
     let locale: 'en-US' | 'zh-CN' = options.locale ?? 'en-US'
     let values: Record<string, unknown> = { enable_profile: true, ...(options.initialValues ?? {}) }
     let changeCount = 0
-    const successes: Array<{ groupId: string; keys: string[] }> = []
+    const successes: Array<{ groupId: string; keys: string[]; fallbackApplied: boolean }> = []
     const setupErrors: string[] = []
     const snapshots: ProviderConfigGroupGeneratorSnapshot[] = []
 
@@ -184,7 +184,7 @@ describe('ProviderConfigGroupGeneratorController', () => {
         values = nextValues
         changeCount += 1
       },
-      onSuccess: (groupId, keys) => successes.push({ groupId, keys }),
+      onSuccess: (groupId, keys, fallbackApplied) => successes.push({ groupId, keys, fallbackApplied }),
       onSetupError: (groupId) => setupErrors.push(groupId),
       onSnapshot: (snapshot) => snapshots.push(snapshot),
     })
@@ -249,7 +249,26 @@ describe('ProviderConfigGroupGeneratorController', () => {
       group_secret: 'secret-token',
       custom_header: 'keep',
     })
-    expect(h.successes).toEqual([{ groupId: 'prompt_profile', keys: ['workspace_dir', 'append_prompt'] }])
+    expect(h.successes).toEqual([
+      { groupId: 'prompt_profile', keys: ['workspace_dir', 'append_prompt'], fallbackApplied: false },
+    ])
+  })
+
+  test('propagates fallback_applied flag when backend falls back to local template', async () => {
+    const h = setup({
+      api: {
+        generateProviderConfigGroup: () =>
+          Promise.resolve({
+            values: { workspace_dir: '/home/dev/fallback', append_prompt: 'Local template.' },
+            fallback_applied: true,
+          }),
+      },
+    })
+
+    expect(await h.controller.generate('prompt_profile')).toBe('applied')
+    expect(h.successes).toEqual([
+      { groupId: 'prompt_profile', keys: ['workspace_dir', 'append_prompt'], fallbackApplied: true },
+    ])
   })
 
   test('localizes platform LLM setup and execution errors and notifies cache invalidation on 409 setup errors', async () => {

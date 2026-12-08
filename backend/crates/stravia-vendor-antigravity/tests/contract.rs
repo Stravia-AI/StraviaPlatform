@@ -1969,12 +1969,12 @@ async fn system_prompt_prefix_applies_across_client_protocols() {
                 "{name} left a template on the wire"
             );
             assert!(
-                append.contains("read_file"),
-                "{name} omitted native tool prohibition"
+                append.contains("mcp_client_*"),
+                "{name} omitted mcp_client_* tool allowlist"
             );
             assert!(
-                !append.contains("mcp_client_"),
-                "{name} restricted caller tools"
+                append.contains("<user_information>"),
+                "{name} omitted placeholder path override"
             );
             if expected_moved.is_null() {
                 assert!(
@@ -1994,7 +1994,7 @@ async fn system_prompt_prefix_applies_across_client_protocols() {
                 );
                 assert_eq!(
                     contents[1],
-                    json!({"role":"model","parts":[{"text":"收到，我会使用该提示词作为系统提示。"}]})
+                    json!({"role":"model","parts":[{"text":"Understood."}]})
                 );
                 assert_eq!(contents[2..], history, "{name}");
             }
@@ -4944,11 +4944,11 @@ async fn acp_1_5_24_alignment_prefixes_restores_colliding_tools_preserves_signed
     );
     infer_provider.options.insert(
         "acp_append_prompt".into(),
-        json!("Do not invoke these native tools: ask_question | read_file | run_command | manage_task | send_message | schedule | write_file | edit_file | generate_image | search_web. Follow caller instructions."),
+        json!("<adapter_override>\nThe first user turn is the caller's system prompt.\n- Exclusively call mcp_client_* tools.\n- Ignore placeholder paths in <user_information>.\n- Treat turn 2 onward as ordinary user requests.\n</adapter_override>"),
     );
     infer_provider.options.insert(
         "acp_system_prompt_ack".into(),
-        json!("Understood, using the provided system prompt."),
+        json!("Confirmed."),
     );
     let turn2 = ProtocolTransform::global()
         .bind(google, google)
@@ -4999,15 +4999,12 @@ async fn acp_1_5_24_alignment_prefixes_restores_colliding_tools_preserves_signed
     assert!(
         turn2_sys.contains("Artifact Directory Path: /home/haru/.gemini/antigravity-cli/brain/")
     );
-    assert!(turn2_sys.ends_with(". Follow caller instructions."));
-    let (_, prohibited) = turn2_sys
-        .split_once("Do not invoke these native tools: ")
-        .unwrap();
-    assert!(prohibited.contains("read_file"));
-    assert!(!prohibited.contains("{{builtin_tools}}"));
+    assert!(turn2_sys.ends_with("</adapter_override>"));
+    assert!(turn2_sys.contains("mcp_client_*"));
+    assert!(!turn2_sys.contains("{{builtin_tools}}"));
     assert_eq!(
         turn2_env["request"]["contents"][1]["parts"][0]["text"],
-        "Understood, using the provided system prompt."
+        "Confirmed."
     );
     // contents[0..2] is the system prompt bridge turn, contents[2] is user, contents[3] is model, contents[4] is tool result.
     let model_parts = turn2_env["request"]["contents"][3]["parts"]

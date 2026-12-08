@@ -41,4 +41,5 @@ export interface GenerateProviderConfigGroupInput {
 
 export interface GenerateProviderConfigGroupResult {
   values: Record<string, unknown>
+  fallback_applied?: boolean
 }

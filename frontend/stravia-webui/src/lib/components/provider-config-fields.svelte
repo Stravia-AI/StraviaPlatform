@@ -89,8 +89,9 @@ const generatorController = new ProviderConfigGroupGeneratorController({
     values = nextValues
     onChanged?.()
   },
-  onSuccess: () => {
-    toast.success(m.provider_config_group_generated())
+  onSuccess: (_groupId, _appliedKeys, fallbackApplied) => {
+    if (fallbackApplied) toast.warning(m.provider_config_group_generated_fallback())
+    else toast.success(m.provider_config_group_generated())
   },
   onSetupError: () => {
     void queryClient.invalidateQueries({ queryKey: platformLlmQueryKey })

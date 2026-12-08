@@ -2610,7 +2610,7 @@ mod tests {
                         {"text": "Developer policy"}
                     ]
                 },
-                {"role": "model", "parts": [{"text": "收到，我会使用该提示词作为系统提示。"}]},
+                {"role": "model", "parts": [{"text": "Understood."}]},
                 {"role": "user", "parts": [{"text": "Task"}]}
             ])
         );
@@ -2624,7 +2624,7 @@ mod tests {
             !blank_only["systemInstruction"]["parts"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("first user turn")
+                .contains("first user turn contains the caller's system instructions")
         );
         assert_eq!(
             blank_only["contents"],
