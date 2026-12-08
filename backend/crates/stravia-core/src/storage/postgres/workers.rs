@@ -2158,6 +2158,7 @@ impl WorkerStore for PostgresStorage {
         let queued_tasks_sum =
             i64::try_from(bucket.queued_tasks_sum).context("queued_tasks_sum overflow")?;
 
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO worker_telemetry_buckets ( \
                  worker_id, bucket_start_ms, sample_count, \
@@ -2294,8 +2295,99 @@ impl WorkerStore for PostgresStorage {
         .bind(i64::from(bucket.queued_tasks_max))
         .bind(i64::from(bucket.active_downloads_max))
         .bind(bucket.updated_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+
+        for gpu in &bucket.gpu_devices {
+            let gpu_vram_total = gpu
+                .vram_total_bytes
+                .map(i64::try_from)
+                .transpose()
+                .context("gpu vram_total_bytes overflow")?;
+            let gpu_vram_sum = gpu
+                .vram_used_bytes_sum
+                .map(i64::try_from)
+                .transpose()
+                .context("gpu vram_used_bytes_sum overflow")?;
+            let gpu_vram_max = gpu
+                .vram_used_bytes_max
+                .map(i64::try_from)
+                .transpose()
+                .context("gpu vram_used_bytes_max overflow")?;
+            let gpu_vram_cnt =
+                i64::try_from(gpu.vram_sample_count).context("gpu vram_sample_count overflow")?;
+            let gpu_util_cnt = i64::try_from(gpu.gpu_utilization_sample_count)
+                .context("gpu utilization_sample_count overflow")?;
+            let gpu_temp_cnt = i64::try_from(gpu.gpu_temperature_sample_count)
+                .context("gpu temperature_sample_count overflow")?;
+
+            sqlx::query(
+                "INSERT INTO worker_telemetry_gpu_buckets ( \
+                     worker_id, bucket_start_ms, device_id, \
+                     vram_total_bytes, vram_used_bytes_sum, vram_used_bytes_max, vram_sample_count, \
+                     gpu_utilization_percent_sum, gpu_utilization_percent_max, gpu_utilization_sample_count, \
+                     gpu_temperature_celsius_sum, gpu_temperature_celsius_max, gpu_temperature_sample_count, \
+                     updated_at \
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+                 ON CONFLICT (worker_id, bucket_start_ms, device_id) DO UPDATE SET \
+                     vram_total_bytes = COALESCE(EXCLUDED.vram_total_bytes, worker_telemetry_gpu_buckets.vram_total_bytes), \
+                     vram_used_bytes_sum = CASE \
+                         WHEN worker_telemetry_gpu_buckets.vram_sample_count = 0 THEN EXCLUDED.vram_used_bytes_sum \
+                         WHEN EXCLUDED.vram_sample_count = 0 THEN worker_telemetry_gpu_buckets.vram_used_bytes_sum \
+                         ELSE worker_telemetry_gpu_buckets.vram_used_bytes_sum + EXCLUDED.vram_used_bytes_sum \
+                     END, \
+                     vram_used_bytes_max = CASE \
+                         WHEN worker_telemetry_gpu_buckets.vram_used_bytes_max IS NULL THEN EXCLUDED.vram_used_bytes_max \
+                         WHEN EXCLUDED.vram_used_bytes_max IS NULL THEN worker_telemetry_gpu_buckets.vram_used_bytes_max \
+                         WHEN worker_telemetry_gpu_buckets.vram_used_bytes_max >= EXCLUDED.vram_used_bytes_max THEN worker_telemetry_gpu_buckets.vram_used_bytes_max \
+                         ELSE EXCLUDED.vram_used_bytes_max \
+                     END, \
+                     vram_sample_count = worker_telemetry_gpu_buckets.vram_sample_count + EXCLUDED.vram_sample_count, \
+                     gpu_utilization_percent_sum = CASE \
+                         WHEN worker_telemetry_gpu_buckets.gpu_utilization_sample_count = 0 THEN EXCLUDED.gpu_utilization_percent_sum \
+                         WHEN EXCLUDED.gpu_utilization_sample_count = 0 THEN worker_telemetry_gpu_buckets.gpu_utilization_percent_sum \
+                         ELSE worker_telemetry_gpu_buckets.gpu_utilization_percent_sum + EXCLUDED.gpu_utilization_percent_sum \
+                     END, \
+                     gpu_utilization_percent_max = CASE \
+                         WHEN worker_telemetry_gpu_buckets.gpu_utilization_percent_max IS NULL THEN EXCLUDED.gpu_utilization_percent_max \
+                         WHEN EXCLUDED.gpu_utilization_percent_max IS NULL THEN worker_telemetry_gpu_buckets.gpu_utilization_percent_max \
+                         WHEN worker_telemetry_gpu_buckets.gpu_utilization_percent_max >= EXCLUDED.gpu_utilization_percent_max THEN worker_telemetry_gpu_buckets.gpu_utilization_percent_max \
+                         ELSE EXCLUDED.gpu_utilization_percent_max \
+                     END, \
+                     gpu_utilization_sample_count = worker_telemetry_gpu_buckets.gpu_utilization_sample_count + EXCLUDED.gpu_utilization_sample_count, \
+                     gpu_temperature_celsius_sum = CASE \
+                         WHEN worker_telemetry_gpu_buckets.gpu_temperature_sample_count = 0 THEN EXCLUDED.gpu_temperature_celsius_sum \
+                         WHEN EXCLUDED.gpu_temperature_sample_count = 0 THEN worker_telemetry_gpu_buckets.gpu_temperature_celsius_sum \
+                         ELSE worker_telemetry_gpu_buckets.gpu_temperature_celsius_sum + EXCLUDED.gpu_temperature_celsius_sum \
+                     END, \
+                     gpu_temperature_celsius_max = CASE \
+                         WHEN worker_telemetry_gpu_buckets.gpu_temperature_celsius_max IS NULL THEN EXCLUDED.gpu_temperature_celsius_max \
+                         WHEN EXCLUDED.gpu_temperature_celsius_max IS NULL THEN worker_telemetry_gpu_buckets.gpu_temperature_celsius_max \
+                         WHEN worker_telemetry_gpu_buckets.gpu_temperature_celsius_max >= EXCLUDED.gpu_temperature_celsius_max THEN worker_telemetry_gpu_buckets.gpu_temperature_celsius_max \
+                         ELSE EXCLUDED.gpu_temperature_celsius_max \
+                     END, \
+                     gpu_temperature_sample_count = worker_telemetry_gpu_buckets.gpu_temperature_sample_count + EXCLUDED.gpu_temperature_sample_count, \
+                     updated_at = GREATEST(worker_telemetry_gpu_buckets.updated_at, EXCLUDED.updated_at)",
+            )
+            .bind(&bucket.worker_id)
+            .bind(bucket.bucket_start_ms)
+            .bind(&gpu.device_id)
+            .bind(gpu_vram_total)
+            .bind(gpu_vram_sum)
+            .bind(gpu_vram_max)
+            .bind(gpu_vram_cnt)
+            .bind(gpu.gpu_utilization_percent_sum)
+            .bind(gpu.gpu_utilization_percent_max)
+            .bind(gpu_util_cnt)
+            .bind(gpu.gpu_temperature_celsius_sum)
+            .bind(gpu.gpu_temperature_celsius_max)
+            .bind(gpu_temp_cnt)
+            .bind(bucket.updated_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2328,9 +2420,42 @@ impl WorkerStore for PostgresStorage {
         .bind(end_ms)
         .fetch_all(&self.pool)
         .await?;
-        rows.into_iter()
+        let mut records: Vec<WorkerTelemetryBucketRecord> = rows
+            .into_iter()
             .map(WorkerTelemetryBucketRow::try_into_record)
-            .collect()
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        if !records.is_empty() {
+            let gpu_rows = sqlx::query_as::<_, WorkerTelemetryGpuBucketRow>(
+                "SELECT bucket_start_ms, device_id, \
+                        vram_total_bytes, vram_used_bytes_sum, vram_used_bytes_max, vram_sample_count, \
+                        gpu_utilization_percent_sum, gpu_utilization_percent_max, gpu_utilization_sample_count, \
+                        gpu_temperature_celsius_sum, gpu_temperature_celsius_max, gpu_temperature_sample_count \
+                 FROM worker_telemetry_gpu_buckets \
+                 WHERE worker_id = $1 AND bucket_start_ms >= $2 AND bucket_start_ms <= $3 \
+                 ORDER BY bucket_start_ms ASC, device_id ASC",
+            )
+            .bind(worker_id)
+            .bind(start_ms)
+            .bind(end_ms)
+            .fetch_all(&self.pool)
+            .await?;
+
+            let mut idx_by_ts: std::collections::HashMap<i64, usize> =
+                std::collections::HashMap::with_capacity(records.len());
+            for (idx, rec) in records.iter().enumerate() {
+                idx_by_ts.insert(rec.bucket_start_ms, idx);
+            }
+            for gpu_row in gpu_rows {
+                let ts = gpu_row.bucket_start_ms;
+                let gpu_rec = gpu_row.try_into_record()?;
+                if let Some(&idx) = idx_by_ts.get(&ts) {
+                    records[idx].gpu_devices.push(gpu_rec);
+                }
+            }
+        }
+
+        Ok(records)
     }
 
     async fn sweep_worker_telemetry_buckets(
@@ -2476,6 +2601,56 @@ impl WorkerTelemetryBucketRow {
             active_downloads_max: u32::try_from(self.active_downloads_max)
                 .context("invalid active_downloads_max")?,
             updated_at: self.updated_at,
+            gpu_devices: Vec::new(),
+        })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct WorkerTelemetryGpuBucketRow {
+    bucket_start_ms: i64,
+    device_id: String,
+    vram_total_bytes: Option<i64>,
+    vram_used_bytes_sum: Option<i64>,
+    vram_used_bytes_max: Option<i64>,
+    vram_sample_count: i64,
+    gpu_utilization_percent_sum: Option<f64>,
+    gpu_utilization_percent_max: Option<f64>,
+    gpu_utilization_sample_count: i64,
+    gpu_temperature_celsius_sum: Option<f64>,
+    gpu_temperature_celsius_max: Option<f64>,
+    gpu_temperature_sample_count: i64,
+}
+
+impl WorkerTelemetryGpuBucketRow {
+    fn try_into_record(self) -> anyhow::Result<crate::worker::WorkerTelemetryGpuBucketRecord> {
+        Ok(crate::worker::WorkerTelemetryGpuBucketRecord {
+            device_id: self.device_id,
+            vram_total_bytes: self
+                .vram_total_bytes
+                .map(u64::try_from)
+                .transpose()
+                .context("negative gpu vram_total_bytes")?,
+            vram_used_bytes_sum: self
+                .vram_used_bytes_sum
+                .map(u64::try_from)
+                .transpose()
+                .context("negative gpu vram_used_bytes_sum")?,
+            vram_used_bytes_max: self
+                .vram_used_bytes_max
+                .map(u64::try_from)
+                .transpose()
+                .context("negative gpu vram_used_bytes_max")?,
+            vram_sample_count: u64::try_from(self.vram_sample_count)
+                .context("negative gpu vram_sample_count")?,
+            gpu_utilization_percent_sum: self.gpu_utilization_percent_sum,
+            gpu_utilization_percent_max: self.gpu_utilization_percent_max,
+            gpu_utilization_sample_count: u64::try_from(self.gpu_utilization_sample_count)
+                .context("negative gpu utilization_sample_count")?,
+            gpu_temperature_celsius_sum: self.gpu_temperature_celsius_sum,
+            gpu_temperature_celsius_max: self.gpu_temperature_celsius_max,
+            gpu_temperature_sample_count: u64::try_from(self.gpu_temperature_sample_count)
+                .context("negative gpu temperature_sample_count")?,
         })
     }
 }

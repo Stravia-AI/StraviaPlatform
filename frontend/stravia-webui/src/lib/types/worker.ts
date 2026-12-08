@@ -940,6 +940,24 @@ export type WorkerTelemetryHistoryWindow = '1h' | '6h' | '24h' | '7d'
 
 export type WorkerTelemetryHistoryResolution = '15s' | '1m' | '5m' | '15m' | '1h'
 
+export interface WorkerGpuTelemetryHistoryPoint {
+  device_id: string
+  vram_total_bytes?: number | null
+  vram_used_bytes_avg?: number | null
+  vram_used_bytes_max?: number | null
+  gpu_utilization_percent_avg?: number | null
+  gpu_utilization_percent_max?: number | null
+  gpu_temperature_celsius_avg?: number | null
+  gpu_temperature_celsius_max?: number | null
+}
+
+export interface WorkerTelemetryGpuDeviceInfo {
+  device_id: string
+  name: string
+  backend: string
+  vram_total_bytes: number
+}
+
 export interface WorkerTelemetryHistoryPoint {
   timestamp_ms: number
   resolution: WorkerTelemetryHistoryResolution
@@ -966,6 +984,7 @@ export interface WorkerTelemetryHistoryPoint {
   queued_tasks_avg: number
   queued_tasks_max: number
   active_downloads_max: number
+  gpu_devices?: WorkerGpuTelemetryHistoryPoint[]
 }
 
 export interface WorkerTelemetryHistoryView {
@@ -979,6 +998,7 @@ export interface WorkerTelemetryHistoryView {
   gpu_count: number
   has_cpu_utilization: boolean
   primary_gpu_name?: string | null
+  gpu_devices?: WorkerTelemetryGpuDeviceInfo[]
   vram_total_bytes?: number | null
   ram_total_bytes?: number | null
   disk_total_bytes?: number | null

@@ -2048,6 +2048,34 @@ pub(crate) async fn verify_worker_storage_contract(
         queued_tasks_max: 1,
         active_downloads_max: 0,
         updated_at: t_m0 + 30_000,
+        gpu_devices: vec![
+            crate::worker::WorkerTelemetryGpuBucketRecord {
+                device_id: "gpu-0".to_owned(),
+                vram_total_bytes: Some(12 * gib),
+                vram_used_bytes_sum: Some(8 * gib),
+                vram_used_bytes_max: Some(5 * gib),
+                vram_sample_count: 2,
+                gpu_utilization_percent_sum: Some(60.0),
+                gpu_utilization_percent_max: Some(40.0),
+                gpu_utilization_sample_count: 2,
+                gpu_temperature_celsius_sum: Some(110.0),
+                gpu_temperature_celsius_max: Some(58.0),
+                gpu_temperature_sample_count: 2,
+            },
+            crate::worker::WorkerTelemetryGpuBucketRecord {
+                device_id: "gpu-1".to_owned(),
+                vram_total_bytes: Some(12 * gib),
+                vram_used_bytes_sum: Some(4 * gib),
+                vram_used_bytes_max: Some(3 * gib),
+                vram_sample_count: 2,
+                gpu_utilization_percent_sum: Some(20.0),
+                gpu_utilization_percent_max: Some(15.0),
+                gpu_utilization_sample_count: 2,
+                gpu_temperature_celsius_sum: Some(90.0),
+                gpu_temperature_celsius_max: Some(46.0),
+                gpu_temperature_sample_count: 2,
+            },
+        ],
     };
     let b_m0_b = crate::worker::WorkerTelemetryBucketRecord {
         worker_id: remote.id.clone(),
@@ -2081,6 +2109,34 @@ pub(crate) async fn verify_worker_storage_contract(
         queued_tasks_max: 2,
         active_downloads_max: 1,
         updated_at: t_m0 + 45_000,
+        gpu_devices: vec![
+            crate::worker::WorkerTelemetryGpuBucketRecord {
+                device_id: "gpu-0".to_owned(),
+                vram_total_bytes: Some(12 * gib),
+                vram_used_bytes_sum: Some(6 * gib),
+                vram_used_bytes_max: Some(6 * gib),
+                vram_sample_count: 1,
+                gpu_utilization_percent_sum: Some(90.0),
+                gpu_utilization_percent_max: Some(90.0),
+                gpu_utilization_sample_count: 1,
+                gpu_temperature_celsius_sum: Some(72.0),
+                gpu_temperature_celsius_max: Some(72.0),
+                gpu_temperature_sample_count: 1,
+            },
+            crate::worker::WorkerTelemetryGpuBucketRecord {
+                device_id: "gpu-1".to_owned(),
+                vram_total_bytes: Some(12 * gib),
+                vram_used_bytes_sum: Some(4 * gib),
+                vram_used_bytes_max: Some(4 * gib),
+                vram_sample_count: 1,
+                gpu_utilization_percent_sum: Some(30.0),
+                gpu_utilization_percent_max: Some(30.0),
+                gpu_utilization_sample_count: 1,
+                gpu_temperature_celsius_sum: Some(50.0),
+                gpu_temperature_celsius_max: Some(50.0),
+                gpu_temperature_sample_count: 1,
+            },
+        ],
     };
     let b_m1 = crate::worker::WorkerTelemetryBucketRecord {
         bucket_start_ms: t_m1,
@@ -2117,6 +2173,19 @@ pub(crate) async fn verify_worker_storage_contract(
     assert_eq!(listed[0].slots_used_max, 4);
     assert_eq!(listed[0].active_tasks_max, 3);
     assert_eq!(listed[0].active_downloads_max, 1);
+    assert_eq!(listed[0].gpu_devices.len(), 2);
+    assert_eq!(listed[0].gpu_devices[0].device_id, "gpu-0");
+    assert_eq!(listed[0].gpu_devices[0].vram_used_bytes_sum, Some(14 * gib));
+    assert_eq!(listed[0].gpu_devices[0].vram_used_bytes_max, Some(6 * gib));
+    assert_eq!(listed[0].gpu_devices[0].vram_sample_count, 3);
+    assert_eq!(listed[0].gpu_devices[0].gpu_utilization_percent_sum, Some(150.0));
+    assert_eq!(listed[0].gpu_devices[0].gpu_utilization_percent_max, Some(90.0));
+    assert_eq!(listed[0].gpu_devices[0].gpu_temperature_celsius_max, Some(72.0));
+    assert_eq!(listed[0].gpu_devices[1].device_id, "gpu-1");
+    assert_eq!(listed[0].gpu_devices[1].vram_used_bytes_sum, Some(8 * gib));
+    assert_eq!(listed[0].gpu_devices[1].vram_used_bytes_max, Some(4 * gib));
+    assert_eq!(listed[0].gpu_devices[1].gpu_utilization_percent_max, Some(30.0));
+    assert_eq!(listed[0].gpu_devices[1].gpu_temperature_celsius_max, Some(50.0));
 
     // Bounded sweep: only 1 of 2 buckets before t_m2 deleted on limit=1, then remaining 1 deleted.
     assert_eq!(workers.sweep_worker_telemetry_buckets(t_m2, 1).await?, 1);

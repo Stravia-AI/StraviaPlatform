@@ -1,7 +1,9 @@
 import type { Locale } from '#lib/paraglide/runtime.js'
 import type {
   WorkerDetailView,
+  WorkerGpuTelemetryHistoryPoint,
   WorkerSseEvent,
+  WorkerTelemetryGpuDeviceInfo,
   WorkerTelemetryHistoryPoint,
   WorkerTelemetryHistoryResolution,
   WorkerTelemetryHistoryView,
@@ -15,9 +17,56 @@ export const WORKER_TELEMETRY_WINDOWS = [
   '7d',
 ] as const satisfies readonly WorkerTelemetryHistoryWindow[]
 
+/** `'all'` aggregates across all GPUs; any other value targets a specific GPU `device_id`. */
+export type WorkerGpuScope = 'all' | (string & {})
+
 const ONE_HOUR_MS = 3_600_000
 const LIVE_MERGE_INTERVAL_MS = 10_000
 const MAX_LIVE_1H_POINTS = 480
+
+/**
+ * Produces a concise GPU model label suitable for multi-GPU switcher pills
+ * while keeping full model names in tooltips.
+ */
+export function shortenGpuModelName(name: string): string {
+  const cleaned = name
+    .trim()
+    .replace(/^NVIDIA\s+/i, '')
+    .replace(/^GeForce\s+/i, '')
+    .replace(/^Tesla\s+/i, '')
+    .replace(/^AMD\s+Radeon\s+/i, 'Radeon ')
+    .replace(/^Intel\(R\)\s+/i, 'Intel ')
+  return cleaned || name.trim()
+}
+
+/**
+ * Resolves the canonical ordered list of GPU devices for the switcher legend,
+ * merging history metadata with the worker's latest hardware snapshot.
+ */
+export function resolveTelemetryGpuDevices(
+  history: WorkerTelemetryHistoryView | undefined,
+  worker: WorkerDetailView | undefined,
+): WorkerTelemetryGpuDeviceInfo[] {
+  const devices: WorkerTelemetryGpuDeviceInfo[] = []
+  const seen = new Set<string>()
+
+  const hwDevices = worker?.hardware_snapshot?.gpu_devices ?? []
+  for (const dev of hwDevices) {
+    const id = dev.device_id.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    devices.push({ device_id: id, name: dev.name, backend: dev.backend, vram_total_bytes: dev.total_vram_bytes })
+  }
+
+  for (const dev of history?.gpu_devices ?? []) {
+    const id = dev.device_id.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    devices.push({ device_id: id, name: dev.name || id, backend: dev.backend, vram_total_bytes: dev.vram_total_bytes })
+  }
+
+  return devices
+}
 
 export interface WorkerTelemetryChartPoint {
   bucket: Date
@@ -55,6 +104,8 @@ export interface WorkerTelemetryChartPoint {
 export interface WorkerTelemetryChartSummary {
   hasGpu: boolean
   gpuCount: number
+  selectedGpuId: WorkerGpuScope
+  hasSelectedGpuSamples: boolean
   hasVramSeries: boolean
   hasGpuUtilSeries: boolean
   hasGpuTempSeries: boolean
@@ -157,10 +208,23 @@ function createGapPoint(timestampMs: number): WorkerTelemetryChartPoint {
 /**
  * Converts backend telemetry history into gap-aware chart points and window summary stats.
  * Offline periods insert explicit null break points so SVG paths never bridge across missing intervals.
+ * When `selectedGpuId` targets a specific GPU on a multi-GPU node, VRAM/GPU load/temp series reflect
+ * that card alone while RAM, CPU, and workload remain host-level metrics.
  */
-export function buildWorkerTelemetryChartDataset(history: WorkerTelemetryHistoryView): WorkerTelemetryChartDataset {
+export function buildWorkerTelemetryChartDataset(
+  history: WorkerTelemetryHistoryView,
+  selectedGpuId: WorkerGpuScope = 'all',
+): WorkerTelemetryChartDataset {
   const points: WorkerTelemetryChartPoint[] = []
+  const targetGpuId = selectedGpuId !== 'all' ? selectedGpuId : null
+  const targetGpuMeta = targetGpuId ? (history.gpu_devices?.find((g) => g.device_id === targetGpuId) ?? null) : null
+  const fallbackVramTotal = targetGpuId
+    ? targetGpuMeta && targetGpuMeta.vram_total_bytes > 0
+      ? targetGpuMeta.vram_total_bytes
+      : null
+    : (history.vram_total_bytes ?? null)
 
+  let hasSelectedGpuSamples = false
   let hasVramSeries = false
   let hasGpuUtilSeries = false
   let hasGpuTempSeries = false
@@ -190,9 +254,16 @@ export function buildWorkerTelemetryChartDataset(history: WorkerTelemetryHistory
       }
     }
 
-    const vramTotal = row.vram_total_bytes ?? history.vram_total_bytes ?? null
-    const vramAvg = row.vram_used_bytes_avg ?? null
-    const vramMax = row.vram_used_bytes_max ?? vramAvg
+    const gpuSlice = targetGpuId ? row.gpu_devices?.find((g) => g.device_id === targetGpuId) : undefined
+    if (gpuSlice) {
+      hasSelectedGpuSamples = true
+    }
+
+    const vramTotal = targetGpuId
+      ? (gpuSlice?.vram_total_bytes ?? fallbackVramTotal)
+      : (row.vram_total_bytes ?? fallbackVramTotal)
+    const vramAvg = targetGpuId ? (gpuSlice?.vram_used_bytes_avg ?? null) : (row.vram_used_bytes_avg ?? null)
+    const vramMax = targetGpuId ? (gpuSlice?.vram_used_bytes_max ?? vramAvg) : (row.vram_used_bytes_max ?? vramAvg)
     const vramPctAvg = clampPercent(vramAvg, vramTotal)
     const vramPctMax = clampPercent(vramMax, vramTotal)
 
@@ -202,10 +273,18 @@ export function buildWorkerTelemetryChartDataset(history: WorkerTelemetryHistory
     const ramPctAvg = clampPercent(ramAvg, ramTotal)
     const ramPctMax = clampPercent(ramMax, ramTotal)
 
-    const gpuUtilAvg = row.gpu_utilization_percent_avg ?? null
-    const gpuUtilMax = row.gpu_utilization_percent_max ?? gpuUtilAvg
-    const gpuTempAvg = row.gpu_temperature_celsius_avg ?? null
-    const gpuTempMax = row.gpu_temperature_celsius_max ?? gpuTempAvg
+    const gpuUtilAvg = targetGpuId
+      ? (gpuSlice?.gpu_utilization_percent_avg ?? null)
+      : (row.gpu_utilization_percent_avg ?? null)
+    const gpuUtilMax = targetGpuId
+      ? (gpuSlice?.gpu_utilization_percent_max ?? gpuUtilAvg)
+      : (row.gpu_utilization_percent_max ?? gpuUtilAvg)
+    const gpuTempAvg = targetGpuId
+      ? (gpuSlice?.gpu_temperature_celsius_avg ?? null)
+      : (row.gpu_temperature_celsius_avg ?? null)
+    const gpuTempMax = targetGpuId
+      ? (gpuSlice?.gpu_temperature_celsius_max ?? gpuTempAvg)
+      : (row.gpu_temperature_celsius_max ?? gpuTempAvg)
     const cpuUtilAvg = row.cpu_utilization_percent_avg ?? null
     const cpuUtilMax = row.cpu_utilization_percent_max ?? cpuUtilAvg
 
@@ -274,6 +353,8 @@ export function buildWorkerTelemetryChartDataset(history: WorkerTelemetryHistory
     summary: {
       hasGpu: history.has_gpu || hasVramSeries || hasGpuUtilSeries || hasGpuTempSeries,
       gpuCount: history.gpu_count,
+      selectedGpuId: targetGpuId ?? 'all',
+      hasSelectedGpuSamples: targetGpuId == null ? true : hasSelectedGpuSamples,
       hasVramSeries,
       hasGpuUtilSeries,
       hasGpuTempSeries,
@@ -282,7 +363,7 @@ export function buildWorkerTelemetryChartDataset(history: WorkerTelemetryHistory
       hasWorkloadSeries,
       pointCount: history.points.length,
       peakVramUsedBytes,
-      vramTotalBytes: history.vram_total_bytes ?? null,
+      vramTotalBytes: fallbackVramTotal,
       peakVramPercent,
       peakGpuUtilPercent,
       peakGpuTempCelsius,
@@ -297,6 +378,42 @@ export function buildWorkerTelemetryChartDataset(history: WorkerTelemetryHistory
     },
     xDomain: [new Date(startMs), new Date(endMs)],
   }
+}
+
+function mergePerGpuPointSlices(
+  prev: readonly WorkerGpuTelemetryHistoryPoint[] | undefined,
+  next: readonly WorkerGpuTelemetryHistoryPoint[] | undefined,
+): WorkerGpuTelemetryHistoryPoint[] | undefined {
+  if (!next || next.length === 0) return prev ? [...prev] : undefined
+  if (!prev || prev.length === 0) return [...next]
+  const merged = new Map<string, WorkerGpuTelemetryHistoryPoint>()
+  for (const item of prev) {
+    merged.set(item.device_id, { ...item })
+  }
+  for (const item of next) {
+    const existing = merged.get(item.device_id)
+    if (!existing) {
+      merged.set(item.device_id, { ...item })
+      continue
+    }
+    merged.set(item.device_id, {
+      device_id: item.device_id,
+      vram_total_bytes: item.vram_total_bytes ?? existing.vram_total_bytes,
+      vram_used_bytes_avg: item.vram_used_bytes_avg ?? existing.vram_used_bytes_avg,
+      vram_used_bytes_max: maxNullable(existing.vram_used_bytes_max ?? null, item.vram_used_bytes_max ?? null),
+      gpu_utilization_percent_avg: item.gpu_utilization_percent_avg ?? existing.gpu_utilization_percent_avg,
+      gpu_utilization_percent_max: maxNullable(
+        existing.gpu_utilization_percent_max ?? null,
+        item.gpu_utilization_percent_max ?? null,
+      ),
+      gpu_temperature_celsius_avg: item.gpu_temperature_celsius_avg ?? existing.gpu_temperature_celsius_avg,
+      gpu_temperature_celsius_max: maxNullable(
+        existing.gpu_temperature_celsius_max ?? null,
+        item.gpu_temperature_celsius_max ?? null,
+      ),
+    })
+  }
+  return Array.from(merged.values())
 }
 
 /**
@@ -338,6 +455,33 @@ export function applyWorkerTelemetrySseToHistory(
     }
   }
 
+  const perGpuSlices: WorkerGpuTelemetryHistoryPoint[] | undefined =
+    telemetry && telemetry.gpu_devices.length > 1
+      ? telemetry.gpu_devices
+          .map((dev): WorkerGpuTelemetryHistoryPoint | null => {
+            const deviceId = dev.device_id.trim()
+            if (!deviceId) return null
+            const hwMatch = hw?.gpu_devices.find((g) => g.device_id.trim() === deviceId)
+            const devTotal =
+              hwMatch && hwMatch.total_vram_bytes > 0
+                ? hwMatch.total_vram_bytes
+                : dev.used_vram_bytes + dev.free_vram_bytes > 0
+                  ? dev.used_vram_bytes + dev.free_vram_bytes
+                  : null
+            return {
+              device_id: deviceId,
+              vram_total_bytes: devTotal,
+              vram_used_bytes_avg: dev.used_vram_bytes,
+              vram_used_bytes_max: dev.used_vram_bytes,
+              gpu_utilization_percent_avg: dev.utilization_percent ?? null,
+              gpu_utilization_percent_max: dev.utilization_percent ?? null,
+              gpu_temperature_celsius_avg: dev.temperature_celsius ?? null,
+              gpu_temperature_celsius_max: dev.temperature_celsius ?? null,
+            }
+          })
+          .filter((item): item is WorkerGpuTelemetryHistoryPoint => item != null)
+      : undefined
+
   const ramTotal = hw?.total_memory_bytes ?? history.ram_total_bytes ?? null
   const ramUsed =
     ramTotal != null && telemetry?.available_memory_bytes != null
@@ -378,6 +522,7 @@ export function applyWorkerTelemetrySseToHistory(
     queued_tasks_avg: queuedTasks,
     queued_tasks_max: queuedTasks,
     active_downloads_max: activeDownloads,
+    ...(perGpuSlices && perGpuSlices.length > 0 ? { gpu_devices: perGpuSlices } : {}),
   }
 
   const endMs = Math.max(history.end_ms, ts)
@@ -387,6 +532,7 @@ export function applyWorkerTelemetrySseToHistory(
   const last = nextPoints.at(-1)
   if (last && last.resolution === '15s' && ts >= last.timestamp_ms && ts - last.timestamp_ms < LIVE_MERGE_INTERVAL_MS) {
     // Sub-10s event (typically a CapacityUpdate right after Heartbeat): lift peaks without spamming extra samples.
+    const mergedGpuSlices = mergePerGpuPointSlices(last.gpu_devices, perGpuSlices)
     nextPoints[nextPoints.length - 1] = {
       ...last,
       vram_used_bytes_avg: vramUsed ?? last.vram_used_bytes_avg,
@@ -402,18 +548,32 @@ export function applyWorkerTelemetrySseToHistory(
       active_tasks_max: Math.max(last.active_tasks_max, activeTasks),
       queued_tasks_max: Math.max(last.queued_tasks_max, queuedTasks),
       active_downloads_max: Math.max(last.active_downloads_max, activeDownloads),
+      ...(mergedGpuSlices && mergedGpuSlices.length > 0 ? { gpu_devices: mergedGpuSlices } : {}),
     }
   } else if (!last || ts > last.timestamp_ms) {
     nextPoints.push(nextPoint)
   }
 
   const trimmed = nextPoints.length > MAX_LIVE_1H_POINTS ? nextPoints.slice(-MAX_LIVE_1H_POINTS) : nextPoints
+  const gpuDevicesMeta =
+    history.gpu_devices && history.gpu_devices.length > 0
+      ? history.gpu_devices
+      : hw && hw.gpu_devices.length > 0
+        ? hw.gpu_devices.map((g) => ({
+            device_id: g.device_id,
+            name: g.name,
+            backend: g.backend,
+            vram_total_bytes: g.total_vram_bytes,
+          }))
+        : history.gpu_devices
 
   return {
     ...history,
     start_ms: startMs,
     end_ms: endMs,
     has_gpu: history.has_gpu || vramUsed != null || gpuUtil != null,
+    gpu_count: Math.max(history.gpu_count, gpuDevicesMeta?.length ?? 0),
+    ...(gpuDevicesMeta && gpuDevicesMeta.length > 0 ? { gpu_devices: gpuDevicesMeta } : {}),
     vram_total_bytes: vramTotal ?? history.vram_total_bytes,
     ram_total_bytes: ramTotal ?? history.ram_total_bytes,
     disk_total_bytes: diskTotal ?? history.disk_total_bytes,

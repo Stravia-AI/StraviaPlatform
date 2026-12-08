@@ -245,4 +245,151 @@ describe('applyWorkerTelemetrySseToHistory', () => {
     const sixHour = makeHistory({ window: '6h', points: initial.points })
     expect(applyWorkerTelemetrySseToHistory(sixHour, workerStub, hbEvent)).toBe(sixHour)
   })
+
+  it('projects per-GPU series when a specific GPU is selected and preserves per-GPU SSE slices', () => {
+    const t0 = 1_750_000_000_000 - 120_000
+    const dualHistory = makeHistory({
+      gpu_count: 2,
+      vram_total_bytes: 32 * GIB,
+      gpu_devices: [
+        { device_id: 'gpu-0', name: 'NVIDIA Tesla V100-SXM2-16GB', backend: 'cuda', vram_total_bytes: 16 * GIB },
+        { device_id: 'gpu-1', name: 'NVIDIA Tesla V100-SXM2-16GB', backend: 'cuda', vram_total_bytes: 16 * GIB },
+      ],
+      points: [
+        {
+          timestamp_ms: t0,
+          resolution: '15s',
+          sample_count: 1,
+          vram_total_bytes: 32 * GIB,
+          vram_used_bytes_avg: 16 * GIB,
+          vram_used_bytes_max: 16 * GIB,
+          gpu_utilization_percent_avg: 90,
+          gpu_utilization_percent_max: 90,
+          gpu_temperature_celsius_avg: 74,
+          gpu_temperature_celsius_max: 74,
+          ram_total_bytes: 64 * GIB,
+          ram_used_bytes_avg: 16 * GIB,
+          ram_used_bytes_max: 16 * GIB,
+          slots_total_max: 4,
+          slots_used_avg: 2,
+          slots_used_max: 2,
+          active_tasks_avg: 2,
+          active_tasks_max: 2,
+          queued_tasks_avg: 0,
+          queued_tasks_max: 0,
+          active_downloads_max: 0,
+          gpu_devices: [
+            {
+              device_id: 'gpu-0',
+              vram_total_bytes: 16 * GIB,
+              vram_used_bytes_avg: 4 * GIB,
+              vram_used_bytes_max: 4 * GIB,
+              gpu_utilization_percent_avg: 20,
+              gpu_utilization_percent_max: 20,
+              gpu_temperature_celsius_avg: 48,
+              gpu_temperature_celsius_max: 48,
+            },
+            {
+              device_id: 'gpu-1',
+              vram_total_bytes: 16 * GIB,
+              vram_used_bytes_avg: 12 * GIB,
+              vram_used_bytes_max: 12 * GIB,
+              gpu_utilization_percent_avg: 90,
+              gpu_utilization_percent_max: 90,
+              gpu_temperature_celsius_avg: 74,
+              gpu_temperature_celsius_max: 74,
+            },
+          ],
+        },
+      ],
+    })
+
+    const allDataset = buildWorkerTelemetryChartDataset(dualHistory, 'all')
+    expect(allDataset.summary.peakVramPercent).toBe(50)
+    expect(allDataset.summary.peakGpuUtilPercent).toBe(90)
+
+    const gpu0Dataset = buildWorkerTelemetryChartDataset(dualHistory, 'gpu-0')
+    expect(gpu0Dataset.summary.selectedGpuId).toBe('gpu-0')
+    expect(gpu0Dataset.summary.hasSelectedGpuSamples).toBe(true)
+    expect(gpu0Dataset.summary.vramTotalBytes).toBe(16 * GIB)
+    expect(gpu0Dataset.summary.peakVramPercent).toBe(25)
+    expect(gpu0Dataset.summary.peakGpuUtilPercent).toBe(20)
+    expect(gpu0Dataset.summary.peakGpuTempCelsius).toBe(48)
+
+    const gpu1Dataset = buildWorkerTelemetryChartDataset(dualHistory, 'gpu-1')
+    expect(gpu1Dataset.summary.peakVramPercent).toBe(75)
+    expect(gpu1Dataset.summary.peakGpuUtilPercent).toBe(90)
+    expect(gpu1Dataset.summary.peakGpuTempCelsius).toBe(74)
+
+    // Live SSE heartbeat appends per-GPU slices for multi-GPU workers
+    const workerDual = {
+      id: 'wrk_1',
+      active_task_ids: ['t1'],
+      hardware_snapshot: {
+        os: 'linux',
+        arch: 'x86_64',
+        cpu_model: 'EPYC',
+        cpu_cores: 32,
+        total_memory_bytes: 64 * GIB,
+        available_memory_bytes: 48 * GIB,
+        gpu_devices: [
+          {
+            device_id: 'gpu-0',
+            vendor: 'NVIDIA',
+            name: 'NVIDIA Tesla V100-SXM2-16GB',
+            backend: 'cuda',
+            total_vram_bytes: 16 * GIB,
+            free_vram_bytes: 8 * GIB,
+          },
+          {
+            device_id: 'gpu-1',
+            vendor: 'NVIDIA',
+            name: 'NVIDIA Tesla V100-SXM2-16GB',
+            backend: 'cuda',
+            total_vram_bytes: 16 * GIB,
+            free_vram_bytes: 14 * GIB,
+          },
+        ],
+        storage: { runtime_root_total_bytes: 500 * GIB, runtime_root_available_bytes: 300 * GIB },
+      },
+    } as unknown as WorkerDetailView
+
+    const updated = applyWorkerTelemetrySseToHistory(dualHistory, workerDual, {
+      type: 'worker_telemetry',
+      payload: {
+        worker_id: 'wrk_1',
+        telemetry: {
+          gpu_devices: [
+            {
+              device_id: 'gpu-0',
+              used_vram_bytes: 8 * GIB,
+              free_vram_bytes: 8 * GIB,
+              utilization_percent: 65,
+              temperature_celsius: 62,
+            },
+            {
+              device_id: 'gpu-1',
+              used_vram_bytes: 2 * GIB,
+              free_vram_bytes: 14 * GIB,
+              utilization_percent: 10,
+              temperature_celsius: 44,
+            },
+          ],
+          available_memory_bytes: 48 * GIB,
+          runtime_root_available_bytes: 300 * GIB,
+          active_tasks: 1,
+          queued_tasks: 0,
+          active_downloads: 0,
+        },
+        capability_slots: [{ capability: 'tts', total_slots: 4, used_slots: 1, available_slots: 3, loaded_models: [] }],
+        timestamp_ms: t0 + 15_000,
+      },
+    })
+
+    const gpu0After = buildWorkerTelemetryChartDataset(updated, 'gpu-0')
+    expect(gpu0After.points).toHaveLength(2)
+    expect(gpu0After.points[1].vramPercentAvg).toBe(50)
+    expect(gpu0After.points[1].gpuUtilAvg).toBe(65)
+    expect(gpu0After.summary.peakGpuUtilPercent).toBe(65)
+  })
 })

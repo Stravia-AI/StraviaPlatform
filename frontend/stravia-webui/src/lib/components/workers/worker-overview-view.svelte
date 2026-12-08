@@ -5,7 +5,8 @@ import type { Snippet } from 'svelte'
 import { isDesktopSidecarOperationActive, type DesktopWorkerState } from '#lib/desktop-worker.js'
 import { formatBytes, formatLogTime } from '#lib/format.js'
 import type { WorkerDetailView } from '#lib/types/worker.js'
-import { formatAcceleratorBackend, formatWorkerOsArch } from '#lib/workers.js'
+import { formatAcceleratorBackend, formatWorkerCapability, formatWorkerOsArch } from '#lib/workers.js'
+import { shortenGpuModelName } from '#lib/worker-telemetry-history.js'
 import MetricStrip, { type MetricItem } from '#lib/components/metric-strip.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import WorkerDesktopHostAlerts from './worker-desktop-host-alerts.svelte'
@@ -55,12 +56,29 @@ const hardwareMetrics = $derived.by((): MetricItem[] => {
       tel && tel.gpu_devices.length > 0
         ? tel.gpu_devices.reduce((sum, g) => sum + g.used_vram_bytes, 0)
         : hw.gpu_devices.reduce((sum, g) => sum + Math.max(0, g.total_vram_bytes - g.free_vram_bytes), 0)
-    const primaryTel = tel?.gpu_devices.find((g) => g.device_id === primary.device_id) ?? tel?.gpu_devices[0]
+    const maxUtil = tel?.gpu_devices.reduce<number | null>(
+      (acc, g) =>
+        g.utilization_percent != null
+          ? acc == null
+            ? g.utilization_percent
+            : Math.max(acc, g.utilization_percent)
+          : acc,
+      null,
+    )
+    const maxTemp = tel?.gpu_devices.reduce<number | null>(
+      (acc, g) =>
+        g.temperature_celsius != null
+          ? acc == null
+            ? g.temperature_celsius
+            : Math.max(acc, g.temperature_celsius)
+          : acc,
+      null,
+    )
     const detailParts = [
       hw.gpu_devices.length > 1 ? `${primary.name} ×${hw.gpu_devices.length}` : primary.name,
       formatAcceleratorBackend(primary.backend),
-      primaryTel?.utilization_percent != null ? `${primaryTel.utilization_percent}%` : null,
-      primaryTel?.temperature_celsius != null ? `${primaryTel.temperature_celsius}°C` : null,
+      maxUtil != null ? `${maxUtil}%` : null,
+      maxTemp != null ? `${maxTemp}°C` : null,
     ].filter(Boolean)
     items.push({
       label: m.workers_metric_vram(),
@@ -89,7 +107,7 @@ const hardwareMetrics = $derived.by((): MetricItem[] => {
       loadedModelsCount > 0
         ? m.workers_metric_loaded_models({ count: loadedModelsCount })
         : worker.available_capabilities.length > 0
-          ? worker.available_capabilities.join(', ')
+          ? worker.available_capabilities.map((cap) => formatWorkerCapability(cap)).join('、')
           : undefined,
   })
 
@@ -128,6 +146,34 @@ const protocolVersionText = $derived.by(() => {
 })
 
 const osArchText = $derived(formatWorkerOsArch(worker.hardware_snapshot?.os, worker.hardware_snapshot?.arch))
+
+const multiGpuCards = $derived.by(() => {
+  const hw = worker.hardware_snapshot
+  if (!hw || hw.gpu_devices.length <= 1) return []
+  const telDevices = worker.telemetry?.gpu_devices ?? []
+  return hw.gpu_devices.map((dev, index) => {
+    const live = telDevices.find((g) => g.device_id === dev.device_id)
+    const usedBytes = live ? live.used_vram_bytes : Math.max(0, dev.total_vram_bytes - dev.free_vram_bytes)
+    const pct = dev.total_vram_bytes > 0 ? Math.min(100, Math.round((usedBytes / dev.total_vram_bytes) * 100)) : 0
+    const liveStats = [
+      live?.utilization_percent != null ? m.workers_overview_gpu_util({ pct: live.utilization_percent }) : null,
+      live?.temperature_celsius != null ? m.workers_overview_gpu_temp({ temp: live.temperature_celsius }) : null,
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    return {
+      deviceId: dev.device_id,
+      index: index + 1,
+      fullName: dev.name,
+      shortName: shortenGpuModelName(dev.name),
+      backend: formatAcceleratorBackend(dev.backend),
+      usedBytes,
+      totalBytes: dev.total_vram_bytes,
+      vramPercent: pct,
+      liveStats,
+    }
+  })
+})
 </script>
 
 <div class="flex min-w-0 flex-col gap-8">
@@ -149,6 +195,49 @@ const osArchText = $derived(formatWorkerOsArch(worker.hardware_snapshot?.os, wor
     <h2 id="worker-hardware-heading" class="route-section-title">{m.workers_overview_hardware_title()}</h2>
 
     <MetricStrip metrics={hardwareMetrics} label={m.workers_overview_hardware_title()} />
+
+    {#if multiGpuCards.length > 1}
+      <div class="mt-4" data-slot="worker-multi-gpu-strip" aria-label={m.workers_overview_gpus_label()}>
+        <p class="mb-2 text-xs font-medium text-muted-foreground">{m.workers_overview_gpus_label()}</p>
+        <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+          {#each multiGpuCards as gpu (gpu.deviceId)}
+            <div
+              class="flex flex-col gap-1.5 rounded-lg border border-border/80 bg-card/60 px-3 py-2.5 text-xs"
+              title={`${gpu.fullName} (${gpu.deviceId})`}>
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex min-w-0 items-center gap-1.5">
+                  <span class="shrink-0 font-medium text-foreground">
+                    {m.workers_overview_gpu_index({ index: gpu.index })}
+                  </span>
+                  <span class="truncate text-muted-foreground">{gpu.shortName}</span>
+                </div>
+                <span class="shrink-0 font-technical text-[11px] text-muted-foreground tabular-nums">
+                  {gpu.backend}
+                </span>
+              </div>
+              <div class="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                <div
+                  class="h-full rounded-full bg-chart-1 transition-[width] duration-200"
+                  style:width={`${gpu.vramPercent}%`}>
+                </div>
+              </div>
+              <div
+                class="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 font-technical text-[11px] tabular-nums">
+                <span class="text-foreground">
+                  {m.workers_overview_gpu_vram({
+                    used: formatBytes(gpu.usedBytes),
+                    total: formatBytes(gpu.totalBytes),
+                  })}
+                </span>
+                {#if gpu.liveStats}
+                  <span class="text-muted-foreground">{gpu.liveStats}</span>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/if}
 
     <dl class="mt-4 grid grid-cols-1 gap-x-8 gap-y-3 border-b pb-5 text-xs sm:grid-cols-2 lg:grid-cols-4">
       <div class="min-w-0">
@@ -215,10 +304,8 @@ const osArchText = $derived(formatWorkerOsArch(worker.hardware_snapshot?.os, wor
       <div class="mt-4 flex flex-wrap items-center gap-2">
         <span class="text-xs font-medium text-muted-foreground">{m.workers_capability_slots_label()}</span>
         {#each worker.capability_slots as slot (`${slot.capability}:${slot.engine_id ?? ''}`)}
-          <Badge variant="secondary" class="font-technical text-xs tabular-nums">
-            {slot.engine_id
-              ? `${slot.capability} (${slot.engine_id}): ${slot.used_slots}/${slot.total_slots}`
-              : `${slot.capability}: ${slot.used_slots}/${slot.total_slots}`}
+          <Badge variant="secondary" class="text-xs tabular-nums">
+            {formatWorkerCapability(slot.capability)}: {slot.used_slots}/{slot.total_slots}
           </Badge>
         {/each}
       </div>

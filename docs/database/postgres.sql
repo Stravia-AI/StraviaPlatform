@@ -4837,6 +4837,41 @@ CREATE TABLE public.worker_telemetry_buckets (
 
 
 --
+-- Name: worker_telemetry_gpu_buckets; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.worker_telemetry_gpu_buckets (
+    worker_id text NOT NULL,
+    bucket_start_ms bigint NOT NULL,
+    device_id text NOT NULL,
+    vram_total_bytes bigint,
+    vram_used_bytes_sum bigint,
+    vram_used_bytes_max bigint,
+    vram_sample_count bigint DEFAULT 0 NOT NULL,
+    gpu_utilization_percent_sum double precision,
+    gpu_utilization_percent_max double precision,
+    gpu_utilization_sample_count bigint DEFAULT 0 NOT NULL,
+    gpu_temperature_celsius_sum double precision,
+    gpu_temperature_celsius_max double precision,
+    gpu_temperature_sample_count bigint DEFAULT 0 NOT NULL,
+    updated_at bigint NOT NULL,
+    CONSTRAINT worker_telemetry_gpu_buckets_bucket_start_ms_check CHECK (((bucket_start_ms >= 0) AND ((bucket_start_ms % (60000)::bigint) = 0))),
+    CONSTRAINT worker_telemetry_gpu_buckets_check CHECK ((((vram_sample_count = 0) AND (vram_used_bytes_sum IS NULL) AND (vram_used_bytes_max IS NULL)) OR ((vram_sample_count > 0) AND (vram_used_bytes_sum IS NOT NULL) AND (vram_used_bytes_max IS NOT NULL)))),
+    CONSTRAINT worker_telemetry_gpu_buckets_check1 CHECK ((((gpu_utilization_sample_count = 0) AND (gpu_utilization_percent_sum IS NULL) AND (gpu_utilization_percent_max IS NULL)) OR ((gpu_utilization_sample_count > 0) AND (gpu_utilization_percent_sum IS NOT NULL) AND (gpu_utilization_percent_max IS NOT NULL)))),
+    CONSTRAINT worker_telemetry_gpu_buckets_check2 CHECK ((((gpu_temperature_sample_count = 0) AND (gpu_temperature_celsius_sum IS NULL) AND (gpu_temperature_celsius_max IS NULL)) OR ((gpu_temperature_sample_count > 0) AND (gpu_temperature_celsius_sum IS NOT NULL) AND (gpu_temperature_celsius_max IS NOT NULL)))),
+    CONSTRAINT worker_telemetry_gpu_buckets_device_id_check CHECK ((length(TRIM(BOTH FROM device_id)) > 0)),
+    CONSTRAINT worker_telemetry_gpu_buckets_gpu_temperature_sample_count_check CHECK ((gpu_temperature_sample_count >= 0)),
+    CONSTRAINT worker_telemetry_gpu_buckets_gpu_utilization_percent_max_check CHECK (((gpu_utilization_percent_max IS NULL) OR ((gpu_utilization_percent_max >= (0)::double precision) AND (gpu_utilization_percent_max <= (100)::double precision)))),
+    CONSTRAINT worker_telemetry_gpu_buckets_gpu_utilization_percent_sum_check CHECK (((gpu_utilization_percent_sum IS NULL) OR (gpu_utilization_percent_sum >= (0)::double precision))),
+    CONSTRAINT worker_telemetry_gpu_buckets_gpu_utilization_sample_count_check CHECK ((gpu_utilization_sample_count >= 0)),
+    CONSTRAINT worker_telemetry_gpu_buckets_vram_sample_count_check CHECK ((vram_sample_count >= 0)),
+    CONSTRAINT worker_telemetry_gpu_buckets_vram_total_bytes_check CHECK (((vram_total_bytes IS NULL) OR (vram_total_bytes >= 0))),
+    CONSTRAINT worker_telemetry_gpu_buckets_vram_used_bytes_max_check CHECK (((vram_used_bytes_max IS NULL) OR (vram_used_bytes_max >= 0))),
+    CONSTRAINT worker_telemetry_gpu_buckets_vram_used_bytes_sum_check CHECK (((vram_used_bytes_sum IS NULL) OR (vram_used_bytes_sum >= 0)))
+);
+
+
+--
 -- Name: worker_transfer_grants; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -5851,6 +5886,14 @@ ALTER TABLE ONLY public.worker_models
 
 ALTER TABLE ONLY public.worker_telemetry_buckets
     ADD CONSTRAINT worker_telemetry_buckets_pkey PRIMARY KEY (worker_id, bucket_start_ms);
+
+
+--
+-- Name: worker_telemetry_gpu_buckets worker_telemetry_gpu_buckets_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.worker_telemetry_gpu_buckets
+    ADD CONSTRAINT worker_telemetry_gpu_buckets_pkey PRIMARY KEY (worker_id, bucket_start_ms, device_id);
 
 
 --
@@ -7719,6 +7762,14 @@ ALTER TABLE ONLY public.worker_models
 
 ALTER TABLE ONLY public.worker_telemetry_buckets
     ADD CONSTRAINT worker_telemetry_buckets_worker_id_fkey FOREIGN KEY (worker_id) REFERENCES public.workers(id) ON DELETE CASCADE;
+
+
+--
+-- Name: worker_telemetry_gpu_buckets worker_telemetry_gpu_buckets_worker_id_bucket_start_ms_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.worker_telemetry_gpu_buckets
+    ADD CONSTRAINT worker_telemetry_gpu_buckets_worker_id_bucket_start_ms_fkey FOREIGN KEY (worker_id, bucket_start_ms) REFERENCES public.worker_telemetry_buckets(worker_id, bucket_start_ms) ON DELETE CASCADE;
 
 
 --

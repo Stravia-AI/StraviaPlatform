@@ -3084,6 +3084,7 @@ mod tests {
             queued_tasks_max: 0,
             active_downloads_max: 0,
             updated_at: current_min_ms - 20 * 60_000 + 45_000,
+            gpu_devices: Vec::new(),
         };
         let b_3h = stravia_core::worker::WorkerTelemetryBucketRecord {
             bucket_start_ms: current_min_ms - 180 * 60_000,

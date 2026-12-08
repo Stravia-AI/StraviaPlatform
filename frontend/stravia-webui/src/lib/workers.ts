@@ -99,6 +99,32 @@ export function formatAcceleratorBackend(backend: string): string {
   }
 }
 
+export function formatWorkerCapability(capability: string, locale: Locale = getLocale()): string {
+  const opts = { locale }
+  switch (capability.trim().toLowerCase()) {
+    case 'tts':
+      return m.workers_cap_tts({}, opts)
+    case 'stt':
+      return m.workers_cap_stt({}, opts)
+    case 'media_preprocess':
+      return m.workers_cap_media_preprocess({}, opts)
+    case 'image_generation':
+      return m.workers_cap_image_generation({}, opts)
+    case 'chat':
+    case 'llm':
+    case 'llm_chat':
+      return m.workers_cap_chat({}, opts)
+    case 'embedding':
+    case 'embeddings':
+      return m.workers_cap_embedding({}, opts)
+    case 'browser':
+    case 'browser_automation':
+      return m.workers_cap_browser({}, opts)
+    default:
+      return capability
+  }
+}
+
 export function formatBytesPerSec(bytesPerSec: number | null | undefined, locale: Locale = getLocale()): string {
   if (bytesPerSec == null || !Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '–'
   return `${formatBytes(bytesPerSec, locale)}/s`

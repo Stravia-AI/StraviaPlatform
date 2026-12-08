@@ -108,6 +108,16 @@ pub enum WorkerTelemetryPointResolution {
     Rollup1h,
 }
 
+/// 单张 GPU 在单次 15s 遥测样本中的瞬时读数。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerGpuTelemetrySample {
+    pub device_id: String,
+    pub vram_total_bytes: Option<u64>,
+    pub vram_used_bytes: Option<u64>,
+    pub gpu_utilization_percent: Option<f64>,
+    pub gpu_temperature_celsius: Option<f64>,
+}
+
 /// 内存中保存的单次 15s 遥测样本。
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkerTelemetrySample {
@@ -127,6 +137,7 @@ pub struct WorkerTelemetrySample {
     pub active_tasks: u32,
     pub queued_tasks: u32,
     pub active_downloads: u32,
+    pub gpu_devices: Vec<WorkerGpuTelemetrySample>,
 }
 
 impl WorkerTelemetrySample {
@@ -186,6 +197,62 @@ impl WorkerTelemetrySample {
             .max()
             .map(f64::from);
 
+        let gpu_devices: Vec<WorkerGpuTelemetrySample> = if !telemetry.gpu_devices.is_empty() {
+            telemetry
+                .gpu_devices
+                .iter()
+                .filter_map(|dev| {
+                    let device_id = dev.device_id.trim();
+                    if device_id.is_empty() {
+                        return None;
+                    }
+                    let hw_total = hardware
+                        .and_then(|h| {
+                            h.gpu_devices
+                                .iter()
+                                .find(|g| g.device_id.trim() == device_id)
+                        })
+                        .map(|g| g.total_vram_bytes)
+                        .filter(|&v| v > 0);
+                    let total = hw_total.or_else(|| {
+                        let sum = dev.used_vram_bytes.saturating_add(dev.free_vram_bytes);
+                        (sum > 0).then_some(sum)
+                    });
+                    Some(WorkerGpuTelemetrySample {
+                        device_id: device_id.to_owned(),
+                        vram_total_bytes: total,
+                        vram_used_bytes: Some(dev.used_vram_bytes),
+                        gpu_utilization_percent: dev
+                            .utilization_percent
+                            .map(|u| f64::from(u.min(100))),
+                        gpu_temperature_celsius: dev.temperature_celsius.map(f64::from),
+                    })
+                })
+                .collect()
+        } else if let Some(hw) = hardware.filter(|h| !h.gpu_devices.is_empty()) {
+            hw.gpu_devices
+                .iter()
+                .filter_map(|dev| {
+                    let device_id = dev.device_id.trim();
+                    if device_id.is_empty() {
+                        return None;
+                    }
+                    Some(WorkerGpuTelemetrySample {
+                        device_id: device_id.to_owned(),
+                        vram_total_bytes: (dev.total_vram_bytes > 0)
+                            .then_some(dev.total_vram_bytes),
+                        vram_used_bytes: Some(
+                            dev.total_vram_bytes.saturating_sub(dev.free_vram_bytes),
+                        ),
+                        gpu_utilization_percent: None,
+                        gpu_temperature_celsius: None,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let ram_total_bytes = hardware
             .map(|h| h.total_memory_bytes)
             .filter(|&bytes| bytes > 0);
@@ -231,6 +298,7 @@ impl WorkerTelemetrySample {
             active_tasks,
             queued_tasks: telemetry.queued_tasks,
             active_downloads: telemetry.active_downloads,
+            gpu_devices,
         }
     }
 
@@ -254,6 +322,23 @@ impl WorkerTelemetrySample {
                 .map(|g| g.total_vram_bytes.saturating_sub(g.free_vram_bytes))
                 .fold(0u64, u64::saturating_add)
         });
+        let gpu_devices: Vec<WorkerGpuTelemetrySample> = hardware
+            .gpu_devices
+            .iter()
+            .filter_map(|dev| {
+                let device_id = dev.device_id.trim();
+                if device_id.is_empty() {
+                    return None;
+                }
+                Some(WorkerGpuTelemetrySample {
+                    device_id: device_id.to_owned(),
+                    vram_total_bytes: (dev.total_vram_bytes > 0).then_some(dev.total_vram_bytes),
+                    vram_used_bytes: Some(dev.total_vram_bytes.saturating_sub(dev.free_vram_bytes)),
+                    gpu_utilization_percent: None,
+                    gpu_temperature_celsius: None,
+                })
+            })
+            .collect();
         let ram_total_bytes =
             (hardware.total_memory_bytes > 0).then_some(hardware.total_memory_bytes);
         let ram_used_bytes =
@@ -287,6 +372,7 @@ impl WorkerTelemetrySample {
             active_tasks,
             queued_tasks: 0,
             active_downloads: 0,
+            gpu_devices,
         }
     }
 
@@ -324,6 +410,145 @@ impl WorkerTelemetrySample {
             queued_tasks_avg: f64::from(self.queued_tasks),
             queued_tasks_max: self.queued_tasks,
             active_downloads_max: self.active_downloads,
+            gpu_devices: self
+                .gpu_devices
+                .iter()
+                .map(|dev| WorkerGpuTelemetryHistoryPoint {
+                    device_id: dev.device_id.clone(),
+                    vram_total_bytes: dev.vram_total_bytes,
+                    vram_used_bytes_avg: dev.vram_used_bytes,
+                    vram_used_bytes_max: dev.vram_used_bytes,
+                    gpu_utilization_percent_avg: dev.gpu_utilization_percent,
+                    gpu_utilization_percent_max: dev.gpu_utilization_percent,
+                    gpu_temperature_celsius_avg: dev.gpu_temperature_celsius,
+                    gpu_temperature_celsius_max: dev.gpu_temperature_celsius,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// 单张 GPU 的 1 分钟持久聚合桶记录。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerTelemetryGpuBucketRecord {
+    pub device_id: String,
+    pub vram_total_bytes: Option<u64>,
+    pub vram_used_bytes_sum: Option<u64>,
+    pub vram_used_bytes_max: Option<u64>,
+    pub vram_sample_count: u64,
+
+    pub gpu_utilization_percent_sum: Option<f64>,
+    pub gpu_utilization_percent_max: Option<f64>,
+    pub gpu_utilization_sample_count: u64,
+
+    pub gpu_temperature_celsius_sum: Option<f64>,
+    pub gpu_temperature_celsius_max: Option<f64>,
+    pub gpu_temperature_sample_count: u64,
+}
+
+impl WorkerTelemetryGpuBucketRecord {
+    pub fn from_sample(sample: &WorkerGpuTelemetrySample) -> Self {
+        let gpu_util = sample
+            .gpu_utilization_percent
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 100.0));
+        let gpu_temp = sample.gpu_temperature_celsius.filter(|v| v.is_finite());
+        Self {
+            device_id: sample.device_id.clone(),
+            vram_total_bytes: sample.vram_total_bytes,
+            vram_used_bytes_sum: sample.vram_used_bytes,
+            vram_used_bytes_max: sample.vram_used_bytes,
+            vram_sample_count: u64::from(sample.vram_used_bytes.is_some()),
+            gpu_utilization_percent_sum: gpu_util,
+            gpu_utilization_percent_max: gpu_util,
+            gpu_utilization_sample_count: u64::from(gpu_util.is_some()),
+            gpu_temperature_celsius_sum: gpu_temp,
+            gpu_temperature_celsius_max: gpu_temp,
+            gpu_temperature_sample_count: u64::from(gpu_temp.is_some()),
+        }
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        if other.vram_total_bytes.is_some() {
+            self.vram_total_bytes = other.vram_total_bytes;
+        }
+        merge_u64_agg(
+            &mut self.vram_used_bytes_sum,
+            &mut self.vram_used_bytes_max,
+            &mut self.vram_sample_count,
+            other.vram_used_bytes_sum,
+            other.vram_used_bytes_max,
+            other.vram_sample_count,
+        );
+        merge_f64_agg(
+            &mut self.gpu_utilization_percent_sum,
+            &mut self.gpu_utilization_percent_max,
+            &mut self.gpu_utilization_sample_count,
+            other.gpu_utilization_percent_sum,
+            other.gpu_utilization_percent_max,
+            other.gpu_utilization_sample_count,
+        );
+        merge_f64_agg(
+            &mut self.gpu_temperature_celsius_sum,
+            &mut self.gpu_temperature_celsius_max,
+            &mut self.gpu_temperature_sample_count,
+            other.gpu_temperature_celsius_sum,
+            other.gpu_temperature_celsius_max,
+            other.gpu_temperature_sample_count,
+        );
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let _ = normalize_non_empty(&self.device_id, "gpu_device.device_id")?;
+        validate_u64_agg(
+            "gpu_device.vram",
+            self.vram_used_bytes_sum,
+            self.vram_used_bytes_max,
+            self.vram_sample_count,
+        )?;
+        validate_percent_agg(
+            "gpu_device.gpu_utilization",
+            self.gpu_utilization_percent_sum,
+            self.gpu_utilization_percent_max,
+            self.gpu_utilization_sample_count,
+        )?;
+        validate_f64_agg(
+            "gpu_device.gpu_temperature",
+            self.gpu_temperature_celsius_sum,
+            self.gpu_temperature_celsius_max,
+            self.gpu_temperature_sample_count,
+        )?;
+        Ok(())
+    }
+
+    pub fn to_history_point(&self) -> WorkerGpuTelemetryHistoryPoint {
+        let vram_used_bytes_avg = match (self.vram_used_bytes_sum, self.vram_sample_count) {
+            (Some(sum), cnt) if cnt > 0 => Some((sum as f64 / cnt as f64).round() as u64),
+            _ => None,
+        };
+        let gpu_utilization_percent_avg = match (
+            self.gpu_utilization_percent_sum,
+            self.gpu_utilization_sample_count,
+        ) {
+            (Some(sum), cnt) if cnt > 0 => Some(round_1dp(sum / cnt as f64)),
+            _ => None,
+        };
+        let gpu_temperature_celsius_avg = match (
+            self.gpu_temperature_celsius_sum,
+            self.gpu_temperature_sample_count,
+        ) {
+            (Some(sum), cnt) if cnt > 0 => Some(round_1dp(sum / cnt as f64)),
+            _ => None,
+        };
+        WorkerGpuTelemetryHistoryPoint {
+            device_id: self.device_id.clone(),
+            vram_total_bytes: self.vram_total_bytes,
+            vram_used_bytes_avg,
+            vram_used_bytes_max: self.vram_used_bytes_max,
+            gpu_utilization_percent_avg,
+            gpu_utilization_percent_max: self.gpu_utilization_percent_max.map(round_1dp),
+            gpu_temperature_celsius_avg,
+            gpu_temperature_celsius_max: self.gpu_temperature_celsius_max.map(round_1dp),
         }
     }
 }
@@ -370,6 +595,9 @@ pub struct WorkerTelemetryBucketRecord {
     pub active_downloads_max: u32,
 
     pub updated_at: i64,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_devices: Vec<WorkerTelemetryGpuBucketRecord>,
 }
 
 impl WorkerTelemetryBucketRecord {
@@ -417,6 +645,11 @@ impl WorkerTelemetryBucketRecord {
             queued_tasks_max: sample.queued_tasks,
             active_downloads_max: sample.active_downloads,
             updated_at: sample.timestamp_ms,
+            gpu_devices: sample
+                .gpu_devices
+                .iter()
+                .map(WorkerTelemetryGpuBucketRecord::from_sample)
+                .collect(),
         }
     }
 
@@ -459,6 +692,7 @@ impl WorkerTelemetryBucketRecord {
             queued_tasks_max: 0,
             active_downloads_max: 0,
             updated_at: timestamp_ms,
+            gpu_devices: Vec::new(),
         }
     }
 
@@ -558,6 +792,18 @@ impl WorkerTelemetryBucketRecord {
         self.queued_tasks_max = self.queued_tasks_max.max(other.queued_tasks_max);
         self.active_downloads_max = self.active_downloads_max.max(other.active_downloads_max);
         self.updated_at = self.updated_at.max(other.updated_at);
+
+        for other_gpu in &other.gpu_devices {
+            if let Some(existing) = self
+                .gpu_devices
+                .iter_mut()
+                .find(|g| g.device_id == other_gpu.device_id)
+            {
+                existing.merge_from(other_gpu);
+            } else {
+                self.gpu_devices.push(other_gpu.clone());
+            }
+        }
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -598,6 +844,9 @@ impl WorkerTelemetryBucketRecord {
             self.cpu_utilization_percent_max,
             self.cpu_utilization_sample_count,
         )?;
+        for gpu in &self.gpu_devices {
+            gpu.validate()?;
+        }
         Ok(())
     }
 
@@ -663,6 +912,11 @@ impl WorkerTelemetryBucketRecord {
             queued_tasks_avg: round_2dp(self.queued_tasks_sum as f64 / sample_denom),
             queued_tasks_max: self.queued_tasks_max,
             active_downloads_max: self.active_downloads_max,
+            gpu_devices: self
+                .gpu_devices
+                .iter()
+                .map(WorkerTelemetryGpuBucketRecord::to_history_point)
+                .collect(),
         }
     }
 }
@@ -672,6 +926,28 @@ impl WorkerTelemetryBucketRecord {
 pub struct WorkerTelemetryMemoryState {
     pub ring_samples: Vec<WorkerTelemetrySample>,
     pub pending_bucket: Option<WorkerTelemetryBucketRecord>,
+}
+
+/// 单张 GPU 在单个历史时间点上的聚合读数。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerGpuTelemetryHistoryPoint {
+    pub device_id: String,
+    pub vram_total_bytes: Option<u64>,
+    pub vram_used_bytes_avg: Option<u64>,
+    pub vram_used_bytes_max: Option<u64>,
+    pub gpu_utilization_percent_avg: Option<f64>,
+    pub gpu_utilization_percent_max: Option<f64>,
+    pub gpu_temperature_celsius_avg: Option<f64>,
+    pub gpu_temperature_celsius_max: Option<f64>,
+}
+
+/// 历史视图中用于渲染多卡切换图例的 GPU 设备元数据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerTelemetryGpuDeviceInfo {
+    pub device_id: String,
+    pub name: String,
+    pub backend: String,
+    pub vram_total_bytes: u64,
 }
 
 /// `GET /api/v1/workers/{id}/telemetry/history` 返回的单个时间点。
@@ -710,6 +986,9 @@ pub struct WorkerTelemetryHistoryPoint {
     pub queued_tasks_avg: f64,
     pub queued_tasks_max: u32,
     pub active_downloads_max: u32,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_devices: Vec<WorkerGpuTelemetryHistoryPoint>,
 }
 
 /// `GET /api/v1/workers/{id}/telemetry/history` 完整视图。
@@ -726,6 +1005,8 @@ pub struct WorkerTelemetryHistoryView {
     pub has_cpu_utilization: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_gpu_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_devices: Vec<WorkerTelemetryGpuDeviceInfo>,
     pub vram_total_bytes: Option<u64>,
     pub ram_total_bytes: Option<u64>,
     pub disk_total_bytes: Option<u64>,
@@ -955,6 +1236,7 @@ mod tests {
             active_tasks: slots,
             queued_tasks: 0,
             active_downloads: 0,
+            gpu_devices: Vec::new(),
         }
     }
 
@@ -1076,5 +1358,147 @@ mod tests {
         assert_eq!(point.gpu_utilization_percent_avg, Some(40.0));
         assert_eq!(point.slots_used_max, 3);
         assert_eq!(point.active_tasks_max, 2);
+    }
+
+    #[test]
+    fn multi_gpu_heartbeat_merge_and_rollup_preserves_per_device_metrics() {
+        use stravia_worker_contract::{
+            AcceleratorBackend, GpuDeviceSnapshot, GpuDeviceTelemetry, StorageSnapshot,
+        };
+
+        let gib = 1024 * 1024 * 1024_u64;
+        let hardware = HardwareSnapshot {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            hostname: Some("dual-gpu".into()),
+            cpu_model: "EPYC".into(),
+            cpu_cores: 32,
+            total_memory_bytes: 128 * gib,
+            available_memory_bytes: 96 * gib,
+            gpu_devices: vec![
+                GpuDeviceSnapshot {
+                    device_id: "gpu-0".into(),
+                    vendor: "nvidia".into(),
+                    name: "Tesla V100-SXM2-16GB".into(),
+                    backend: AcceleratorBackend::Cuda,
+                    total_vram_bytes: 16 * gib,
+                    free_vram_bytes: 12 * gib,
+                    driver_version: Some("550.54".into()),
+                    unified_memory: false,
+                },
+                GpuDeviceSnapshot {
+                    device_id: "gpu-1".into(),
+                    vendor: "nvidia".into(),
+                    name: "Tesla V100-SXM2-16GB".into(),
+                    backend: AcceleratorBackend::Cuda,
+                    total_vram_bytes: 16 * gib,
+                    free_vram_bytes: 14 * gib,
+                    driver_version: Some("550.54".into()),
+                    unified_memory: false,
+                },
+            ],
+            storage: StorageSnapshot {
+                runtime_root_total_bytes: 1000 * gib,
+                runtime_root_available_bytes: 600 * gib,
+                state_dir_available_bytes: None,
+            },
+        };
+
+        let r0 = floor_bucket_start_ms(1_700_000_000_000, 5 * TELEMETRY_BUCKET_MS);
+        let s1 = WorkerTelemetrySample::from_heartbeat(
+            r0 + 15_000,
+            Some(&hardware),
+            &TelemetrySnapshot {
+                gpu_devices: vec![
+                    GpuDeviceTelemetry {
+                        device_id: "gpu-0".into(),
+                        used_vram_bytes: 4 * gib,
+                        free_vram_bytes: 12 * gib,
+                        utilization_percent: Some(40),
+                        temperature_celsius: Some(50),
+                    },
+                    GpuDeviceTelemetry {
+                        device_id: "gpu-1".into(),
+                        used_vram_bytes: 10 * gib,
+                        free_vram_bytes: 6 * gib,
+                        utilization_percent: Some(80),
+                        temperature_celsius: Some(68),
+                    },
+                ],
+                active_tasks: 2,
+                queued_tasks: 0,
+                active_downloads: 0,
+                runtime_root_available_bytes: Some(590 * gib),
+                available_memory_bytes: Some(80 * gib),
+            },
+            &[],
+            2,
+        );
+        let s2 = WorkerTelemetrySample::from_heartbeat(
+            r0 + 45_000,
+            Some(&hardware),
+            &TelemetrySnapshot {
+                gpu_devices: vec![
+                    GpuDeviceTelemetry {
+                        device_id: "gpu-0".into(),
+                        used_vram_bytes: 8 * gib,
+                        free_vram_bytes: 8 * gib,
+                        utilization_percent: Some(60),
+                        temperature_celsius: Some(54),
+                    },
+                    GpuDeviceTelemetry {
+                        device_id: "gpu-1".into(),
+                        used_vram_bytes: 14 * gib,
+                        free_vram_bytes: 2 * gib,
+                        utilization_percent: Some(100),
+                        temperature_celsius: Some(76),
+                    },
+                ],
+                active_tasks: 3,
+                queued_tasks: 1,
+                active_downloads: 0,
+                runtime_root_available_bytes: Some(588 * gib),
+                available_memory_bytes: Some(76 * gib),
+            },
+            &[],
+            3,
+        );
+
+        let b1 = WorkerTelemetryBucketRecord::from_sample("w1".into(), &s1);
+        let b2 = WorkerTelemetryBucketRecord::from_sample("w1".into(), &s2);
+        let points = build_telemetry_history_points(
+            WorkerTelemetryHistoryWindow::SixHours,
+            r0,
+            r0 + 60_000,
+            &[b1],
+            &WorkerTelemetryMemoryState {
+                ring_samples: Vec::new(),
+                pending_bucket: Some(b2),
+            },
+        );
+
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].vram_total_bytes, Some(32 * gib));
+        assert_eq!(points[0].vram_used_bytes_avg, Some(18 * gib));
+        assert_eq!(points[0].gpu_devices.len(), 2);
+
+        let g0 = &points[0].gpu_devices[0];
+        assert_eq!(g0.device_id, "gpu-0");
+        assert_eq!(g0.vram_total_bytes, Some(16 * gib));
+        assert_eq!(g0.vram_used_bytes_avg, Some(6 * gib));
+        assert_eq!(g0.vram_used_bytes_max, Some(8 * gib));
+        assert_eq!(g0.gpu_utilization_percent_avg, Some(50.0));
+        assert_eq!(g0.gpu_utilization_percent_max, Some(60.0));
+        assert_eq!(g0.gpu_temperature_celsius_avg, Some(52.0));
+        assert_eq!(g0.gpu_temperature_celsius_max, Some(54.0));
+
+        let g1 = &points[0].gpu_devices[1];
+        assert_eq!(g1.device_id, "gpu-1");
+        assert_eq!(g1.vram_used_bytes_avg, Some(12 * gib));
+        assert_eq!(g1.vram_used_bytes_max, Some(14 * gib));
+        assert_eq!(g1.gpu_utilization_percent_avg, Some(90.0));
+        assert_eq!(g1.gpu_utilization_percent_max, Some(100.0));
+        assert_eq!(g1.gpu_temperature_celsius_avg, Some(72.0));
+        assert_eq!(g1.gpu_temperature_celsius_max, Some(76.0));
     }
 }

@@ -15,6 +15,9 @@ import {
   buildWorkerTelemetryChartDataset,
   formatTelemetryAxisTick,
   formatTelemetryTooltipTime,
+  resolveTelemetryGpuDevices,
+  shortenGpuModelName,
+  type WorkerGpuScope,
   type WorkerTelemetryChartPoint,
 } from '#lib/worker-telemetry-history.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -71,6 +74,7 @@ const hardwareClipId = `${uid}-hardware-clip`
 const workloadClipId = `${uid}-workload-clip`
 
 let selectedWindow = $state<WorkerTelemetryHistoryWindow>('1h')
+let selectedGpuId = $state<WorkerGpuScope>('all')
 let hiddenHardwareSeries = $state<Partial<Record<HardwareSeriesKey, boolean>>>({})
 let hiddenWorkloadSeries = $state<Partial<Record<WorkloadSeriesKey, boolean>>>({})
 
@@ -89,7 +93,24 @@ const historyQuery = createQuery(() => ({
 }))
 
 const history = $derived(historyQuery.data)
-const dataset = $derived(history ? buildWorkerTelemetryChartDataset(history) : null)
+const gpuDevices = $derived(resolveTelemetryGpuDevices(history, worker))
+const isMultiGpu = $derived(gpuDevices.length > 1)
+const effectiveGpuScope = $derived<WorkerGpuScope>(
+  selectedGpuId !== 'all' && gpuDevices.some((g) => g.device_id === selectedGpuId) ? selectedGpuId : 'all',
+)
+const activeGpuInfo = $derived(
+  effectiveGpuScope !== 'all' ? (gpuDevices.find((g) => g.device_id === effectiveGpuScope) ?? null) : null,
+)
+const activeGpuIndex = $derived(
+  activeGpuInfo ? gpuDevices.findIndex((g) => g.device_id === activeGpuInfo.device_id) + 1 : 0,
+)
+const activeGpuLabel = $derived(
+  activeGpuInfo
+    ? m.workers_telemetry_gpu_chip({ index: activeGpuIndex, name: shortenGpuModelName(activeGpuInfo.name) })
+    : null,
+)
+
+const dataset = $derived(history ? buildWorkerTelemetryChartDataset(history, effectiveGpuScope) : null)
 const points = $derived(dataset?.points ?? [])
 const samplePoints = $derived(points.filter((point) => !point.isGap))
 const summary = $derived(dataset?.summary ?? null)
@@ -708,9 +729,14 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
   <div
     class="w-max min-w-[min(18rem,calc(100vw-2rem))] max-w-[calc(100vw-2rem)] font-technical text-xs whitespace-normal tabular-nums">
     <div class="mb-1.5 flex items-baseline justify-between gap-3 border-b border-border/70 pb-1">
-      <span class="font-medium text-foreground">
-        {formatTelemetryTooltipTime(point.bucket, selectedWindow, locale)}
-      </span>
+      <div class="flex min-w-0 items-baseline gap-2">
+        <span class="font-medium text-foreground">
+          {formatTelemetryTooltipTime(point.bucket, selectedWindow, locale)}
+        </span>
+        {#if activeGpuLabel}
+          <span class="truncate font-sans text-[11px] text-primary">{activeGpuLabel}</span>
+        {/if}
+      </div>
       {#if point.resolution}
         <span class="shrink-0 text-[11px] text-muted-foreground">{point.resolution}</span>
       {/if}
@@ -946,9 +972,79 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
         retrying={historyQuery.isFetching} />
     {/if}
 
+    <!-- Multi-GPU Switcher Legend (only shown when node has 2+ GPUs) -->
+    {#if isMultiGpu}
+      {@const liveGpuList = worker.telemetry?.gpu_devices ?? []}
+      <div
+        class="mt-3 flex flex-wrap items-center gap-1.5"
+        role="radiogroup"
+        data-slot="worker-telemetry-gpu-switcher"
+        aria-label={m.workers_telemetry_gpu_switcher_label()}>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={effectiveGpuScope === 'all'}
+          class={[
+            'inline-flex items-center gap-1.5 rounded-[7px] border px-2.5 py-1 text-xs font-medium transition-[background-color,border-color,color] duration-[140ms]',
+            effectiveGpuScope === 'all'
+              ? 'border-primary/40 bg-primary/10 text-foreground'
+              : 'border-border/70 bg-card/50 text-muted-foreground hover:bg-accent/60 hover:text-foreground',
+          ]}
+          onclick={() => (selectedGpuId = 'all')}>
+          <span
+            class={[
+              'size-1.5 shrink-0 rounded-full',
+              effectiveGpuScope === 'all' ? 'bg-primary' : 'bg-muted-foreground/50',
+            ]}
+            aria-hidden="true"></span>
+          <span>{m.workers_telemetry_gpu_all({ count: gpuDevices.length })}</span>
+        </button>
+
+        {#each gpuDevices as gpu, idx (gpu.device_id)}
+          {@const selected = effectiveGpuScope === gpu.device_id}
+          {@const live = liveGpuList.find((g) => g.device_id === gpu.device_id)}
+          {@const chipLabel = m.workers_telemetry_gpu_chip({ index: idx + 1, name: shortenGpuModelName(gpu.name) })}
+          <button
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            title={`${gpu.name} · ${formatBytes(gpu.vram_total_bytes, locale)} (${gpu.device_id})`}
+            class={[
+              'inline-flex items-center gap-1.5 rounded-[7px] border px-2.5 py-1 text-xs transition-[background-color,border-color,color] duration-[140ms]',
+              selected
+                ? 'border-primary/40 bg-primary/10 font-medium text-foreground'
+                : 'border-border/70 bg-card/50 text-muted-foreground hover:bg-accent/60 hover:text-foreground',
+            ]}
+            onclick={() => (selectedGpuId = gpu.device_id)}>
+            <span
+              class={['size-1.5 shrink-0 rounded-full', selected ? 'bg-chart-1' : 'bg-muted-foreground/45']}
+              aria-hidden="true"></span>
+            <span>{chipLabel}</span>
+            {#if live?.utilization_percent != null}
+              <span class="font-technical text-[11px] opacity-75 tabular-nums">{live.utilization_percent}%</span>
+            {:else if gpu.vram_total_bytes > 0}
+              <span class="font-technical text-[11px] opacity-75 tabular-nums">
+                {formatBytes(gpu.vram_total_bytes, locale)}
+              </span>
+            {/if}
+          </button>
+        {/each}
+      </div>
+
+      {#if effectiveGpuScope !== 'all' && !summary.hasSelectedGpuSamples}
+        <p class="mt-2 text-xs text-muted-foreground" role="status">
+          {m.workers_telemetry_gpu_no_card_data()}
+        </p>
+      {/if}
+    {/if}
+
     <!-- Compact Window Peak Strip -->
     {#if peakReadouts.length > 0}
-      <dl class="flex flex-wrap items-baseline gap-x-6 gap-y-2 border-y border-border/80 py-2.5 text-xs">
+      <dl
+        class={[
+          'flex flex-wrap items-baseline gap-x-6 gap-y-2 border-y border-border/80 py-2.5 text-xs',
+          isMultiGpu ? 'mt-3' : '',
+        ]}>
         {#each peakReadouts as item (item.key)}
           <div class="flex min-w-0 items-baseline gap-1.5">
             <dt class="shrink-0 text-muted-foreground">{item.label}</dt>

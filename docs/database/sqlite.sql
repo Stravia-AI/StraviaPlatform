@@ -1217,6 +1217,44 @@ CREATE TABLE worker_telemetry_buckets (
     )
 );
 
+CREATE TABLE worker_telemetry_gpu_buckets (
+    worker_id                     TEXT NOT NULL,
+    bucket_start_ms               INTEGER NOT NULL CHECK (bucket_start_ms >= 0 AND bucket_start_ms % 60000 = 0),
+    device_id                     TEXT NOT NULL CHECK (length(trim(device_id)) > 0),
+
+    vram_total_bytes              INTEGER CHECK (vram_total_bytes IS NULL OR vram_total_bytes >= 0),
+    vram_used_bytes_sum           INTEGER CHECK (vram_used_bytes_sum IS NULL OR vram_used_bytes_sum >= 0),
+    vram_used_bytes_max           INTEGER CHECK (vram_used_bytes_max IS NULL OR vram_used_bytes_max >= 0),
+    vram_sample_count             INTEGER NOT NULL DEFAULT 0 CHECK (vram_sample_count >= 0),
+
+    gpu_utilization_percent_sum   REAL CHECK (gpu_utilization_percent_sum IS NULL OR gpu_utilization_percent_sum >= 0),
+    gpu_utilization_percent_max   REAL CHECK (gpu_utilization_percent_max IS NULL OR (gpu_utilization_percent_max >= 0 AND gpu_utilization_percent_max <= 100)),
+    gpu_utilization_sample_count  INTEGER NOT NULL DEFAULT 0 CHECK (gpu_utilization_sample_count >= 0),
+
+    gpu_temperature_celsius_sum   REAL,
+    gpu_temperature_celsius_max   REAL,
+    gpu_temperature_sample_count  INTEGER NOT NULL DEFAULT 0 CHECK (gpu_temperature_sample_count >= 0),
+
+    updated_at                    INTEGER NOT NULL,
+
+    PRIMARY KEY (worker_id, bucket_start_ms, device_id),
+    FOREIGN KEY (worker_id, bucket_start_ms)
+        REFERENCES worker_telemetry_buckets(worker_id, bucket_start_ms)
+        ON DELETE CASCADE,
+    CHECK (
+        (vram_sample_count = 0 AND vram_used_bytes_sum IS NULL AND vram_used_bytes_max IS NULL)
+        OR (vram_sample_count > 0 AND vram_used_bytes_sum IS NOT NULL AND vram_used_bytes_max IS NOT NULL)
+    ),
+    CHECK (
+        (gpu_utilization_sample_count = 0 AND gpu_utilization_percent_sum IS NULL AND gpu_utilization_percent_max IS NULL)
+        OR (gpu_utilization_sample_count > 0 AND gpu_utilization_percent_sum IS NOT NULL AND gpu_utilization_percent_max IS NOT NULL)
+    ),
+    CHECK (
+        (gpu_temperature_sample_count = 0 AND gpu_temperature_celsius_sum IS NULL AND gpu_temperature_celsius_max IS NULL)
+        OR (gpu_temperature_sample_count > 0 AND gpu_temperature_celsius_sum IS NOT NULL AND gpu_temperature_celsius_max IS NOT NULL)
+    )
+);
+
 CREATE TABLE worker_transfer_grants (
     token_hash                 TEXT PRIMARY KEY CHECK (length(trim(token_hash)) > 0),
     direction                  TEXT NOT NULL CHECK (direction IN ('download', 'upload')),

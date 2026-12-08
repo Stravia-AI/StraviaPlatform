@@ -16,8 +16,9 @@ use crate::worker::{
     WorkerDownloadJobStatus, WorkerDownloadSettings, WorkerEnrollmentTokenRecord,
     WorkerHubCredentialSummary, WorkerHubCredentialsSummary, WorkerListFilter,
     WorkerModelSelectionPolicy, WorkerRecord, WorkerRuntimeConnectionState, WorkerRuntimeSnapshot,
-    WorkerTelemetryHistoryView, WorkerTelemetryHistoryWindow, build_telemetry_history_points,
-    delete_hub_credential, floor_bucket_start_ms, get_hub_credential_summaries, set_hub_credential,
+    WorkerTelemetryGpuDeviceInfo, WorkerTelemetryHistoryView, WorkerTelemetryHistoryWindow,
+    build_telemetry_history_points, delete_hub_credential, floor_bucket_start_ms,
+    get_hub_credential_summaries, set_hub_credential,
 };
 
 /// Default TTL (15 minutes) for one-time `swe_` remote worker enrollment tokens.
@@ -883,9 +884,44 @@ impl AdminService {
             .list_worker_telemetry_buckets(&worker.id, db_start_ms, db_end_ms)
             .await?;
         let memory = registry.worker_telemetry_memory_state(&worker.id);
-        let points = build_telemetry_history_points(window, start_ms, now_ms, &db_buckets, &memory);
+        let mut points =
+            build_telemetry_history_points(window, start_ms, now_ms, &db_buckets, &memory);
 
-        let gpu_count = hardware.map(|h| h.gpu_devices.len()).unwrap_or(0);
+        let mut gpu_devices: Vec<WorkerTelemetryGpuDeviceInfo> = hardware
+            .map(|h| {
+                h.gpu_devices
+                    .iter()
+                    .map(|g| WorkerTelemetryGpuDeviceInfo {
+                        device_id: g.device_id.as_str().to_owned(),
+                        name: g.name.clone(),
+                        backend: g.backend.as_str().to_owned(),
+                        vram_total_bytes: g.total_vram_bytes,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // 若历史点中出现硬件快照里未包含的 device_id（例如节点离线或更换显卡），补齐最小元数据。
+        for point in &points {
+            for dev in &point.gpu_devices {
+                if !gpu_devices.iter().any(|g| g.device_id == dev.device_id) {
+                    gpu_devices.push(WorkerTelemetryGpuDeviceInfo {
+                        device_id: dev.device_id.clone(),
+                        name: dev.device_id.clone(),
+                        backend: String::new(),
+                        vram_total_bytes: dev.vram_total_bytes.unwrap_or(0),
+                    });
+                }
+            }
+        }
+
+        let gpu_count = gpu_devices.len();
+        if gpu_count <= 1 {
+            // 单卡或无卡节点省略每个点内的冗余 gpu_devices 数组，保持接口轻量。
+            for point in &mut points {
+                point.gpu_devices.clear();
+            }
+        }
         let primary_gpu_name = hardware
             .and_then(|h| h.gpu_devices.first())
             .map(|g| g.name.clone());
@@ -922,6 +958,7 @@ impl AdminService {
             gpu_count,
             has_cpu_utilization,
             primary_gpu_name,
+            gpu_devices,
             vram_total_bytes,
             ram_total_bytes,
             disk_total_bytes,

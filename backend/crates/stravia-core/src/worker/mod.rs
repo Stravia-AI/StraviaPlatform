@@ -65,9 +65,11 @@ pub use streams::{
 pub use telemetry::{
     TELEMETRY_BUCKET_MS, TELEMETRY_RETENTION_DAYS, TELEMETRY_RETENTION_MS,
     TELEMETRY_RETENTION_SWEEP_GRACE_MS, TELEMETRY_RING_MAX_SAMPLES, TELEMETRY_RING_WINDOW_MS,
-    WorkerTelemetryBucketRecord, WorkerTelemetryHistoryPoint, WorkerTelemetryHistoryView,
-    WorkerTelemetryHistoryWindow, WorkerTelemetryMemoryState, WorkerTelemetryPointResolution,
-    WorkerTelemetrySample, build_telemetry_history_points, floor_bucket_start_ms,
+    WorkerGpuTelemetryHistoryPoint, WorkerGpuTelemetrySample, WorkerTelemetryBucketRecord,
+    WorkerTelemetryGpuBucketRecord, WorkerTelemetryGpuDeviceInfo, WorkerTelemetryHistoryPoint,
+    WorkerTelemetryHistoryView, WorkerTelemetryHistoryWindow, WorkerTelemetryMemoryState,
+    WorkerTelemetryPointResolution, WorkerTelemetrySample, build_telemetry_history_points,
+    floor_bucket_start_ms,
 };
 pub use transfers::{
     AuthorizedTransferDownload, AuthorizedTransferUpload, HttpByteRange, IssueDownloadGrantRequest,
