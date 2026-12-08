@@ -219,11 +219,7 @@ for (const locale of ['zh-CN', 'en-US'] as const) {
         status: 'completed',
         elapsed_ms: 6000,
         steps: [{ phase: 'searching' }],
-        result: {
-          kind: 'web_search',
-          query,
-          sources: [{ url: 'https://blog.rust-lang.org/', title: 'Rust Blog' }],
-        },
+        result: { kind: 'web_search', query, sources: [{ url: 'https://blog.rust-lang.org/', title: 'Rust Blog' }] },
       },
     }
     await emit(page, 0, { type: 'response.output_item.done', output_index: 0, item: finishedItem })
@@ -239,7 +235,10 @@ for (const locale of ['zh-CN', 'en-US'] as const) {
     await expect(activity.getByText(zh ? '6.0 秒' : '6.0 s', { exact: true })).toBeVisible()
     await details.press('Enter')
     await expect(activity.getByText(zh ? '检索中' : 'Searching', { exact: true })).toBeVisible()
-    await expect(activity.getByRole('link', { name: 'Rust Blog' })).toHaveAttribute('href', 'https://blog.rust-lang.org/')
+    await expect(activity.getByRole('link', { name: 'Rust Blog' })).toHaveAttribute(
+      'href',
+      'https://blog.rust-lang.org/',
+    )
     await page.reload()
     await expect(details).toBeVisible()
   })

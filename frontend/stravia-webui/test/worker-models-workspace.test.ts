@@ -319,10 +319,7 @@ describe('SSE download & component job patching', () => {
       worker_id: 'wrk_01',
       job_id: 'cj_02',
       component_id: 'engine-audio',
-      finished: {
-        status: 'failed',
-        error: { code: 'transfer_failed', message: 'connection reset by peer' },
-      },
+      finished: { status: 'failed', error: { code: 'transfer_failed', message: 'connection reset by peer' } },
       timestamp_ms: 1733011270000,
     }
     const s3 = patchComponentJobsFromSse(s1.jobs, failedEvt)

@@ -761,7 +761,7 @@ pub fn parse_audio_cpp_asset_name(name: &str) -> Option<ParsedAudioCppAsset> {
         let arch = normalize_arch(parts.get(lib_idx + 2)?);
         let raw_variant = parts.get(lib_idx + 3).map(|v| v.to_ascii_lowercase());
         let (variant, cuda_version) = match raw_variant.as_deref() {
-            Some(v) if v == "cuda" => (Some("cuda".to_owned()), None),
+            Some("cuda") => (Some("cuda".to_owned()), None),
             Some(v) => {
                 if let Some(ver) = parse_cuda_qualifier(v) {
                     (Some("cuda".to_owned()), Some(ver))

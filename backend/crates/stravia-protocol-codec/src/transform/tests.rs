@@ -3776,8 +3776,7 @@ fn openai_stream_formatter_merges_usage_snapshots_without_wiping_fields() {
     ]);
     let terminal: Value = events
         .iter()
-        .filter(|ev| ev.data != "[DONE]")
-        .last()
+        .rfind(|ev| ev.data != "[DONE]")
         .and_then(|ev| serde_json::from_str(&ev.data).ok())
         .expect("terminal chat chunk");
     assert_eq!(

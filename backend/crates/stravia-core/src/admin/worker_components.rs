@@ -694,13 +694,25 @@ mod tests {
             source_kind: EngineSpecSourceKind::GithubUpstream,
             assets: vec![
                 make_asset("audio-v0.9.7-lib-ubuntu-x64-cpu.tar.gz", 10_000_000),
-                make_asset("audio-v0.9.7-lib-ubuntu-x64-cpu-portable.tar.gz", 12_000_000),
+                make_asset(
+                    "audio-v0.9.7-lib-ubuntu-x64-cpu-portable.tar.gz",
+                    12_000_000,
+                ),
                 make_asset("audio-v0.9.7-lib-ubuntu-x64-cuda12.8.tar.gz", 200_000_000),
                 make_asset("audio-v0.9.7-lib-ubuntu-x64-cuda13.3.tar.gz", 210_000_000),
-                make_asset("audio-v0.9.7-cudart-ubuntu-x64-cuda12.8.tar.gz", 780_000_000),
-                make_asset("audio-v0.9.7-cudart-ubuntu-x64-cuda13.3.tar.gz", 810_000_000),
+                make_asset(
+                    "audio-v0.9.7-cudart-ubuntu-x64-cuda12.8.tar.gz",
+                    780_000_000,
+                ),
+                make_asset(
+                    "audio-v0.9.7-cudart-ubuntu-x64-cuda13.3.tar.gz",
+                    810_000_000,
+                ),
                 make_asset("audio-v0.9.7-lib-ubuntu-x64-vulkan.tar.gz", 15_000_000),
-                make_asset("audio-v0.9.7-lib-ubuntu-x64-vulkan-portable.tar.gz", 16_000_000),
+                make_asset(
+                    "audio-v0.9.7-lib-ubuntu-x64-vulkan-portable.tar.gz",
+                    16_000_000,
+                ),
             ],
         }
     }
@@ -710,9 +722,14 @@ mod tests {
         let rel = v097_sample_release();
 
         // Driver 580 supports CUDA 12.8 (needs >= 570) but not CUDA 13.3 (needs >= 595).
-        let (p580, c580) =
-            select_release_assets_for_variant(&rel, Some("linux"), Some("x86_64"), "cuda", Some(580))
-                .expect("cuda asset must match");
+        let (p580, c580) = select_release_assets_for_variant(
+            &rel,
+            Some("linux"),
+            Some("x86_64"),
+            "cuda",
+            Some(580),
+        )
+        .expect("cuda asset must match");
         assert_eq!(p580.name, "audio-v0.9.7-lib-ubuntu-x64-cuda12.8.tar.gz");
         assert_eq!(
             c580.expect("matching cudart").name,
@@ -720,9 +737,14 @@ mod tests {
         );
 
         // Driver 600 supports CUDA 13.3 and pairs it with the 13.3 companion.
-        let (p600, c600) =
-            select_release_assets_for_variant(&rel, Some("linux"), Some("x86_64"), "cuda", Some(600))
-                .expect("cuda asset must match");
+        let (p600, c600) = select_release_assets_for_variant(
+            &rel,
+            Some("linux"),
+            Some("x86_64"),
+            "cuda",
+            Some(600),
+        )
+        .expect("cuda asset must match");
         assert_eq!(p600.name, "audio-v0.9.7-lib-ubuntu-x64-cuda13.3.tar.gz");
         assert_eq!(
             c600.expect("matching cudart").name,
@@ -752,7 +774,10 @@ mod tests {
         let (vk, _) =
             select_release_assets_for_variant(&rel, Some("linux"), Some("x86_64"), "vulkan", None)
                 .expect("vulkan asset must match");
-        assert_eq!(vk.name, "audio-v0.9.7-lib-ubuntu-x64-vulkan-portable.tar.gz");
+        assert_eq!(
+            vk.name,
+            "audio-v0.9.7-lib-ubuntu-x64-vulkan-portable.tar.gz"
+        );
 
         let source = resolve_release_source_for_variant(
             &rel,

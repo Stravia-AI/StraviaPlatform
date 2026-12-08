@@ -172,7 +172,8 @@ export function consoleAssistantBlocks(message: ConsoleAssistantMessage): Consol
       const at = Date.parse(message.createdAt)
       const platformBlock = parsePlatformActivityBlock(item.stravia_activity, id, at, false)
       if (platformBlock) return [platformBlock]
-      const text = consoleVisibleText(readableParts(item.summary)) ||
+      const text =
+        consoleVisibleText(readableParts(item.summary)) ||
         consoleVisibleText(readableParts(item.content) || readableParts(item.text))
       return text.trim() ? [{ kind: 'thinking', id, at, text, live: false }] : []
     }

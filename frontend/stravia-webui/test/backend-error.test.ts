@@ -5,7 +5,9 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 describe('localizeBackendErrorMessage invalid_input handling', () => {
   it('surfaces real backend detail for non-auth invalid_input errors instead of auth username/password text', () => {
     const err = Object.assign(
-      new Error('no upstream release asset found for variant `cuda` (os=Some("linux"), arch=Some("x86_64")) in release `v0.9.7`'),
+      new Error(
+        'no upstream release asset found for variant `cuda` (os=Some("linux"), arch=Some("x86_64")) in release `v0.9.7`',
+      ),
       { code: 'invalid_input', status: 400 },
     )
 

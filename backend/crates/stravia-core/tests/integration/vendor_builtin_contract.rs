@@ -3014,9 +3014,18 @@ async fn manually_installed_devin_discovers_families_assigns_a_router_and_stream
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "completed");
     assert_eq!(body["output"][0]["content"][0]["text"], "devin answer");
-    // Metadata provides token counts but no UsageStats breakdown; Responses
-    // cannot represent its required cached and reasoning details as known.
-    assert_eq!(body.get("usage"), Some(&Value::Null));
+    // Metadata provides known token totals without a UsageStats breakdown;
+    // Responses fills required cached/reasoning details with 0.
+    assert_eq!(
+        body["usage"],
+        json!({
+            "input_tokens": 13,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": 5,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 18
+        })
+    );
     let (status, response) = chat(gateway.clone(), &key.token, request).await?;
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["choices"][0]["message"]["content"], "devin answer");
@@ -3053,7 +3062,16 @@ async fn manually_installed_devin_discovers_families_assigns_a_router_and_stream
         serde_json::from_slice(&to_bytes(response.into_body(), 16 * 1024 * 1024).await?)?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["output"][0]["content"][0]["text"], "devin answer");
-    assert_eq!(body.get("usage"), Some(&Value::Null));
+    assert_eq!(
+        body["usage"],
+        json!({
+            "input_tokens": 13,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": 5,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 18
+        })
+    );
 
     let requests = server.await??;
     assert_eq!(

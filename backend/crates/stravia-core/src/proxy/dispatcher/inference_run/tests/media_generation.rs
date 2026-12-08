@@ -641,12 +641,12 @@ async fn response_usage_preserves_unknown_cache_creation_across_internal_calls()
                 "{response}"
             );
         }
-        let (expected_cached, expected_reasoning) = if matches!(image_usage, ImageUsage::RequiredOnly)
-        {
-            (0, 0)
-        } else {
-            (6, 10)
-        };
+        let (expected_cached, expected_reasoning) =
+            if matches!(image_usage, ImageUsage::RequiredOnly) {
+                (0, 0)
+            } else {
+                (6, 10)
+            };
         assert_eq!(
             response["usage"]["input_tokens_details"]["cached_tokens"], expected_cached,
             "{response}"
