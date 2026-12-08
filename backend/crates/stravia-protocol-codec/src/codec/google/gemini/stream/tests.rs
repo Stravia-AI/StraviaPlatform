@@ -343,16 +343,26 @@ fn native_alternate_candidates_retain_invalidwire_and_upstream_errors() {
 
 #[test]
 fn stream_formatter_distinguishes_absent_usage_from_reported_zero() {
-    for usage in [
-        None,
-        Some(Usage::default()),
-        Some(Usage {
-            prompt_tokens: 10,
-            completion_tokens: 7,
-            total_tokens: 17,
-            required_components_known: true,
-            ..Usage::default()
-        }),
+    for (usage, expect_metadata) in [
+        (None, false),
+        (Some(Usage::default()), false),
+        (
+            Some(Usage {
+                required_components_known: true,
+                ..Usage::default()
+            }),
+            true,
+        ),
+        (
+            Some(Usage {
+                prompt_tokens: 10,
+                completion_tokens: 7,
+                total_tokens: 17,
+                required_components_known: true,
+                ..Usage::default()
+            }),
+            true,
+        ),
     ] {
         let mut formatter = GoogleStreamFormatter::new();
         if let Some(usage) = &usage {
@@ -368,7 +378,8 @@ fn stream_formatter_distinguishes_absent_usage_from_reported_zero() {
         assert_eq!(events.len(), 1);
         let body: Value = serde_json::from_str(&events[0].data).unwrap();
         assert_eq!(body["candidates"][0]["finishReason"], "STOP");
-        if let Some(usage) = usage {
+        if expect_metadata {
+            let usage = usage.expect("expected usage");
             assert_eq!(
                 body["usageMetadata"]["promptTokenCount"],
                 usage.prompt_tokens

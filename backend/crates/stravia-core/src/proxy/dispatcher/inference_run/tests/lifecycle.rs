@@ -18,9 +18,9 @@ async fn responses_failed_stream_retains_confirmed_hidden_round_usage() {
                 "prompt_tokens": 22, "completion_tokens": 2, "total_tokens": 24
             })),
             false,
-            None,
+            Some(33),
         ),
-        (None, false, None),
+        (None, false, Some(11)),
         (Some(serde_json::json!({"prompt_tokens": 22})), false, None),
         (Some(serde_json::json!({"prompt_tokens": 0})), false, None),
     ] {
@@ -106,7 +106,7 @@ async fn responses_failed_stream_retains_confirmed_hidden_round_usage() {
             assert_eq!(failed["usage"]["output_tokens"], output, "{body}");
             assert_eq!(failed["usage"]["total_tokens"], input + output, "{body}");
         } else {
-            // The confirmed rounds omit required Responses detail fields.
+            // One of the confirmed rounds lacked required prompt/completion counts.
             assert!(failed["usage"].is_null(), "{body}");
         }
         assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
@@ -141,6 +141,7 @@ async fn responses_preserve_usage_certainty_without_hidden_rounds() {
         (true, true, true, 73_379, 211),
         (false, true, true, 0, 0),
         (true, true, false, 490, 7),
+        (false, true, false, 490, 7),
         (true, false, true, 490, 0),
     ] {
         let mut model_response = AiResponse::new("usage-response", "in-memory-model");
@@ -193,7 +194,7 @@ async fn responses_preserve_usage_certainty_without_hidden_rounds() {
         } else {
             serde_json::from_slice(&bytes).expect("response JSON")
         };
-        if known && details_known {
+        if known {
             assert_eq!(resource["usage"]["input_tokens"], input);
             assert_eq!(resource["usage"]["output_tokens"], output);
             assert_eq!(resource["usage"]["total_tokens"], input + output);

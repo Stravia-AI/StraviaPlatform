@@ -438,7 +438,7 @@ impl AgentRunner {
             .capability_model_authorizations
             .get(&(record.spec.id.clone(), record.spec.revision))
             .copied();
-        let mut total_usage = Usage::default();
+        let mut total_usage: Option<Usage> = None;
         let mut vendor_publications = Vec::new();
         let mut model_turns = 0_u32;
         let mut tool_calls = 0_u32;
@@ -650,12 +650,12 @@ impl AgentRunner {
                 };
                 hooks.next_round();
             }
-            accumulate_usage(&mut total_usage, &response.usage);
+            let current_usage = accumulate_usage(&mut total_usage, &response.usage);
             if record
                 .spec
                 .budgets
                 .total_tokens
-                .is_some_and(|limit| total_usage.total_tokens > limit)
+                .is_some_and(|limit| current_usage.total_tokens > limit)
             {
                 return Err(AgentRunError::new(
                     "token_limit",
@@ -665,7 +665,7 @@ impl AgentRunner {
             send_event(
                 events,
                 AgentEvent::UsageUpdated {
-                    usage: total_usage.clone(),
+                    usage: current_usage.clone(),
                 },
             )
             .await?;
@@ -691,7 +691,9 @@ impl AgentRunner {
                     record.spec.budgets.finalization_tokens,
                 ) {
                     (Some(total), Some(finalization)) => {
-                        total_usage.total_tokens >= total.saturating_sub(finalization)
+                        total_usage
+                            .as_ref()
+                            .is_some_and(|usage| usage.total_tokens >= total.saturating_sub(finalization))
                     }
                     _ => false,
                 };
@@ -793,7 +795,7 @@ impl AgentRunner {
                         turn_id: turn_id.clone(),
                         completion,
                         output,
-                        usage: total_usage,
+                        usage: total_usage.unwrap_or_default(),
                     };
                     // Validators may durably retain evidence. Once pre-commit starts,
                     // Turn commit owns completion so cancellation cannot orphan that state.
@@ -856,11 +858,12 @@ impl AgentRunner {
                 }
                 Err(error)
                     if repair_attempts < record.spec.repair_attempts
-                        && record
-                            .spec
-                            .budgets
-                            .total_tokens
-                            .is_none_or(|limit| total_usage.total_tokens < limit) =>
+                        && record.spec.budgets.total_tokens.is_none_or(|limit| {
+                            total_usage
+                                .as_ref()
+                                .map_or(0, |usage| usage.total_tokens)
+                                < limit
+                        }) =>
                 {
                     repair_attempts += 1;
                     finalizing = true;
@@ -1081,29 +1084,53 @@ fn user_instruction(text: impl Into<String>) -> AiItem {
     }
 }
 
-fn accumulate_usage(total: &mut Usage, turn: &Usage) {
-    total.prompt_tokens = total.prompt_tokens.saturating_add(turn.prompt_tokens);
-    total.completion_tokens = total
-        .completion_tokens
-        .saturating_add(turn.completion_tokens);
-    total.total_tokens = total.total_tokens.saturating_add(turn.total_tokens);
-    total.cache_read_tokens = add_optional_usage(total.cache_read_tokens, turn.cache_read_tokens);
-    total.cache_creation_tokens =
-        add_optional_usage(total.cache_creation_tokens, turn.cache_creation_tokens);
-    if let Some(turn_tools) = turn.server_tool_use.as_ref() {
-        let tools = total.server_tool_use.get_or_insert_with(Default::default);
-        tools.web_search_requests = tools
-            .web_search_requests
-            .saturating_add(turn_tools.web_search_requests);
-        tools.web_fetch_requests = tools
-            .web_fetch_requests
-            .saturating_add(turn_tools.web_fetch_requests);
+fn accumulate_usage<'a>(total: &'a mut Option<Usage>, turn: &Usage) -> &'a Usage {
+    match total {
+        Some(existing) => {
+            crate::run_usage::add_usage(existing, turn);
+            existing
+        }
+        None => total.insert(turn.clone()),
     }
 }
 
-fn add_optional_usage(total: Option<u32>, turn: Option<u32>) -> Option<u32> {
-    match (total, turn) {
-        (None, None) => None,
-        (left, right) => Some(left.unwrap_or(0).saturating_add(right.unwrap_or(0))),
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn accumulate_usage_preserves_certainty_and_reasoning_tokens() {
+        let mut total = None;
+        let first = Usage {
+            prompt_tokens: 100,
+            completion_tokens: 40,
+            total_tokens: 140,
+            required_components_known: true,
+            cache_read_tokens: Some(20),
+            reasoning_tokens: Some(15),
+            ..Usage::default()
+        };
+        let second = Usage {
+            prompt_tokens: 60,
+            completion_tokens: 25,
+            total_tokens: 85,
+            required_components_known: true,
+            cache_read_tokens: Some(10),
+            reasoning_tokens: Some(5),
+            ..Usage::default()
+        };
+        accumulate_usage(&mut total, &first);
+        let merged = accumulate_usage(&mut total, &second);
+        assert!(merged.required_components_known);
+        assert_eq!(merged.prompt_tokens, 160);
+        assert_eq!(merged.completion_tokens, 65);
+        assert_eq!(merged.total_tokens, 225);
+        assert_eq!(merged.cache_read_tokens, Some(30));
+        assert_eq!(merged.reasoning_tokens, Some(20));
+
+        let unknown = Usage::default();
+        let after_unknown = accumulate_usage(&mut total, &unknown);
+        assert!(!after_unknown.required_components_known);
+        assert_eq!(after_unknown.reasoning_tokens, None);
     }
 }

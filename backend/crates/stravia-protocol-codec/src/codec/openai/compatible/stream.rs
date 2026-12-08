@@ -1140,7 +1140,7 @@ impl OpenAIStreamFormatter {
                     events.push(SseEvent::new(None, chunk.to_string()));
                 }
                 AiStreamDelta::Usage(u) => {
-                    self.usage = u.clone();
+                    crate::accumulator::merge_usage_snapshot(&mut self.usage, u);
                 }
                 AiStreamDelta::StreamError { error } => {
                     let error = serde_json::json!({

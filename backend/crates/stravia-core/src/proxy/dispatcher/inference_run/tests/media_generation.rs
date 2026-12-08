@@ -583,12 +583,22 @@ async fn response_usage_counts_parallel_image_calls_after_retry_without_inventin
         assert_eq!(status, StatusCode::OK, "{response}");
         assert_eq!(fixture.parent_requests.lock().len(), 2);
         assert_eq!(fixture.generation_requests.lock().len(), 3);
-        if !matches!(image_usage, ImageUsage::Complete) {
+        if matches!(image_usage, ImageUsage::Unknown) {
             assert!(response["usage"].is_null(), "{response}");
         } else {
             assert_eq!(response["usage"]["input_tokens"], 2137, "{response}");
             assert_eq!(response["usage"]["output_tokens"], 5004, "{response}");
             assert_eq!(response["usage"]["total_tokens"], 7141, "{response}");
+            if matches!(image_usage, ImageUsage::RequiredOnly) {
+                assert_eq!(
+                    response["usage"]["input_tokens_details"]["cached_tokens"], 0,
+                    "{response}"
+                );
+                assert_eq!(
+                    response["usage"]["output_tokens_details"]["reasoning_tokens"], 0,
+                    "{response}"
+                );
+            }
         }
     }
 }
@@ -617,32 +627,34 @@ async fn response_usage_preserves_unknown_cache_creation_across_internal_calls()
         assert_eq!(status, StatusCode::OK, "{response}");
         assert_eq!(fixture.parent_requests.lock().len(), 2);
         assert_eq!(fixture.generation_requests.lock().len(), 3);
-        if !matches!(image_usage, ImageUsage::RequiredOnly) {
-            assert_eq!(response["usage"]["input_tokens"], 2137, "{response}");
-            assert_eq!(response["usage"]["output_tokens"], 5004, "{response}");
-            assert_eq!(response["usage"]["total_tokens"], 7141, "{response}");
-            if matches!(image_usage, ImageUsage::Complete) {
-                assert_eq!(
-                    response["usage"]["input_tokens_details"]["cache_write_tokens"], 14,
-                    "{response}"
-                );
-            } else {
-                assert!(
-                    response["usage"]["input_tokens_details"]["cache_write_tokens"].is_null(),
-                    "{response}"
-                );
-            }
+        assert_eq!(response["usage"]["input_tokens"], 2137, "{response}");
+        assert_eq!(response["usage"]["output_tokens"], 5004, "{response}");
+        assert_eq!(response["usage"]["total_tokens"], 7141, "{response}");
+        if matches!(image_usage, ImageUsage::Complete) {
             assert_eq!(
-                response["usage"]["input_tokens_details"]["cached_tokens"], 6,
-                "{response}"
-            );
-            assert_eq!(
-                response["usage"]["output_tokens_details"]["reasoning_tokens"], 10,
+                response["usage"]["input_tokens_details"]["cache_write_tokens"], 14,
                 "{response}"
             );
         } else {
-            assert!(response["usage"].is_null(), "{response}");
+            assert!(
+                response["usage"]["input_tokens_details"]["cache_write_tokens"].is_null(),
+                "{response}"
+            );
         }
+        let (expected_cached, expected_reasoning) = if matches!(image_usage, ImageUsage::RequiredOnly)
+        {
+            (0, 0)
+        } else {
+            (6, 10)
+        };
+        assert_eq!(
+            response["usage"]["input_tokens_details"]["cached_tokens"], expected_cached,
+            "{response}"
+        );
+        assert_eq!(
+            response["usage"]["output_tokens_details"]["reasoning_tokens"], expected_reasoning,
+            "{response}"
+        );
 
         let (status, next) = post_responses(
             &fixture,

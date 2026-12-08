@@ -59,7 +59,7 @@ ResponseResource 由 Gateway 管理公开 ID、时间与 lifecycle；`model` 是
 | `metadata` / `store` / `background` | `{}` / `false` / `false` |
 
 合法标准上游明确回报的执行值可用于实际展示；Gateway ID、逻辑模型、客户端的 `store`、`metadata`、`safety_identifier` 与本地生命周期仍由 Gateway 决定。
-同步 JSON 与终态 snapshot 共用用量投影：总量、cached tokens 和 reasoning tokens 都可信才返回完整 `usage`；否则整体为 `null`，显式零不丢失。
+同步 JSON 与终态 snapshot 共用用量投影：输入、输出与总 token 都可信才返回完整 `usage`，缺失的 `cached_tokens` 与 `reasoning_tokens` 按 Open Responses schema 填 `0`（`cache_write_tokens` 仅在已知时输出）；总用量不可信时整体为 `null`，显式零不丢失。
 `text.format.description` 在请求中出现时必须是字符串，符合响应 schema 的 `null` 不作为后续请求参数。
 
 ## SSE 与 WebSocket

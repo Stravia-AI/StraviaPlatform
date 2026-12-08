@@ -354,7 +354,7 @@ impl AnthropicDecoder {
         };
         ai_req.stream = StreamConfig {
             enabled: req.stream,
-            include_usage: false,
+            include_usage: req.stream,
         };
         ai_req.tools = tools_opt;
         ai_req.tool_choice = tool_choice;

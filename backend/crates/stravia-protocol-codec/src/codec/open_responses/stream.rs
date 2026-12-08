@@ -2515,28 +2515,7 @@ impl ResponsesStreamFormatter {
                     }
                 }
                 AiStreamDelta::Usage(u) => {
-                    if u.required_components_known || u.prompt_tokens > 0 {
-                        self.usage.prompt_tokens = u.prompt_tokens;
-                    }
-                    if u.required_components_known || u.total_tokens > 0 {
-                        self.usage.total_tokens = u.total_tokens;
-                    }
-                    if u.required_components_known || u.completion_tokens > 0 {
-                        self.usage.completion_tokens = u.completion_tokens;
-                    }
-                    if u.cache_read_tokens.is_some() {
-                        self.usage.cache_read_tokens = u.cache_read_tokens;
-                    }
-                    if u.cache_creation_tokens.is_some() {
-                        self.usage.cache_creation_tokens = u.cache_creation_tokens;
-                    }
-                    if u.reasoning_tokens.is_some() {
-                        self.usage.reasoning_tokens = u.reasoning_tokens;
-                    }
-                    if u.server_tool_use.is_some() {
-                        self.usage.server_tool_use = u.server_tool_use.clone();
-                    }
-                    self.usage.required_components_known |= u.required_components_known;
+                    crate::accumulator::merge_usage_snapshot(&mut self.usage, u);
                 }
                 AiStreamDelta::StreamError { error } => {
                     if self.completed {

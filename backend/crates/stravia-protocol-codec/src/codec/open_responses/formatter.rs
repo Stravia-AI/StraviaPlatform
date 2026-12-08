@@ -564,15 +564,11 @@ pub fn response_id_from_gateway_item_id(item_id: &str) -> Option<String> {
 }
 
 pub(super) fn format_usage(usage: &stravia_runtime_contract::protocol::ir::usage::Usage) -> Value {
-    let (Some(cached_tokens), Some(reasoning_tokens)) =
-        (usage.cache_read_tokens, usage.reasoning_tokens)
-    else {
-        return Value::Null;
-    };
     if !usage.required_components_known {
         return Value::Null;
     }
-    let mut input_tokens_details = serde_json::json!({"cached_tokens": cached_tokens});
+    let mut input_tokens_details =
+        serde_json::json!({"cached_tokens": usage.cache_read_tokens.unwrap_or(0)});
     if let Some(cache_write_tokens) = usage.cache_creation_tokens {
         input_tokens_details["cache_write_tokens"] = cache_write_tokens.into();
     }
@@ -581,7 +577,7 @@ pub(super) fn format_usage(usage: &stravia_runtime_contract::protocol::ir::usage
         "output_tokens": usage.completion_tokens,
         "total_tokens": usage.total_tokens,
         "input_tokens_details": input_tokens_details,
-        "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
+        "output_tokens_details": {"reasoning_tokens": usage.reasoning_tokens.unwrap_or(0)},
     })
 }
 

@@ -3684,17 +3684,138 @@ fn responses_stream_and_text_controls_project_to_chat_canonical_fields() {
         .encode_request(request)
         .expect("project shared controls")
         .body;
-    assert!(
-        encoded["stream_options"]
-            .get("include_obfuscation")
-            .is_none()
-    );
+    assert_eq!(encoded["stream_options"], json!({"include_usage": true}));
     assert_eq!(encoded["verbosity"], "low");
     assert_eq!(encoded["prompt_cache_key"], "");
     assert_eq!(encoded["prompt_cache_retention"], "24h");
     assert!(encoded.get("text").is_none());
     assert!(encoded.get("background").is_none());
     assert!(encoded.get("unknown_provider_control").is_none());
+}
+
+#[test]
+fn anthropic_and_gemini_streams_request_chat_usage_projection() {
+    let anthropic_to_chat = ProtocolTransform::global()
+        .bind(
+            ANTHROPIC_MESSAGES_2023_06_01,
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        )
+        .expect("registered protocol pair");
+    let anthropic_req = anthropic_to_chat
+        .decode_request(json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 256,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .expect("decode streaming anthropic request");
+    let anthropic_encoded = anthropic_to_chat
+        .encode_request(anthropic_req)
+        .expect("encode anthropic request to chat")
+        .body;
+    assert_eq!(
+        anthropic_encoded["stream_options"],
+        json!({"include_usage": true})
+    );
+
+    let gemini_to_chat = ProtocolTransform::global()
+        .bind(
+            GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        )
+        .expect("registered protocol pair");
+    let gemini_req = crate::codec::google::gemini::decoder::GoogleDecoder
+        .decode_with_model(
+            json!({
+                "contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+            }),
+            "gemini-2.5-pro",
+            true,
+        )
+        .expect("decode streaming gemini request");
+    let gemini_encoded = gemini_to_chat
+        .encode_request(gemini_req)
+        .expect("encode gemini request to chat")
+        .body;
+    assert_eq!(
+        gemini_encoded["stream_options"],
+        json!({"include_usage": true})
+    );
+}
+
+#[test]
+fn openai_stream_formatter_merges_usage_snapshots_without_wiping_fields() {
+    use stravia_runtime_contract::protocol::ir::Usage;
+
+    let mut formatter = crate::codec::openai::compatible::stream::OpenAIStreamFormatter::new();
+    let events = formatter.format_deltas(&[
+        AiStreamDelta::MessageStart {
+            id: "chatcmpl_1".into(),
+            model: "model".into(),
+        },
+        AiStreamDelta::Usage(Usage {
+            prompt_tokens: 100,
+            completion_tokens: 0,
+            total_tokens: 0,
+            required_components_known: false,
+            cache_read_tokens: Some(25),
+            ..Usage::default()
+        }),
+        AiStreamDelta::Usage(Usage {
+            prompt_tokens: 100,
+            completion_tokens: 40,
+            total_tokens: 140,
+            required_components_known: true,
+            reasoning_tokens: Some(12),
+            ..Usage::default()
+        }),
+        AiStreamDelta::Usage(Usage::default()),
+        AiStreamDelta::Done {
+            stop_reason: "stop".into(),
+        },
+    ]);
+    let terminal: Value = events
+        .iter()
+        .filter(|ev| ev.data != "[DONE]")
+        .last()
+        .and_then(|ev| serde_json::from_str(&ev.data).ok())
+        .expect("terminal chat chunk");
+    assert_eq!(
+        terminal["usage"],
+        json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 40,
+            "total_tokens": 140,
+            "prompt_tokens_details": {"cached_tokens": 25},
+            "completion_tokens_details": {"reasoning_tokens": 12}
+        })
+    );
+}
+
+#[test]
+fn gemini_stream_formatter_ignores_default_usage_placeholder() {
+    use stravia_runtime_contract::protocol::ir::Usage;
+
+    let mut formatter = crate::codec::google::gemini::stream::GoogleStreamFormatter::new();
+    let events = formatter.format_deltas(&[
+        AiStreamDelta::MessageStart {
+            id: "gen_1".into(),
+            model: "gemini-2.5-pro".into(),
+        },
+        AiStreamDelta::TextDelta("hello".into()),
+        AiStreamDelta::Usage(Usage::default()),
+        AiStreamDelta::Done {
+            stop_reason: "stop".into(),
+        },
+    ]);
+    let terminal: Value = events
+        .last()
+        .and_then(|ev| serde_json::from_str(&ev.data).ok())
+        .expect("terminal gemini chunk");
+    assert!(
+        terminal.get("usageMetadata").is_none(),
+        "empty default usage must not fabricate zero usageMetadata: {terminal}"
+    );
 }
 
 #[test]

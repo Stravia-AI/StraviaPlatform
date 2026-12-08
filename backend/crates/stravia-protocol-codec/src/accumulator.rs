@@ -542,33 +542,7 @@ impl StreamResponseAccumulator {
                 }
             }
             AiStreamDelta::Usage(usage) => {
-                // 用量帧是快照而非增量；未知字段不抹掉已报告值，明确的零仍可修订。
-                if usage.required_components_known {
-                    self.usage.prompt_tokens = usage.prompt_tokens;
-                    self.usage.completion_tokens = usage.completion_tokens;
-                    self.usage.total_tokens = usage.total_tokens;
-                    self.usage.required_components_known = true;
-                } else if !self.usage.required_components_known {
-                    if usage.prompt_tokens > 0 {
-                        self.usage.prompt_tokens = usage.prompt_tokens;
-                    }
-                    if usage.completion_tokens > 0 {
-                        self.usage.completion_tokens = usage.completion_tokens;
-                    }
-                    if usage.total_tokens > 0 {
-                        self.usage.total_tokens = usage.total_tokens;
-                    }
-                }
-                self.usage.cache_read_tokens =
-                    usage.cache_read_tokens.or(self.usage.cache_read_tokens);
-                self.usage.cache_creation_tokens = usage
-                    .cache_creation_tokens
-                    .or(self.usage.cache_creation_tokens);
-                self.usage.reasoning_tokens =
-                    usage.reasoning_tokens.or(self.usage.reasoning_tokens);
-                if let Some(server_tool_use) = &usage.server_tool_use {
-                    self.usage.server_tool_use = Some(server_tool_use.clone());
-                }
+                merge_usage_snapshot(&mut self.usage, usage);
             }
             AiStreamDelta::ResponseTerminal {
                 status,
@@ -1297,6 +1271,52 @@ fn reconcile_completed_item(
         }
     }
     completed
+}
+
+/// Merge an upstream usage snapshot into `target`.
+///
+/// Usage frames are snapshots rather than additive increments: unknown fields
+/// never erase previously reported counts, while a complete snapshot
+/// (`required_components_known == true`) can revise counts including an
+/// explicit zero. Returns `true` when `incoming` carries any observed usage
+/// signal rather than an empty `Usage::default()` placeholder.
+pub(crate) fn merge_usage_snapshot(target: &mut Usage, incoming: &Usage) -> bool {
+    let observed = incoming.required_components_known
+        || incoming.prompt_tokens > 0
+        || incoming.completion_tokens > 0
+        || incoming.total_tokens > 0
+        || incoming.cache_read_tokens.is_some()
+        || incoming.cache_creation_tokens.is_some()
+        || incoming.reasoning_tokens.is_some()
+        || incoming.server_tool_use.is_some();
+    if !observed {
+        return false;
+    }
+    if incoming.required_components_known {
+        target.prompt_tokens = incoming.prompt_tokens;
+        target.completion_tokens = incoming.completion_tokens;
+        target.total_tokens = incoming.total_tokens;
+        target.required_components_known = true;
+    } else if !target.required_components_known {
+        if incoming.prompt_tokens > 0 {
+            target.prompt_tokens = incoming.prompt_tokens;
+        }
+        if incoming.completion_tokens > 0 {
+            target.completion_tokens = incoming.completion_tokens;
+        }
+        if incoming.total_tokens > 0 {
+            target.total_tokens = incoming.total_tokens;
+        }
+    }
+    target.cache_read_tokens = incoming.cache_read_tokens.or(target.cache_read_tokens);
+    target.cache_creation_tokens = incoming
+        .cache_creation_tokens
+        .or(target.cache_creation_tokens);
+    target.reasoning_tokens = incoming.reasoning_tokens.or(target.reasoning_tokens);
+    if let Some(server_tool_use) = &incoming.server_tool_use {
+        target.server_tool_use = Some(server_tool_use.clone());
+    }
+    true
 }
 
 pub fn ensure_tool_index(tool_calls: &mut Vec<Option<ToolCall>>, index: usize) {

@@ -195,7 +195,7 @@ impl ResponsesDecoder {
         };
         ai_req.stream = StreamConfig {
             enabled: stream,
-            include_usage: false,
+            include_usage: stream,
         };
         ai_req.tools = tools;
         ai_req.tool_choice = tool_choice;

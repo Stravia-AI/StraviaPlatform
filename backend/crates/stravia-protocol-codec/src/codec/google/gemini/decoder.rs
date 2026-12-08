@@ -274,7 +274,7 @@ impl GoogleDecoder {
         };
         ai_req.stream = StreamConfig {
             enabled: stream,
-            include_usage: false,
+            include_usage: stream,
         };
         ai_req.tools = tools_opt;
         ai_req.tool_choice = req.tool_config.as_ref().and_then(decode_tool_choice);

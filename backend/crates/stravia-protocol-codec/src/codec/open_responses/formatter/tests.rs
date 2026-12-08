@@ -225,8 +225,39 @@ fn formats_optional_usage_as_unknown_or_explicit_zero() {
 
     for (known, cached, reasoning, cache_write, expected) in [
         (false, Some(4), Some(2), Some(5), serde_json::json!(null)),
-        (true, None, Some(2), Some(5), serde_json::json!(null)),
-        (true, Some(4), None, Some(5), serde_json::json!(null)),
+        (
+            true,
+            None,
+            None,
+            None,
+            serde_json::json!({
+                "input_tokens": 12, "output_tokens": 3, "total_tokens": 15,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 0}
+            }),
+        ),
+        (
+            true,
+            None,
+            Some(2),
+            Some(5),
+            serde_json::json!({
+                "input_tokens": 12, "output_tokens": 3, "total_tokens": 15,
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 5},
+                "output_tokens_details": {"reasoning_tokens": 2}
+            }),
+        ),
+        (
+            true,
+            Some(4),
+            None,
+            Some(5),
+            serde_json::json!({
+                "input_tokens": 12, "output_tokens": 3, "total_tokens": 15,
+                "input_tokens_details": {"cached_tokens": 4, "cache_write_tokens": 5},
+                "output_tokens_details": {"reasoning_tokens": 0}
+            }),
+        ),
         (
             true,
             Some(0),

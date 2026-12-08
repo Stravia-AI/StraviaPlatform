@@ -698,9 +698,7 @@ impl ModelLegConsume {
                 self.faulted = true;
                 return SealOutcome::Failed(LegFailure::Reconcile(error));
             }
-            if response.usage.prompt_tokens == 0 && response.usage.completion_tokens == 0 {
-                response.usage = completed.usage;
-            }
+            reconcile_completed_usage(&mut response.usage, &completed.usage);
             if response.stop_reason.is_none() {
                 response.stop_reason = completed.stop_reason;
             }
@@ -1036,6 +1034,42 @@ pub(super) fn terminal_deltas_failed(deltas: &[AiStreamDelta]) -> bool {
             AiStreamDelta::StreamError { .. } | AiStreamDelta::UnexpectedEof
         )
     })
+}
+
+fn reconcile_completed_usage(
+    streamed: &mut stravia_runtime_contract::protocol::ir::Usage,
+    completed: &stravia_runtime_contract::protocol::ir::Usage,
+) {
+    if !streamed.required_components_known {
+        if completed.required_components_known {
+            streamed.prompt_tokens = completed.prompt_tokens;
+            streamed.completion_tokens = completed.completion_tokens;
+            streamed.total_tokens = completed.total_tokens;
+            streamed.required_components_known = true;
+        } else {
+            if streamed.prompt_tokens == 0 && completed.prompt_tokens > 0 {
+                streamed.prompt_tokens = completed.prompt_tokens;
+            }
+            if streamed.completion_tokens == 0 && completed.completion_tokens > 0 {
+                streamed.completion_tokens = completed.completion_tokens;
+            }
+            if streamed.total_tokens == 0 && completed.total_tokens > 0 {
+                streamed.total_tokens = completed.total_tokens;
+            }
+        }
+    }
+    if streamed.cache_read_tokens.is_none() {
+        streamed.cache_read_tokens = completed.cache_read_tokens;
+    }
+    if streamed.cache_creation_tokens.is_none() {
+        streamed.cache_creation_tokens = completed.cache_creation_tokens;
+    }
+    if streamed.reasoning_tokens.is_none() {
+        streamed.reasoning_tokens = completed.reasoning_tokens;
+    }
+    if streamed.server_tool_use.is_none() {
+        streamed.server_tool_use = completed.server_tool_use.clone();
+    }
 }
 
 fn transform_stream_deltas(
@@ -1475,5 +1509,44 @@ mod tests {
             .await;
         assert!(matches!(outcome, SealOutcome::Ready));
         assert_eq!(leg.upstream_response_id.as_deref(), Some("resp-4"));
+    }
+
+    #[test]
+    fn reconcile_completed_usage_upgrades_partial_and_preserves_explicit_zero() {
+        use stravia_runtime_contract::protocol::ir::Usage;
+
+        let mut partial = Usage {
+            prompt_tokens: 120,
+            completion_tokens: 0,
+            total_tokens: 0,
+            required_components_known: false,
+            cache_read_tokens: Some(30),
+            ..Usage::default()
+        };
+        let completed = Usage {
+            prompt_tokens: 120,
+            completion_tokens: 45,
+            total_tokens: 165,
+            required_components_known: true,
+            reasoning_tokens: Some(10),
+            ..Usage::default()
+        };
+        reconcile_completed_usage(&mut partial, &completed);
+        assert!(partial.required_components_known);
+        assert_eq!(partial.prompt_tokens, 120);
+        assert_eq!(partial.completion_tokens, 45);
+        assert_eq!(partial.total_tokens, 165);
+        assert_eq!(partial.cache_read_tokens, Some(30));
+        assert_eq!(partial.reasoning_tokens, Some(10));
+
+        let mut explicit_zero = Usage {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            required_components_known: true,
+            ..Usage::default()
+        };
+        reconcile_completed_usage(&mut explicit_zero, &Usage::default());
+        assert!(explicit_zero.required_components_known);
     }
 }

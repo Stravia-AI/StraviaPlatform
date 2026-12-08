@@ -256,6 +256,7 @@ async fn execute_text_task_with_authorization(
     request.instructions = Some(spec.instructions);
     request.generation.max_tokens = spec.max_tokens;
     request.stream.enabled = true;
+    request.stream.include_usage = true;
     request.tools = None;
     request.parallel_tool_calls = None;
     // Only override reasoning.level when the task specifies one; `None` lets the
