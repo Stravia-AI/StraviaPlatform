@@ -325,75 +325,134 @@ function onkeydown(event: KeyboardEvent) {
           {/if}
         {/if}
       </Svg>
-      <Tooltip.Root context={chart} motion="none" fadeDuration={0} props={{ root: { role: 'tooltip' } }}>
+      <Tooltip.Root
+        context={chart}
+        variant="none"
+        contained="window"
+        motion="none"
+        fadeDuration={0}
+        props={{ root: { role: 'tooltip' } }}
+        class="rounded-lg border border-border bg-popover px-3 py-2.5 text-popover-foreground shadow-md">
         {#snippet children({ data: point }: { data: AvailabilityChartPoint })}
-          <div class="max-w-[calc(100vw-2rem)] font-technical text-xs whitespace-normal tabular-nums">
-            <p class="mb-1">{formatBucket(point.bucket)}</p>
-            {#if mode === 'upstream'}
-              <dl class="grid grid-cols-[auto_auto] gap-x-3 gap-y-1">
-                <dt>{m.stats_upstream_success_rate()}</dt>
-                <dd class="text-right">{rateText(point.upstreamAttemptSuccess)}</dd>
-                <dt>{m.stats_upstream_attempts()}</dt>
-                <dd class="text-right">{formatCompactCount(point.upstreamRequests)}</dd>
-                <dt>{m.stats_upstream_errors()}</dt>
-                <dd class="text-right">{formatCompactCount(point.upstreamErrors)}</dd>
+          {#if mode === 'upstream'}
+            <div class="w-max min-w-[min(12.5rem,calc(100vw-3.5rem))] max-w-[min(18rem,calc(100vw-3.5rem))] text-xs">
+              <p class="mb-2 border-b border-border/70 pb-1.5 font-technical font-medium text-foreground tabular-nums">
+                {formatBucket(point.bucket)}
+              </p>
+              <dl class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1.5">
+                <dt class="flex items-center gap-2 font-sans text-foreground">
+                  <span class="w-4 shrink-0 border-t-2 border-chart-1" aria-hidden="true"></span>
+                  <span>{m.stats_upstream_success_rate()}</span>
+                </dt>
+                <dd class="text-right font-technical font-semibold text-foreground tabular-nums">
+                  {rateText(point.upstreamAttemptSuccess)}
+                </dd>
+                <dt class="font-sans text-muted-foreground">{m.stats_upstream_attempts()}</dt>
+                <dd class="text-right font-technical text-foreground tabular-nums">
+                  {formatCompactCount(point.upstreamRequests)}
+                </dd>
+                <dt class="font-sans text-muted-foreground">{m.stats_upstream_errors()}</dt>
+                <dd
+                  class={[
+                    'text-right font-technical tabular-nums',
+                    point.upstreamErrors > 0 ? 'font-medium text-destructive' : 'text-muted-foreground',
+                  ]}>
+                  {formatCompactCount(point.upstreamErrors)}
+                </dd>
               </dl>
-            {:else}
-              <dl class="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-x-3 gap-y-1">
-                <dt>{m.stats_final_success_rate()}</dt>
-                <dd class="text-right">
-                  <span class="block">{rateText(point.final)}</span>
-                  <span class="block text-muted-foreground">
+            </div>
+          {:else}
+            <div class="@container w-[min(21rem,calc(100vw-3.5rem))] text-xs whitespace-normal">
+              <p class="mb-2 border-b border-border/70 pb-1.5 font-technical font-medium text-foreground tabular-nums">
+                {formatBucket(point.bucket)}
+              </p>
+              <dl class="space-y-2">
+                <div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-0.5">
+                  <dt class="flex items-center gap-2 font-sans text-foreground">
+                    <span class="w-4 shrink-0 border-t-2 border-chart-1" aria-hidden="true"></span>
+                    <span>{m.stats_final_success_rate()}</span>
+                  </dt>
+                  <dd class="text-right font-technical font-semibold text-foreground tabular-nums">
+                    {rateText(point.final)}
+                  </dd>
+                  <dd
+                    class="col-span-2 pl-6 font-sans text-[11px] leading-snug text-pretty text-muted-foreground tabular-nums">
                     {m.stats_availability_final_reading({
                       failed: formatCompactCount(point.failedRequests),
                       total: formatCompactCount(point.terminalRequests),
                     })}
-                  </span>
-                </dd>
-                <dt>{m.stats_first_pass_success_rate()}</dt>
-                <dd class="text-right">
-                  <span class="block">{rateText(point.firstPass)}</span>
+                  </dd>
+                </div>
+                <div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-0.5">
+                  <dt class="flex items-center gap-2 font-sans text-foreground">
+                    <span class="w-4 shrink-0 border-t-2 border-dashed border-chart-2" aria-hidden="true"></span>
+                    <span>{m.stats_first_pass_success_rate()}</span>
+                  </dt>
+                  <dd class="text-right font-technical font-semibold text-foreground tabular-nums">
+                    {rateText(point.firstPass)}
+                  </dd>
                   {#if point.firstPass != null}
-                    <span class="block text-muted-foreground">
+                    <dd
+                      class="col-span-2 pl-6 font-sans text-[11px] leading-snug text-pretty text-muted-foreground tabular-nums">
                       {m.stats_availability_first_pass_reading({
                         passed: formatCompactCount(
                           point.terminalRequests - point.failedRequests - point.recoveredRequests,
                         ),
                         total: formatCompactCount(point.terminalRequests),
                       })}
-                    </span>
+                    </dd>
                   {/if}
-                </dd>
-                <dt>{m.stats_recovered_request_count()}</dt>
-                <dd class="text-right">
-                  {#if point.firstPass == null}
-                    <span class="block">—</span>
-                  {:else}
-                    <span class="block">
+                </div>
+                <div
+                  class="flex flex-col gap-y-0.5 pt-0.5 @[18rem]:flex-row @[18rem]:items-center @[18rem]:justify-between @[18rem]:gap-x-3">
+                  <dt class="flex items-center gap-2 font-sans text-muted-foreground">
+                    <span
+                      class="h-2 w-4 shrink-0 rounded-[2px] border border-chart-2/40 bg-chart-2/20"
+                      aria-hidden="true"></span>
+                    <span>{m.stats_recovered_request_count()}</span>
+                  </dt>
+                  <dd
+                    class={[
+                      'pl-6 font-sans tabular-nums @[18rem]:pl-0 @[18rem]:text-right',
+                      point.firstPass != null && point.recoveredRequests > 0
+                        ? 'text-foreground'
+                        : 'text-muted-foreground',
+                    ]}>
+                    {#if point.firstPass == null}
+                      —
+                    {:else}
                       {m.stats_recovery_gain({
                         count: formatCompactCount(point.recoveredRequests),
                         points: gainText(point.recoveryGainPoints),
                       })}
-                    </span>
-                  {/if}
-                </dd>
-                <dt>{m.stats_upstream_attempts()}</dt>
-                <dd class="text-right">
-                  <span class="block">{formatCompactCount(point.upstreamRequests)}</span>
-                  <span class="block text-muted-foreground">
+                    {/if}
+                  </dd>
+                </div>
+              </dl>
+              {#if point.firstPass == null && point.final != null}
+                <p
+                  class="mt-2 border-t border-border/70 pt-1.5 font-sans text-[11px] leading-snug text-pretty text-muted-foreground">
+                  {m.stats_recovery_unknown_reading()}
+                </p>
+              {/if}
+              <div class="mt-2.5 border-t border-border/70 pt-2">
+                <dl class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-0.5">
+                  <dt class="font-sans text-muted-foreground">{m.stats_upstream_attempts()}</dt>
+                  <dd class="text-right font-technical font-medium text-foreground tabular-nums">
+                    {formatCompactCount(point.upstreamRequests)}
+                  </dd>
+                  <dd
+                    class="col-span-2 font-sans text-[11px] leading-snug text-pretty text-muted-foreground tabular-nums">
                     {m.stats_upstream_attempt_success_rate()}: {rateText(point.upstreamAttemptSuccess)} ·
                     {m.stats_availability_upstream_reading({
                       errors: formatCompactCount(point.upstreamErrors),
                       total: formatCompactCount(point.upstreamRequests),
                     })}
-                  </span>
-                </dd>
-              </dl>
-              {#if point.firstPass == null && point.final != null}
-                <p class="mt-1 max-w-64 text-pretty text-muted-foreground">{m.stats_recovery_unknown_reading()}</p>
-              {/if}
-            {/if}
-          </div>
+                  </dd>
+                </dl>
+              </div>
+            </div>
+          {/if}
         {/snippet}
       </Tooltip.Root>
     {/snippet}

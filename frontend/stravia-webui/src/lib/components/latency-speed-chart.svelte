@@ -245,21 +245,34 @@ function metricValue(value: number | null, unit: string): string {
             aria-hidden="true" />
         {/if}
       </Svg>
-      <Tooltip.Root context={chart} motion="none" fadeDuration={0} props={{ root: { role: 'tooltip' } }}>
+      <Tooltip.Root
+        context={chart}
+        variant="none"
+        contained="window"
+        motion="none"
+        fadeDuration={0}
+        props={{ root: { role: 'tooltip' } }}
+        class="rounded-lg border border-border bg-popover px-3 py-2.5 text-popover-foreground shadow-md">
         {#snippet children({ data: point }: { data: LatencyChartPoint })}
-          <div class="font-technical text-xs tabular-nums">
-            <p class="mb-1">{formatBucket(point.bucket)}</p>
-            <dl class="grid grid-cols-[auto_auto] gap-x-3 gap-y-1">
-              <dt class="flex items-center gap-1.5">
-                <span class="w-3 shrink-0 border-t-2 border-chart-2" aria-hidden="true"></span>
-                {m.stats_first_token_latency()}
+          <div class="w-max min-w-[min(12rem,calc(100vw-3.5rem))] max-w-[min(18rem,calc(100vw-3.5rem))] text-xs">
+            <p class="mb-2 border-b border-border/70 pb-1.5 font-technical font-medium text-foreground tabular-nums">
+              {formatBucket(point.bucket)}
+            </p>
+            <dl class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1.5">
+              <dt class="flex items-center gap-2 font-sans text-foreground">
+                <span class="w-4 shrink-0 border-t-2 border-chart-2" aria-hidden="true"></span>
+                <span>{m.stats_first_token_latency()}</span>
               </dt>
-              <dd class="text-right">{metricValue(point.firstToken, 's')}</dd>
-              <dt class="flex items-center gap-1.5">
-                <span class="w-3 shrink-0 border-t-2 border-dashed border-chart-1" aria-hidden="true"></span>
-                {m.stats_tps()}
+              <dd class="text-right font-technical font-medium text-foreground tabular-nums">
+                {metricValue(point.firstToken, 's')}
+              </dd>
+              <dt class="flex items-center gap-2 font-sans text-foreground">
+                <span class="w-4 shrink-0 border-t-2 border-dashed border-chart-1" aria-hidden="true"></span>
+                <span>{m.stats_tps()}</span>
               </dt>
-              <dd class="text-right">{metricValue(point.outputTps, 'tok/s')}</dd>
+              <dd class="text-right font-technical font-medium text-foreground tabular-nums">
+                {metricValue(point.outputTps, 'tok/s')}
+              </dd>
             </dl>
           </div>
         {/snippet}
