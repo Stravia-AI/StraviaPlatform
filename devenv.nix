@@ -41,17 +41,21 @@ let
   patchCrate = pkgs.callPackage ./nix/patch-crate.nix { };
   workspaceInit = pkgs.writeScript "stravia-workspace-init" ''
     #!${lib.getExe pkgs.python3}
+    from concurrent.futures import ThreadPoolExecutor
     import errno
     import fcntl
     import json
     import os
     from pathlib import Path
+    import shutil
     import socket
     import subprocess
     import sys
     import tempfile
 
     root = Path(os.environ["DEVENV_ROOT"]).resolve(strict=True)
+    devenv_state = Path(os.environ["DEVENV_STATE"])
+    devenv_state.mkdir(parents=True, exist_ok=True)
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     registry_directory = state / "stravia/devenv"
     registry_directory.mkdir(parents=True, exist_ok=True)
@@ -89,7 +93,12 @@ let
                     break
             else:
                 raise SystemExit("No free Stravia development server port available")
-        print(allocations[str(root)])
+        assigned_port = allocations[str(root)]
+        with tempfile.TemporaryDirectory(dir=devenv_state) as temporary:
+            staged_port = Path(temporary) / "stravia-port"
+            staged_port.write_text(f"{assigned_port}\n")
+            staged_port.replace(devenv_state / "stravia-port")
+        print(assigned_port)
 
     if not (root / ".git").is_file():
         raise SystemExit(0)
@@ -101,9 +110,21 @@ let
     if root.samefile(main):
         raise SystemExit(0)
 
+    bcachefs_bin = shutil.which("bcachefs")
+    if not bcachefs_bin and os.access("/run/current-system/sw/bin/bcachefs", os.X_OK):
+        bcachefs_bin = "/run/current-system/sw/bin/bcachefs"
+
+    def copy_tree(pair):
+        original, copied = pair
+        copied.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([
+            "${pkgs.coreutils}/bin/cp", "--archive", "--reflink=always",
+            "--", str(original), str(copied),
+        ], check=True)
+
     print("Checking linked worktree initialization", file=sys.stderr, flush=True)
     # 锁文件保留原 inode，避免等待者与新进程锁住不同文件。
-    with (Path(os.environ["DEVENV_STATE"]) / "worktree-init.lock").open("a") as lock:
+    with (devenv_state / "worktree-init.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for name in (".stravia-dev", "target"):
             source = main / name
@@ -114,29 +135,47 @@ let
             # 临时副本与目标同文件系统；失败不发布半成品，也不覆盖并发创建的目标。
             with tempfile.TemporaryDirectory(prefix=".devenv-worktree-init-", dir=root) as temporary:
                 staged = Path(temporary) / name
-                if name == "target":
-                    # reflink 仍逐文件创建元数据；只预热构建依赖与 Wasm 成品。
-                    caches = (
-                        "patch",
-                        "debug/deps", "debug/.fingerprint", "debug/build",
-                        "release/deps", "release/.fingerprint", "release/build",
-                        "vendor-plugins", "vendor-plugins-all",
+                resolved_source = source.resolve()
+                snapshotted = False
+                if bcachefs_bin:
+                    # 源目录是 bcachefs subvolume 时用 O(1) snapshot；非 subvolume 静默回退 reflink。
+                    result = subprocess.run(
+                        [bcachefs_bin, "subvolume", "snapshot", str(resolved_source), str(staged)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
                     )
-                    staged.mkdir()
-                    copies = [(source / cache, staged / cache) for cache in caches
-                              if (source / cache).is_dir()]
-                else:
-                    copies = [(source.resolve(), staged)]
-                for original, copied in copies:
-                    copied.parent.mkdir(parents=True, exist_ok=True)
-                    subprocess.run([
-                        "${pkgs.coreutils}/bin/cp", "--archive", "--reflink=always",
-                        "--", str(original), str(copied),
-                    ], check=True)
+                    snapshotted = result.returncode == 0
+                if not snapshotted:
+                    if name == "target":
+                        # reflink 仍逐文件创建元数据；只预热构建依赖与 Wasm 成品。
+                        caches = (
+                            "patch",
+                            "debug/deps", "debug/.fingerprint", "debug/build",
+                            "release/deps", "release/.fingerprint", "release/build",
+                            "vendor-plugins", "vendor-plugins-all",
+                        )
+                        staged.mkdir()
+                        copies = [(source / cache, staged / cache) for cache in caches
+                                  if (source / cache).is_dir()]
+                    else:
+                        copies = [(resolved_source, staged)]
+                    if len(copies) > 1:
+                        with ThreadPoolExecutor(max_workers=min(4, len(copies))) as pool:
+                            for _ in pool.map(copy_tree, copies):
+                                pass
+                    elif copies:
+                        copy_tree(copies[0])
                 subprocess.run([
                     "${pkgs.coreutils}/bin/mv", "--no-clobber", "--no-target-directory",
                     "--", str(staged), str(destination),
                 ], check=True)
+        # 复用主 worktree 的 prepare-crates 校验摘要，避免内容未变时重复执行 cargo patch-crate --force。
+        src_checksum = main / ".task/checksum/prepare-crates"
+        dst_checksum = root / ".task/checksum/prepare-crates"
+        if (root / "target/patch").is_dir() and src_checksum.is_file() and not os.path.lexists(dst_checksum):
+            dst_checksum.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_checksum, dst_checksum)
+        (devenv_state / "worktree-initialized").touch()
   '';
 in
 {
@@ -151,6 +190,7 @@ in
 
   config = {
     stdenv = nativeStdenv;
+    cachix.enable = false;
 
     assertions = [
       {
@@ -207,9 +247,59 @@ in
 
     # 放在实际 shell hook 中，避免 CLI 忽略初始化 task 的失败后继续启动。
     enterShell = ''
-      STRAVIA_PORT="$(${workspaceInit})" || exit $?
+      _stravia_port_file="$DEVENV_STATE/stravia-port"
+      _stravia_need_init=0
+      if [ ! -s "$_stravia_port_file" ]; then
+        _stravia_need_init=1
+      elif [ -f "$DEVENV_ROOT/.git" ] && { [ ! -f "$DEVENV_STATE/worktree-initialized" ] || [ ! -e "$DEVENV_ROOT/target" ]; }; then
+        _stravia_need_init=1
+      fi
+      if [ "$_stravia_need_init" -eq 1 ]; then
+        STRAVIA_PORT="$(${workspaceInit})" || exit $?
+      else
+        read -r STRAVIA_PORT < "$_stravia_port_file" || exit $?
+      fi
       export STRAVIA_PORT
-      (cd "$DEVENV_ROOT" && task prepare:crates) || exit $?
+      unset _stravia_port_file _stravia_need_init
+
+      _stravia_patch_stamp="$DEVENV_STATE/prepare-crates.ok"
+      _stravia_need_prepare=0
+      if [ ! -f "$_stravia_patch_stamp" ]; then
+        _stravia_need_prepare=1
+      else
+        for _stravia_input in "$DEVENV_ROOT/Cargo.toml" "$DEVENV_ROOT/Cargo.lock" "$DEVENV_ROOT/Taskfile.yml"; do
+          if [ -e "$_stravia_input" ] && [ "$_stravia_input" -nt "$_stravia_patch_stamp" ]; then
+            _stravia_need_prepare=1
+            break
+          fi
+        done
+      fi
+      if [ "$_stravia_need_prepare" -eq 0 ]; then
+        _stravia_patch_found=0
+        for _stravia_patch in "$DEVENV_ROOT"/patches/*+*.patch; do
+          [ -e "$_stravia_patch" ] || break
+          _stravia_patch_found=1
+          if [ "$_stravia_patch" -nt "$_stravia_patch_stamp" ]; then
+            _stravia_need_prepare=1
+            break
+          fi
+          _stravia_crate="''${_stravia_patch##*/}"
+          _stravia_crate="''${_stravia_crate%.patch}"
+          _stravia_crate="''${_stravia_crate/+/-}"
+          if [ ! -s "$DEVENV_ROOT/target/patch/$_stravia_crate/Cargo.toml" ]; then
+            _stravia_need_prepare=1
+            break
+          fi
+        done
+        if [ "$_stravia_patch_found" -eq 0 ]; then
+          _stravia_need_prepare=1
+        fi
+      fi
+      if [ "$_stravia_need_prepare" -eq 1 ]; then
+        (cd "$DEVENV_ROOT" && task prepare:crates) || exit $?
+        mkdir -p "$DEVENV_STATE" && touch "$_stravia_patch_stamp"
+      fi
+      unset _stravia_patch_stamp _stravia_need_prepare _stravia_input _stravia_patch _stravia_patch_found _stravia_crate
     '' + lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
       # 未安装到系统目录的 GTK schema 仍须能被桌面进程找到。
       export XDG_DATA_DIRS="${lib.makeSearchPath "share/gsettings-schemas/${pkgs.gtk3.name}" [ pkgs.gtk3 ]}:${lib.makeSearchPath "share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}" [ pkgs.gsettings-desktop-schemas ]}:''${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"

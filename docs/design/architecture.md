@@ -334,7 +334,7 @@ Flake 同次构建并嵌入生产 WebUI、翻译和随包官方 Wasm Vendor；�
 
 Linux 开发可在根目录运行 `devenv shell`，工具链以 `devenv.nix`、`rust-toolchain.toml` 和 `package.json` 为准。
 使用 direnv 时先审阅 `.envrc` 再 `direnv allow`。进入环境不会自动安装工作区依赖或启动服务；开发入口见 [Taskfile](../../Taskfile.yml)。
-跨 worktree 预热只补齐缺少的目录；本地状态可能含凭据，复制前停止源实例和构建，不把 reflink 文件复制视为在线数据库备份，也不假定外部 PostgreSQL/Redis 已隔离。
+跨 worktree 预热只补齐缺少的目录：源目录为 bcachefs subvolume 时优先用 `bcachefs subvolume snapshot` 瞬间预热，否则回退 `cp --reflink=always` 选择性复制。本地状态可能含凭据，复制或快照前停止源实例和构建，不把文件复制或快照视为在线数据库备份，也不假定外部 PostgreSQL/Redis 已隔离。
 
 直接运行 Cargo 前执行：
 

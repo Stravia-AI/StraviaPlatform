@@ -1,7 +1,7 @@
 {
   "worktree": {
-    "setup": "set -euo pipefail\nexport __NIXOS_SET_ENVIRONMENT_DONE=1\nexport XDG_RUNTIME_DIR=\"/run/user/$(id -u)\"\ndirenv allow\ndirenv exec . devenv up -d\ndevenv processes wait --timeout 120",
-    "teardown": "export __NIXOS_SET_ENVIRONMENT_DONE=1\nexport XDG_RUNTIME_DIR=\"/run/user/$(id -u)\"\nif devenv processes list >/dev/null 2>&1; then devenv processes down; fi"
+    "setup": "set -euo pipefail\nexport __NIXOS_SET_ENVIRONMENT_DONE=1\nexport XDG_RUNTIME_DIR=\"/run/user/$(id -u)\"\ndirenv allow\nNIX_CONFIG=\"substitute = false\" devenv up -d || devenv up -d\ndevenv processes wait --timeout 120",
+    "teardown": "export __NIXOS_SET_ENVIRONMENT_DONE=1\nexport XDG_RUNTIME_DIR=\"/run/user/$(id -u)\"\nif devenv processes list >/dev/null 2>&1; then devenv processes down; fi\nif [ -f .git ]; then\n  bcachefs_bin=\"$(command -v bcachefs 2>/dev/null || ([ -x /run/current-system/sw/bin/bcachefs ] && echo /run/current-system/sw/bin/bcachefs) || true)\"\n  if [ -n \"$bcachefs_bin\" ]; then\n    for d in target .stravia-dev; do\n      [ -d \"$d\" ] && \"$bcachefs_bin\" subvolume delete \"$d\" >/dev/null 2>&1 || true\n    done\n  fi\nfi"
   },
   "metadataGeneration": {
     "commitMessage": {
