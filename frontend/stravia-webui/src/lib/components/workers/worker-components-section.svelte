@@ -3,9 +3,11 @@ import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
+import CheckIcon from '@lucide/svelte/icons/check'
 import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
 import CircleCheckIcon from '@lucide/svelte/icons/circle-check'
 import CircleXIcon from '@lucide/svelte/icons/circle-x'
+import CopyIcon from '@lucide/svelte/icons/copy'
 import DownloadIcon from '@lucide/svelte/icons/download'
 import InfoIcon from '@lucide/svelte/icons/info'
 import PlusIcon from '@lucide/svelte/icons/plus'
@@ -13,10 +15,13 @@ import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 import StethoscopeIcon from '@lucide/svelte/icons/stethoscope'
 import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
+import XIcon from '@lucide/svelte/icons/x'
+import { onDestroy } from 'svelte'
 import { toast } from 'svelte-sonner'
 
 import { admin, isResourceConflictError } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { copyText } from '#lib/clipboard.js'
 import { hasBrowserCapabilitySignal, isMacOsManagedSidecar } from '#lib/desktop-worker.js'
 import { formatBytes } from '#lib/format.js'
 import { localeState } from '#lib/localization.svelte.js'
@@ -30,23 +35,28 @@ import type {
 import {
   componentProgressPercent,
   componentStageLabel,
+  formatComponentJobMessage,
   type LiveComponentJobState,
 } from '#lib/worker-models-workspace.js'
-import { buildPreflightReportSummary } from '#lib/worker-preflight.js'
+import {
+  buildPreflightReportSummary,
+  formatRawPreflightDiagnostics,
+  resolveWorkerComponentPresentation,
+  tokenizePreflightText,
+} from '#lib/worker-preflight.js'
 import { formatAcceleratorBackend } from '#lib/workers.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
-import TechnicalValue from '#lib/components/technical-value.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
-import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Progress } from '#lib/components/ui/progress/index.js'
 import { SegmentedControl, type SegmentedControlOption } from '#lib/components/ui/segmented-control/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
+import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 
 interface Props {
   worker: WorkerDetailView
@@ -84,6 +94,37 @@ let selectedVariants = $state<Record<string, string>>({})
 let preflightByComponent = $state<Record<string, ComponentPreflightResult>>({})
 let preflightingId = $state<string | null>(null)
 let installingId = $state<string | null>(null)
+let copiedKey = $state<string | null>(null)
+let copiedTimer: ReturnType<typeof setTimeout> | undefined
+let disposed = false
+
+onDestroy(() => {
+  disposed = true
+  clearTimeout(copiedTimer)
+})
+
+function dismissPreflight(componentId: string): void {
+  const next = { ...preflightByComponent }
+  delete next[componentId]
+  preflightByComponent = next
+}
+
+async function copyDiagnosticText(key: string, text: string, event: MouseEvent): Promise<void> {
+  const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : document.body
+  try {
+    await copyText(text, trigger)
+    if (disposed) return
+    copiedKey = key
+    clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => {
+      if (!disposed && copiedKey === key) copiedKey = null
+    }, 1500)
+    toast.success(m.common_copied_clipboard())
+  } catch {
+    if (disposed) return
+    toast.error(m.common_not_copy_clipboard())
+  }
+}
 
 // Uninstall confirmation + 409 resource_in_use handling
 let uninstallTarget = $state<WorkerComponentItem | null>(null)
@@ -129,6 +170,7 @@ async function runPreflight(item: WorkerComponentItem): Promise<void> {
   if (actionsDisabled || preflightingId) return
   const variant = resolveSelectedVariant(item)
   const variantOption = item.available_variants.find((v) => v.variant === variant)
+  const displayTitle = resolveWorkerComponentPresentation(item, locale).title
   preflightingId = item.component_id
   try {
     const result = await admin.workers.components.preflight(worker.id, item.component_id, {
@@ -138,9 +180,9 @@ async function runPreflight(item: WorkerComponentItem): Promise<void> {
     })
     preflightByComponent = { ...preflightByComponent, [item.component_id]: result }
     if (result.passed) {
-      toast.success(m.workers_comp_preflight_passed_toast({ name: item.display_name }))
+      toast.success(m.workers_comp_preflight_passed_toast({ name: displayTitle }))
     } else {
-      toast.warning(m.workers_comp_preflight_failed_toast({ name: item.display_name }))
+      toast.warning(m.workers_comp_preflight_failed_toast({ name: displayTitle }))
     }
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
@@ -152,6 +194,7 @@ async function runPreflight(item: WorkerComponentItem): Promise<void> {
 async function triggerInstall(item: WorkerComponentItem): Promise<void> {
   if (actionsDisabled || installingId) return
   const variant = resolveSelectedVariant(item)
+  const displayTitle = resolveWorkerComponentPresentation(item, locale).title
   installingId = item.component_id
   onDismissLiveJob?.(item.component_id)
   try {
@@ -159,9 +202,7 @@ async function triggerInstall(item: WorkerComponentItem): Promise<void> {
       variant,
       version: item.latest_version ?? undefined,
     })
-    toast.success(
-      m.workers_comp_install_started({ name: item.display_name, variant: formatAcceleratorBackend(variant) }),
-    )
+    toast.success(m.workers_comp_install_started({ name: displayTitle, variant: formatAcceleratorBackend(variant) }))
     await queryClient.invalidateQueries({ queryKey: ['worker-components', worker.id] })
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
@@ -185,12 +226,13 @@ async function executeUninstall(
   else if (options.fromConflict) conflictRetrying = true
   else uninstalling = true
 
+  const displayTitle = resolveWorkerComponentPresentation(item, locale).title
   try {
     await admin.workers.components.uninstall(worker.id, item.component_id, {
       force: Boolean(options.force),
       drain_mode: options.force ? 'force' : 'graceful',
     })
-    toast.success(m.workers_comp_uninstall_started({ name: item.display_name }))
+    toast.success(m.workers_comp_uninstall_started({ name: displayTitle }))
     uninstallConfirmOpen = false
     conflictOpen = false
     uninstallTarget = null
@@ -216,6 +258,19 @@ async function executeUninstall(
   }
 }
 </script>
+
+{#snippet preflightText(text: string)}
+  {#each tokenizePreflightText(text) as segment, idx (idx)}
+    {#if segment.kind === 'code'}
+      <code
+        class="inline rounded bg-muted/75 px-1 py-px font-technical text-[11px] text-foreground [overflow-wrap:anywhere]">
+        {segment.text}
+      </code>
+    {:else}
+      {segment.text}
+    {/if}
+  {/each}
+{/snippet}
 
 <section
   id="worker-components"
@@ -275,6 +330,7 @@ async function executeUninstall(
     {:else}
       <div class="divide-y divide-border border-y">
         {#each components as item (item.component_id)}
+          {@const presentation = resolveWorkerComponentPresentation(item, locale)}
           {@const selectedVariant = resolveSelectedVariant(item)}
           {@const selectedVariantOpt = item.available_variants.find((v) => v.variant === selectedVariant)}
           {@const statusMeta = componentStatusMeta(item)}
@@ -288,36 +344,53 @@ async function executeUninstall(
             disabled: !v.supported,
           }))}
 
-          <article class="flex flex-col gap-4 py-4" data-component-id={item.component_id}>
-            <!-- Component identity + version + controls -->
-            <div class="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-              <div class="min-w-0 flex-1 space-y-1.5">
+          <article class="flex flex-col gap-3 py-4" data-component-id={item.component_id}>
+            <!-- Component identity + plain-language description + controls -->
+            <div class="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+              <div class="min-w-0 flex-1 space-y-1">
                 <div class="flex flex-wrap items-center gap-2">
-                  <h3 class="text-sm font-semibold text-foreground">{item.display_name}</h3>
-                  <TechnicalValue value={item.component_id} class="text-muted-foreground" />
+                  <h3 class="text-sm font-semibold text-foreground">{presentation.title}</h3>
                   <StatusIndicator compact tone={statusMeta.tone} label={statusMeta.label} />
                   {#if item.update_available && item.latest_version}
-                    <Badge variant="default" class="font-technical text-[11px]">
+                    <span
+                      class="rounded-sm bg-primary/10 px-1.5 py-0.5 font-technical text-[11px] font-medium leading-none text-primary">
                       {m.workers_comp_update_available({ version: item.latest_version })}
-                    </Badge>
+                    </span>
                   {/if}
                 </div>
 
-                <dl class="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-muted-foreground">
+                {#if presentation.description}
+                  <p class="text-xs text-muted-foreground">{presentation.description}</p>
+                {/if}
+
+                <dl class="flex flex-wrap items-center gap-x-5 gap-y-1 pt-0.5 text-xs text-muted-foreground">
                   <div class="flex items-center gap-1.5">
                     <dt>{m.workers_comp_current_version()}</dt>
-                    <dd class="font-technical text-foreground">
+                    <dd class="flex items-center gap-1 font-technical text-foreground">
                       {#if item.installed && item.installed_version}
-                        {item.installed_version}{item.installed_variant
-                          ? ` · ${formatAcceleratorBackend(item.installed_variant)}`
-                          : ''}
+                        <span>
+                          {item.installed_version}{item.installed_variant
+                            ? ` · ${formatAcceleratorBackend(item.installed_variant)}`
+                            : ''}
+                        </span>
+                        {#if !item.update_available && safeReleaseUrl && item.latest_version}
+                          <a
+                            href={safeReleaseUrl}
+                            target="_blank"
+                            rel="external noopener noreferrer"
+                            referrerpolicy="no-referrer"
+                            class="inline-flex items-center text-muted-foreground transition-colors hover:text-primary"
+                            aria-label={m.workers_comp_release_notes_aria({ version: item.latest_version })}>
+                            <ArrowUpRightIcon class="size-3.5" />
+                          </a>
+                        {/if}
                       {:else}
                         —
                       {/if}
                     </dd>
                   </div>
 
-                  {#if item.latest_version}
+                  {#if item.latest_version && (!item.installed || item.update_available)}
                     <div class="flex items-center gap-1.5">
                       <dt>{m.workers_comp_latest_version()}</dt>
                       <dd class="flex items-center gap-1 font-technical text-foreground">
@@ -337,19 +410,56 @@ async function executeUninstall(
                     </div>
                   {/if}
 
-                  {#if item.abi_version}
-                    <div class="flex items-center gap-1.5">
-                      <dt>ABI</dt>
-                      <dd class="font-technical text-foreground">{item.abi_version}</dd>
-                    </div>
-                  {/if}
-
                   {#if item.disk_bytes != null && item.disk_bytes > 0}
                     <div class="flex items-center gap-1.5">
                       <dt>{m.workers_models_col_disk()}</dt>
                       <dd class="font-technical text-foreground tabular-nums">{formatBytes(item.disk_bytes)}</dd>
                     </div>
                   {/if}
+
+                  {#if selectedVariantOpt?.size_bytes || selectedVariantOpt?.has_companion}
+                    <div class="flex items-center gap-1.5">
+                      <dt>{m.workers_comp_package_label()}</dt>
+                      <dd class="font-technical text-foreground tabular-nums">
+                        {[
+                          selectedVariantOpt.label,
+                          selectedVariantOpt.size_bytes ? formatBytes(selectedVariantOpt.size_bytes) : null,
+                          selectedVariantOpt.has_companion ? m.workers_comp_includes_runtime_companion() : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </dd>
+                    </div>
+                  {/if}
+
+                  <div class="flex items-center">
+                    <Tooltip.Root delayDuration={0}>
+                      <Tooltip.Trigger
+                        type="button"
+                        class="inline-flex items-center gap-1 text-muted-foreground/75 transition-colors duration-[140ms] hover:text-foreground focus-visible:text-foreground">
+                        <InfoIcon class="size-3.5" aria-hidden="true" />
+                        <span>{m.workers_comp_tech_info()}</span>
+                      </Tooltip.Trigger>
+                      <Tooltip.Content side="bottom" align="start" class="p-2.5">
+                        <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+                          <dt class="opacity-70">{m.workers_comp_id_label()}</dt>
+                          <dd class="font-technical">{item.component_id}</dd>
+                          {#if presentation.engineName}
+                            <dt class="opacity-70">{m.workers_comp_engine_label()}</dt>
+                            <dd class="font-technical">{presentation.engineName}</dd>
+                          {/if}
+                          {#if item.abi_version}
+                            <dt class="opacity-70">ABI</dt>
+                            <dd class="font-technical">{item.abi_version}</dd>
+                          {/if}
+                          {#if item.latest_version}
+                            <dt class="opacity-70">{m.workers_comp_latest_version()}</dt>
+                            <dd class="font-technical">{item.latest_version}</dd>
+                          {/if}
+                        </dl>
+                      </Tooltip.Content>
+                    </Tooltip.Root>
+                  </div>
                 </dl>
               </div>
 
@@ -360,7 +470,7 @@ async function executeUninstall(
                     <SegmentedControl
                       options={variantSegmentedOptions}
                       value={selectedVariant}
-                      ariaLabel={m.workers_comp_variant_aria({ name: item.display_name })}
+                      ariaLabel={m.workers_comp_variant_aria({ name: presentation.title })}
                       disabled={isJobRunning}
                       onValueChange={(val: string) => setSelectedVariant(item.component_id, val)} />
                   </div>
@@ -372,7 +482,7 @@ async function executeUninstall(
                       onValueChange={(val: string) => setSelectedVariant(item.component_id, val)}>
                       <Select.Trigger
                         class="w-full"
-                        aria-label={m.workers_comp_variant_aria({ name: item.display_name })}>
+                        aria-label={m.workers_comp_variant_aria({ name: presentation.title })}>
                         {selectedVariantOpt?.label ?? formatAcceleratorBackend(selectedVariant)}
                       </Select.Trigger>
                       <Select.Content>
@@ -432,24 +542,22 @@ async function executeUninstall(
               </div>
             </div>
 
-            {#if selectedVariantOpt?.size_bytes || selectedVariantOpt?.has_companion}
-              <p class="font-technical text-xs text-muted-foreground tabular-nums">
-                {selectedVariantOpt.label}
-                {#if selectedVariantOpt.size_bytes}
-                  · {formatBytes(selectedVariantOpt.size_bytes)}
-                {/if}
-                {#if selectedVariantOpt.has_companion}
-                  · {m.workers_comp_includes_runtime_companion()}
-                {/if}
-              </p>
-            {/if}
-
             <!-- Live SSE `component_job` progress / completion strip -->
             {#if liveJob}
               {@const pct = componentProgressPercent(liveJob.downloaded_bytes, liveJob.total_bytes)}
+              {@const localizedJobMessage = formatComponentJobMessage(liveJob.message, liveJob.status, locale)}
               <div
                 data-slot="component-job-progress"
-                class="flex flex-col gap-2 rounded-lg border border-border bg-card px-3.5 py-3">
+                class={[
+                  'mt-1 ml-0.5 flex flex-col gap-2 border-l-2 py-0.5 pl-4',
+                  liveJob.status === 'failed'
+                    ? 'border-destructive'
+                    : liveJob.status === 'installed' || liveJob.status === 'uninstalled'
+                      ? 'border-success'
+                      : liveJob.status === 'cancelled'
+                        ? 'border-border'
+                        : 'border-primary',
+                ]}>
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <div class="flex flex-wrap items-center gap-2">
                     <StatusIndicator
@@ -461,9 +569,9 @@ async function executeUninstall(
                           : liveJob.status === 'cancelled'
                             ? 'neutral'
                             : 'healthy'}
-                      label={componentStageLabel(liveJob.stage)} />
-                    {#if liveJob.message}
-                      <span class="text-xs text-muted-foreground">{liveJob.message}</span>
+                      label={componentStageLabel(liveJob.stage, locale)} />
+                    {#if localizedJobMessage}
+                      <span class="text-xs text-muted-foreground">{localizedJobMessage}</span>
                     {/if}
                   </div>
                   <div class="flex items-center gap-2">
@@ -494,53 +602,51 @@ async function executeUninstall(
               </div>
             {/if}
 
-            <!-- Clear, user-friendly Pre-install Environment Check -->
+            <!-- Pre-install Environment Check Report (flat inline diagnostics, exception-first) -->
             {#if preflight}
               {@const report = buildPreflightReportSummary(preflight, locale)}
               {@const panelTone = !report.passed ? 'error' : report.warningCount > 0 ? 'warning' : 'ok'}
+              {@const attentionChecks = report.checks.filter((check) => check.severity !== 'ok')}
+              {@const okChecks = report.checks.filter((check) => check.severity === 'ok')}
+              {@const rawCopyKey = `raw:${item.component_id}`}
+              {@const envMetaParts = [
+                report.platformLabel,
+                report.freeDiskLabel,
+                report.detectedBackends.length > 0 ? report.detectedBackends.join(' / ') : null,
+                report.recommendedVariantLabel
+                  ? `${m.workers_comp_preflight_recommended_label()} ${report.recommendedVariantLabel}`
+                  : null,
+              ].filter((part): part is string => Boolean(part))}
+
               <div
                 data-slot="component-preflight-panel"
                 class={[
-                  'flex flex-col gap-3.5 rounded-xl border px-4 py-3.5',
+                  '@container/preflight mt-1 ml-0.5 border-l-2 py-0.5 pl-4',
                   panelTone === 'error'
-                    ? 'border-destructive/35 bg-destructive/5'
+                    ? 'border-destructive'
                     : panelTone === 'warning'
-                      ? 'border-warning/35 bg-warning/5'
-                      : 'border-success/35 bg-success/5',
+                      ? 'border-warning'
+                      : 'border-success',
                 ]}>
-                <!-- Verdict header + summary counts + quick CTA -->
-                <div class="flex flex-wrap items-start justify-between gap-3">
-                  <div class="flex min-w-0 items-start gap-2.5">
+                <!-- Verdict header row -->
+                <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                  <div class="flex min-w-0 flex-wrap items-center gap-2">
                     {#if panelTone === 'error'}
-                      <CircleXIcon class="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
+                      <CircleXIcon class="size-4 shrink-0 text-destructive" aria-hidden="true" />
                     {:else if panelTone === 'warning'}
-                      <TriangleAlertIcon class="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
+                      <TriangleAlertIcon class="size-4 shrink-0 text-warning" aria-hidden="true" />
                     {:else}
-                      <CircleCheckIcon class="mt-0.5 size-4 shrink-0 text-success" aria-hidden="true" />
+                      <CircleCheckIcon class="size-4 shrink-0 text-success" aria-hidden="true" />
                     {/if}
-                    <div class="min-w-0 space-y-1">
-                      <p class="text-sm font-semibold text-foreground">{report.headline}</p>
-                      <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                        {#if report.errorCount > 0}
-                          <span class="font-medium text-destructive">
-                            {m.workers_comp_preflight_count_error({ count: report.errorCount })}
-                          </span>
-                        {/if}
-                        {#if report.warningCount > 0}
-                          <span class="font-medium text-warning">
-                            {m.workers_comp_preflight_count_warn({ count: report.warningCount })}
-                          </span>
-                        {/if}
-                        {#if report.okCount > 0}
-                          <span class="text-success">
-                            {m.workers_comp_preflight_count_ok({ count: report.okCount })}
-                          </span>
-                        {/if}
-                      </div>
-                    </div>
+                    <p class="text-[13px] font-medium text-foreground text-balance">{report.headline}</p>
+                    {#if report.errorCount > 0 && report.warningCount > 0}
+                      <span class="text-xs text-muted-foreground tabular-nums">
+                        · {m.workers_comp_preflight_count_warn({ count: report.warningCount })}
+                      </span>
+                    {/if}
                   </div>
 
-                  <div class="flex flex-wrap items-center gap-2">
+                  <div class="flex flex-wrap items-center gap-1.5">
                     {#if report.recommendedVariant && report.recommendedVariant !== selectedVariant}
                       <Button
                         type="button"
@@ -553,120 +659,197 @@ async function executeUninstall(
                         })}
                       </Button>
                     {/if}
-                    {#if report.passed && !actionsDisabled && !isJobRunning && installingId !== item.component_id && (selectedVariantOpt == null || selectedVariantOpt.supported)}
-                      <Button type="button" size="xs" onclick={() => void triggerInstall(item)}>
-                        <DownloadIcon data-icon="inline-start" />
-                        {!item.installed
-                          ? m.workers_comp_preflight_install_now()
-                          : installActionLabel(item, selectedVariant)}
-                      </Button>
-                    {/if}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      class="text-muted-foreground hover:text-foreground"
+                      aria-label={m.common_close()}
+                      onclick={() => dismissPreflight(item.component_id)}>
+                      <XIcon />
+                    </Button>
                   </div>
                 </div>
 
-                <!-- Key environment facts strip -->
-                <dl
-                  class="flex flex-wrap items-center gap-x-5 gap-y-1.5 rounded-lg border border-border/70 bg-background/80 px-3 py-2 text-xs">
-                  <div class="flex items-center gap-1.5">
-                    <dt class="text-muted-foreground">{m.workers_comp_preflight_platform_label()}</dt>
-                    <dd class="font-medium text-foreground">{report.platformLabel}</dd>
-                  </div>
-                  <div class="flex items-center gap-1.5">
-                    <dt class="text-muted-foreground">{m.workers_metric_disk_free()}</dt>
-                    <dd class="font-medium text-foreground tabular-nums">{report.freeDiskLabel}</dd>
-                  </div>
-                  {#if report.detectedBackends.length > 0}
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      <dt class="text-muted-foreground">{m.workers_comp_preflight_backends()}</dt>
-                      <dd class="flex flex-wrap items-center gap-1">
-                        {#each report.detectedBackends as backendLabel (backendLabel)}
-                          <Badge variant="secondary" class="text-[11px]">{backendLabel}</Badge>
-                        {/each}
-                      </dd>
-                    </div>
-                  {/if}
-                  {#if report.recommendedVariantLabel}
-                    <div class="flex items-center gap-1.5">
-                      <dt class="text-muted-foreground">{m.workers_comp_preflight_recommended_label()}</dt>
-                      <dd class="font-medium text-foreground">{report.recommendedVariantLabel}</dd>
-                    </div>
-                  {/if}
-                </dl>
-
-                <!-- Human-readable check items (errors first, then warnings, then ok) -->
-                {#if report.checks.length > 0}
-                  <ul class="divide-y divide-border/70 rounded-lg border border-border/70 bg-background/90 px-3">
-                    {#each report.checks as check (check.id)}
-                      <li class="flex flex-col gap-1.5 py-2.5">
-                        <div class="flex items-start gap-2.5">
-                          {#if check.severity === 'error'}
-                            <CircleXIcon class="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
-                          {:else if check.severity === 'warning'}
-                            <TriangleAlertIcon class="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
-                          {:else}
-                            <CircleCheckIcon class="mt-0.5 size-4 shrink-0 text-success" aria-hidden="true" />
-                          {/if}
-                          <div class="min-w-0 flex-1 space-y-0.5">
-                            <div class="flex flex-wrap items-center gap-2">
-                              <span class="text-xs font-semibold text-foreground">{check.title}</span>
-                              <Badge
-                                variant={check.severity === 'error'
-                                  ? 'destructive'
-                                  : check.severity === 'warning'
-                                    ? 'outline'
-                                    : 'secondary'}
-                                class="text-[10px] font-normal">
-                                {check.severity === 'ok'
-                                  ? m.workers_comp_preflight_sev_ok()
-                                  : check.severity === 'warning'
-                                    ? m.workers_comp_preflight_sev_warning()
-                                    : m.workers_comp_preflight_sev_error()}
-                              </Badge>
-                            </div>
-                            <p class="text-xs leading-relaxed text-muted-foreground">{check.summary}</p>
-                            {#if check.remediation}
-                              <p
+                <!-- Exception-first: show actionable error / warning items directly without card boxes -->
+                {#if attentionChecks.length > 0}
+                  <ul class="mt-2.5 divide-y divide-border/50">
+                    {#each attentionChecks as check, checkIdx (check.id)}
+                      {@const cmdCopyKey = `cmd:${item.component_id}:${check.id}`}
+                      <li class={checkIdx === 0 ? 'pb-2.5' : 'py-2.5'}>
+                        <div class="flex flex-wrap items-center gap-2">
+                          <span class="text-[13px] font-medium text-foreground">{check.title}</span>
+                          <span
+                            class={[
+                              'rounded-sm px-1.5 py-0.5 text-[11px] font-medium leading-none',
+                              check.severity === 'error'
+                                ? 'bg-destructive/10 text-destructive'
+                                : 'bg-warning/10 text-warning',
+                            ]}>
+                            {check.severity === 'warning'
+                              ? m.workers_comp_preflight_sev_warning()
+                              : m.workers_comp_preflight_sev_error()}
+                          </span>
+                        </div>
+                        <p class="mt-1 max-w-3xl text-xs leading-relaxed text-muted-foreground">
+                          {@render preflightText(check.summary)}
+                        </p>
+                        {#if check.remediationSteps.length > 0}
+                          <div class="mt-2 max-w-3xl space-y-1">
+                            <div class="flex items-center gap-2">
+                              <span
                                 class={[
-                                  'mt-1.5 rounded-md border px-2.5 py-1.5 text-xs leading-relaxed',
-                                  check.severity === 'error'
-                                    ? 'border-destructive/30 bg-destructive/5 text-foreground'
-                                    : 'border-warning/30 bg-warning/5 text-foreground',
+                                  'text-[11px] font-medium',
+                                  check.severity === 'error' ? 'text-destructive' : 'text-warning',
                                 ]}>
-                                <span class="font-medium">{m.workers_comp_preflight_remediation()}</span>
-                                {check.remediation}
+                                {m.workers_comp_preflight_remediation()}
+                              </span>
+                              {#if check.remediationCommand}
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="xs"
+                                  class={[
+                                    'h-5 px-1.5 text-[11px]',
+                                    copiedKey === cmdCopyKey ? 'text-signal' : 'text-muted-foreground',
+                                  ]}
+                                  onclick={(event: MouseEvent) =>
+                                    void copyDiagnosticText(cmdCopyKey, check.remediationCommand!, event)}>
+                                  {#if copiedKey === cmdCopyKey}
+                                    <CheckIcon data-icon="inline-start" class="size-3" />
+                                    {m.common_copied()}
+                                  {:else}
+                                    <CopyIcon data-icon="inline-start" class="size-3" />
+                                    {m.common_copy()}
+                                  {/if}
+                                </Button>
+                              {/if}
+                            </div>
+                            {#if check.remediationSteps.length === 1}
+                              <p class="text-xs leading-6 text-foreground/90">
+                                {@render preflightText(check.remediationSteps[0])}
                               </p>
+                            {:else}
+                              <ul class="list-disc space-y-1 pl-4 text-xs leading-6 text-foreground/90">
+                                {#each check.remediationSteps as step (step)}
+                                  <li>{@render preflightText(step)}</li>
+                                {/each}
+                              </ul>
                             {/if}
                           </div>
-                        </div>
+                        {/if}
                       </li>
                     {/each}
                   </ul>
                 {/if}
 
-                <!-- Collapsible raw diagnostic details for ops/troubleshooting -->
+                <!-- Calm progressive disclosure for passed checks, environment telemetry, and raw diagnostics -->
                 {#if report.checks.length > 0}
-                  <details class="group text-xs text-muted-foreground">
-                    <summary
-                      class="inline-flex cursor-pointer list-none items-center gap-1 select-none hover:text-foreground">
-                      <ChevronDownIcon
-                        class="size-3.5 transition-transform duration-150 group-open:rotate-180"
-                        aria-hidden="true" />
-                      <span>{m.workers_comp_preflight_tech_details()}</span>
-                    </summary>
-                    <ul
-                      class="mt-2 space-y-1 rounded-md border border-border/70 bg-background/70 p-2.5 font-technical text-[11px]">
-                      {#each report.checks as check (`raw:${check.id}`)}
-                        <li class="break-words">
-                          <span class="mr-1 font-medium text-foreground">
-                            [{check.technicalCode}]
-                          </span>{check.rawMessage}
-                          {#if check.rawRemediation}
-                            <span class="block pl-3 text-muted-foreground">→ {check.rawRemediation}</span>
+                  <div class="mt-2 flex flex-col gap-1.5 border-t border-border/50 pt-2 text-xs text-muted-foreground">
+                    {#if okChecks.length > 0}
+                      <details class="group">
+                        <summary
+                          class="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 py-0.5 transition-colors duration-[140ms] select-none hover:text-foreground">
+                          <span class="inline-flex items-center gap-1.5 font-medium text-foreground/80">
+                            <ChevronDownIcon
+                              class="size-3.5 text-muted-foreground transition-transform duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] group-open:rotate-180"
+                              aria-hidden="true" />
+                            <span>
+                              {attentionChecks.length === 0
+                                ? m.workers_comp_preflight_view_all_checks({ count: okChecks.length })
+                                : m.workers_comp_preflight_passed_summary({ count: okChecks.length })}
+                            </span>
+                          </span>
+                          {#if envMetaParts.length > 0}
+                            <span class="font-technical text-[11px] text-muted-foreground tabular-nums">
+                              · {envMetaParts.join(' · ')}
+                            </span>
                           {/if}
-                        </li>
-                      {/each}
-                    </ul>
-                  </details>
+                        </summary>
+                        <ul class="mt-1.5 divide-y divide-border/40 pl-5">
+                          {#each okChecks as check (check.id)}
+                            <li
+                              class="grid grid-cols-1 gap-x-4 gap-y-0.5 py-1.5 @min-[42rem]/preflight:grid-cols-[minmax(9rem,12rem)_minmax(0,1fr)] @min-[42rem]/preflight:items-baseline">
+                              <div class="flex min-w-0 items-center gap-1.5">
+                                <CircleCheckIcon class="size-3.5 shrink-0 text-success/80" aria-hidden="true" />
+                                <span class="font-medium text-foreground/85">{check.title}</span>
+                                <span class="sr-only">{m.workers_comp_preflight_sev_ok()}</span>
+                              </div>
+                              <p class="min-w-0 leading-relaxed text-muted-foreground @max-[42rem]/preflight:pl-5">
+                                {@render preflightText(check.summary)}
+                              </p>
+                            </li>
+                          {/each}
+                        </ul>
+                      </details>
+                    {:else if envMetaParts.length > 0}
+                      <p class="font-technical text-[11px] text-muted-foreground tabular-nums">
+                        {envMetaParts.join(' · ')}
+                      </p>
+                    {/if}
+
+                    <details class="group">
+                      <summary
+                        class="flex cursor-pointer list-none items-center gap-1.5 py-0.5 text-muted-foreground/80 transition-colors duration-[140ms] select-none hover:text-foreground">
+                        <ChevronDownIcon
+                          class="size-3.5 transition-transform duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] group-open:rotate-180"
+                          aria-hidden="true" />
+                        <span>{m.workers_comp_preflight_raw_details()}</span>
+                        <span class="font-technical text-[11px] text-muted-foreground/70 tabular-nums">
+                          ({report.checks.length})
+                        </span>
+                      </summary>
+                      <div class="mt-1.5 pl-5">
+                        <div class="mb-1 flex items-center justify-between gap-2">
+                          <span class="font-technical text-[11px] text-muted-foreground">
+                            {item.component_id} · {selectedVariant}
+                          </span>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            class={[
+                              'h-5 px-1.5 text-[11px]',
+                              copiedKey === rawCopyKey ? 'text-signal' : 'text-muted-foreground',
+                            ]}
+                            onclick={(event: MouseEvent) =>
+                              void copyDiagnosticText(rawCopyKey, formatRawPreflightDiagnostics(report.checks), event)}>
+                            {#if copiedKey === rawCopyKey}
+                              <CheckIcon data-icon="inline-start" class="size-3" />
+                              {m.common_copied()}
+                            {:else}
+                              <CopyIcon data-icon="inline-start" class="size-3" />
+                              {m.common_copy()}
+                            {/if}
+                          </Button>
+                        </div>
+                        <ul class="divide-y divide-border/40 font-technical text-[11px] leading-relaxed">
+                          {#each report.checks as check (`raw:${check.id}`)}
+                            <li
+                              class="grid grid-cols-1 gap-x-4 gap-y-0.5 py-1.5 @min-[46rem]/preflight:grid-cols-[12rem_minmax(0,1fr)]">
+                              <span
+                                class={[
+                                  'font-medium',
+                                  check.severity === 'error'
+                                    ? 'text-destructive'
+                                    : check.severity === 'warning'
+                                      ? 'text-warning'
+                                      : 'text-muted-foreground',
+                                ]}>
+                                {check.technicalCode}
+                              </span>
+                              <div class="min-w-0 break-words text-foreground/85">
+                                <p>{check.rawMessage}</p>
+                                {#if check.rawRemediation}
+                                  <p class="mt-0.5 text-muted-foreground">→ {check.rawRemediation}</p>
+                                {/if}
+                              </div>
+                            </li>
+                          {/each}
+                        </ul>
+                      </div>
+                    </details>
+                  </div>
                 {/if}
               </div>
             {/if}
@@ -701,13 +884,14 @@ async function executeUninstall(
   onOpenChange={(nextOpen: boolean) => {
     if (!uninstalling) uninstallConfirmOpen = nextOpen
   }}>
+  {@const uninstallTitle = uninstallTarget ? resolveWorkerComponentPresentation(uninstallTarget, locale).title : ''}
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>
-        {m.workers_comp_uninstall_confirm_title({ name: uninstallTarget?.display_name ?? '' })}
+        {m.workers_comp_uninstall_confirm_title({ name: uninstallTitle })}
       </AlertDialog.Title>
       <AlertDialog.Description>
-        {m.workers_comp_uninstall_confirm_desc({ name: uninstallTarget?.display_name ?? '' })}
+        {m.workers_comp_uninstall_confirm_desc({ name: uninstallTitle })}
       </AlertDialog.Description>
     </AlertDialog.Header>
     <AlertDialog.Footer>
@@ -726,7 +910,9 @@ async function executeUninstall(
 <!-- Shared ResourceConflictDialog on 409 resource_in_use (with Force Drain & Uninstall option) -->
 <ResourceConflictDialog
   bind:open={conflictOpen}
-  title={m.workers_comp_uninstall_conflict_title({ name: conflictTarget?.display_name ?? '' })}
+  title={m.workers_comp_uninstall_conflict_title({
+    name: conflictTarget ? resolveWorkerComponentPresentation(conflictTarget, locale).title : '',
+  })}
   description={m.workers_comp_uninstall_conflict_desc()}
   blockers={conflictBlockers}
   retrying={conflictRetrying}

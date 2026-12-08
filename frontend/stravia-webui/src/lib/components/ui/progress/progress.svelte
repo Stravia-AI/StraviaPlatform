@@ -18,12 +18,18 @@ let {
   {value}
   {max}
   {...restProps}>
-  <div
-    data-slot="progress-indicator"
-    class={cn(
-      'bg-primary h-full motion-safe:transition-transform',
-      value == null ? 'w-1/3 motion-safe:animate-pulse' : 'w-full',
-    )}
-    style:transform={value == null ? undefined : `translateX(-${100 - (100 * value) / (max ?? 100)}%)`}>
-  </div>
+  {#if value == null}
+    <div
+      data-slot="progress-indicator"
+      data-indeterminate=""
+      class="bg-primary/25 h-full w-full motion-safe:animate-pulse">
+    </div>
+  {:else}
+    {@const ratio = Math.min(100, Math.max(0, (100 * value) / (max ?? 100)))}
+    <div
+      data-slot="progress-indicator"
+      class="bg-primary h-full w-full motion-safe:transition-transform"
+      style:transform={`translateX(-${100 - ratio}%)`}>
+    </div>
+  {/if}
 </ProgressPrimitive.Root>

@@ -737,3 +737,38 @@ export function componentStageLabel(stage: string, locale: Locale = getLocale())
       return stage
   }
 }
+
+const KNOWN_COMPONENT_JOB_MESSAGES: Record<string, (options: { locale: Locale }) => string> = {
+  'verifying worker runtime minisign signature': (opts) => m.workers_comp_job_msg_verifying_signature({}, opts),
+  'verifying component archive integrity': (opts) => m.workers_comp_job_msg_verifying_archive({}, opts),
+  'extracting and verifying signed component files': (opts) => m.workers_comp_job_msg_extracting_signed({}, opts),
+  'activating signed component': (opts) => m.workers_comp_job_msg_activating({}, opts),
+  'verifying local offline package': (opts) => m.workers_comp_job_msg_verifying_offline({}, opts),
+  'activating offline component': (opts) => m.workers_comp_job_msg_activating_offline({}, opts),
+  'downloading engine-audio release archive': (opts) => m.workers_comp_job_msg_downloading_audio({}, opts),
+  'downloading companion runtime archive': (opts) => m.workers_comp_job_msg_downloading_companion({}, opts),
+  'verifying upstream sha-256 digests': (opts) => m.workers_comp_job_msg_verifying_sha256({}, opts),
+  'extracting upstream engine-audio archive': (opts) => m.workers_comp_job_msg_extracting_audio({}, opts),
+  'probing libaudiocpp abi and activating version': (opts) => m.workers_comp_job_msg_probing_audio({}, opts),
+  'downloading component package from transfer grant': (opts) => m.workers_comp_job_msg_downloading_transfer({}, opts),
+  'removing component directory and updating active.json': (opts) => m.workers_comp_job_msg_removing({}, opts),
+}
+
+export function formatComponentJobMessage(
+  message: string | null | undefined,
+  status: LiveComponentJobState['status'],
+  locale: Locale = getLocale(),
+): string | null {
+  const trimmed = message?.trim()
+  if (!trimmed) return null
+  const resolver = KNOWN_COMPONENT_JOB_MESSAGES[trimmed.toLowerCase()]
+  if (resolver) {
+    // Once installation/uninstallation has finished, suppress stale in-progress status messages
+    // (such as "probing libaudiocpp ABI and activating version") next to the terminal badge.
+    if (status === 'installed' || status === 'uninstalled') {
+      return null
+    }
+    return resolver({ locale })
+  }
+  return trimmed
+}
