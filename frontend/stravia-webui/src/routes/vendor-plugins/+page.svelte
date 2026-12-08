@@ -174,7 +174,6 @@ function showProgress(name: string, stage: string, bytes?: string, onCancel?: ()
     id: progressToastId,
     style: 'pointer-events: auto;',
     duration: Number.POSITIVE_INFINITY,
-    position: 'bottom-right',
     componentProps: { name, stage, bytes, onCancel },
   })
 }

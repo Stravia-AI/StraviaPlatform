@@ -55,7 +55,6 @@ $effect(() => {
       id: notificationId,
       style: 'pointer-events: auto;',
       duration: Number.POSITIVE_INFINITY,
-      position: 'bottom-right',
       onDismiss: dismiss,
       componentProps: {
         update,

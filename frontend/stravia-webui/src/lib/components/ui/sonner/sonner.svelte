@@ -7,11 +7,12 @@ import OctagonXIcon from '@lucide/svelte/icons/octagon-x'
 import InfoIcon from '@lucide/svelte/icons/info'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
 
-let { ...restProps }: SonnerProps = $props()
+let { position = 'top-center', ...restProps }: SonnerProps = $props()
 </script>
 
 <Sonner
   theme={mode.current}
+  {position}
   class="toaster group"
   style="font-family: inherit; --normal-bg: var(--color-popover); --normal-text: var(--color-popover-foreground); --normal-border: var(--color-border);"
   {...restProps}>
