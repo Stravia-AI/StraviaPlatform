@@ -525,7 +525,7 @@ export interface ComponentJobEventPayload {
   job_id: string
   component_id: string
   progress?: ComponentProgress | null
-  finished?: ComponentFinished | null
+  finished?: ComponentOutcome | null
   timestamp_ms: number
 }
 

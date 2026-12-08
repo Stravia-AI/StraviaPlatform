@@ -4,7 +4,7 @@ import { routePurposeLabels } from '#lib/logical-model.js'
 import { routePurposes } from '#lib/types/route.js'
 import { getLocale, type Locale } from '#lib/paraglide/runtime.js'
 
-type ErrorPayload = { code?: string; message?: string; params?: Record<string, unknown> }
+type ErrorPayload = { code?: string; message?: string; error?: string; params?: Record<string, unknown> }
 
 function extractRawErrorMessage(error: unknown): string {
   if (typeof error === 'string') return error
@@ -226,8 +226,13 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       return m.frontend_error_authentication_required({}, options)
     case 'auth_unavailable':
       return m.admin_auth_service_unavailable({}, options)
-    case 'invalid_input':
+    case 'invalid_input': {
+      const detail = (payload.message ?? payload.error ?? '').trim()
+      if (detail && detail !== 'invalid_input' && !/^HTTP \d+$/.test(detail)) {
+        return m.backend_error_unknown({ message: detail }, options)
+      }
       return m.admin_auth_invalid_input({}, options)
+    }
     case 'origin_required':
     case 'origin_mismatch':
     case 'csrf_required':

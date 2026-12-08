@@ -48,6 +48,18 @@ pub struct UpstreamReleaseAsset {
     pub is_companion: bool,
 }
 
+impl UpstreamReleaseAsset {
+    /// CUDA toolkit version parsed from the asset filename (e.g. `Some("12.8")`), if any.
+    pub fn cuda_version(&self) -> Option<String> {
+        parse_audio_cpp_asset_name(&self.name).and_then(|p| p.cuda_version)
+    }
+
+    /// Whether this asset is marked `-portable` (e.g. runtime CPU dispatch across x86_64 levels).
+    pub fn is_portable(&self) -> bool {
+        parse_audio_cpp_asset_name(&self.name).is_some_and(|p| p.portable)
+    }
+}
+
 /// Upstream engine release metadata returned by [`WorkerEngineUpstreamSource::fetch_latest_release`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpstreamEngineRelease {
@@ -711,13 +723,28 @@ pub struct ParsedAudioCppAsset {
     pub os: String,
     pub arch: String,
     pub variant: Option<String>,
+    pub cuda_version: Option<String>,
+    pub portable: bool,
     pub is_companion: bool,
 }
 
+fn parse_cuda_qualifier(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let suffix = lower.strip_prefix("cuda")?;
+    if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        Some(suffix.to_owned())
+    } else {
+        None
+    }
+}
+
 /// Parse upstream `audio.cpp` release asset names such as:
+/// - `audio-v0.9.7-lib-ubuntu-x64-cuda12.8.tar.gz`
+/// - `audio-v0.9.7-lib-ubuntu-x64-cpu-portable.tar.gz`
+/// - `audio-v0.9.7-lib-macos-arm64-metal.tar.gz`
+/// - `audio-v0.9.7-lib-windows-x64-cuda12.4.zip`
+/// - `audio-v0.9.7-cudart-ubuntu-x64-cuda12.8.tar.gz`
 /// - `audio-v0.9.8-lib-linux-x86_64-cuda.tar.gz`
-/// - `audio-v0.9.8-lib-macos-arm64-metal.tar.gz`
-/// - `audio-v0.9.8-lib-windows-x86_64-vulkan.zip`
 /// - `audio-v0.9.8-cudart-linux-x86_64.tar.gz`
 pub fn parse_audio_cpp_asset_name(name: &str) -> Option<ParsedAudioCppAsset> {
     let trimmed = name
@@ -732,21 +759,42 @@ pub fn parse_audio_cpp_asset_name(name: &str) -> Option<ParsedAudioCppAsset> {
     if let Some(lib_idx) = parts.iter().position(|&p| p == "lib") {
         let os = normalize_os(parts.get(lib_idx + 1)?);
         let arch = normalize_arch(parts.get(lib_idx + 2)?);
-        let variant = parts.get(lib_idx + 3).map(|v| v.to_ascii_lowercase());
+        let raw_variant = parts.get(lib_idx + 3).map(|v| v.to_ascii_lowercase());
+        let (variant, cuda_version) = match raw_variant.as_deref() {
+            Some(v) if v == "cuda" => (Some("cuda".to_owned()), None),
+            Some(v) => {
+                if let Some(ver) = parse_cuda_qualifier(v) {
+                    (Some("cuda".to_owned()), Some(ver))
+                } else {
+                    (Some(v.to_owned()), None)
+                }
+            }
+            None => (None, None),
+        };
+        let portable = parts
+            .get(lib_idx + 4..)
+            .is_some_and(|tail| tail.iter().any(|p| p.eq_ignore_ascii_case("portable")));
         return Some(ParsedAudioCppAsset {
             os,
             arch,
             variant,
+            cuda_version,
+            portable,
             is_companion: false,
         });
     }
     if let Some(cudart_idx) = parts.iter().position(|&p| p == "cudart") {
         let os = normalize_os(parts.get(cudart_idx + 1)?);
         let arch = normalize_arch(parts.get(cudart_idx + 2)?);
+        let cuda_version = parts
+            .get(cudart_idx + 3)
+            .and_then(|v| parse_cuda_qualifier(v));
         return Some(ParsedAudioCppAsset {
             os,
             arch,
             variant: Some("cuda".to_owned()),
+            cuda_version,
+            portable: false,
             is_companion: true,
         });
     }
@@ -757,7 +805,7 @@ pub fn normalize_os(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "darwin" | "macos" | "osx" => "macos".to_owned(),
         "win" | "win32" | "win64" | "windows" => "windows".to_owned(),
-        "linux" => "linux".to_owned(),
+        "linux" | "ubuntu" | "debian" | "manylinux" => "linux".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -1070,7 +1118,41 @@ mod tests {
         assert_eq!(lib.os, "linux");
         assert_eq!(lib.arch, "x86_64");
         assert_eq!(lib.variant.as_deref(), Some("cuda"));
+        assert_eq!(lib.cuda_version, None);
+        assert!(!lib.portable);
         assert!(!lib.is_companion);
+
+        let ubuntu_cuda =
+            parse_audio_cpp_asset_name("audio-v0.9.7-lib-ubuntu-x64-cuda12.8.tar.gz").unwrap();
+        assert_eq!(ubuntu_cuda.os, "linux");
+        assert_eq!(ubuntu_cuda.arch, "x86_64");
+        assert_eq!(ubuntu_cuda.variant.as_deref(), Some("cuda"));
+        assert_eq!(ubuntu_cuda.cuda_version.as_deref(), Some("12.8"));
+        assert!(!ubuntu_cuda.is_companion);
+
+        let ubuntu_cudart =
+            parse_audio_cpp_asset_name("audio-v0.9.7-cudart-ubuntu-x64-cuda12.8.tar.gz").unwrap();
+        assert_eq!(ubuntu_cudart.os, "linux");
+        assert_eq!(ubuntu_cudart.arch, "x86_64");
+        assert_eq!(ubuntu_cudart.variant.as_deref(), Some("cuda"));
+        assert_eq!(ubuntu_cudart.cuda_version.as_deref(), Some("12.8"));
+        assert!(ubuntu_cudart.is_companion);
+
+        let cpu_portable =
+            parse_audio_cpp_asset_name("audio-v0.9.7-lib-ubuntu-x64-cpu-portable.tar.gz").unwrap();
+        assert_eq!(cpu_portable.os, "linux");
+        assert_eq!(cpu_portable.arch, "x86_64");
+        assert_eq!(cpu_portable.variant.as_deref(), Some("cpu"));
+        assert!(cpu_portable.portable);
+        assert!(!cpu_portable.is_companion);
+
+        let win_cuda =
+            parse_audio_cpp_asset_name("audio-v0.9.7-lib-windows-x64-cuda12.4.zip").unwrap();
+        assert_eq!(win_cuda.os, "windows");
+        assert_eq!(win_cuda.arch, "x86_64");
+        assert_eq!(win_cuda.variant.as_deref(), Some("cuda"));
+        assert_eq!(win_cuda.cuda_version.as_deref(), Some("12.4"));
+        assert!(!win_cuda.is_companion);
 
         let metal =
             parse_audio_cpp_asset_name("audio-v0.9.8-lib-macos-arm64-metal.tar.gz").unwrap();
@@ -1082,7 +1164,14 @@ mod tests {
         assert_eq!(cudart.os, "windows");
         assert_eq!(cudart.arch, "x86_64");
         assert_eq!(cudart.variant.as_deref(), Some("cuda"));
+        assert_eq!(cudart.cuda_version, None);
         assert!(cudart.is_companion);
+
+        // Executable bundles (-bin-) are ignored for libaudiocpp component installation.
+        assert!(
+            parse_audio_cpp_asset_name("audio-v0.9.7-bin-ubuntu-x64-cuda12.8-colab.tar.gz")
+                .is_none()
+        );
     }
 
     #[test]

@@ -406,7 +406,8 @@ async function executeUninstall(
                   disabled={actionsDisabled ||
                     isJobRunning ||
                     installingId === item.component_id ||
-                    (selectedVariantOpt != null && !selectedVariantOpt.supported)}
+                    (selectedVariantOpt != null &&
+                      (!selectedVariantOpt.supported || !selectedVariantOpt.download_available))}
                   onclick={() => void triggerInstall(item)}>
                   {#if installingId === item.component_id || isJobRunning}
                     <Spinner data-icon="inline-start" />

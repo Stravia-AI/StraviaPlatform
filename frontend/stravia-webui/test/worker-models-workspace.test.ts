@@ -302,12 +302,8 @@ describe('SSE download & component job patching', () => {
       job_id: 'cj_01',
       component_id: 'engine-audio',
       finished: {
-        job_id: 'cj_01',
-        component_id: 'engine-audio',
-        outcome: {
-          status: 'installed',
-          component: { component_id: 'engine-audio', version: '0.4.2', variant: 'cuda', active: true },
-        },
+        status: 'installed',
+        component: { component_id: 'engine-audio', version: '0.4.2', variant: 'cuda', active: true },
       },
       timestamp_ms: 1733011260000,
     }
@@ -318,6 +314,21 @@ describe('SSE download & component job patching', () => {
       component: { component_id: 'engine-audio', version: '0.4.2', variant: 'cuda', active: true },
     })
     expect(s2.jobs['engine-audio']?.status).toBe('installed')
+
+    const failedEvt: ComponentJobEventPayload = {
+      worker_id: 'wrk_01',
+      job_id: 'cj_02',
+      component_id: 'engine-audio',
+      finished: {
+        status: 'failed',
+        error: { code: 'transfer_failed', message: 'connection reset by peer' },
+      },
+      timestamp_ms: 1733011270000,
+    }
+    const s3 = patchComponentJobsFromSse(s1.jobs, failedEvt)
+    expect(s3.finishedOutcome?.status).toBe('failed')
+    expect(s3.jobs['engine-audio']?.status).toBe('failed')
+    expect(s3.jobs['engine-audio']?.error_message).toBe('connection reset by peer')
   })
 })
 

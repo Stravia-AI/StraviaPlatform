@@ -2,8 +2,8 @@ import * as m from '#lib/paraglide/messages.js'
 import { getLocale, type Locale } from '#lib/paraglide/runtime.js'
 import { isSafeHttpUrl } from '#lib/safe-markdown.js'
 import type {
-  ComponentFinished,
   ComponentJobEventPayload,
+  ComponentOutcome,
   DiscoverModelItem,
   DiscoverModelPackage,
   EnqueueModelDownloadRequest,
@@ -661,10 +661,10 @@ export interface LiveComponentJobState {
 export function patchComponentJobsFromSse(
   currentMap: Readonly<Record<string, LiveComponentJobState>>,
   event: ComponentJobEventPayload,
-): { jobs: Record<string, LiveComponentJobState>; finishedOutcome?: ComponentFinished['outcome'] } {
+): { jobs: Record<string, LiveComponentJobState>; finishedOutcome?: ComponentOutcome } {
   const prev = currentMap[event.component_id]
   if (event.finished) {
-    const outcome = event.finished.outcome
+    const outcome = event.finished
     const nextState: LiveComponentJobState = {
       job_id: event.job_id,
       component_id: event.component_id,

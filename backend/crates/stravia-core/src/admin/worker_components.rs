@@ -5,14 +5,17 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use stravia_worker_contract::constants::{COMPONENT_ID_ENGINE_AUDIO, ENGINE_ID_AUDIO_CPP};
 use stravia_worker_contract::{
-    ComponentDrainMode, ComponentId, ComponentInstall, ComponentInstallSource, ComponentPreflight,
-    ComponentPreflightResult, ComponentUninstall, JobId, RequestId, UpstreamCompanionArchive,
+    AcceleratorBackend, ComponentDrainMode, ComponentId, ComponentInstall, ComponentInstallSource,
+    ComponentPreflight, ComponentPreflightResult, ComponentUninstall, HardwareSnapshot, JobId,
+    RequestId, UpstreamCompanionArchive,
 };
 
 use super::AdminService;
 use super::workers::{WorkerAdminError, map_dispatch_error};
 use crate::error::{ResourceBlocker, ResourceInUseError};
-use crate::worker::{EngineSpecSourceKind, UpstreamEngineRelease, normalize_arch, normalize_os};
+use crate::worker::{
+    EngineSpecSourceKind, UpstreamEngineRelease, UpstreamReleaseAsset, normalize_arch, normalize_os,
+};
 
 const COMPONENT_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -140,41 +143,168 @@ fn pick_default_variant(os: Option<&str>, arch: Option<&str>, has_gpu: bool) -> 
     }
 }
 
+fn parse_major_minor(raw: &str) -> Option<(u32, u32)> {
+    let mut parts = raw.trim().split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((major, minor))
+}
+
+fn parse_driver_major(raw: &str) -> Option<u32> {
+    raw.trim().split('.').next()?.parse::<u32>().ok()
+}
+
+fn host_cuda_driver_major(hardware: Option<&HardwareSnapshot>) -> Option<u32> {
+    hardware?
+        .gpu_devices
+        .iter()
+        .filter(|gpu| gpu.backend == AcceleratorBackend::Cuda)
+        .filter_map(|gpu| gpu.driver_version.as_deref().and_then(parse_driver_major))
+        .max()
+}
+
+/// Minimum NVIDIA display driver major version required for a CUDA toolkit `(major, minor)`.
+fn min_driver_major_for_cuda(os: Option<&str>, cuda: (u32, u32)) -> u32 {
+    let is_windows = os == Some("windows");
+    match cuda {
+        (13, 3..) => 595,
+        (13, 1..=2) => 590,
+        (13, 0) => 580,
+        (12, 8..=9) => {
+            if is_windows {
+                572
+            } else {
+                570
+            }
+        }
+        (12, 6..=7) => 560,
+        (12, 4..=5) => 550,
+        (12, 0..=3) => 525,
+        (major, _) if major >= 14 => 999,
+        _ => 0,
+    }
+}
+
+fn select_release_assets_for_variant<'a>(
+    release: &'a UpstreamEngineRelease,
+    os: Option<&str>,
+    arch: Option<&str>,
+    variant: &str,
+    cuda_driver_major: Option<u32>,
+) -> Option<(&'a UpstreamReleaseAsset, Option<&'a UpstreamReleaseAsset>)> {
+    let candidates: Vec<&'a UpstreamReleaseAsset> = release
+        .assets
+        .iter()
+        .filter(|asset| {
+            !asset.is_companion
+                && asset.variant.as_deref() == Some(variant)
+                && os.is_none_or(|o| asset.os.as_deref() == Some(o))
+                && arch.is_none_or(|a| asset.arch.as_deref() == Some(a))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let primary = if variant == "cuda" {
+        if let Some(driver_major) = cuda_driver_major {
+            // Prefer highest CUDA toolkit supported by the host NVIDIA driver; if none are known
+            // compatible, fall back to the lowest versioned toolkit (broadest compatibility).
+            candidates
+                .iter()
+                .copied()
+                .filter(|asset| {
+                    asset
+                        .cuda_version()
+                        .and_then(|v| parse_major_minor(&v))
+                        .is_none_or(|cuda| min_driver_major_for_cuda(os, cuda) <= driver_major)
+                })
+                .max_by_key(|asset| {
+                    asset
+                        .cuda_version()
+                        .and_then(|v| parse_major_minor(&v))
+                        .unwrap_or((0, 0))
+                })
+                .or_else(|| {
+                    candidates.iter().copied().min_by_key(|asset| {
+                        asset
+                            .cuda_version()
+                            .and_then(|v| parse_major_minor(&v))
+                            .unwrap_or((u32::MAX, u32::MAX))
+                    })
+                })?
+        } else {
+            // Without host driver metadata, prefer the lowest versioned CUDA toolkit (broadest
+            // driver compatibility) before unversioned assets.
+            candidates.iter().copied().min_by_key(|asset| {
+                asset
+                    .cuda_version()
+                    .and_then(|v| parse_major_minor(&v))
+                    .unwrap_or((u32::MAX, u32::MAX))
+            })?
+        }
+    } else {
+        // Prefer `-portable` builds (runtime CPU ISA dispatch) over runner-specific builds.
+        candidates
+            .iter()
+            .copied()
+            .find(|asset| asset.is_portable())
+            .unwrap_or(candidates[0])
+    };
+
+    let companion = if variant == "cuda" {
+        let primary_cuda_ver = primary.cuda_version();
+        let companions: Vec<&'a UpstreamReleaseAsset> = release
+            .assets
+            .iter()
+            .filter(|asset| {
+                asset.is_companion
+                    && os.is_none_or(|o| asset.os.as_deref() == Some(o))
+                    && arch.is_none_or(|a| asset.arch.as_deref() == Some(a))
+            })
+            .collect();
+        match primary_cuda_ver.as_deref() {
+            Some(ver) => companions
+                .iter()
+                .copied()
+                .find(|c| c.cuda_version().as_deref() == Some(ver)),
+            None => companions
+                .iter()
+                .copied()
+                .find(|c| c.cuda_version().is_none())
+                .or_else(|| companions.first().copied()),
+        }
+    } else {
+        None
+    };
+
+    Some((primary, companion))
+}
+
 fn resolve_release_source_for_variant(
     release: &UpstreamEngineRelease,
     os: Option<&str>,
     arch: Option<&str>,
     variant: &str,
+    cuda_driver_major: Option<u32>,
 ) -> Option<ComponentInstallSource> {
-    let primary = release.assets.iter().find(|asset| {
-        !asset.is_companion
-            && asset.variant.as_deref() == Some(variant)
-            && os.is_none_or(|o| asset.os.as_deref() == Some(o))
-            && arch.is_none_or(|a| asset.arch.as_deref() == Some(a))
-    })?;
+    let (primary, companion_asset) =
+        select_release_assets_for_variant(release, os, arch, variant, cuda_driver_major)?;
 
-    let companion = if variant == "cuda" {
-        release
-            .assets
-            .iter()
-            .find(|asset| {
-                asset.is_companion
-                    && os.is_none_or(|o| asset.os.as_deref() == Some(o))
-                    && arch.is_none_or(|a| asset.arch.as_deref() == Some(a))
-            })
-            .map(|c| UpstreamCompanionArchive {
-                download_urls: vec![c.download_url.clone()],
-                expected_sha256: c.sha256.clone().unwrap_or_default(),
-            })
-    } else {
-        None
-    };
+    let companion = companion_asset.map(|c| UpstreamCompanionArchive {
+        download_urls: vec![c.download_url.clone()],
+        expected_sha256: c.sha256.clone().unwrap_or_default(),
+    });
 
     Some(ComponentInstallSource::UpstreamRelease {
         download_urls: vec![primary.download_url.clone()],
         expected_sha256: primary.sha256.clone().unwrap_or_default(),
         companion,
-        expected_abi_major: Some(1),
+        // Defer ABI major verification to the worker's compiled libaudiocpp binding major.
+        expected_abi_major: None,
         accelerator_credential: None,
     })
 }
@@ -264,36 +394,35 @@ impl AdminService {
                     .and_then(|e| e.disk_bytes)
                     .or_else(|| installed_comp.and_then(|c| c.disk_bytes));
 
+                let cuda_driver_major = host_cuda_driver_major(hardware);
                 let variants = variants_for_os_arch(os.as_deref(), arch.as_deref());
                 let available_variants = variants
                     .into_iter()
                     .map(|v| {
-                        let matched_asset = release.as_ref().and_then(|rel| {
-                            rel.assets.iter().find(|a| {
-                                !a.is_companion
-                                    && a.variant.as_deref() == Some(v)
-                                    && os.as_deref().is_none_or(|o| a.os.as_deref() == Some(o))
-                                    && arch
-                                        .as_deref()
-                                        .is_none_or(|ar| a.arch.as_deref() == Some(ar))
-                            })
+                        let matched = release.as_ref().and_then(|rel| {
+                            select_release_assets_for_variant(
+                                rel,
+                                os.as_deref(),
+                                arch.as_deref(),
+                                v,
+                                cuda_driver_major,
+                            )
                         });
-                        let has_companion = v == "cuda"
-                            && release.as_ref().is_some_and(|rel| {
-                                rel.assets.iter().any(|a| {
-                                    a.is_companion
-                                        && os.as_deref().is_none_or(|o| a.os.as_deref() == Some(o))
-                                        && arch
-                                            .as_deref()
-                                            .is_none_or(|ar| a.arch.as_deref() == Some(ar))
-                                })
-                            });
+                        let size_bytes = matched.and_then(|(primary, companion)| {
+                            match (primary.size_bytes, companion.and_then(|c| c.size_bytes)) {
+                                (Some(p), Some(c)) => Some(p.saturating_add(c)),
+                                (Some(p), None) => Some(p),
+                                (None, Some(c)) => Some(c),
+                                (None, None) => None,
+                            }
+                        });
+                        let has_companion = matched.is_some_and(|(_, c)| c.is_some());
                         WorkerComponentVariantOption {
                             variant: v.to_owned(),
                             label: variant_label(v).to_owned(),
                             supported: true,
-                            download_available: matched_asset.is_some(),
-                            size_bytes: matched_asset.and_then(|a| a.size_bytes),
+                            download_available: matched.is_some(),
+                            size_bytes,
                             has_companion,
                         }
                     })
@@ -411,6 +540,7 @@ impl AdminService {
                 os.as_deref(),
                 arch.as_deref(),
                 &selected_variant,
+                host_cuda_driver_major(hardware),
             )
             .ok_or_else(|| {
                 WorkerAdminError::InvalidInput(format!(
@@ -533,5 +663,123 @@ impl AdminService {
             variant: None,
             drain_mode,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worker::parse_audio_cpp_asset_name;
+
+    fn make_asset(name: &str, size_bytes: u64) -> UpstreamReleaseAsset {
+        let parsed = parse_audio_cpp_asset_name(name).expect("valid asset name");
+        UpstreamReleaseAsset {
+            name: name.to_owned(),
+            download_url: format!("https://example.invalid/{name}"),
+            sha256: Some(format!("sha-{name}")),
+            size_bytes: Some(size_bytes),
+            os: Some(parsed.os),
+            arch: Some(parsed.arch),
+            variant: parsed.variant,
+            is_companion: parsed.is_companion,
+        }
+    }
+
+    fn v097_sample_release() -> UpstreamEngineRelease {
+        UpstreamEngineRelease {
+            engine_id: ENGINE_ID_AUDIO_CPP.to_owned(),
+            tag: "v0.9.7".to_owned(),
+            published_at: None,
+            html_url: None,
+            source_kind: EngineSpecSourceKind::GithubUpstream,
+            assets: vec![
+                make_asset("audio-v0.9.7-lib-ubuntu-x64-cpu.tar.gz", 10_000_000),
+                make_asset("audio-v0.9.7-lib-ubuntu-x64-cpu-portable.tar.gz", 12_000_000),
+                make_asset("audio-v0.9.7-lib-ubuntu-x64-cuda12.8.tar.gz", 200_000_000),
+                make_asset("audio-v0.9.7-lib-ubuntu-x64-cuda13.3.tar.gz", 210_000_000),
+                make_asset("audio-v0.9.7-cudart-ubuntu-x64-cuda12.8.tar.gz", 780_000_000),
+                make_asset("audio-v0.9.7-cudart-ubuntu-x64-cuda13.3.tar.gz", 810_000_000),
+                make_asset("audio-v0.9.7-lib-ubuntu-x64-vulkan.tar.gz", 15_000_000),
+                make_asset("audio-v0.9.7-lib-ubuntu-x64-vulkan-portable.tar.gz", 16_000_000),
+            ],
+        }
+    }
+
+    #[test]
+    fn selects_driver_compatible_cuda_toolkit_and_matching_companion() {
+        let rel = v097_sample_release();
+
+        // Driver 580 supports CUDA 12.8 (needs >= 570) but not CUDA 13.3 (needs >= 595).
+        let (p580, c580) =
+            select_release_assets_for_variant(&rel, Some("linux"), Some("x86_64"), "cuda", Some(580))
+                .expect("cuda asset must match");
+        assert_eq!(p580.name, "audio-v0.9.7-lib-ubuntu-x64-cuda12.8.tar.gz");
+        assert_eq!(
+            c580.expect("matching cudart").name,
+            "audio-v0.9.7-cudart-ubuntu-x64-cuda12.8.tar.gz"
+        );
+
+        // Driver 600 supports CUDA 13.3 and pairs it with the 13.3 companion.
+        let (p600, c600) =
+            select_release_assets_for_variant(&rel, Some("linux"), Some("x86_64"), "cuda", Some(600))
+                .expect("cuda asset must match");
+        assert_eq!(p600.name, "audio-v0.9.7-lib-ubuntu-x64-cuda13.3.tar.gz");
+        assert_eq!(
+            c600.expect("matching cudart").name,
+            "audio-v0.9.7-cudart-ubuntu-x64-cuda13.3.tar.gz"
+        );
+
+        // Unknown driver prefers broadest compatibility (cuda12.8).
+        let (p_none, c_none) =
+            select_release_assets_for_variant(&rel, Some("linux"), Some("x86_64"), "cuda", None)
+                .expect("cuda asset must match");
+        assert_eq!(p_none.name, "audio-v0.9.7-lib-ubuntu-x64-cuda12.8.tar.gz");
+        assert_eq!(
+            c_none.expect("matching cudart").name,
+            "audio-v0.9.7-cudart-ubuntu-x64-cuda12.8.tar.gz"
+        );
+    }
+
+    #[test]
+    fn prefers_portable_cpu_and_vulkan_and_defers_abi_major_to_worker() {
+        let rel = v097_sample_release();
+        let (cpu, cpu_comp) =
+            select_release_assets_for_variant(&rel, Some("linux"), Some("x86_64"), "cpu", None)
+                .expect("cpu asset must match");
+        assert_eq!(cpu.name, "audio-v0.9.7-lib-ubuntu-x64-cpu-portable.tar.gz");
+        assert!(cpu_comp.is_none());
+
+        let (vk, _) =
+            select_release_assets_for_variant(&rel, Some("linux"), Some("x86_64"), "vulkan", None)
+                .expect("vulkan asset must match");
+        assert_eq!(vk.name, "audio-v0.9.7-lib-ubuntu-x64-vulkan-portable.tar.gz");
+
+        let source = resolve_release_source_for_variant(
+            &rel,
+            Some("linux"),
+            Some("x86_64"),
+            "cuda",
+            Some(580),
+        )
+        .expect("resolved source");
+        match source {
+            ComponentInstallSource::UpstreamRelease {
+                download_urls,
+                companion,
+                expected_abi_major,
+                ..
+            } => {
+                assert_eq!(
+                    download_urls,
+                    vec!["https://example.invalid/audio-v0.9.7-lib-ubuntu-x64-cuda12.8.tar.gz"]
+                );
+                assert_eq!(
+                    companion.expect("companion").download_urls,
+                    vec!["https://example.invalid/audio-v0.9.7-cudart-ubuntu-x64-cuda12.8.tar.gz"]
+                );
+                assert_eq!(expected_abi_major, None);
+            }
+            other => panic!("expected UpstreamRelease, got {other:?}"),
+        }
     }
 }
