@@ -342,5 +342,4 @@ mod image_base_url_tests {
         field.required = true;
         assert!(validate_field_value(&field, &json!("")).is_err());
     }
-
 }

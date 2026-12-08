@@ -5,6 +5,9 @@
 //! their upstream wire shapes at egress here on the guest side.
 
 use serde_json::{Value, json};
+use stravia_protocol_contract::protocol::ids::{
+    OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1, ProtocolEndpoint,
+};
 use stravia_protocol_contract::protocol::ir::{AiRequest, Role};
 use stravia_protocol_contract::thinking::{TargetThinkingControl, ThinkingLevel, effort_is_off};
 use stravia_vendor_sdk::{DiscoveredModel, PluginError, ProviderSnapshot};
@@ -41,8 +44,9 @@ pub fn apply(
     protocol: &str,
     request: &mut AiRequest,
 ) -> Result<(), PluginError> {
-    let is_openai_compatible =
-        protocol == "openai-compatible" || protocol == "openai-compatible-chat-completions-v1";
+    let is_openai_compatible = matches!(protocol.trim(), "openai-compatible" | "openai")
+        || ProtocolEndpoint::from_identifier(protocol)
+            == Some(OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1);
     if !is_openai_compatible {
         return Ok(());
     }
@@ -269,14 +273,70 @@ mod tests {
     #[test]
     fn toggle_profiles_populate_egress_extensions() {
         let cases = [
-            ("xiaomi", "mimo-v2-pro", "high", "thinking", json!({"type": "enabled"}), false),
-            ("deepseek", "deepseek-v4", "none", "thinking", json!({"type": "disabled"}), false),
-            ("zai", "glm-4.7", "high", "thinking", json!({"type": "enabled", "clear_thinking": false}), true),
-            ("alibaba-cn", "qwen3.5-plus", "none", "enable_thinking", json!(false), false),
-            ("baseten", "moonshotai/Kimi-K2.5", "high", "chat_template_args", json!({"enable_thinking": true}), true),
-            ("opencode", "zai-coding-plan/glm-4.6", "off", "chat_template_args", json!({"enable_thinking": false}), false),
-            ("nvidia", "minimax-m3", "high", "chat_template_kwargs", json!({"thinking_mode": "enabled"}), false),
-            ("minimax", "MiniMax-M3", "high", "thinking", json!({"type": "adaptive"}), false),
+            (
+                "xiaomi",
+                "mimo-v2-pro",
+                "high",
+                "thinking",
+                json!({"type": "enabled"}),
+                false,
+            ),
+            (
+                "deepseek",
+                "deepseek-v4",
+                "none",
+                "thinking",
+                json!({"type": "disabled"}),
+                false,
+            ),
+            (
+                "zai",
+                "glm-4.7",
+                "high",
+                "thinking",
+                json!({"type": "enabled", "clear_thinking": false}),
+                true,
+            ),
+            (
+                "alibaba-cn",
+                "qwen3.5-plus",
+                "none",
+                "enable_thinking",
+                json!(false),
+                false,
+            ),
+            (
+                "baseten",
+                "moonshotai/Kimi-K2.5",
+                "high",
+                "chat_template_args",
+                json!({"enable_thinking": true}),
+                true,
+            ),
+            (
+                "opencode",
+                "zai-coding-plan/glm-4.6",
+                "off",
+                "chat_template_args",
+                json!({"enable_thinking": false}),
+                false,
+            ),
+            (
+                "nvidia",
+                "minimax-m3",
+                "high",
+                "chat_template_kwargs",
+                json!({"thinking_mode": "enabled"}),
+                false,
+            ),
+            (
+                "minimax",
+                "MiniMax-M3",
+                "high",
+                "thinking",
+                json!({"type": "adaptive"}),
+                false,
+            ),
         ];
 
         for (vendor_id, model, effort, key, expected, keeps_effort) in cases {
@@ -285,9 +345,17 @@ mod tests {
             req.reasoning.target_control = Some(TargetThinkingControl::Effort {
                 value: effort.into(),
             });
-            apply(vendor_id, &p, "openai-compatible", &mut req).unwrap();
-            assert_eq!(req.meta.vendor.egress.get(key), Some(&expected), "{vendor_id}/{model}");
-            assert_eq!(req.reasoning.target_control.is_some(), keeps_effort, "{vendor_id}/{model}");
+            apply(vendor_id, &p, &p.protocol, &mut req).unwrap();
+            assert_eq!(
+                req.meta.vendor.egress.get(key),
+                Some(&expected),
+                "{vendor_id}/{model}"
+            );
+            assert_eq!(
+                req.reasoning.target_control.is_some(),
+                keeps_effort,
+                "{vendor_id}/{model}"
+            );
         }
     }
 }

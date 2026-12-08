@@ -2178,14 +2178,29 @@ pub(crate) async fn verify_worker_storage_contract(
     assert_eq!(listed[0].gpu_devices[0].vram_used_bytes_sum, Some(14 * gib));
     assert_eq!(listed[0].gpu_devices[0].vram_used_bytes_max, Some(6 * gib));
     assert_eq!(listed[0].gpu_devices[0].vram_sample_count, 3);
-    assert_eq!(listed[0].gpu_devices[0].gpu_utilization_percent_sum, Some(150.0));
-    assert_eq!(listed[0].gpu_devices[0].gpu_utilization_percent_max, Some(90.0));
-    assert_eq!(listed[0].gpu_devices[0].gpu_temperature_celsius_max, Some(72.0));
+    assert_eq!(
+        listed[0].gpu_devices[0].gpu_utilization_percent_sum,
+        Some(150.0)
+    );
+    assert_eq!(
+        listed[0].gpu_devices[0].gpu_utilization_percent_max,
+        Some(90.0)
+    );
+    assert_eq!(
+        listed[0].gpu_devices[0].gpu_temperature_celsius_max,
+        Some(72.0)
+    );
     assert_eq!(listed[0].gpu_devices[1].device_id, "gpu-1");
     assert_eq!(listed[0].gpu_devices[1].vram_used_bytes_sum, Some(8 * gib));
     assert_eq!(listed[0].gpu_devices[1].vram_used_bytes_max, Some(4 * gib));
-    assert_eq!(listed[0].gpu_devices[1].gpu_utilization_percent_max, Some(30.0));
-    assert_eq!(listed[0].gpu_devices[1].gpu_temperature_celsius_max, Some(50.0));
+    assert_eq!(
+        listed[0].gpu_devices[1].gpu_utilization_percent_max,
+        Some(30.0)
+    );
+    assert_eq!(
+        listed[0].gpu_devices[1].gpu_temperature_celsius_max,
+        Some(50.0)
+    );
 
     // Bounded sweep: only 1 of 2 buckets before t_m2 deleted on limit=1, then remaining 1 deleted.
     assert_eq!(workers.sweep_worker_telemetry_buckets(t_m2, 1).await?, 1);

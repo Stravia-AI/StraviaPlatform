@@ -55,13 +55,13 @@ pub use guest::{
     AllowanceResetUnavailableReason, AllowanceResets, AllowanceResponse, AllowanceVerification,
     AllowanceVerificationKind, AuthRequest, AuthResponse, AuthStep, CatalogSyncOutcome,
     CatalogSyncRequest, ConfigValidationMode, ConfigValidationRequest, ConfigValidationResponse,
-    ConnectionCheckRequest,
-    ConnectionCheckResponse, ConnectionCheckVerification, DiscoverRequest, DiscoverResponse,
-    DiscoveredModel, ErrorKind, MediaArtifact, MediaImageAspectRatio, MediaImageRequest,
-    MediaImageResolution, MediaImageResponse, MediaReference, ModelAllowance, ModelErrorKind,
-    ModelMetadata, Operation, OperationInput, OperationOutput, PluginError, ProviderSnapshot,
-    SearchRequest, SearchResponse, SearchSource, TRANSPORT_PREFERENCE_METADATA_KEY,
-    TransportFailure, TransportPreference, UpstreamFailure, ValidationIssue, VendorGuest,
+    ConnectionCheckRequest, ConnectionCheckResponse, ConnectionCheckVerification, DiscoverRequest,
+    DiscoverResponse, DiscoveredModel, ErrorKind, MediaArtifact, MediaImageAspectRatio,
+    MediaImageRequest, MediaImageResolution, MediaImageResponse, MediaReference, ModelAllowance,
+    ModelErrorKind, ModelMetadata, Operation, OperationInput, OperationOutput, PluginError,
+    ProviderSnapshot, SearchRequest, SearchResponse, SearchSource,
+    TRANSPORT_PREFERENCE_METADATA_KEY, TransportFailure, TransportPreference, UpstreamFailure,
+    ValidationIssue, VendorGuest,
 };
 pub use host_api::{GuestHost, read_http_body};
 pub use net::{

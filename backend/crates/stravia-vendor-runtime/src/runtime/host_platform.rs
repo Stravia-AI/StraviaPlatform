@@ -9,9 +9,7 @@
 
 use serde_json::{Map, Value};
 use stravia_protocol_contract::protocol::ir::{AiRequest, AiResponse};
-use stravia_vendor_platform::{
-    account, anthropic_thinking, codec, errors, plan, thinking, urls,
-};
+use stravia_vendor_platform::{account, anthropic_thinking, codec, errors, plan, thinking, urls};
 use stravia_vendor_sdk::codec::{CodecError, EndpointCapabilitiesSpec};
 use stravia_vendor_sdk::net::Fields;
 use stravia_vendor_sdk::platform::{

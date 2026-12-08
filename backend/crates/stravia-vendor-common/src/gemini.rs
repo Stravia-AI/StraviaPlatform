@@ -112,7 +112,12 @@ mod tests {
         ] {
             assert!(supports_imported_tool_history(model), "{model}");
         }
-        for model in ["gemini-2.5-pro", "gemini-pro", "claude-sonnet-4-6", "gemini-03-pro"] {
+        for model in [
+            "gemini-2.5-pro",
+            "gemini-pro",
+            "claude-sonnet-4-6",
+            "gemini-03-pro",
+        ] {
             assert!(!supports_imported_tool_history(model), "{model}");
         }
     }

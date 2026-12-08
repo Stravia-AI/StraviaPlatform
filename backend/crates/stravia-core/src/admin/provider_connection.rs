@@ -371,19 +371,20 @@ impl AdminService {
 
         let mut upgraded = 0usize;
         for (idx, (provider, descriptor, channel_id)) in candidates.into_iter().enumerate() {
-            let current_options: serde_json::Map<String, Value> =
-                match serde_json::from_str(&provider.vendor_options) {
-                    Ok(map) => map,
-                    Err(error) => {
-                        tracing::warn!(
-                            provider_id = %provider.id,
-                            vendor = %descriptor.provider_id,
-                            error = %error,
-                            "skipping provider configuration upgrade due to invalid vendor_options JSON"
-                        );
-                        continue;
-                    }
-                };
+            let current_options: serde_json::Map<String, Value> = match serde_json::from_str(
+                &provider.vendor_options,
+            ) {
+                Ok(map) => map,
+                Err(error) => {
+                    tracing::warn!(
+                        provider_id = %provider.id,
+                        vendor = %descriptor.provider_id,
+                        error = %error,
+                        "skipping provider configuration upgrade due to invalid vendor_options JSON"
+                    );
+                    continue;
+                }
+            };
             let current_credentials: std::collections::BTreeMap<String, Value> =
                 serde_json::from_str(&provider.adapter_credentials).unwrap_or_default();
             match self

@@ -1044,21 +1044,24 @@ fn additional_tools_extracts_and_overrides_when_top_level_has_only_hosted_tools(
     assert_eq!(tools[0].name, "wait");
     assert_eq!(tools[0].description.as_deref(), Some("v2"));
 
-    assert!(req
-        .parameters
-        .native_tools
-        .iter()
-        .any(|tool| matches!(tool, NativeTool::WebSearch(_))));
-    assert!(req
-        .parameters
-        .native_tools
-        .iter()
-        .any(|tool| matches!(tool, NativeTool::Custom(custom) if custom.name == "exec")));
-    assert!(!req
-        .parameters
-        .native_tools
-        .iter()
-        .any(|tool| matches!(tool, NativeTool::Namespace(ns) if ns.name == "functions")));
+    assert!(
+        req.parameters
+            .native_tools
+            .iter()
+            .any(|tool| matches!(tool, NativeTool::WebSearch(_)))
+    );
+    assert!(
+        req.parameters
+            .native_tools
+            .iter()
+            .any(|tool| matches!(tool, NativeTool::Custom(custom) if custom.name == "exec"))
+    );
+    assert!(
+        !req.parameters
+            .native_tools
+            .iter()
+            .any(|tool| matches!(tool, NativeTool::Namespace(ns) if ns.name == "functions"))
+    );
 
     let clock = req
         .parameters
@@ -1129,5 +1132,9 @@ fn additional_tools_rejects_missing_or_invalid_tools_array_and_empty_input() {
             ]
         }))
         .expect_err("input containing only additional_tools must still require messages");
-    assert!(only_tools.to_string().contains("no messages found in input"));
+    assert!(
+        only_tools
+            .to_string()
+            .contains("no messages found in input")
+    );
 }

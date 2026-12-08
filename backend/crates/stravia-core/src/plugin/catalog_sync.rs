@@ -73,7 +73,9 @@ impl VendorCatalogSync {
     /// fetch happens here; failures only lose the runtime overlay.
     pub(crate) async fn bootstrap(&self) -> anyhow::Result<()> {
         if !self.plugins.has_fallback_package() {
-            tracing::debug!("skipping provider catalog bootstrap: no fallback vendor plugin installed");
+            tracing::debug!(
+                "skipping provider catalog bootstrap: no fallback vendor plugin installed"
+            );
             return Ok(());
         }
         let (snapshot_body, version) = self.catalog.provider_index_snapshot().await;

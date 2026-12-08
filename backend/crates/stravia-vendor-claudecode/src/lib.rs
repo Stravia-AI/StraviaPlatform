@@ -598,7 +598,9 @@ fn infer(
         let mut error = error_value
             .as_ref()
             .and_then(|value| common::classify_anthropic_error(value, false))
-            .unwrap_or_else(|| common::anthropic_upstream_error(status, &response_headers, &error_body));
+            .unwrap_or_else(|| {
+                common::anthropic_upstream_error(status, &response_headers, &error_body)
+            });
         error.upstream_status.get_or_insert(status);
         return Err(error);
     }

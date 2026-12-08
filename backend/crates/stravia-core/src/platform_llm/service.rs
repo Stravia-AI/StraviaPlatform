@@ -711,14 +711,13 @@ pub async fn generate_provider_config_group(
     let mut fallback_values: Option<BTreeMap<String, Value>> = None;
 
     for attempt in 1..=max_attempts {
-        let prompt = if let Some(style_hint) =
-            pick_style_hint(&generator.style_hints, last_style_hint)
-        {
-            last_style_hint = Some(style_hint);
-            render_style_hint_prompt(&generator.prompt, style_hint)
-        } else {
-            generator.prompt.clone()
-        };
+        let prompt =
+            if let Some(style_hint) = pick_style_hint(&generator.style_hints, last_style_hint) {
+                last_style_hint = Some(style_hint);
+                render_style_hint_prompt(&generator.prompt, style_hint)
+            } else {
+                generator.prompt.clone()
+            };
         let task = PlatformLlmTask::GenerateProviderConfigGroup {
             prompt,
             field_schema_json: field_schema_json.clone(),
@@ -764,24 +763,21 @@ pub async fn generate_provider_config_group(
             }
         };
 
-        let values = match validate_generated_group_values(
-            &target_fields,
-            &generator.placeholders,
-            &raw,
-        ) {
-            Ok(values) => values,
-            Err(error) => {
-                tracing::warn!(
-                    vendor_id,
-                    group_id,
-                    attempt,
-                    error = %error.message,
-                    "platform LLM provider config group output rejected by schema validator"
-                );
-                last_error = Some(error);
-                continue;
-            }
-        };
+        let values =
+            match validate_generated_group_values(&target_fields, &generator.placeholders, &raw) {
+                Ok(values) => values,
+                Err(error) => {
+                    tracing::warn!(
+                        vendor_id,
+                        group_id,
+                        attempt,
+                        error = %error.message,
+                        "platform LLM provider config group output rejected by schema validator"
+                    );
+                    last_error = Some(error);
+                    continue;
+                }
+            };
 
         if let Some((channel_id, protocol, base_url)) = &validation_channel {
             let provider = stravia_vendor_sdk::ProviderSnapshot {

@@ -2920,7 +2920,7 @@ mod tests {
 
     #[test]
     fn drop_trailing_model_turns_recovers_interrupted_reasoning_and_prefill_without_touching_history()
-    {
+     {
         // Reproduces interrupted stream retry: tool result followed by unsigned trailing thought.
         let mut interrupted_tool_retry = json!({
             "contents": [
@@ -2932,7 +2932,10 @@ mod tests {
         });
         drop_trailing_model_turns(&mut interrupted_tool_retry);
         assert!(validate_contents_ending(&interrupted_tool_retry).is_ok());
-        assert_eq!(interrupted_tool_retry["contents"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            interrupted_tool_retry["contents"].as_array().unwrap().len(),
+            3
+        );
         assert!(
             interrupted_tool_retry["contents"][2]["parts"][0]
                 .get("functionResponse")

@@ -232,10 +232,7 @@ impl PendingFile {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         Self {
-            path: directory.join(format!(
-                ".pending-{}-{nanos}-{seq}",
-                std::process::id()
-            )),
+            path: directory.join(format!(".pending-{}-{nanos}-{seq}", std::process::id())),
         }
     }
 }

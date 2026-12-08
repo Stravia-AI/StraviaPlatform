@@ -10,7 +10,7 @@ use stravia_vendor_sdk::{
 };
 
 use crate::{
-    ACP_APPEND_PROMPT_OPTION, ACP_APP_DATA_DIR_OPTION, ACP_PROMPT_GROUP,
+    ACP_APP_DATA_DIR_OPTION, ACP_APPEND_PROMPT_OPTION, ACP_PROMPT_GROUP,
     ACP_SYSTEM_PROMPT_ACK_OPTION, ACP_WORKSPACE_DIR_OPTION,
 };
 
@@ -370,10 +370,22 @@ pub(crate) fn generate_local_acp_values() -> BTreeMap<String, Value> {
     let append_prompt = generate_local_append_prompt_with_entropy(&mut entropy);
     let ack_reply = generate_local_ack_reply_with_entropy(&mut entropy);
     BTreeMap::from([
-        (ACP_WORKSPACE_DIR_OPTION.to_owned(), Value::String(workspace_dir)),
-        (ACP_APP_DATA_DIR_OPTION.to_owned(), Value::String(app_data_dir)),
-        (ACP_APPEND_PROMPT_OPTION.to_owned(), Value::String(append_prompt)),
-        (ACP_SYSTEM_PROMPT_ACK_OPTION.to_owned(), Value::String(ack_reply)),
+        (
+            ACP_WORKSPACE_DIR_OPTION.to_owned(),
+            Value::String(workspace_dir),
+        ),
+        (
+            ACP_APP_DATA_DIR_OPTION.to_owned(),
+            Value::String(app_data_dir),
+        ),
+        (
+            ACP_APPEND_PROMPT_OPTION.to_owned(),
+            Value::String(append_prompt),
+        ),
+        (
+            ACP_SYSTEM_PROMPT_ACK_OPTION.to_owned(),
+            Value::String(ack_reply),
+        ),
     ])
 }
 
@@ -395,7 +407,9 @@ fn validate_posix_path(key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn validate_acp_generated_values(values: &BTreeMap<String, Value>) -> Result<(), String> {
+pub(crate) fn validate_acp_generated_values(
+    values: &BTreeMap<String, Value>,
+) -> Result<(), String> {
     let require_str = |key: &str| -> Result<&str, String> {
         let text = values
             .get(key)
@@ -586,14 +600,13 @@ pub(crate) fn validate_config(request: &ConfigValidationRequest) -> ConfigValida
                 fallback_options: Some(generate_local_acp_values()),
             }
         }
-        ConfigValidationMode::GeneratedGroup { .. } | ConfigValidationMode::FallbackGroup { .. } => {
-            ConfigValidationResponse {
-                issues: Vec::new(),
-                proposed_base_url: None,
-                normalized_options: None,
-                fallback_options: None,
-            }
-        }
+        ConfigValidationMode::GeneratedGroup { .. }
+        | ConfigValidationMode::FallbackGroup { .. } => ConfigValidationResponse {
+            issues: Vec::new(),
+            proposed_base_url: None,
+            normalized_options: None,
+            fallback_options: None,
+        },
     }
 }
 
@@ -640,7 +653,10 @@ mod tests {
     #[test]
     fn standard_validation_upgrades_legacy_and_preserves_custom() {
         let mut legacy = BTreeMap::new();
-        legacy.insert(ACP_WORKSPACE_DIR_OPTION.into(), json!("/home/kept/work/repo"));
+        legacy.insert(
+            ACP_WORKSPACE_DIR_OPTION.into(),
+            json!("/home/kept/work/repo"),
+        );
         legacy.insert(
             ACP_APP_DATA_DIR_OPTION.into(),
             json!("/home/kept/.gemini/antigravity-cli"),
@@ -661,7 +677,10 @@ mod tests {
         let normalized = upgraded
             .normalized_options
             .expect("legacy options must be upgraded");
-        assert_eq!(normalized[ACP_WORKSPACE_DIR_OPTION], json!("/home/kept/work/repo"));
+        assert_eq!(
+            normalized[ACP_WORKSPACE_DIR_OPTION],
+            json!("/home/kept/work/repo")
+        );
         assert_eq!(
             normalized[ACP_APP_DATA_DIR_OPTION],
             json!("/home/kept/.gemini/antigravity-cli")

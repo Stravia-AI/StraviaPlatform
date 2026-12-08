@@ -34,7 +34,7 @@ fn catalog_rejects_duplicates_unknown_keys_and_invalid_values() {
             "\"host_version_req\":\">=1.0.0\"",
             "\"host_version_req\":\"not semver\"",
         ),
-        CATALOG.replace("\"vendor_id\":\"example\"", "\"vendor_id\":\"base\""),
+        CATALOG.replace("\"vendor_id\":\"example\"", "\"vendor_id\":\"BadVendor\""),
     ] {
         assert!(parse_catalog(bad.as_bytes()).is_err(), "accepted {bad}");
     }

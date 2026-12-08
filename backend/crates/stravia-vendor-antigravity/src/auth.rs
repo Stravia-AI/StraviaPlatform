@@ -258,7 +258,9 @@ fn token_request(host: &GuestHost, params: &[(&str, &str)]) -> Result<Value, Plu
     let mut options = stravia_vendor_sdk::net::Options::new();
     // 使用 Go 标准库 HTTP/2 形状（ALPN h2/http/1.1 + Go H2 SETTINGS/WINDOW_UPDATE），
     // 与 Go-http-client/2.0 一致；保留 Auto 协商以便 force_http1 代理与本地 H1 测试平滑回落。
-    options.shape("plugin:antigravity-oauth").expect("valid shape");
+    options
+        .shape("plugin:antigravity-oauth")
+        .expect("valid shape");
     options
         .response_decoding(&[stravia_vendor_sdk::net::Coding::Gzip])
         .expect("valid decoding");

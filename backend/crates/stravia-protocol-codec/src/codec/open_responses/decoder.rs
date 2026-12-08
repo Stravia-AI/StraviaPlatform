@@ -284,10 +284,7 @@ impl ResponsesDecoder {
                 _ => None,
             });
         let has_merged_additional_tools = merged_additional_tools
-            && (ai_req
-                .tools
-                .as_ref()
-                .is_some_and(|tools| !tools.is_empty())
+            && (ai_req.tools.as_ref().is_some_and(|tools| !tools.is_empty())
                 || !ai_req.parameters.native_tools.is_empty());
         let parameters = &mut ai_req.parameters;
         for (field, reset) in [

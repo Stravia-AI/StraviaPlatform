@@ -1669,8 +1669,7 @@ impl PluginStore {
                 if !providers
                     .iter()
                     .any(|p| p.id == provider && p.vendor.as_deref() == Some(vendor))
-                    || resolve_installed_plugin(&data.installed, vendor)
-                        .is_none()
+                    || resolve_installed_plugin(&data.installed, vendor).is_none()
                     || !data
                         .atomic_leases
                         .get(&(principal.to_owned(), admission.to_owned(), lease.to_owned()))

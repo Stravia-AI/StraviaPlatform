@@ -319,10 +319,7 @@ impl VendorPlugins {
     /// the retired set restored from disk at bootstrap. Returns the retired
     /// profiles for the host to persist.
     pub(crate) fn has_fallback_package(&self) -> bool {
-        self.entries
-            .read()
-            .values()
-            .any(|entry| entry_is_fallback(entry))
+        self.entries.read().values().any(entry_is_fallback)
     }
 
     pub(crate) fn is_fallback_package(&self, vendor_id: &str) -> bool {
