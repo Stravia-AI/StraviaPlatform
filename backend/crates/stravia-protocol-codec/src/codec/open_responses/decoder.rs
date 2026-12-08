@@ -23,9 +23,11 @@ use stravia_runtime_contract::protocol::ir::ToolCall;
 use stravia_runtime_contract::protocol::ir::ToolChoice;
 use stravia_runtime_contract::protocol::ir::ToolSpec;
 use stravia_runtime_contract::protocol::ir::{
-    CacheRetention, CompactionControl, Continuation, NativeTool, NativeToolKind, ParameterReset,
-    ReasoningSummary, native_tool_from_responses,
+    CacheRetention, CompactionControl, Continuation, NamespaceMember, NativeTool, NativeToolKind,
+    ParameterReset, ReasoningSummary, native_tool_from_responses,
 };
+
+const RESPONSES_LITE_FUNCTION_NAMESPACE: &str = "functions";
 
 pub struct ResponsesDecoder;
 
@@ -62,6 +64,7 @@ impl ResponsesDecoder {
         };
         let warmup = obj.get("generate").and_then(Value::as_bool) == Some(false);
         let mut messages: Vec<AiItem> = Vec::new();
+        let mut additional_tool_declarations: Vec<ParsedTools> = Vec::new();
 
         // ── Input items ───────────────────────────────────────────────────────
         let input = obj.remove("input").filter(|value| !value.is_null());
@@ -84,6 +87,7 @@ impl ResponsesDecoder {
                         .iter()
                         .filter(|item| {
                             !is_item_reference(item)
+                                && !is_additional_tools_item(item)
                                 && !(drop_empty_companion_pages
                                     && is_empty_companion_page_context(item))
                         })
@@ -101,6 +105,10 @@ impl ResponsesDecoder {
                         .collect::<Result<HashMap<_, _>>>()?;
                     for item in &items {
                         if drop_empty_companion_pages && is_empty_companion_page_context(item) {
+                            continue;
+                        }
+                        if is_additional_tools_item(item) {
+                            additional_tool_declarations.push(parse_additional_tools_item(item)?);
                             continue;
                         }
                         let is_reference = is_item_reference(item);
@@ -135,10 +143,24 @@ impl ResponsesDecoder {
         }
 
         // ── Tools ─────────────────────────────────────────────────────────────
+        let mut parsed_tools = parse_tools(obj.get("tools"))?;
+        let top_has_callable_tools = parsed_tools
+            .tools
+            .as_ref()
+            .is_some_and(|tools| !tools.is_empty())
+            || parsed_tools
+                .native_tools
+                .iter()
+                .any(|tool| !matches!(tool, NativeTool::WebSearch(_)));
+        let merged_additional_tools =
+            !top_has_callable_tools && !additional_tool_declarations.is_empty();
+        if merged_additional_tools {
+            merge_additional_tools(&mut parsed_tools, additional_tool_declarations);
+        }
         let ParsedTools {
             tools,
             native_tools,
-        } = parse_tools(obj.get("tools"))?;
+        } = parsed_tools;
         let tool_choice = obj.get("tool_choice").and_then(parse_tool_choice);
 
         // ── Reasoning ─────────────────────────────────────────────────────────
@@ -261,6 +283,13 @@ impl ResponsesDecoder {
                 "24h" => Some(CacheRetention::Extended),
                 _ => None,
             });
+        let has_merged_additional_tools = merged_additional_tools
+            && (ai_req
+                .tools
+                .as_ref()
+                .is_some_and(|tools| !tools.is_empty())
+                || !ai_req.parameters.native_tools.is_empty());
+        let parameters = &mut ai_req.parameters;
         for (field, reset) in [
             ("instructions", ParameterReset::Instructions),
             ("tools", ParameterReset::NativeTools),
@@ -284,6 +313,9 @@ impl ResponsesDecoder {
             ("safety_identifier", ParameterReset::EndUser),
             ("user", ParameterReset::EndUser),
         ] {
+            if field == "tools" && has_merged_additional_tools {
+                continue;
+            }
             if obj.get(field).is_some_and(|value| {
                 value.is_null()
                     || value.as_str().is_some_and(str::is_empty)
@@ -845,6 +877,11 @@ pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
             }))
         }
 
+        "additional_tools" => {
+            parse_additional_tools_item(item)?;
+            Ok(None)
+        }
+
         "message" => decode_message_item(item, false),
         other if super::is_registered_extension_item(other) => {
             super::validate_extension_item(item, true)?;
@@ -1188,6 +1225,118 @@ fn decode_message_item(item: &Value, allow_video: bool) -> Result<Option<AiItem>
 struct ParsedTools {
     tools: Option<Vec<ToolSpec>>,
     native_tools: Vec<NativeTool>,
+}
+
+fn is_additional_tools_item(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("additional_tools")
+}
+
+fn parse_additional_tools_item(item: &Value) -> Result<ParsedTools> {
+    let object = item
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("additional_tools item must be an object"))?;
+    let Some(tools) = object.get("tools").filter(|value| value.is_array()) else {
+        anyhow::bail!("additional_tools requires a 'tools' array");
+    };
+    parse_tools(Some(tools))
+}
+
+fn upsert_tool_spec(tools: &mut Vec<ToolSpec>, incoming: ToolSpec) {
+    if let Some(existing) = tools.iter_mut().find(|spec| spec.name == incoming.name) {
+        *existing = incoming;
+    } else {
+        tools.push(incoming);
+    }
+}
+
+fn namespace_member_name(member: &NamespaceMember) -> &str {
+    match member {
+        NamespaceMember::Function(spec) => &spec.name,
+        NamespaceMember::Custom(custom) => &custom.name,
+    }
+}
+
+fn upsert_native_tool(native_tools: &mut Vec<NativeTool>, incoming: NativeTool) {
+    match incoming {
+        NativeTool::Namespace(incoming_ns) => {
+            if let Some(NativeTool::Namespace(existing_ns)) = native_tools.iter_mut().find(|tool| {
+                matches!(tool, NativeTool::Namespace(ns) if ns.name == incoming_ns.name)
+            }) {
+                if incoming_ns.description.is_some() {
+                    existing_ns.description = incoming_ns.description;
+                }
+                for member in incoming_ns.tools {
+                    let member_name = namespace_member_name(&member);
+                    if let Some(slot) = existing_ns
+                        .tools
+                        .iter_mut()
+                        .find(|existing| namespace_member_name(existing) == member_name)
+                    {
+                        *slot = member;
+                    } else {
+                        existing_ns.tools.push(member);
+                    }
+                }
+            } else {
+                native_tools.push(NativeTool::Namespace(incoming_ns));
+            }
+        }
+        NativeTool::Custom(incoming_custom) => {
+            if let Some(NativeTool::Custom(existing)) = native_tools.iter_mut().find(|tool| {
+                matches!(tool, NativeTool::Custom(custom) if custom.name == incoming_custom.name)
+            }) {
+                *existing = incoming_custom;
+            } else {
+                native_tools.push(NativeTool::Custom(incoming_custom));
+            }
+        }
+        other => {
+            let discriminant = std::mem::discriminant(&other);
+            if let Some(slot) = native_tools
+                .iter_mut()
+                .find(|existing| std::mem::discriminant(*existing) == discriminant)
+            {
+                *slot = other;
+            } else {
+                native_tools.push(other);
+            }
+        }
+    }
+}
+
+/// Responses Lite embeds incremental tool declarations in `input[]` as
+/// `type: "additional_tools"` items, grouping plain function/custom tools under
+/// the default `"functions"` namespace even though calls omit `"namespace"`.
+/// When top-level `tools` has no callable declarations, fold these items in
+/// order so later definitions override earlier ones and unpack `"functions"`
+/// back into top-level tools.
+fn merge_additional_tools(target: &mut ParsedTools, declarations: Vec<ParsedTools>) {
+    let tools = target.tools.get_or_insert_with(Vec::new);
+    for decl in declarations {
+        if let Some(decl_tools) = decl.tools {
+            for spec in decl_tools {
+                upsert_tool_spec(tools, spec);
+            }
+        }
+        for native in decl.native_tools {
+            match native {
+                NativeTool::Namespace(ns) if ns.name == RESPONSES_LITE_FUNCTION_NAMESPACE => {
+                    for member in ns.tools {
+                        match member {
+                            NamespaceMember::Function(spec) => upsert_tool_spec(tools, spec),
+                            NamespaceMember::Custom(custom) => {
+                                upsert_native_tool(
+                                    &mut target.native_tools,
+                                    NativeTool::Custom(custom),
+                                );
+                            }
+                        }
+                    }
+                }
+                other => upsert_native_tool(&mut target.native_tools, other),
+            }
+        }
+    }
 }
 
 fn parse_tools(raw_tools: Option<&Value>) -> Result<ParsedTools> {

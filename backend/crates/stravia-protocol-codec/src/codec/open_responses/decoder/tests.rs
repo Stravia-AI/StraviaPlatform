@@ -857,3 +857,277 @@ fn paired_custom_tool_call_and_output_decode_with_custom_marker() {
     assert_eq!(req.items[1].tool_call_id.as_deref(), Some("call_patch_42"));
     assert_eq!(req.items[1].content.to_text(), "Success. Updated 1 file.");
 }
+
+#[test]
+fn additional_tools_history_item_yields_to_top_level_tools_on_model_switch() {
+    use crate::codec::namespace_tools::NamespaceToolProjection;
+
+    let mut req = ResponsesDecoder
+        .decode_request(serde_json::json!({
+            "model": "gemini-4-carbon",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "exec_command",
+                    "description": "new shell tool",
+                    "parameters": {"type": "object"}
+                },
+                {
+                    "type": "namespace",
+                    "name": "collaboration",
+                    "description": "current collaboration",
+                    "tools": [{
+                        "type": "function",
+                        "name": "spawn_agent",
+                        "description": "current model list",
+                        "parameters": {"type": "object"}
+                    }]
+                },
+                {"type": "web_search", "external_web_access": true}
+            ],
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "id": "at_01a239eb-10ac-7c33-a5a4-f5a203d00042",
+                    "role": "developer",
+                    "tools": [
+                        {
+                            "type": "namespace",
+                            "name": "functions",
+                            "description": "",
+                            "tools": [{
+                                "type": "custom",
+                                "name": "exec",
+                                "description": "old freeform shell"
+                            }]
+                        },
+                        {
+                            "type": "namespace",
+                            "name": "clock",
+                            "description": "old clock",
+                            "tools": [{
+                                "type": "function",
+                                "name": "sleep",
+                                "parameters": {"type": "object"}
+                            }]
+                        },
+                        {
+                            "type": "namespace",
+                            "name": "collaboration",
+                            "description": "stale collaboration",
+                            "tools": [{
+                                "type": "function",
+                                "name": "spawn_agent",
+                                "description": "stale model list",
+                                "parameters": {"type": "object"}
+                            }]
+                        }
+                    ]
+                },
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "exec", "input": "echo hi"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "hi"}
+            ]
+        }))
+        .expect("historical additional_tools item should decode cleanly");
+
+    // additional_tools must not emit a message item.
+    assert_eq!(req.items.len(), 3);
+    let tool_names: Vec<&str> = req
+        .tools
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert_eq!(tool_names, vec!["exec_command"]);
+
+    // Top-level collaboration definition wins; stale clock/functions declarations are not leaked.
+    let namespaces: Vec<(&str, &str)> = req
+        .parameters
+        .native_tools
+        .iter()
+        .filter_map(|tool| match tool {
+            NativeTool::Namespace(ns) => Some((
+                ns.name.as_str(),
+                ns.description.as_deref().unwrap_or_default(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(namespaces, vec![("collaboration", "current collaboration")]);
+
+    // Flattening for non-Responses upstreams succeeds with no collision and wraps historical custom calls.
+    NamespaceToolProjection::flatten_request(&mut req)
+        .expect("flattened projection should succeed without namespace collision");
+    let flat_names: Vec<&str> = req
+        .tools
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert!(flat_names.contains(&"exec_command"));
+    assert!(flat_names.contains(&"collaboration__spawn_agent"));
+    assert!(!flat_names.contains(&"clock__sleep"));
+    assert!(!flat_names.contains(&"exec"));
+}
+
+#[test]
+fn additional_tools_extracts_and_overrides_when_top_level_has_only_hosted_tools() {
+    use stravia_runtime_contract::protocol::ir::NamespaceMember;
+
+    let req = ResponsesDecoder
+        .decode_request(serde_json::json!({
+            "model": "gpt-6.2-sol",
+            "tools": [{"type": "web_search", "external_web_access": true}],
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "id": "at_1",
+                    "role": "developer",
+                    "tools": [
+                        {
+                            "type": "namespace",
+                            "name": "functions",
+                            "description": "",
+                            "tools": [
+                                {"type": "function", "name": "wait", "description": "v1", "parameters": {"type": "object"}},
+                                {"type": "custom", "name": "exec", "description": "shell v1"}
+                            ]
+                        },
+                        {
+                            "type": "namespace",
+                            "name": "clock",
+                            "description": "clock v1",
+                            "tools": [
+                                {"type": "function", "name": "sleep", "description": "sleep v1", "parameters": {"type": "object"}}
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "type": "additional_tools",
+                    "id": "at_2",
+                    "role": "developer",
+                    "tools": [
+                        {
+                            "type": "namespace",
+                            "name": "functions",
+                            "description": "",
+                            "tools": [
+                                {"type": "function", "name": "wait", "description": "v2", "parameters": {"type": "object"}}
+                            ]
+                        },
+                        {
+                            "type": "namespace",
+                            "name": "clock",
+                            "description": "clock v2",
+                            "tools": [
+                                {"type": "function", "name": "sleep", "description": "sleep v2", "parameters": {"type": "object"}},
+                                {"type": "function", "name": "now", "description": "now v1", "parameters": {"type": "object"}}
+                            ]
+                        }
+                    ]
+                },
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}
+            ]
+        }))
+        .expect("Responses Lite additional_tools request should decode");
+
+    assert_eq!(req.items.len(), 1);
+    assert!(!req.parameters.resets(ParameterReset::NativeTools));
+
+    // Default "functions" namespace unpacks to top-level ToolSpec + NativeTool::Custom with later override.
+    let tools = req.tools.as_deref().expect("unpacked functions tools");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "wait");
+    assert_eq!(tools[0].description.as_deref(), Some("v2"));
+
+    assert!(req
+        .parameters
+        .native_tools
+        .iter()
+        .any(|tool| matches!(tool, NativeTool::WebSearch(_))));
+    assert!(req
+        .parameters
+        .native_tools
+        .iter()
+        .any(|tool| matches!(tool, NativeTool::Custom(custom) if custom.name == "exec")));
+    assert!(!req
+        .parameters
+        .native_tools
+        .iter()
+        .any(|tool| matches!(tool, NativeTool::Namespace(ns) if ns.name == "functions")));
+
+    let clock = req
+        .parameters
+        .native_tools
+        .iter()
+        .find_map(|tool| match tool {
+            NativeTool::Namespace(ns) if ns.name == "clock" => Some(ns),
+            _ => None,
+        })
+        .expect("clock namespace preserved");
+    assert_eq!(clock.description.as_deref(), Some("clock v2"));
+    assert_eq!(clock.tools.len(), 2);
+    assert!(matches!(
+        &clock.tools[0],
+        NamespaceMember::Function(spec) if spec.name == "sleep" && spec.description.as_deref() == Some("sleep v2")
+    ));
+    assert!(matches!(
+        &clock.tools[1],
+        NamespaceMember::Function(spec) if spec.name == "now"
+    ));
+}
+
+#[test]
+fn additional_tools_with_empty_top_level_tools_does_not_mark_native_tools_reset() {
+    let req = ResponsesDecoder
+        .decode_request(serde_json::json!({
+            "model": "gpt-6.2-sol",
+            "tools": [],
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "tools": [{
+                        "type": "function",
+                        "name": "read_file",
+                        "parameters": {"type": "object"}
+                    }]
+                },
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}
+            ]
+        }))
+        .expect("empty top-level tools with additional_tools should decode");
+
+    assert!(!req.parameters.resets(ParameterReset::NativeTools));
+    assert_eq!(
+        req.tools.as_deref().map(|t| t[0].name.as_str()),
+        Some("read_file")
+    );
+}
+
+#[test]
+fn additional_tools_rejects_missing_or_invalid_tools_array_and_empty_input() {
+    let bad = ResponsesDecoder
+        .decode_request(serde_json::json!({
+            "model": "gpt-6.2-sol",
+            "input": [
+                {"type": "additional_tools", "id": "at_bad", "tools": "not-an-array"},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+            ]
+        }))
+        .expect_err("non-array additional_tools.tools must fail");
+    assert!(bad.to_string().contains("additional_tools"));
+
+    let only_tools = ResponsesDecoder
+        .decode_request(serde_json::json!({
+            "model": "gpt-6.2-sol",
+            "input": [
+                {"type": "additional_tools", "tools": [{"type": "function", "name": "ping", "parameters": {"type": "object"}}]}
+            ]
+        }))
+        .expect_err("input containing only additional_tools must still require messages");
+    assert!(only_tools.to_string().contains("no messages found in input"));
+}

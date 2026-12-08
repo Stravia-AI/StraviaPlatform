@@ -330,6 +330,7 @@ pub(crate) fn infer(
     if let Some((_, _, Some(alias))) = &acp {
         crate::acp::validate_feedback_alias(&body, alias)?;
     }
+    drop_trailing_model_turns(&mut body);
     validate_contents_ending(&body)?;
     strip_malformed_thought_signatures(&mut body);
     let resolved_backend = crate::aicode::resolve_inference_backend(&provider)?;
@@ -347,6 +348,7 @@ pub(crate) fn infer(
     strip_cross_model_thought_signatures(&mut body, &lifecycle_labels.signed_turns, is_claude);
     align_model_thought_signatures(&mut body, is_claude);
     strip_unsigned_thoughts(&mut body);
+    validate_contents_ending(&body)?;
     let include_thoughts = body
         .pointer("/generationConfig/thinkingConfig/includeThoughts")
         .and_then(Value::as_bool)
@@ -910,6 +912,24 @@ fn apply_system_prompt_prefix(
                     json!({"role": "model", "parts": [{"text": config.system_prompt_ack()}]}),
                 ],
             );
+    }
+}
+
+// 官方 Antigravity CLI 绝不发出以 model 结尾的请求（包括流式中断后客户端残留的
+// 尾随 reasoning / assistant 条目与不支持的 prefill）；不伪造 user 消息、不把助手内容
+// 冒充用户，仅裁剪尾随 model turn 并保留前序已完成的历史与工具结果。
+// 必须在 align_function_response_roles 将非 Claude 的 functionResponse 改写为 model 之前调用。
+fn drop_trailing_model_turns(body: &mut Value) {
+    let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) else {
+        return;
+    };
+    while contents
+        .last()
+        .and_then(|content| content.get("role"))
+        .and_then(Value::as_str)
+        == Some("model")
+    {
+        contents.pop();
     }
 }
 
@@ -2896,6 +2916,58 @@ mod tests {
             ]
         });
         assert!(validate_contents_ending(&valid).is_ok());
+    }
+
+    #[test]
+    fn drop_trailing_model_turns_recovers_interrupted_reasoning_and_prefill_without_touching_history()
+    {
+        // Reproduces interrupted stream retry: tool result followed by unsigned trailing thought.
+        let mut interrupted_tool_retry = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "hello"}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "exec_command", "args": {}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "exec_command", "response": {"result": "ok"}}}]},
+                {"role": "model", "parts": [{"text": "interrupted thinking", "thought": true}]}
+            ]
+        });
+        drop_trailing_model_turns(&mut interrupted_tool_retry);
+        assert!(validate_contents_ending(&interrupted_tool_retry).is_ok());
+        assert_eq!(interrupted_tool_retry["contents"].as_array().unwrap().len(), 3);
+        assert!(
+            interrupted_tool_retry["contents"][2]["parts"][0]
+                .get("functionResponse")
+                .is_some()
+        );
+
+        // Signed trailing thought and interleaved historical reasoning: only the tail is dropped.
+        let mut interleaved = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "turn 1"}]},
+                {"role": "model", "parts": [{"text": "earlier thought", "thought": true}]},
+                {"role": "user", "parts": [{"text": "继续任务"}]},
+                {"role": "model", "parts": [{"text": "signed tail thought", "thought": true, "thoughtSignature": "SIG_TAIL"}]},
+                {"role": "model", "parts": [{"text": "partial prefill"}]}
+            ]
+        });
+        drop_trailing_model_turns(&mut interleaved);
+        assert!(validate_contents_ending(&interleaved).is_ok());
+        assert_eq!(interleaved["contents"].as_array().unwrap().len(), 3);
+        assert_eq!(interleaved["contents"][2]["parts"][0]["text"], "继续任务");
+
+        // Model-only conversation still fails closed after trimming.
+        let mut model_only = json!({
+            "contents": [
+                {"role": "model", "parts": [{"text": "orphan thought", "thought": true}]}
+            ]
+        });
+        drop_trailing_model_turns(&mut model_only);
+        assert!(matches!(
+            validate_contents_ending(&model_only),
+            Err(PluginError {
+                kind: ErrorKind::Invalid,
+                ..
+            })
+        ));
     }
 
     #[test]

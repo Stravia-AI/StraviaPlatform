@@ -2,6 +2,7 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -343,13 +344,14 @@ impl DeliveryAdapter {
         egress: ProtocolId,
         terminal: Option<super::super::RunTerminalContext>,
     ) -> Response {
-        streaming_response(Body::from_stream(CommitOnPollStream {
-            inner: ReceiverStream::new(receiver),
-            commit: Some(commit),
-            terminal_delivery: Some(terminal_delivery),
+        streaming_response(Body::from_stream(CommitOnPollStream::new(
+            receiver,
+            commit,
+            terminal_delivery,
             egress,
             terminal,
-        }))
+            STREAM_KEEPALIVE_INTERVAL,
+        )))
     }
     pub(super) fn take_confirmed_terminal_delivery(&mut self) -> Option<i64> {
         let Self::Stream {
@@ -464,35 +466,82 @@ fn protocol_error_event(ingress: ProtocolId, error: &TransformError) -> SseEvent
     SseEvent::new(event, protocol_error_json(ingress, error).to_string())
 }
 
+const STREAM_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const STREAM_KEEPALIVE_FRAME: &str = ": keepalive\n\n";
+
 struct CommitOnPollStream {
     inner: ReceiverStream<Result<String, Infallible>>,
     commit: Option<tokio::sync::oneshot::Sender<()>>,
     terminal_delivery: Option<tokio::sync::oneshot::Sender<i64>>,
     egress: ProtocolId,
     terminal: Option<super::super::RunTerminalContext>,
+    keepalive_interval: Duration,
+    keepalive: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl CommitOnPollStream {
+    fn new(
+        receiver: tokio::sync::mpsc::Receiver<Result<String, Infallible>>,
+        commit: tokio::sync::oneshot::Sender<()>,
+        terminal_delivery: tokio::sync::oneshot::Sender<i64>,
+        egress: ProtocolId,
+        terminal: Option<super::super::RunTerminalContext>,
+        keepalive_interval: Duration,
+    ) -> Self {
+        Self {
+            inner: ReceiverStream::new(receiver),
+            commit: Some(commit),
+            terminal_delivery: Some(terminal_delivery),
+            egress,
+            terminal,
+            keepalive_interval,
+            keepalive: Box::pin(tokio::time::sleep(keepalive_interval)),
+        }
+    }
 }
 
 impl Stream for CommitOnPollStream {
     type Item = Result<String, Infallible>;
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(commit) = self.commit.take() {
+        let just_committed = if let Some(commit) = self.commit.take() {
             let _ = commit.send(());
-        }
+            true
+        } else {
+            false
+        };
         let poll = Pin::new(&mut self.inner).poll_next(context);
-        if let Poll::Ready(Some(Ok(payload))) = &poll
-            && terminal_payload_delivered(self.egress, payload)
-            && let Some(terminal_delivery) = self.terminal_delivery.take()
-        {
-            let delivered_at = chrono::Utc::now().timestamp_millis();
-            if let Some(terminal) = &self.terminal {
-                // Queue attribution before exposing the final frame to the
-                // caller; no producer scheduling or async fence lies between.
-                terminal.publish_prepared_client_completion(delivered_at);
+        match &poll {
+            Poll::Ready(Some(Ok(payload))) => {
+                let deadline = tokio::time::Instant::now() + self.keepalive_interval;
+                self.keepalive.as_mut().reset(deadline);
+                if terminal_payload_delivered(self.egress, payload)
+                    && let Some(terminal_delivery) = self.terminal_delivery.take()
+                {
+                    let delivered_at = chrono::Utc::now().timestamp_millis();
+                    if let Some(terminal) = &self.terminal {
+                        // Queue attribution before exposing the final frame to the
+                        // caller; no producer scheduling or async fence lies between.
+                        terminal.publish_prepared_client_completion(delivered_at);
+                    }
+                    let _ = terminal_delivery.send(delivered_at);
+                }
+                poll
             }
-            let _ = terminal_delivery.send(delivered_at);
+            Poll::Ready(_) => poll,
+            Poll::Pending => {
+                if just_committed {
+                    let deadline = tokio::time::Instant::now() + self.keepalive_interval;
+                    self.keepalive.as_mut().reset(deadline);
+                }
+                if self.keepalive.as_mut().poll(context).is_ready() {
+                    let deadline = tokio::time::Instant::now() + self.keepalive_interval;
+                    self.keepalive.as_mut().reset(deadline);
+                    return Poll::Ready(Some(Ok(STREAM_KEEPALIVE_FRAME.to_owned())));
+                }
+                Poll::Pending
+            }
         }
-        poll
     }
 }
 
@@ -1168,5 +1217,53 @@ mod tests {
             GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
             "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n"
         ));
+    }
+
+    #[tokio::test]
+    async fn commit_on_poll_stream_emits_sse_keepalive_during_idle_without_triggering_terminal() {
+        use futures::StreamExt;
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+        let (terminal_tx, mut terminal_rx) = tokio::sync::oneshot::channel();
+        let mut stream = CommitOnPollStream::new(
+            rx,
+            commit_tx,
+            terminal_tx,
+            OPEN_RESPONSES_2026_04_24,
+            None,
+            Duration::from_millis(25),
+        );
+
+        tx.send(Ok("event: response.output_text.delta\ndata: {}\n\n".into()))
+            .await
+            .unwrap();
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(first.contains("response.output_text.delta"));
+        assert_eq!(commit_rx.await, Ok(()));
+        assert!(matches!(
+            terminal_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        // Idle past keepalive interval produces an SSE comment frame without terminal delivery.
+        let keepalive = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("keepalive frame should arrive")
+            .unwrap()
+            .unwrap();
+        assert_eq!(keepalive, STREAM_KEEPALIVE_FRAME);
+        assert!(matches!(
+            terminal_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        // Subsequent terminal frame still publishes terminal delivery and ends cleanly.
+        tx.send(Ok("data: [DONE]\n\n".into())).await.unwrap();
+        drop(tx);
+        let done = stream.next().await.unwrap().unwrap();
+        assert_eq!(done, "data: [DONE]\n\n");
+        assert!(terminal_rx.try_recv().is_ok());
+        assert!(stream.next().await.is_none());
     }
 }
