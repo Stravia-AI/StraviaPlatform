@@ -838,7 +838,7 @@ mod tests {
 
     #[test]
     fn acp_fields_leave_static_defaults_empty_for_host_randomization_and_guard_residual_placeholder()
-    {
+     {
         let fields = crate::descriptor().providers.remove(0).config_fields;
         for key in [
             crate::ACP_WORKSPACE_DIR_OPTION,

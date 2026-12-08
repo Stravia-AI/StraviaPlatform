@@ -353,7 +353,8 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
     0071 新增 turn_nodes 前缀投影局部索引；
     0072 新增 worker 基础表、扩展 models.purpose、model_backends 与 target_attempt_observations 并为 stats_usage_* 增量加列；
     0073 为 turn/attempt 增加 route_purpose 列并增加 tps_excluded_attempt_count；
-    0074 新增 worker_telemetry_buckets 表。
+    0074 新增 worker_telemetry_buckets 表；
+    0075 仅原地升级存量 Antigravity ACP 连接配置，不修改表结构。
     """
     migrations_dir = Path(__file__).resolve().parents[3] / "backend/crates/stravia-core/migrations"
     if server.dsn is not None:
@@ -379,7 +380,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
         ]
         with psycopg.connect(server.dsn) as connection:
             versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, 75)], versions
+            assert versions == [(v,) for v in range(51, 76)], versions
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
@@ -535,7 +536,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 "ALTER TABLE vendor_plugins ADD CONSTRAINT vendor_plugins_source_check"
                 " CHECK (source IN ('builtin', 'local'))"
             )
-            connection.execute("DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 74")
+            connection.execute("DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 75")
             [(latest,)] = connection.execute("SELECT MAX(version) FROM _sqlx_migrations").fetchall()
     else:
         # 0012 定义的 Target 表正是 0054 之前的形态；复用其建表、复制和约束。
@@ -548,7 +549,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
         )
         with closing(sqlite3.connect(server.data_dir / "db" / "gateway.db")) as connection, connection:
             versions = connection.execute("SELECT version FROM _sqlx_migrations WHERE version >= 51 ORDER BY version").fetchall()
-            assert versions == [(v,) for v in range(51, 75)], versions
+            assert versions == [(v,) for v in range(51, 76)], versions
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
@@ -757,7 +758,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 " INSERT INTO vendor_plugins_old SELECT vendor_id, version, source, descriptor, digest,"
                 " revision, data_epoch, installed_at FROM vendor_plugins;"
                 " DROP TABLE vendor_plugins; ALTER TABLE vendor_plugins_old RENAME TO vendor_plugins;"
-                " DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 74;"
+                " DELETE FROM _sqlx_migrations WHERE version BETWEEN 51 AND 75;"
             )
             [(latest,)] = connection.execute("SELECT MAX(version) FROM _sqlx_migrations").fetchall()
     assert latest == 50, latest

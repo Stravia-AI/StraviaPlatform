@@ -6078,7 +6078,10 @@ mod tests {
 
         // 1. Legacy Chinese upgraded, existing paths preserved.
         let zh = load_opts("ag-legacy-zh").await;
-        assert_eq!(zh["acp_workspace_dir"], serde_json::json!("/home/kai/work/alpha"));
+        assert_eq!(
+            zh["acp_workspace_dir"],
+            serde_json::json!("/home/kai/work/alpha")
+        );
         assert_eq!(
             zh["acp_app_data_dir"],
             serde_json::json!("/home/kai/.gemini/antigravity-cli")
@@ -6087,8 +6090,16 @@ mod tests {
 
         // 2. Placeholder upgraded without {{builtin_tools}}.
         let ph = load_opts("ag-placeholder").await;
-        assert_eq!(ph["acp_workspace_dir"], serde_json::json!("/home/mei/projects/beta"));
-        assert!(!ph["acp_append_prompt"].as_str().unwrap().contains("builtin_tools"));
+        assert_eq!(
+            ph["acp_workspace_dir"],
+            serde_json::json!("/home/mei/projects/beta")
+        );
+        assert!(
+            !ph["acp_append_prompt"]
+                .as_str()
+                .unwrap()
+                .contains("builtin_tools")
+        );
         crate::antigravity_acp::validate_acp_generated_values(&ph).unwrap();
 
         // 3. Hardcoded builtin tools with empty paths upgraded and paths filled.
@@ -6097,13 +6108,22 @@ mod tests {
 
         // 4. Already-upgraded custom config preserved verbatim (and revision untouched).
         let custom = load_opts("ag-custom-upgraded").await;
-        assert_eq!(custom["acp_workspace_dir"], serde_json::json!("/home/custom/src/keep"));
+        assert_eq!(
+            custom["acp_workspace_dir"],
+            serde_json::json!("/home/custom/src/keep")
+        );
         assert_eq!(
             custom["acp_app_data_dir"],
             serde_json::json!("/home/custom/.config/antigravity-cli")
         );
-        assert_eq!(custom["acp_append_prompt"], serde_json::json!(custom_prompt));
-        assert_eq!(custom["acp_system_prompt_ack"], serde_json::json!(custom_ack));
+        assert_eq!(
+            custom["acp_append_prompt"],
+            serde_json::json!(custom_prompt)
+        );
+        assert_eq!(
+            custom["acp_system_prompt_ack"],
+            serde_json::json!(custom_ack)
+        );
         let custom_rev: i64 =
             sqlx::query_scalar("SELECT revision FROM providers WHERE id = 'ag-custom-upgraded'")
                 .fetch_one(&pool)
@@ -6113,7 +6133,10 @@ mod tests {
 
         // 5. Non-antigravity provider untouched.
         let other = load_opts("other-vendor").await;
-        assert_eq!(other, BTreeMap::from([("zdr".into(), serde_json::json!(true))]));
+        assert_eq!(
+            other,
+            BTreeMap::from([("zdr".into(), serde_json::json!(true))])
+        );
 
         // 6. Batch of 10 legacy records preserves paths and produces varied append prompts.
         let mut batch_prompts = BTreeSet::new();
@@ -6218,7 +6241,10 @@ mod tests {
                 .unwrap();
         let legacy: BTreeMap<String, serde_json::Value> =
             serde_json::from_str(&legacy_raw).unwrap();
-        assert_eq!(legacy["acp_workspace_dir"], serde_json::json!("/home/pguser/work/app"));
+        assert_eq!(
+            legacy["acp_workspace_dir"],
+            serde_json::json!("/home/pguser/work/app")
+        );
         crate::antigravity_acp::validate_acp_generated_values(&legacy).unwrap();
 
         let custom_raw: String =
@@ -6228,7 +6254,10 @@ mod tests {
                 .unwrap();
         let custom: BTreeMap<String, serde_json::Value> =
             serde_json::from_str(&custom_raw).unwrap();
-        assert_eq!(custom["acp_append_prompt"], serde_json::json!(custom_prompt));
+        assert_eq!(
+            custom["acp_append_prompt"],
+            serde_json::json!(custom_prompt)
+        );
         assert_eq!(custom["acp_system_prompt_ack"], serde_json::json!("Noted."));
 
         let mut prompts = BTreeSet::new();

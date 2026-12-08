@@ -653,10 +653,7 @@ pub async fn generate_provider_config_group(
             if !required_placeholders.is_empty() {
                 item.as_object_mut()
                     .expect("schema item is an object")
-                    .insert(
-                        "required_placeholders".into(),
-                        json!(required_placeholders),
-                    );
+                    .insert("required_placeholders".into(), json!(required_placeholders));
             }
             item
         })
