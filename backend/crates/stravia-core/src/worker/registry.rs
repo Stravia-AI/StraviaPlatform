@@ -517,6 +517,10 @@ pub trait WorkerConnectionRegistry: Send + Sync {
         grace_period: Option<Duration>,
     ) -> Result<IssuedWorkerCredential, WorkerDispatchError>;
 
+    /// 请求控制面长连接协同停机：向在线 Worker 发送 `ServerGoingAway` 并关闭控制面连接。
+    /// 供宿主在 HTTP 排空阶段调用；默认空实现，生产实现幂等。
+    fn request_shutdown(&self) {}
+
     async fn broadcast_server_going_away(&self, reconnect_after_ms: u64, reason: Option<String>);
 
     /// Read in-memory near-realtime 15s samples and the un-flushed 1-minute delta bucket.

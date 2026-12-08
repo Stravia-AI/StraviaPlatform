@@ -296,11 +296,18 @@ impl Gateway {
         GatewayBuilder::new(config)
     }
 
+    /// 返回当前 Gateway 的停机取消子令牌，供传输层长连接与流式端点协作排空。
+    /// 父令牌在 `request_shutdown` / `shutdown` 时触发；取消子令牌不影响 Gateway 本身。
+    pub fn shutdown_token(&self) -> stravia_runtime_contract::CancellationToken {
+        self.lifecycle.cancellation.child_token()
+    }
+
     /// 请求后台任务与长连接订阅协作停止，不关闭观测写入与缓存，确保排空中的请求仍能落盘。
     /// 宿主停止接收请求后调用，排空请求后仍须等待 `shutdown` 完成清理。
     pub fn request_shutdown(&self) {
         self.lifecycle.cancellation.cancel();
         self.observation.close_subscriptions();
+        self.worker_connection_registry.request_shutdown();
     }
 
     #[cfg(test)]

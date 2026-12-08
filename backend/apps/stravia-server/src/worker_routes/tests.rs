@@ -1752,3 +1752,52 @@ async fn transfer_upload_100mib_compression_bypass_magic_retry_and_replay() -> a
     gateway.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn worker_control_ws_closes_promptly_on_request_shutdown() -> anyhow::Result<()> {
+    let (gateway, server, _tmp) =
+        test_gateway_and_server(WorkerControlPlaneConfig::default(), Vec::new()).await?;
+    let addr = server.local_addr();
+
+    let sidecar = gateway
+        .storage()
+        .workers()
+        .get_or_create_managed_sidecar(CreateManagedSidecarWorker::default())
+        .await?;
+    let sb_token = gateway.sidecar_bootstrap().issue_for_worker(&sidecar.id)?;
+    let (mut ws, _) = ws_connect(addr, sb_token.expose_secret()).await?;
+    send_ws(&mut ws, &sample_hello("rt-shutdown-ws", 1)).await?;
+    assert!(matches!(
+        recv_ws(&mut ws).await?,
+        PlatformToWorkerMessage::HelloAck(ack) if matches!(*ack, HelloAck::Accepted { .. })
+    ));
+
+    server.handle().shutdown();
+    gateway.request_shutdown();
+
+    let going_away = tokio::time::timeout(Duration::from_secs(2), recv_ws(&mut ws))
+        .await
+        .expect("worker control WS must receive ServerGoingAway on request_shutdown")?;
+    assert!(matches!(
+        going_away,
+        PlatformToWorkerMessage::ServerGoingAway(_)
+    ));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = ws.next().await {
+            if matches!(frame, Ok(WsMessage::Close(_)) | Err(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("worker control WS must close promptly on request_shutdown");
+    drop(ws);
+
+    tokio::time::timeout(Duration::from_secs(2), server.shutdown())
+        .await
+        .expect("HTTP server must drain promptly once worker control WS closes")?;
+
+    gateway.shutdown().await;
+    Ok(())
+}

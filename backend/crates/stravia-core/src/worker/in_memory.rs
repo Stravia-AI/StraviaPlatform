@@ -50,6 +50,27 @@ const TASK_PROGRESS_CHANNEL_CAPACITY: usize = 64;
 const COMPONENT_PROGRESS_CHANNEL_CAPACITY: usize = 64;
 const RECENTLY_FINISHED_TASK_CAP: usize = 1024;
 const MAX_WS_CLOSE_REASON_BYTES: usize = 123;
+const SHUTDOWN_GOING_AWAY_RECONNECT_AFTER_MS: u64 = 1000;
+const SHUTDOWN_GOING_AWAY_REASON: &str = "platform gateway shutting down";
+
+async fn send_shutdown_going_away(sink: &mut dyn ControlFrameSink) {
+    let close = ControlCloseFrame {
+        code: 1001,
+        reason: truncate_close_reason(SHUTDOWN_GOING_AWAY_REASON),
+    };
+    let frame_msg = PlatformToWorkerMessage::ServerGoingAway(ServerGoingAway {
+        reconnect_after_ms: SHUTDOWN_GOING_AWAY_RECONNECT_AFTER_MS,
+        reason: Some(SHUTDOWN_GOING_AWAY_REASON.to_owned()),
+    });
+    let encoded = encode_platform_message(&frame_msg).ok();
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        if let Some(text) = encoded {
+            let _ = sink.send(ControlFrame::Text(text)).await;
+        }
+        let _ = sink.close(Some(close)).await;
+    })
+    .await;
+}
 
 pub struct InMemoryWorkerConnectionRegistry {
     storage: DynStorage,
@@ -62,6 +83,7 @@ pub struct InMemoryWorkerConnectionRegistry {
     state: Arc<parking_lot::RwLock<RegistryState>>,
     event_tx: broadcast::Sender<WorkerEvent>,
     capacity_tx: broadcast::Sender<WorkerCapacityChanged>,
+    shutdown: stravia_runtime_contract::CancellationToken,
 }
 
 #[derive(Default)]
@@ -392,6 +414,7 @@ impl InMemoryWorkerConnectionRegistry {
             state: Arc::new(parking_lot::RwLock::new(RegistryState::default())),
             event_tx,
             capacity_tx,
+            shutdown: stravia_runtime_contract::CancellationToken::new(),
         }
     }
 
@@ -456,7 +479,18 @@ impl InMemoryWorkerConnectionRegistry {
     ) -> anyhow::Result<Option<Hello>> {
         let deadline = tokio::time::Instant::now() + self.config.hello_timeout;
         loop {
-            let next_frame = tokio::time::timeout_at(deadline, source.recv()).await;
+            if self.shutdown.is_cancelled() {
+                send_shutdown_going_away(sink).await;
+                return Ok(None);
+            }
+            let next_frame = tokio::select! {
+                biased;
+                _ = self.shutdown.cancelled() => {
+                    send_shutdown_going_away(sink).await;
+                    return Ok(None);
+                }
+                res = tokio::time::timeout_at(deadline, source.recv()) => res,
+            };
             let frame = match next_frame {
                 Ok(Ok(Some(frame))) => frame,
                 Ok(Ok(None)) => return Ok(None),
@@ -1287,7 +1321,8 @@ impl InMemoryWorkerConnectionRegistry {
             slot.telemetry = None;
             let pending_telemetry = slot.pending_telemetry_bucket.take();
 
-            let action = if !self.config.reconnect_grace.is_zero() {
+            let action = if !self.shutdown.is_cancelled() && !self.config.reconnect_grace.is_zero()
+            {
                 let grace_token = self.alloc_id();
                 let (cancel_tx, grace_rx) = oneshot::channel();
                 let expires_ms = now_ms.saturating_add(
@@ -1534,6 +1569,12 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
 
         let admitted = {
             let _adm_guard = self.admission_lock.lock().await;
+
+            if self.shutdown.is_cancelled() {
+                drop(_adm_guard);
+                send_shutdown_going_away(&mut *sink).await;
+                return Ok(());
+            }
 
             if hello.runtime_id.as_str().trim().is_empty()
                 || hello.worker_software_version.trim().is_empty()
@@ -1986,11 +2027,20 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
 
         // Step 3: Steady-state reader + writer loop with heartbeat and close-signal handling.
         let internal_outbound_tx = close_signal_tx_clone_for_loop(&self.state, &worker_id, conn_id);
+        let writer_shutdown = self.shutdown.clone();
 
         let mut writer_handle = tokio::spawn(async move {
             loop {
+                if writer_shutdown.is_cancelled() {
+                    send_shutdown_going_away(&mut *sink).await;
+                    return LoopExitReason::GracefulPlatformClose;
+                }
                 tokio::select! {
                     biased;
+                    _ = writer_shutdown.cancelled() => {
+                        send_shutdown_going_away(&mut *sink).await;
+                        return LoopExitReason::GracefulPlatformClose;
+                    }
                     (code, reason) = recv_close_signal(&mut close_signal_rx) => {
                         let _ = tokio::time::timeout(
                             Duration::from_millis(200),
@@ -2006,6 +2056,10 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                             Some(OutboundCommand::Frame(text)) => {
                                 tokio::select! {
                                     biased;
+                                    _ = writer_shutdown.cancelled() => {
+                                        send_shutdown_going_away(&mut *sink).await;
+                                        return LoopExitReason::GracefulPlatformClose;
+                                    }
                                     (code, reason) = recv_close_signal(&mut close_signal_rx) => {
                                         let _ = tokio::time::timeout(
                                             Duration::from_millis(200),
@@ -2026,6 +2080,10 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                             Some(OutboundCommand::Ping(payload)) => {
                                 tokio::select! {
                                     biased;
+                                    _ = writer_shutdown.cancelled() => {
+                                        send_shutdown_going_away(&mut *sink).await;
+                                        return LoopExitReason::GracefulPlatformClose;
+                                    }
                                     (code, reason) = recv_close_signal(&mut close_signal_rx) => {
                                         let _ = tokio::time::timeout(
                                             Duration::from_millis(200),
@@ -2046,6 +2104,10 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                             Some(OutboundCommand::Pong(payload)) => {
                                 tokio::select! {
                                     biased;
+                                    _ = writer_shutdown.cancelled() => {
+                                        send_shutdown_going_away(&mut *sink).await;
+                                        return LoopExitReason::GracefulPlatformClose;
+                                    }
                                     (code, reason) = recv_close_signal(&mut close_signal_rx) => {
                                         let _ = tokio::time::timeout(
                                             Duration::from_millis(200),
@@ -3272,6 +3334,19 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         });
         self.send_to_online_worker(worker_id, &msg)?;
         Ok(issued)
+    }
+
+    fn request_shutdown(&self) {
+        self.shutdown.cancel();
+        let mut guard = self.state.write();
+        for slot in guard.workers.values_mut() {
+            if let Some(mut grace) = slot.grace_state.take()
+                && let Some(tx) = grace.cancel_tx.take()
+            {
+                let _ = tx.send(());
+            }
+            slot.grace_expires_at_ms = None;
+        }
     }
 
     async fn broadcast_server_going_away(&self, reconnect_after_ms: u64, reason: Option<String>) {

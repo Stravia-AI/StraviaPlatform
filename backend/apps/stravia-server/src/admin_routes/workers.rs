@@ -851,13 +851,22 @@ pub(super) async fn worker_events_handler(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
     let rx = gw.worker_connection_registry().subscribe_events();
+    let shutdown = gw.shutdown_token();
     let throttle = WorkerEventThrottleState::default();
 
     let sse_stream = stream::unfold(
-        (rx, filter_worker_id, throttle),
-        |(mut rx, filter_worker_id, mut throttle)| async move {
+        (rx, shutdown, filter_worker_id, throttle),
+        |(mut rx, shutdown, filter_worker_id, mut throttle)| async move {
             loop {
-                match rx.recv().await {
+                if shutdown.is_cancelled() {
+                    return None;
+                }
+                let recv = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return None,
+                    recv = rx.recv() => recv,
+                };
+                match recv {
                     Ok(event) => {
                         if let Some(target_id) = &filter_worker_id
                             && event_worker_id(&event) != target_id.as_str()
@@ -870,7 +879,7 @@ pub(super) async fn worker_events_handler(
                         let sse_event = encode_worker_sse_event(event);
                         return Some((
                             Ok::<Event, Infallible>(sse_event),
-                            (rx, filter_worker_id, throttle),
+                            (rx, shutdown, filter_worker_id, throttle),
                         ));
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {

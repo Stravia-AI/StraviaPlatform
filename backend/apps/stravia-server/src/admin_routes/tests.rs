@@ -3281,6 +3281,44 @@ async fn observation_sse_streams_close_promptly_on_request_shutdown() -> anyhow:
 }
 
 #[tokio::test]
+async fn worker_events_sse_stream_closes_promptly_on_request_shutdown() -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
+    let directory = tempfile::tempdir()?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: directory.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await?;
+    let auth = AdminAuth::new(gateway.storage.clone());
+    auth.ensure_native_admin().await?;
+    let tokens = auth.login_native().await?;
+    let app = desktop_admin_router(gateway.clone(), auth);
+    let server = crate::start_http_server(("127.0.0.1", 0), app).await?;
+    let base = format!("http://{}", server.local_addr());
+    let client = reqwest::Client::builder().no_proxy().build()?;
+
+    let events = client
+        .get(format!("{base}/api/v1/workers/events"))
+        .header("authorization", format!("Bearer {}", tokens.access_token))
+        .send()
+        .await?;
+    assert_eq!(events.status(), StatusCode::OK);
+
+    server.handle().shutdown();
+    gateway.request_shutdown();
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), server.shutdown())
+        .await
+        .expect("HTTP server must drain promptly once worker events SSE stream closes")?;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), events.text())
+        .await
+        .expect("worker events SSE must reach EOF")?;
+
+    gateway.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn target_group_thinking_map_endpoints_update_shared_members_and_preserve_custom()
 -> anyhow::Result<()> {
     stravia_core::test_support::enable_shared_test_cache();
