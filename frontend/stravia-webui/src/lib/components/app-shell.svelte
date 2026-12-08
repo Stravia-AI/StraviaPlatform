@@ -190,7 +190,7 @@ const builtInNavigationGroups: readonly NavigationGroup[] = [
       { href: '/media-understanding', label: m.app_shell_nav_media_understanding, icon: ImagesIcon, beta: true },
       { href: '/media-generation', label: m.app_shell_nav_media_generation, icon: ImagePlusIcon, beta: true },
 
-      { href: '/web-search', label: m.app_shell_nav_web_search, icon: SearchCheckIcon, beta: true },
+      { href: '/web-search', label: m.app_shell_nav_web_search, icon: SearchCheckIcon },
 
       { href: '/reversible-redaction', label: m.reversible_redaction_title, icon: KeyRoundIcon },
     ],
