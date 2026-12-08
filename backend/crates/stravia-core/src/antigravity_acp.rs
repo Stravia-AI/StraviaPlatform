@@ -408,7 +408,7 @@ pub(crate) fn pick_style_hint_with_entropy(
     } else {
         candidates.as_slice()
     };
-    *pick(pool, entropy)
+    pick(pool, entropy)
 }
 
 pub fn render_style_hint_prompt(prompt: &str, style_hint: &str) -> String {
