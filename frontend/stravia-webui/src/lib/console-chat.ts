@@ -117,10 +117,9 @@ function parsePlatformActivityBlock(
   id: string,
   at: number,
   live: boolean,
-  summaryText?: string,
 ): ConsolePlatformActivityBlock | null {
   const obj = record(raw)
-  if (!obj || typeof obj.tool_name !== 'string' || typeof obj.title !== 'string') return null
+  if (!obj || typeof obj.tool_name !== 'string') return null
   const activityKind =
     obj.kind === 'web_search' || obj.kind === 'web_fetch' || obj.kind === 'media_generation' ? obj.kind : 'generic'
   const status = obj.status === 'completed' || obj.status === 'failed' ? obj.status : 'running'
@@ -139,13 +138,11 @@ function parsePlatformActivityBlock(
     id,
     activityId: typeof obj.activity_id === 'string' ? obj.activity_id : id,
     toolName: obj.tool_name,
-    title: obj.title,
     activityKind,
     status,
     steps,
     ...(result ? { result } : {}),
     ...(typeof obj.elapsed_ms === 'number' ? { elapsedMs: obj.elapsed_ms } : {}),
-    ...(summaryText ? { summaryText } : {}),
     at,
     live,
   }
@@ -172,17 +169,12 @@ export function consoleAssistantBlocks(message: ConsoleAssistantMessage): Consol
     const item = record(output)
     const id = typeof item?.id === 'string' ? item.id : `${message.id}:output:${index}`
     if (item?.type === 'reasoning') {
-      const summaryText = consoleVisibleText(readableParts(item.summary))
-      const platformBlock = parsePlatformActivityBlock(
-        item.stravia_activity,
-        id,
-        Date.parse(message.createdAt),
-        false,
-        summaryText || undefined,
-      )
+      const at = Date.parse(message.createdAt)
+      const platformBlock = parsePlatformActivityBlock(item.stravia_activity, id, at, false)
       if (platformBlock) return [platformBlock]
-      const text = summaryText || consoleVisibleText(readableParts(item.content) || readableParts(item.text))
-      return text.trim() ? [{ kind: 'thinking', id, at: Date.parse(message.createdAt), text, live: false }] : []
+      const text = consoleVisibleText(readableParts(item.summary)) ||
+        consoleVisibleText(readableParts(item.content) || readableParts(item.text))
+      return text.trim() ? [{ kind: 'thinking', id, at, text, live: false }] : []
     }
     const text = item?.type === 'message' ? consoleVisibleText(readableParts(item.content)) : ''
     return text.trim() ? [{ kind: 'text', id, text }] : []
@@ -204,7 +196,7 @@ export function consoleReasoningActivities(message: ConsoleAssistantMessage): Th
   return message.outputItems
     .flatMap((output, index): ThinkingActivity[] => {
       const item = record(output)
-      if (item?.type !== 'reasoning') return []
+      if (item?.type !== 'reasoning' || typeof record(item.stravia_activity)?.tool_name === 'string') return []
       const text =
         consoleVisibleText(readableParts(item.summary)) ||
         consoleVisibleText(readableParts(item.content) || readableParts(item.text))
@@ -345,24 +337,21 @@ function updateReasoning(active: ActiveRequest, event: ConsoleResponsesEvent, at
     active.reasoningItems.set(index, item)
   } else if (publicId) item.id = publicId
   if (itemEvent) {
-    if (Array.isArray(outputItem?.summary)) {
-      item.summary = new Map(outputItem.summary.map((value, partIndex) => [partIndex, readableParts([value])]))
-    }
-    if (Array.isArray(outputItem?.content)) {
-      item.content = new Map(outputItem.content.map((value, partIndex) => [partIndex, readableParts([value])]))
-    } else if (typeof outputItem?.text === 'string') item.content = new Map([[0, outputItem.text]])
     item.live = event.type !== 'response.output_item.done' && outputItem?.status !== 'completed'
-    if (outputItem?.stravia_activity !== undefined) {
-      const parsed = parsePlatformActivityBlock(
-        outputItem.stravia_activity,
-        item.id,
-        item.at,
-        item.live,
-        consoleVisibleText(orderedParts(item.summary)) || undefined,
-      )
-      if (parsed) item.platformActivity = parsed
+    const platformActivity = parsePlatformActivityBlock(outputItem?.stravia_activity, item.id, item.at, item.live)
+    if (platformActivity) {
+      item.platformActivity = platformActivity
+    } else {
+      if (Array.isArray(outputItem?.summary)) {
+        item.summary = new Map(outputItem.summary.map((value, partIndex) => [partIndex, readableParts([value])]))
+      }
+      if (Array.isArray(outputItem?.content)) {
+        item.content = new Map(outputItem.content.map((value, partIndex) => [partIndex, readableParts([value])]))
+      } else if (typeof outputItem?.text === 'string') item.content = new Map([[0, outputItem.text]])
     }
   } else {
+    // 结构化活动用本地文案渲染；摘要增量只供不识别活动元数据的客户端阅读。
+    if (item.platformActivity) return false
     const parts = summaryEvent ? item.summary : item.content
     const partIndex = (summaryEvent ? event.summary_index : event.content_index) ?? 0
     if (event.type.endsWith('.delta')) {
@@ -372,15 +361,11 @@ function updateReasoning(active: ActiveRequest, event: ConsoleResponsesEvent, at
     } else if (typeof part?.text === 'string') {
       parts.set(partIndex, part.text)
     }
-    if (item.platformActivity) {
-      item.platformActivity = {
-        ...item.platformActivity,
-        summaryText: consoleVisibleText(orderedParts(item.summary)) || undefined,
-        live: item.live,
-      }
-    }
   }
-  const ordered = [...active.reasoningItems].sort(([a], [b]) => a - b).map(([, value]) => value)
+  const ordered = [...active.reasoningItems]
+    .filter(([, value]) => !value.platformActivity)
+    .sort(([a], [b]) => a - b)
+    .map(([, value]) => value)
   active.generation.summary = ordered.map((value) => orderedParts(value.summary)).join('')
   active.generation.reasoning = ordered.map((value) => orderedParts(value.content)).join('')
   active.generation.activities = ordered

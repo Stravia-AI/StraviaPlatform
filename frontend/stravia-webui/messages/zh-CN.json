@@ -3847,6 +3847,21 @@
   "console_platform_activity_running": "执行中",
   "console_platform_activity_completed": "已完成",
   "console_platform_activity_failed": "失败",
-  "console_platform_activity_sources": "来源",
-  "console_platform_activity_steps": "执行步骤"
+  "console_platform_activity_accessible_label": "{title}（{status}）",
+  "console_platform_activity_search": "联网搜索",
+  "console_platform_activity_search_query": "联网搜索：{query}",
+  "console_platform_activity_fetch": "读取网页",
+  "console_platform_activity_fetch_target": "读取网页：{target}",
+  "console_platform_activity_generate": "生成媒体",
+  "console_platform_activity_read": "读取内容",
+  "console_platform_activity_tool": "调用工具",
+  "console_platform_activity_elapsed_ms": "{value} 毫秒",
+  "console_platform_activity_elapsed_seconds": "{value} 秒",
+  "console_platform_activity_sources": "来源（{count}）",
+  "console_platform_activity_no_sources": "未找到来源",
+  "console_platform_activity_steps": "执行进度",
+  "console_platform_activity_started": "已开始",
+  "console_platform_activity_searching": "检索中",
+  "console_platform_activity_synthesizing": "正在汇总结果",
+  "console_platform_activity_step_message": "{label}：{message}"
 }

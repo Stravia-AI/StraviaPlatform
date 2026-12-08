@@ -24,7 +24,7 @@ import type {
 import type { Route } from '../src/lib/types'
 
 function blockText(block: ConsoleOutputBlock): string {
-  return block.kind === 'platform-activity' ? block.title : block.text
+  return block.kind === 'platform-activity' ? block.toolName : block.text
 }
 
 test('console rendered output preserves interleaved item order and hides empty history markers', () => {
@@ -87,7 +87,6 @@ test('console renders structured platform tool activity directly from stravia_ac
     kind: 'platform-activity',
     activityId: 'act-1',
     toolName: 'WebSearch',
-    title: '搜索 Rust 1.88 发布说明',
     activityKind: 'web_search',
     status: 'completed',
     elapsedMs: 420,
@@ -97,6 +96,7 @@ test('console renders structured platform tool activity directly from stravia_ac
       sources: [{ url: 'https://blog.rust-lang.org/', title: 'Rust Blog' }],
     },
   })
+  expect(consoleAssistantContent(message).thinking).toBe('')
   expect(blocks[1]).toMatchObject({ kind: 'text', text: 'Final answer' })
 })
 

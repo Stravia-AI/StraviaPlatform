@@ -6,7 +6,7 @@ import GlobeIcon from '@lucide/svelte/icons/globe'
 import SparklesIcon from '@lucide/svelte/icons/sparkles'
 import WrenchIcon from '@lucide/svelte/icons/wrench'
 import * as m from '#lib/paraglide/messages.js'
-import type { ConsolePlatformActivityBlock } from '#lib/console-chat-types.js'
+import type { ConsolePlatformActivityBlock, ConsolePlatformActivityStep } from '#lib/console-chat-types.js'
 import { cn } from '#lib/utils.js'
 import * as Collapsible from '#lib/components/ui/collapsible/index.js'
 import * as Marker from '#lib/components/ui/marker/index.js'
@@ -26,25 +26,60 @@ const statusLabel = $derived(
       : m.console_platform_activity_completed(),
 )
 
-const elapsedLabel = $derived.by(() => {
-  if (block.elapsedMs === undefined) return ''
-  if (block.elapsedMs < 1000) return `${block.elapsedMs}ms`
-  return `${(block.elapsedMs / 1000).toFixed(1)}s`
+const fetchUrl = $derived(block.result?.kind === 'web_fetch' ? externalUrl(block.result.url) : null)
+const title = $derived.by(() => {
+  switch (block.activityKind) {
+    case 'web_search': {
+      const query = block.result?.kind === 'web_search' ? block.result.query : undefined
+      return query ? m.console_platform_activity_search_query({ query }) : m.console_platform_activity_search()
+    }
+    case 'web_fetch': {
+      const target = fetchUrl ? fetchUrl.host + fetchUrl.pathname.replace(/\/$/, '') : ''
+      return target ? m.console_platform_activity_fetch_target({ target }) : m.console_platform_activity_fetch()
+    }
+    case 'media_generation':
+      return m.console_platform_activity_generate()
+    case 'generic':
+      return block.toolName === 'StraviaRead' ? m.console_platform_activity_read() : m.console_platform_activity_tool()
+  }
 })
 
-const hasDetails = $derived(
-  block.steps.length > 0 ||
-    block.result !== undefined ||
-    Boolean(block.summaryText && block.summaryText.includes('\n')),
-)
+const elapsedLabel = $derived.by(() => {
+  if (block.elapsedMs === undefined) return ''
+  return block.elapsedMs < 1000
+    ? m.console_platform_activity_elapsed_ms({ value: block.elapsedMs })
+    : m.console_platform_activity_elapsed_seconds({ value: (block.elapsedMs / 1000).toFixed(1) })
+})
 
-function safeExternalUrl(url: string): string | null {
+const hasDetails = $derived(block.steps.length > 0 || block.result !== undefined)
+
+function externalUrl(url: string): URL | null {
   try {
     const parsed = new URL(url)
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : null
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed : null
   } catch {
     return null
   }
+}
+
+function stepLabel({ phase, message }: ConsolePlatformActivityStep): string {
+  const label = (() => {
+    switch (phase) {
+      case 'started':
+        return m.console_platform_activity_started()
+      case 'searching':
+        return m.console_platform_activity_searching()
+      case 'synthesizing':
+        return m.console_platform_activity_synthesizing()
+      case 'completed':
+        return m.console_platform_activity_completed()
+      case 'failed':
+        return m.console_platform_activity_failed()
+      default:
+        return m.console_platform_activity_running()
+    }
+  })()
+  return message ? m.console_platform_activity_step_message({ label, message }) : label
 }
 </script>
 
@@ -58,8 +93,15 @@ function safeExternalUrl(url: string): string | null {
     {:else}<WrenchIcon />{/if}
   </Marker.Icon>
   <Marker.Content class="flex flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5 [overflow-wrap:anywhere]">
-    <span class="font-medium text-foreground">{block.title}</span>
-    <span class="text-xs text-muted-foreground">{block.toolName}</span>
+    <span class="font-medium text-foreground">{title}</span>
+    {#if block.activityKind === 'generic' && block.toolName !== 'StraviaRead'}
+      <span class="font-technical text-xs text-muted-foreground">{block.toolName}</span>
+    {/if}
+    {#if isRunning || block.status === 'failed'}
+      <span class={block.status === 'failed' ? 'text-xs text-destructive' : 'text-xs text-muted-foreground'}>
+        {statusLabel}
+      </span>
+    {/if}
     {#if elapsedLabel}
       <span class="font-technical text-xs text-muted-foreground">{elapsedLabel}</span>
     {/if}
@@ -80,7 +122,7 @@ function safeExternalUrl(url: string): string | null {
             <Collapsible.Trigger
               {...props}
               aria-controls={contentId}
-              aria-label={`${block.title} (${statusLabel})`}
+              aria-label={m.console_platform_activity_accessible_label({ title, status: statusLabel })}
               class={cn(props.class as string, 'platform-activity-trigger')}>
               {@render activityHeader()}
               <ChevronRightIcon aria-hidden="true" class={open ? 'shrink-0 rotate-90' : 'shrink-0'} />
@@ -96,7 +138,7 @@ function safeExternalUrl(url: string): string | null {
                 <h4>{m.console_platform_activity_steps()}</h4>
                 <ul class="platform-activity-steps">
                   {#each block.steps as step, idx (`${step.phase}:${idx}`)}
-                    <li>{step.message ? `${step.phase}: ${step.message}` : step.phase}</li>
+                    <li>{stepLabel(step)}</li>
                   {/each}
                 </ul>
               </div>
@@ -104,10 +146,10 @@ function safeExternalUrl(url: string): string | null {
             {#if block.result?.kind === 'web_search'}
               {#if block.result.sources.length > 0}
                 <div class="platform-activity-section">
-                  <h4>{m.console_platform_activity_sources()} ({block.result.sources.length})</h4>
+                  <h4>{m.console_platform_activity_sources({ count: block.result.sources.length })}</h4>
                   <ul class="platform-activity-sources">
                     {#each block.result.sources as source (source.url)}
-                      {@const href = safeExternalUrl(source.url)}
+                      {@const href = externalUrl(source.url)?.href}
                       <li>
                         {#if href}
                           <a
@@ -126,14 +168,15 @@ function safeExternalUrl(url: string): string | null {
                   </ul>
                 </div>
               {:else if block.result.error_code}
-                <p class="text-xs text-destructive">{block.result.error_code}</p>
+                <p class="font-technical text-xs text-destructive">{block.result.error_code}</p>
+              {:else}
+                <p class="text-xs text-muted-foreground">{m.console_platform_activity_no_sources()}</p>
               {/if}
             {:else if block.result?.kind === 'web_fetch'}
-              {@const fetchHref = safeExternalUrl(block.result.url)}
               <div class="platform-activity-section">
-                {#if fetchHref}
+                {#if fetchUrl}
                   <a
-                    href={fetchHref}
+                    href={fetchUrl.href}
                     target="_blank"
                     rel="external noopener noreferrer"
                     referrerpolicy="no-referrer"
@@ -146,13 +189,11 @@ function safeExternalUrl(url: string): string | null {
                 {#if block.result.summary}
                   <p class="text-xs text-muted-foreground">{block.result.summary}</p>
                 {:else if block.result.error_code}
-                  <p class="text-xs text-destructive">{block.result.error_code}</p>
+                  <p class="font-technical text-xs text-destructive">{block.result.error_code}</p>
                 {/if}
               </div>
             {:else if block.result?.kind === 'summary'}
               <p class="text-xs text-muted-foreground">{block.result.summary}</p>
-            {:else if block.steps.length === 0 && block.summaryText}
-              <pre class="whitespace-pre-wrap font-technical text-xs text-muted-foreground">{block.summaryText}</pre>
             {/if}
           </div>
         {/if}

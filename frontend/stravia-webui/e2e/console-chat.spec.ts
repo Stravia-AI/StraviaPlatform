@@ -175,6 +175,76 @@ const imageBytes = Buffer.from(
 )
 const imageData = `data:image/png;base64,${imageBytes.toString('base64')}`
 
+for (const locale of ['zh-CN', 'en-US'] as const) {
+  test(`localizes tool activity during streaming and when reopening history (${locale})`, async ({ page }) => {
+    const zh = locale === 'zh-CN'
+    const prompt = zh ? '查一下最近的 Rust 发布说明' : 'Find the latest Rust release notes'
+    const query = 'latest Rust release'
+    const search = zh ? '联网搜索' : 'Web search'
+    const searchTitle = `${search}${zh ? '：' : ': '}${query}`
+    await prepareChat(page)
+    await page.addInitScript((language) => localStorage.setItem('stravia-locale', language), locale)
+    await page.goto('/')
+    await page.getByRole('textbox', { name: zh ? '消息' : 'Message', exact: true }).fill(prompt)
+    await page.getByRole('button', { name: zh ? '发送' : 'Send', exact: true }).click()
+    await expect.poll(async () => (await requests(page)).length).toBe(1)
+
+    const liveItem = {
+      id: 'rs_search',
+      type: 'reasoning',
+      summary: [],
+      stravia_activity: {
+        activity_id: 'search',
+        tool_name: 'StraviaRead',
+        title: `Searching: ${query}`,
+        kind: 'web_search',
+        status: 'running',
+      },
+    }
+    await emit(page, 0, { type: 'response.output_item.added', output_index: 0, item: liveItem })
+    const activity = page.locator('[data-activity-id="rs_search"]')
+    await expect(activity.getByText(search, { exact: true })).toBeVisible()
+    await expect(activity.getByText(zh ? '执行中' : 'Running', { exact: true })).toBeVisible()
+    await emit(page, 0, {
+      type: 'response.reasoning_summary_text.delta',
+      output_index: 0,
+      item_id: liveItem.id,
+      delta: `[Stravia · StraviaRead] Searching: ${query}\n[Stravia · StraviaRead] ↻ searching`,
+    })
+
+    const finishedItem = {
+      ...liveItem,
+      stravia_activity: {
+        ...liveItem.stravia_activity,
+        status: 'completed',
+        elapsed_ms: 6000,
+        steps: [{ phase: 'searching' }],
+        result: {
+          kind: 'web_search',
+          query,
+          sources: [{ url: 'https://blog.rust-lang.org/', title: 'Rust Blog' }],
+        },
+      },
+    }
+    await emit(page, 0, { type: 'response.output_item.done', output_index: 0, item: finishedItem })
+    const terminal = response('Rust release notes')
+    await emit(
+      page,
+      0,
+      { type: 'response.completed', response: { ...terminal, output: [finishedItem, ...terminal.output] } },
+      true,
+    )
+    const details = activity.getByRole('button', { name: `${searchTitle}${zh ? '（已完成）' : ' (Completed)'}` })
+    await expect(details).toBeVisible()
+    await expect(activity.getByText(zh ? '6.0 秒' : '6.0 s', { exact: true })).toBeVisible()
+    await details.press('Enter')
+    await expect(activity.getByText(zh ? '检索中' : 'Searching', { exact: true })).toBeVisible()
+    await expect(activity.getByRole('link', { name: 'Rust Blog' })).toHaveAttribute('href', 'https://blog.rust-lang.org/')
+    await page.reload()
+    await expect(details).toBeVisible()
+  })
+}
+
 test('title row, messages and composer stay at the 56rem reading width while the content container widens', async ({
   page,
 }) => {

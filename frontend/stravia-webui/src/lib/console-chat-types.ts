@@ -156,13 +156,11 @@ export interface ConsolePlatformActivityBlock {
   id: string
   activityId: string
   toolName: string
-  title: string
   activityKind: 'generic' | 'web_search' | 'web_fetch' | 'media_generation'
   status: 'running' | 'completed' | 'failed'
   steps: ConsolePlatformActivityStep[]
   result?: ConsolePlatformActivityResult
   elapsedMs?: number
-  summaryText?: string
   at: number
   live: boolean
 }

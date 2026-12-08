@@ -3856,6 +3856,21 @@
   "console_platform_activity_running": "Running",
   "console_platform_activity_completed": "Completed",
   "console_platform_activity_failed": "Failed",
-  "console_platform_activity_sources": "Sources",
-  "console_platform_activity_steps": "Progress"
+  "console_platform_activity_accessible_label": "{title} ({status})",
+  "console_platform_activity_search": "Web search",
+  "console_platform_activity_search_query": "Web search: {query}",
+  "console_platform_activity_fetch": "Read web page",
+  "console_platform_activity_fetch_target": "Read web page: {target}",
+  "console_platform_activity_generate": "Generate media",
+  "console_platform_activity_read": "Read content",
+  "console_platform_activity_tool": "Run tool",
+  "console_platform_activity_elapsed_ms": "{value} ms",
+  "console_platform_activity_elapsed_seconds": "{value} s",
+  "console_platform_activity_sources": "Sources ({count})",
+  "console_platform_activity_no_sources": "No sources found",
+  "console_platform_activity_steps": "Progress",
+  "console_platform_activity_started": "Started",
+  "console_platform_activity_searching": "Searching",
+  "console_platform_activity_synthesizing": "Summarizing results",
+  "console_platform_activity_step_message": "{label}: {message}"
 }
