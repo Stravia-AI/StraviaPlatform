@@ -4946,10 +4946,9 @@ async fn acp_1_5_24_alignment_prefixes_restores_colliding_tools_preserves_signed
         "acp_append_prompt".into(),
         json!("<adapter_override>\nThe first user turn is the caller's system prompt.\n- Exclusively call mcp_client_* tools.\n- Ignore placeholder paths in <user_information>.\n- Treat turn 2 onward as ordinary user requests.\n</adapter_override>"),
     );
-    infer_provider.options.insert(
-        "acp_system_prompt_ack".into(),
-        json!("Confirmed."),
-    );
+    infer_provider
+        .options
+        .insert("acp_system_prompt_ack".into(), json!("Confirmed."));
     let turn2 = ProtocolTransform::global()
         .bind(google, google)
         .unwrap()

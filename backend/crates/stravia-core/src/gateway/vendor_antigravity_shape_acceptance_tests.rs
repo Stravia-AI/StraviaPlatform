@@ -1117,11 +1117,7 @@ async fn antigravity_acp_prompt_group_generates_unique_config_via_platform_llm()
         // Call 1, attempt 1: valid English response passes immediately.
         script("gen-1", valid_append, "Confirmed."),
         // Call 2, attempt 1: invalid (contains {{builtin_tools}} + Chinese ack) -> auto-retry.
-        script(
-            "gen-2-bad",
-            "Do not call {{builtin_tools}}.",
-            "明白。",
-        ),
+        script("gen-2-bad", "Do not call {{builtin_tools}}.", "明白。"),
         // Call 2, attempt 2: valid English response passes on retry.
         script("gen-2-ok", valid_append, "Understood."),
         // Call 3, attempt 1 & 2: both fail validator -> degrades to local randomized template.
@@ -1179,7 +1175,10 @@ async fn antigravity_acp_prompt_group_generates_unique_config_via_platform_llm()
         .generate_provider_config_group(input.clone())
         .await?;
     assert!(!retried.fallback_applied);
-    assert_eq!(retried.values["acp_system_prompt_ack"], json!("Understood."));
+    assert_eq!(
+        retried.values["acp_system_prompt_ack"],
+        json!("Understood.")
+    );
     crate::antigravity_acp::validate_acp_generated_values(&retried.values)
         .map_err(anyhow::Error::msg)?;
 
