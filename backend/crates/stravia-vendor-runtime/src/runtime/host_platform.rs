@@ -1,5 +1,5 @@
 //! Host implementations of `stravia:codec/{transform,open-responses}@1.0.0` and
-//! `stravia:platform/{helpers,vendor-compat}@1.0.0` for `StoreState`.
+//! `stravia:platform/{helpers,anthropic-thinking}@2.0.0` for `StoreState`.
 //!
 //! Every call is pure CPU computation bounded by payload limits, per-store
 //! resource caps, and the operation's cooperative cancellation/deadline.
@@ -10,23 +10,21 @@
 use serde_json::{Map, Value};
 use stravia_protocol_contract::protocol::ir::{AiRequest, AiResponse};
 use stravia_vendor_platform::{
-    account, anthropic_thinking, catalog, codec, errors, gemini, plan, thinking, urls,
+    account, anthropic_thinking, codec, errors, plan, thinking, urls,
 };
 use stravia_vendor_sdk::codec::{CodecError, EndpointCapabilitiesSpec};
 use stravia_vendor_sdk::net::Fields;
 use stravia_vendor_sdk::platform::{
     AnthropicThinkingMathRequest, EvaluateAnthropicThinkingInput, NormalizeAnthropicThinkingInput,
 };
-use stravia_vendor_sdk::{
-    DiscoveredModel, ErrorKind, ModelErrorKind, PluginError, ProviderSnapshot,
-};
+use stravia_vendor_sdk::{ErrorKind, ModelErrorKind, PluginError, ProviderSnapshot};
 use wasmtime::component::Resource;
 
 use crate::bindings::stravia::codec::{
     open_responses as wit_open_responses, transform as wit_codec,
 };
 use crate::bindings::stravia::platform::{
-    helpers as wit_platform, vendor_compat as wit_vendor_compat,
+    anthropic_thinking as wit_anthropic_thinking, helpers as wit_platform,
 };
 use crate::host::{ResponseAccumulatorResource, StreamDecoderResource};
 use crate::request_compat::{serialize_delta_for_guest, serialize_response_for_guest};
@@ -692,30 +690,9 @@ impl wit_platform::Host for StoreState {
     }
 }
 
-// ── stravia:platform/vendor-compat@1.0.0 ─────────────────────────────────────
+// ── stravia:platform/anthropic-thinking@2.0.0 ────────────────────────────────
 
-impl wit_vendor_compat::Host for StoreState {
-    async fn classify_anthropic_error(
-        &mut self,
-        body_json: Vec<u8>,
-        saw_response_event: bool,
-    ) -> wasmtime::Result<Option<wit_platform::PlatformError>> {
-        if body_json.len() > MAX_PLATFORM_PAYLOAD_BYTES {
-            return Ok(None);
-        }
-        let Ok(value) = serde_json::from_slice::<Value>(&body_json) else {
-            return Ok(None);
-        };
-        Ok(errors::classify_anthropic_error(&value, saw_response_event).map(to_wit_platform_error))
-    }
-
-    async fn is_anthropic_protected_reasoning_message(
-        &mut self,
-        message: String,
-    ) -> wasmtime::Result<bool> {
-        Ok(errors::anthropic_protected_reasoning_message(&message))
-    }
-
+impl wit_anthropic_thinking::Host for StoreState {
     async fn apply_anthropic_egress_metadata(
         &mut self,
         provider_json: Vec<u8>,
@@ -854,137 +831,6 @@ impl wit_vendor_compat::Host for StoreState {
                 format!("failed to serialize thinking math result: {err}"),
             ))),
         }
-    }
-
-    async fn apply_vendor_thinking(
-        &mut self,
-        vendor_id: String,
-        provider_json: Vec<u8>,
-        protocol: String,
-        request_json: Vec<u8>,
-    ) -> wasmtime::Result<Result<Vec<u8>, wit_platform::PlatformError>> {
-        if let Err(err) = check_platform_size(&provider_json, "provider JSON") {
-            return Ok(Err(err));
-        }
-        if request_json.len() > MAX_CODEC_REQUEST_PAYLOAD_BYTES {
-            return Ok(Err(platform_err(
-                "resource-exhausted",
-                format!(
-                    "request JSON exceeds host request size limit ({} > {} bytes)",
-                    request_json.len(),
-                    MAX_CODEC_REQUEST_PAYLOAD_BYTES
-                ),
-            )));
-        }
-        let provider: ProviderSnapshot = match serde_json::from_slice(&provider_json) {
-            Ok(p) => p,
-            Err(err) => {
-                return Ok(Err(platform_err(
-                    "invalid",
-                    format!("invalid provider JSON: {err}"),
-                )));
-            }
-        };
-        let mut request: AiRequest = match serde_json::from_slice(&request_json) {
-            Ok(r) => r,
-            Err(err) => {
-                return Ok(Err(platform_err(
-                    "invalid",
-                    format!("invalid AiRequest JSON: {err}"),
-                )));
-            }
-        };
-        if let Err(err) = thinking::apply(&vendor_id, &provider, &protocol, &mut request) {
-            return Ok(Err(to_wit_platform_error(err)));
-        }
-        match stravia_protocol_contract::json::to_vec(&request) {
-            Ok(bytes) => Ok(Ok(bytes)),
-            Err(err) => Ok(Err(platform_err(
-                "trapped",
-                format!("failed to serialize AiRequest: {err}"),
-            ))),
-        }
-    }
-
-    async fn vendor_thinking_supports_all_models(
-        &mut self,
-        vendor_id: String,
-    ) -> wasmtime::Result<bool> {
-        Ok(thinking::supports_all_models(&vendor_id))
-    }
-
-    async fn decorate_discovered_model(
-        &mut self,
-        vendor_id: String,
-        model_json: Vec<u8>,
-    ) -> wasmtime::Result<Result<Vec<u8>, wit_platform::PlatformError>> {
-        if let Err(err) = check_platform_size(&model_json, "discovered model JSON") {
-            return Ok(Err(err));
-        }
-        let mut model: DiscoveredModel = match serde_json::from_slice(&model_json) {
-            Ok(m) => m,
-            Err(err) => {
-                return Ok(Err(platform_err(
-                    "invalid",
-                    format!("invalid DiscoveredModel JSON: {err}"),
-                )));
-            }
-        };
-        thinking::decorate_discovered_model(&vendor_id, &mut model);
-        match serde_json::to_vec(&model) {
-            Ok(bytes) => Ok(Ok(bytes)),
-            Err(err) => Ok(Err(platform_err(
-                "trapped",
-                format!("failed to serialize DiscoveredModel: {err}"),
-            ))),
-        }
-    }
-
-    async fn gemini_supports_imported_tool_history(
-        &mut self,
-        model: String,
-    ) -> wasmtime::Result<bool> {
-        Ok(gemini::supports_imported_tool_history(&model))
-    }
-
-    async fn gemini_prepare_imported_tool_history(
-        &mut self,
-        body_json: Vec<u8>,
-    ) -> wasmtime::Result<Result<Vec<u8>, wit_platform::PlatformError>> {
-        if body_json.len() > MAX_CODEC_REQUEST_PAYLOAD_BYTES {
-            return Ok(Err(platform_err(
-                "resource-exhausted",
-                format!(
-                    "Gemini body exceeds host request size limit ({} > {} bytes)",
-                    body_json.len(),
-                    MAX_CODEC_REQUEST_PAYLOAD_BYTES
-                ),
-            )));
-        }
-        let mut body: Value = match serde_json::from_slice(&body_json) {
-            Ok(v) => v,
-            Err(err) => {
-                return Ok(Err(platform_err(
-                    "invalid",
-                    format!("invalid Gemini request JSON: {err}"),
-                )));
-            }
-        };
-        gemini::prepare_imported_tool_history(&mut body);
-        match stravia_protocol_contract::json::to_vec(&body) {
-            Ok(bytes) => Ok(Ok(bytes)),
-            Err(err) => Ok(Err(platform_err(
-                "trapped",
-                format!("failed to serialize Gemini body: {err}"),
-            ))),
-        }
-    }
-
-    async fn catalog_adapter_id_for_package(
-        &mut self,
-        npm_package: String,
-    ) -> wasmtime::Result<Option<String>> {
-        Ok(catalog::adapter_id_for_package(&npm_package).map(str::to_owned))
     }
 }
 

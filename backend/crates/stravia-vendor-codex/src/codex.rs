@@ -1054,7 +1054,7 @@ pub(super) fn http_options()
 -> Result<stravia_vendor_sdk::net::Options, stravia_vendor_sdk::PluginError> {
     let mut options = stravia_vendor_sdk::net::Options::new();
     options
-        .shape("codex-http")
+        .shape("plugin:codex-http")
         .map_err(|e| invalid(e.to_string()))?;
     options
         .response_decoding(&[
@@ -1489,7 +1489,7 @@ pub(super) fn infer_websocket(
     let continuation_requested = continuation_id.is_some();
     let mut options = stravia_vendor_sdk::net::Options::new();
     options
-        .shape("codex-ws")
+        .shape("plugin:codex-ws")
         .map_err(|e| invalid(e.to_string()))?;
     options
         .set(stravia_vendor_sdk::net::keys::COOKIES, COOKIE_POLICY)

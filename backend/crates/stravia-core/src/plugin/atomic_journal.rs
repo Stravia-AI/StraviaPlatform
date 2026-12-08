@@ -67,10 +67,7 @@ pub(super) fn sweep_memory_atomic_journal(
                         p.id == node.provider_id
                             && p.vendor.as_deref() == Some(node.vendor_id.as_str())
                     })
-                    && data
-                        .installed
-                        .get(&node.vendor_id)
-                        .or_else(|| data.installed.get("base"))
+                    && resolve_installed_plugin(&data.installed, &node.vendor_id)
                         .is_some_and(|plugin| plugin.data_epoch == node.data_epoch)
             });
             live && valid
@@ -366,7 +363,7 @@ impl PluginStore {
             PluginStoreBackend::Sqlite(pool) => sql!(
                 pool,
                 "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
-                "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),'base') WHERE p.id=$1 AND p.vendor=$2",
+                "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) WHERE p.id=$1 AND p.vendor=$2",
                 sqlite,
                 false,
                 "UPDATE vendor_atomic_revision SET revision=revision+1 WHERE id=1 RETURNING revision"
@@ -374,7 +371,7 @@ impl PluginStore {
             PluginStoreBackend::Postgres(pool) => sql!(
                 pool,
                 "SELECT 1",
-                "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),'base') WHERE p.id=$1 AND p.vendor=$2 FOR SHARE OF p,v",
+                "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) WHERE p.id=$1 AND p.vendor=$2 FOR SHARE OF p,v",
                 postgres,
                 true,
                 "SELECT nextval('vendor_atomic_revision_seq')"
@@ -387,10 +384,7 @@ impl PluginStore {
                     .find(|p| p.id == s.provider_id)
                     .and_then(|p| p.vendor.as_deref())
                     == Some(s.vendor_id.as_str());
-                let epoch = data
-                    .installed
-                    .get(&s.vendor_id)
-                    .or_else(|| data.installed.get("base"))
+                let epoch = resolve_installed_plugin(&data.installed, &s.vendor_id)
                     .is_some_and(|v| v.data_epoch == s.data_epoch);
                 if !owner
                     || !epoch

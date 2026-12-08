@@ -102,7 +102,6 @@ pub fn parse_catalog(bytes: &[u8]) -> anyhow::Result<Catalog> {
     for release in &catalog.releases {
         ensure!(
             !release.vendor_id.is_empty()
-                && release.vendor_id != "base"
                 && release.vendor_id.bytes().all(|b| b.is_ascii_lowercase()
                     || b.is_ascii_digit()
                     || matches!(b, b'.' | b'-' | b'_')),

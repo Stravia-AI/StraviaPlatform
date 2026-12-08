@@ -107,12 +107,16 @@ pub fn descriptor() -> VendorDescriptor {
     ]);
     VendorDescriptor {
         supports_tool_feedback: false,
-        egress_shapes: Vec::new(),
+        egress_shapes: vec![
+            serde_json::from_str(include_str!("../egress-shape.json"))
+                .expect("valid Grok egress shape"),
+        ],
         vendor_id: VENDOR_ID.into(),
         version: Version::parse(env!("CARGO_PKG_VERSION"))
             .expect("package version must be valid semver"),
         display_name: "xAI Grok".into(),
         description: Some("Dedicated Grok Build 2.0.9 OAuth vendor component".into()),
+        icon_svg: None,
         authors: vec!["Stravia".into()],
         canonical_format_version: CANONICAL_FORMAT_VERSION,
         kind: VendorKind::Dedicated,
@@ -195,7 +199,7 @@ fn check_provider(channel: &str, provider: &ProviderSnapshot) -> Result<(), Plug
 
 pub(crate) fn grok_net_options() -> stravia_vendor_sdk::net::Options {
     let mut options = stravia_vendor_sdk::net::Options::new();
-    let _ = options.shape("grok");
+    let _ = options.shape("plugin:grok");
     options
 }
 

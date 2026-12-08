@@ -1604,6 +1604,8 @@ fn validate_config(
     ConfigValidationResponse {
         issues,
         proposed_base_url,
+        normalized_options: None,
+        fallback_options: None,
     }
 }
 

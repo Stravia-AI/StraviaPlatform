@@ -76,12 +76,16 @@ pub(crate) fn descriptor() -> VendorDescriptor {
     ]);
     VendorDescriptor {
         supports_tool_feedback: false,
-        egress_shapes: Vec::new(),
+        egress_shapes: vec![
+            serde_json::from_str(include_str!("../egress-shape.json"))
+                .expect("valid Devin egress shape"),
+        ],
         vendor_id: "devin".into(),
         version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
             .expect("package version must be valid semver"),
         display_name: "Devin".into(),
         description: Some("Devin Connect inference, OAuth, and live model discovery".into()),
+        icon_svg: None,
         authors: vec!["Stravia".into()],
         canonical_format_version: CANONICAL_FORMAT_VERSION,
         kind: VendorKind::Dedicated,

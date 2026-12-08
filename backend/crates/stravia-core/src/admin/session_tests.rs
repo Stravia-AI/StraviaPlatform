@@ -9,12 +9,12 @@ use uuid::Uuid;
 
 const FAR_FUTURE_RFC3339: &str = "2099-01-01T00:00:00Z";
 const PAST_RFC3339: &str = "2000-01-01T00:00:00Z";
-const CODEX_RUNTIME_URL: &str = "https://chatgpt.com/backend-api/codex";
+const FIXTURE_RUNTIME_URL: &str = "https://fixture.example/oauth";
 
 #[tokio::test]
 async fn manual_oauth_session_exposes_its_effective_callback_contract() -> anyhow::Result<()> {
     let (data_dir, gw) = build_gateway().await?;
-    let init = init_codex_session(&gw).await?;
+    let init = init_oauth_session(&gw).await?;
 
     assert_eq!(init.callback_mode, OAuthCallbackMode::Manual);
     assert_eq!(init.redirect_uri, "http://localhost:1457/auth/callback");
@@ -33,15 +33,15 @@ async fn manual_oauth_session_exposes_its_effective_callback_contract() -> anyho
 
 #[tokio::test]
 async fn declared_manual_input_is_validated_by_the_guest() -> anyhow::Result<()> {
-    let (data_dir, gw) = build_gateway_with_vendors(&["devin"]).await?;
+    let (data_dir, gw) = build_gateway().await?;
     let init = gw
         .admin()
         .init_oauth_session(
             AuthSessionCandidate {
-                vendor_id: "devin".into(),
-                channel: "devin".into(),
+                vendor_id: "fixture.core-test".into(),
+                channel: "oauth-manual".into(),
                 provider_id: None,
-                base_url: "https://server.codeium.com".into(),
+                base_url: FIXTURE_RUNTIME_URL.into(),
                 protocol: None,
                 options: Default::default(),
                 credentials: Default::default(),
@@ -49,7 +49,7 @@ async fn declared_manual_input_is_validated_by_the_guest() -> anyhow::Result<()>
             },
             OAuthSessionStartOptions {
                 callback_mode: OAuthCallbackMode::Manual,
-                redirect_uri: "chisel-show-auth-token".into(),
+                redirect_uri: "http://localhost:1457/auth/callback".into(),
                 listener_port: None,
                 fallback_reason: None,
             },
@@ -66,7 +66,7 @@ async fn declared_manual_input_is_validated_by_the_guest() -> anyhow::Result<()>
             &init.session_id,
             AuthCompletionInput {
                 input: AuthCompletionValue::Manual {
-                    value: "https://app.devin.ai/auth?state=test-state".into(),
+                    value: "https://fixture.example/auth?state=test-state".into(),
                 },
             },
         )
@@ -89,7 +89,7 @@ async fn oauth_session_is_shared_across_admin_instances_and_cancel_deletes_it() 
 {
     let (data_dir, gw) = build_gateway().await?;
 
-    let init = init_codex_session(&gw).await?;
+    let init = init_oauth_session(&gw).await?;
     let status = gw
         .admin()
         .get_oauth_session_status(&init.session_id)
@@ -121,7 +121,7 @@ async fn oauth_session_is_shared_across_admin_instances_and_cancel_deletes_it() 
 async fn invalid_callback_keeps_session_pending_for_retry() -> anyhow::Result<()> {
     let (data_dir, gw) = build_gateway().await?;
 
-    let init = init_codex_session(&gw).await?;
+    let init = init_oauth_session(&gw).await?;
     gw.admin()
         .complete_oauth_session(
             &init.session_id,
@@ -160,7 +160,7 @@ async fn invalid_callback_keeps_session_pending_for_retry() -> anyhow::Result<()
 #[tokio::test]
 async fn denied_oauth_callback_becomes_a_terminal_session_error() -> anyhow::Result<()> {
     let (data_dir, gw) = build_gateway().await?;
-    let init = init_codex_session(&gw).await?;
+    let init = init_oauth_session(&gw).await?;
     let state = reqwest::Url::parse(init.auth_url.as_deref().expect("authorization URL"))?
         .query_pairs()
         .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
@@ -198,7 +198,7 @@ async fn denied_oauth_callback_becomes_a_terminal_session_error() -> anyhow::Res
 #[tokio::test]
 async fn oauth_completion_claim_allows_only_one_exchange() -> anyhow::Result<()> {
     let (data_dir, gw) = build_gateway().await?;
-    let init = init_codex_session(&gw).await?;
+    let init = init_oauth_session(&gw).await?;
 
     let claimed = gw
         .admin()
@@ -236,7 +236,7 @@ async fn oauth_completion_claim_allows_only_one_exchange() -> anyhow::Result<()>
 #[tokio::test]
 async fn pending_oauth_session_uses_the_latest_proxy_setting() -> anyhow::Result<()> {
     let (data_dir, gw) = build_gateway().await?;
-    let init = init_codex_session(&gw).await?;
+    let init = init_oauth_session(&gw).await?;
 
     gw.admin()
         .update_oauth_session_proxy(&init.session_id, "system")
@@ -257,7 +257,7 @@ async fn pending_oauth_session_uses_the_latest_proxy_setting() -> anyhow::Result
 #[tokio::test]
 async fn completing_a_ready_session_is_idempotent() -> anyhow::Result<()> {
     let (data_dir, gw) = build_gateway().await?;
-    let init = init_codex_session(&gw).await?;
+    let init = init_oauth_session(&gw).await?;
     seed_ready_session(
         &gw.admin(),
         &init.session_id,
@@ -292,7 +292,7 @@ async fn completing_a_ready_session_is_idempotent() -> anyhow::Result<()> {
 #[tokio::test]
 async fn unsafe_auth_session_url_update_is_atomic() -> anyhow::Result<()> {
     let (data_dir, gw) = build_gateway().await?;
-    let init = init_codex_session(&gw).await?;
+    let init = init_oauth_session(&gw).await?;
     let original = gw
         .admin()
         .get_auth_session_record(&init.session_id)
@@ -358,7 +358,7 @@ async fn unsafe_auth_session_url_update_is_atomic() -> anyhow::Result<()> {
 #[tokio::test]
 async fn auth_session_url_updates_accept_https_and_loopback_http() -> anyhow::Result<()> {
     let (data_dir, gw) = build_gateway().await?;
-    let init = init_codex_session(&gw).await?;
+    let init = init_oauth_session(&gw).await?;
     let verification_uri = "https://accounts.example.com/device";
     let verification_uri_complete = "http://localhost:1457/authorize?user_code=public-device-code";
 
@@ -389,7 +389,7 @@ async fn auth_session_url_updates_accept_https_and_loopback_http() -> anyhow::Re
 async fn timeout_and_cleanup_remove_expired_sessions() -> anyhow::Result<()> {
     let (data_dir, gw) = build_gateway().await?;
 
-    let timed_out = init_codex_session(&gw).await?;
+    let timed_out = init_oauth_session(&gw).await?;
     gw.admin()
         .update_auth_session_record(
             &timed_out.session_id,
@@ -415,7 +415,7 @@ async fn timeout_and_cleanup_remove_expired_sessions() -> anyhow::Result<()> {
             .is_none()
     );
 
-    let stale_ready = init_codex_session(&gw).await?;
+    let stale_ready = init_oauth_session(&gw).await?;
     seed_ready_session(
         &gw.admin(),
         &stale_ready.session_id,
@@ -451,7 +451,7 @@ async fn ready_session_is_single_use_and_provider_status_exposes_runtime_url() -
 {
     let (data_dir, gw) = build_gateway().await?;
 
-    let init = init_codex_session(&gw).await?;
+    let init = init_oauth_session(&gw).await?;
     seed_ready_session(
         &gw.admin(),
         &init.session_id,
@@ -473,7 +473,7 @@ async fn ready_session_is_single_use_and_provider_status_exposes_runtime_url() -
         .await?;
 
     assert_eq!(provider.effective_auth_mode(), "oauth");
-    assert_eq!(provider.base_url, CODEX_RUNTIME_URL);
+    assert_eq!(provider.base_url, FIXTURE_RUNTIME_URL);
     assert!(
         gw.admin()
             .get_auth_session_record(&init.session_id)
@@ -490,7 +490,7 @@ async fn ready_session_is_single_use_and_provider_status_exposes_runtime_url() -
 
     let status = gw.admin().get_provider_oauth_status(&provider.id).await?;
     assert_eq!(status.status, AuthBindingStatus::Connected.as_str());
-    assert_eq!(status.resource_url.as_deref(), Some(CODEX_RUNTIME_URL));
+    assert_eq!(status.resource_url.as_deref(), Some(FIXTURE_RUNTIME_URL));
 
     gw.shutdown().await;
     drop(gw);
@@ -498,14 +498,14 @@ async fn ready_session_is_single_use_and_provider_status_exposes_runtime_url() -
     Ok(())
 }
 
-async fn init_codex_session(gw: &Gateway) -> anyhow::Result<AuthSessionInitData> {
+async fn init_oauth_session(gw: &Gateway) -> anyhow::Result<AuthSessionInitData> {
     gw.admin()
         .init_oauth_session(
             AuthSessionCandidate {
-                vendor_id: "openai-codex".into(),
-                channel: "codex".into(),
+                vendor_id: "fixture.core-test".into(),
+                channel: "oauth".into(),
                 provider_id: None,
-                base_url: CODEX_RUNTIME_URL.into(),
+                base_url: FIXTURE_RUNTIME_URL.into(),
                 protocol: None,
                 options: Default::default(),
                 credentials: Default::default(),
@@ -522,12 +522,6 @@ async fn init_codex_session(gw: &Gateway) -> anyhow::Result<AuthSessionInitData>
 }
 
 async fn build_gateway() -> anyhow::Result<(tempfile::TempDir, Gateway)> {
-    build_gateway_with_vendors(&["openai-codex"]).await
-}
-
-async fn build_gateway_with_vendors(
-    vendors: &[&str],
-) -> anyhow::Result<(tempfile::TempDir, Gateway)> {
     let data_dir = tempfile::tempdir()?;
     let config = GatewayConfig {
         data_dir: data_dir.path().to_path_buf(),
@@ -542,9 +536,7 @@ async fn build_gateway_with_vendors(
         )),
     )
     .await?;
-    for vendor in vendors {
-        crate::plugin::test_support::install_distributed_vendor(&gw, vendor).await?;
-    }
+    crate::plugin::test_support::install_test_fixture_vendor(&gw, "management-core-test").await?;
     Ok((data_dir, gw))
 }
 
@@ -553,13 +545,13 @@ async fn oauth_provider_input(gw: &Gateway) -> anyhow::Result<CreateProvider> {
     let provider = catalog
         .providers
         .iter()
-        .find(|provider| provider.id == "openai-codex")
-        .ok_or_else(|| anyhow::anyhow!("OpenAI Codex missing from built-in Catalog"))?;
+        .find(|provider| provider.id == "fixture.core-test")
+        .ok_or_else(|| anyhow::anyhow!("Fixture provider missing from Catalog choices"))?;
     let channel = provider
         .channels
         .iter()
-        .find(|channel| channel.id == "codex")
-        .ok_or_else(|| anyhow::anyhow!("Codex channel missing from built-in Catalog"))?;
+        .find(|channel| channel.id == "oauth")
+        .ok_or_else(|| anyhow::anyhow!("OAuth channel missing from fixture provider"))?;
     Ok(CreateProvider {
         name: Some(format!("oauth-provider-{}", Uuid::new_v4())),
         source: ProviderSourceInput::Catalog {

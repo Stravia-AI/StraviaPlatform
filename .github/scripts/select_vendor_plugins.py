@@ -171,7 +171,8 @@ def snapshot(rev, package, icon, allow_missing=False):
     taskfile = blob(rev, "Taskfile.yml").decode()
     config["patch_tool"] = taskfile.split("  brand:generate:", 1)[0]
     selected += [p for p in ("rust-toolchain.toml", ".cargo/config.toml",
-                 "backend/crates/stravia-vendor-base/src/bin/stravia-build-vendors.rs") if p in files]
+                 "backend/vendor-plugins.toml",
+                 "backend/crates/stravia-devtools/src/bin/build_vendors.rs") if p in files]
     # Rust's literal includes can reference assets outside the crate (e.g. UI icons).
     # Traverse them so newly added includes remain tracked after their first release.
     queue = list(selected)

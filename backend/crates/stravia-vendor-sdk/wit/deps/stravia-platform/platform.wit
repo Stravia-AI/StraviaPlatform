@@ -1,10 +1,11 @@
-// Stravia host-native shared vendor platform helpers, version 1.0.0.
+// Stravia host-native shared vendor platform helpers, version 2.0.0.
 //
 // `helpers` contains timeless, vendor-agnostic primitives (HTTP/OAuth error
 // classification, URL resolution, metadata/plan/account normalization).
-// Vendor- or model-era-specific compatibility rules live in `vendor-compat`
-// so they can evolve or retire independently without polluting core helpers.
-package stravia:platform@1.0.0;
+// `anthropic-thinking` exposes the host protocol codec's Anthropic Messages
+// thinking profile and normalization primitives without leaking vendor-specific
+// model tables or catalog mappings into the host contract.
+package stravia:platform@2.0.0;
 
 /// Timeless, vendor-agnostic platform helpers provided by the Stravia host runtime.
 interface helpers {
@@ -30,8 +31,7 @@ interface helpers {
     }
 
     /// Classify an upstream HTTP error response (status + headers + body), including
-    /// `Retry-After` parsing, continuation-not-found, Anthropic subscription exhaustion,
-    /// and request-error evidence preservation.
+    /// `Retry-After` parsing, continuation-not-found, and request-error evidence preservation.
     classify-upstream-error: func(
         status: u16,
         headers: list<header-field>,
@@ -63,23 +63,10 @@ interface helpers {
     first-account-label: func(candidates: list<option<string>>) -> option<string>;
 }
 
-/// Optional vendor- and model-era-specific compatibility helpers provided by
-/// the Stravia host runtime. Isolated from `helpers` so upstream model-family
-/// rules can be updated atomically on the host or superseded without affecting
-/// the vendor-agnostic platform contract.
-interface vendor-compat {
+/// Host protocol-codec helpers for Anthropic Messages thinking profile evaluation,
+/// effort/budget math, and request body normalization.
+interface anthropic-thinking {
     use helpers.{platform-error};
-
-    /// Detect whether an upstream Anthropic JSON error payload represents a
-    /// protected-reasoning rejection before any response event was emitted.
-    classify-anthropic-error: func(
-        body-json: list<u8>,
-        saw-response-event: bool,
-    ) -> option<platform-error>;
-
-    /// Check whether an Anthropic error message indicates invalid thinking signature
-    /// or redacted_thinking rejection.
-    is-anthropic-protected-reasoning-message: func(message: string) -> bool;
 
     /// Apply Anthropic Messages egress metadata (capabilities, reasoning_efforts,
     /// automatic max_tokens from model metadata) to canonical `AiRequest` JSON bytes.
@@ -88,53 +75,22 @@ interface vendor-compat {
         request-json: list<u8>,
     ) -> result<list<u8>, platform-error>;
 
-    /// Evaluate host-owned Anthropic thinking profile & capability rules for a model.
+    /// Evaluate protocol-codec Anthropic thinking profile & capability rules for a model.
     evaluate-anthropic-thinking: func(
         input-json: list<u8>,
     ) -> result<list<u8>, platform-error>;
 
     /// Atomically normalize an encoded Anthropic Messages request body's `thinking`,
     /// `output_config.effort`, `max_tokens`, `tool_choice`, and `context_management`
-    /// fields on the host so host model-rule upgrades apply coherently to older plugins.
+    /// fields using protocol-codec rules.
     normalize-anthropic-thinking: func(
         input-json: list<u8>,
     ) -> result<list<u8>, platform-error>;
 
-    /// Run host-owned Anthropic thinking effort/budget calculations (`clamp_effort`,
+    /// Run protocol-codec Anthropic thinking effort/budget calculations (`clamp_effort`,
     /// `resolve_effort`, `static_budget`, `raise_explicit_max_tokens`,
     /// `fit_budget_within_auto_limit`, `cap_effort_at_high`).
     anthropic-thinking-math: func(
         input-json: list<u8>,
     ) -> result<list<u8>, platform-error>;
-
-    /// Apply host-owned OpenAI-compatible vendor thinking controls and DeepSeek
-    /// reasoning-history normalization to canonical `AiRequest` JSON bytes.
-    apply-vendor-thinking: func(
-        vendor-id: string,
-        provider-json: list<u8>,
-        protocol: string,
-        request-json: list<u8>,
-    ) -> result<list<u8>, platform-error>;
-
-    /// Check whether a vendor supports thinking across all models in discovery.
-    vendor-thinking-supports-all-models: func(vendor-id: string) -> bool;
-
-    /// Decorate a `DiscoveredModel` JSON object with host-known fallback
-    /// `reasoning_efforts` metadata for `vendor-id`.
-    decorate-discovered-model: func(
-        vendor-id: string,
-        model-json: list<u8>,
-    ) -> result<list<u8>, platform-error>;
-
-    /// Check whether a Gemini model name supports imported tool history (Gemini 3+).
-    gemini-supports-imported-tool-history: func(model: string) -> bool;
-
-    /// Rewrite an encoded Gemini request body JSON bytes to add Google's import marker
-    /// on unsigned current-turn function calls.
-    gemini-prepare-imported-tool-history: func(
-        body-json: list<u8>,
-    ) -> result<list<u8>, platform-error>;
-
-    /// Look up the Stravia catalog adapter id for an upstream npm package name.
-    catalog-adapter-id-for-package: func(npm-package: string) -> option<string>;
 }

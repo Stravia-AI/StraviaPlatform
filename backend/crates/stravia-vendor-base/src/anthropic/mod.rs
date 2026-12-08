@@ -111,6 +111,8 @@ pub(crate) fn execute(
             ConfigValidationResponse {
                 issues: validate_config(&request.options),
                 proposed_base_url: None,
+                normalized_options: None,
+                fallback_options: None,
             },
         )),
         (DEFAULT_CHANNEL, _) => Err(unsupported(
@@ -471,7 +473,7 @@ fn ensure_success(
         error.upstream_status.get_or_insert(status);
         return Err(error);
     }
-    let mut error = common::upstream_error(status, &headers, &bytes);
+    let mut error = common::anthropic_upstream_error(status, &headers, &bytes);
     error.message = format!("{label} failed: {}", error.message);
     Err(error)
 }

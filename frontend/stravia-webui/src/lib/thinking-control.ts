@@ -20,8 +20,6 @@ const PROTOCOL_WRITES_EFFORT: Record<Protocol, boolean> = {
   'cohere-chat': true,
   'gateway-language-model': true,
   'watsonx-text-chat': false,
-  'command-code': false,
-  'devin-connect': false,
 }
 
 export function thinkingControlContext(

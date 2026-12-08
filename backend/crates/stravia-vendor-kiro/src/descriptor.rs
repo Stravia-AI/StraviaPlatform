@@ -90,6 +90,7 @@ pub(super) fn descriptor() -> VendorDescriptor {
             .expect("package version must be valid semver"),
         display_name: "Kiro".into(),
         description: Some("Native Kiro inference, account model discovery and credit usage".into()),
+        icon_svg: None,
         authors: vec!["Stravia".into()],
         canonical_format_version: CANONICAL_FORMAT_VERSION,
         kind: VendorKind::Dedicated,

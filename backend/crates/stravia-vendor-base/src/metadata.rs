@@ -372,6 +372,40 @@ pub(crate) fn descriptor(vendor_id: &str) -> Option<ProviderDescriptor> {
 /// are candidates, not capability declarations: only entries mapping to an
 /// implemented protocol/auth shape produce a profile; anything else returns
 /// `None` so the caller can drop the entry.
+fn supported_catalog_npm_package(package: &str) -> bool {
+    matches!(
+        package,
+        "@ai-sdk/openai"
+            | "@ai-sdk/openai-compatible"
+            | "@ai-sdk/anthropic"
+            | "@ai-sdk/google"
+            | "@ai-sdk/xai"
+            | "@ai-sdk/azure"
+            | "@ai-sdk/groq"
+            | "@ai-sdk/cerebras"
+            | "@ai-sdk/togetherai"
+            | "@ai-sdk/mistral"
+            | "@ai-sdk/deepinfra"
+            | "@ai-sdk/perplexity"
+            | "@ai-sdk/gateway"
+            | "@ai-sdk/vercel"
+            | "@ai-sdk/google-vertex"
+            | "@ai-sdk/google-vertex/anthropic"
+            | "@ai-sdk/amazon-bedrock"
+            | "@ai-sdk/cohere"
+            | "@openrouter/ai-sdk-provider"
+            | "watsonx-ai-provider"
+            | "venice-ai-sdk-provider"
+            | "@aihubmix/ai-sdk-provider"
+            | "@jerome-benoit/sap-ai-provider-v2"
+            | "@qvac/ai-sdk-provider"
+            | "@saladtechnologies-oss/ai-sdk-provider"
+            | "ai-gateway-provider"
+            | "gitlab-ai-provider"
+            | "merge-gateway-ai-sdk-provider"
+    )
+}
+
 pub(crate) fn catalog_profile_descriptor(
     id: &str,
     name: &str,
@@ -384,13 +418,7 @@ pub(crate) fn catalog_profile_descriptor(
         // A branded id may only borrow an internal profile when the package is
         // one the contract's shared catalog table maps; an unmapped `npm` must
         // not smuggle a profile the host cannot resolve to a catalog adapter.
-        _ if {
-            stravia_vendor_common::ensure_native_platform();
-            stravia_vendor_sdk::platform::catalog_adapter_id_for_package(npm).is_some()
-        } =>
-        {
-            crate::provider_descriptor(id)
-        }
+        _ if supported_catalog_npm_package(npm) => crate::provider_descriptor(id),
         _ => None,
     }
     .or_else(|| match npm {

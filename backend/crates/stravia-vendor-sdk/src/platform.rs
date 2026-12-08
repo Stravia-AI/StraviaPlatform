@@ -2,7 +2,7 @@
 //!
 //! On `wasm32`, timeless vendor-agnostic helpers invoke `stravia:platform/helpers@1.0.0`
 //! and optional vendor/model-era compatibility helpers invoke
-//! `stravia:platform/vendor-compat@1.0.0`. On native targets (unit tests), calls
+//! `stravia:platform/anthropic-thinking@2.0.0`. On native targets (unit tests), calls
 //! dispatch to a registered [`NativePlatformBackend`] supplied by
 //! `stravia-vendor-platform`.
 
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use stravia_protocol_contract::protocol::ir::AiRequest;
 
-use crate::guest::{DiscoveredModel, PluginError, ProviderSnapshot};
+use crate::guest::{PluginError, ProviderSnapshot};
 use crate::net::Fields;
 
 #[cfg(target_arch = "wasm32")]
@@ -144,7 +144,7 @@ pub enum AnthropicThinkingMathRequest {
 mod imp {
     use super::*;
     use crate::guest::{ErrorKind, UpstreamFailure};
-    use bindings::stravia::platform::{helpers, vendor_compat};
+    use bindings::stravia::platform::{anthropic_thinking, helpers};
 
     fn to_wit_headers(headers: &Fields) -> Vec<helpers::HeaderField> {
         headers
@@ -242,37 +242,7 @@ mod imp {
         helpers::first_account_label(&list)
     }
 
-    // ── stravia:platform/vendor-compat@1.0.0 ─────────────────────────────────
-
-    pub fn classify_anthropic_error(
-        value: &Value,
-        saw_response_event: bool,
-    ) -> Option<PluginError> {
-        let bytes = serde_json::to_vec(value).ok()?;
-        vendor_compat::classify_anthropic_error(&bytes, saw_response_event).map(map_err)
-    }
-
-    pub fn is_anthropic_protected_reasoning_message(message: &str) -> bool {
-        vendor_compat::is_anthropic_protected_reasoning_message(message)
-    }
-
-    pub fn apply_vendor_thinking(
-        vendor_id: &str,
-        provider: &ProviderSnapshot,
-        protocol: &str,
-        request: &mut AiRequest,
-    ) -> Result<(), PluginError> {
-        let provider_bytes = serde_json::to_vec(provider)
-            .map_err(|e| invalid(format!("failed to serialize provider: {e}")))?;
-        let req_bytes = stravia_protocol_contract::json::to_vec(request)
-            .map_err(|e| invalid(format!("failed to serialize request: {e}")))?;
-        let updated =
-            vendor_compat::apply_vendor_thinking(vendor_id, &provider_bytes, protocol, &req_bytes)
-                .map_err(map_err)?;
-        *request = serde_json::from_slice(&updated)
-            .map_err(|e| invalid(format!("invalid updated request JSON: {e}")))?;
-        Ok(())
-    }
+    // ── stravia:platform/anthropic-thinking@2.0.0 ────────────────────────────
 
     pub fn apply_anthropic_egress_metadata(
         provider: &ProviderSnapshot,
@@ -282,27 +252,11 @@ mod imp {
             .map_err(|e| invalid(format!("failed to serialize provider: {e}")))?;
         let req_bytes = stravia_protocol_contract::json::to_vec(request)
             .map_err(|e| invalid(format!("failed to serialize request: {e}")))?;
-        let updated = vendor_compat::apply_anthropic_egress_metadata(&provider_bytes, &req_bytes)
-            .map_err(map_err)?;
+        let updated =
+            anthropic_thinking::apply_anthropic_egress_metadata(&provider_bytes, &req_bytes)
+                .map_err(map_err)?;
         *request = serde_json::from_slice(&updated)
             .map_err(|e| invalid(format!("invalid updated request JSON: {e}")))?;
-        Ok(())
-    }
-
-    pub fn vendor_thinking_supports_all_models(vendor_id: &str) -> bool {
-        vendor_compat::vendor_thinking_supports_all_models(vendor_id)
-    }
-
-    pub fn decorate_discovered_model(
-        vendor_id: &str,
-        model: &mut DiscoveredModel,
-    ) -> Result<(), PluginError> {
-        let bytes = serde_json::to_vec(model)
-            .map_err(|e| invalid(format!("failed to serialize model: {e}")))?;
-        let updated =
-            vendor_compat::decorate_discovered_model(vendor_id, &bytes).map_err(map_err)?;
-        *model = serde_json::from_slice(&updated)
-            .map_err(|e| invalid(format!("invalid decorated model JSON: {e}")))?;
         Ok(())
     }
 
@@ -311,7 +265,7 @@ mod imp {
     ) -> Result<AnthropicThinkingProfile, PluginError> {
         let bytes = serde_json::to_vec(input)
             .map_err(|e| invalid(format!("failed to serialize thinking input: {e}")))?;
-        let result = vendor_compat::evaluate_anthropic_thinking(&bytes).map_err(map_err)?;
+        let result = anthropic_thinking::evaluate_anthropic_thinking(&bytes).map_err(map_err)?;
         serde_json::from_slice(&result)
             .map_err(|e| invalid(format!("invalid thinking profile JSON: {e}")))
     }
@@ -321,7 +275,7 @@ mod imp {
     ) -> Result<Value, PluginError> {
         let bytes = stravia_protocol_contract::json::to_vec(input)
             .map_err(|e| invalid(format!("failed to serialize normalize input: {e}")))?;
-        let result = vendor_compat::normalize_anthropic_thinking(&bytes).map_err(map_err)?;
+        let result = anthropic_thinking::normalize_anthropic_thinking(&bytes).map_err(map_err)?;
         serde_json::from_slice(&result)
             .map_err(|e| invalid(format!("invalid normalized Anthropic body JSON: {e}")))
     }
@@ -331,27 +285,9 @@ mod imp {
     ) -> Result<Value, PluginError> {
         let bytes = serde_json::to_vec(input)
             .map_err(|e| invalid(format!("failed to serialize thinking math input: {e}")))?;
-        let result = vendor_compat::anthropic_thinking_math(&bytes).map_err(map_err)?;
+        let result = anthropic_thinking::anthropic_thinking_math(&bytes).map_err(map_err)?;
         serde_json::from_slice(&result)
             .map_err(|e| invalid(format!("invalid thinking math result JSON: {e}")))
-    }
-
-    pub fn gemini_supports_imported_tool_history(model: &str) -> bool {
-        vendor_compat::gemini_supports_imported_tool_history(model)
-    }
-
-    pub fn gemini_prepare_imported_tool_history(body: &mut Value) -> Result<(), PluginError> {
-        let bytes = serde_json::to_vec(body)
-            .map_err(|e| invalid(format!("failed to serialize Gemini body: {e}")))?;
-        let updated =
-            vendor_compat::gemini_prepare_imported_tool_history(&bytes).map_err(map_err)?;
-        *body = serde_json::from_slice(&updated)
-            .map_err(|e| invalid(format!("invalid Gemini body JSON: {e}")))?;
-        Ok(())
-    }
-
-    pub fn catalog_adapter_id_for_package(npm_package: &str) -> Option<String> {
-        vendor_compat::catalog_adapter_id_for_package(npm_package)
     }
 }
 
@@ -374,31 +310,12 @@ mod imp {
             headers: &Fields,
             body: &[u8],
         ) -> PluginError;
-        fn classify_anthropic_error(
-            &self,
-            value: &Value,
-            saw_response_event: bool,
-        ) -> Option<PluginError>;
-        fn is_anthropic_protected_reasoning_message(&self, message: &str) -> bool;
         fn endpoint_url(&self, base_url: &str, path: &str) -> Result<String, PluginError>;
         fn model_discovery_url(&self, base_url: &str) -> Result<String, PluginError>;
-        fn apply_vendor_thinking(
-            &self,
-            vendor_id: &str,
-            provider: &ProviderSnapshot,
-            protocol: &str,
-            request: &mut AiRequest,
-        ) -> Result<(), PluginError>;
         fn apply_anthropic_egress_metadata(
             &self,
             provider: &ProviderSnapshot,
             request: &mut AiRequest,
-        ) -> Result<(), PluginError>;
-        fn vendor_thinking_supports_all_models(&self, vendor_id: &str) -> bool;
-        fn decorate_discovered_model(
-            &self,
-            vendor_id: &str,
-            model: &mut DiscoveredModel,
         ) -> Result<(), PluginError>;
         fn normalize_source_metadata(
             &self,
@@ -416,10 +333,6 @@ mod imp {
             &self,
             input: &AnthropicThinkingMathRequest,
         ) -> Result<Value, PluginError>;
-        fn gemini_supports_imported_tool_history(&self, model: &str) -> bool;
-        fn gemini_prepare_imported_tool_history(&self, body: &mut Value)
-        -> Result<(), PluginError>;
-        fn catalog_adapter_id_for_package(&self, npm_package: &str) -> Option<String>;
         fn format_plan_display_name(&self, raw: &str) -> Option<String>;
         fn first_account_label(&self, candidates: &[Option<String>]) -> Option<String>;
     }
@@ -445,17 +358,6 @@ mod imp {
         backend().classify_oauth_token_error(status, headers, body)
     }
 
-    pub fn classify_anthropic_error(
-        value: &Value,
-        saw_response_event: bool,
-    ) -> Option<PluginError> {
-        backend().classify_anthropic_error(value, saw_response_event)
-    }
-
-    pub fn is_anthropic_protected_reasoning_message(message: &str) -> bool {
-        backend().is_anthropic_protected_reasoning_message(message)
-    }
-
     pub fn endpoint_url(base_url: &str, path: &str) -> Result<String, PluginError> {
         backend().endpoint_url(base_url, path)
     }
@@ -464,31 +366,11 @@ mod imp {
         backend().model_discovery_url(base_url)
     }
 
-    pub fn apply_vendor_thinking(
-        vendor_id: &str,
-        provider: &ProviderSnapshot,
-        protocol: &str,
-        request: &mut AiRequest,
-    ) -> Result<(), PluginError> {
-        backend().apply_vendor_thinking(vendor_id, provider, protocol, request)
-    }
-
     pub fn apply_anthropic_egress_metadata(
         provider: &ProviderSnapshot,
         request: &mut AiRequest,
     ) -> Result<(), PluginError> {
         backend().apply_anthropic_egress_metadata(provider, request)
-    }
-
-    pub fn vendor_thinking_supports_all_models(vendor_id: &str) -> bool {
-        backend().vendor_thinking_supports_all_models(vendor_id)
-    }
-
-    pub fn decorate_discovered_model(
-        vendor_id: &str,
-        model: &mut DiscoveredModel,
-    ) -> Result<(), PluginError> {
-        backend().decorate_discovered_model(vendor_id, model)
     }
 
     pub fn normalize_source_metadata(
@@ -513,18 +395,6 @@ mod imp {
         input: &AnthropicThinkingMathRequest,
     ) -> Result<Value, PluginError> {
         backend().anthropic_thinking_math(input)
-    }
-
-    pub fn gemini_supports_imported_tool_history(model: &str) -> bool {
-        backend().gemini_supports_imported_tool_history(model)
-    }
-
-    pub fn gemini_prepare_imported_tool_history(body: &mut Value) -> Result<(), PluginError> {
-        backend().gemini_prepare_imported_tool_history(body)
-    }
-
-    pub fn catalog_adapter_id_for_package(npm_package: &str) -> Option<String> {
-        backend().catalog_adapter_id_for_package(npm_package)
     }
 
     pub fn format_plan_display_name(raw: &str) -> Option<String> {

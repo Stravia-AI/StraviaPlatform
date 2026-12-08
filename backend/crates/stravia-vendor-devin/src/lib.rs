@@ -161,7 +161,7 @@ fn inference_fields(headers: Vec<(String, String)>) -> stravia_vendor_sdk::net::
 
 fn inference_options() -> stravia_vendor_sdk::net::Options {
     let mut options = stravia_vendor_sdk::net::Options::new();
-    options.shape("devin").expect("devin shape is valid");
+    options.shape("plugin:devin").expect("devin shape is valid");
     options
         .response_decoding(&[stravia_vendor_sdk::net::Coding::Gzip])
         .expect("gzip decoding is valid");

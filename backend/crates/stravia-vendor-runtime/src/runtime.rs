@@ -21,7 +21,7 @@ use crate::bindings::stravia::codec::{
 };
 use crate::bindings::stravia::net::{http as net_http, types as net_types, websocket as net_ws};
 use crate::bindings::stravia::platform::{
-    helpers as wit_platform, vendor_compat as wit_vendor_compat,
+    anthropic_thinking as wit_anthropic_thinking, helpers as wit_platform,
 };
 use crate::bindings::stravia::state::{
     journal as wit_journal, store as wit_state, volatile as wit_volatile,
@@ -837,17 +837,18 @@ impl VendorRuntime {
                         | "stravia:codec/transform"
                         | "stravia:codec/open-responses"
                         | "stravia:platform/helpers"
-                        | "stravia:platform/vendor-compat"
+                        | "stravia:platform/anthropic-thinking"
                 ) {
-                    let (available_minor, available_abi) = if interface
-                        .starts_with("stravia:vendor/")
-                        || interface.starts_with("stravia:codec/")
-                        || interface.starts_with("stravia:platform/")
-                    {
-                        (0, "1.0.0")
-                    } else {
-                        (1, "1.1.0")
-                    };
+                    let (available_major, available_minor, available_abi) =
+                        if interface.starts_with("stravia:platform/") {
+                            (2, 0, "2.0.0")
+                        } else if interface.starts_with("stravia:vendor/")
+                            || interface.starts_with("stravia:codec/")
+                        {
+                            (1, 0, "1.0.0")
+                        } else {
+                            (1, 1, "1.1.0")
+                        };
                     // Compilation validates SemVer; only stable releases are
                     // eligible. Build metadata does not affect compatibility.
                     let release = version
@@ -862,7 +863,7 @@ impl VendorRuntime {
                             patch.parse::<u64>(),
                         )
                     {
-                        if major != 1 {
+                        if major != available_major {
                             return Err(LoadError::IncompatibleAbi {
                                 interface: interface.to_owned(),
                                 required: version.to_owned(),
@@ -1003,7 +1004,7 @@ impl VendorRuntime {
             |state| state,
         )?;
         wit_platform::add_to_linker::<StoreState, HasSelf<StoreState>>(&mut linker, |state| state)?;
-        wit_vendor_compat::add_to_linker::<StoreState, HasSelf<StoreState>>(
+        wit_anthropic_thinking::add_to_linker::<StoreState, HasSelf<StoreState>>(
             &mut linker,
             |state| state,
         )?;
@@ -2413,6 +2414,7 @@ mod profile_admission_tests {
             version: "1.0.0".parse().expect("valid test version"),
             display_name: "Base".into(),
             description: None,
+            icon_svg: None,
             authors: Vec::new(),
             canonical_format_version: CANONICAL_FORMAT_VERSION,
             kind: VendorKind::Fallback,

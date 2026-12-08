@@ -50,8 +50,14 @@ pub fn descriptor() -> VendorDescriptor {
     ]);
     VendorDescriptor {
         supports_tool_feedback: false,
-        egress_shapes: Vec::new(),
+        egress_shapes: vec![
+            serde_json::from_str(include_str!("../egress-shape-http.json"))
+                .expect("valid Codex HTTP egress shape"),
+            serde_json::from_str(include_str!("../egress-shape-ws.json"))
+                .expect("valid Codex WebSocket egress shape"),
+        ],
         vendor_id: VENDOR_ID.into(),
+        icon_svg: None,
         version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
             .expect("package version must be valid semver"),
         display_name: "OpenAI Codex".into(),
@@ -238,6 +244,8 @@ pub fn execute(
             ConfigValidationResponse {
                 issues: validate_config(&request.options),
                 proposed_base_url: None,
+                normalized_options: None,
+                fallback_options: None,
             },
         )),
         other => Err(unsupported(format!(

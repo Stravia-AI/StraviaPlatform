@@ -7,7 +7,6 @@ use crate::Gateway;
 use crate::config::GatewayConfig;
 use crate::db::models::{
     CreateProviderRecord, CreateRoute, CreateTarget, Provider, RouteConfig, UpdateRoute,
-    UpsertOAuthCredential,
 };
 use crate::media_generation::{
     ImageGenerationConfig, MediaGenerationConfig, MediaGenerationKind, SpeechGenerationConfig,
@@ -47,7 +46,8 @@ impl GenerationRouteFixture {
             )),
         )
         .await?;
-        crate::plugin::test_support::install_distributed_vendor(&gateway, "openai-codex").await?;
+        crate::plugin::test_support::install_test_fixture_vendor(&gateway, "capability-multi")
+            .await?;
 
         let upstream_calls = Arc::new(AtomicUsize::new(0));
         let observed_calls = upstream_calls.clone();
@@ -70,18 +70,18 @@ impl GenerationRouteFixture {
             .storage
             .providers()
             .create(CreateProviderRecord {
-                name: "Codex image Provider".into(),
-                vendor: Some("openai-codex".into()),
-                protocol: "open-responses".into(),
+                name: "Fixture image Provider".into(),
+                vendor: Some("fixture.capability-contract".into()),
+                protocol: "openai-compatible".into(),
                 base_url: upstream_url.clone(),
-                preset_key: Some("openai".into()),
-                channel: Some("codex".into()),
+                preset_key: None,
+                channel: Some("default".into()),
                 models_source: None,
                 static_models: None,
-                api_key: String::new(),
+                api_key: "local-test-key".into(),
                 adapter_credentials: "{}".into(),
                 vendor_options: "{}".into(),
-                auth_mode: "oauth".into(),
+                auth_mode: "apikey".into(),
                 proxy_mode: "none".into(),
             })
             .await?;
@@ -103,21 +103,6 @@ impl GenerationRouteFixture {
                 auth_mode: "apikey".into(),
                 proxy_mode: "none".into(),
             })
-            .await?;
-
-        gateway
-            .storage
-            .oauth_credentials()
-            .upsert(
-                &compatible_provider.id,
-                UpsertOAuthCredential {
-                    driver_key: "openai-codex".into(),
-                    scheme: "oauth_auth_code_pkce".into(),
-                    access_token: "local-test-access-token".into(),
-                    resource_url: Some(upstream_url),
-                    ..Default::default()
-                },
-            )
             .await?;
 
         for provider in [&compatible_provider, &incompatible_provider] {

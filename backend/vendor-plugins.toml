@@ -1,0 +1,40 @@
+# Vendor Wasm plugin build manifest consumed by `stravia-build-vendors`.
+# Plugins with `bundled = true` are built by default into `target/vendor-plugins/`;
+# all entries are built with `--all` (or selected with `--only=<id,...>`) into `target/vendor-plugins-all/`.
+
+[[plugins]]
+vendor_id = "base"
+package = "stravia-vendor-base"
+bundled = true
+
+[[plugins]]
+vendor_id = "openai-codex"
+package = "stravia-vendor-codex"
+
+[[plugins]]
+vendor_id = "xai-grok"
+package = "stravia-vendor-grok"
+
+[[plugins]]
+vendor_id = "command-code"
+package = "stravia-vendor-command-code"
+
+[[plugins]]
+vendor_id = "devin"
+package = "stravia-vendor-devin"
+
+[[plugins]]
+vendor_id = "opencode-free"
+package = "stravia-vendor-opencode-free"
+
+[[plugins]]
+vendor_id = "claude-code"
+package = "stravia-vendor-claudecode"
+
+[[plugins]]
+vendor_id = "antigravity"
+package = "stravia-vendor-antigravity"
+
+[[plugins]]
+vendor_id = "kiro"
+package = "stravia-vendor-kiro"

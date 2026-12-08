@@ -26,18 +26,18 @@ describe('startupPhaseLabel', () => {
   })
 
   test.each([
-    ['en-US', 'Upgrading Antigravity ACP configurations'],
-    ['zh-CN', '正在升级 Antigravity ACP 配置'],
-  ] as const)('localizes antigravity_acp_upgrade in %s without falling back to backend label', (locale, expected) => {
+    ['en-US', 'Upgrading provider configurations'],
+    ['zh-CN', '正在升级 Provider 配置'],
+  ] as const)('localizes provider_config_upgrade in %s without falling back to backend label', (locale, expected) => {
     const progress = {
-      phase: 'antigravity_acp_upgrade',
-      label: 'Upgrading Antigravity ACP configurations',
+      phase: 'provider_config_upgrade',
+      label: 'Upgrading provider configurations',
       completed: 1,
       total: 5,
     }
     const label = withLocale(locale, () => startupPhaseLabel(progress))
     expect(label).toBe(expected)
-    expect(label).toBe(m.startup_phase_antigravity_acp_upgrade({}, { locale }))
+    expect(label).toBe(m.startup_phase_provider_config_upgrade({}, { locale }))
   })
 
   test('falls back to backend label for unknown phases', () => {

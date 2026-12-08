@@ -476,6 +476,15 @@ pub struct ConfigGroupGenerator {
     /// into randomized concrete lists before returning to the caller.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placeholders: Vec<ConfigGroupGeneratorPlaceholder>,
+    /// When true, do not pass the admin UI locale hint to the Platform Task
+    /// Model (for groups whose prompt requires a fixed output language).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_ui_locale: bool,
+    /// Optional formatting style hints substituted into `{{style_hint}}` (or
+    /// appended) across generation attempts; when non-empty the host retries
+    /// once with a different hint if generation or validation fails.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub style_hints: Vec<String>,
 }
 
 /// Named form section; fields reference its stable `id` through `group`.
@@ -631,6 +640,9 @@ pub struct VendorDescriptor {
     pub version: semver::Version,
     pub display_name: String,
     pub description: Option<String>,
+    /// Optional inline SVG icon for the plugin package itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_svg: Option<String>,
     /// Self-reported; never displayed as a verified source.
     #[serde(default)]
     pub authors: Vec<String>,
@@ -709,6 +721,7 @@ mod tests {
             version: semver::Version::new(1, 0, 0),
             display_name: "Test vendor".into(),
             description: None,
+            icon_svg: None,
             authors: Vec::new(),
             canonical_format_version: 1,
             kind,

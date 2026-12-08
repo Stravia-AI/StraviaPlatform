@@ -97,12 +97,9 @@ impl Gateway {
                 content_type: "image/svg+xml",
             });
         }
-        if key == "base" {
+        if let Some(svg) = self.vendor_plugins.package_icon_svg(key) {
             return Ok(ProviderIcon {
-                body: include_bytes!(
-                    "../../../../../frontend/stravia-webui/static/stravia-logo.svg"
-                )
-                .to_vec(),
+                body: svg.into_bytes(),
                 content_type: "image/svg+xml",
             });
         }

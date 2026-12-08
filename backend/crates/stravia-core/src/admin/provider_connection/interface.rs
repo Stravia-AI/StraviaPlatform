@@ -363,16 +363,17 @@ mod tests {
     #[tokio::test]
     async fn oauth_authorization_start_is_one_provider_operation() -> anyhow::Result<()> {
         let (_data_dir, gateway) = memory_gateway().await?;
-        crate::plugin::test_support::install_distributed_vendor(&gateway, "openai-codex").await?;
+        crate::plugin::test_support::install_test_fixture_vendor(&gateway, "management-core-test")
+            .await?;
         let admin = gateway.admin();
         let result = ProviderConnection::new(&admin)
             .reconnect(ProviderReconnect::Start(
                 ProviderReconnectStart::Authorization {
                     candidate: Box::new(AuthSessionCandidate {
-                        vendor_id: "openai-codex".into(),
-                        channel: "codex".into(),
+                        vendor_id: "fixture.core-test".into(),
+                        channel: "oauth".into(),
                         provider_id: None,
-                        base_url: "https://chatgpt.com/backend-api/codex".into(),
+                        base_url: "https://fixture.example/oauth".into(),
                         protocol: None,
                         options: BTreeMap::new(),
                         credentials: BTreeMap::new(),
@@ -391,8 +392,8 @@ mod tests {
         let ProviderReconnectResult::Redirect(started) = result else {
             panic!("authorization start must return a redirect contract");
         };
-        assert_eq!(started.vendor_id, "openai-codex");
-        assert_eq!(started.channel, "codex");
+        assert_eq!(started.vendor_id, "fixture.core-test");
+        assert_eq!(started.channel, "oauth");
         assert!(!started.session_id.is_empty());
         assert!(started.auth_url.is_some());
         Ok(())
@@ -478,22 +479,23 @@ mod tests {
     #[tokio::test]
     async fn vendor_options_validate_against_declared_fields_and_persist() -> anyhow::Result<()> {
         let (_data_dir, gateway) = memory_gateway().await?;
-        crate::plugin::test_support::install_distributed_vendor(&gateway, "command-code").await?;
+        crate::plugin::test_support::install_test_fixture_vendor(&gateway, "management-core-test")
+            .await?;
         let admin = gateway.admin();
         let providers = ProviderConnection::new(&admin);
         let provider = providers
             .save(ProviderSave::Custom(CreateProvider {
-                name: Some("CC Options".into()),
+                name: Some("Fixture Options".into()),
                 source: ProviderSourceInput::Custom {
-                    vendor: "command-code".into(),
+                    vendor: "fixture.core-test".into(),
                     channel: "default".into(),
-                    protocol: Some("command-code".into()),
-                    base_url: "https://api.commandcode.ai".into(),
+                    protocol: Some("fixture-core-test".into()),
+                    base_url: "https://fixture.example/api".into(),
                     models_source: None,
                     static_models: None,
                 },
                 credential: ProviderCredentialInput::ApiKey {
-                    value: "sk-cc".into(),
+                    value: "sk-fixture".into(),
                 },
                 vendor_options: Map::new(),
                 proxy_mode: "none".into(),

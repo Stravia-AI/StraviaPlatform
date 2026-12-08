@@ -43,7 +43,7 @@ RUN --mount=type=cache,id=stravia-cargo-registry,target=/usr/local/cargo/registr
     --mount=type=cache,id=stravia-cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
     set -eux; \
     cargo patch-crate --force; \
-    cargo run --locked -p stravia-vendor-base --bin stravia-build-vendors; \
+    cargo run --locked -p stravia-devtools --no-default-features --bin stravia-build-vendors; \
     if [ "${TARGETARCH}" = "arm64" ]; then \
       export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc; \
       export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc; \

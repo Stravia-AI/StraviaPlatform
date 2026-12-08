@@ -72,6 +72,10 @@ impl VendorCatalogSync {
     /// (or the guest's embedded list when nothing is persisted). No remote
     /// fetch happens here; failures only lose the runtime overlay.
     pub(crate) async fn bootstrap(&self) -> anyhow::Result<()> {
+        if !self.plugins.has_fallback_package() {
+            tracing::debug!("skipping provider catalog bootstrap: no fallback vendor plugin installed");
+            return Ok(());
+        }
         let (snapshot_body, version) = self.catalog.provider_index_snapshot().await;
         let outcome = self
             .run(CatalogSyncRequest {
@@ -152,7 +156,10 @@ impl VendorCatalogSync {
         channel_id: &str,
     ) -> anyhow::Result<CatalogModelList> {
         let scope = self.provider_scope(provider_id).await?;
-        self.catalog.models(provider_id, channel_id, scope).await
+        let descriptors = self.plugins.descriptors();
+        self.catalog
+            .models(provider_id, channel_id, scope, &descriptors)
+            .await
     }
 
     /// Full remote sync: the guest refreshes the index, the host persists it
@@ -211,7 +218,7 @@ impl VendorCatalogSync {
     /// and WebSockets stay unavailable and no provider identity reaches the
     /// guest through host imports.
     async fn run(&self, request: CatalogSyncRequest) -> anyhow::Result<CatalogSyncOutcome> {
-        let (plugin, operation, _epoch) = self.plugins.acquire_package("base")?;
+        let (plugin, operation, _epoch) = self.plugins.acquire_fallback_package()?;
         let cancellation = CancellationToken::new();
         let deadline = Deadline::fixed(Instant::now() + SYNC_DEADLINE);
         let origins = NetworkPolicy::compile(

@@ -434,12 +434,92 @@ pub(crate) fn source_reasoning_efforts(
     Ok(Some(efforts))
 }
 
-// The `npm` → adapter/protocol/base-url vocabulary is owned by
-// `stravia-vendor-platform` (and exposed to Wasm guests via
-// `stravia:platform/helpers`) so host and guest never drift.
-pub(super) use stravia_vendor_runtime::catalog::{
-    adapter_default_base_url, adapter_id_for_package as adapter_id_for_npm, protocol_for_package,
-};
+pub(super) fn adapter_id_for_npm(package: &str) -> Option<&'static str> {
+    Some(match package {
+        "@ai-sdk/openai" => "openai",
+        "@ai-sdk/openai-compatible" => "openai-compatible",
+        "@ai-sdk/anthropic" => "anthropic",
+        "@ai-sdk/google" => "google",
+        "@ai-sdk/xai" => "xai",
+        "@ai-sdk/azure" => "azure",
+        "@ai-sdk/groq" => "groq",
+        "@ai-sdk/cerebras" => "cerebras",
+        "@ai-sdk/togetherai" => "togetherai",
+        "@ai-sdk/mistral" => "mistral",
+        "@ai-sdk/deepinfra" => "deepinfra",
+        "@ai-sdk/perplexity" => "perplexity",
+        "@ai-sdk/gateway" => "gateway",
+        "@ai-sdk/vercel" => "vercel",
+        "@ai-sdk/google-vertex" => "google-vertex",
+        "@ai-sdk/google-vertex/anthropic" => "google-vertex-anthropic",
+        "@ai-sdk/amazon-bedrock" => "amazon-bedrock",
+        "@ai-sdk/cohere" => "cohere",
+        "@openrouter/ai-sdk-provider" => "openrouter",
+        "watsonx-ai-provider" => "watsonx",
+        "venice-ai-sdk-provider" => "venice",
+        "@aihubmix/ai-sdk-provider" => "aihubmix",
+        "@jerome-benoit/sap-ai-provider-v2" => "sap-ai-core",
+        "@qvac/ai-sdk-provider" => "qvac",
+        "@saladtechnologies-oss/ai-sdk-provider" => "salad-cloud",
+        "ai-gateway-provider" => "cloudflare-ai-gateway",
+        "gitlab-ai-provider" => "gitlab",
+        "merge-gateway-ai-sdk-provider" => "merge-gateway",
+        _ => return None,
+    })
+}
+
+pub(super) fn protocol_for_package(package: &str, provider_id: &str) -> Option<String> {
+    let protocol = match package {
+        "@ai-sdk/openai" => "open-responses",
+        "@ai-sdk/openai-compatible" => "openai-compatible",
+        "@ai-sdk/anthropic" => "anthropic-messages",
+        "@ai-sdk/google" => "google-gemini",
+        "@ai-sdk/xai" => "openai-compatible",
+        "@ai-sdk/google-vertex" => "google-gemini",
+        "@ai-sdk/google-vertex/anthropic" => "anthropic-messages",
+        "@ai-sdk/amazon-bedrock" => "bedrock-converse",
+        "@ai-sdk/cohere" => "cohere-chat",
+        "watsonx-ai-provider" => "watsonx-text-chat",
+        "@ai-sdk/gateway" => "gateway-language-model",
+        _ if adapter_id_for_npm(package).is_some() => "openai-compatible",
+        _ if provider_id == "openai" => "open-responses",
+        _ if provider_id == "anthropic" => "anthropic-messages",
+        _ if provider_id == "google" => "google-gemini",
+        _ if provider_id == "xai" => "openai-compatible",
+        _ => return None,
+    };
+    Some(protocol.to_string())
+}
+
+pub(super) fn adapter_default_base_url(adapter_id: &str) -> Option<&'static str> {
+    match adapter_id {
+        "openai" => Some("https://api.openai.com/v1"),
+        "anthropic" => Some("https://api.anthropic.com"),
+        "google" => Some("https://generativelanguage.googleapis.com"),
+        "xai" => Some("https://api.x.ai/v1"),
+        "groq" => Some("https://api.groq.com/openai/v1"),
+        "cerebras" => Some("https://api.cerebras.ai/v1"),
+        "togetherai" => Some("https://api.together.xyz/v1"),
+        "mistral" => Some("https://api.mistral.ai/v1"),
+        "deepinfra" => Some("https://api.deepinfra.com/v1/openai"),
+        "perplexity" => Some("https://api.perplexity.ai"),
+        "gateway" => Some("https://ai-gateway.vercel.sh/v4/ai"),
+        "vercel" => Some("https://api.v0.dev/v1"),
+        "openrouter" => Some("https://openrouter.ai/api/v1"),
+        "cohere" => Some("https://api.cohere.com/v2"),
+        "watsonx" => Some("https://us-south.ml.cloud.ibm.com"),
+        "venice" => Some("https://api.venice.ai/api/v1"),
+        "aihubmix" => Some("https://aihubmix.com/v1"),
+        "qvac" => Some("http://127.0.0.1:11435/v1"),
+        "salad-cloud" => Some("https://ai.salad.cloud/v1"),
+        "merge-gateway" => Some("https://api-gateway.merge.dev/v1/ai-sdk"),
+        "gitlab" => Some("https://cloud.gitlab.com/ai/v1/proxy/openai/v1"),
+        "google-vertex" | "google-vertex-anthropic" => {
+            Some("https://aiplatform.googleapis.com/v1/projects/{project}/locations/global")
+        }
+        _ => None,
+    }
+}
 
 pub(super) fn catalog_channels(
     provider_id: &str,
@@ -447,35 +527,14 @@ pub(super) fn catalog_channels(
     protocol: &str,
     base_url: &str,
 ) -> Vec<CatalogChannel> {
-    let mut channels = vec![channel(
+    vec![channel(
         provider_id,
         "default",
         provider_name,
         protocol,
         base_url,
         CatalogAuthMode::OptionalApiKey,
-    )];
-    if provider_id == "openai" {
-        channels.push(channel(
-            provider_id,
-            "codex",
-            "Codex",
-            "open-responses",
-            "https://chatgpt.com/backend-api/codex",
-            CatalogAuthMode::OAuth,
-        ));
-    }
-    if provider_id == "xai" {
-        channels.push(channel(
-            provider_id,
-            "grok",
-            "grok",
-            "cursor-run-inference-v1",
-            "https://api2.cursor.sh",
-            CatalogAuthMode::OAuth,
-        ));
-    }
-    channels
+    )]
 }
 
 pub(super) fn channel(
@@ -507,26 +566,5 @@ pub(super) fn channel(
         base_url: base_url.to_string(),
         auth_mode,
         fingerprint,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn xai_catalog_scope_recognizes_the_dedicated_grok_channel() {
-        let channels = catalog_channels("xai", "xAI", "openai-compatible", "https://api.x.ai/v1");
-
-        // Raw catalog channels validate model-scope access. Public choices are
-        // intersected with one exact ProviderDescriptor in ProviderCatalog::providers.
-        let grok = channels
-            .iter()
-            .find(|channel| channel.id == "grok")
-            .expect("Grok OAuth channel should be available");
-        assert_eq!(grok.label, "grok");
-        assert_eq!(grok.protocol, "cursor-run-inference-v1");
-        assert_eq!(grok.base_url, "https://api2.cursor.sh");
-        assert_eq!(grok.auth_mode, CatalogAuthMode::OAuth);
     }
 }

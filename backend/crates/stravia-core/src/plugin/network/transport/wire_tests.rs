@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 #[tokio::test]
-async fn antigravity_two_transport_handshakes_preserve_disabled_resumption() {
+async fn two_transport_handshakes_preserve_disabled_resumption() {
     use super::{H2Settings, HttpVersionPref, RequestPlan, Route, SystemResolver, VendorTransport};
     use crate::plugin::network::shape::ShapeRegistry;
     use bytes::Bytes;
@@ -10,6 +10,7 @@ async fn antigravity_two_transport_handshakes_preserve_disabled_resumption() {
         RootCertStore, ServerConfig,
         pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
     };
+    use stravia_vendor_sdk::net::shape::EgressShape;
     use tokio_rustls::TlsAcceptor;
 
     timeout(Duration::from_secs(10), async {
@@ -24,8 +25,28 @@ async fn antigravity_two_transport_handshakes_preserve_disabled_resumption() {
         )
         .build()
         .unwrap();
-        let registry = ShapeRegistry::builtin_with_verifier(verifier).unwrap();
-        let shape = registry.get("antigravity").unwrap();
+        let base_registry = Arc::new(ShapeRegistry::builtin_with_verifier(verifier).unwrap());
+        let no_resumption: EgressShape = serde_json::from_value(serde_json::json!({
+            "name": "no-resumption",
+            "revision": 1,
+            "tls": {
+                "versions": ["1.2", "1.3"],
+                "extension_order": [0, 11, 65281, 23, 5, 10, 13, 16, 43, 51],
+                "omit_extensions": [45],
+                "renegotiation": "extension",
+                "ec_point_formats": [0],
+                "session_tickets": false,
+                "alpn": { "http": ["http/1.1"], "ws": ["http/1.1"] }
+            },
+            "http1": {},
+            "http2": {},
+            "ws": { "over_h2": false }
+        }))
+        .unwrap();
+        let registry = base_registry
+            .with_plugin("test-component", &[no_resumption])
+            .unwrap();
+        let shape = registry.get("plugin:no-resumption").unwrap();
         let route = Route {
             shape_identity: Arc::clone(&shape.identity),
             tls: shape.tls_for("direct", false),
@@ -98,13 +119,9 @@ async fn antigravity_two_transport_handshakes_preserve_disabled_resumption() {
             Bytes::from_static(b"x")
         );
         let hellos = server.await.unwrap();
-        for hello in hellos {
-            crate::plugin::network::shape::tests::assert_wire_matches_fixture(
-                "antigravity reconnect",
-                &hello,
-                include_str!("../shape/fixtures/antigravity-inference.json"),
-                false,
-            );
+        assert_eq!(hellos.len(), 2);
+        for hello in &hellos {
+            crate::plugin::network::shape::tests::assert_wire_has_no_session_resumption(hello);
         }
     })
     .await

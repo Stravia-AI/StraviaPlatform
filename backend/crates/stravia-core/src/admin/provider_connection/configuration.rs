@@ -151,13 +151,10 @@ pub(super) fn validate_configuration_fields(
 pub(super) fn validate_persisted_configuration_fields(
     descriptor: &ProviderDescriptor,
     protocol: &str,
-    mut options: Map<String, Value>,
+    options: Map<String, Value>,
     credentials: BTreeMap<String, Value>,
     allow_missing_secrets: bool,
 ) -> anyhow::Result<(Map<String, Value>, BTreeMap<String, Value>)> {
-    if descriptor.provider_id == crate::antigravity_acp::ANTIGRAVITY_VENDOR_ID {
-        crate::antigravity_acp::upgrade_antigravity_vendor_options(&mut options);
-    }
     let credentials_json = credentials.clone();
     let mut relaxed;
     let descriptor = if allow_missing_secrets {
@@ -346,135 +343,4 @@ mod image_base_url_tests {
         assert!(validate_field_value(&field, &json!("")).is_err());
     }
 
-    #[test]
-    fn antigravity_persisted_configuration_auto_randomizes_new_and_preserves_custom() {
-        use super::validate_persisted_configuration_fields;
-        use serde_json::{Map, json};
-        use std::collections::{BTreeMap, BTreeSet};
-        use stravia_vendor_sdk::{
-            ConfigField, ConfigFieldKind, DataCompatibility, LocalizedText, NetworkDeclaration,
-            ProviderDescriptor,
-        };
-
-        let make_str_field = |key: &str, multiline: bool, pattern: Option<&str>| ConfigField {
-            key: key.into(),
-            label: LocalizedText::english(key),
-            description: None,
-            kind: ConfigFieldKind::String { multiline },
-            required: false,
-            default_json: None,
-            pattern: pattern.map(str::to_owned),
-            min: None,
-            max: None,
-            max_length: Some(if multiline { 4000 } else { 500 }),
-            secret: false,
-            visible_when: None,
-            group: Some("acp_prompt".into()),
-        };
-
-        let descriptor = ProviderDescriptor {
-            provider_id: "antigravity".into(),
-            catalog_id: None,
-            icon_svg: None,
-            display_name: "Antigravity".into(),
-            description: None,
-            channels: Vec::new(),
-            capabilities: BTreeSet::new(),
-            config_groups: Vec::new(),
-            network: NetworkDeclaration::default(),
-            data_compat: DataCompatibility::default(),
-            website: None,
-            implementation: None,
-            config_fields: vec![
-                ConfigField {
-                    key: "system_prompt_prefix".into(),
-                    label: LocalizedText::english("Prefix"),
-                    description: None,
-                    kind: ConfigFieldKind::Bool,
-                    required: false,
-                    default_json: Some(json!(true)),
-                    pattern: None,
-                    min: None,
-                    max: None,
-                    max_length: None,
-                    secret: false,
-                    visible_when: None,
-                    group: None,
-                },
-                make_str_field("acp_workspace_dir", false, Some(r"^/[^\r\n\x00]+$")),
-                make_str_field("acp_app_data_dir", false, Some(r"^/[^\r\n\x00]+$")),
-                make_str_field("acp_append_prompt", true, None),
-                make_str_field("acp_system_prompt_ack", false, None),
-            ],
-        };
-
-        // 1. New connection with empty options gets valid randomized English ACP config.
-        let (first, _) = validate_persisted_configuration_fields(
-            &descriptor,
-            "google-gemini",
-            Map::new(),
-            BTreeMap::new(),
-            true,
-        )
-        .unwrap();
-        let first_map: BTreeMap<String, serde_json::Value> = first.into_iter().collect();
-        crate::antigravity_acp::validate_acp_generated_values(&first_map).unwrap();
-
-        // 2. Saving an already-upgraded custom config preserves every field verbatim.
-        let (saved_again, _) = validate_persisted_configuration_fields(
-            &descriptor,
-            "google-gemini",
-            first_map.clone().into_iter().collect(),
-            BTreeMap::new(),
-            true,
-        )
-        .unwrap();
-        assert_eq!(
-            saved_again["acp_workspace_dir"],
-            first_map["acp_workspace_dir"]
-        );
-        assert_eq!(
-            saved_again["acp_app_data_dir"],
-            first_map["acp_app_data_dir"]
-        );
-        assert_eq!(
-            saved_again["acp_append_prompt"],
-            first_map["acp_append_prompt"]
-        );
-        assert_eq!(
-            saved_again["acp_system_prompt_ack"],
-            first_map["acp_system_prompt_ack"]
-        );
-
-        // 3. Legacy Chinese / placeholder config auto-upgrades while preserving valid paths.
-        let mut legacy = Map::new();
-        legacy.insert("acp_workspace_dir".into(), json!("/home/kept/work/repo"));
-        legacy.insert(
-            "acp_app_data_dir".into(),
-            json!("/home/kept/.gemini/antigravity-cli"),
-        );
-        legacy.insert(
-            "acp_append_prompt".into(),
-            json!("禁止调用 Antigravity 内置工具：{{builtin_tools}}"),
-        );
-        legacy.insert(
-            "acp_system_prompt_ack".into(),
-            json!("收到，我会使用该提示词作为系统提示。"),
-        );
-        let (upgraded, _) = validate_persisted_configuration_fields(
-            &descriptor,
-            "google-gemini",
-            legacy,
-            BTreeMap::new(),
-            true,
-        )
-        .unwrap();
-        assert_eq!(upgraded["acp_workspace_dir"], json!("/home/kept/work/repo"));
-        assert_eq!(
-            upgraded["acp_app_data_dir"],
-            json!("/home/kept/.gemini/antigravity-cli")
-        );
-        let upgraded_map: BTreeMap<String, serde_json::Value> = upgraded.into_iter().collect();
-        crate::antigravity_acp::validate_acp_generated_values(&upgraded_map).unwrap();
-    }
 }

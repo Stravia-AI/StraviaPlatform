@@ -317,26 +317,25 @@ async fn dedicated_profiles_reuse_catalog_brands_without_merging_channels() -> a
     )
     .await?;
 
-    let providers = catalog
-        .providers(&[
-            descriptor_with_catalog("openai", Some("openai"), "default", "open-responses", None),
-            descriptor_with_catalog(
-                "openai-codex",
-                Some("openai"),
-                "codex",
-                "open-responses",
-                Some("https://chatgpt.com/backend-api/codex"),
-            ),
-            descriptor_with_catalog("xai", Some("xai"), "default", "openai-compatible", None),
-            descriptor_with_catalog(
-                "xai-grok",
-                Some("xai"),
-                "grok",
-                "cursor-run-inference-v1",
-                Some("https://api2.cursor.sh"),
-            ),
-        ])
-        .await;
+    let descriptors = [
+        descriptor_with_catalog("openai", Some("openai"), "default", "open-responses", None),
+        descriptor_with_catalog(
+            "openai-codex",
+            Some("openai"),
+            "codex",
+            "open-responses",
+            Some("https://chatgpt.com/backend-api/codex"),
+        ),
+        descriptor_with_catalog("xai", Some("xai"), "default", "openai-compatible", None),
+        descriptor_with_catalog(
+            "xai-grok",
+            Some("xai"),
+            "grok",
+            "cursor-run-inference-v1",
+            Some("https://api2.cursor.sh"),
+        ),
+    ];
+    let providers = catalog.providers(&descriptors).await;
 
     assert_eq!(providers.providers.len(), 4);
     for (provider_id, catalog_id, channel_id) in [
@@ -378,7 +377,9 @@ async fn dedicated_profiles_reuse_catalog_brands_without_merging_channels() -> a
             }"#,
         )
         .await?;
-    let models = catalog.models("openai", "codex", scope).await?;
+    let models = catalog
+        .models("openai", "codex", scope, &descriptors)
+        .await?;
     assert_eq!(models.models.len(), 1);
     assert_eq!(models.models[0].id, "gpt-5");
     Ok(())

@@ -570,6 +570,7 @@ mod tests {
             version: semver::Version::new(1, 0, 0),
             display_name: "Test vendor".into(),
             description: None,
+            icon_svg: None,
             authors: Vec::new(),
             canonical_format_version: 1,
             kind,
@@ -1019,6 +1020,8 @@ mod tests {
                     items: vec!["read_file".into(), "edit_file".into()],
                     separators: vec![", ".into(), " | ".into()],
                 }],
+                ignore_ui_locale: false,
+                style_hints: Vec::new(),
             }),
         });
         assert!(

@@ -1076,9 +1076,26 @@ pub struct AllowanceBilling {
     pub price: Option<AllowanceBillingPrice>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConfigValidationMode {
+    /// Standard save/preview validation and optional option normalization/upgrade.
+    #[default]
+    Standard,
+    /// Validate candidate values produced by the Platform Task Model for a
+    /// `ConfigGroup`. Returning non-empty `issues` rejects the candidate;
+    /// `fallback_options` may carry a deterministic plugin-owned fallback.
+    GeneratedGroup { group_id: String },
+    /// Produce deterministic plugin-owned fallback values for a `ConfigGroup`
+    /// when Platform Task Model execution fails without a candidate payload.
+    FallbackGroup { group_id: String },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigValidationRequest {
     pub options: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub mode: ConfigValidationMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1095,6 +1112,14 @@ pub struct ConfigValidationResponse {
     /// Normalized host base URL derived from validated config fields. Core may
     /// present and persist it through the generic provider configuration flow.
     pub proposed_base_url: Option<String>,
+    /// Normalized or upgraded option values to merge into persisted provider
+    /// options when validation succeeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalized_options: Option<BTreeMap<String, Value>>,
+    /// Deterministic fallback values for `GeneratedGroup` / `FallbackGroup`
+    /// validation requests when LLM output fails or is rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_options: Option<BTreeMap<String, Value>>,
 }
 
 /// An explicit check does not generate output, synchronize models, or bind an account.
@@ -1611,6 +1636,7 @@ mod profile_admission_tests {
                 version: semver::Version::new(1, 0, 0),
                 display_name: "Base".into(),
                 description: None,
+                icon_svg: None,
                 authors: Vec::new(),
                 canonical_format_version: CANONICAL_FORMAT_VERSION,
                 kind: VendorKind::Fallback,

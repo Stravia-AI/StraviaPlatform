@@ -215,7 +215,7 @@ impl PluginMarketplace {
                     &Sha256::digest(&cached.catalog).into(),
                 );
                 for release in catalog.releases {
-                    if release.vendor_id == "base" {
+                    if gw.vendor_plugins.is_fallback_package(&release.vendor_id) {
                         continue;
                     }
                     let conflict = ledger

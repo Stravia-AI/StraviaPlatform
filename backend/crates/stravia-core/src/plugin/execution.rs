@@ -921,8 +921,9 @@ impl Gateway {
         if matches!(prepared.kind, Operation::Infer | Operation::Compact)
             && let Some(registration) = &context.model_turn_registration
         {
-            let is_builtin_base = prepared.plugin.component.descriptor().vendor_id == "base";
-            if is_builtin_base && let Some(lease) = &registration.atomic_lease {
+            let is_fallback_plugin = prepared.plugin.component.descriptor().kind
+                == stravia_vendor_sdk::VendorKind::Fallback;
+            if is_fallback_plugin && let Some(lease) = &registration.atomic_lease {
                 if let Some(failure) = lease.failure() {
                     let failure = plugin_storage_failure(failure.into());
                     return Err(RuntimeError::from_guest(

@@ -526,6 +526,7 @@ async fn validate_guest_configuration(
     let validation = admin
         .validate_provider_configuration_snapshot(
             snapshot,
+            stravia_vendor_sdk::ConfigValidationMode::Standard,
             VendorCallContext::new(context.cancellation.clone(), context.deadline.clone()),
         )
         .await

@@ -69,20 +69,7 @@ pub(crate) struct ShapeRegistry {
     verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
 }
 
-const BUILTIN_SHAPES: &[&str] = &[
-    include_str!("data/default.json"),
-    include_str!("data/claude-code.json"),
-    include_str!("data/bun.json"),
-    include_str!("data/bun-1.3.14.json"),
-    include_str!("data/bun-1.4.4.json"),
-    include_str!("data/antigravity.json"),
-    include_str!("data/antigravity-oauth.json"),
-    include_str!("data/codex-http.json"),
-    include_str!("data/codex-ws.json"),
-    include_str!("data/command-code.json"),
-    include_str!("data/devin.json"),
-    include_str!("data/grok.json"),
-];
+const BUILTIN_SHAPES: &[&str] = &[include_str!("data/default.json")];
 
 impl ShapeRegistry {
     pub fn builtin() -> Result<Self, ShapeError> {

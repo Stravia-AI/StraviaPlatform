@@ -78,9 +78,19 @@ async fn accepts_compatible_vendor_abi_before_descriptor_admission() {
             "state/store",
             "codec/transform",
             "codec/open-responses",
-            "platform/helpers",
-            "platform/vendor-compat",
         ] {
+            let name = format!("stravia:{interface}@{version}");
+            let bytes = wat::parse_str(format!("(component (import \"{name}\" (instance)))"))
+                .expect("valid component without guest exports");
+            match runtime.load(&bytes).await {
+                Err(LoadError::DescriptorExecution(_)) => {}
+                Err(other) => panic!("{name}: compatible ABI rejected before exports: {other:?}"),
+                Ok(_) => panic!("{name}: component without descriptor was admitted"),
+            }
+        }
+    }
+    for version in ["2.0.0", "2.0.1", "2.0.99"] {
+        for interface in ["platform/helpers", "platform/anthropic-thinking"] {
             let name = format!("stravia:{interface}@{version}");
             let bytes = wat::parse_str(format!("(component (import \"{name}\" (instance)))"))
                 .expect("valid component without guest exports");
@@ -125,9 +135,21 @@ async fn rejects_incompatible_vendor_abi_before_descriptor_admission() {
             "state/store",
             "codec/transform",
             "codec/open-responses",
-            "platform/helpers",
-            "platform/vendor-compat",
         ] {
+            let name = format!("stravia:{interface}@{version}");
+            let bytes = wat::parse_str(format!("(component (import \"{name}\" (instance)))"))
+                .expect("valid incompatible-ABI component");
+            match runtime.load(&bytes).await {
+                Err(error @ LoadError::IncompatibleAbi { .. }) => {
+                    assert!(error.to_string().contains("rebuild"), "{error}");
+                }
+                Err(other) => panic!("{name}: expected IncompatibleAbi, got {other:?}"),
+                Ok(_) => panic!("{name}: incompatible ABI was admitted"),
+            }
+        }
+    }
+    for version in ["0.6.0", "1.0.0", "3.0.0"] {
+        for interface in ["platform/helpers", "platform/anthropic-thinking"] {
             let name = format!("stravia:{interface}@{version}");
             let bytes = wat::parse_str(format!("(component (import \"{name}\" (instance)))"))
                 .expect("valid incompatible-ABI component");
@@ -156,8 +178,8 @@ async fn rejects_newer_minor_with_structured_error() {
         ("state/journal", "1.2.3", "1.1.0"),
         ("codec/transform", "1.1.0", "1.0.0"),
         ("codec/open-responses", "1.1.0", "1.0.0"),
-        ("platform/helpers", "1.1.0", "1.0.0"),
-        ("platform/vendor-compat", "1.1.0", "1.0.0"),
+        ("platform/helpers", "2.1.0", "2.0.0"),
+        ("platform/anthropic-thinking", "2.1.0", "2.0.0"),
     ] {
         let interface = format!("stravia:{interface}");
         let name = format!("{interface}@{required}");

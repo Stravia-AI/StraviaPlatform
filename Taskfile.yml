@@ -65,12 +65,14 @@ tasks:
       - backend/crates/stravia-vendor-sdk/src/**/*.rs
       - backend/crates/stravia-vendor-sdk/build-support/**/*.rs
       - backend/crates/stravia-vendor-sdk/wit/**/*.wit
+      - backend/vendor-plugins.toml
+      - backend/crates/stravia-devtools/src/bin/build_vendors.rs
       - backend/crates/stravia-protocol-contract/Cargo.toml
       - backend/crates/stravia-protocol-contract/src/**/*.rs
     generates:
       - target/vendor-plugins/manifest.json
     cmds:
-      - cargo run --locked -p stravia-vendor-base --bin stravia-build-vendors
+      - cargo run --locked -p stravia-devtools --no-default-features --bin stravia-build-vendors
 
   build:vendors:all:
     desc: Build standalone Wasm plugins for release assets and explicit integration tests.
@@ -81,11 +83,13 @@ tasks:
       - rust-toolchain.toml
       - patches/*+*.patch
       - .cargo/config.toml
+      - backend/vendor-plugins.toml
+      - backend/crates/stravia-devtools/src/bin/build_vendors.rs
       - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free,common,sdk}/Cargo.toml
       - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free}/build.rs
       - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free,common,sdk}/src/**/*.rs
       - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free}/src/assets/**/*.svg
-      - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free}/egress-shape.json
+      - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free}/egress-shape*.json
       - frontend/stravia-webui/src/assets/icons/*.svg
       - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free}/messages/*.json
       - backend/crates/stravia-vendor-sdk/build-support/**/*.rs
@@ -96,7 +100,7 @@ tasks:
     generates:
       - target/vendor-plugins-all/manifest.json
     cmds:
-      - cargo run --locked -p stravia-vendor-base --bin stravia-build-vendors -- --all
+      - cargo run --locked -p stravia-devtools --no-default-features --bin stravia-build-vendors -- --all
 
   build:vendor-fixtures:
     desc: Build real Wasm components for Gateway lifecycle and capability regressions.

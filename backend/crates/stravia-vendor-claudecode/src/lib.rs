@@ -128,7 +128,7 @@ fn prompt_id_for_turn(turn: usize) -> Result<String, PluginError> {
 
 fn net_options() -> Options {
     let mut options = Options::new();
-    options.shape("claude-code").expect("valid shape");
+    options.shape("plugin:claude-code").expect("valid shape");
     options
         .response_decoding(&[Coding::Gzip, Coding::Deflate, Coding::Br, Coding::Zstd])
         .expect("valid response codings");
@@ -187,11 +187,15 @@ pub fn descriptor() -> VendorDescriptor {
     ]);
     VendorDescriptor {
         supports_tool_feedback: false,
-        egress_shapes: Vec::new(),
+        egress_shapes: vec![
+            serde_json::from_str(include_str!("../egress-shape.json"))
+                .expect("valid Claude Code egress shape"),
+        ],
         vendor_id: VENDOR_ID.into(),
         version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
             .expect("package version must be valid semver"),
         display_name: "Claude Code".into(),
+        icon_svg: None,
         description: Some(
             "Claude Pro/Max subscription OAuth for the Anthropic Messages API, with usage limits."
                 .into(),
@@ -594,7 +598,7 @@ fn infer(
         let mut error = error_value
             .as_ref()
             .and_then(|value| common::classify_anthropic_error(value, false))
-            .unwrap_or_else(|| common::upstream_error(status, &response_headers, &error_body));
+            .unwrap_or_else(|| common::anthropic_upstream_error(status, &response_headers, &error_body));
         error.upstream_status.get_or_insert(status);
         return Err(error);
     }
@@ -856,7 +860,7 @@ fn discover(
         {
             return Err(account_hold);
         }
-        return Err(common::upstream_error(status, &headers, &body));
+        return Err(common::anthropic_upstream_error(status, &headers, &body));
     }
     let value: Value = serde_json::from_slice(&body)
         .map_err(|_| retryable("Claude model discovery returned invalid JSON"))?;

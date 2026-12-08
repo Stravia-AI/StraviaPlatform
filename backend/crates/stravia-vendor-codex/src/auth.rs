@@ -202,7 +202,7 @@ fn token_request(host: &GuestHost, form: String) -> Result<TokenResponse, Plugin
     // 授权域不使用 ChatGPT 的 Provider Cookie Jar；新连接尚无 Provider scope。
     let mut options = stravia_vendor_sdk::net::Options::new();
     options
-        .shape("codex-http")
+        .shape("plugin:codex-http")
         .map_err(|e| invalid(e.to_string()))?;
     options
         .response_decoding(&[

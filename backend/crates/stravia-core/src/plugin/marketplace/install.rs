@@ -56,10 +56,10 @@ impl PluginMarketplace {
             .map_err(|_| {
                 MarketError::new("resource_limit", "installation preparation is unavailable")
             })?;
-        if request.vendor_id == "base" {
+        if gw.vendor_plugins.is_fallback_package(&request.vendor_id) {
             return Err(MarketError::new(
                 "incompatible",
-                "the base plugin cannot be installed from the marketplace",
+                "fallback vendor plugins cannot be installed from the marketplace",
             ));
         }
         let source = self

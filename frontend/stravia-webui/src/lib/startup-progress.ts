@@ -47,8 +47,8 @@ export function startupPhaseLabel(progress: StartupProgress): string {
       return m.startup_phase_content_store()
     case 'retention_data':
       return m.startup_phase_retention_data()
-    case 'antigravity_acp_upgrade':
-      return m.startup_phase_antigravity_acp_upgrade()
+    case 'provider_config_upgrade':
+      return m.startup_phase_provider_config_upgrade()
     case 'schema_migrations':
       return m.startup_phase_schema_migrations()
     case 'migration_verify':

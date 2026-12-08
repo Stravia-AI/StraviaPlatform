@@ -36,6 +36,7 @@ impl VendorGuest for LifecycleContractVendor {
             version: semver::Version::parse(build_value("STRAVIA_FIXTURE_VERSION", "1.0.0"))
                 .expect("fixture version must be semver"),
             display_name: "Lifecycle Contract Fixture".into(),
+            icon_svg: None,
             description: Some(
                 "Exercises generation pinning, private state, and network authorization".into(),
             ),
@@ -286,6 +287,8 @@ impl VendorGuest for LifecycleContractVendor {
                         Vec::new()
                     },
                     proposed_base_url: None,
+                    normalized_options: None,
+                    fallback_options: None,
                 },
             ));
         }

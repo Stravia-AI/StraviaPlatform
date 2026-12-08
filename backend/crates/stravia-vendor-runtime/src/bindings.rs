@@ -21,8 +21,8 @@ wasmtime::component::bindgen!({
         "stravia:state/journal@1.1.0": async | trappable,
         "stravia:codec/transform@1.0.0": async | trappable,
         "stravia:codec/open-responses@1.0.0": async | trappable,
-        "stravia:platform/helpers@1.0.0": async | trappable,
-        "stravia:platform/vendor-compat@1.0.0": async | trappable,
+        "stravia:platform/helpers@2.0.0": async | trappable,
+        "stravia:platform/anthropic-thinking@2.0.0": async | trappable,
     },
     exports: {
         "execute": async | store,

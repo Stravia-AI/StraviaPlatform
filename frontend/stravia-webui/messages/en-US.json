@@ -609,7 +609,7 @@
   "startup_phase_credential_expiry": "Removing expired credentials",
   "startup_phase_content_store": "Updating local media and file storage",
   "startup_phase_retention_data": "Updating data retention links",
-  "startup_phase_antigravity_acp_upgrade": "Upgrading Antigravity ACP configurations",
+  "startup_phase_provider_config_upgrade": "Upgrading provider configurations",
   "startup_phase_schema_migrations": "Applying database updates",
   "startup_phase_migration_verify": "Verifying database updates",
   "startup_phase_gateway_initialize": "Initializing gateway services",

@@ -92,11 +92,11 @@ Codex 与 Claude Code 可报告账号的一次性重置权益；不能从额度�
 [Vendor WIT](../../backend/crates/stravia-vendor-sdk/wit/vendor.wit) 描述组件导出；独立 [stravia-net](../../backend/crates/stravia-vendor-sdk/wit/deps/stravia-net/net.wit)、[stravia-state](../../backend/crates/stravia-vendor-sdk/wit/deps/stravia-state/state.wit)、[stravia-codec](../../backend/crates/stravia-vendor-sdk/wit/deps/stravia-codec/codec.wit) 与 [stravia-platform](../../backend/crates/stravia-vendor-sdk/wit/deps/stravia-platform/platform.wit) 描述宿主能力与资源。
 使用 [Rust SDK](../../backend/crates/stravia-vendor-sdk/src)、[Wasmtime runtime](../../backend/crates/stravia-vendor-runtime) 与[已发布快照](../../backend/crates/stravia-vendor-sdk/wit/released)查具体签名和字段，不跨 ABI 暴露 Rust trait、数据库或 Gateway 对象。
 
-- Vendor 稳定 1.0.x、Net／State 已知接口至 1.1.x、Codec／Platform 稳定 1.0.x；拒绝其他主版本、预发布和未知接口，同主版本的更新 minor 要求更新宿主。准入仍须 Linker 验证实际函数、类型和资源。
+- Vendor 稳定 1.0.x、Net／State 已知接口至 1.1.x、Codec 稳定 1.0.x、Platform 稳定 2.0.x；拒绝其他主版本、预发布和未知接口，同主版本的更新 minor 要求更新宿主。准入仍须 Linker 验证实际函数、类型和资源。
 - minor 仅增加独立可选接口或开放键值能力；不改变已有封闭类型、签名和必需导出。旧稳定 1.0 组件（未导入 Codec／Platform）仍可加载；导入 Codec／Platform 的新组件在旧宿主上因未知接口明确报错，无 0.x 兼容入口。见 [ADR-0093](../adr/0093-split-controlled-network-into-stravia-net-with-major-version-admission.md) 与 [ADR-0101](../adr/0101-host-native-vendor-codec-and-platform-interfaces.md)。
 - 受限 WASI 只允许已有的 stdio、terminal、空 environment、exit、clocks、random 和 io 支持接口；不继承宿主环境、目录或 stdio，拒绝 filesystem、sockets、WASI HTTP。
 - 每次操作独立 Store、资源表与 HostServices，复用的编译产物不共享权限或运行状态。等待实例资源、CPU 执行及 I/O 均受取消和 deadline 约束。见 [ADR-0072](../adr/0072-use-wasmtime-components-and-wit-for-vendor-plugins.md)。
-- 四类标准 codec（OpenAI-compatible、Anthropic、Gemini、Open Responses）与共享平台辅助能力由宿主通过 [stravia-vendor-platform](../../backend/crates/stravia-vendor-platform) 经 `stravia:codec@1.0.0`（核心 `transform` + 可选 `open-responses`）与 `stravia:platform@1.0.0`（通用 `helpers` + 可选 `vendor-compat`）原生提供，并受每次操作的资源数与负载大小上限保护；宿主出站 canonical 响应与流 delta 按组件 `canonical_format_version` 投影并支持 Guest opaque 透传，避免未来 IR 扩展破坏存量插件；私有 codec 留在所属 guest。宿主升级标准协议或平台能力时所有依赖宿主接口的插件自动获得更新，无需重新发布插件。见 [ADR-0101](../adr/0101-host-native-vendor-codec-and-platform-interfaces.md)。
+- 四类标准 codec（OpenAI-compatible、Anthropic、Gemini、Open Responses）与共享平台辅助能力由宿主通过 [stravia-vendor-platform](../../backend/crates/stravia-vendor-platform) 经 `stravia:codec@1.0.0`（核心 `transform` + 可选 `open-responses`）与 `stravia:platform@2.0.0`（通用 `helpers` + 可选 `anthropic-thinking`）原生提供，并受每次操作的资源数与负载大小上限保护；宿主出站 canonical 响应与流 delta 按组件 `canonical_format_version` 投影并支持 Guest opaque 透传，避免未来 IR 扩展破坏存量插件；厂商私有的思考开关、错误分类、目录映射、Gemini 工具历史适配与私有 codec 留在所属 guest 或 `stravia-vendor-common`。宿主升级标准协议或通用平台能力时所有依赖宿主接口的插件自动获得更新，无需重新发布插件。见 [ADR-0101](../adr/0101-host-native-vendor-codec-and-platform-interfaces.md)。
 
 ### 网络授权与传输
 

@@ -31,6 +31,22 @@ fn main() -> anyhow::Result<()> {
         .ancestors()
         .nth(3)
         .context("Core is outside the workspace layout")?;
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").context("missing OUT_DIR")?);
+    println!("cargo:rerun-if-env-changed=STRAVIA_NO_BUNDLED_VENDORS");
+    if cfg!(feature = "no-bundled-vendors")
+        || std::env::var_os("STRAVIA_NO_BUNDLED_VENDORS")
+            .is_some_and(|value| !value.is_empty() && value != "0")
+    {
+        let empty = "pub(crate) struct BundledComponent {\n\
+             \x20   pub(crate) vendor_id: &'static str,\n\
+             \x20   pub(crate) sha256: &'static str,\n\
+             \x20   pub(crate) uncompressed_len: usize,\n\
+             \x20   pub(crate) zstd_bytes: &'static [u8],\n\
+             }\n\n\
+             pub(crate) static COMPONENTS: &[BundledComponent] = &[];\n";
+        fs::write(output.join("vendor_components.rs"), empty)?;
+        return Ok(());
+    }
     let bundle_all = cfg!(feature = "bundled-vendors");
     let directory = root.join(if bundle_all {
         "target/vendor-plugins-all"
@@ -48,7 +64,6 @@ fn main() -> anyhow::Result<()> {
             };
             format!("builtin components are missing; run `{task}` before invoking Cargo directly")
         })?)?;
-    let output = PathBuf::from(std::env::var_os("OUT_DIR").context("missing OUT_DIR")?);
     let zstd_level = if std::env::var("OPT_LEVEL").as_deref() == Ok("3") {
         19
     } else {
@@ -56,11 +71,8 @@ fn main() -> anyhow::Result<()> {
     };
     let mut seen = BTreeSet::new();
     let mut selected = Vec::new();
-    // 普通发行版只随附基础包；声明式部署可把整组官方插件作为宿主的一部分管理。
-    for record in records
-        .into_iter()
-        .filter(|record| bundle_all || record.vendor_id == "base")
-    {
+    // 按 manifest.json 声明打包组件（由 backend/vendor-plugins.toml 驱动，不再硬编码厂商名）。
+    for record in records {
         ensure!(
             seen.insert(record.vendor_id.clone()),
             "duplicate builtin vendor id"
@@ -91,7 +103,6 @@ fn main() -> anyhow::Result<()> {
         }
         selected.push((record, path, precompressed_path));
     }
-    ensure!(seen.contains("base"), "builtin base component is missing");
 
     // 按原始声明顺序并行校验与压缩，保留确定性的生成代码顺序；
     // 若存在由上游预生成的同摘要 .wasm.zst（如 Nix 独立 vendorPlugins 层），

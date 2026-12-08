@@ -225,6 +225,7 @@ impl AdminService {
             let validation = self
                 .validate_provider_configuration_snapshot(
                     provider,
+                    stravia_vendor_sdk::ConfigValidationMode::Standard,
                     crate::plugin::VendorCallContext::new(
                         stravia_runtime_contract::CancellationToken::new(),
                         stravia_runtime_contract::Deadline::fixed(
@@ -251,13 +252,15 @@ impl AdminService {
         })
     }
 
-    async fn validate_provider_configuration_snapshot(
+    pub(crate) async fn validate_provider_configuration_snapshot(
         &self,
         provider: stravia_vendor_sdk::ProviderSnapshot,
+        mode: stravia_vendor_sdk::ConfigValidationMode,
         context: crate::plugin::VendorCallContext,
     ) -> anyhow::Result<stravia_vendor_sdk::ConfigValidationResponse> {
         let request = stravia_vendor_sdk::ConfigValidationRequest {
             options: provider.options.clone(),
+            mode,
         };
         let vendor_id = provider.provider_id.clone();
         let scope = self
@@ -277,6 +280,179 @@ impl AdminService {
             anyhow::bail!("vendor returned the wrong configuration validation result")
         };
         Ok(validation)
+    }
+
+    async fn normalize_persisted_provider_options(
+        &self,
+        descriptor: &stravia_vendor_sdk::ProviderDescriptor,
+        channel_id: &str,
+        protocol: &str,
+        base_url: &str,
+        options: serde_json::Map<String, Value>,
+        credentials: &std::collections::BTreeMap<String, Value>,
+    ) -> anyhow::Result<serde_json::Map<String, Value>> {
+        let supports_config_validation = descriptor
+            .channels
+            .iter()
+            .find(|channel| channel.id == channel_id)
+            .is_some_and(|channel| {
+                channel
+                    .capabilities
+                    .contains(&stravia_vendor_sdk::Capability::ConfigValidation)
+            });
+        if !supports_config_validation {
+            return Ok(options);
+        }
+        let provider = stravia_vendor_sdk::ProviderSnapshot {
+            provider_id: descriptor.provider_id.clone(),
+            channel: channel_id.to_owned(),
+            base_url: base_url.to_owned(),
+            protocol: protocol.to_owned(),
+            options: options.clone().into_iter().collect(),
+            credentials: credentials.clone(),
+            model: None,
+            model_metadata: None,
+            client_headers: Vec::new(),
+            operation_metadata: std::collections::BTreeMap::new(),
+        };
+        let validation = self
+            .validate_provider_configuration_snapshot(
+                provider,
+                stravia_vendor_sdk::ConfigValidationMode::Standard,
+                crate::plugin::VendorCallContext::new(
+                    stravia_runtime_contract::CancellationToken::new(),
+                    stravia_runtime_contract::Deadline::fixed(
+                        std::time::Instant::now() + std::time::Duration::from_secs(30),
+                    ),
+                ),
+            )
+            .await?;
+        Ok(match validation.normalized_options {
+            Some(normalized) => normalized.into_iter().collect(),
+            None => options,
+        })
+    }
+
+    /// Run plugin-owned idempotent `ConfigValidation(Standard)` option upgrades across
+    /// all persisted providers whose installed vendor plugin supports `ConfigValidation`.
+    pub async fn upgrade_installed_provider_configurations(&self) -> anyhow::Result<usize> {
+        let providers = self.gw.storage.providers().list().await?;
+        let candidates: Vec<_> = providers
+            .into_iter()
+            .filter_map(|provider| {
+                let vendor_id = provider.vendor.clone()?;
+                let descriptor = self.gw.vendor_plugins.descriptor(&vendor_id).ok()?;
+                let channel_id = provider
+                    .channel
+                    .as_deref()
+                    .or_else(|| descriptor.channels.first().map(|c| c.id.as_str()))?
+                    .to_owned();
+                let channel = descriptor
+                    .channels
+                    .iter()
+                    .find(|candidate| candidate.id == channel_id)?;
+                channel
+                    .capabilities
+                    .contains(&stravia_vendor_sdk::Capability::ConfigValidation)
+                    .then_some((provider, descriptor, channel_id))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        let total = candidates.len() as u64;
+        crate::startup_progress::report(
+            "provider_config_upgrade",
+            "Upgrading provider configurations",
+            0,
+            Some(total),
+        );
+
+        let mut upgraded = 0usize;
+        for (idx, (provider, descriptor, channel_id)) in candidates.into_iter().enumerate() {
+            let current_options: serde_json::Map<String, Value> =
+                match serde_json::from_str(&provider.vendor_options) {
+                    Ok(map) => map,
+                    Err(error) => {
+                        tracing::warn!(
+                            provider_id = %provider.id,
+                            vendor = %descriptor.provider_id,
+                            error = %error,
+                            "skipping provider configuration upgrade due to invalid vendor_options JSON"
+                        );
+                        continue;
+                    }
+                };
+            let current_credentials: std::collections::BTreeMap<String, Value> =
+                serde_json::from_str(&provider.adapter_credentials).unwrap_or_default();
+            match self
+                .normalize_persisted_provider_options(
+                    &descriptor,
+                    &channel_id,
+                    &provider.protocol,
+                    &provider.base_url,
+                    current_options.clone(),
+                    &current_credentials,
+                )
+                .await
+            {
+                Ok(normalized) if normalized != current_options => {
+                    let patch = crate::db::models::UpdateProvider {
+                        vendor_options: Some(normalized),
+                        preserve_credential_status: true,
+                        ..Default::default()
+                    };
+                    if let Err(error) = self
+                        .gw
+                        .storage
+                        .providers()
+                        .update(&provider.id, patch)
+                        .await
+                    {
+                        tracing::warn!(
+                            provider_id = %provider.id,
+                            vendor = %descriptor.provider_id,
+                            error = %error,
+                            "failed to persist upgraded provider configuration"
+                        );
+                    } else {
+                        if let Err(error) = self
+                            .gw
+                            .vendor_plugins
+                            .store
+                            .recovered(&provider.id, "options")
+                            .await
+                        {
+                            tracing::warn!(
+                                provider_id = %provider.id,
+                                vendor = %descriptor.provider_id,
+                                error = %error,
+                                "failed to mark upgraded provider options as recovered"
+                            );
+                        }
+                        upgraded += 1;
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        provider_id = %provider.id,
+                        vendor = %descriptor.provider_id,
+                        error = %error,
+                        "vendor plugin configuration upgrade check failed"
+                    );
+                }
+            }
+            crate::startup_progress::report(
+                "provider_config_upgrade",
+                "Upgrading provider configurations",
+                (idx + 1) as u64,
+                Some(total),
+            );
+        }
+
+        Ok(upgraded)
     }
 
     pub(in crate::admin) async fn provider_auth_candidate_snapshot(
@@ -613,6 +789,21 @@ impl AdminService {
                         "credential type is not allowed for catalog channel {provider_id}/{channel_id}"
                     ),
                 };
+                let selected_base_url = base_url_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(&channel.base_url);
+                let vendor_options = self
+                    .normalize_persisted_provider_options(
+                        &descriptor,
+                        &channel.id,
+                        &channel.protocol,
+                        selected_base_url,
+                        vendor_options,
+                        &credentials,
+                    )
+                    .await?;
                 let (vendor_options, credentials) = validate_persisted_configuration_fields(
                     &descriptor,
                     &channel.protocol,
@@ -626,11 +817,6 @@ impl AdminService {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                let selected_base_url = base_url_override
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or(&channel.base_url);
                 let base_url = validate_provider_base_url(selected_base_url)?;
                 if auth_mode != "oauth" {
                     let preview = self
@@ -733,6 +919,16 @@ impl AdminService {
                         )])
                     }
                 };
+                let vendor_options = self
+                    .normalize_persisted_provider_options(
+                        &descriptor,
+                        &channel.id,
+                        &protocol,
+                        &base_url,
+                        vendor_options,
+                        &credentials,
+                    )
+                    .await?;
                 let (vendor_options, credentials) = validate_persisted_configuration_fields(
                     &descriptor,
                     &protocol,
@@ -1034,6 +1230,17 @@ impl AdminService {
             Some(options) => options,
             None => serde_json::from_str(&current.vendor_options)?,
         };
+        let raw_base_url = input.base_url.as_deref().unwrap_or(&current.base_url);
+        let options = self
+            .normalize_persisted_provider_options(
+                &descriptor,
+                &channel,
+                &current.protocol,
+                raw_base_url,
+                options,
+                &credentials,
+            )
+            .await?;
         let (options, credentials) = validate_persisted_configuration_fields(
             &descriptor,
             &current.protocol,
@@ -1041,8 +1248,7 @@ impl AdminService {
             credentials,
             auth_mode == "oauth",
         )?;
-        let base_url =
-            validate_provider_base_url(input.base_url.as_deref().unwrap_or(&current.base_url))?;
+        let base_url = validate_provider_base_url(raw_base_url)?;
         let preview = self
             .preview_provider_configuration(ProviderConfigurationPreviewInput {
                 provider_id: Some(id.to_owned()),

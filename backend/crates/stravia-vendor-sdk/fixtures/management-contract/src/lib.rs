@@ -27,6 +27,7 @@ enum Profile {
     V2,
     V3,
     Other,
+    CoreTest,
 }
 
 impl Profile {
@@ -36,6 +37,7 @@ impl Profile {
             "v2" => Self::V2,
             "v3" => Self::V3,
             "other" => Self::Other,
+            "core-test" => Self::CoreTest,
             profile => panic!("unknown management fixture profile: {profile}"),
         }
     }
@@ -43,13 +45,14 @@ impl Profile {
     fn vendor_id(self) -> &'static str {
         match self {
             Self::Other => "fixture.management.other",
+            Self::CoreTest => "fixture.core-test",
             _ => "fixture.management",
         }
     }
 
     fn version(self) -> &'static str {
         match self {
-            Self::V1 | Self::Other => "1.0.0",
+            Self::V1 | Self::Other | Self::CoreTest => "1.0.0",
             Self::V2 => "2.0.0",
             Self::V3 => "3.0.0",
         }
@@ -108,6 +111,9 @@ struct ConnectionCheckWire {
 impl VendorGuest for ManagementContractVendor {
     fn descriptor() -> VendorDescriptor {
         let profile = Profile::current();
+        if matches!(profile, Profile::CoreTest) {
+            return core_test_descriptor();
+        }
         let capabilities = BTreeSet::from([
             Capability::Infer,
             Capability::AuthOauth,
@@ -119,6 +125,7 @@ impl VendorGuest for ManagementContractVendor {
             version: semver::Version::parse(profile.version())
                 .expect("management fixture version must be semver"),
             display_name: "Management Lifecycle Fixture".into(),
+            icon_svg: None,
             description: Some(
                 "Exercises OAuth, refresh, model discovery, allowance, and update fencing".into(),
             ),
@@ -307,7 +314,11 @@ fn auth(
                     "{}/authorize?state={}&redirect_uri={}",
                     provider.base_url.trim_end_matches('/'),
                     state,
-                    redirect_uri
+                    if matches!(Profile::current(), Profile::CoreTest) {
+                        percent_encode_uri(&redirect_uri)
+                    } else {
+                        redirect_uri
+                    }
                 ),
                 user_code: None,
                 verification_uri: Some(format!(
@@ -354,6 +365,19 @@ fn auth(
             )?;
             advance_state(host)?;
             Ok(credentials(wire))
+        }
+        AuthStep::ManualInput { value } if matches!(Profile::current(), Profile::CoreTest) => {
+            if !value.contains("code=") {
+                return Err(error(
+                    ErrorKind::Invalid,
+                    "manual authorization input must include an authorization code",
+                ));
+            }
+            Ok(credentials(TokenWire {
+                access_token: "fixture-manual-access".into(),
+                refresh_token: "fixture-manual-refresh".into(),
+                expires_at_unix_ms: Some(4_070_908_800_000),
+            }))
         }
         AuthStep::ManualInput { .. }
         | AuthStep::RefreshToken { .. }
@@ -664,6 +688,173 @@ fn error(kind: ErrorKind, message: impl Into<String>) -> PluginError {
         message: message.into(),
         upstream_status: None,
     }
+}
+
+fn core_test_descriptor() -> VendorDescriptor {
+    let default_caps = BTreeSet::from([Capability::Infer]);
+    let oauth_caps = BTreeSet::from([Capability::Infer, Capability::AuthOauth]);
+    let union_caps = BTreeSet::from([Capability::Infer, Capability::AuthOauth]);
+    let text = |en: &'static str| stravia_vendor_sdk::LocalizedText::from_static(&[("en-US", en)]);
+    VendorDescriptor {
+        vendor_id: "fixture.core-test".into(),
+        version: semver::Version::new(1, 0, 0),
+        display_name: "Core Test Fixture".into(),
+        description: Some("Synthetic fixture exercising OAuth sessions and vendor options".into()),
+        icon_svg: None,
+        authors: vec!["Stravia test fixture".into()],
+        canonical_format_version: CANONICAL_FORMAT_VERSION,
+        kind: VendorKind::Dedicated,
+        supports_tool_feedback: false,
+        egress_shapes: Vec::new(),
+        providers: vec![ProviderDescriptor {
+            provider_id: "fixture.core-test".into(),
+            catalog_id: None,
+            icon_svg: None,
+            display_name: "Core Test Fixture".into(),
+            description: None,
+            channels: vec![
+                ChannelDescriptor {
+                    id: "default".into(),
+                    name: crate::messages::channel_default(),
+                    description: None,
+                    auth: None,
+                    protocol: Some("fixture-core-test".into()),
+                    protocols: Vec::new(),
+                    static_protocol: None,
+                    default_base_url: Some("https://fixture.example/api".into()),
+                    default_models_source: None,
+                    consumes_catalog_models: false,
+                    capabilities: default_caps,
+                    client_header_names: BTreeSet::new(),
+                    model_capabilities: BTreeSet::new(),
+                },
+                ChannelDescriptor {
+                    id: "oauth".into(),
+                    name: text("OAuth"),
+                    description: None,
+                    auth: Some(AuthDescriptor {
+                        flow: AuthFlow::AuthorizationCode,
+                        callback: Some(AuthCallback {
+                            bind_host: "127.0.0.1".into(),
+                            redirect_host: "localhost".into(),
+                            path: "/auth/callback".into(),
+                            port: AuthCallbackPort::Fixed {
+                                primary: 1457,
+                                fallback: None,
+                            },
+                            manual_redirect_uri: Some("http://localhost:1457/auth/callback".into()),
+                            cancel_path: None,
+                        }),
+                        manual_input: Some(AuthManualInput {
+                            input_type: AuthManualInputType::CallbackUrl,
+                            label: crate::messages::authorization_callback(),
+                            description: None,
+                            secret: false,
+                        }),
+                        supports_refresh_token: true,
+                    }),
+                    protocol: Some("fixture-core-test".into()),
+                    protocols: Vec::new(),
+                    static_protocol: None,
+                    default_base_url: Some("https://fixture.example/oauth".into()),
+                    default_models_source: None,
+                    consumes_catalog_models: false,
+                    capabilities: oauth_caps.clone(),
+                    client_header_names: BTreeSet::new(),
+                    model_capabilities: BTreeSet::new(),
+                },
+                ChannelDescriptor {
+                    id: "oauth-manual".into(),
+                    name: text("OAuth Manual"),
+                    description: None,
+                    auth: Some(AuthDescriptor {
+                        flow: AuthFlow::AuthorizationCode,
+                        callback: Some(AuthCallback {
+                            bind_host: "127.0.0.1".into(),
+                            redirect_host: "localhost".into(),
+                            path: "/auth/callback".into(),
+                            port: AuthCallbackPort::Fixed {
+                                primary: 1457,
+                                fallback: None,
+                            },
+                            manual_redirect_uri: Some("http://localhost:1457/auth/callback".into()),
+                            cancel_path: None,
+                        }),
+                        manual_input: Some(AuthManualInput {
+                            input_type: AuthManualInputType::Text,
+                            label: crate::messages::authorization_callback(),
+                            description: None,
+                            secret: false,
+                        }),
+                        supports_refresh_token: true,
+                    }),
+                    protocol: Some("fixture-core-test".into()),
+                    protocols: Vec::new(),
+                    static_protocol: None,
+                    default_base_url: Some("https://fixture.example/oauth".into()),
+                    default_models_source: None,
+                    consumes_catalog_models: false,
+                    capabilities: oauth_caps,
+                    client_header_names: BTreeSet::new(),
+                    model_capabilities: BTreeSet::new(),
+                },
+            ],
+            capabilities: union_caps,
+            website: None,
+            implementation: None,
+            config_groups: Vec::new(),
+            config_fields: vec![
+                ConfigField {
+                    key: "apiKey".into(),
+                    label: text("API Key"),
+                    description: None,
+                    kind: ConfigFieldKind::String { multiline: false },
+                    required: false,
+                    default_json: None,
+                    group: None,
+                    secret: true,
+                    min: None,
+                    max: None,
+                    max_length: Some(8192),
+                    pattern: None,
+                    visible_when: None,
+                },
+                ConfigField {
+                    key: "zdr".into(),
+                    label: text("Zero Data Retention"),
+                    description: None,
+                    kind: ConfigFieldKind::Bool,
+                    required: false,
+                    default_json: Some(Value::Bool(true)),
+                    group: None,
+                    secret: false,
+                    min: None,
+                    max: None,
+                    max_length: None,
+                    pattern: None,
+                    visible_when: None,
+                },
+            ],
+            network: NetworkDeclaration::default(),
+            data_compat: DataCompatibility::default(),
+        }],
+    }
+}
+
+fn percent_encode_uri(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "%{byte:02X}");
+            }
+        }
+    }
+    out
 }
 
 stravia_vendor_sdk::export_vendor!(ManagementContractVendor);

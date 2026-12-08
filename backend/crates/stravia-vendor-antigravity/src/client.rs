@@ -16,7 +16,7 @@ pub(crate) fn http_start(
     request: Request,
 ) -> Result<stravia_vendor_sdk::HttpResponse, PluginError> {
     let mut options = Options::new();
-    options.shape("antigravity").expect("valid shape");
+    options.shape("plugin:antigravity").expect("valid shape");
     options
         .http_version(HttpVersion::Http1)
         .expect("valid HTTP version");

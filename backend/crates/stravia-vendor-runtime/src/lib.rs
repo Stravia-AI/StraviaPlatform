@@ -15,4 +15,3 @@ pub use request_compat::{encode_protocol_selection, encode_request_payload};
 pub use runtime::{
     ComponentBytes, ComponentSource, LoadedPlugin, OperationScope, SourceError, VendorRuntime,
 };
-pub use stravia_vendor_platform::catalog;

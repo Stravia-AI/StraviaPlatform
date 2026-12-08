@@ -147,62 +147,21 @@ let
     );
   webSource = cleanSource frontendInput;
 
-  # Wasm vendor 插件集合及其顺序；必须与 stravia-build-vendors.rs 保持一致。
-  vendorComponents = [
-    {
-      id = "base";
-      pkg = "stravia-vendor-base";
-    }
-    {
-      id = "openai-codex";
-      pkg = "stravia-vendor-codex";
-    }
-    {
-      id = "xai-grok";
-      pkg = "stravia-vendor-grok";
-    }
-    {
-      id = "command-code";
-      pkg = "stravia-vendor-command-code";
-    }
-    {
-      id = "devin";
-      pkg = "stravia-vendor-devin";
-    }
-    {
-      id = "opencode-free";
-      pkg = "stravia-vendor-opencode-free";
-    }
-    {
-      id = "claude-code";
-      pkg = "stravia-vendor-claudecode";
-    }
-    {
-      id = "antigravity";
-      pkg = "stravia-vendor-antigravity";
-    }
-    {
-      id = "kiro";
-      pkg = "stravia-vendor-kiro";
-    }
-  ];
-  extraVendorPackages = map (c: c.pkg) (builtins.tail vendorComponents);
+  # Wasm vendor 插件集合及其顺序；从 backend/vendor-plugins.toml 单一来源读取。
+  vendorPluginsManifest = builtins.fromTOML (builtins.readFile (source + "/backend/vendor-plugins.toml"));
+  vendorComponents = map (p: {
+    id = p.vendor_id;
+    pkg = p.package;
+    bundled = p.bundled or false;
+  }) vendorPluginsManifest.plugins;
+  extraVendorPackages = map (c: c.pkg) (builtins.filter (c: !c.bundled) vendorComponents);
   extraVendorArgs = lib.concatMapStringsSep " " (pkg: "-p ${pkg}") extraVendorPackages;
 
   vendorCrateDirs = [
     "backend/crates/stravia-protocol-contract"
     "backend/crates/stravia-vendor-sdk"
     "backend/crates/stravia-vendor-common"
-    "backend/crates/stravia-vendor-base"
-    "backend/crates/stravia-vendor-codex"
-    "backend/crates/stravia-vendor-grok"
-    "backend/crates/stravia-vendor-command-code"
-    "backend/crates/stravia-vendor-devin"
-    "backend/crates/stravia-vendor-opencode-free"
-    "backend/crates/stravia-vendor-claudecode"
-    "backend/crates/stravia-vendor-antigravity"
-    "backend/crates/stravia-vendor-kiro"
-  ];
+  ] ++ map (c: "backend/crates/${c.pkg}") vendorComponents;
 
   coreCrateDirs = [
     "backend/crates/stravia-core"
@@ -542,7 +501,7 @@ let
         export CARGO_BUILD_JOBS="$NIX_BUILD_CORES"
         mkdir -p "$CARGO_HOME"
         runHook preBuild
-        # 保持与 stravia-build-vendors.rs 相同的两批构建与环境变量清理，避免 feature 合并漂移。
+        # 保持与 stravia-devtools/src/bin/build_vendors.rs 相同的两批构建与环境变量清理，避免 feature 合并漂移。
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
           cargo build --locked --offline --release --lib --target wasm32-wasip2 -p stravia-vendor-base
         env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \

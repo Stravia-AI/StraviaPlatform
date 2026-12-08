@@ -7,8 +7,8 @@ world vendor-with-platform {
     include vendor-with-state;
     import stravia:codec/transform@1.0.0;
     import stravia:codec/open-responses@1.0.0;
-    import stravia:platform/helpers@1.0.0;
-    import stravia:platform/vendor-compat@1.0.0;
+    import stravia:platform/helpers@2.0.0;
+    import stravia:platform/anthropic-thinking@2.0.0;
 }
 
 /// Opt-in guest imports for host-native protocol codec and streaming accumulator.
@@ -19,6 +19,6 @@ world codec-imports {
 
 /// Opt-in guest imports for host-native shared vendor platform helpers.
 world platform-imports {
-    import stravia:platform/helpers@1.0.0;
-    import stravia:platform/vendor-compat@1.0.0;
+    import stravia:platform/helpers@2.0.0;
+    import stravia:platform/anthropic-thinking@2.0.0;
 }

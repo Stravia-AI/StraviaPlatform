@@ -165,6 +165,8 @@ pub(crate) fn execute(
             ConfigValidationResponse {
                 issues: validate_config(&request.options),
                 proposed_base_url: None,
+                normalized_options: None,
+                fallback_options: None,
             },
         )),
         _ => Err(unsupported(

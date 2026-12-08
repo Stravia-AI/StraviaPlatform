@@ -186,6 +186,7 @@ pub fn descriptor() -> VendorDescriptor {
             "Built-in fallback implementation for standard protocols and provider integrations."
                 .into(),
         ),
+        icon_svg: Some(include_str!("assets/base.svg").into()),
         authors: vec!["Stravia".into()],
         canonical_format_version: stravia_vendor_sdk::CANONICAL_FORMAT_VERSION,
         kind: VendorKind::Fallback,

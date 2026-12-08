@@ -215,109 +215,109 @@ fn ja4(hello: &Hello) -> String {
 }
 
 #[test]
-fn clienthello_matches_independently_captured_fingerprints() {
-    let registry = ShapeRegistry::builtin().unwrap();
-    for (name, fixture, websocket, random_order) in [
-        (
-            "claude-code",
-            include_str!("fixtures/claude-code.json"),
-            false,
-            false,
-        ),
-        (
-            "antigravity",
-            include_str!("fixtures/antigravity-inference.json"),
-            false,
-            false,
-        ),
-        (
-            "antigravity",
-            include_str!("fixtures/antigravity-inference.repeat.json"),
-            false,
-            false,
-        ),
-        (
-            "antigravity-oauth",
-            include_str!("fixtures/antigravity-oauth.json"),
-            false,
-            false,
-        ),
-        (
-            "antigravity-oauth",
-            include_str!("fixtures/antigravity-oauth.repeat.json"),
-            false,
-            false,
-        ),
-        (
-            "bun",
-            include_str!("fixtures/bun-1.4.2-http.json"),
-            false,
-            false,
-        ),
-        (
-            "bun",
-            include_str!("fixtures/bun-1.4.2-ws.json"),
-            true,
-            false,
-        ),
-        (
-            "bun-1-3-14",
-            include_str!("fixtures/bun-1.3.14-http.json"),
-            false,
-            false,
-        ),
-        (
-            "bun-1-3-14",
-            include_str!("fixtures/bun-1.3.14-ws.json"),
-            true,
-            false,
-        ),
-        (
-            "codex-http",
-            include_str!("fixtures/codex-http.json"),
-            false,
-            false,
-        ),
-        (
-            "bun-1-4-4",
-            include_str!("fixtures/opencode-interactive.json"),
-            false,
-            false,
-        ),
-        (
-            "bun-1-4-4",
-            include_str!("fixtures/opencode-interactive.repeat.json"),
-            false,
-            false,
-        ),
-        (
-            "command-code",
-            include_str!("fixtures/command-code-interactive.json"),
-            false,
-            false,
-        ),
-        (
-            "devin",
-            include_str!("fixtures/devin-interactive.json"),
-            false,
-            true,
-        ),
-        (
-            "grok",
-            include_str!("fixtures/grok-interactive.json"),
-            false,
-            false,
-        ),
-        (
-            "codex-ws",
-            include_str!("fixtures/codex-ws.json"),
-            true,
-            true,
-        ),
-    ] {
-        let wire = capture_wire(registry.get(name).unwrap().tls_for("direct", websocket));
-        assert_wire_matches_fixture(name, &wire, fixture, random_order);
-    }
+fn plugin_shape_enforces_order_advertise_only_suites_and_raw_extensions() {
+    let base = Arc::new(ShapeRegistry::builtin().unwrap());
+    let shape: EgressShape = serde_json::from_value(serde_json::json!({
+        "name": "ordered-client",
+        "revision": 1,
+        "tls": {
+            "versions": ["1.2", "1.3"],
+            "cipher_suites": ["0x1302", "0x1303", "0x1301", "0xc02c", "0xc030", "0x009f"],
+            "advertise_only_cipher_suites": ["0x009f"],
+            "groups": ["X25519MLKEM768", "X25519", "secp256r1"],
+            "key_shares": ["X25519MLKEM768", "X25519"],
+            "signature_algorithms": ["0x0403", "0x0804", "0x0401"],
+            "extension_order": [65281, 0, 11, 10, 35, 16, 18, 13, 43, 45, 51, 23, 5],
+            "raw_extensions": [{ "type": 18, "data": "" }],
+            "renegotiation": "extension",
+            "ec_point_formats": [0],
+            "session_tickets": true,
+            "alpn": { "http": ["http/1.1"], "ws": [] }
+        },
+        "http1": {},
+        "http2": {},
+        "ws": { "over_h2": false }
+    }))
+    .unwrap();
+    let registry = base.with_plugin("test-component", &[shape]).unwrap();
+    let hello = capture(
+        registry
+            .get("plugin:ordered-client")
+            .unwrap()
+            .tls_for("direct", false),
+    );
+    assert_eq!(
+        hello.suites,
+        [0x1302, 0x1303, 0x1301, 0xc02c, 0xc030, 0x009f]
+    );
+    assert_eq!(
+        hello.extensions.iter().map(|e| e.0).collect::<Vec<_>>(),
+        [65281, 0, 11, 10, 35, 16, 18, 13, 43, 45, 51, 23, 5]
+    );
+    assert_eq!(u16_list(extension(&hello, 10)), [0x11ec, 29, 23]);
+    assert_eq!(u16_list(extension(&hello, 13)), [0x0403, 0x0804, 0x0401]);
+    assert_eq!(extension(&hello, 11), [1, 0]);
+    assert!(extension(&hello, 18).is_empty());
+    assert_eq!(
+        extension(&hello, 16),
+        [0, 9, 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1']
+    );
+}
+
+#[test]
+fn plugin_shape_supports_random_extension_order_and_empty_ws_alpn() {
+    let base = Arc::new(ShapeRegistry::builtin().unwrap());
+    let shape: EgressShape = serde_json::from_value(serde_json::json!({
+        "name": "ws-random-ext",
+        "revision": 1,
+        "tls": {
+            "versions": ["1.2", "1.3"],
+            "cipher_suites": ["0x1302", "0x1301", "0x1303", "0xc02c", "0xc02b", "0x00ff"],
+            "groups": ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"],
+            "key_shares": ["X25519MLKEM768", "X25519"],
+            "signature_algorithms": ["0x0503", "0x0403", "0x0804", "0x0401"],
+            "extension_order": "random",
+            "renegotiation": "scsv",
+            "ec_point_formats": [0],
+            "session_tickets": true,
+            "alpn": { "http": [], "ws": [] }
+        },
+        "http1": {},
+        "http2": {},
+        "ws": { "over_h2": false }
+    }))
+    .unwrap();
+    let registry = base.with_plugin("test-component", &[shape]).unwrap();
+    let hello = capture(
+        registry
+            .get("plugin:ws-random-ext")
+            .unwrap()
+            .tls_for("direct", true),
+    );
+    assert_eq!(
+        hello.suites,
+        [0x1302, 0x1301, 0x1303, 0xc02c, 0xc02b, 0x00ff]
+    );
+    assert!(hello.extensions.iter().all(|(id, _)| *id != 16));
+    assert_eq!(u16_list(extension(&hello, 10)), [0x11ec, 29, 23, 24]);
+    assert_eq!(
+        u16_list(extension(&hello, 13)),
+        [0x0503, 0x0403, 0x0804, 0x0401]
+    );
+}
+
+pub(crate) fn assert_wire_has_no_session_resumption(wire: &[u8]) {
+    let hello = parse_wire(wire);
+    let exts: Vec<u16> = hello.extensions.iter().map(|(id, _)| *id).collect();
+    assert!(!exts.contains(&35), "session_ticket (35) must be omitted");
+    assert!(
+        !exts.contains(&41),
+        "pre_shared_key (41) must not be offered"
+    );
+    assert!(
+        !exts.contains(&45),
+        "psk_key_exchange_modes (45) must be omitted"
+    );
 }
 
 pub(crate) fn assert_wire_server_name(wire: &[u8], host: &str) {
@@ -331,17 +331,61 @@ pub(crate) fn assert_wire_server_name(wire: &[u8], host: &str) {
 }
 
 #[test]
-fn bun_padding_tracks_sni_length_and_stays_zero_filled() {
-    let registry = ShapeRegistry::builtin().unwrap();
-    let config = registry.get("bun-1-3-14").unwrap().tls_for("direct", false);
-    let fixture = include_str!("fixtures/bun-1.3.14-http.json");
-    for (host, padding_len) in [("localhost", 239), ("opencode.ai", 237)] {
-        let wire = capture_wire_for_host(config.clone(), host);
-        assert_wire_server_name(&wire, host);
-        assert_eq!(wire.len() - 5, 512);
-        assert_eq!(extension(&parse_wire(&wire), 21), vec![0; padding_len]);
-        assert_wire_matches_fixture("bun-1-3-14", &wire, fixture, false);
-    }
+fn boringssl_padding_tracks_sni_length_and_stays_zero_filled() {
+    let base = Arc::new(ShapeRegistry::builtin().unwrap());
+    let shape: EgressShape = serde_json::from_value(serde_json::json!({
+        "name": "padded-client",
+        "revision": 1,
+        "tls": {
+            "versions": ["1.2", "1.3"],
+            "cipher_suites": [
+                "0x1301", "0x1302", "0x1303", "0xc02b", "0xc02f", "0xc02c", "0xc030",
+                "0xcca9", "0xcca8", "0xc009", "0xc013", "0xc00a", "0xc014", "0x009c",
+                "0x009d", "0x002f", "0x0035"
+            ],
+            "advertise_only_cipher_suites": [
+                "0xc009", "0xc013", "0xc00a", "0xc014", "0x009c", "0x009d", "0x002f", "0x0035"
+            ],
+            "groups": ["X25519", "secp256r1", "secp384r1"],
+            "key_shares": ["X25519"],
+            "signature_algorithms": [
+                "0x0403", "0x0804", "0x0401", "0x0503", "0x0805", "0x0501",
+                "0x0806", "0x0601", "0x0807", "0x0603", "0x0201"
+            ],
+            "extension_order": [0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43],
+            "raw_extensions": [{ "type": 18, "data": "" }],
+            "padding": "boringssl",
+            "renegotiation": "extension",
+            "ec_point_formats": [0],
+            "session_tickets": true,
+            "alpn": { "http": ["http/1.1"], "ws": ["http/1.1"] }
+        },
+        "http1": {},
+        "http2": {},
+        "ws": { "over_h2": false }
+    }))
+    .unwrap();
+    let registry = base.with_plugin("test-component", &[shape]).unwrap();
+    let config = registry
+        .get("plugin:padded-client")
+        .unwrap()
+        .tls_for("direct", false);
+    let wire_short = capture_wire_for_host(config.clone(), "localhost");
+    let wire_long = capture_wire_for_host(config, "example.invalid");
+    assert_wire_server_name(&wire_short, "localhost");
+    assert_wire_server_name(&wire_long, "example.invalid");
+    assert_eq!(wire_short.len() - 5, 512);
+    assert_eq!(wire_long.len() - 5, 512);
+    let parsed_short = parse_wire(&wire_short);
+    let parsed_long = parse_wire(&wire_long);
+    let pad_short = extension(&parsed_short, 21);
+    let pad_long = extension(&parsed_long, 21);
+    assert!(pad_short.iter().all(|b| *b == 0));
+    assert!(pad_long.iter().all(|b| *b == 0));
+    assert_eq!(
+        pad_short.len() - pad_long.len(),
+        "example.invalid".len() - "localhost".len()
+    );
 }
 
 pub(crate) fn assert_wire_matches_fixture(
@@ -456,19 +500,7 @@ pub(crate) fn assert_wire_matches_fixture(
 #[test]
 fn builtin_shapes_load_and_are_isolated_by_proxy_and_protocol() {
     let registry = ShapeRegistry::builtin().unwrap();
-    for name in [
-        "default",
-        "claude-code",
-        "bun",
-        "bun-1-3-14",
-        "bun-1-4-4",
-        "antigravity",
-        "antigravity-oauth",
-        "codex-http",
-        "codex-ws",
-    ] {
-        assert!(registry.get(name).is_some());
-    }
+    assert!(registry.get("default").is_some());
     assert!(registry.get("missing").is_none());
     let shape = registry.get("default").unwrap();
     let http = shape.tls_for("direct", false);
@@ -479,95 +511,6 @@ fn builtin_shapes_load_and_are_isolated_by_proxy_and_protocol() {
     assert_eq!(
         shape.tls_for("direct", true).alpn_protocols,
         [b"http/1.1".to_vec()]
-    );
-}
-
-#[test]
-fn captured_claude_hello_matches_order_and_declared_algorithms() {
-    let registry = ShapeRegistry::builtin().unwrap();
-    let hello = capture(
-        registry
-            .get("claude-code")
-            .unwrap()
-            .tls_for("direct", false),
-    );
-    assert_eq!(
-        hello.suites,
-        [
-            0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc009, 0xc013,
-            0xc00a, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035
-        ]
-    );
-    assert_eq!(
-        hello.extensions.iter().map(|e| e.0).collect::<Vec<_>>(),
-        [0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43]
-    );
-    assert_eq!(u16_list(extension(&hello, 10)), [0x11ec, 29, 23, 24]);
-    assert_eq!(
-        u16_list(extension(&hello, 13)),
-        [
-            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0807, 0x0603, 0x0201
-        ]
-    );
-    assert_eq!(extension(&hello, 11), [1, 0]);
-    assert!(extension(&hello, 18).is_empty());
-    assert_eq!(
-        extension(&hello, 16),
-        [0, 9, 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1']
-    );
-}
-
-#[test]
-fn captured_codex_http_hello_keeps_unimplemented_offers_without_implementing_them() {
-    let registry = ShapeRegistry::builtin().unwrap();
-    let hello = capture(registry.get("codex-http").unwrap().tls_for("direct", false));
-    assert_eq!(
-        hello.suites,
-        [
-            0x1302, 0x1303, 0x1301, 0xc02c, 0xc030, 0x009f, 0xcca9, 0xcca8, 0xccaa, 0xc02b, 0xc02f,
-            0x009e, 0xc024, 0xc028, 0x006b, 0xc023, 0xc027, 0x0067, 0xc00a, 0xc014, 0x0039, 0xc009,
-            0xc013, 0x0033, 0x009d, 0x009c, 0x003d, 0x003c, 0x0035, 0x002f
-        ]
-    );
-    assert_eq!(
-        hello.extensions.iter().map(|e| e.0).collect::<Vec<_>>(),
-        [65281, 0, 11, 10, 35, 22, 23, 13, 43, 45, 51]
-    );
-    assert_eq!(
-        u16_list(extension(&hello, 10)),
-        [0x11ec, 29, 23, 30, 24, 25, 256, 257]
-    );
-    assert_eq!(
-        u16_list(extension(&hello, 13)),
-        [
-            0x0905, 0x0906, 0x0904, 0x0403, 0x0503, 0x0603, 0x0807, 0x0808, 0x081a, 0x081b, 0x081c,
-            0x0809, 0x080a, 0x080b, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0303, 0x0301,
-            0x0302, 0x0402, 0x0502, 0x0602
-        ]
-    );
-    assert!(extension(&hello, 22).is_empty());
-}
-
-#[test]
-fn captured_codex_ws_hello_has_no_alpn_and_random_extension_order() {
-    let registry = ShapeRegistry::builtin().unwrap();
-    let hello = capture(registry.get("codex-ws").unwrap().tls_for("direct", true));
-    assert_eq!(
-        hello.suites,
-        [
-            0x1302, 0x1301, 0x1303, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0x00ff
-        ]
-    );
-    let mut ids = hello.extensions.iter().map(|e| e.0).collect::<Vec<_>>();
-    ids.sort_unstable();
-    assert_eq!(ids, [0, 5, 10, 11, 13, 23, 35, 43, 45, 51]);
-    assert_eq!(u16_list(extension(&hello, 10)), [0x11ec, 29, 23, 24]);
-    assert_eq!(
-        u16_list(extension(&hello, 13)),
-        [
-            0x0503, 0x0403, 0x0603, 0x0807, 0x0806, 0x0805, 0x0804, 0x0601, 0x0501, 0x0401, 0x0904,
-            0x0905, 0x0906
-        ]
     );
 }
 
@@ -679,14 +622,39 @@ fn plugin_shape_compilation_fails_closed() {
 }
 
 #[test]
-fn antigravity_oauth_shape_matches_go_h2_capture() {
+fn plugin_h2_shape_compiles_settings_order_pseudo_headers_and_early_frames() {
     use rama_http_types::proto::h2::{
         PseudoHeader,
         frame::{EarlyFrame, SettingId},
     };
 
-    let registry = ShapeRegistry::builtin().unwrap();
-    let shape = registry.get("antigravity-oauth").unwrap();
+    let base = Arc::new(ShapeRegistry::builtin().unwrap());
+    let shape: EgressShape = serde_json::from_value(serde_json::json!({
+        "name": "custom-h2",
+        "revision": 1,
+        "tls": {
+            "versions": ["1.2", "1.3"],
+            "session_tickets": false,
+            "alpn": { "http": ["h2", "http/1.1"], "ws": ["http/1.1"] }
+        },
+        "http1": {},
+        "http2": {
+            "settings": [
+                ["ENABLE_PUSH", 0],
+                ["INITIAL_WINDOW_SIZE", 4194304],
+                ["MAX_FRAME_SIZE", 1048576],
+                ["MAX_HEADER_LIST_SIZE", 10485760]
+            ],
+            "early_frames": [
+                { "type": "window_update", "stream_id": 0, "increment": 1073741824 }
+            ],
+            "pseudo_order": ["a", "m", "p", "s"]
+        },
+        "ws": { "over_h2": false }
+    }))
+    .unwrap();
+    let registry = base.with_plugin("test-component", &[shape]).unwrap();
+    let shape = registry.get("plugin:custom-h2").unwrap();
     assert_eq!(
         shape.tls_for("direct", false).alpn_protocols,
         [b"h2".to_vec(), b"http/1.1".to_vec()]

@@ -242,7 +242,7 @@ impl HostServices for LoopbackServices {
                 .iter()
                 .find(|(k, _)| *k == net::keys::SHAPE)
                 .map(|(_, v)| v),
-            Some("codex-http")
+            Some("plugin:codex-http")
         );
         let url = url::Url::parse(&request.url).unwrap();
         assert_eq!(url.host_str(), Some("127.0.0.1"));
@@ -1046,7 +1046,7 @@ impl HostServices for MockServices {
                 .find(|(k, _)| *k == key)
                 .map(|(_, v)| v.to_owned())
         };
-        assert_eq!(get(net::keys::SHAPE).as_deref(), Some("codex-ws"));
+        assert_eq!(get(net::keys::SHAPE).as_deref(), Some("plugin:codex-ws"));
         let continuation_id = get(net::keys::CONTINUATION);
         let continuation_requested = continuation_id.is_some();
         self.recorded.connections.lock().push(ConnectionRecord {

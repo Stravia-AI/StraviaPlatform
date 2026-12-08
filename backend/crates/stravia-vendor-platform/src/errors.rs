@@ -1,5 +1,5 @@
-//! Host-native upstream HTTP error classification, Retry-After parsing,
-//! OAuth token error classification, and Anthropic protected-reasoning detection.
+//! Vendor-agnostic host-native upstream HTTP error classification, Retry-After
+//! parsing, and OAuth token error classification.
 
 use std::time::Duration;
 
@@ -7,14 +7,6 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use stravia_protocol_contract::protocol::ir::{AiError, AiErrorKind};
 use stravia_vendor_sdk::{ErrorKind, PluginError, net::Fields};
-
-fn plugin_error(kind: ErrorKind, message: impl Into<String>) -> PluginError {
-    PluginError {
-        kind,
-        message: message.into(),
-        upstream_status: None,
-    }
-}
 
 fn model_error_with_facts(
     kind: AiErrorKind,
@@ -27,31 +19,6 @@ fn model_error_with_facts(
         message: message.into(),
         upstream_status: status,
     }
-}
-
-/// Anthropic Messages protected-reasoning rejection detection.
-pub fn classify_anthropic_error(value: &Value, saw_response_event: bool) -> Option<PluginError> {
-    if saw_response_event {
-        return None;
-    }
-    if value.pointer("/error/type").and_then(Value::as_str) != Some("invalid_request_error") {
-        return None;
-    }
-    let message = value
-        .pointer("/error/message")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    anthropic_protected_reasoning_message(message).then(|| {
-        plugin_error(
-            ErrorKind::ProtectedReasoningRejected,
-            "Anthropic rejected protected reasoning replay",
-        )
-    })
-}
-
-pub fn anthropic_protected_reasoning_message(message: &str) -> bool {
-    message.contains("Invalid `signature` in `thinking` block")
-        || (message.contains("redacted_thinking") && message.to_lowercase().contains("invalid"))
 }
 
 /// Token endpoints only prove revoked authorization with an explicit OAuth
@@ -109,46 +76,13 @@ pub fn upstream_error(status: u16, headers: &Fields, body: &[u8]) -> PluginError
         };
     }
 
-    let kind = if status == 429 && anthropic_subscription_exhausted(headers) {
-        AiErrorKind::QuotaExceeded
-    } else {
-        AiError::kind_from_status(status, Some(&value))
-    };
+    let kind = AiError::kind_from_status(status, Some(&value));
     let message = if AiError::is_request_error_evidence(&kind, Some(&value)) {
         value.to_string()
     } else {
         message
     };
     model_error_with_facts(kind, Some(status), retry_after(headers), message)
-}
-
-fn anthropic_subscription_exhausted(headers: &Fields) -> bool {
-    let header = |name: &str| {
-        headers
-            .iter()
-            .find(|field| field.name.eq_ignore_ascii_case(name))
-            .and_then(|field| std::str::from_utf8(&field.bytes).ok())
-            .map(str::trim)
-    };
-    let (status_header, utilization_header) =
-        match header("anthropic-ratelimit-unified-representative-claim") {
-            Some("five_hour") => (
-                "anthropic-ratelimit-unified-5h-status",
-                "anthropic-ratelimit-unified-5h-utilization",
-            ),
-            Some("seven_day") => (
-                "anthropic-ratelimit-unified-7d-status",
-                "anthropic-ratelimit-unified-7d-utilization",
-            ),
-            _ => return false,
-        };
-    header(status_header) == Some("rejected")
-        && header(utilization_header)
-            .and_then(|value| value.parse::<f64>().ok())
-            .is_some_and(|value| value.is_finite() && value >= 1.0)
-        && header("anthropic-ratelimit-unified-overage-status") == Some("rejected")
-        && header("anthropic-ratelimit-unified-overage-disabled-reason")
-            == Some("org_level_disabled")
 }
 
 fn retry_after(headers: &Fields) -> Option<Duration> {
@@ -260,82 +194,6 @@ mod tests {
             Some(AiErrorKind::RateLimitError)
         );
         assert_eq!(rate_limit.kind.retry_after(), Some(Duration::from_secs(7)));
-    }
-
-    #[test]
-    fn claude_subscription_allowance_exhaustion_is_quota() {
-        let body =
-            br#"{"type":"error","error":{"type":"rate_limit_error","message":"Usage limit reached"}}"#;
-        let headers = vec![
-            (
-                "anthropic-ratelimit-unified-5h-status".into(),
-                "rejected".into(),
-            ),
-            (
-                "anthropic-ratelimit-unified-5h-utilization".into(),
-                "1.0".into(),
-            ),
-            (
-                "anthropic-ratelimit-unified-representative-claim".into(),
-                "five_hour".into(),
-            ),
-            (
-                "anthropic-ratelimit-unified-reset".into(),
-                "1790768400".into(),
-            ),
-            (
-                "anthropic-ratelimit-unified-overage-status".into(),
-                "rejected".into(),
-            ),
-            (
-                "anthropic-ratelimit-unified-overage-disabled-reason".into(),
-                "org_level_disabled".into(),
-            ),
-            ("retry-after".into(), "11450".into()),
-        ];
-        let error = err(429, &headers, body);
-        assert_eq!(
-            error.kind.model_error_kind(),
-            Some(AiErrorKind::QuotaExceeded)
-        );
-        assert_eq!(error.upstream_status, Some(429));
-        assert_eq!(error.kind.retry_after(), Some(Duration::from_secs(11450)));
-        let mut weekly = headers.clone();
-        weekly[0].0 = "anthropic-ratelimit-unified-7d-status".into();
-        weekly[1].0 = "anthropic-ratelimit-unified-7d-utilization".into();
-        weekly[2].1 = "seven_day".into();
-        assert_eq!(
-            err(429, &weekly, body).kind.model_error_kind(),
-            Some(AiErrorKind::QuotaExceeded)
-        );
-        weekly[1].1 = "0.9".into();
-        assert_eq!(
-            err(429, &weekly, body).kind.model_error_kind(),
-            Some(AiErrorKind::RateLimitError)
-        );
-        let normalized = headers
-            .iter()
-            .map(|(name, value)| (name.to_ascii_uppercase(), format!(" {value} ")))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            err(429, &normalized, body).kind.model_error_kind(),
-            Some(AiErrorKind::QuotaExceeded)
-        );
-        for status in [400, 403, 503] {
-            let error = err(status, &headers, body);
-            assert_ne!(
-                error.kind.model_error_kind(),
-                Some(AiErrorKind::QuotaExceeded)
-            );
-        }
-        for omitted in [0, 1, 2, 4, 5] {
-            let mut ambiguous = headers.clone();
-            ambiguous.remove(omitted);
-            assert_eq!(
-                err(429, &ambiguous, body).kind.model_error_kind(),
-                Some(AiErrorKind::RateLimitError)
-            );
-        }
     }
 
     #[test]

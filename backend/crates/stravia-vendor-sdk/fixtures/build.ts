@@ -76,7 +76,7 @@ for (const profile of capabilityProfiles) {
     STRAVIA_CAPABILITY_PROFILE: profile,
   })
 }
-const managementProfiles = ['v1', 'v2', 'v3', 'other']
+const managementProfiles = ['v1', 'v2', 'v3', 'other', 'core-test']
 for (const profile of managementProfiles) {
   await buildFixture('management-contract', 'stravia_vendor_management_contract_fixture', `management-${profile}`, {
     STRAVIA_FIXTURE_PROFILE: profile,

@@ -857,10 +857,6 @@ function shortProtocolLabel(raw: string): string {
       return 'watsonx.ai'
     case 'gateway-language-model':
       return 'Vercel AI Gateway'
-    case 'command-code':
-      return 'Command Code'
-    case 'devin-connect':
-      return 'Devin'
     default:
       return protocolDisplayName(raw) ?? raw
   }

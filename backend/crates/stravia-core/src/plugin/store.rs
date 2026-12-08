@@ -183,6 +183,21 @@ pub(crate) struct InstalledPlugin {
     pub origin: Option<String>,
 }
 
+impl InstalledPlugin {
+    pub(crate) fn is_fallback(&self) -> bool {
+        self.descriptor.contains("\"kind\":\"fallback\"")
+    }
+}
+
+pub(super) fn resolve_installed_plugin<'a>(
+    installed: &'a BTreeMap<String, InstalledPlugin>,
+    vendor_id: &str,
+) -> Option<&'a InstalledPlugin> {
+    installed
+        .get(vendor_id)
+        .or_else(|| installed.values().find(|plugin| plugin.is_fallback()))
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct DataReset {
     pub provider_id: String,
@@ -227,7 +242,7 @@ fn parse_install_origin(
         .transpose()
 }
 
-const ATOMIC_LOAD_SQL: &str = "WITH args AS (SELECT CAST($1 AS TEXT) AS provider_id, CAST($2 AS TEXT) AS vendor_id, CAST($3 AS TEXT) AS principal, CAST($4 AS TEXT) AS admission_id, CAST($5 AS TEXT) AS lease_id, CAST($6 AS TEXT) AS cell_key, CAST($7 AS BIGINT) AS now_ms, CAST($8 AS BIGINT) AS fence) SELECT v.data_epoch, c.revision, c.payload, c.journal_head FROM args a JOIN providers p ON p.id=a.provider_id AND p.vendor=a.vendor_id JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),'base') LEFT JOIN vendor_atomic_cells c ON c.provider_id=a.provider_id AND c.vendor_id=a.vendor_id AND c.principal=a.principal AND c.admission_id=a.admission_id AND c.cell_key=a.cell_key WHERE (a.fence IS NULL OR EXISTS (SELECT 1 FROM vendor_atomic_provider_fences f WHERE f.provider_id=a.provider_id AND f.generation=a.fence)) AND (a.principal='' OR EXISTS (SELECT 1 FROM vendor_atomic_leases l WHERE l.principal=a.principal AND l.admission_id=a.admission_id AND l.lease_id=a.lease_id AND l.expires_at_ms>a.now_ms))";
+const ATOMIC_LOAD_SQL: &str = "WITH args AS (SELECT CAST($1 AS TEXT) AS provider_id, CAST($2 AS TEXT) AS vendor_id, CAST($3 AS TEXT) AS principal, CAST($4 AS TEXT) AS admission_id, CAST($5 AS TEXT) AS lease_id, CAST($6 AS TEXT) AS cell_key, CAST($7 AS BIGINT) AS now_ms, CAST($8 AS BIGINT) AS fence) SELECT v.data_epoch, c.revision, c.payload, c.journal_head FROM args a JOIN providers p ON p.id=a.provider_id AND p.vendor=a.vendor_id JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) LEFT JOIN vendor_atomic_cells c ON c.provider_id=a.provider_id AND c.vendor_id=a.vendor_id AND c.principal=a.principal AND c.admission_id=a.admission_id AND c.cell_key=a.cell_key WHERE (a.fence IS NULL OR EXISTS (SELECT 1 FROM vendor_atomic_provider_fences f WHERE f.provider_id=a.provider_id AND f.generation=a.fence)) AND (a.principal='' OR EXISTS (SELECT 1 FROM vendor_atomic_leases l WHERE l.principal=a.principal AND l.admission_id=a.admission_id AND l.lease_id=a.lease_id AND l.expires_at_ms>a.now_ms))";
 
 fn atomic_load_result(
     row: Option<AtomicLoadRow>,
@@ -257,7 +272,7 @@ type BoundaryRow = (
     Option<Vec<u8>>,
 );
 
-const BOUNDARY_CANDIDATES_SQL: &str = "WITH RECURSIVE args AS (SELECT CAST($1 AS TEXT) AS vendor_id, CAST($2 AS TEXT) AS provider_id, CAST($3 AS TEXT) AS principal, CAST($4 AS TEXT) AS admission_id, CAST($5 AS TEXT) AS lease_id, CAST($6 AS BIGINT) AS now_ms), valid AS (SELECT g.boundary_head FROM args a JOIN providers p ON p.id=a.provider_id AND p.vendor=a.vendor_id JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),'base') JOIN vendor_atomic_lineages g ON g.principal=a.principal AND g.admission_id=a.admission_id JOIN vendor_atomic_leases l ON l.principal=g.principal AND l.admission_id=g.admission_id AND l.lease_id=a.lease_id AND l.expires_at_ms>a.now_ms), chain AS (SELECT f.*, 0 AS depth FROM vendor_atomic_boundary_facts f JOIN valid v ON f.node_id=v.boundary_head JOIN args a ON f.principal=a.principal UNION ALL SELECT f.*, c.depth+1 FROM vendor_atomic_boundary_facts f JOIN chain c ON f.node_id=c.previous_id JOIN args a ON f.principal=a.principal) SELECT c.boundary_id,c.window_id,c.source_admission_id,c.source_item_gap,c.source_unit_gap,c.prefix_hash,c.controls_hash FROM valid v CROSS JOIN args a LEFT JOIN chain c ON c.vendor_id=a.vendor_id AND c.provider_id=a.provider_id AND c.provider_fence=(SELECT generation FROM vendor_atomic_provider_fences WHERE provider_id=a.provider_id) ORDER BY c.depth DESC";
+const BOUNDARY_CANDIDATES_SQL: &str = "WITH RECURSIVE args AS (SELECT CAST($1 AS TEXT) AS vendor_id, CAST($2 AS TEXT) AS provider_id, CAST($3 AS TEXT) AS principal, CAST($4 AS TEXT) AS admission_id, CAST($5 AS TEXT) AS lease_id, CAST($6 AS BIGINT) AS now_ms), valid AS (SELECT g.boundary_head FROM args a JOIN providers p ON p.id=a.provider_id AND p.vendor=a.vendor_id JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) JOIN vendor_atomic_lineages g ON g.principal=a.principal AND g.admission_id=a.admission_id JOIN vendor_atomic_leases l ON l.principal=g.principal AND l.admission_id=g.admission_id AND l.lease_id=a.lease_id AND l.expires_at_ms>a.now_ms), chain AS (SELECT f.*, 0 AS depth FROM vendor_atomic_boundary_facts f JOIN valid v ON f.node_id=v.boundary_head JOIN args a ON f.principal=a.principal UNION ALL SELECT f.*, c.depth+1 FROM vendor_atomic_boundary_facts f JOIN chain c ON f.node_id=c.previous_id JOIN args a ON f.principal=a.principal) SELECT c.boundary_id,c.window_id,c.source_admission_id,c.source_item_gap,c.source_unit_gap,c.prefix_hash,c.controls_hash FROM valid v CROSS JOIN args a LEFT JOIN chain c ON c.vendor_id=a.vendor_id AND c.provider_id=a.provider_id AND c.provider_fence=(SELECT generation FROM vendor_atomic_provider_fences WHERE provider_id=a.provider_id) ORDER BY c.depth DESC";
 
 fn decode_boundary_rows(
     rows: Vec<BoundaryRow>,
@@ -1508,7 +1523,7 @@ impl PluginStore {
         provider: &str,
         epoch: i64,
     ) -> Result<i64, PluginStorageError> {
-        const EXISTING: &str = "SELECT v.data_epoch, f.generation FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),'base') LEFT JOIN vendor_atomic_provider_fences f ON f.provider_id=p.id WHERE p.id=$1 AND p.vendor=$2";
+        const EXISTING: &str = "SELECT v.data_epoch, f.generation FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) LEFT JOIN vendor_atomic_provider_fences f ON f.provider_id=p.id WHERE p.id=$1 AND p.vendor=$2";
         macro_rules! open {
             ($pool:expr, $gate:literal, $revision:literal, $pg:expr) => {{
                 // The snapshot validates owner, epoch and fence together. A later reset
@@ -1526,7 +1541,7 @@ impl PluginStore {
                 if $pg {
                     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('provider:' || $1),hashtext($2))").bind(vendor).bind(provider).execute(&mut *tx).await.map_err(storage_error)?;
                 }
-                let valid: Option<i64> = sqlx::query_scalar("SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),'base') WHERE p.id=$1 AND p.vendor=$2")
+                let valid: Option<i64> = sqlx::query_scalar("SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) WHERE p.id=$1 AND p.vendor=$2")
                     .bind(provider).bind(vendor).fetch_optional(&mut *tx).await.map_err(storage_error)?;
                 if valid != Some(epoch) { return Err(PluginStorageError::StaleOperation); }
                 let existing: Option<i64> = sqlx::query_scalar("SELECT generation FROM vendor_atomic_provider_fences WHERE provider_id=$1").bind(provider).fetch_optional(&mut *tx).await.map_err(storage_error)?;
@@ -1550,10 +1565,7 @@ impl PluginStore {
                 }
                 {
                     let data = store.data.read().await;
-                    let valid = data
-                        .installed
-                        .get(vendor)
-                        .or_else(|| data.installed.get("base"))
+                    let valid = resolve_installed_plugin(&data.installed, vendor)
                         .is_some_and(|v| v.data_epoch == epoch);
                     if !valid {
                         return Err(PluginStorageError::StaleOperation);
@@ -1563,10 +1575,7 @@ impl PluginStore {
                     }
                 }
                 let mut data = store.data.write().await;
-                let valid = data
-                    .installed
-                    .get(vendor)
-                    .or_else(|| data.installed.get("base"))
+                let valid = resolve_installed_plugin(&data.installed, vendor)
                     .is_some_and(|v| v.data_epoch == epoch);
                 if !valid {
                     return Err(PluginStorageError::StaleOperation);
@@ -1605,7 +1614,7 @@ impl PluginStore {
         epoch: i64,
         fence: i64,
     ) -> Result<(), PluginStorageError> {
-        const SQL: &str = "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),'base') JOIN vendor_atomic_provider_fences f ON f.provider_id=p.id WHERE p.id=$1 AND p.vendor=$2 AND f.generation=$3";
+        const SQL: &str = "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) JOIN vendor_atomic_provider_fences f ON f.provider_id=p.id WHERE p.id=$1 AND p.vendor=$2 AND f.generation=$3";
         let valid = match &self.backend {
             PluginStoreBackend::Memory(store) => {
                 let providers = store.providers.read().await;
@@ -1613,10 +1622,7 @@ impl PluginStore {
                 providers
                     .iter()
                     .any(|p| p.id == provider && p.vendor.as_deref() == Some(vendor))
-                    && data
-                        .installed
-                        .get(vendor)
-                        .or_else(|| data.installed.get("base"))
+                    && resolve_installed_plugin(&data.installed, vendor)
                         .is_some_and(|v| v.data_epoch == epoch)
                     && data.atomic_provider_fences.get(provider) == Some(&fence)
             }
@@ -1663,10 +1669,7 @@ impl PluginStore {
                 if !providers
                     .iter()
                     .any(|p| p.id == provider && p.vendor.as_deref() == Some(vendor))
-                    || data
-                        .installed
-                        .get(vendor)
-                        .or_else(|| data.installed.get("base"))
+                    || resolve_installed_plugin(&data.installed, vendor)
                         .is_none()
                     || !data
                         .atomic_leases
@@ -2479,10 +2482,7 @@ impl PluginStore {
                         .find(|p| p.id == provider_id)
                         .and_then(|p| p.vendor.as_deref())
                         == Some(vendor_id);
-                    let epoch = data
-                        .installed
-                        .get(vendor_id)
-                        .or_else(|| data.installed.get("base"))
+                    let epoch = resolve_installed_plugin(&data.installed, vendor_id)
                         .is_some_and(|v| v.data_epoch == data_epoch);
                     if !owner
                         || !epoch
@@ -2602,10 +2602,7 @@ impl PluginStore {
                     .find(|p| p.id == provider_id)
                     .and_then(|p| p.vendor.as_deref())
                     == Some(vendor_id);
-                let epoch = data
-                    .installed
-                    .get(vendor_id)
-                    .or_else(|| data.installed.get("base"))
+                let epoch = resolve_installed_plugin(&data.installed, vendor_id)
                     .is_some_and(|v| v.data_epoch == data_epoch);
                 if !owner
                     || !epoch
@@ -2678,14 +2675,14 @@ impl PluginStore {
             PluginStoreBackend::Sqlite(pool) => sql!(
                 pool,
                 "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
-                "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),'base') WHERE p.id=$1 AND p.vendor=$2",
+                "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) WHERE p.id=$1 AND p.vendor=$2",
                 "UPDATE vendor_atomic_revision SET revision=revision+1 WHERE id=1 RETURNING revision",
                 false
             ),
             PluginStoreBackend::Postgres(pool) => sql!(
                 pool,
                 "SELECT pg_advisory_xact_lock_shared(7342179085017261)",
-                "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),'base') WHERE p.id=$1 AND p.vendor=$2 FOR SHARE OF p,v",
+                "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) WHERE p.id=$1 AND p.vendor=$2 FOR SHARE OF p,v",
                 "SELECT nextval('vendor_atomic_revision_seq')",
                 true
             ),
@@ -2739,7 +2736,7 @@ impl PluginStore {
     ) -> Result<(), PluginStorageError> {
         const SQL: &str = "INSERT INTO vendor_private_state (provider_id,vendor_id,format_version,payload,updated_at)
     SELECT p.id,p.vendor,$4,$5,$6 FROM providers p
-    JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT d.vendor_id FROM vendor_plugins d WHERE d.vendor_id=p.vendor),'base')
+    JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT d.vendor_id FROM vendor_plugins d WHERE d.vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1))
     WHERE p.id=$1 AND p.vendor=$2 AND v.data_epoch=$3
     ON CONFLICT(provider_id) DO UPDATE SET vendor_id=excluded.vendor_id,format_version=excluded.format_version,payload=excluded.payload,updated_at=excluded.updated_at";
         macro_rules! write {
@@ -2782,10 +2779,7 @@ impl PluginStore {
                     .find(|provider| provider.id == provider_id)
                     .and_then(|provider| provider.vendor.as_deref())
                     == Some(vendor_id);
-                let epoch_matches = data
-                    .installed
-                    .get(vendor_id)
-                    .or_else(|| data.installed.get("base"))
+                let epoch_matches = resolve_installed_plugin(&data.installed, vendor_id)
                     .is_some_and(|installed| installed.data_epoch == data_epoch);
                 if !owner_matches || !epoch_matches {
                     return Err(PluginStorageError::StaleOperation);
@@ -2802,11 +2796,11 @@ impl PluginStore {
             }
             PluginStoreBackend::Sqlite(pool) => write!(
                 pool,
-                "SELECT data_epoch FROM vendor_plugins WHERE vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=$1),'base')"
+                "SELECT data_epoch FROM vendor_plugins WHERE vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=$1),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1))"
             ),
             PluginStoreBackend::Postgres(pool) => write!(
                 pool,
-                "SELECT data_epoch FROM vendor_plugins WHERE vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=$1),'base') FOR SHARE"
+                "SELECT data_epoch FROM vendor_plugins WHERE vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=$1),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) FOR SHARE"
             ),
         }
     }

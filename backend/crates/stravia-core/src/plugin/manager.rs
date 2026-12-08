@@ -318,6 +318,45 @@ impl VendorPlugins {
     /// executing, while `descriptors()`/creation paths hide it. `seeded` carries
     /// the retired set restored from disk at bootstrap. Returns the retired
     /// profiles for the host to persist.
+    pub(crate) fn has_fallback_package(&self) -> bool {
+        self.entries
+            .read()
+            .values()
+            .any(|entry| entry_is_fallback(entry))
+    }
+
+    pub(crate) fn is_fallback_package(&self, vendor_id: &str) -> bool {
+        self.entries
+            .read()
+            .get(vendor_id)
+            .is_some_and(entry_is_fallback)
+            || self
+                .bundled
+                .plugins
+                .get(vendor_id)
+                .is_some_and(|bundle| bundle.loaded.descriptor().kind == VendorKind::Fallback)
+    }
+
+    pub(crate) fn package_icon_svg(&self, package_id: &str) -> Option<String> {
+        let entries = self.entries.read();
+        let entry = entries.get(package_id)?;
+        let loaded = entry.loaded.as_ref()?;
+        descriptor_icon_svg(loaded.component.descriptor())
+    }
+
+    pub(crate) fn acquire_fallback_package(
+        &self,
+    ) -> anyhow::Result<(AdmittedPlugin, Arc<VendorOperation>, i64)> {
+        let package_id = {
+            let entries = self.entries.read();
+            entries
+                .iter()
+                .find_map(|(id, entry)| entry_is_fallback(entry).then(|| id.clone()))
+                .ok_or_else(|| anyhow::anyhow!("fallback vendor plugin is not installed"))?
+        };
+        self.acquire_package(&package_id)
+    }
+
     pub(crate) fn apply_catalog_overlay(
         &self,
         providers: Vec<ProviderDescriptor>,
@@ -325,12 +364,13 @@ impl VendorPlugins {
     ) -> anyhow::Result<Vec<ProviderDescriptor>> {
         let mut entries = self.entries.write();
         let entry = entries
-            .get_mut("base")
-            .ok_or_else(|| anyhow::anyhow!("base vendor plugin is not installed"))?;
+            .values_mut()
+            .find(|entry| entry_is_fallback(entry))
+            .ok_or_else(|| anyhow::anyhow!("fallback vendor plugin is not installed"))?;
         let loaded = entry
             .loaded
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("base vendor plugin is unavailable"))?;
+            .ok_or_else(|| anyhow::anyhow!("fallback vendor plugin is unavailable"))?;
         let fresh: BTreeSet<String> = providers
             .iter()
             .map(|profile| profile.provider_id.clone())
@@ -367,24 +407,26 @@ impl VendorPlugins {
     /// Whether `vendor_id` resolves to a retired catalog profile — still
     /// admitted for existing connections but unavailable for new ones. A
     /// dedicated package installed for the same id takes over entirely and is
-    /// never shadowed by the base retired set.
+    /// never shadowed by the fallback retired set.
     pub(crate) fn is_retired_profile(&self, vendor_id: &str) -> bool {
         let entries = self.entries.read();
         if entries.contains_key(vendor_id) {
             return false;
         }
         entries
-            .get("base")
+            .values()
+            .find(|entry| entry_is_fallback(entry))
             .is_some_and(|entry| entry.retired_profiles.contains(vendor_id))
     }
 
     pub(crate) fn descriptors(&self) -> Vec<ProviderDescriptor> {
         let entries = self.entries.read();
         let mut descriptors = Vec::new();
-        for (package_id, entry) in entries.iter() {
+        for entry in entries.values() {
             let Some(loaded) = &entry.loaded else {
                 continue;
             };
+            let is_fallback = entry_is_fallback(entry);
             descriptors.extend(
                 loaded
                     .component
@@ -392,7 +434,7 @@ impl VendorPlugins {
                     .providers
                     .iter()
                     .filter(|profile| {
-                        package_id != "base"
+                        !is_fallback
                             || (!entries.contains_key(&profile.provider_id)
                                 && !entry.retired_profiles.contains(&profile.provider_id))
                     })
@@ -407,7 +449,7 @@ impl VendorPlugins {
     pub(crate) fn provider_metadata(&self, selectable_only: bool) -> Vec<ProviderMetadata> {
         let entries = self.entries.read();
         let installed: BTreeSet<&str> = entries.keys().map(String::as_str).collect();
-        let mut base = None;
+        let mut fallback = None;
         let mut retired = BTreeSet::new();
         let mut external = Vec::new();
         for (package_id, entry) in entries.iter() {
@@ -422,20 +464,22 @@ impl VendorPlugins {
                 },
                 profiles: descriptor.providers.clone(),
             };
-            if package_id == "base" {
+            if descriptor.kind == VendorKind::Fallback {
                 retired.clone_from(&entry.retired_profiles);
-                base = Some(package);
+                fallback = Some(package);
             } else {
                 external.push(package);
             }
         }
         if selectable_only {
-            provider_metadata(base, external, &installed, &retired)
+            provider_metadata(fallback, external, &installed, &retired)
         } else {
             let mut cards = Vec::new();
-            for package in base.into_iter().chain(external) {
+            let fallback_id = fallback.as_ref().map(|package| package.source.id.clone());
+            for package in fallback.into_iter().chain(external) {
+                let is_fallback = fallback_id.as_deref() == Some(package.source.id.as_str());
                 for profile in package.profiles {
-                    if package.source.id == "base"
+                    if is_fallback
                         && (installed.contains(profile.provider_id.as_str())
                             || retired.contains(&profile.provider_id))
                     {
@@ -521,8 +565,8 @@ impl VendorPlugins {
         expected_canonical_format_version: u32,
     ) -> anyhow::Result<PluginPreview> {
         anyhow::ensure!(
-            expected_vendor != "base",
-            "the base plugin cannot be installed from the marketplace"
+            !self.is_fallback_package(expected_vendor),
+            "fallback vendor plugins cannot be installed from the marketplace"
         );
         self.preview_inner(
             gw,
@@ -571,6 +615,12 @@ impl VendorPlugins {
         };
         let loaded = AdmittedPlugin::new(loaded, &self.shapes)?;
         let descriptor = loaded.component.descriptor();
+        if source == PluginSource::Marketplace {
+            anyhow::ensure!(
+                descriptor.kind != VendorKind::Fallback,
+                "fallback vendor plugins cannot be installed from the marketplace"
+            );
+        }
         if let Some(expected) = expected_vendor {
             anyhow::ensure!(
                 descriptor.vendor_id == expected,
@@ -1040,8 +1090,8 @@ impl VendorPlugins {
         let vendor_id = vendor_id.trim();
         anyhow::ensure!(!vendor_id.is_empty(), "vendor plugin id is required");
         anyhow::ensure!(
-            vendor_id != "base",
-            "the embedded base plugin cannot be uninstalled"
+            !self.is_fallback_package(vendor_id),
+            "fallback vendor plugins cannot be uninstalled"
         );
 
         let _update = self.updates.lock().await;
@@ -1107,7 +1157,7 @@ impl VendorPlugins {
                 continue;
             }
             let preview = self.restore(gw, vendor_id).await?;
-            let auto_reset = vendor_id.as_str() == "base";
+            let auto_reset = bundle.loaded.descriptor().kind == VendorKind::Fallback;
             if auto_reset || preview.discarded_data.is_empty() {
                 let discarded_data = preview.discarded_data;
                 let confirmed = self
@@ -1186,12 +1236,15 @@ impl VendorPlugins {
             (entry.record.clone(), entry.loaded.clone())
         };
         let descriptor = recorded_descriptor(&record);
+        let is_fallback = descriptor
+            .as_ref()
+            .is_some_and(|manifest| manifest.kind == VendorKind::Fallback);
         let mut scope_ids = match &descriptor {
             Some(descriptor) => self.scope_ids(descriptor, None),
-            None if vendor_id == "base" => BTreeSet::new(),
+            None if is_fallback => BTreeSet::new(),
             None => BTreeSet::from([vendor_id.to_owned()]),
         };
-        let providers = if vendor_id == "base" {
+        let providers = if is_fallback {
             let mut providers = gw.storage.providers().list().await?;
             let entries = self.entries.read();
             scope_ids.extend(
@@ -1305,12 +1358,17 @@ async fn load_recorded(
     Ok(loaded.with_source(artifacts.source(&record.digest)))
 }
 
+fn entry_is_fallback(entry: &Entry) -> bool {
+    if let Some(loaded) = &entry.loaded {
+        return loaded.component.descriptor().kind == VendorKind::Fallback;
+    }
+    recorded_descriptor(&entry.record)
+        .is_some_and(|descriptor| descriptor.kind == VendorKind::Fallback)
+}
+
 fn descriptor_icon_svg(descriptor: &stravia_vendor_sdk::VendorDescriptor) -> Option<String> {
-    if descriptor.vendor_id == "base" {
-        return Some(
-            include_str!("../../../../../frontend/stravia-webui/static/stravia-logo.svg")
-                .to_string(),
-        );
+    if let Some(icon) = &descriptor.icon_svg {
+        return Some(icon.clone());
     }
     descriptor
         .providers
@@ -1327,7 +1385,9 @@ fn descriptor_icon_svg(descriptor: &stravia_vendor_sdk::VendorDescriptor) -> Opt
 
 /// 安装记录本身建立接管关系；加载失败也不得绕过记录去调用基础插件。
 fn resolved_entry<'a>(entries: &'a HashMap<String, Entry>, provider_id: &str) -> Option<&'a Entry> {
-    entries.get(provider_id).or_else(|| entries.get("base"))
+    entries
+        .get(provider_id)
+        .or_else(|| entries.values().find(|entry| entry_is_fallback(entry)))
 }
 
 /// One loaded component's provider profiles with its manifest-derived source.

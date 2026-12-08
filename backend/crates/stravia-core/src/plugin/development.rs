@@ -23,10 +23,16 @@ pub(crate) async fn reconcile(gw: &Gateway, manifest: &Path) -> anyhow::Result<(
         serde_json::from_slice(&tokio::fs::read(manifest).await.with_context(|| {
             format!("read development plugin manifest {}", manifest.display())
         })?)?;
-    // 先建立专属归属，避免 base 更新把专属连接误判成自己的旧数据。
-    records.sort_by_key(|record| record.vendor_id == "base");
     let installed = gw.vendor_plugins.store.list().await?;
     let bundled = gw.vendor_plugins.bundled();
+    // 先建立专属归属，避免 fallback 插件更新把专属连接误判成自己的旧数据。
+    records.sort_by_key(|record| {
+        bundled
+            .plugins
+            .get(&record.vendor_id)
+            .is_some_and(|b| b.loaded.descriptor().kind == stravia_vendor_sdk::VendorKind::Fallback)
+            || gw.vendor_plugins.is_fallback_package(&record.vendor_id)
+    });
     for record in records {
         if installed
             .iter()

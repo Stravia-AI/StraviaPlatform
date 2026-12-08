@@ -442,7 +442,7 @@ mod tests {
 
     const REDIRECT_URI: &str = "http://localhost:1457/auth/callback";
 
-    async fn codex_gateway() -> anyhow::Result<(tempfile::TempDir, Gateway)> {
+    async fn oauth_fixture_gateway() -> anyhow::Result<(tempfile::TempDir, Gateway)> {
         let data_dir = tempfile::tempdir()?;
         let gw = Gateway::from_storage(
             GatewayConfig {
@@ -456,7 +456,8 @@ mod tests {
             )),
         )
         .await?;
-        crate::plugin::test_support::install_distributed_vendor(&gw, "openai-codex").await?;
+        crate::plugin::test_support::install_test_fixture_vendor(&gw, "management-core-test")
+            .await?;
         Ok((data_dir, gw))
     }
 
@@ -467,10 +468,10 @@ mod tests {
     ) -> anyhow::Result<crate::auth::AuthSession> {
         let admin = gw.admin();
         let candidate = AuthSessionCandidate {
-            vendor_id: "openai-codex".into(),
-            channel: "codex".into(),
+            vendor_id: "fixture.core-test".into(),
+            channel: "oauth".into(),
             provider_id: None,
-            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            base_url: "https://fixture.example/oauth".into(),
             protocol: None,
             options: Default::default(),
             credentials: Default::default(),
@@ -517,7 +518,7 @@ mod tests {
 
     #[tokio::test]
     async fn guest_script_authorization_url_is_not_stored() -> anyhow::Result<()> {
-        let (_data_dir, gw) = codex_gateway().await?;
+        let (_data_dir, gw) = oauth_fixture_gateway().await?;
         let error = record_start(&gw, "javascript:alert('session-secret')", None)
             .await
             .expect_err("guest script URL should be rejected");
@@ -529,7 +530,7 @@ mod tests {
 
     #[tokio::test]
     async fn callback_state_follows_vendor_override_or_host_proposal() -> anyhow::Result<()> {
-        let (_data_dir, gw) = codex_gateway().await?;
+        let (_data_dir, gw) = oauth_fixture_gateway().await?;
         let vendor_state = "0123456789abcdef0123456789abcdef";
 
         let overridden =
@@ -552,7 +553,7 @@ mod tests {
 
     #[tokio::test]
     async fn vendor_state_outside_url_unreserved_set_is_rejected() -> anyhow::Result<()> {
-        let (_data_dir, gw) = codex_gateway().await?;
+        let (_data_dir, gw) = oauth_fixture_gateway().await?;
         let oversized = "a".repeat(257);
         for state in ["", "has space", "a&b=c", oversized.as_str()] {
             record_start(&gw, "https://auth.openai.com/authorize", Some(state))

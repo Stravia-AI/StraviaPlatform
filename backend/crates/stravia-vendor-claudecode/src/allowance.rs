@@ -50,7 +50,7 @@ pub(crate) fn execute(
         {
             return Err(account_hold);
         }
-        return Err(common::upstream_error(status, &headers, &body));
+        return Err(common::anthropic_upstream_error(status, &headers, &body));
     }
     let payload: Value = serde_json::from_slice(&body)
         .map_err(|_| retryable("Claude usage returned invalid JSON"))?;
@@ -187,7 +187,7 @@ fn execute_reset(
         {
             return Err(account_hold);
         }
-        return Err(common::upstream_error(status, &headers, &body));
+        return Err(common::anthropic_upstream_error(status, &headers, &body));
     }
     let payload: Value = serde_json::from_slice(&body)
         .map_err(|_| crate::invalid("Claude reset returned invalid JSON"))?;

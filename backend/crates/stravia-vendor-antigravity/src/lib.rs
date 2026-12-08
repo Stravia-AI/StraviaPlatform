@@ -1,4 +1,5 @@
 mod acp;
+mod acp_config;
 mod aicode;
 mod allowance;
 mod auth;
@@ -52,14 +53,21 @@ pub fn descriptor() -> VendorDescriptor {
         Capability::AuthOauth,
         Capability::ModelDiscovery,
         Capability::Allowance,
+        Capability::ConfigValidation,
     ]);
     VendorDescriptor {
         supports_tool_feedback: true,
-        egress_shapes: Vec::new(),
+        egress_shapes: vec![
+            serde_json::from_str(include_str!("../egress-shape.json"))
+                .expect("valid Antigravity egress shape"),
+            serde_json::from_str(include_str!("../egress-shape-oauth.json"))
+                .expect("valid Antigravity OAuth egress shape"),
+        ],
         vendor_id: VENDOR_ID.into(),
         version: semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("valid package version"),
         display_name: "Antigravity".into(),
         description: Some("Antigravity CLI OAuth models, grounded web search, native image generation, and account quota monitoring.".into()),
+        icon_svg: None,
         authors: vec!["Stravia".into()],
         canonical_format_version: CANONICAL_FORMAT_VERSION,
         kind: VendorKind::Dedicated,
@@ -108,6 +116,11 @@ pub fn descriptor() -> VendorDescriptor {
                     description: Some(messages::acp_prompt_generator_description()),
                     prompt: acp::CONFIG_GENERATOR_PROMPT.into(),
                     placeholders: Vec::new(),
+                    ignore_ui_locale: true,
+                    style_hints: acp_config::STYLE_HINTS
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
                 }),
             }],
             // `api_backend` 暂不暴露到管理端 config_fields：当前上游 `enable-inference-traffic-migration`
@@ -288,6 +301,12 @@ pub fn execute(
             provider,
             request: _,
         } => allowance::execute(host, &provider).map(OperationOutput::Allowance),
+        OperationInput::ConfigValidation {
+            provider: _,
+            request,
+        } => Ok(OperationOutput::ConfigValidation(
+            acp_config::validate_config(&request),
+        )),
         _ => Err(common::unsupported(operation.as_str(), VENDOR_ID, channel)),
     }
 }

@@ -406,8 +406,11 @@ impl ProviderCatalog {
         provider_id: &str,
         channel_id: &str,
         scope: CatalogProviderScope,
+        descriptors: &[stravia_vendor_sdk::ProviderDescriptor],
     ) -> anyhow::Result<CatalogModelList> {
-        let provider = self.resolve_provider(provider_id, channel_id).await?;
+        let provider = self
+            .resolve_provider(provider_id, channel_id, descriptors)
+            .await?;
         let mut models = scope
             .models
             .into_iter()
@@ -484,6 +487,7 @@ impl ProviderCatalog {
         &self,
         provider_id: &str,
         channel_id: &str,
+        descriptors: &[stravia_vendor_sdk::ProviderDescriptor],
     ) -> anyhow::Result<CatalogProvider> {
         let provider = self
             .snapshot
@@ -496,10 +500,19 @@ impl ProviderCatalog {
             .ok_or_else(|| CatalogError::ProviderNotFound {
                 provider_id: provider_id.to_string(),
             })?;
-        if !provider
-            .channels
-            .iter()
-            .any(|channel| channel.id == channel_id)
+        let channel_declared_by_plugin = descriptors.iter().any(|descriptor| {
+            (descriptor.provider_id == provider_id
+                || descriptor.catalog_id.as_deref() == Some(provider_id))
+                && descriptor
+                    .channels
+                    .iter()
+                    .any(|channel| channel.id == channel_id)
+        });
+        if !channel_declared_by_plugin
+            && !provider
+                .channels
+                .iter()
+                .any(|channel| channel.id == channel_id)
         {
             return Err(CatalogError::ChannelNotFound {
                 provider_id: provider_id.to_string(),

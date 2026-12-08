@@ -1150,6 +1150,45 @@ async fn antigravity_acp_prompt_group_generates_unique_config_via_platform_llm()
         thinking_level: None,
     };
 
+    let assert_valid_acp = |values: &std::collections::BTreeMap<String, serde_json::Value>| {
+        let gw = gateway.clone();
+        let options = values.clone();
+        async move {
+            let validation = gw
+                .admin()
+                .validate_provider_configuration_snapshot(
+                    stravia_vendor_sdk::ProviderSnapshot {
+                        provider_id: "antigravity".into(),
+                        channel: "oauth".into(),
+                        base_url: "https://daily-cloudcode-pa.googleapis.com".into(),
+                        protocol: "google-gemini".into(),
+                        options,
+                        credentials: std::collections::BTreeMap::new(),
+                        model: None,
+                        model_metadata: None,
+                        client_headers: Vec::new(),
+                        operation_metadata: std::collections::BTreeMap::new(),
+                    },
+                    stravia_vendor_sdk::ConfigValidationMode::GeneratedGroup {
+                        group_id: "acp_prompt".into(),
+                    },
+                    crate::plugin::VendorCallContext::new(
+                        stravia_runtime_contract::CancellationToken::new(),
+                        stravia_runtime_contract::Deadline::fixed(
+                            std::time::Instant::now() + std::time::Duration::from_secs(30),
+                        ),
+                    ),
+                )
+                .await?;
+            anyhow::ensure!(
+                validation.issues.is_empty(),
+                "expected Antigravity plugin validator to accept generated values, got {:?}",
+                validation.issues
+            );
+            Ok::<(), anyhow::Error>(())
+        }
+    };
+
     // Call 1: direct LLM success without fallback.
     let result = gateway
         .admin()
@@ -1166,8 +1205,7 @@ async fn antigravity_acp_prompt_group_generates_unique_config_via_platform_llm()
     );
     assert_eq!(result.values["acp_append_prompt"], json!(valid_append));
     assert_eq!(result.values["acp_system_prompt_ack"], json!("Confirmed."));
-    crate::antigravity_acp::validate_acp_generated_values(&result.values)
-        .map_err(anyhow::Error::msg)?;
+    assert_valid_acp(&result.values).await?;
 
     // Call 2: invalid attempt 1 triggers automatic retry and succeeds on attempt 2.
     let retried = gateway
@@ -1179,8 +1217,7 @@ async fn antigravity_acp_prompt_group_generates_unique_config_via_platform_llm()
         retried.values["acp_system_prompt_ack"],
         json!("Understood.")
     );
-    crate::antigravity_acp::validate_acp_generated_values(&retried.values)
-        .map_err(anyhow::Error::msg)?;
+    assert_valid_acp(&retried.values).await?;
 
     // Call 3: both attempts rejected -> falls back to local randomized template with flag set.
     let fallback = gateway
@@ -1188,8 +1225,7 @@ async fn antigravity_acp_prompt_group_generates_unique_config_via_platform_llm()
         .generate_provider_config_group(input)
         .await?;
     assert!(fallback.fallback_applied);
-    crate::antigravity_acp::validate_acp_generated_values(&fallback.values)
-        .map_err(anyhow::Error::msg)?;
+    assert_valid_acp(&fallback.values).await?;
 
     let recorded = executor.requests();
     assert_eq!(recorded.len(), 5);

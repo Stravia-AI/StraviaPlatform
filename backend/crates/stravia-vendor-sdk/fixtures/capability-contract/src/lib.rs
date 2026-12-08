@@ -119,6 +119,7 @@ impl VendorGuest for CapabilityContractVendor {
             vendor_id: profile.vendor_id().into(),
             version: profile.version(),
             display_name: format!("Capability Contract ({})", profile_name(profile)),
+            icon_svg: None,
             description: Some(
                 "Exercises full-search, image generation, capability removal, and update fences"
                     .into(),

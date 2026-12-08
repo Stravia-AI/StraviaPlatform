@@ -81,12 +81,16 @@ pub fn descriptor() -> VendorDescriptor {
     ]);
     VendorDescriptor {
         supports_tool_feedback: false,
-        egress_shapes: Vec::new(),
+        egress_shapes: vec![
+            serde_json::from_str(include_str!("../egress-shape.json"))
+                .expect("valid Command Code egress shape"),
+        ],
         vendor_id: VENDOR_ID.into(),
         version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
             .expect("package version must be valid semver"),
         display_name: "Command Code".into(),
         description: Some("Command Code CLI-compatible provider integration".into()),
+        icon_svg: None,
         authors: vec!["Stravia".into()],
         canonical_format_version: CANONICAL_FORMAT_VERSION,
         kind: VendorKind::Dedicated,
@@ -288,6 +292,8 @@ fn validate_config(options: &BTreeMap<String, Value>) -> ConfigValidationRespons
     ConfigValidationResponse {
         issues,
         proposed_base_url: None,
+        normalized_options: None,
+        fallback_options: None,
     }
 }
 
@@ -941,7 +947,7 @@ fn net_fields(headers: Vec<(String, String)>) -> stravia_vendor_sdk::net::Fields
 fn net_options() -> stravia_vendor_sdk::net::Options {
     let mut options = stravia_vendor_sdk::net::Options::new();
     options
-        .shape("command-code")
+        .shape("plugin:command-code")
         .expect("command-code shape is valid");
     options
 }

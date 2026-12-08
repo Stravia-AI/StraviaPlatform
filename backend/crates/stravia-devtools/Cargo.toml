@@ -22,12 +22,10 @@ full = [
   "dep:hpack",
   "dep:axum",
   "dep:reqwest",
-  "dep:serde",
   "dep:tracing",
   "dep:tracing-subscriber",
   "dep:chrono",
   "dep:sqlx",
-  "dep:toml",
   "dep:shellexpand",
   "dep:clap",
   "dep:base64",
@@ -43,6 +41,10 @@ required-features = ["full"]
 [[bin]]
 name = "stravia-wit-compat"
 path = "src/bin/wit_compat.rs"
+
+[[bin]]
+name = "stravia-build-vendors"
+path = "src/bin/build_vendors.rs"
 
 [[test]]
 name = "capture_client"
@@ -60,14 +62,14 @@ md-5 = { workspace = true, optional = true }
 hpack = { workspace = true, optional = true }
 axum = { workspace = true, features = ["http1", "json", "tokio"], optional = true }
 reqwest = { workspace = true, features = ["http2", "json", "rustls"], optional = true }
-serde = { workspace = true, optional = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"], optional = true }
 chrono = { workspace = true, features = ["clock", "std"], optional = true }
 anyhow = { workspace = true }
 sqlx = { workspace = true, optional = true }
-toml = { workspace = true, optional = true }
+toml = { workspace = true }
 tempfile = { workspace = true }
 shellexpand = { workspace = true, optional = true }
 

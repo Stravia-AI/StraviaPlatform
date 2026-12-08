@@ -421,7 +421,7 @@ jobs:
         if: steps.select.outputs.has_plugins == 'true'
         env:
           SELECTED: ${{ steps.select.outputs.selected }}
-        run: cargo run --locked -p stravia-vendor-base --bin stravia-build-vendors -- "--only=${SELECTED}"
+        run: cargo run --locked -p stravia-devtools --no-default-features --bin stravia-build-vendors -- "--only=${SELECTED}"
 
       - name: Prepare plugin declarations
         if: steps.select.outputs.has_plugins == 'true'

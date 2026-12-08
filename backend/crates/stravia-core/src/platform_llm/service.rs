@@ -683,114 +683,261 @@ pub async fn generate_provider_config_group(
         serde_json::to_string_pretty(&filtered_current).ok()
     };
 
-    let is_antigravity_acp = vendor_id == crate::antigravity_acp::ANTIGRAVITY_VENDOR_ID
-        && group_id == crate::antigravity_acp::ACP_PROMPT_GROUP_ID;
+    let validation_channel = descriptor
+        .channels
+        .iter()
+        .find(|channel| {
+            channel
+                .capabilities
+                .contains(&stravia_vendor_sdk::Capability::ConfigValidation)
+        })
+        .map(|channel| {
+            let protocol = channel
+                .protocol
+                .clone()
+                .or_else(|| channel.protocols.first().map(|option| option.value.clone()))
+                .unwrap_or_default();
+            let base_url = channel.default_base_url.clone().unwrap_or_default();
+            (channel.id.clone(), protocol, base_url)
+        });
 
-    if is_antigravity_acp {
-        let mut last_style_hint: Option<&str> = None;
-        for attempt in 1..=2 {
-            let style_hint = crate::antigravity_acp::pick_style_hint(last_style_hint);
+    let max_attempts = if !generator.style_hints.is_empty() || validation_channel.is_some() {
+        2
+    } else {
+        1
+    };
+    let mut last_style_hint: Option<&str> = None;
+    let mut last_error: Option<PlatformLlmError> = None;
+    let mut fallback_values: Option<BTreeMap<String, Value>> = None;
+
+    for attempt in 1..=max_attempts {
+        let prompt = if let Some(style_hint) =
+            pick_style_hint(&generator.style_hints, last_style_hint)
+        {
             last_style_hint = Some(style_hint);
-            let prompt =
-                crate::antigravity_acp::render_style_hint_prompt(&generator.prompt, style_hint);
-            let task = PlatformLlmTask::GenerateProviderConfigGroup {
-                prompt,
-                field_schema_json: field_schema_json.clone(),
-                current_values_json: current_values_json.clone(),
-                entropy_seed: uuid::Uuid::new_v4().to_string(),
-                // Antigravity ACP 配置严格要求纯英文，不注入中文 UI locale 干扰输出语言。
-                locale: None,
-                thinking_level: input.thinking_level,
-            };
-            let spec = task.to_spec()?;
-            let raw = match execute_text_task_with_authorization(
-                gateway,
-                Principal::new("platform-admin"),
-                ModelTurnAuthorization::AdminInternal,
-                spec,
-            )
-            .await
-            {
-                Ok(raw) => raw,
-                Err(error) if error.code == "platform_llm_execution_failed" => {
-                    tracing::warn!(
-                        vendor_id,
-                        group_id,
-                        attempt,
-                        error = %error.message,
-                        "platform LLM Antigravity ACP generation attempt failed"
-                    );
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
+            render_style_hint_prompt(&generator.prompt, style_hint)
+        } else {
+            generator.prompt.clone()
+        };
+        let task = PlatformLlmTask::GenerateProviderConfigGroup {
+            prompt,
+            field_schema_json: field_schema_json.clone(),
+            current_values_json: current_values_json.clone(),
+            entropy_seed: uuid::Uuid::new_v4().to_string(),
+            locale: if generator.ignore_ui_locale {
+                None
+            } else {
+                input.locale.clone()
+            },
+            thinking_level: input.thinking_level,
+        };
+        let spec = task.to_spec()?;
+        let raw = match execute_text_task_with_authorization(
+            gateway,
+            Principal::new("platform-admin"),
+            ModelTurnAuthorization::AdminInternal,
+            spec,
+        )
+        .await
+        {
+            Ok(raw) => raw,
+            Err(error) if error.code == "platform_llm_execution_failed" && max_attempts > 1 => {
+                tracing::warn!(
+                    vendor_id,
+                    group_id,
+                    attempt,
+                    error = %error.message,
+                    "platform LLM provider config group generation attempt failed"
+                );
+                last_error = Some(error);
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    vendor_id,
+                    group_id,
+                    code = error.code,
+                    error = %error.message,
+                    "platform LLM provider config group generation failed"
+                );
+                return Err(error);
+            }
+        };
 
-            match validate_generated_group_values(&target_fields, &generator.placeholders, &raw)
-                .and_then(|values| {
-                    crate::antigravity_acp::validate_acp_generated_values(&values)
-                        .map(|()| values)
-                        .map_err(|reason| {
-                            PlatformLlmError::new("platform_llm_execution_failed", reason)
-                        })
-                }) {
-                Ok(values) => {
-                    return Ok(GenerateProviderConfigGroupResult {
-                        values,
-                        fallback_applied: false,
-                    });
+        let values = match validate_generated_group_values(
+            &target_fields,
+            &generator.placeholders,
+            &raw,
+        ) {
+            Ok(values) => values,
+            Err(error) => {
+                tracing::warn!(
+                    vendor_id,
+                    group_id,
+                    attempt,
+                    error = %error.message,
+                    "platform LLM provider config group output rejected by schema validator"
+                );
+                last_error = Some(error);
+                continue;
+            }
+        };
+
+        if let Some((channel_id, protocol, base_url)) = &validation_channel {
+            let provider = stravia_vendor_sdk::ProviderSnapshot {
+                provider_id: descriptor.provider_id.clone(),
+                channel: channel_id.clone(),
+                base_url: base_url.clone(),
+                protocol: protocol.clone(),
+                options: values.clone(),
+                credentials: BTreeMap::new(),
+                model: None,
+                model_metadata: None,
+                client_headers: Vec::new(),
+                operation_metadata: BTreeMap::new(),
+            };
+            match gateway
+                .admin()
+                .validate_provider_configuration_snapshot(
+                    provider,
+                    stravia_vendor_sdk::ConfigValidationMode::GeneratedGroup {
+                        group_id: group_id.to_owned(),
+                    },
+                    crate::plugin::VendorCallContext::new(
+                        stravia_runtime_contract::CancellationToken::new(),
+                        stravia_runtime_contract::Deadline::fixed(
+                            std::time::Instant::now() + std::time::Duration::from_secs(30),
+                        ),
+                    ),
+                )
+                .await
+            {
+                Ok(validation) => {
+                    if let Some(fallback) = validation.fallback_options
+                        && !fallback.is_empty()
+                    {
+                        fallback_values = Some(fallback);
+                    }
+                    if !validation.issues.is_empty() {
+                        let reason = validation
+                            .issues
+                            .iter()
+                            .map(|issue| issue.message.english_text())
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        tracing::warn!(
+                            vendor_id,
+                            group_id,
+                            attempt,
+                            reason = %reason,
+                            "platform LLM provider config group output rejected by vendor plugin validator"
+                        );
+                        last_error = Some(PlatformLlmError::new(
+                            "platform_llm_execution_failed",
+                            reason,
+                        ));
+                        continue;
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(
                         vendor_id,
                         group_id,
                         attempt,
-                        error = %error.message,
-                        "platform LLM Antigravity ACP output rejected by validator"
+                        error = %error,
+                        "vendor plugin config group validator failed"
                     );
+                    last_error = Some(PlatformLlmError::new(
+                        "platform_llm_execution_failed",
+                        error.to_string(),
+                    ));
+                    continue;
                 }
             }
         }
 
+        return Ok(GenerateProviderConfigGroupResult {
+            values,
+            fallback_applied: false,
+        });
+    }
+
+    if fallback_values.is_none()
+        && let Some((channel_id, protocol, base_url)) = &validation_channel
+    {
+        let provider = stravia_vendor_sdk::ProviderSnapshot {
+            provider_id: descriptor.provider_id.clone(),
+            channel: channel_id.clone(),
+            base_url: base_url.clone(),
+            protocol: protocol.clone(),
+            options: BTreeMap::new(),
+            credentials: BTreeMap::new(),
+            model: None,
+            model_metadata: None,
+            client_headers: Vec::new(),
+            operation_metadata: BTreeMap::new(),
+        };
+        if let Ok(validation) = gateway
+            .admin()
+            .validate_provider_configuration_snapshot(
+                provider,
+                stravia_vendor_sdk::ConfigValidationMode::FallbackGroup {
+                    group_id: group_id.to_owned(),
+                },
+                crate::plugin::VendorCallContext::new(
+                    stravia_runtime_contract::CancellationToken::new(),
+                    stravia_runtime_contract::Deadline::fixed(
+                        std::time::Instant::now() + std::time::Duration::from_secs(30),
+                    ),
+                ),
+            )
+            .await
+            && let Some(fallback) = validation.fallback_options
+            && !fallback.is_empty()
+        {
+            fallback_values = Some(fallback);
+        }
+    }
+
+    if let Some(values) = fallback_values {
         tracing::warn!(
             vendor_id,
             group_id,
-            "platform LLM Antigravity ACP generation failed after retry; falling back to local randomized template"
+            "platform LLM provider config group generation failed after retry; applying vendor plugin fallback"
         );
         return Ok(GenerateProviderConfigGroupResult {
-            values: crate::antigravity_acp::generate_local_acp_values(),
+            values,
             fallback_applied: true,
         });
     }
 
-    let task = PlatformLlmTask::GenerateProviderConfigGroup {
-        prompt: generator.prompt.clone(),
-        field_schema_json,
-        current_values_json,
-        entropy_seed: uuid::Uuid::new_v4().to_string(),
-        locale: input.locale,
-        thinking_level: input.thinking_level,
-    };
-    let spec = task.to_spec()?;
-    let raw = execute_text_task_with_authorization(
-        gateway,
-        Principal::new("platform-admin"),
-        ModelTurnAuthorization::AdminInternal,
-        spec,
-    )
-    .await
-    .inspect_err(|error| {
-        tracing::warn!(
-            vendor_id,
-            group_id,
-            code = error.code,
-            error = %error.message,
-            "platform LLM provider config group generation failed"
-        );
-    })?;
+    Err(last_error.unwrap_or_else(|| {
+        PlatformLlmError::new(
+            "platform_llm_execution_failed",
+            "provider config group generation failed",
+        )
+    }))
+}
 
-    let values = validate_generated_group_values(&target_fields, &generator.placeholders, &raw)?;
-    Ok(GenerateProviderConfigGroupResult {
-        values,
-        fallback_applied: false,
-    })
+fn pick_style_hint<'a>(hints: &'a [String], previous: Option<&str>) -> Option<&'a str> {
+    if hints.is_empty() {
+        return None;
+    }
+    let seed = uuid::Uuid::new_v4().as_u128();
+    let idx = (seed % hints.len() as u128) as usize;
+    let candidate = hints[idx].as_str();
+    if previous == Some(candidate) && hints.len() > 1 {
+        Some(hints[(idx + 1) % hints.len()].as_str())
+    } else {
+        Some(candidate)
+    }
+}
+
+fn render_style_hint_prompt(template: &str, style_hint: &str) -> String {
+    const PLACEHOLDER: &str = "{{style_hint}}";
+    if template.contains(PLACEHOLDER) {
+        template.replace(PLACEHOLDER, style_hint)
+    } else {
+        format!("{template}\n\nPreferred formatting style for this attempt: {style_hint}.")
+    }
 }

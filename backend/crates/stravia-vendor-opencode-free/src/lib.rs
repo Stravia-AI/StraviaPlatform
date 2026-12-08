@@ -102,7 +102,7 @@ fn set_header(headers: &mut Fields, name: &str, value: String) {
 
 fn bun_options() -> net::Options {
     let mut options = net::Options::new();
-    options.shape("bun-1-4-4").expect("valid bun shape");
+    options.shape("plugin:bun-1-4-4").expect("valid bun shape");
     options
         .response_decoding(&[
             net::Coding::Gzip,
@@ -399,11 +399,15 @@ pub fn descriptor() -> VendorDescriptor {
     let capabilities = BTreeSet::from([Capability::Infer, Capability::ModelDiscovery]);
     VendorDescriptor {
         supports_tool_feedback: false,
-        egress_shapes: Vec::new(),
+        egress_shapes: vec![
+            serde_json::from_str(include_str!("../egress-shape.json"))
+                .expect("valid OpenCode Free egress shape"),
+        ],
         vendor_id: VENDOR_ID.into(),
         version: Version::parse(env!("CARGO_PKG_VERSION"))
             .expect("package version must be valid semver"),
         display_name: "OpenCode Zen Free".into(),
+        icon_svg: None,
         description: Some(
             "OpenCode Zen free-tier models (anonymous or Zen key) over the chat-completions surface."
                 .into(),

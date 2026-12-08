@@ -24,6 +24,37 @@ fn distribution_directory() -> PathBuf {
         .join("target/vendor-plugins-all")
 }
 
+fn fixture_directory() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .join("target/vendor-test-fixtures")
+}
+
+/// Install a synthetic SDK test fixture Wasm (`target/vendor-test-fixtures/<fixture_name>.wasm`)
+/// through the real preview + confirm path without depending on any dedicated vendor plugin.
+pub async fn install_test_fixture_vendor(
+    gateway: &Gateway,
+    fixture_name: &str,
+) -> anyhow::Result<String> {
+    let artifact_path = fixture_directory().join(format!("{fixture_name}.wasm"));
+    let component = std::fs::read(&artifact_path).with_context(|| {
+        format!(
+            "missing synthetic test fixture {}; run `task build:vendor-fixtures`",
+            artifact_path.display()
+        )
+    })?;
+    let preview = gateway.admin().preview_vendor_plugin(component).await?;
+    let vendor_id = preview.vendor_id.clone();
+    gateway
+        .admin()
+        .confirm_vendor_plugin(ConfirmPluginUpdate {
+            preview_id: preview.id,
+            allow_data_discard: false,
+        })
+        .await?;
+    Ok(vendor_id)
+}
+
 pub async fn install_distributed_vendor(gateway: &Gateway, vendor_id: &str) -> anyhow::Result<()> {
     let directory = distribution_directory();
     let manifest_path = directory.join("manifest.json");

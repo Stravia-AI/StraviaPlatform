@@ -1,7 +1,7 @@
 //! 把 codec 编码出的思考控制改写为目标 Claude 型号接受的形态。
 //!
 //! 思考规则评估与整段请求体归一化均原子委托给宿主
-//! `stravia:platform/vendor-compat@1.0.0`，避免宿主更新型号规则后与旧插件产生
+//! `stravia:platform/anthropic-thinking@2.0.0`，避免宿主更新型号规则后与旧插件产生
 //! 半新半旧行为分裂；本模块仅保留 Claude Code 专有的 `per_turn_effort`、
 //! `mid_conversation_tools` 与摘要意图保留入口。
 
