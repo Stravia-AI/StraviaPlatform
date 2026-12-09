@@ -5,7 +5,7 @@
 //!   `POST api2.cursor.sh/auth/poll`, refresh via `POST api2.cursor.sh/oauth/token`)
 //! - Model discovery: `POST api2.cursor.sh/aiserver.v1.AiService/AvailableModels`
 //! - Account allowance: `POST api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage`
-//!   + `GetPlanInfo` (Connect protobuf)
+//!   + `GetPlanInfo` + `GetHardLimit` (Connect protobuf)
 //! - Inference: ConnectRPC `BidiService/BidiAppend` + `InferenceService/RunInferenceSSE`
 //!   over HTTP/2 with the Node.js agent-host OpenSSL TLS/H2 shape (`grok`).
 
@@ -811,12 +811,34 @@ mod tests {
         info_inner.write_string(1, "Pro");
         info_inner.write_i32(2, 2000);
         info_inner.write_string(3, "$20/mo");
+        info_inner.write_i32(6, 2);
+        info_inner.write_i64_always(7, 1_702_000_000_000);
         let mut info = proto::ProtoWriter::new();
         info.write_message(1, &info_inner.into_bytes());
         let decoded_info = proto::decode_plan_info(&info.into_bytes()).unwrap();
         assert_eq!(decoded_info.plan_name.as_deref(), Some("Pro"));
         assert_eq!(decoded_info.included_amount_cents, Some(2000));
         assert_eq!(decoded_info.price.as_deref(), Some("$20/mo"));
+        assert_eq!(
+            decoded_info.included_usage_period,
+            proto::IncludedUsagePeriod::Weekly
+        );
+        assert_eq!(
+            decoded_info.included_usage_resets_at_ms,
+            Some(1_702_000_000_000)
+        );
+
+        let mut hard = proto::ProtoWriter::new();
+        hard.write_i32(1, 50);
+        hard.write_bool(2, true);
+        let decoded_hard = proto::decode_hard_limit(&hard.into_bytes()).unwrap();
+        assert_eq!(
+            decoded_hard,
+            proto::HardLimit {
+                hard_limit: 50,
+                no_usage_based_allowed: true,
+            }
+        );
     }
 
     #[test]

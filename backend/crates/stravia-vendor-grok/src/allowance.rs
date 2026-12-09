@@ -15,6 +15,8 @@ use crate::{
 };
 
 const MAX_PROTO_BODY: usize = 1024 * 1024;
+const UNLIMITED_HARD_LIMIT_DOLLARS: i32 = 2_147_483_647;
+const WEEKLY_WINDOW_SECONDS: u64 = 7 * 24 * 60 * 60;
 
 pub(crate) fn execute(
     host: &GuestHost,
@@ -39,6 +41,7 @@ pub(crate) fn execute(
         upstream_status: None,
     })?;
     let plan_info = fetch_plan_info(host, &provider, token);
+    let hard_limit = fetch_hard_limit(host, &provider, token);
     let account_label = provider
         .credentials
         .get("email")
@@ -50,13 +53,23 @@ pub(crate) fn execute(
     Ok(build_allowance_response(
         &period,
         plan_info.as_ref(),
+        hard_limit.as_ref(),
         account_label,
     ))
 }
 
+/// 将 Cursor `DashboardService` 响应映射为 Stravia 额度快照，语义对齐官方 `grok 2.0.15`
+/// (`toAccountUsageSummary`):
+/// - 套餐内置额度只上报综合使用率 `used_percent`（优先 `total_percent_used`，缺失时回退
+///   `included_spend / limit * 100`），不上报基础美元桶的 `used/remaining/limit`，避免 Pro
+///   账户基础美元耗尽但赠送/弹性池仍有余量时被误判为耗尽。
+/// - 周期与重置时间按 `PlanInfo.included_usage_period` 区分 `weekly` / `monthly` / `billing_cycle`。
+/// - 额外用量（Pay-as-you-go）结合 `GetHardLimit` 与 `SpendLimitUsage` 判定，仅在开启且存在
+///   固定个人上限时上报 `extra_usage`。
 pub(crate) fn build_allowance_response(
     period: &proto::PeriodUsage,
     plan_info: Option<&proto::PlanInfo>,
+    hard_limit: Option<&proto::HardLimit>,
     account_label: Option<String>,
 ) -> AllowanceResponse {
     let plan_label = plan_info
@@ -65,12 +78,10 @@ pub(crate) fn build_allowance_response(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
     let billing = billing_from_plan_info(plan_label.as_deref(), plan_info);
-    let resets_at_unix_ms = period
-        .billing_cycle_end_ms
-        .or_else(|| plan_info.and_then(|p| p.included_usage_resets_at_ms))
-        .or_else(|| plan_info.and_then(|p| p.billing_cycle_end_ms))
-        .filter(|ms| *ms > 0);
-    let window_seconds = period
+    let billing_cycle_end_ms = positive_ms(period.billing_cycle_end_ms);
+    let billing_cycle_resets_at_ms = billing_cycle_end_ms
+        .or_else(|| positive_ms(plan_info.and_then(|p| p.billing_cycle_end_ms)));
+    let billing_cycle_window_seconds = period
         .billing_cycle_start_ms
         .zip(period.billing_cycle_end_ms)
         .and_then(|(start, end)| end.checked_sub(start))
@@ -80,57 +91,65 @@ pub(crate) fn build_allowance_response(
 
     let mut allowances = Vec::new();
     if let Some(pu) = &period.plan_usage {
-        let (used, remaining, limit) = if pu.limit > 0 {
-            let used_cents = pu.included_spend.max(0);
-            let rem_cents = if pu.remaining > 0 {
-                pu.remaining
-            } else {
-                (pu.limit - used_cents).max(0)
-            };
-            (
-                Some(usd_amount(used_cents)),
-                Some(usd_amount(rem_cents)),
-                Some(usd_amount(pu.limit)),
-            )
-        } else {
-            (None, None, None)
+        let usage_period = plan_info
+            .map(|p| p.included_usage_period)
+            .unwrap_or(proto::IncludedUsagePeriod::Unspecified);
+        let (key, label, window_seconds, resets_at_unix_ms) = match usage_period {
+            proto::IncludedUsagePeriod::Weekly => (
+                "weekly",
+                "Weekly window",
+                Some(WEEKLY_WINDOW_SECONDS),
+                positive_ms(plan_info.and_then(|p| p.included_usage_resets_at_ms))
+                    .or(billing_cycle_end_ms),
+            ),
+            proto::IncludedUsagePeriod::Monthly => (
+                "monthly",
+                "Monthly window",
+                billing_cycle_window_seconds,
+                billing_cycle_resets_at_ms,
+            ),
+            proto::IncludedUsagePeriod::Unspecified => (
+                "billing_cycle",
+                "Billing cycle",
+                billing_cycle_window_seconds,
+                billing_cycle_resets_at_ms,
+            ),
         };
-        let used_percent = pu
-            .total_percent_used
-            .filter(|pct| pct.is_finite())
-            .map(|pct| format!("{:.2}", pct.clamp(0.0, 100.0)));
+        let used_percent = included_used_percent(pu).map(format_used_percent);
         allowances.push(AllowanceItem {
-            key: "billing_cycle".into(),
-            label: "Billing cycle".into(),
+            key: key.into(),
+            label: label.into(),
             kind: "quota_window".into(),
-            used,
-            remaining,
-            limit,
+            used: None,
+            remaining: None,
+            limit: None,
             used_percent,
             window_seconds,
             resets_at_unix_ms,
             condition: None,
         });
     }
-    if let Some(su) = &period.spend_limit_usage
-        && let Some(limit_cents) = su.individual_limit.filter(|v| *v > 0)
+    if let OnDemandMode::Fixed(limit_cents) =
+        on_demand_limit(period.spend_limit_usage.as_ref(), hard_limit)
     {
-        let used_cents = su.individual_used.unwrap_or(0).max(0);
-        let rem_cents = su
-            .individual_remaining
-            .unwrap_or_else(|| (limit_cents - used_cents).max(0))
-            .max(0);
-        let pct = (f64::from(used_cents) / f64::from(limit_cents) * 100.0).clamp(0.0, 100.0);
+        let used_cents = period
+            .spend_limit_usage
+            .as_ref()
+            .and_then(|su| su.individual_used)
+            .map(|v| i64::from(v.max(0)))
+            .unwrap_or(0);
+        let rem_cents = (limit_cents - used_cents).max(0);
+        let pct = (used_cents as f64 / limit_cents as f64) * 100.0;
         allowances.push(AllowanceItem {
             key: "extra_usage".into(),
             label: "Extra usage".into(),
             kind: "balance".into(),
-            used: Some(usd_amount(used_cents)),
-            remaining: Some(usd_amount(rem_cents)),
-            limit: Some(usd_amount(limit_cents)),
-            used_percent: Some(format!("{pct:.2}")),
+            used: Some(usd_amount_cents(used_cents)),
+            remaining: Some(usd_amount_cents(rem_cents)),
+            limit: Some(usd_amount_cents(limit_cents)),
+            used_percent: Some(format_used_percent(pct)),
             window_seconds: None,
-            resets_at_unix_ms,
+            resets_at_unix_ms: billing_cycle_resets_at_ms,
             condition: None,
         });
     }
@@ -145,6 +164,86 @@ pub(crate) fn build_allowance_response(
         billing,
         verification: None,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnDemandMode {
+    Disabled,
+    Unavailable,
+    Unlimited,
+    NoPersonalLimit,
+    Fixed(i64),
+}
+
+fn on_demand_limit(
+    spend: Option<&proto::SpendLimitUsage>,
+    hard_limit: Option<&proto::HardLimit>,
+) -> OnDemandMode {
+    let individual = spend.and_then(|s| s.individual_limit).map(|limit_cents| {
+        if limit_cents > 0 {
+            OnDemandMode::Fixed(i64::from(limit_cents))
+        } else {
+            OnDemandMode::Disabled
+        }
+    });
+    if spend.and_then(|s| s.limit_type.as_deref()) == Some("team") {
+        if let Some(mode) = individual {
+            return mode;
+        }
+        if let Some(hl) = hard_limit {
+            return if hl.no_usage_based_allowed || hl.hard_limit <= 0 {
+                OnDemandMode::Disabled
+            } else {
+                OnDemandMode::NoPersonalLimit
+            };
+        }
+        return if spend.and_then(|s| s.pooled_limit).unwrap_or(0) > 0 {
+            OnDemandMode::NoPersonalLimit
+        } else {
+            OnDemandMode::Unavailable
+        };
+    }
+    let Some(hl) = hard_limit else {
+        return individual.unwrap_or(OnDemandMode::Unavailable);
+    };
+    if hl.no_usage_based_allowed {
+        return OnDemandMode::Disabled;
+    }
+    if hl.hard_limit == UNLIMITED_HARD_LIMIT_DOLLARS {
+        return OnDemandMode::Unlimited;
+    }
+    if hl.hard_limit > 0 {
+        return OnDemandMode::Fixed(i64::from(hl.hard_limit).saturating_mul(100));
+    }
+    OnDemandMode::Disabled
+}
+
+fn included_used_percent(pu: &proto::PlanUsage) -> Option<f64> {
+    if let Some(pct) = pu.total_percent_used {
+        return pct.is_finite().then_some(pct);
+    }
+    if pu.limit > 0 {
+        let pct = f64::from(pu.included_spend.max(0)) / f64::from(pu.limit) * 100.0;
+        return pct.is_finite().then_some(pct);
+    }
+    None
+}
+
+fn format_used_percent(pct: f64) -> String {
+    let clamped = pct.clamp(0.0, 100.0);
+    let formatted = format!("{clamped:.6}");
+    if clamped < 100.0 && formatted == "100.000000" {
+        clamped.to_string()
+    } else {
+        formatted
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    }
+}
+
+fn positive_ms(value: Option<i64>) -> Option<i64> {
+    value.filter(|ms| *ms > 0)
 }
 
 pub(crate) fn connection_check(
@@ -175,9 +274,11 @@ pub(crate) fn connection_check(
     })
 }
 
-fn usd_amount(cents: i32) -> AllowanceAmount {
+fn usd_amount_cents(cents: i64) -> AllowanceAmount {
+    let whole = cents / 100;
+    let frac = (cents % 100).abs();
     AllowanceAmount {
-        value: format!("{:.2}", f64::from(cents) / 100.0),
+        value: format!("{whole}.{frac:02}"),
         unit: "currency".into(),
         currency: Some("USD".into()),
     }
@@ -229,6 +330,25 @@ fn fetch_plan_info(
     }
     let body = read_http_body(&response, MAX_PROTO_BODY).ok()?;
     proto::decode_plan_info(&body).ok()
+}
+
+fn fetch_hard_limit(
+    host: &GuestHost,
+    provider: &ProviderSnapshot,
+    token: &str,
+) -> Option<proto::HardLimit> {
+    let req = dashboard_proto_request(
+        provider,
+        token,
+        "/aiserver.v1.DashboardService/GetHardLimit",
+    );
+    let response = host.http_start(req, &dashboard_net_options()).ok()?;
+    let status = response.status().ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let body = read_http_body(&response, MAX_PROTO_BODY).ok()?;
+    proto::decode_hard_limit(&body).ok()
 }
 
 fn billing_from_plan_info(
@@ -302,8 +422,7 @@ mod tests {
             }),
             spend_limit_usage: Some(proto::SpendLimitUsage {
                 individual_limit: Some(0),
-                individual_used: None,
-                individual_remaining: None,
+                ..Default::default()
             }),
         };
         let plan_info = proto::PlanInfo {
@@ -311,10 +430,11 @@ mod tests {
             included_amount_cents: None,
             price: Some("Free".into()),
             billing_cycle_end_ms: Some(1_799_146_410_497),
+            included_usage_period: proto::IncludedUsagePeriod::Unspecified,
             included_usage_resets_at_ms: None,
         };
 
-        let response = build_allowance_response(&period, Some(&plan_info), None);
+        let response = build_allowance_response(&period, Some(&plan_info), None, None);
         assert_eq!(response.plan_label.as_deref(), Some("Free"));
         assert_eq!(response.billing, None);
         assert_eq!(response.allowances.len(), 1);
@@ -325,29 +445,31 @@ mod tests {
         assert!(item.used.is_none());
         assert!(item.remaining.is_none());
         assert!(item.limit.is_none());
-        assert_eq!(item.used_percent.as_deref(), Some("0.50"));
+        assert_eq!(item.used_percent.as_deref(), Some("0.5"));
         assert_eq!(item.window_seconds, Some(2_678_400));
         assert_eq!(item.resets_at_unix_ms, Some(1_799_146_410_497));
     }
 
     #[test]
-    fn maps_pro_plan_and_spend_limit_to_canonical_allowance_kinds() {
+    fn maps_pro_monthly_bonus_usage_without_base_dollar_exhaustion_and_with_hard_limit() {
+        // 复现 Pro 真实场景：基础 $20 池 remaining=0，但含赠送池后综合 total_percent_used=95.03%
         let period = proto::PeriodUsage {
             billing_cycle_start_ms: Some(1_796_468_010_497),
             billing_cycle_end_ms: Some(1_799_146_410_497),
             enabled: true,
             plan_usage: Some(proto::PlanUsage {
-                total_spend: 500,
-                included_spend: 500,
-                bonus_spend: 0,
-                remaining: 1500,
+                total_spend: 2500,
+                included_spend: 2000,
+                bonus_spend: 500,
+                remaining: 0,
                 limit: 2000,
-                total_percent_used: Some(25.0),
+                total_percent_used: Some(95.03),
             }),
             spend_limit_usage: Some(proto::SpendLimitUsage {
                 individual_limit: Some(5000),
                 individual_used: Some(1250),
                 individual_remaining: Some(3750),
+                ..Default::default()
             }),
         };
         let plan_info = proto::PlanInfo {
@@ -355,10 +477,15 @@ mod tests {
             included_amount_cents: Some(2000),
             price: Some("$20/mo".into()),
             billing_cycle_end_ms: Some(1_799_146_410_497),
+            included_usage_period: proto::IncludedUsagePeriod::Monthly,
             included_usage_resets_at_ms: None,
         };
+        let hard_limit = proto::HardLimit {
+            hard_limit: 50,
+            no_usage_based_allowed: false,
+        };
 
-        let response = build_allowance_response(&period, Some(&plan_info), None);
+        let response = build_allowance_response(&period, Some(&plan_info), Some(&hard_limit), None);
         assert_eq!(response.plan_label.as_deref(), Some("Pro"));
         let billing = response.billing.expect("Pro subscription billing");
         assert_eq!(billing.kind, AllowanceBillingKind::Subscription);
@@ -372,19 +499,16 @@ mod tests {
         );
         assert_eq!(response.allowances.len(), 2);
 
-        let cycle = &response.allowances[0];
-        assert_eq!(cycle.key, "billing_cycle");
-        assert_eq!(cycle.kind, "quota_window");
-        assert_eq!(cycle.used.as_ref().map(|a| a.value.as_str()), Some("5.00"));
-        assert_eq!(
-            cycle.remaining.as_ref().map(|a| a.value.as_str()),
-            Some("15.00")
-        );
-        assert_eq!(
-            cycle.limit.as_ref().map(|a| a.value.as_str()),
-            Some("20.00")
-        );
-        assert_eq!(cycle.used_percent.as_deref(), Some("25.00"));
+        let monthly = &response.allowances[0];
+        assert_eq!(monthly.key, "monthly");
+        assert_eq!(monthly.label, "Monthly window");
+        assert_eq!(monthly.kind, "quota_window");
+        assert!(monthly.used.is_none());
+        assert!(monthly.remaining.is_none());
+        assert!(monthly.limit.is_none());
+        assert_eq!(monthly.used_percent.as_deref(), Some("95.03"));
+        assert_eq!(monthly.window_seconds, Some(2_678_400));
+        assert_eq!(monthly.resets_at_unix_ms, Some(1_799_146_410_497));
 
         let extra = &response.allowances[1];
         assert_eq!(extra.key, "extra_usage");
@@ -399,7 +523,125 @@ mod tests {
             extra.limit.as_ref().map(|a| a.value.as_str()),
             Some("50.00")
         );
-        assert_eq!(extra.used_percent.as_deref(), Some("25.00"));
+        assert_eq!(extra.used_percent.as_deref(), Some("25"));
+    }
+
+    #[test]
+    fn suppresses_extra_usage_when_hard_limit_disables_or_is_unlimited() {
+        let period = proto::PeriodUsage {
+            billing_cycle_start_ms: Some(1_796_468_010_497),
+            billing_cycle_end_ms: Some(1_799_146_410_497),
+            enabled: true,
+            plan_usage: Some(proto::PlanUsage {
+                included_spend: 2000,
+                remaining: 0,
+                limit: 2000,
+                total_percent_used: Some(4.97),
+                ..Default::default()
+            }),
+            // 即使 spend_limit_usage 残留历史 individual_limit，GetHardLimit 禁用后也不上报 extra_usage
+            spend_limit_usage: Some(proto::SpendLimitUsage {
+                individual_limit: Some(5000),
+                individual_used: Some(5000),
+                individual_remaining: Some(0),
+                ..Default::default()
+            }),
+        };
+        let plan_info = proto::PlanInfo {
+            plan_name: Some("Pro".into()),
+            included_amount_cents: Some(2000),
+            included_usage_period: proto::IncludedUsagePeriod::Monthly,
+            ..Default::default()
+        };
+
+        let disabled = proto::HardLimit {
+            hard_limit: 50,
+            no_usage_based_allowed: true,
+        };
+        let resp = build_allowance_response(&period, Some(&plan_info), Some(&disabled), None);
+        assert_eq!(resp.allowances.len(), 1);
+        assert_eq!(resp.allowances[0].key, "monthly");
+        assert_eq!(resp.allowances[0].used_percent.as_deref(), Some("4.97"));
+
+        let unlimited = proto::HardLimit {
+            hard_limit: UNLIMITED_HARD_LIMIT_DOLLARS,
+            no_usage_based_allowed: false,
+        };
+        let resp = build_allowance_response(&period, Some(&plan_info), Some(&unlimited), None);
+        assert_eq!(resp.allowances.len(), 1);
+    }
+
+    #[test]
+    fn maps_weekly_period_reset_and_preserves_sub_100_percent_without_rounding_to_100() {
+        let weekly_reset = 1_797_072_810_497;
+        let cycle_end = 1_799_146_410_497;
+        let period = proto::PeriodUsage {
+            billing_cycle_start_ms: Some(1_796_468_010_497),
+            billing_cycle_end_ms: Some(cycle_end),
+            enabled: true,
+            plan_usage: Some(proto::PlanUsage {
+                included_spend: 2000,
+                remaining: 0,
+                limit: 2000,
+                total_percent_used: Some(99.996),
+                ..Default::default()
+            }),
+            spend_limit_usage: None,
+        };
+        let plan_info = proto::PlanInfo {
+            plan_name: Some("Pro".into()),
+            included_amount_cents: Some(2000),
+            billing_cycle_end_ms: Some(cycle_end),
+            included_usage_period: proto::IncludedUsagePeriod::Weekly,
+            included_usage_resets_at_ms: Some(weekly_reset),
+            ..Default::default()
+        };
+
+        let response = build_allowance_response(&period, Some(&plan_info), None, None);
+        assert_eq!(response.allowances.len(), 1);
+        let weekly = &response.allowances[0];
+        assert_eq!(weekly.key, "weekly");
+        assert_eq!(weekly.label, "Weekly window");
+        assert_eq!(weekly.window_seconds, Some(WEEKLY_WINDOW_SECONDS));
+        assert_eq!(weekly.resets_at_unix_ms, Some(weekly_reset));
+        assert_eq!(weekly.used_percent.as_deref(), Some("99.996"));
+        // 极端接近 100% 时仍保留 < 100 的精确串，避免 Core 误判 Exhausted
+        let near_100 = format_used_percent(99.9999999);
+        assert!(near_100.parse::<f64>().unwrap() < 100.0);
+    }
+
+    #[test]
+    fn falls_back_to_included_spend_ratio_and_positive_reset_candidate() {
+        let period = proto::PeriodUsage {
+            billing_cycle_start_ms: Some(1_796_468_010_497),
+            billing_cycle_end_ms: Some(0),
+            enabled: true,
+            plan_usage: Some(proto::PlanUsage {
+                included_spend: 1500,
+                remaining: 500,
+                limit: 2000,
+                total_percent_used: None,
+                ..Default::default()
+            }),
+            spend_limit_usage: Some(proto::SpendLimitUsage {
+                pooled_limit: Some(100_000),
+                limit_type: Some("team".into()),
+                ..Default::default()
+            }),
+        };
+        let plan_info = proto::PlanInfo {
+            plan_name: Some("Pro".into()),
+            billing_cycle_end_ms: Some(1_799_146_410_497),
+            included_usage_period: proto::IncludedUsagePeriod::Monthly,
+            ..Default::default()
+        };
+
+        let response = build_allowance_response(&period, Some(&plan_info), None, None);
+        // team 共享池无个人限额时不造出空上限的 extra_usage
+        assert_eq!(response.allowances.len(), 1);
+        let monthly = &response.allowances[0];
+        assert_eq!(monthly.used_percent.as_deref(), Some("75"));
+        assert_eq!(monthly.resets_at_unix_ms, Some(1_799_146_410_497));
     }
 
     #[test]
@@ -419,10 +661,11 @@ mod tests {
             included_amount_cents: None,
             price: None,
             billing_cycle_end_ms: None,
+            included_usage_period: proto::IncludedUsagePeriod::Unspecified,
             included_usage_resets_at_ms: None,
         };
 
-        let response = build_allowance_response(&period, Some(&plan_info), None);
+        let response = build_allowance_response(&period, Some(&plan_info), None, None);
         assert_eq!(response.allowances[0].used_percent, None);
         let billing = response.billing.expect("Enterprise subscription");
         assert_eq!(billing.kind, AllowanceBillingKind::Subscription);

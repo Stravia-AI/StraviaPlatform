@@ -27,6 +27,10 @@ describe('provider allowance values', () => {
   test('formats the normalized percentage without inventing a quota', () => {
     expect(formatAllowancePercent(76, EN)).toBe('76%')
     expect(formatAllowancePercent(111.25, ZH)).toBe('111.25%')
+    expect(formatAllowancePercent(99.996, EN)).toBe('99.99%')
+    expect(formatAllowancePercent(0.004, ZH)).toBe('0.01%')
+    expect(formatAllowancePercent(100, EN)).toBe('100%')
+    expect(formatAllowancePercent(0, EN)).toBe('0%')
     expect(formatAllowancePercent(undefined, EN)).toBe('–')
   })
 })

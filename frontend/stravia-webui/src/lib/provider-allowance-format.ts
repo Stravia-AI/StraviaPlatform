@@ -32,7 +32,10 @@ export function formatAllowanceAmount(
 }
 
 export function formatAllowancePercent(value: number | undefined, locale: Locale): string {
-  return value == null || !Number.isFinite(value) ? '–' : formatPercent(value / 100, locale)
+  if (value == null || !Number.isFinite(value)) return '–'
+  // 防止未耗尽值（如 99.996% 已用 / 0.004% 剩余）在两位小数舍入后显示为 100% 或 0%，与状态徽章矛盾
+  const display = value > 99.99 && value < 100 ? 99.99 : value > 0 && value < 0.01 ? 0.01 : value
+  return formatPercent(display / 100, locale)
 }
 
 function localizedAllowanceUnit(unit: string, locale: Locale): string {

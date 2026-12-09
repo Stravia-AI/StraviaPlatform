@@ -952,9 +952,19 @@ pub(crate) struct PlanUsage {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SpendLimitUsage {
+    pub(crate) pooled_limit: Option<i64>,
     pub(crate) individual_limit: Option<i32>,
     pub(crate) individual_used: Option<i32>,
     pub(crate) individual_remaining: Option<i32>,
+    pub(crate) limit_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum IncludedUsagePeriod {
+    #[default]
+    Unspecified,
+    Monthly,
+    Weekly,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -963,7 +973,16 @@ pub(crate) struct PlanInfo {
     pub(crate) included_amount_cents: Option<i32>,
     pub(crate) price: Option<String>,
     pub(crate) billing_cycle_end_ms: Option<i64>,
+    pub(crate) included_usage_period: IncludedUsagePeriod,
     pub(crate) included_usage_resets_at_ms: Option<i64>,
+}
+
+/// Decoded `aiserver.v1.GetHardLimitResponse`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HardLimit {
+    /// Pay-as-you-go hard limit in whole USD (`2_147_483_647` means unlimited).
+    pub(crate) hard_limit: i32,
+    pub(crate) no_usage_based_allowed: bool,
 }
 
 pub(crate) fn decode_current_period_usage(bytes: &[u8]) -> Result<PeriodUsage, String> {
@@ -997,9 +1016,17 @@ pub(crate) fn decode_current_period_usage(bytes: &[u8]) -> Result<PeriodUsage, S
                     let mut su = SpendLimitUsage::default();
                     while let Some((sf, sv)) = sr.next_field()? {
                         match sf {
+                            2 => su.pooled_limit = sv.as_i64(),
                             5 => su.individual_limit = sv.as_i32(),
                             6 => su.individual_used = sv.as_i32(),
                             7 => su.individual_remaining = sv.as_i32(),
+                            8 => {
+                                if let Some(s) = sv.as_str()
+                                    && !s.is_empty()
+                                {
+                                    su.limit_type = Some(s.to_owned());
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -1039,10 +1066,30 @@ pub(crate) fn decode_plan_info(bytes: &[u8]) -> Result<PlanInfo, String> {
                         }
                     }
                     4 => out.billing_cycle_end_ms = pv.as_i64(),
+                    6 => {
+                        out.included_usage_period = match pv.as_i32() {
+                            Some(1) => IncludedUsagePeriod::Monthly,
+                            Some(2) => IncludedUsagePeriod::Weekly,
+                            _ => IncludedUsagePeriod::Unspecified,
+                        };
+                    }
                     7 => out.included_usage_resets_at_ms = pv.as_i64(),
                     _ => {}
                 }
             }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn decode_hard_limit(bytes: &[u8]) -> Result<HardLimit, String> {
+    let mut r = ProtoReader::new(bytes);
+    let mut out = HardLimit::default();
+    while let Some((f, v)) = r.next_field()? {
+        match f {
+            1 => out.hard_limit = v.as_i32().unwrap_or(0),
+            2 => out.no_usage_based_allowed = v.as_bool().unwrap_or(false),
+            _ => {}
         }
     }
     Ok(out)
