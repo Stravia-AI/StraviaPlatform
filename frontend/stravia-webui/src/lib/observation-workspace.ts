@@ -57,6 +57,7 @@ export const OBSERVATION_PRESET_MINUTES = [5, 10, 30, 60, 240, 720, 1440]
 export const OBSERVATION_MIN_RUN_STOPS = [1, 2, 3, 4, 5, 10, 20, 50, 100]
 export const OBSERVATION_DEFAULT_MIN_RUN_STOP = 1
 const ERROR_BATCH_SIZE = 30
+const EMPTY_LIVE_BLOCKS: LiveContentBlock[] = []
 export const OBSERVATION_REFRESH_WINDOW_MS = 100
 
 export function isValidObservationRange(startMs: number, endMs: number): boolean {
@@ -312,6 +313,8 @@ export class ObservationWorkspaceController {
   #latestCache: { canvasRoots: ForestRoot[]; value: InteractionSummary | undefined } | undefined
   #selectedPathCache:
     { canvasRoots: ForestRoot[]; selection: InteractionSummary | undefined; value: Set<string> } | undefined
+  #selectedLiveBlocksCache:
+    { blocks: LiveContentBlock[]; selectedId: string | undefined; value: LiveContentBlock[] } | undefined
   #rootTotal = 0
   #rootTotalSequence = 0
   #nextCursor: string | null | undefined
@@ -1724,6 +1727,19 @@ export class ObservationWorkspaceController {
     }
   }
 
+  #selectedLiveBlocks(): LiveContentBlock[] {
+    const selectedId = this.#selectedInteraction?.id
+    const cached = this.#selectedLiveBlocksCache
+    if (cached && cached.blocks === this.#liveBlocks && cached.selectedId === selectedId) return cached.value
+    const value =
+      !selectedId || this.#liveBlocks.length === 0
+        ? EMPTY_LIVE_BLOCKS
+        : this.#liveBlocks.filter((block) => block.interaction_id === selectedId)
+    const normalized = value.length === 0 ? EMPTY_LIVE_BLOCKS : value
+    this.#selectedLiveBlocksCache = { blocks: this.#liveBlocks, selectedId, value: normalized }
+    return normalized
+  }
+
   #snapshot(): ObservationWorkspaceSnapshot {
     const minRunsFilter = this.#minRuns()
     return {
@@ -1761,7 +1777,7 @@ export class ObservationWorkspaceController {
       interactionDetail: this.#interactionDetail,
       detailLoading: this.#detailLoading,
       olderLoading: this.#olderLoading,
-      selectedLiveBlocks: this.#liveBlocks.filter((block) => block.interaction_id === this.#selectedInteraction?.id),
+      selectedLiveBlocks: this.#selectedLiveBlocks(),
       liveContentEpoch: this.#liveContentEpoch,
       selectedLiveActive: this.#selectedLiveActive,
       liveTerminalEpoch: this.#liveTerminalEpoch,

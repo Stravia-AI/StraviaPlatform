@@ -624,12 +624,23 @@ async fn healthz_handler() -> impl IntoResponse {
     (StatusCode::OK, r#"{"status":"ok"}"#)
 }
 
-/// `If-None-Match` 是否命中给定的（带引号的）ETag；目录与观测正文端点共用。
+fn strip_weak_etag_prefix(tag: &str) -> &str {
+    tag.strip_prefix("W/").unwrap_or(tag)
+}
+
+/// `If-None-Match` 是否命中给定的（带引号的）ETag；按 RFC 9110 §13.1.2 做弱比较，
+/// 兼容反向代理在压缩响应时自动将强 ETag 改写为弱 ETag（`W/"..."`）；目录与观测正文端点共用。
 fn request_matches_etag(request_headers: &HeaderMap, etag: &str) -> bool {
+    let target = strip_weak_etag_prefix(etag.trim());
     request_headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.split(',').any(|candidate| candidate.trim() == etag))
+        .is_some_and(|value| {
+            value.split(',').any(|candidate| {
+                let trimmed = candidate.trim();
+                trimmed == "*" || strip_weak_etag_prefix(trimmed) == target
+            })
+        })
 }
 
 async fn readyz_handler(State(gw): State<Gateway>) -> impl IntoResponse {

@@ -1,3 +1,7 @@
+<script lang="ts" module>
+const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+</script>
+
 <script lang="ts">
 import { untrack } from 'svelte'
 import MarkdownContent from '#lib/components/markdown-content.svelte'
@@ -11,6 +15,7 @@ let {
   minimumHeadingLevel = 1,
   variant,
   allowImages = false,
+  renderFragments = true,
 }: {
   text: string
   active?: boolean
@@ -20,9 +25,9 @@ let {
   minimumHeadingLevel?: 1 | 2
   variant?: 'compact' | 'document'
   allowImages?: boolean
+  renderFragments?: boolean
 } = $props()
 
-const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 // 与后端发布 100ms、工作区合并 100ms 共用 500ms 主动等待预算。
 const REVEAL_BUDGET_MS = 300
 let received = untrack(() => text)
@@ -177,4 +182,5 @@ $effect(() => {
   {minimumHeadingLevel}
   {variant}
   {allowImages}
+  {renderFragments}
   streaming={(streaming ?? active) || displayed !== text} />

@@ -155,6 +155,11 @@ export interface DeferredMarkdownBlock {
   render: () => MarkdownBlock
 }
 
+const CJK_FRIENDLY_EXTENSION = markedCjkFriendly()
+const MARKDOWN_BLOCKS_CACHE_LIMIT = 256
+const MARKDOWN_BLOCKS_CACHE_MAX_LEN = 4096
+const markdownBlocksCache = new Map<string, MarkdownBlock[]>()
+
 function observationMarkdownParser(minimumHeadingLevel: 1 | 2) {
   const fragments: MarkdownFragment[] = []
   const images: MarkdownImage[] = []
@@ -183,7 +188,7 @@ function observationMarkdownParser(minimumHeadingLevel: 1 | 2) {
     ],
   })
   // CommonMark 不把汉字视为标点，`）**或` 这类全角标点后紧跟汉字的 `**` 无法闭合；按 CJK 友好草案放宽界定。
-  markdown.use(markedCjkFriendly())
+  markdown.use(CJK_FRIENDLY_EXTENSION)
   markdown.setOptions({ renderer })
   return { markdown, fragments, images }
 }
@@ -223,9 +228,19 @@ export function deferredMarkdownBlocks(text: string, minimumHeadingLevel: 1 | 2 
 }
 
 export function markdownBlocks(text: string, minimumHeadingLevel: 1 | 2 = 1): MarkdownBlock[] {
+  const cacheable = text.length <= MARKDOWN_BLOCKS_CACHE_MAX_LEN
+  const cacheKey = cacheable ? `${minimumHeadingLevel}\0${text}` : ''
+  if (cacheable) {
+    const cached = markdownBlocksCache.get(cacheKey)
+    if (cached !== undefined) {
+      markdownBlocksCache.delete(cacheKey)
+      markdownBlocksCache.set(cacheKey, cached)
+      return cached
+    }
+  }
   const { markdown, fragments, images } = observationMarkdownParser(minimumHeadingLevel)
   let offset = 0
-  return markdown.lexer(text).map((token) => {
+  const result = markdown.lexer(text).map((token) => {
     const id = offset
     offset += token.raw.length
     const firstFragment = fragments.length
@@ -233,6 +248,14 @@ export function markdownBlocks(text: string, minimumHeadingLevel: 1 | 2 = 1): Ma
     const html = markdown.parser([token])
     return { id, html, fragments: fragments.slice(firstFragment), images: images.slice(firstImage) }
   })
+  if (cacheable) {
+    markdownBlocksCache.set(cacheKey, result)
+    if (markdownBlocksCache.size > MARKDOWN_BLOCKS_CACHE_LIMIT) {
+      const oldest = markdownBlocksCache.keys().next().value
+      if (oldest !== undefined) markdownBlocksCache.delete(oldest)
+    }
+  }
+  return result
 }
 
 // Keep heavy browser renderers out of the ordinary Markdown bundle.

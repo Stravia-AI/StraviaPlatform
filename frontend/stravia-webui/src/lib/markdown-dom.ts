@@ -9,6 +9,26 @@ import {
 } from './markdown'
 
 const IMAGE_ACTION_CLASS = buttonVariants({ variant: 'link', size: 'sm' })
+const SANITIZED_HTML_CACHE_LIMIT = 512
+const SANITIZED_HTML_CACHE_MAX_LEN = 8192
+const sanitizedHtmlCache = new Map<string, string>()
+
+export function sanitizeMarkdownHtml(html: string): string {
+  if (html.length > SANITIZED_HTML_CACHE_MAX_LEN) return DOMPurify.sanitize(html, MARKDOWN_SANITIZE)
+  const cached = sanitizedHtmlCache.get(html)
+  if (cached !== undefined) {
+    sanitizedHtmlCache.delete(html)
+    sanitizedHtmlCache.set(html, cached)
+    return cached
+  }
+  const sanitized = DOMPurify.sanitize(html, MARKDOWN_SANITIZE)
+  sanitizedHtmlCache.set(html, sanitized)
+  if (sanitizedHtmlCache.size > SANITIZED_HTML_CACHE_LIMIT) {
+    const oldest = sanitizedHtmlCache.keys().next().value
+    if (oldest !== undefined) sanitizedHtmlCache.delete(oldest)
+  }
+  return sanitized
+}
 
 interface RenderErrors {
   math: string
@@ -187,7 +207,13 @@ export function createMarkdownBlockRenderer(
       })
   }
 
-  function update(block: MarkdownBlock, live: boolean, messages: RenderErrors, clientBase = '') {
+  function update(
+    block: MarkdownBlock,
+    live: boolean,
+    messages: RenderErrors,
+    clientBase = '',
+    renderFragments = true,
+  ) {
     if (disposed) return
     streaming = live
     errors = messages
@@ -201,7 +227,7 @@ export function createMarkdownBlockRenderer(
 
     if (previousHtml !== block.html || previousBase !== clientBase || imagesChanged) {
       const template = document.createElement('template')
-      template.innerHTML = DOMPurify.sanitize(block.html, MARKDOWN_SANITIZE)
+      template.innerHTML = sanitizeMarkdownHtml(block.html)
       for (const fragment of block.fragments) {
         const placeholder = template.content.querySelector<HTMLElement>(`[data-markdown-fragment="${fragment.id}"]`)
         if (!placeholder) continue
@@ -237,6 +263,7 @@ export function createMarkdownBlockRenderer(
     }
 
     for (const image of images.values()) image.updateMessages(messages)
+    if (!renderFragments) return
     for (const fragment of block.fragments) {
       const key = identity(fragment)
       const entry = entries.get(key)

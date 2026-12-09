@@ -84,6 +84,7 @@ let fullscreenButton = $state<HTMLButtonElement | null>(null)
 let fullscreen = $state(false)
 // 检查器默认宽度（rem）；按所在工作区钳制，不随 viewport 变化。
 let inspectorWidth = $state(40)
+let persistedInspectorWidth = $state(40)
 let workspaceWidth = $state(0)
 let canvas = $state<{
   focusLatest(): Promise<void>
@@ -313,6 +314,7 @@ snapshot<LogsPageSnapshot>({
     lastRestoredSnapshotKey = key
     if (typeof value.inspectorWidth === 'number' && Number.isFinite(value.inspectorWidth)) {
       inspectorWidth = value.inspectorWidth
+      persistedInspectorWidth = value.inspectorWidth
     }
     if (value.workspace && typeof value.workspace === 'object') {
       const currentDeepLink = page.url.searchParams.get('interaction')
@@ -384,6 +386,7 @@ onMount(() => {
     if (stored) {
       if (stored.inspectorWidth !== undefined) {
         inspectorWidth = stored.inspectorWidth
+        persistedInspectorWidth = stored.inspectorWidth
       }
       ws.restoreState({
         activeTab: urlTab,
@@ -451,7 +454,7 @@ $effect(() => {
     durationMs: ws.durationMs,
     customRange,
     ...(customRange ? { windowStart: ws.windowStart, windowEnd: ws.windowEnd } : {}),
-    inspectorWidth,
+    inspectorWidth: persistedInspectorWidth,
   })
 })
 
@@ -810,6 +813,7 @@ async function downloadBundle(): Promise<void> {
             width={inspectorWidth}
             containerWidth={workspaceWidth}
             onwidthchange={(value: number) => (inspectorWidth = value)}
+            onwidthcommit={(value: number) => (persistedInspectorWidth = value)}
             onclose={() => {
               clearHighlight()
               ws.closeInspector()
@@ -864,6 +868,7 @@ async function downloadBundle(): Promise<void> {
             width={inspectorWidth}
             containerWidth={workspaceWidth}
             onwidthchange={(value: number) => (inspectorWidth = value)}
+            onwidthcommit={(value: number) => (persistedInspectorWidth = value)}
             onclose={ws.closeInspector}
             onbundle={() => void downloadBundle()}
             {workerNames} />{/if}
@@ -914,6 +919,7 @@ async function downloadBundle(): Promise<void> {
             width={inspectorWidth}
             containerWidth={workspaceWidth}
             onwidthchange={(value: number) => (inspectorWidth = value)}
+            onwidthcommit={(value: number) => (persistedInspectorWidth = value)}
             onclose={ws.closeInspector}
             onbundle={() => void downloadBundle()}
             {workerNames} />{/if}

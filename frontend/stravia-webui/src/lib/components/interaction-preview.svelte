@@ -6,6 +6,7 @@ import { Button } from '#lib/components/ui/button/index.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 import * as m from '#lib/paraglide/messages.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { getInteractionCanvasState } from '#lib/interaction-canvas-context.js'
 import { contentRefsKey } from '#lib/observation-contents.js'
 import { observationContents } from '#lib/observation-contents-client.js'
 import type { ObservationContentSummary } from '#lib/types.js'
@@ -13,8 +14,10 @@ import type { ObservationContentSummary } from '#lib/types.js'
 type ContentStatus = 'ready' | 'loading' | 'failed'
 
 /** 卡片视口只容纳两到三行；输入取开头、输出取结尾，各自读取到足够的非空文本为止。 */
-const INPUT_PREVIEW_CHARS = 600
-const OUTPUT_PREVIEW_CHARS = 4096
+const INPUT_PREVIEW_CHARS = 400
+const OUTPUT_PREVIEW_CHARS = 1200
+/** 指针位移达到该像素阈值即视为拖动画布而非点击打开全文 Tooltip。 */
+const DRAG_THRESHOLD_PX = 4
 
 let {
   summary,
@@ -63,6 +66,13 @@ let pinned = $state(false)
 let trigger = $state<HTMLButtonElement | null>(null)
 let content = $state<HTMLDivElement | null>(null)
 const contentId = $props.id()
+const canvasState = getInteractionCanvasState()
+let pointerOrigin: { id: number; x: number; y: number } | null = null
+let suppressClick = false
+
+$effect(() => {
+  if (canvasState?.panning && !pinned) open = false
+})
 
 $effect(() => {
   void refsKey
@@ -70,16 +80,19 @@ $effect(() => {
   if (liveText !== undefined || empty) return
   return untrack(() => {
     const refs = summary.refs
+    const options = {
+      separator,
+      edge: tail ? ('tail' as const) : ('head' as const),
+      limit: tail ? OUTPUT_PREVIEW_CHARS : INPUT_PREVIEW_CHARS,
+    }
+    const cached = observationContents.peekPreview(refs, options)
+    if (cached !== null && previewText !== cached) previewText = cached
     let current = true
     previewError = null
     observationContents
-      .preview(refs, {
-        separator,
-        edge: tail ? 'tail' : 'head',
-        limit: tail ? OUTPUT_PREVIEW_CHARS : INPUT_PREVIEW_CHARS,
-      })
+      .preview(refs, options)
       .then((text) => {
-        if (current) previewText = text
+        if (current && previewText !== text) previewText = text
       })
       .catch((error: unknown) => {
         if (current) previewError = localizeBackendErrorMessage(error)
@@ -135,6 +148,26 @@ function dismissPinnedOnOutside(element: HTMLDivElement) {
   return () => window.removeEventListener('pointerdown', dismiss, true)
 }
 
+function handlePointerDown(event: PointerEvent) {
+  pointerOrigin = { id: event.pointerId, x: event.clientX, y: event.clientY }
+  suppressClick = false
+}
+
+function handlePointerMove(event: PointerEvent) {
+  if (!pointerOrigin || pointerOrigin.id !== event.pointerId || suppressClick) return
+  if (Math.hypot(event.clientX - pointerOrigin.x, event.clientY - pointerOrigin.y) >= DRAG_THRESHOLD_PX) {
+    suppressClick = true
+  }
+}
+
+function handlePointerEnd(event: PointerEvent) {
+  if (!pointerOrigin || pointerOrigin.id !== event.pointerId) return
+  if (!suppressClick && Math.hypot(event.clientX - pointerOrigin.x, event.clientY - pointerOrigin.y) >= DRAG_THRESHOLD_PX) {
+    suppressClick = true
+  }
+  pointerOrigin = null
+}
+
 async function handleKeydown(event: KeyboardEvent) {
   event.stopPropagation()
   if (event.key === 'Escape') {
@@ -156,6 +189,7 @@ async function handleKeydown(event: KeyboardEvent) {
   animate: boolean,
   streamed: boolean,
   reason: string | null,
+  renderFragments: boolean,
 )}
   <div class="preview-markdown" style:--markdown-first-margin={contextLabel ? '0.35rem' : '0'}>
     {#if contextLabel}<strong>{contextLabel}</strong>{/if}
@@ -166,10 +200,10 @@ async function handleKeydown(event: KeyboardEvent) {
         })}
       </span>
     {:else if text !== null && /\S/.test(text)}
-      {#if streamed}
-        <StreamingMarkdown {text} active={animate} streaming={active} {textStart} {snapshotKey} />
+      {#if streamed && animate}
+        <StreamingMarkdown {text} active={animate} streaming={active} {textStart} {snapshotKey} {renderFragments} />
       {:else}
-        <MarkdownContent {text} streaming={active} />
+        <MarkdownContent {text} streaming={active} {renderFragments} />
       {/if}
     {:else if status === 'loading'}
       {m.observation_loading_content()}
@@ -183,7 +217,9 @@ async function handleKeydown(event: KeyboardEvent) {
   bind:open={
     () => open,
     (value: boolean) => {
-      if (!pinned) open = value
+      if (pinned) return
+      if (value && canvasState?.panning) return
+      open = value
     }
   }
   delayDuration={200}
@@ -193,13 +229,20 @@ async function handleKeydown(event: KeyboardEvent) {
     bind:ref={trigger}
     type="button"
     aria-label={label}
-    class="preview-trigger nodrag nopan nowheel"
-    onpointerdown={(event: PointerEvent) => event.stopPropagation()}
+    class="preview-trigger"
+    onpointerdown={handlePointerDown}
+    onpointermove={handlePointerMove}
+    onpointerup={handlePointerEnd}
+    onpointercancel={handlePointerEnd}
     onkeydown={handleKeydown}
     onkeyup={(event: KeyboardEvent) => event.stopPropagation()}
     onclick={(event: MouseEvent) => {
       event.preventDefault()
       event.stopPropagation()
+      if (suppressClick) {
+        suppressClick = false
+        return
+      }
       pinned = true
       open = true
     }}>
@@ -213,7 +256,7 @@ async function handleKeydown(event: KeyboardEvent) {
               ? 'text-destructive'
               : (cardStatus === 'loading' || !hasVisibleText) && 'text-muted-foreground',
           ]}>
-          {@render markdown(cardText, cardStatus, active, tail, previewError)}
+          {@render markdown(cardText, cardStatus, active, tail, previewError, false)}
         </div>
       </button>
     {/snippet}
@@ -226,7 +269,7 @@ async function handleKeydown(event: KeyboardEvent) {
     sideOffset={8}
     collisionPadding={16}
     strategy="fixed"
-    updatePositionStrategy="always"
+    updatePositionStrategy="optimized"
     class="max-w-[min(32rem,calc(100vw-2rem))]"
     onInteractOutside={(event: Event) => {
       if (trigger?.contains(event.target as Node)) event.preventDefault()
@@ -249,7 +292,7 @@ async function handleKeydown(event: KeyboardEvent) {
       aria-label={label}
       tabindex="-1">
       <p class="preview-label">{label}</p>
-      {@render markdown(tooltipText, tooltipStatus, active && open, liveTooltip && tail, fullError)}
+      {@render markdown(tooltipText, tooltipStatus, active && open, liveTooltip && tail, fullError, true)}
       {#if failure !== null}
         <Button class="preview-retry" variant="outline" size="sm" onclick={() => (attempt += 1)}>
           {m.common_retry()}

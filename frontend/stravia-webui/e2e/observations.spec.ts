@@ -4356,6 +4356,27 @@ test.describe('Interaction Observation canvas', () => {
     await expect(page.getByRole('complementary', { name: 'Observation details' })).toBeVisible()
   })
 
+  test('dragging on a card preview pans the canvas without opening tooltip or inspector', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await installObservationFixture(page)
+    await page.goto('/logs')
+    const card = node(page, 'Cinder', 'running')
+    const output = card.getByRole('button', { name: 'Model output', exact: true })
+    await expect(output).toBeVisible()
+    const box = (await output.boundingBox())!
+    const before = await viewportTransform(page)
+
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(box.x + box.width / 2 + 180, box.y + box.height / 2, { steps: 8 })
+    await page.mouse.up()
+
+    const after = await viewportTransform(page)
+    expect(Math.abs(after.x - before.x)).toBeGreaterThan(120)
+    await expect(page.getByRole('tooltip')).toBeHidden()
+    await expect(page.getByRole('complementary', { name: 'Observation details' })).toBeHidden()
+  })
+
   test('a credential discovery link opens its exact observation outside the loaded root batch', async ({ page }) => {
     await installObservationFixture(page, true)
     await page.goto('/logs?interaction=interaction-ember')

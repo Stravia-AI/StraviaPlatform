@@ -8,8 +8,6 @@ import MapIcon from '@lucide/svelte/icons/map'
 import MinusIcon from '@lucide/svelte/icons/minus'
 import PlusIcon from '@lucide/svelte/icons/plus'
 import {
-  Background,
-  BackgroundVariant,
   MiniMap,
   Panel,
   Position,
@@ -23,12 +21,14 @@ import {
 } from '@xyflow/svelte'
 import '@xyflow/svelte/dist/style.css'
 
+import { setInteractionCanvasState } from '#lib/interaction-canvas-context.js'
 import { canvasLinks } from '#lib/interaction-canvas-links.js'
 import { interactionNodeWidth, interactionNodeHeight } from '#lib/interaction-node-geometry.js'
 import type { LayoutPosition } from '#lib/interaction-layout.worker.js'
 import { hasHistoricalFailure, interactionDisplayStatus } from '#lib/observation-chain-visibility.js'
 import { observationStatusLabel } from '#lib/observation-labels.js'
 import type { ForestRoot, InteractionNodeData, InteractionSummary, ObservationOutputPreview } from '#lib/types.js'
+import InteractionCanvasGrid from '#lib/components/interaction-canvas-grid.svelte'
 import InteractionNode from '#lib/components/interaction-node.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Progress } from '#lib/components/ui/progress/index.js'
@@ -91,6 +91,12 @@ const interactionNodeHandles: NodeHandle[] = [
 let positions = $state.raw(new Map<string, LayoutPosition>())
 let canvasElement = $state<HTMLDivElement>()
 let minimapOpen = $state(false)
+let panning = $state(false)
+setInteractionCanvasState({
+  get panning() {
+    return panning
+  },
+})
 let requestId = 0
 let requestedTopology = ''
 let initialized = false
@@ -375,7 +381,16 @@ export async function focusNode(id: string): Promise<void> {
   await setCenter(centerX, centerY, { zoom, duration: instant ? 0 : cameraDuration(260) })
 }
 
+function handleMoveStart(event: MouseEvent | TouchEvent | null): void {
+  // 程序定位没有源事件；用户开始手动拖动/缩放时立刻暂停自动跟随，避免实时更新在拖拽中途抢走视口。
+  if (!event) return
+  panning = true
+  hasFramedViewport = true
+  onmanualmove()
+}
+
 function handleMoveEnd(event: MouseEvent | TouchEvent | null): void {
+  panning = false
   // 程序定位没有源事件；结束回调可能晚于定位 Promise，不能依赖临时布尔标记。
   if (!event) return
   hasFramedViewport = true
@@ -406,7 +421,11 @@ export async function focusLatest(): Promise<void> {
 }
 </script>
 
-<div bind:this={canvasElement} class="observation-canvas" aria-label={m.observation_interaction_canvas()}>
+<div
+  bind:this={canvasElement}
+  class="observation-canvas"
+  data-panning={panning ? '' : undefined}
+  aria-label={m.observation_interaction_canvas()}>
   <SvelteFlow
     bind:nodes
     bind:edges
@@ -439,9 +458,10 @@ export async function focusLatest(): Promise<void> {
       const node = selected[0]
       if (node && node.id !== selectedId) chooseNode(node)
     }}
+    onmovestart={handleMoveStart}
     onmoveend={handleMoveEnd}
     onpaneclick={() => onmanualmove()}>
-    <Background variant={BackgroundVariant.Dots} gap={24} size={1} patternColor="var(--border)" />
+    <InteractionCanvasGrid gap={24} />
     {#if minimapOpen}
       <MiniMap
         pannable
@@ -521,6 +541,18 @@ export async function focusLatest(): Promise<void> {
   overflow: hidden;
   contain: layout paint;
   background: var(--background);
+  /* 隔断全局 body 的 text-wrap: pretty 与 optimizeLegibility，避免虚拟化节点挂载时对卡片预览执行高开销排版。 */
+  text-wrap: wrap;
+  text-rendering: auto;
+}
+.observation-canvas :global(.svelte-flow__viewport) {
+  will-change: transform;
+}
+.observation-canvas[data-panning] :global(.interaction-card) {
+  transition: none;
+}
+.observation-canvas[data-panning] :global([data-status='running'] .status-dot) {
+  animation-play-state: paused;
 }
 .observation-canvas :global(.svelte-flow__node) {
   border-radius: var(--radius);
@@ -541,12 +573,11 @@ export async function focusLatest(): Promise<void> {
   pointer-events: none;
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  background: color-mix(in oklab, var(--background) 92%, transparent);
+  background: color-mix(in oklab, var(--background) 96%, transparent);
   padding: 0.45rem 0.65rem;
   color: var(--muted-foreground);
   font-family: var(--font-technical);
   font-size: 0.7rem;
-  backdrop-filter: blur(8px);
 }
 .activity-mark {
   width: 0.45rem;

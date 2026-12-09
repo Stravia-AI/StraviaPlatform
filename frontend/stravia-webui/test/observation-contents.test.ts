@@ -185,6 +185,23 @@ describe('observation contents', () => {
     const asked = calls.flatMap((call) => call.ids)
     expect(new Set(asked).size).toBe(asked.length)
   })
+
+  test('peekPreview returns cached preview synchronously and updates after revalidation', async () => {
+    const store = new Map([[1, text(1, 'hello world')]])
+    const { state, fetcher } = server(store)
+    const contents = new ObservationContents(fetcher)
+    const refs = [ref(1)]
+    const options = { separator: '\n', edge: 'head' as const, limit: 20 }
+    expect(contents.peekPreview(refs, options)).toBeNull()
+    expect(await contents.preview(refs, options)).toBe('hello world')
+    expect(contents.peekPreview(refs, options)).toBe('hello world')
+
+    // 凭据映射变化后，再次 preview 校验并刷新缓存。
+    store.set(1, text(1, 'hello [REDACTED]'))
+    state.version += 1
+    expect(await contents.preview(refs, options)).toBe('hello [REDACTED]')
+    expect(contents.peekPreview(refs, options)).toBe('hello [REDACTED]')
+  })
 })
 
 describe('content refs key', () => {

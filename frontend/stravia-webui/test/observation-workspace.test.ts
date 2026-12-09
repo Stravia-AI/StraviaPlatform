@@ -1538,4 +1538,12 @@ describe('state capture and restore', () => {
     expect(clientErrorCalls).toBe(1)
     expect(forestCalls).toBe(0)
   })
+
+  test('advanceClock preserves selectedLiveBlocks reference when live blocks are unchanged', async () => {
+    const h = harness()
+    await h.controller.start()
+    const before = h.snap().selectedLiveBlocks
+    h.controller.advanceClock()
+    expect(h.snap().selectedLiveBlocks).toBe(before)
+  })
 })

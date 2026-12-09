@@ -27,6 +27,7 @@ interface Props {
   /** Measured width of the workspace the panel overlays, in px. 0 until measured. */
   containerWidth: number
   onwidthchange: (width: number) => void
+  onwidthcommit?: (width: number) => void
   onclose: () => void
   onbundle: () => void
   onlatest?: () => void
@@ -53,6 +54,7 @@ let {
   width,
   containerWidth,
   onwidthchange,
+  onwidthcommit,
   onclose,
   onbundle,
   onlatest,
@@ -120,13 +122,53 @@ function beginResize(event: PointerEvent): void {
   const startX = event.clientX
   const startWidth = appliedRem
   const rem = remPx()
-  const move = (next: PointerEvent) => onwidthchange(clampRem(startWidth + (startX - next.clientX) / rem))
+  const handle = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
+  const pointerId = event.pointerId
+  if (handle && typeof handle.setPointerCapture === 'function') {
+    try {
+      handle.setPointerCapture(pointerId)
+    } catch {
+      // 合成指针事件可能不支持 pointer capture，回退到 window 监听。
+    }
+  }
+  let latestRem = startWidth
+  let rafId = 0
+  let dirty = false
+  const flush = () => {
+    rafId = 0
+    if (!dirty) return
+    dirty = false
+    onwidthchange(latestRem)
+  }
+  const move = (next: PointerEvent) => {
+    const candidate = clampRem(startWidth + (startX - next.clientX) / rem)
+    if (candidate === latestRem) return
+    latestRem = candidate
+    dirty = true
+    if (rafId === 0) rafId = requestAnimationFrame(flush)
+  }
   const stop = () => {
+    if (rafId !== 0) {
+      cancelAnimationFrame(rafId)
+      rafId = 0
+    }
+    if (dirty) {
+      dirty = false
+      onwidthchange(latestRem)
+    }
     resizing = false
+    if (handle && typeof handle.hasPointerCapture === 'function' && handle.hasPointerCapture(pointerId)) {
+      try {
+        handle.releasePointerCapture(pointerId)
+      } catch {
+        // 节点卸载或指针已失效时忽略释放异常。
+      }
+    }
     window.removeEventListener('pointermove', move)
     window.removeEventListener('pointerup', stop)
     window.removeEventListener('pointercancel', stop)
     stopResize = undefined
+    onwidthcommit?.(latestRem)
   }
   stopResize = stop
   window.addEventListener('pointermove', move)
@@ -137,7 +179,9 @@ function beginResize(event: PointerEvent): void {
 function resizeWithKeyboard(event: KeyboardEvent): void {
   if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
   event.preventDefault()
-  onwidthchange(clampRem(appliedRem + (event.key === 'ArrowRight' ? KEY_STEP_REM : -KEY_STEP_REM)))
+  const next = clampRem(appliedRem + (event.key === 'ArrowRight' ? KEY_STEP_REM : -KEY_STEP_REM))
+  onwidthchange(next)
+  onwidthcommit?.(next)
 }
 </script>
 
@@ -239,5 +283,9 @@ function resizeWithKeyboard(event: KeyboardEvent): void {
 }
 .resizing {
   user-select: none;
+  contain: layout style;
+}
+.resizing > :not(.resize-handle) {
+  pointer-events: none;
 }
 </style>

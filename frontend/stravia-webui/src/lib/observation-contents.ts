@@ -9,6 +9,9 @@ const CACHE_BUDGET_BYTES = 8 * 1024 * 1024
 const SNAPSHOT_OVERHEAD_BYTES = 256
 /** 预览逐窗口读取引用；窗口内的 id 合并为一次请求。 */
 const PREVIEW_WINDOW = 8
+/** 卡片预览内存缓存上限：重挂载时先同步展示上次结果，再异步按 ETag 校验。 */
+const PREVIEW_CACHE_MAX_ENTRIES = 256
+const PREVIEW_CACHE_MAX_CHARS = 512 * 1024
 
 /** 带验证器发起一次内容请求；`etag` 为 `null` 表示没有可验证的快照。 */
 export type ContentsFetcher = (ids: number[], etag: string | null) => Promise<ObservationContentsResponse>
@@ -48,9 +51,11 @@ export class ObservationContents {
   readonly #budget: number
   /** 键为升序 id 用逗号连接；Map 的插入顺序即最近使用顺序。 */
   readonly #snapshots = new Map<string, Snapshot>()
+  readonly #previews = new Map<string, string>()
   readonly #inflight = new Map<number, Promise<ObservationContent | null>>()
   readonly #pending = new Map<number, Pending>()
   #size = 0
+  #previewChars = 0
   #scheduled = false
 
   constructor(fetcher: ContentsFetcher, budget = CACHE_BUDGET_BYTES) {
@@ -73,6 +78,47 @@ export class ObservationContents {
         return content ? [contentText(content)] : []
       })
       .join(separator)
+  }
+
+  #previewKey(
+    refs: readonly ObservationContentRef[],
+    options: { separator: string; edge: 'head' | 'tail'; limit: number },
+  ): string {
+    return `${options.edge}:${options.limit}:${options.separator}\0${contentRefsKey({ refs })}`
+  }
+
+  /**
+   * 同步读取最近一次成功拉取的预览文本（未命中返回 `null`）。
+   * 供虚拟画布卡片重挂载时立即展示已有摘要，消除拖拽进出视口时的 loading 闪烁，
+   * 调用方仍需异步调用 `preview()` 做 ETag 校验以感知凭据映射变更。
+   */
+  peekPreview(
+    refs: readonly ObservationContentRef[],
+    options: { separator: string; edge: 'head' | 'tail'; limit: number },
+  ): string | null {
+    const key = this.#previewKey(refs, options)
+    const cached = this.#previews.get(key)
+    if (cached === undefined) return null
+    this.#previews.delete(key)
+    this.#previews.set(key, cached)
+    return cached
+  }
+
+  #rememberPreview(key: string, value: string): void {
+    const previous = this.#previews.get(key)
+    if (previous !== undefined) {
+      this.#previews.delete(key)
+      this.#previewChars -= previous.length
+    }
+    if (value.length > PREVIEW_CACHE_MAX_CHARS) return
+    this.#previews.set(key, value)
+    this.#previewChars += value.length
+    while (this.#previews.size > PREVIEW_CACHE_MAX_ENTRIES || this.#previewChars > PREVIEW_CACHE_MAX_CHARS) {
+      const oldest = this.#previews.entries().next().value
+      if (!oldest) break
+      this.#previews.delete(oldest[0])
+      this.#previewChars -= oldest[1].length
+    }
   }
 
   /**
@@ -100,7 +146,9 @@ export class ObservationContents {
     }
     if (options.edge === 'tail') parts.reverse()
     const text = parts.join(options.separator)
-    return options.edge === 'head' ? boundedHead(text, options.limit) : boundedTail(text, options.limit)
+    const result = options.edge === 'head' ? boundedHead(text, options.limit) : boundedTail(text, options.limit)
+    this.#rememberPreview(this.#previewKey(refs, options), result)
+    return result
   }
 
   #one(id: number): Promise<ObservationContent | null> {

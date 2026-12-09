@@ -173,6 +173,21 @@ async fn observation_contents_etag_tracks_bodies_and_mapping_version() -> anyhow
         StatusCode::NOT_MODIFIED,
         "If-None-Match 列表中任一命中即 304"
     );
+    let weak = format!("W/{etag}");
+    let (status, _, empty) = get_contents(&app, &token, &ids, Some(&weak)).await?;
+    assert_eq!(
+        status,
+        StatusCode::NOT_MODIFIED,
+        "反向代理压缩生成的弱 ETag 必须按 RFC 9110 弱比较命中 304"
+    );
+    assert!(empty.is_null());
+    let weak_listed = format!("W/\"other\", W/{etag}");
+    let (status, _, _) = get_contents(&app, &token, &ids, Some(&weak_listed)).await?;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    let (status, _, _) = get_contents(&app, &token, &ids, Some("W/\"stale\"")).await?;
+    assert_eq!(status, StatusCode::OK, "不匹配的弱 ETag 必须返回完整响应");
+    let (status, _, _) = get_contents(&app, &token, &ids, Some("*")).await?;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
 
     // 映射版本变化后，旧 ETag 失效，客户端必须重新拉取遮蔽后的正文。
     admin

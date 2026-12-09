@@ -1,7 +1,8 @@
 <script lang="ts">
 import { markdownBlocks, type DeferredMarkdownBlock } from '#lib/markdown.js'
+import { sanitizeMarkdownHtml } from '#lib/markdown-dom.js'
 import MarkdownRenderedBlock from '#lib/components/markdown-rendered-block.svelte'
-import { createQuery } from '@tanstack/svelte-query'
+import { useQueryClient } from '@tanstack/svelte-query'
 import { admin } from '#lib/admin-client.js'
 
 let {
@@ -10,6 +11,7 @@ let {
   streaming = false,
   variant = 'compact',
   allowImages = false,
+  renderFragments = true,
   deferred,
 }: {
   text: string
@@ -18,28 +20,67 @@ let {
   /** `compact` 用于观测与思考等窄区域，标题与正文同号；`document` 用于对话回答，标题按原文级别分级。 */
   variant?: 'compact' | 'document'
   allowImages?: boolean
+  /** 是否异步渲染公式与 Mermaid 图表；画布卡片缩略预览关闭此项，避免裁切区触发重渲染与同步回流。 */
+  renderFragments?: boolean
   /** 对话虚拟行：只渲染整篇文档里已分好的这一段，引用定义仍取自整篇文档；此时 `text` 是该段原文。 */
   deferred?: DeferredMarkdownBlock
 } = $props()
 
 // 用原文起点区分重复段落，追加正文时不替换已经完成的块。
 const blocks = $derived(deferred ? [] : markdownBlocks(text, minimumHeadingLevel))
+// 画布卡片缩略预览（无图片、无公式/图表）合并为单块净化 HTML，避免每段挂载独立子组件与闭包。
+const staticSanitizedHtml = $derived(
+  !deferred && !allowImages && !renderFragments
+    ? sanitizeMarkdownHtml(blocks.map((block) => block.html).join(''))
+    : null,
+)
 // 挂载的行拥有自己的输出，回收时释放 HTML、公式/图表片段和图片状态。
 const section = $derived(deferred?.render())
-const artifactSettings = createQuery(() => ({
-  queryKey: ['artifact-settings'],
-  queryFn: admin.settings.artifacts,
-  enabled: allowImages && (deferred ? text.includes('![') : blocks.some((block) => block.images.length > 0)),
-}))
-const clientBase = $derived(allowImages ? (artifactSettings.data?.client_base_url ?? '') : '')
+const queryClient = useQueryClient()
+const needsArtifactSettings = $derived(
+  allowImages && (deferred ? text.includes('![') : blocks.some((block) => block.images.length > 0)),
+)
+let clientBase = $state('')
+
+function mountStaticHtml(element: HTMLDivElement) {
+  let rendered = ''
+  $effect(() => {
+    const html = staticSanitizedHtml ?? ''
+    if (html === rendered) return
+    element.innerHTML = html
+    rendered = html
+  })
+}
+
+// 仅在确实启用且包含图片时按需读取共享查询缓存，避免每个无图 Markdown 实例都挂载 Query Observer。
+$effect(() => {
+  if (!needsArtifactSettings) {
+    clientBase = ''
+    return
+  }
+  let active = true
+  void queryClient
+    .fetchQuery({ queryKey: ['artifact-settings'], queryFn: admin.settings.artifacts })
+    .then((data) => {
+      if (active) clientBase = data.client_base_url ?? ''
+    })
+    .catch(() => {
+      if (active) clientBase = ''
+    })
+  return () => {
+    active = false
+  }
+})
 </script>
 
 <div class="markdown-content" data-variant={variant}>
-  {#if section}
-    <MarkdownRenderedBlock block={section} {streaming} {clientBase} />
+  {#if staticSanitizedHtml !== null}
+    <div class="markdown-rendered-block" {@attach mountStaticHtml}></div>
+  {:else if section}
+    <MarkdownRenderedBlock block={section} {streaming} {clientBase} {renderFragments} />
   {:else}
     {#each blocks as block (block.id)}
-      <MarkdownRenderedBlock {block} {streaming} {clientBase} />
+      <MarkdownRenderedBlock {block} {streaming} {clientBase} {renderFragments} />
     {/each}
   {/if}
 </div>

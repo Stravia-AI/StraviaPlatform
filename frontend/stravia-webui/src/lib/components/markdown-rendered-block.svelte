@@ -9,7 +9,8 @@ let {
   block,
   streaming = false,
   clientBase = '',
-}: { block: MarkdownBlock; streaming?: boolean; clientBase?: string } = $props()
+  renderFragments = true,
+}: { block: MarkdownBlock; streaming?: boolean; clientBase?: string; renderFragments?: boolean } = $props()
 let openedImage = $state<MarkdownImage | null>(null)
 let imageFailed = $state(false)
 let imageTrigger: HTMLButtonElement | null = null
@@ -31,6 +32,7 @@ function renderBlock(element: HTMLDivElement) {
         downloadImage: m.markdown_image_download(),
       },
       clientBase,
+      renderFragments,
     )
   })
   return renderer.destroy
