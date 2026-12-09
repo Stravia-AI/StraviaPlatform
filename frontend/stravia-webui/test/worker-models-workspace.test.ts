@@ -20,7 +20,9 @@ import {
   buildHubWorkerModelId,
   componentProgressPercent,
   DEFAULT_DISCOVER_FIT_FILTER,
+  discoverLicenseDisplay,
   downloadProgressPercent,
+  formatCompactPackageLabel,
   formatShortReleaseDate,
   hardwareFitPresentation,
   isValidSelectionPolicy,
@@ -33,6 +35,7 @@ import {
   sortDiscoverItems,
   VALID_SELECTION_POLICIES,
   validateVoiceAliasRows,
+  vramHeadroomBytes,
   vramUsageRatio,
   type LiveComponentJobState,
   type LiveDownloadJob,
@@ -189,6 +192,46 @@ describe('hardware fit tiers & discover filtering', () => {
     }
     expect(pickDefaultDiscoverPackage(item)?.package_id).toBe('downloadable_sf')
     expect(sortDiscoverItems([item], 'newest')).toHaveLength(1)
+  })
+
+  test('strips redundant display_name prefix from package labels and computes VRAM headroom', () => {
+    expect(
+      formatCompactPackageLabel('MOSS-TTS-Nano', {
+        package_id: 'q8',
+        label: 'MOSS-TTS-Nano 100M Q8_0 GGUF',
+        quant: 'q8_0',
+      }),
+    ).toBe('100M Q8_0 GGUF')
+    expect(
+      formatCompactPackageLabel('LFM3-Audio', { package_id: 'q8', label: 'LFM3-Audio-2B Q8_0 GGUF', quant: 'q8_0' }),
+    ).toBe('2B Q8_0 GGUF')
+    expect(
+      formatCompactPackageLabel('VoxCPM1', { package_id: 'q8', label: 'VoxCPM 0.5B Q8_0 GGUF', quant: 'q8_0' }),
+    ).toBe('VoxCPM 0.5B Q8_0 GGUF')
+    expect(formatCompactPackageLabel('VoxMel', { package_id: 'f16', label: 'VoxMel', quant: 'f16' })).toBe('F16')
+
+    expect(vramHeadroomBytes({ tier: 'recommended', estimated_vram_bytes: 2e9, available_memory_bytes: 16e9 })).toEqual(
+      { remainingBytes: 14e9, availableBytes: 16e9, exceeded: false },
+    )
+    expect(
+      vramHeadroomBytes({ tier: 'insufficient_memory', estimated_vram_bytes: 18e9, available_memory_bytes: 16e9 }),
+    ).toEqual({ remainingBytes: -2e9, availableBytes: 16e9, exceeded: true })
+    expect(
+      vramHeadroomBytes({ tier: 'size_unknown', estimated_vram_bytes: 0, available_memory_bytes: 16e9 }),
+    ).toBeNull()
+
+    expect(discoverLicenseDisplay('OpenMOSS-Team/MOSS-TTS-Nano-100M', 'unclear', 'en-US')).toMatchObject({
+      isRestrictedWarning: false,
+    })
+    expect(discoverLicenseDisplay('OpenMOSS-Team/MOSS-TTS-Nano-100M', 'unclear', 'en-US').label).not.toContain('/')
+    expect(discoverLicenseDisplay('CC-BY-NC-4.0', 'non_commercial', 'en-US')).toEqual({
+      label: 'CC-BY-NC-4.0',
+      isRestrictedWarning: true,
+    })
+    expect(discoverLicenseDisplay('MIT', 'commercial_allowed', 'en-US')).toEqual({
+      label: 'MIT',
+      isRestrictedWarning: false,
+    })
   })
 })
 

@@ -157,6 +157,74 @@ export function vramUsageRatio(fit: {
   return { barPercent, actualPercent, tone }
 }
 
+export interface VramHeadroomInfo {
+  remainingBytes: number
+  availableBytes: number
+  exceeded: boolean
+}
+
+export function vramHeadroomBytes(fit: {
+  tier: HardwareFitTier
+  estimated_vram_bytes: number
+  available_memory_bytes?: number | null
+}): VramHeadroomInfo | null {
+  if (fit.tier === 'size_unknown' || fit.estimated_vram_bytes <= 0) return null
+  const avail = fit.available_memory_bytes
+  if (!avail || avail <= 0) return null
+  const remainingBytes = avail - fit.estimated_vram_bytes
+  return { remainingBytes, availableBytes: avail, exceeded: remainingBytes < 0 }
+}
+
+/**
+ * Strip a duplicated model `display_name` prefix from a package label so compact
+ * quantization tables surface precision/size tokens (`100M Q8_0 GGUF`, `v4.1 Small Q8_0`)
+ * without truncating the suffix.
+ */
+export function formatCompactPackageLabel(
+  displayName: string,
+  pkg: Pick<DiscoverModelPackage, 'label' | 'quant' | 'package_id'>,
+): string {
+  const raw = pkg.label?.trim()
+  if (!raw) return pkg.quant?.trim().toUpperCase() || pkg.package_id
+
+  const prefix = displayName.trim()
+  if (prefix.length > 0 && raw.toLowerCase().startsWith(prefix.toLowerCase())) {
+    const rest = raw.slice(prefix.length)
+    if (rest.length === 0) {
+      return pkg.quant?.trim().toUpperCase() || pkg.package_id
+    }
+    if (/^[\s\-_/:(]/.test(rest)) {
+      const stripped = rest.replace(/^[\s\-_/:]+/, '').trim()
+      if (stripped.length > 0) return stripped
+    }
+  }
+  return raw
+}
+
+export interface DiscoverLicenseDisplay {
+  label: string
+  isRestrictedWarning: boolean
+}
+
+/**
+ * Format license status for catalog browsing: only explicitly restricted classes
+ * (`non_commercial`, `conditional`) use warning emphasis, and upstream repo slugs
+ * stored in `license_id` fall back to the localized class label instead of echoing
+ * the repository path.
+ */
+export function discoverLicenseDisplay(
+  licenseId: string | null | undefined,
+  licenseClass: WorkerModelLicenseClass | null | undefined,
+  locale: Locale = getLocale(),
+): DiscoverLicenseDisplay {
+  const meta = licenseClassPresentation(licenseClass, locale)
+  const isRestrictedWarning = licenseClass === 'non_commercial' || licenseClass === 'conditional'
+  const trimmedId = licenseId?.trim()
+  const looksLikeRepoSlug = Boolean(trimmedId && trimmedId.includes('/'))
+  const label = trimmedId && !looksLikeRepoSlug ? trimmedId : meta.label
+  return { label, isRestrictedWarning }
+}
+
 export function isPackageDownloadable(item: DiscoverModelItem, pkg: DiscoverModelPackage): boolean {
   if (typeof pkg.downloadable === 'boolean') return pkg.downloadable
   return buildFilesFromDiscoverPackage(item, pkg).ok
