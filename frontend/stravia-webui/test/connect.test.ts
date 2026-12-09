@@ -88,9 +88,7 @@ describe('Connect clients', () => {
         geminiStream: true,
       },
     })
-    expect(geminiStreamCurl).toContain(
-      'http://localhost:5174/v1beta/models/gemini-img:streamGenerateContent?alt=sse',
-    )
+    expect(geminiStreamCurl).toContain('http://localhost:5174/v1beta/models/gemini-img:streamGenerateContent?alt=sse')
     expect(geminiStreamCurl).toContain('"inlineData"')
     expect(geminiStreamCurl).toContain('"aspectRatio":"16:9"')
     expect(geminiStreamCurl).toContain('"imageSize":"2K"')

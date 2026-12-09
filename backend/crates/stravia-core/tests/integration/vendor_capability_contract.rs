@@ -5618,8 +5618,8 @@ async fn manually_installed_codex_component_continues_client_tool_results_on_one
 }
 
 #[tokio::test]
-async fn client_image_apis_execute_openai_and_gemini_with_url_n_edits_and_sse()
--> anyhow::Result<()> {
+async fn client_image_apis_execute_openai_and_gemini_with_url_n_edits_and_sse() -> anyhow::Result<()>
+{
     let harness = TestHarness::new().await?;
     let upstream = LocalUpstream::start().await?;
     let expected_bytes = base64::engine::general_purpose::STANDARD.decode(PNG_BASE64)?;
@@ -5732,7 +5732,10 @@ async fn client_image_apis_execute_openai_and_gemini_with_url_n_edits_and_sse()
         .await?;
     assert_eq!(dl_resp.status(), StatusCode::OK);
     let dl_bytes = to_bytes(dl_resp.into_body(), usize::MAX).await?;
-    assert!(dl_bytes.as_ref() == expected_bytes.as_slice() || dl_bytes.as_ref() == second_bytes.as_slice());
+    assert!(
+        dl_bytes.as_ref() == expected_bytes.as_slice()
+            || dl_bytes.as_ref() == second_bytes.as_slice()
+    );
 
     // 2. OpenAI edit with 2 ordered reference images -> calls /gateway/v1/images/edits.
     upstream
@@ -5827,7 +5830,8 @@ async fn client_image_apis_execute_openai_and_gemini_with_url_n_edits_and_sse()
         )
         .await?;
     assert_eq!(gemini_resp.status(), StatusCode::OK);
-    let gemini_json: Value = serde_json::from_slice(&to_bytes(gemini_resp.into_body(), usize::MAX).await?)?;
+    let gemini_json: Value =
+        serde_json::from_slice(&to_bytes(gemini_resp.into_body(), usize::MAX).await?)?;
     assert_eq!(gemini_json["candidates"].as_array().unwrap().len(), 2);
     assert_eq!(
         gemini_json["candidates"][0]["content"]["parts"][0]["inlineData"]["mimeType"],

@@ -108,10 +108,7 @@ let codeLanguage = $state<CodeLanguage>(initial?.codeLanguage ?? 'python')
 let codeProtocol = $state<CodeProtocol>(initial?.codeProtocol ?? 'openai-compatible')
 let codeModelId = $state(initial?.codeModelId ?? '')
 let codeKeyId = $state(initial?.codeKeyId ?? '')
-let codeImageOptions = $state<CodeImageOptions>({
-  ...DEFAULT_CODE_IMAGE_OPTIONS,
-  ...initial?.codeImageOptions,
-})
+let codeImageOptions = $state<CodeImageOptions>({ ...DEFAULT_CODE_IMAGE_OPTIONS, ...initial?.codeImageOptions })
 let cliToolId = $state<CliToolId>(initial?.cliToolId ?? 'codex-cli')
 let cliKeyId = $state(initial?.cliKeyId ?? '')
 let mcpKeyId = $state(initial?.mcpKeyId ?? '')
@@ -307,11 +304,7 @@ const chatCodeProtocols = [
   { id: 'openai-compatible' as const, name: () => 'OpenAI Compatible', path: () => '/v1/chat/completions' },
   { id: 'open-responses' as const, name: () => 'Open Responses', path: () => '/v1/responses' },
   { id: 'anthropic-messages' as const, name: () => 'Anthropic Messages', path: () => '/v1/messages' },
-  {
-    id: 'google-gemini' as const,
-    name: () => 'Google Gemini',
-    path: () => '/v1beta/models/{model}:generateContent',
-  },
+  { id: 'google-gemini' as const, name: () => 'Google Gemini', path: () => '/v1beta/models/{model}:generateContent' },
 ] as const
 
 const imageCodeProtocols = [
@@ -746,9 +739,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                       </Select.Trigger>
                       <Select.Content>
                         <Select.Group>
-                          {#each openAiImageSizes as opt (opt.value)}<Select.Item
-                              value={opt.value}
-                              label={opt.label()}>
+                          {#each openAiImageSizes as opt (opt.value)}<Select.Item value={opt.value} label={opt.label()}>
                               {opt.label()}
                             </Select.Item>{/each}
                         </Select.Group>
@@ -772,8 +763,9 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                       }>
                       <Select.Trigger id="code-image-format" class="w-full min-w-0">
                         <span class="truncate">
-                          {openAiResponseFormats.find((opt) => opt.value === codeImageOptions.responseFormat)?.label() ??
-                            codeImageOptions.responseFormat}
+                          {openAiResponseFormats
+                            .find((opt) => opt.value === codeImageOptions.responseFormat)
+                            ?.label() ?? codeImageOptions.responseFormat}
                         </span>
                       </Select.Trigger>
                       <Select.Content>
@@ -827,9 +819,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                       </Select.Trigger>
                       <Select.Content>
                         <Select.Group>
-                          {#each geminiImageModes as opt (opt.value)}<Select.Item
-                              value={opt.value}
-                              label={opt.label()}>
+                          {#each geminiImageModes as opt (opt.value)}<Select.Item value={opt.value} label={opt.label()}>
                               {opt.label()}
                             </Select.Item>{/each}
                         </Select.Group>
@@ -914,9 +904,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                       }>
                       <Select.Trigger id="code-gemini-stream" class="w-full min-w-0">
                         <span class="truncate">
-                          {codeImageOptions.geminiStream
-                            ? m.connect_gemini_stream_on()
-                            : m.connect_gemini_stream_off()}
+                          {codeImageOptions.geminiStream ? m.connect_gemini_stream_on() : m.connect_gemini_stream_off()}
                         </span>
                       </Select.Trigger>
                       <Select.Content>

@@ -508,15 +508,14 @@ pub fn parse_aspect_ratio(
         "16:9" => Ok(MediaImageAspectRatio::Wide),
         other => Err(ImageGatewayError::unsupported_parameter(
             param,
-            format!("Unsupported aspect ratio '{other}'; supported values are 1:1, 3:4, 4:3, 9:16, 16:9"),
+            format!(
+                "Unsupported aspect ratio '{other}'; supported values are 1:1, 3:4, 4:3, 9:16, 16:9"
+            ),
         )),
     }
 }
 
-pub fn parse_resolution(
-    raw: &str,
-    param: &str,
-) -> Result<MediaImageResolution, ImageGatewayError> {
+pub fn parse_resolution(raw: &str, param: &str) -> Result<MediaImageResolution, ImageGatewayError> {
     match raw.trim().to_ascii_uppercase().as_str() {
         "1K" => Ok(MediaImageResolution::OneK),
         "2K" => Ok(MediaImageResolution::TwoK),
@@ -548,9 +547,7 @@ pub fn parse_output_format(
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
         Some(value) if value.eq_ignore_ascii_case("png") => Ok(Some(ImageOutputFormat::Png)),
-        Some(value)
-            if value.eq_ignore_ascii_case("jpeg") || value.eq_ignore_ascii_case("jpg") =>
-        {
+        Some(value) if value.eq_ignore_ascii_case("jpeg") || value.eq_ignore_ascii_case("jpg") => {
             Ok(Some(ImageOutputFormat::Jpeg))
         }
         Some(value) if value.eq_ignore_ascii_case("webp") => Ok(Some(ImageOutputFormat::Webp)),
@@ -585,10 +582,7 @@ pub fn parse_json_reference_image(raw: &str) -> Result<RawReferenceImage, ImageG
             ));
         };
         let mime = mime_part.trim();
-        (
-            (!mime.is_empty()).then(|| mime.to_owned()),
-            payload.trim(),
-        )
+        ((!mime.is_empty()).then(|| mime.to_owned()), payload.trim())
     } else {
         (None, trimmed)
     };
@@ -600,7 +594,10 @@ fn decode_base64_reference(
     declared_mime: Option<String>,
     param: &str,
 ) -> Result<RawReferenceImage, ImageGatewayError> {
-    let compact: String = encoded.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let compact: String = encoded
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
     if compact.is_empty() {
         return Err(ImageGatewayError::invalid_request(
             Some(param),
@@ -661,6 +658,7 @@ fn validate_count(n: Option<usize>, param: &str) -> Result<usize, ImageGatewayEr
     Ok(count)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_openai_fields(
     model: String,
     prompt: String,
@@ -703,11 +701,19 @@ fn validate_openai_fields(
         Some(raw) => parse_openai_size(raw)?,
         None => (None, None),
     };
-    let explicit_ratio = match aspect_ratio.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let explicit_ratio = match aspect_ratio
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => Some(parse_aspect_ratio(raw, "aspect_ratio")?),
         None => None,
     };
-    let explicit_res = match resolution.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let explicit_res = match resolution
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => Some(parse_resolution(raw, "resolution")?),
         None => None,
     };
@@ -990,9 +996,7 @@ async fn transcode_image_if_needed(
                 decoded
                     .to_rgb8()
                     .write_to(&mut out, target.image_format())
-                    .map_err(|_| {
-                        ImageGatewayError::internal("Failed to encode image as JPEG")
-                    })?;
+                    .map_err(|_| ImageGatewayError::internal("Failed to encode image as JPEG"))?;
             }
             ImageOutputFormat::Png | ImageOutputFormat::Webp => {
                 decoded
@@ -1234,6 +1238,7 @@ impl ImageGenerationService {
 
     /// Executes Gemini `POST /v1beta/models/{model}:generateContent` or `:streamGenerateContent`
     /// when `{model}` resolves to an enabled `RoutePurpose::ImageGeneration` Route.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_gemini_http(
         &self,
         request_id: String,
@@ -1420,7 +1425,10 @@ impl ImageGenerationService {
         {
             let image_err = ImageGatewayError::service_unavailable(
                 "image_generation_target_incompatible",
-                format!("Route '{}' has no compatible image target: {err}", route.model_id),
+                format!(
+                    "Route '{}' has no compatible image target: {err}",
+                    route.model_id
+                ),
             );
             reject_ingress(ingress_observer, "routing", &image_err);
             return Err(image_err);
@@ -1671,7 +1679,12 @@ impl ImageGenerationService {
 
         let execution = self
             .gateway
-            .execute_vendor_route(principal, route, VendorRequest::MediaImage(request), context)
+            .execute_vendor_route(
+                principal,
+                route,
+                VendorRequest::MediaImage(request),
+                context,
+            )
             .await
             .map_err(|error| {
                 ImageGatewayError::from_generation_error(vendor_route_error(
@@ -1731,11 +1744,8 @@ impl ImageGenerationService {
         let download_url = if let Some(download_settings) = download_settings {
             check_execution(&cancellation, deadline)
                 .map_err(ImageGatewayError::from_generation_error)?;
-            let _publication_guard = execution
-                .publication
-                .write_fence()
-                .await
-                .map_err(|error| {
+            let _publication_guard =
+                execution.publication.write_fence().await.map_err(|error| {
                     ImageGatewayError::from_generation_error(publication_error(
                         error,
                         &cancellation,
@@ -1986,8 +1996,8 @@ mod tests {
     fn parse_json_reference_image_accepts_data_uri_and_raw_base64() {
         let png = tiny_png_bytes();
         let b64 = BASE64_STANDARD.encode(&png);
-        let from_uri = parse_json_reference_image(&format!("data:image/png;base64,{b64}"))
-            .expect("data uri");
+        let from_uri =
+            parse_json_reference_image(&format!("data:image/png;base64,{b64}")).expect("data uri");
         assert_eq!(from_uri.declared_mime.as_deref(), Some("image/png"));
         assert_eq!(from_uri.bytes.as_ref(), png.as_slice());
 
@@ -1996,8 +2006,10 @@ mod tests {
         assert_eq!(from_raw.bytes.as_ref(), png.as_slice());
 
         // URL-safe unpadded base64 (used by official `google-genai` Python SDK `Part.from_bytes`).
-        let url_safe = BASE64_URL_SAFE_NO_PAD.encode(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\xfb\xfe\xff");
-        let from_url_safe = parse_json_reference_image(&url_safe).expect("url-safe unpadded base64");
+        let url_safe =
+            BASE64_URL_SAFE_NO_PAD.encode(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\xfb\xfe\xff");
+        let from_url_safe =
+            parse_json_reference_image(&url_safe).expect("url-safe unpadded base64");
         assert_eq!(
             from_url_safe.bytes.as_ref(),
             b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\xfb\xfe\xff"

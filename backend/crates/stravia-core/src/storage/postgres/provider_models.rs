@@ -1239,7 +1239,9 @@ mod tests {
     }
 
     async fn insert_route(pool: &PgPool, storage_id: &str, route_id: &str, enabled: bool) {
-        sqlx::query("INSERT INTO models (id, model_id, is_enabled) VALUES ($1, $2, $3)")
+        sqlx::query(
+            "INSERT INTO models (id, model_id, is_enabled, purpose) VALUES ($1, $2, $3, 'inference')",
+        )
             .bind(storage_id)
             .bind(route_id)
             .bind(enabled)

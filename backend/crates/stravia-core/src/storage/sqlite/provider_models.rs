@@ -1649,8 +1649,8 @@ mod tests {
     ) {
         let mut writer = pool.begin_write().await.unwrap();
         sqlx::query(
-            "INSERT INTO models (id, model_id, balance, is_enabled)
-             VALUES (?, ?, 'traffic_equalization', ?)",
+            "INSERT INTO models (id, model_id, balance, is_enabled, purpose)
+             VALUES (?, ?, 'traffic_equalization', ?, 'inference')",
         )
         .bind(route)
         .bind(route)

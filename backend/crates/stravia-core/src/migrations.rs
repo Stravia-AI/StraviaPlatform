@@ -3522,10 +3522,13 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO models (id, model_id, balance) VALUES ('r-59', 'route-59', 'traffic_equalization')")
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO models (id, model_id, balance, purpose) \
+             VALUES ('r-59', 'route-59', 'traffic_equalization', 'inference')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let (mixed, off_enabled, clean) = legacy_0059_fixture_maps();
         for (id, model, map_json) in [
             ("t-mixed", "claude-legacy", mixed.to_string()),
@@ -3657,7 +3660,8 @@ mod tests {
             .await
             .unwrap();
             sqlx::query(
-                "INSERT INTO models (id, model_id, balance) VALUES ('r-59', 'route-59', 'traffic_equalization')",
+                "INSERT INTO models (id, model_id, balance, purpose) \
+                 VALUES ('r-59', 'route-59', 'traffic_equalization', 'inference')",
             )
             .execute(&pool)
             .await

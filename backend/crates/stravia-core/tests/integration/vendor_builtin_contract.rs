@@ -3180,7 +3180,9 @@ async fn manually_installed_devin_discovers_families_assigns_a_router_and_stream
     Ok(())
 }
 
-fn parse_connect_request_images(body: &[u8]) -> anyhow::Result<(bool, Vec<(String, Vec<u8>)>)> {
+type ParsedConnectImages = (bool, Vec<(String, Vec<u8>)>);
+
+fn parse_connect_request_images(body: &[u8]) -> anyhow::Result<ParsedConnectImages> {
     use base64::Engine as _;
     use std::io::Read as _;
 
@@ -3439,11 +3441,17 @@ async fn manually_installed_devin_sends_valid_connect_protobuf_images_uncompress
     assert_eq!(chat_requests.len(), 2);
 
     let (small_compressed, small_images) = parse_connect_request_images(&chat_requests[0].body)?;
-    assert!(!small_compressed, "small image frame should stay uncompressed");
+    assert!(
+        !small_compressed,
+        "small image frame should stay uncompressed"
+    );
     assert_eq!(small_images, vec![("image/png".to_string(), small_png)]);
 
     let (large_compressed, large_images) = parse_connect_request_images(&chat_requests[1].body)?;
-    assert!(large_compressed, "large image frame (>= 8KiB) should be gzip-compressed");
+    assert!(
+        large_compressed,
+        "large image frame (>= 8KiB) should be gzip-compressed"
+    );
     assert_eq!(large_images, vec![("image/png".to_string(), large_png)]);
     Ok(())
 }

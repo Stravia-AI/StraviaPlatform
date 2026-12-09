@@ -19,9 +19,8 @@ use futures::StreamExt;
 use serde::Deserialize;
 use stravia_core::Gateway;
 use stravia_core::media_generation::client::{
-    ImageGatewayError, MAX_CLIENT_IMAGE_BYTES, MAX_CLIENT_REFERENCE_IMAGES,
-    OpenAiImageEditRequest, OpenAiImageGenerateRequest, RawReferenceImage,
-    parse_json_reference_image,
+    ImageGatewayError, MAX_CLIENT_IMAGE_BYTES, MAX_CLIENT_REFERENCE_IMAGES, OpenAiImageEditRequest,
+    OpenAiImageGenerateRequest, RawReferenceImage, parse_json_reference_image,
 };
 use stravia_runtime_contract::CancellationToken;
 
@@ -532,11 +531,9 @@ async fn parse_edit_multipart(
                 }
 
                 let is_final = buf.len() >= after + 2 && &buf[after..after + 2] == b"--";
-                if is_final {
+                if is_final || (buf.len() >= after + 2 && &buf[after..after + 2] == b"\r\n") {
                     buf.drain(..after + 2);
-                } else if buf.len() >= after + 2 && &buf[after..after + 2] == b"\r\n" {
-                    buf.drain(..after + 2);
-                } else if buf.len() >= after + 1 && buf[after] == b'\n' {
+                } else if buf.len() > after && buf[after] == b'\n' {
                     buf.drain(..after + 1);
                 } else {
                     return Err(ImageGatewayError::invalid_request(

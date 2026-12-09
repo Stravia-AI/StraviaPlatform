@@ -9,14 +9,7 @@ export type ImageCodeProtocol = 'openai-images-generations' | 'openai-images-edi
 export type CodeProtocol = GatewayProtocol | ImageCodeProtocol
 
 export type OpenAiImageSize =
-  | 'auto'
-  | '1024x1024'
-  | '1024x1536'
-  | '1536x1024'
-  | '1792x1024'
-  | '1024x1792'
-  | '2048x2048'
-  | '4096x4096'
+  'auto' | '1024x1024' | '1024x1536' | '1536x1024' | '1792x1024' | '1024x1792' | '2048x2048' | '4096x4096'
 export type OpenAiImageResponseFormat = 'b64_json' | 'url'
 export type GeminiImageMode = 'text-to-image' | 'image-to-image'
 export type GeminiImageAspectRatio = '1:1' | '3:4' | '4:3' | '9:16' | '16:9'
@@ -46,9 +39,7 @@ export const DEFAULT_CODE_IMAGE_OPTIONS: Readonly<CodeImageOptions> = {
 
 export function isImageCodeProtocol(protocol: CodeProtocol): protocol is ImageCodeProtocol {
   return (
-    protocol === 'openai-images-generations' ||
-    protocol === 'openai-images-edits' ||
-    protocol === 'google-gemini-image'
+    protocol === 'openai-images-generations' || protocol === 'openai-images-edits' || protocol === 'google-gemini-image'
   )
 }
 
@@ -389,20 +380,14 @@ ${returnLine}`
     if (language === 'curl') {
       const authHeader = apiKey ? `  -H "x-goog-api-key: ${apiKey}" \\\n` : ''
       const parts = isEdit
-        ? [
-            { text: prompt },
-            { inlineData: { mimeType: 'image/png', data: '<BASE64_REFERENCE_IMAGE>' } },
-          ]
+        ? [{ text: prompt }, { inlineData: { mimeType: 'image/png', data: '<BASE64_REFERENCE_IMAGE>' } }]
         : [{ text: prompt }]
       const payload = {
         contents: [{ role: 'user', parts }],
         generationConfig: {
           responseModalities: ['IMAGE'],
           candidateCount: img.geminiCandidateCount,
-          imageConfig: {
-            aspectRatio: img.geminiAspectRatio,
-            imageSize: img.geminiImageSize,
-          },
+          imageConfig: { aspectRatio: img.geminiAspectRatio, imageSize: img.geminiImageSize },
         },
       }
       return `curl ${host}/v1beta/models/${encodedGeminiModel}:${action} \\

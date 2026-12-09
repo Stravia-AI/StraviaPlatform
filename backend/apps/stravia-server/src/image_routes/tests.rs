@@ -261,8 +261,10 @@ async fn openai_images_edits_parses_multipart_and_rejects_mask_and_overflow() {
     let mut multipart = Vec::new();
     for (name, value) in [("model", "img-route"), ("prompt", "remove tree")] {
         multipart.extend_from_slice(
-            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
-                .as_bytes(),
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
         );
     }
     multipart.extend_from_slice(

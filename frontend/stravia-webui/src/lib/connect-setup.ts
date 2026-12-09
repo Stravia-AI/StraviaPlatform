@@ -1,11 +1,5 @@
 import { createContext } from 'svelte'
-import type {
-  ClaudeModelMappings,
-  CliToolId,
-  CodeImageOptions,
-  CodeLanguage,
-  CodeProtocol,
-} from '#lib/connect.js'
+import type { ClaudeModelMappings, CliToolId, CodeImageOptions, CodeLanguage, CodeProtocol } from '#lib/connect.js'
 
 export interface ConnectDraft {
   tab: 'cli' | 'code' | 'mcp'

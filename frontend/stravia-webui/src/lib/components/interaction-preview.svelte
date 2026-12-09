@@ -162,7 +162,10 @@ function handlePointerMove(event: PointerEvent) {
 
 function handlePointerEnd(event: PointerEvent) {
   if (!pointerOrigin || pointerOrigin.id !== event.pointerId) return
-  if (!suppressClick && Math.hypot(event.clientX - pointerOrigin.x, event.clientY - pointerOrigin.y) >= DRAG_THRESHOLD_PX) {
+  if (
+    !suppressClick &&
+    Math.hypot(event.clientX - pointerOrigin.x, event.clientY - pointerOrigin.y) >= DRAG_THRESHOLD_PX
+  ) {
     suppressClick = true
   }
   pointerOrigin = null

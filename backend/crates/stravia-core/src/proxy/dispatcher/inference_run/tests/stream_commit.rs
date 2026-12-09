@@ -1924,13 +1924,21 @@ async fn post_commit_trusted_media_metadata_patch_completes_stream_without_after
     assert!(!body.contains("response.failed"), "{body}");
     assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
 
-    gateway.observation.flush().await.expect("flush observation");
+    gateway
+        .observation
+        .flush()
+        .await
+        .expect("flush observation");
     let failures = gateway
         .observation
         .client_errors(Default::default())
         .await
         .expect("client errors");
-    assert!(failures.items.is_empty(), "unexpected errors: {:?}", failures.items);
+    assert!(
+        failures.items.is_empty(),
+        "unexpected errors: {:?}",
+        failures.items
+    );
 
     let response_id = body
         .lines()
@@ -2178,7 +2186,10 @@ async fn post_commit_hook_failure_cancels_early_platform_tool_instead_of_orphani
         ),
         request,
         ingress: OPEN_RESPONSES_2026_04_24,
-        context: RequestContext::new(OPEN_RESPONSES_2026_04_24, std::time::Duration::from_secs(10)),
+        context: RequestContext::new(
+            OPEN_RESPONSES_2026_04_24,
+            std::time::Duration::from_secs(10),
+        ),
     })
     .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -2201,7 +2212,11 @@ async fn post_commit_hook_failure_cancels_early_platform_tool_instead_of_orphani
     .await
     .expect("abandoned early platform tool must receive cancellation signal");
 
-    gateway.observation.flush().await.expect("flush observation");
+    gateway
+        .observation
+        .flush()
+        .await
+        .expect("flush observation");
     let failures = gateway
         .observation
         .client_errors(Default::default())

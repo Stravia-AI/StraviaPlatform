@@ -2545,11 +2545,11 @@ fn extract_arena_overhead_bytes(spec: &serde_json::Value) -> Option<u64> {
     let mut found = false;
     for opt in session_opts {
         let name = opt.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        if name.ends_with("graph_arena_mb") || name.ends_with("arena_mb") {
-            if let Some(mb) = opt.get("default").and_then(|v| v.as_u64()) {
-                sum_mb = sum_mb.saturating_add(mb);
-                found = true;
-            }
+        if (name.ends_with("graph_arena_mb") || name.ends_with("arena_mb"))
+            && let Some(mb) = opt.get("default").and_then(|v| v.as_u64())
+        {
+            sum_mb = sum_mb.saturating_add(mb);
+            found = true;
         }
     }
     if found && sum_mb > 0 {
@@ -2865,17 +2865,14 @@ fn build_discover_model_item(
                                 Some(FileChecksum::Sha256 {
                                     sha256: sha.to_owned(),
                                 })
-                            } else if let Some(oid) = meta
-                                .get("git_blob_sha1")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                            {
-                                Some(FileChecksum::GitBlobSha1 {
-                                    oid: oid.to_owned(),
-                                    size: size_bytes,
-                                })
                             } else {
-                                None
+                                meta.get("git_blob_sha1")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|oid| FileChecksum::GitBlobSha1 {
+                                        oid: oid.to_owned(),
+                                        size: size_bytes,
+                                    })
                             };
 
                             let file_hubs = extract_str_array(meta.get("hubs"));

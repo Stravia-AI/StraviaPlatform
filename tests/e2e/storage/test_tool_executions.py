@@ -247,15 +247,17 @@ def test_public_tool_execution_cleanup_and_restart(
             return json.loads(message["content"]), message
 
         source = pool.submit(inference)
+        release_source = upstream.images.get(timeout=30)
         first_path = first.result(timeout=90)["structuredContent"]["path"]
         source_delivery, source_message = source.result(timeout=90)
         source_path = source_delivery["path"]
-        # 来源任务已排队并交接后才提交下一项，明确 gate 顺序，不依赖线程调度。
+        # 来源任务已进入上游并交接后才提交下一项，保持上游请求顺序确定，不依赖线程调度。
         pending = pool.submit(call, key, "StraviaGenerate", {"type": "image", "input": {"prompt": "interrupted square"}})
+        release_pending = upstream.images.get(timeout=30)
         pending_path = pending.result(timeout=90)["structuredContent"]["path"]
         assert read(key, first_path)["structuredContent"]["status"] == "running"
-        assert read(key, source_path)["structuredContent"]["status"] == "pending"
-        assert read(key, pending_path)["structuredContent"]["status"] == "pending"
+        assert read(key, source_path)["structuredContent"]["status"] == "running"
+        assert read(key, pending_path)["structuredContent"]["status"] == "running"
         denied = read(other, first_path)
         missing = read(other, "stravia://tool-executions/" + "z" * 28)
         assert denied["isError"] and missing["isError"]
@@ -265,18 +267,17 @@ def test_public_tool_execution_cleanup_and_restart(
         completed = read(key, first_path, wait=120)["structuredContent"]
         assert completed["status"] == "completed", completed
         assert completed["result"]["media"] == {"width": 1, "height": 1}
-        release_source = upstream.images.get(timeout=30)
         assert read(key, source_path)["structuredContent"]["status"] == "running"
         cleared = admin(session, "DELETE", "/api/v1/observations/history")
-        assert cleared["deleted_interactions"] > 0 and cleared["skipped_active"] == 0, cleared
+        # first 与 source 的推理交互均已终态被清理；仅正在运行的独立 MCP 调用 pending 保留为 skipped_active == 1。
+        assert cleared["deleted_interactions"] > 0 and cleared["skipped_active"] == 1, cleared
         assert read(key, source_path)["structuredContent"]["status"] == "running"
-        assert read(key, pending_path)["structuredContent"]["status"] == "pending"
-        # 诊断清理不释放执行门、不取消已交接的领域工作。
+        assert read(key, pending_path)["structuredContent"]["status"] == "running"
+        # 诊断清理不取消已交接的领域工作。
         release_source.set()
         source_completed = read(key, source_path, wait=120)["structuredContent"]
         assert source_completed["status"] == "completed", source_completed
         assert source_completed["result"]["media"] == {"width": 1, "height": 1}
-        release_pending = upstream.images.get(timeout=30)
         status, replayed = http_request("POST", origin + "/v1/chat/completions", {
             "model": routes["text"]["model_id"],
             "messages": [
@@ -346,7 +347,7 @@ def test_public_tool_execution_cleanup_and_restart(
         release_following = upstream.images.get(timeout=30)
         release_handoff.set()
         assert handoff_finished.get(timeout=30) == b"\x00", "cancelled execution must not be handed off"
-        cancelled_execution = read(key, f"stravia://tool-executions/{disconnected_id}")
+        cancelled_execution = read(key, f"stravia://tool-executions/{disconnected_id}", wait=30)
         assert cancelled_execution["structuredContent"]["status"] == "failed", cancelled_execution
         release_disconnected.set()
         release_following.set()
