@@ -488,3 +488,59 @@ test('Antigravity surfaces non-loopback HTTP warning and web search notice in th
   await page.getByRole('option', { name: 'OpenCode', exact: true }).click()
   await expect(notices).toHaveCount(0)
 })
+
+test('Connect Code tab supports OpenAI and Gemini image generation protocols and parameters', async ({ page }) => {
+  await prepareApp(page)
+  const imageRoute: Route = {
+    ...model,
+    id: 'img-route-one',
+    model_id: 'nano-banana',
+    display_name: 'Studio Image',
+    purpose: 'image_generation',
+  }
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [model, imageRoute] } }))
+  await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [key('ImgKey')] } }))
+  await page.route('**/api/v1/connect-clients/preview', (route) =>
+    route.fulfill({ json: { data: { paths: [], preview: 'preview' } } }),
+  )
+
+  await page.goto('/connect?tab=code')
+  await page.locator('#code-protocol').click()
+  await page.getByRole('option', { name: 'OpenAI Images (Text-to-Image)', exact: true }).click()
+
+  // Model selector filters to image_generation routes only.
+  await page.locator('#code-model').click()
+  await expect(page.getByRole('option', { name: /Studio Image/ })).toBeVisible()
+  await expect(page.getByRole('option', { name: /My model/ })).toHaveCount(0)
+  await page.getByRole('option', { name: /Studio Image/ }).click()
+
+  await page.locator('#code-image-size').click()
+  await page.getByRole('option', { name: '1792x1024 (16:9 · 1K)', exact: true }).click()
+  await page.locator('#code-image-format').click()
+  await page.getByRole('option', { name: 'Signed download URL (url)', exact: true }).click()
+  await page.locator('#code-image-n').fill('2')
+
+  await page.getByRole('tab', { name: 'cURL', exact: true }).click()
+  const codeBlock = page.locator('[aria-labelledby="code-output-title"] pre.route-code-plane')
+  await expect(codeBlock).toContainText('/v1/images/generations')
+  await expect(codeBlock).toContainText('"model":"nano-banana"')
+  await expect(codeBlock).toContainText('"size":"1792x1024"')
+  await expect(codeBlock).toContainText('"response_format":"url"')
+  await expect(codeBlock).toContainText('"n":2')
+
+  // Switch to OpenAI Edits.
+  await page.locator('#code-protocol').click()
+  await page.getByRole('option', { name: 'OpenAI Images (Image-to-Image / Edit)', exact: true }).click()
+  await expect(codeBlock).toContainText('/v1/images/edits')
+  await expect(codeBlock).toContainText('-F "image[]=@./reference.png"')
+
+  // Switch to Gemini Image with image-to-image + streamGenerateContent.
+  await page.locator('#code-protocol').click()
+  await page.getByRole('option', { name: 'Google Gemini Image', exact: true }).click()
+  await page.locator('#code-gemini-mode').click()
+  await page.getByRole('option', { name: 'Image-to-Image / Edit (with inlineData)', exact: true }).click()
+  await page.locator('#code-gemini-stream').click()
+  await page.getByRole('option', { name: 'SSE stream (:streamGenerateContent?alt=sse)', exact: true }).click()
+  await expect(codeBlock).toContainText('/v1beta/models/nano-banana:streamGenerateContent?alt=sse')
+  await expect(codeBlock).toContainText('"inlineData"')
+})

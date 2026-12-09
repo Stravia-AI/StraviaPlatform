@@ -22,7 +22,7 @@ use crate::{
 
 // 平台对一次调用的素材预算；供应商更小的限制必须由插件明确拒绝。
 pub(crate) const MAX_REFERENCE_IMAGES: usize = 5;
-const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMAGE_EDGE: u32 = 8192;
 const MAX_IMAGE_PIXELS: u64 = 25_000_000;
 
@@ -658,7 +658,7 @@ fn inspect_image(
     Ok((mime, width, height))
 }
 
-async fn inspect_image_async(
+pub(super) async fn inspect_image_async(
     bytes: Bytes,
     declared_mime: Option<String>,
     label: &'static str,
@@ -725,7 +725,7 @@ fn reference_error(error: ArtifactError) -> GenerationError {
     }
 }
 
-fn output_storage_error(error: ArtifactError) -> GenerationError {
+pub(super) fn output_storage_error(error: ArtifactError) -> GenerationError {
     tracing::warn!(%error, "Generated image could not be stored");
     GenerationError::new(
         "artifact_storage_failed",
@@ -733,7 +733,7 @@ fn output_storage_error(error: ArtifactError) -> GenerationError {
     )
 }
 
-fn vendor_route_error(
+pub(super) fn vendor_route_error(
     error: anyhow::Error,
     cancellation: &CancellationToken,
     deadline: Instant,
@@ -779,7 +779,7 @@ fn vendor_route_error(
     }
 }
 
-fn publication_error(
+pub(super) fn publication_error(
     _error: anyhow::Error,
     cancellation: &CancellationToken,
     deadline: Instant,
@@ -794,7 +794,7 @@ fn publication_error(
     }
 }
 
-fn check_execution(
+pub(super) fn check_execution(
     cancellation: &CancellationToken,
     deadline: Instant,
 ) -> Result<(), GenerationError> {
@@ -807,7 +807,7 @@ fn check_execution(
     Ok(())
 }
 
-fn interruption(deadline: Instant) -> GenerationError {
+pub(super) fn interruption(deadline: Instant) -> GenerationError {
     if Instant::now() >= deadline {
         deadline_error()
     } else {
@@ -815,6 +815,6 @@ fn interruption(deadline: Instant) -> GenerationError {
     }
 }
 
-fn deadline_error() -> GenerationError {
+pub(super) fn deadline_error() -> GenerationError {
     GenerationError::new("deadline_exceeded", "Media generation deadline exceeded")
 }

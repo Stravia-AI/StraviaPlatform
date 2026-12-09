@@ -9,12 +9,37 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 use crate::Gateway;
+use crate::db::models::RoutePurpose;
 use crate::proxy::context::RequestContext;
 use crate::proxy::dispatcher::dispatch_pipeline;
 use crate::proxy::ingress::observation;
 use stravia_protocol_codec::codec::google::gemini::decoder::GoogleDecoder;
+use stravia_runtime_contract::CancellationToken;
 use stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
 use stravia_runtime_contract::protocol::ir::RawEnvelope;
+
+struct CancelOnDrop {
+    token: CancellationToken,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(token: CancellationToken) -> Self {
+        Self { token, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.token.cancel();
+        }
+    }
+}
 
 pub async fn handler(
     State(gw): State<Gateway>,
@@ -81,6 +106,34 @@ pub async fn handler(
     let envelope = RawEnvelope::new(None, flat_headers, "POST", &path);
     let mut auth_headers = headers.clone();
     inject_query_key_for_auth(&mut auth_headers, &query);
+
+    let is_image_route = {
+        let guard = gw.model_cache.read().await;
+        guard.models.iter().any(|route| {
+            route.model_id == model
+                && route.is_enabled
+                && route.purpose == Some(RoutePurpose::ImageGeneration)
+        })
+    };
+    if is_image_route {
+        let cancellation = CancellationToken::new();
+        let mut cancel_guard = CancelOnDrop::new(cancellation.clone());
+        let response = gw
+            .image_generation()
+            .execute_gemini_http(
+                ctx.request_id.clone(),
+                observer,
+                &auth_headers,
+                &model,
+                is_stream,
+                body,
+                cancellation,
+            )
+            .await;
+        cancel_guard.disarm();
+        return response;
+    }
+
     let request = match GoogleDecoder.decode_with_model(body, &model, is_stream) {
         Ok(r) => r,
         Err(error) => {

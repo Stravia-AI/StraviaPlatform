@@ -157,3 +157,23 @@ Antigravity 只给明确政策 `finishMessage` 的拒绝也归类为 `ContentFil
 
 配置完成不发送测试请求，管理员没有独立的生成、上传、预览或图库入口。实测生成会消耗上游额度；
 保存配置、能力启用和请求成功是不同事实。
+
+## 客户端直连 API
+
+除内置 Agent 工具 `StraviaGenerate` 外，网关向持有有效 API Key 且对该 `image_generation` Route 具备访问权限的客户端直接暴露标准生图协议，共享底层路由调度、资格过滤、故障转移、观测与计费管线：
+
+| 协议 | 端点 | 鉴权 |
+| --- | --- | --- |
+| OpenAI 文生图 | `POST /v1/images/generations`（JSON） | `Authorization: Bearer <key>` |
+| OpenAI 图生图 / 编辑 | `POST /v1/images/edits`（`multipart/form-data` 或 JSON data URI / base64） | `Authorization: Bearer <key>` |
+| Google Gemini 生图 | `POST /v1beta/models/{model}:generateContent` 与 `:streamGenerateContent` | `x-goog-api-key`、`?key=` 或 Bearer |
+
+- **模型列表**：`GET /v1/models` 向有权访问的 API Key 列出启用的 `image_generation` Route，并附 `"stravia:purpose": "image_generation"` 能力标记；客户端按 `model` 选中对应的 `image_generation` Route，若目标 Route 不是 `image_generation` 则在发往上游前返回 `400`。
+- **OpenAI 端点契约**：
+  - 支持 `size`（`auto` 或 `WxH`，映射为平台 `aspect_ratio` / `resolution`）、可选扩展字段 `aspect_ratio` / `resolution`、`n`（1–10，默认 1；`n > 1` 以有界并发多次调用上游，首错即取消其余并发调用并按序返回）及 `response_format`（`b64_json` 默认，或 `url`）。
+  - `response_format: "url"` 将生成图片收存到当前 Principal 的 `ArtifactStore`，并签发 15 分钟有效 `download_url`（需已配置 `client_base_url`，生成前校验）。
+  - `/v1/images/edits` 支持 `image` / `image[]` 多图上传及 JSON `image` / `images`；遵循同一参考图预算（JPEG/PNG/WebP、单张 ≤ 32 MiB、≤ 25MP、单边 ≤ 8,192 像素、最多 5 张）。传入 `mask` 返回 `400 unsupported_parameter`，不静默忽略；`quality` / `style` / `user` 等通用字段接受兼容。
+- **Gemini 端点契约**：
+  - 复用 `/v1beta/models/{model}:generateContent` 与 `:streamGenerateContent`；按 `model` 查找 Route 用途，`image_generation` 分流到生图执行器，`inference` 维持原对话管线不变。
+  - 按顺序收集全部 `contents[].parts[]` 中的 `inlineData` 作为参考图（最多 5 张，超出返回 `400 INVALID_ARGUMENT`），支持多轮连续改图；支持 `generationConfig.candidateCount`（1–10）、`imageConfig.aspectRatio` 与 `imageConfig.imageSize`。
+  - `:streamGenerateContent` 在生成完成后以单帧 SSE（`data: <GenerateContentResponse>\n\n`）返回，兼容固定走流式端点的 Gemini SDK。

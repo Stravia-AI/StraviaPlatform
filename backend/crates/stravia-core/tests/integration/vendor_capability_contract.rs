@@ -5616,3 +5616,264 @@ async fn manually_installed_codex_component_continues_client_tool_results_on_one
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn client_image_apis_execute_openai_and_gemini_with_url_n_edits_and_sse()
+-> anyhow::Result<()> {
+    let harness = TestHarness::new().await?;
+    let upstream = LocalUpstream::start().await?;
+    let expected_bytes = base64::engine::general_purpose::STANDARD.decode(PNG_BASE64)?;
+    let mut second_png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 3).write_to(&mut second_png, image::ImageFormat::Png)?;
+    let second_bytes = second_png.into_inner();
+    let second_base64 = base64::engine::general_purpose::STANDARD.encode(&second_bytes);
+
+    let model = "client-image-test-model";
+    let provider = create_provider(
+        &harness.gateway,
+        "minimax",
+        "minimax",
+        &format!("{}/gateway/anthropic/v1", upstream.url),
+        "anthropic-messages",
+    )
+    .await?;
+    harness
+        .gateway
+        .admin()
+        .create_manual_provider_model(
+            &provider.id,
+            model,
+            CreateManualProviderModel {
+                metadata: json!({
+                    "id": model,
+                    "capabilities": ["media_image"],
+                    "modalities": {"input": ["text", "image"], "output": ["image"]}
+                }),
+                template_id: None,
+            },
+        )
+        .await?;
+    let route = create_route(
+        &harness.gateway,
+        "client-image-route",
+        vec![(&provider, model, 0)],
+        0,
+        stravia_core::db::models::RoutePurpose::ImageGeneration,
+    )
+    .await?;
+
+    // Configure client_base_url so response_format="url" signs downloadable Artifact URLs.
+    harness
+        .gateway
+        .storage
+        .settings()
+        .set(
+            "artifact_settings",
+            &serde_json::to_string(&stravia_runtime_contract::artifact::ArtifactSettings {
+                client_base_url: "http://127.0.0.1:8080".into(),
+                ..Default::default()
+            })?,
+        )
+        .await?;
+
+    let mm_resp = |encoded: &str| json!({"data":[{"b64_json":encoded}],"output_format":"png"});
+
+    // 1. OpenAI generate with n=2 and response_format="url" -> 2 upstream calls + downloadable artifacts.
+    upstream
+        .push_json(
+            "/gateway/v1/images/generations",
+            StatusCode::OK,
+            mm_resp(PNG_BASE64),
+        )
+        .await;
+    upstream
+        .push_json(
+            "/gateway/v1/images/generations",
+            StatusCode::OK,
+            mm_resp(&second_base64),
+        )
+        .await;
+    let url_res = harness
+        .gateway
+        .image_generation()
+        .execute_openai_generate(
+            Some(&harness.token),
+            stravia_core::media_generation::client::OpenAiImageGenerateRequest {
+                model: route.model_id.to_string(),
+                prompt: "two snowy cabins".into(),
+                n: Some(2),
+                size: Some("1792x1024".into()),
+                response_format: Some("url".into()),
+                output_format: None,
+                aspect_ratio: None,
+                resolution: None,
+                quality: None,
+                style: None,
+                user: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("openai generate url failed: {}", err.message))?;
+    let items = url_res["data"].as_array().expect("data array");
+    assert_eq!(items.len(), 2);
+    let download_url = items[0]["url"].as_str().expect("signed download url");
+    assert!(
+        download_url.starts_with("http://127.0.0.1:8080/v1/artifacts/downloads/"),
+        "unexpected url: {download_url}"
+    );
+    let download_path = download_url
+        .strip_prefix("http://127.0.0.1:8080")
+        .expect("relative download path");
+    let proxy_router = stravia_core::proxy::server::create_router(harness.gateway.clone());
+    let dl_resp = proxy_router
+        .clone()
+        .oneshot(Request::get(download_path).body(Body::empty())?)
+        .await?;
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    let dl_bytes = to_bytes(dl_resp.into_body(), usize::MAX).await?;
+    assert!(dl_bytes.as_ref() == expected_bytes.as_slice() || dl_bytes.as_ref() == second_bytes.as_slice());
+
+    // 2. OpenAI edit with 2 ordered reference images -> calls /gateway/v1/images/edits.
+    upstream
+        .push_json(
+            "/gateway/v1/images/edits",
+            StatusCode::OK,
+            mm_resp(PNG_BASE64),
+        )
+        .await;
+    let edit_res = harness
+        .gateway
+        .image_generation()
+        .execute_openai_edit(
+            Some(&harness.token),
+            stravia_core::media_generation::client::OpenAiImageEditRequest {
+                model: route.model_id.to_string(),
+                prompt: "merge both scenes".into(),
+                references: vec![
+                    stravia_core::media_generation::client::RawReferenceImage {
+                        bytes: Bytes::from(expected_bytes.clone()),
+                        declared_mime: Some("image/png".into()),
+                    },
+                    stravia_core::media_generation::client::RawReferenceImage {
+                        bytes: Bytes::from(second_bytes.clone()),
+                        declared_mime: Some("image/png".into()),
+                    },
+                ],
+                has_mask: false,
+                n: Some(1),
+                size: Some("2048x2048".into()),
+                response_format: Some("b64_json".into()),
+                output_format: None,
+                aspect_ratio: None,
+                resolution: None,
+                quality: None,
+                user: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("openai edit failed: {}", err.message))?;
+    assert_eq!(edit_res["data"][0]["b64_json"], PNG_BASE64);
+
+    // 3. Gemini :generateContent with multi-turn inlineData + candidateCount=2.
+    upstream
+        .push_json(
+            "/gateway/v1/images/edits",
+            StatusCode::OK,
+            mm_resp(PNG_BASE64),
+        )
+        .await;
+    upstream
+        .push_json(
+            "/gateway/v1/images/edits",
+            StatusCode::OK,
+            mm_resp(&second_base64),
+        )
+        .await;
+    let gemini_body = json!({
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    { "text": "Keep the cabin" },
+                    { "inlineData": { "mimeType": "image/png", "data": PNG_BASE64 } }
+                ]
+            },
+            {
+                "role": "model",
+                "parts": [
+                    { "inlineData": { "mimeType": "image/png", "data": second_base64 } }
+                ]
+            },
+            {
+                "role": "user",
+                "parts": [{ "text": "Switch to sunset" }]
+            }
+        ],
+        "generationConfig": {
+            "responseModalities": ["IMAGE"],
+            "candidateCount": 2,
+            "imageConfig": { "aspectRatio": "16:9", "imageSize": "2K" }
+        }
+    });
+    let gemini_resp = proxy_router
+        .clone()
+        .oneshot(
+            Request::post(format!("/v1beta/models/{}:generateContent", route.model_id))
+                .header("x-goog-api-key", &harness.token)
+                .header("content-type", "application/json")
+                .body(Body::from(gemini_body.to_string()))?,
+        )
+        .await?;
+    assert_eq!(gemini_resp.status(), StatusCode::OK);
+    let gemini_json: Value = serde_json::from_slice(&to_bytes(gemini_resp.into_body(), usize::MAX).await?)?;
+    assert_eq!(gemini_json["candidates"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        gemini_json["candidates"][0]["content"]["parts"][0]["inlineData"]["mimeType"],
+        "image/png"
+    );
+
+    // 4. Gemini :streamGenerateContent returns single-frame SSE `data: <GenerateContentResponse>\n\n`.
+    upstream
+        .push_json(
+            "/gateway/v1/images/generations",
+            StatusCode::OK,
+            mm_resp(PNG_BASE64),
+        )
+        .await;
+    let sse_resp = proxy_router
+        .oneshot(
+            Request::post(format!(
+                "/v1beta/models/{}:streamGenerateContent?alt=sse&key={}",
+                route.model_id, harness.token
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "contents": [{"role": "user", "parts": [{"text": "minimal poster"}]}],
+                    "generationConfig": { "imageConfig": { "aspectRatio": "3:4", "imageSize": "1K" } }
+                })
+                .to_string(),
+            ))?,
+        )
+        .await?;
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert_eq!(
+        sse_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+    let sse_text = String::from_utf8(to_bytes(sse_resp.into_body(), usize::MAX).await?.to_vec())?;
+    assert!(sse_text.starts_with("data: "), "unexpected SSE: {sse_text}");
+    assert!(sse_text.ends_with("\n\n"));
+    let frame: Value = serde_json::from_str(sse_text.trim_start_matches("data: ").trim())?;
+    assert_eq!(
+        frame["candidates"][0]["content"]["parts"][0]["inlineData"]["data"],
+        PNG_BASE64
+    );
+
+    Ok(())
+}

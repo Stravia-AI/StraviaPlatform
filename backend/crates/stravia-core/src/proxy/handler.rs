@@ -37,18 +37,14 @@ pub async fn models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Respo
         .models
         .iter()
         .filter(|model| visible_models.allows(model.id.as_str()))
-        .filter(|model| {
-            !matches!(
-                model.purpose,
-                Some(RoutePurpose::WebSearch | RoutePurpose::ImageGeneration)
-            )
-        })
+        .filter(|model| !matches!(model.purpose, Some(RoutePurpose::WebSearch)))
         .filter(|model| !model.model_id.trim().is_empty())
         .map(|model| {
             (
                 model.model_id.trim().to_string(),
                 model.effective_display_name().to_string(),
                 model.supported_thinking_levels.clone(),
+                model.purpose,
             )
         })
         .collect::<Vec<_>>();
@@ -56,7 +52,7 @@ pub async fn models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Respo
 
     let data = models
         .into_iter()
-        .map(|(model_id, display_name, thinking_levels)| {
+        .map(|(model_id, display_name, thinking_levels, purpose)| {
             let mut value = serde_json::json!({
                 "id": model_id,
                 "display_name": display_name,
@@ -64,6 +60,9 @@ pub async fn models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Respo
                 "created": 0,
                 "owned_by": "Stravia"
             });
+            if let Some(purpose) = purpose {
+                value["stravia:purpose"] = serde_json::json!(purpose.as_str());
+            }
             if !thinking_levels.is_empty() {
                 value["stravia:thinking_levels"] = serde_json::json!(thinking_levels);
             }
@@ -1026,9 +1025,17 @@ mod tests {
             HeaderValue::from_str(&format!("Bearer {}", api_key.token)).expect("auth header"),
         );
 
-        let v1_ids =
-            listed_model_ids(models_list(State(gateway.clone()), headers.clone()).await).await;
-        assert_eq!(v1_ids, vec!["chat-route", "stt-route", "tts-route"]);
+        let v1_models =
+            listed_models(models_list(State(gateway.clone()), headers.clone()).await).await;
+        let v1_ids: Vec<&str> = v1_models
+            .iter()
+            .map(|model| model["id"].as_str().expect("id"))
+            .collect();
+        assert_eq!(
+            v1_ids,
+            vec!["chat-route", "img-route", "stt-route", "tts-route"]
+        );
+        assert_eq!(v1_models[1]["stravia:purpose"], "image_generation");
 
         let codex_models =
             codex_catalog_models(codex_models_list(State(gateway), headers).await).await;

@@ -23,6 +23,7 @@ mod admin_entry;
 mod admin_routes;
 mod audio_speech_routes;
 mod audio_transcription_routes;
+mod image_routes;
 pub use admin_entry::AdminEntryPolicy;
 pub mod extensions;
 pub use extensions::{
@@ -115,6 +116,8 @@ pub fn build_http_app(gateway: Gateway, config: HttpAppConfig) -> Router {
     let audio_speech_router = audio_speech_routes::create_router(gateway.clone());
     let audio_transcription_router = audio_transcription_routes::create_router(gateway.clone())
         .layer(build_proxy_cors_layer(&config.proxy_cors_origins));
+    let image_router = image_routes::create_router(gateway.clone())
+        .layer(build_proxy_cors_layer(&config.proxy_cors_origins));
     let proxy_router = stravia_core::proxy::server::create_router(gateway)
         .merge(audio_speech_router)
         .layer(Extension(
@@ -134,7 +137,10 @@ pub fn build_http_app(gateway: Gateway, config: HttpAppConfig) -> Router {
             } else {
                 app
             };
-            return app.merge(worker_router).merge(audio_transcription_router);
+            return app
+                .merge(worker_router)
+                .merge(audio_transcription_router)
+                .merge(image_router);
         }
     }
 
@@ -144,7 +150,9 @@ pub fn build_http_app(gateway: Gateway, config: HttpAppConfig) -> Router {
     } else {
         app
     };
-    app.merge(worker_router).merge(audio_transcription_router)
+    app.merge(worker_router)
+        .merge(audio_transcription_router)
+        .merge(image_router)
 }
 
 struct ServerState {

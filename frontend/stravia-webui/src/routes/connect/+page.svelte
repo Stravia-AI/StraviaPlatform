@@ -30,16 +30,25 @@ import {
   apiKeyAllowsModel,
   apiKeyReadOnlyReason,
   buildCode,
+  clampImageCount,
   CLI_TOOLS,
   cliToolSupportsWebSearchNotice,
+  DEFAULT_CODE_IMAGE_OPTIONS,
   defineClientModel,
   eligibleConnectKeys,
+  isImageCodeProtocol,
   maskApiKey,
   type ClaudeModelMappings,
   type CliToolId,
+  type CodeImageOptions,
   type CodeLanguage,
+  type CodeProtocol,
   type ConnectClientApplyRequest,
-  type GatewayProtocol,
+  type GeminiImageAspectRatio,
+  type GeminiImageMode,
+  type GeminiImageSize,
+  type OpenAiImageResponseFormat,
+  type OpenAiImageSize,
 } from '#lib/connect.js'
 import ConnectClientNotices from '#lib/components/connect-client-notices.svelte'
 import ConnectControlRow from '#lib/components/connect-control-row.svelte'
@@ -51,6 +60,7 @@ import TechnicalValue from '#lib/components/technical-value.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
+import { Input } from '#lib/components/ui/input/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import * as Tabs from '#lib/components/ui/tabs/index.js'
@@ -60,9 +70,10 @@ type ConnectTab = (typeof CONNECT_TABS)[number]
 
 interface ConnectSnapshot {
   codeLanguage: CodeLanguage
-  codeProtocol: GatewayProtocol
+  codeProtocol: CodeProtocol
   codeModelId: string
   codeKeyId: string
+  codeImageOptions: CodeImageOptions
   cliToolId: CliToolId
   cliKeyId: string
   claudeModelIds: Record<keyof ClaudeModelMappings, string>
@@ -94,9 +105,13 @@ let tab = $derived<ConnectTab>(
   initialTabOverride ?? parseEnumParam(currentUrl.searchParams, 'tab', CONNECT_TABS, 'cli'),
 )
 let codeLanguage = $state<CodeLanguage>(initial?.codeLanguage ?? 'python')
-let codeProtocol = $state<GatewayProtocol>(initial?.codeProtocol ?? 'openai-compatible')
+let codeProtocol = $state<CodeProtocol>(initial?.codeProtocol ?? 'openai-compatible')
 let codeModelId = $state(initial?.codeModelId ?? '')
 let codeKeyId = $state(initial?.codeKeyId ?? '')
+let codeImageOptions = $state<CodeImageOptions>({
+  ...DEFAULT_CODE_IMAGE_OPTIONS,
+  ...initial?.codeImageOptions,
+})
 let cliToolId = $state<CliToolId>(initial?.cliToolId ?? 'codex-cli')
 let cliKeyId = $state(initial?.cliKeyId ?? '')
 let mcpKeyId = $state(initial?.mcpKeyId ?? '')
@@ -138,6 +153,7 @@ snapshot<ConnectSnapshot>({
     codeProtocol,
     codeModelId,
     codeKeyId,
+    codeImageOptions: { ...codeImageOptions },
     cliToolId,
     cliKeyId,
     claudeModelIds: { ...claudeModelIds },
@@ -150,6 +166,7 @@ snapshot<ConnectSnapshot>({
     codeProtocol = value.codeProtocol
     codeModelId = value.codeModelId
     codeKeyId = value.codeKeyId
+    codeImageOptions = { ...DEFAULT_CODE_IMAGE_OPTIONS, ...value.codeImageOptions }
     cliToolId = value.cliToolId
     cliKeyId = value.cliKeyId
     claudeModelIds = { ...value.claudeModelIds }
@@ -165,6 +182,10 @@ const models = $derived(
     ),
   ),
 )
+const codeIsImage = $derived(isImageCodeProtocol(codeProtocol))
+const codeModels = $derived(
+  models.filter((model) => (codeIsImage ? model.purpose === 'image_generation' : model.purpose === 'inference')),
+)
 const apiKeys = $derived(keysQuery.data ?? [])
 const cliKeys = $derived(eligibleConnectKeys(apiKeys, models))
 const host = $derived(proxyQuery.data ?? window.location.origin)
@@ -175,7 +196,7 @@ const blockingResourceError = $derived(
     (keysQuery.data === undefined ? keysQuery.error : null) ??
     (proxyQuery.data === undefined ? proxyQuery.error : null),
 )
-const codeModel = $derived(models.find((model) => model.id === codeModelId))
+const codeModel = $derived(codeModels.find((model) => model.id === codeModelId))
 const codeKeys = $derived(codeModel ? eligibleConnectKeys(apiKeys, [codeModel]) : [])
 const selectedCodeKey = $derived(
   codeKeys.find((key) => key.id === codeKeyId) ?? (codeKeys.length === 1 ? codeKeys[0] : undefined),
@@ -237,10 +258,11 @@ const connectPlanQuery = createQuery(() => ({
 const generatedCode = $derived(
   buildCode({
     protocol: codeProtocol,
-    model: codeModel?.model_id ?? 'gpt-4o',
+    model: codeModel?.model_id ?? (codeIsImage ? 'image-model' : 'gpt-4o'),
     apiKey: codeApiKey,
     host,
     language: codeLanguage,
+    imageOptions: codeImageOptions,
   }),
 )
 const generatedCliConfig = $derived.by(() => {
@@ -281,12 +303,66 @@ const generatedMcpSnippet = $derived.by(() => {
   ].join('\n')
 })
 
-const codeProtocols = [
-  { id: 'openai-compatible', name: 'OpenAI Compatible', path: '/v1/chat/completions' },
-  { id: 'open-responses', name: 'Open Responses', path: '/v1/responses' },
-  { id: 'anthropic-messages', name: 'Anthropic Messages', path: '/v1/messages' },
-  { id: 'google-gemini', name: 'Google Gemini', path: '/v1beta/models/{model}:generateContent' },
+const chatCodeProtocols = [
+  { id: 'openai-compatible' as const, name: () => 'OpenAI Compatible', path: () => '/v1/chat/completions' },
+  { id: 'open-responses' as const, name: () => 'Open Responses', path: () => '/v1/responses' },
+  { id: 'anthropic-messages' as const, name: () => 'Anthropic Messages', path: () => '/v1/messages' },
+  {
+    id: 'google-gemini' as const,
+    name: () => 'Google Gemini',
+    path: () => '/v1beta/models/{model}:generateContent',
+  },
 ] as const
+
+const imageCodeProtocols = [
+  {
+    id: 'openai-images-generations' as const,
+    name: () => m.connect_protocol_openai_images_generations(),
+    path: () => '/v1/images/generations',
+  },
+  {
+    id: 'openai-images-edits' as const,
+    name: () => m.connect_protocol_openai_images_edits(),
+    path: () => '/v1/images/edits',
+  },
+  {
+    id: 'google-gemini-image' as const,
+    name: () => m.connect_protocol_google_gemini_image(),
+    path: () =>
+      codeImageOptions.geminiStream
+        ? '/v1beta/models/{model}:streamGenerateContent?alt=sse'
+        : '/v1beta/models/{model}:generateContent',
+  },
+] as const
+
+const allCodeProtocols = [...chatCodeProtocols, ...imageCodeProtocols] as const
+const selectedCodeProtocolInfo = $derived(
+  allCodeProtocols.find((protocol) => protocol.id === codeProtocol) ?? chatCodeProtocols[0],
+)
+
+const openAiImageSizes: readonly { value: OpenAiImageSize; label: () => string }[] = [
+  { value: 'auto', label: () => m.connect_image_size_auto() },
+  { value: '1024x1024', label: () => '1024x1024 (1:1 · 1K)' },
+  { value: '1024x1536', label: () => '1024x1536 (3:4 · 1K)' },
+  { value: '1536x1024', label: () => '1536x1024 (4:3 · 1K)' },
+  { value: '1792x1024', label: () => '1792x1024 (16:9 · 1K)' },
+  { value: '1024x1792', label: () => '1024x1792 (9:16 · 1K)' },
+  { value: '2048x2048', label: () => '2048x2048 (1:1 · 2K)' },
+  { value: '4096x4096', label: () => '4096x4096 (1:1 · 4K)' },
+]
+
+const openAiResponseFormats: readonly { value: OpenAiImageResponseFormat; label: () => string }[] = [
+  { value: 'b64_json', label: () => m.connect_image_response_format_b64() },
+  { value: 'url', label: () => m.connect_image_response_format_url() },
+]
+
+const geminiImageModes: readonly { value: GeminiImageMode; label: () => string }[] = [
+  { value: 'text-to-image', label: () => m.connect_gemini_image_mode_t2i() },
+  { value: 'image-to-image', label: () => m.connect_gemini_image_mode_i2i() },
+]
+
+const geminiAspectRatios: readonly GeminiImageAspectRatio[] = ['1:1', '3:4', '4:3', '9:16', '16:9']
+const geminiImageSizes: readonly GeminiImageSize[] = ['1K', '2K', '4K']
 
 const claudeMappingRows = [
   { id: 'cli-default-model', key: 'defaultModel', label: () => m.connect_default_model() },
@@ -337,6 +413,7 @@ function saveConnectDraft(createKey = false): void {
     codeProtocol,
     codeModelId: codeModel?.id ?? '',
     codeKeyId: selectedCodeKey?.id ?? '',
+    codeImageOptions: { ...codeImageOptions },
     cliToolId,
     cliKeyId: selectedCliKey?.id ?? '',
     claudeModelIds: { ...claudeModelIds },
@@ -571,19 +648,29 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                 <ConnectControlRow
                   label={m.connect_api_format()}
                   labelFor="code-protocol"
-                  hint={codeProtocols.find((protocol) => protocol.id === codeProtocol)?.path}>
+                  hint={selectedCodeProtocolInfo.path()}>
                   <Select.Root type="single" bind:value={codeProtocol}>
                     <Select.Trigger id="code-protocol" class="w-full min-w-0">
                       <span class="truncate">
-                        {codeProtocols.find((protocol) => protocol.id === codeProtocol)?.name}
+                        {selectedCodeProtocolInfo.name()}
                       </span>
                     </Select.Trigger>
                     <Select.Content>
                       <Select.Group>
-                        {#each codeProtocols as protocol (protocol.id)}<Select.Item
+                        <Select.GroupHeading>{m.connect_protocol_group_chat()}</Select.GroupHeading>
+                        {#each chatCodeProtocols as protocol (protocol.id)}<Select.Item
                             value={protocol.id}
-                            label={protocol.name}>
-                            {protocol.name}
+                            label={protocol.name()}>
+                            {protocol.name()}
+                          </Select.Item>{/each}
+                      </Select.Group>
+                      <Select.Separator />
+                      <Select.Group>
+                        <Select.GroupHeading>{m.connect_protocol_group_image()}</Select.GroupHeading>
+                        {#each imageCodeProtocols as protocol (protocol.id)}<Select.Item
+                            value={protocol.id}
+                            label={protocol.name()}>
+                            {protocol.name()}
                           </Select.Item>{/each}
                       </Select.Group>
                     </Select.Content>
@@ -592,11 +679,15 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                 <ConnectControlRow label={m.common_model()} labelFor="code-model">
                   <SearchCombobox
                     id="code-model"
-                    value={codeModelId}
-                    options={models.map(logicalModelOption)}
-                    placeholder={models.length ? m.common_select_model() : m.connect_add_model_first()}
+                    value={codeModel?.id ?? ''}
+                    options={codeModels.map(logicalModelOption)}
+                    placeholder={codeModels.length
+                      ? m.common_select_model()
+                      : codeIsImage
+                        ? m.connect_no_image_models()
+                        : m.connect_add_model_first()}
                     emptyText={m.common_no_matching_models()}
-                    disabled={models.length === 0}
+                    disabled={codeModels.length === 0}
                     onValueChange={(value: string) => (codeModelId = value)} />
                 </ConnectControlRow>
                 <ConnectControlRow label={m.common_api_key()} labelFor="code-key">
@@ -625,7 +716,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                     </Select.Content>
                   </Select.Root>
                   {#snippet below()}
-                    {#if !codeModel && models.length > 0}
+                    {#if !codeModel && codeModels.length > 0}
                       <p class="text-sm text-muted-foreground">
                         {m.connect_choose_model_for_key()}
                       </p>
@@ -633,6 +724,214 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                     {@render keyActions(selectedCodeKey !== undefined)}
                   {/snippet}
                 </ConnectControlRow>
+
+                {#if codeProtocol === 'openai-images-generations' || codeProtocol === 'openai-images-edits'}
+                  <ConnectControlRow
+                    label={m.connect_image_size()}
+                    labelFor="code-image-size"
+                    hint={codeProtocol === 'openai-images-edits' ? m.connect_image_edits_hint() : undefined}>
+                    <Select.Root
+                      type="single"
+                      bind:value={
+                        () => codeImageOptions.size,
+                        (value: string) => {
+                          codeImageOptions.size = value as OpenAiImageSize
+                        }
+                      }>
+                      <Select.Trigger id="code-image-size" class="w-full min-w-0">
+                        <span class="truncate">
+                          {openAiImageSizes.find((opt) => opt.value === codeImageOptions.size)?.label() ??
+                            codeImageOptions.size}
+                        </span>
+                      </Select.Trigger>
+                      <Select.Content>
+                        <Select.Group>
+                          {#each openAiImageSizes as opt (opt.value)}<Select.Item
+                              value={opt.value}
+                              label={opt.label()}>
+                              {opt.label()}
+                            </Select.Item>{/each}
+                        </Select.Group>
+                      </Select.Content>
+                    </Select.Root>
+                  </ConnectControlRow>
+
+                  <ConnectControlRow
+                    label={m.connect_image_response_format()}
+                    labelFor="code-image-format"
+                    hint={codeImageOptions.responseFormat === 'url'
+                      ? m.connect_image_response_format_url_hint()
+                      : m.connect_image_response_format_b64_hint()}>
+                    <Select.Root
+                      type="single"
+                      bind:value={
+                        () => codeImageOptions.responseFormat,
+                        (value: string) => {
+                          codeImageOptions.responseFormat = value as OpenAiImageResponseFormat
+                        }
+                      }>
+                      <Select.Trigger id="code-image-format" class="w-full min-w-0">
+                        <span class="truncate">
+                          {openAiResponseFormats.find((opt) => opt.value === codeImageOptions.responseFormat)?.label() ??
+                            codeImageOptions.responseFormat}
+                        </span>
+                      </Select.Trigger>
+                      <Select.Content>
+                        <Select.Group>
+                          {#each openAiResponseFormats as opt (opt.value)}<Select.Item
+                              value={opt.value}
+                              label={opt.label()}>
+                              {opt.label()}
+                            </Select.Item>{/each}
+                        </Select.Group>
+                      </Select.Content>
+                    </Select.Root>
+                  </ConnectControlRow>
+
+                  <ConnectControlRow
+                    label={m.connect_image_count()}
+                    labelFor="code-image-n"
+                    hint={m.connect_image_count_hint()}>
+                    <Input
+                      id="code-image-n"
+                      type="number"
+                      min={1}
+                      max={10}
+                      step={1}
+                      bind:value={
+                        () => String(codeImageOptions.n),
+                        (value: string) => {
+                          const parsed = Number.parseInt(value, 10)
+                          if (!Number.isNaN(parsed)) codeImageOptions.n = clampImageCount(parsed)
+                        }
+                      } />
+                  </ConnectControlRow>
+                {:else if codeProtocol === 'google-gemini-image'}
+                  <ConnectControlRow
+                    label={m.connect_gemini_image_mode()}
+                    labelFor="code-gemini-mode"
+                    hint={m.connect_gemini_image_mode_hint()}>
+                    <Select.Root
+                      type="single"
+                      bind:value={
+                        () => codeImageOptions.geminiMode,
+                        (value: string) => {
+                          codeImageOptions.geminiMode = value as GeminiImageMode
+                        }
+                      }>
+                      <Select.Trigger id="code-gemini-mode" class="w-full min-w-0">
+                        <span class="truncate">
+                          {geminiImageModes.find((opt) => opt.value === codeImageOptions.geminiMode)?.label() ??
+                            codeImageOptions.geminiMode}
+                        </span>
+                      </Select.Trigger>
+                      <Select.Content>
+                        <Select.Group>
+                          {#each geminiImageModes as opt (opt.value)}<Select.Item
+                              value={opt.value}
+                              label={opt.label()}>
+                              {opt.label()}
+                            </Select.Item>{/each}
+                        </Select.Group>
+                      </Select.Content>
+                    </Select.Root>
+                  </ConnectControlRow>
+
+                  <ConnectControlRow label={m.connect_gemini_aspect_ratio()} labelFor="code-gemini-aspect">
+                    <Select.Root
+                      type="single"
+                      bind:value={
+                        () => codeImageOptions.geminiAspectRatio,
+                        (value: string) => {
+                          codeImageOptions.geminiAspectRatio = value as GeminiImageAspectRatio
+                        }
+                      }>
+                      <Select.Trigger id="code-gemini-aspect" class="w-full min-w-0">
+                        <span class="truncate">{codeImageOptions.geminiAspectRatio}</span>
+                      </Select.Trigger>
+                      <Select.Content>
+                        <Select.Group>
+                          {#each geminiAspectRatios as ratio (ratio)}<Select.Item value={ratio} label={ratio}>
+                              {ratio}
+                            </Select.Item>{/each}
+                        </Select.Group>
+                      </Select.Content>
+                    </Select.Root>
+                  </ConnectControlRow>
+
+                  <ConnectControlRow label={m.connect_gemini_image_size()} labelFor="code-gemini-size">
+                    <Select.Root
+                      type="single"
+                      bind:value={
+                        () => codeImageOptions.geminiImageSize,
+                        (value: string) => {
+                          codeImageOptions.geminiImageSize = value as GeminiImageSize
+                        }
+                      }>
+                      <Select.Trigger id="code-gemini-size" class="w-full min-w-0">
+                        <span class="truncate">{codeImageOptions.geminiImageSize}</span>
+                      </Select.Trigger>
+                      <Select.Content>
+                        <Select.Group>
+                          {#each geminiImageSizes as sz (sz)}<Select.Item value={sz} label={sz}>
+                              {sz}
+                            </Select.Item>{/each}
+                        </Select.Group>
+                      </Select.Content>
+                    </Select.Root>
+                  </ConnectControlRow>
+
+                  <ConnectControlRow
+                    label={m.connect_gemini_candidate_count()}
+                    labelFor="code-gemini-candidates"
+                    hint={m.connect_gemini_candidate_count_hint()}>
+                    <Input
+                      id="code-gemini-candidates"
+                      type="number"
+                      min={1}
+                      max={10}
+                      step={1}
+                      bind:value={
+                        () => String(codeImageOptions.geminiCandidateCount),
+                        (value: string) => {
+                          const parsed = Number.parseInt(value, 10)
+                          if (!Number.isNaN(parsed)) codeImageOptions.geminiCandidateCount = clampImageCount(parsed)
+                        }
+                      } />
+                  </ConnectControlRow>
+
+                  <ConnectControlRow
+                    label={m.connect_gemini_stream_mode()}
+                    labelFor="code-gemini-stream"
+                    hint={codeImageOptions.geminiStream ? m.connect_gemini_stream_hint() : undefined}>
+                    <Select.Root
+                      type="single"
+                      bind:value={
+                        () => (codeImageOptions.geminiStream ? 'stream' : 'unary'),
+                        (value: string) => {
+                          codeImageOptions.geminiStream = value === 'stream'
+                        }
+                      }>
+                      <Select.Trigger id="code-gemini-stream" class="w-full min-w-0">
+                        <span class="truncate">
+                          {codeImageOptions.geminiStream
+                            ? m.connect_gemini_stream_on()
+                            : m.connect_gemini_stream_off()}
+                        </span>
+                      </Select.Trigger>
+                      <Select.Content>
+                        <Select.Group>
+                          <Select.Item value="unary" label={m.connect_gemini_stream_off()}>
+                            {m.connect_gemini_stream_off()}
+                          </Select.Item>
+                          <Select.Item value="stream" label={m.connect_gemini_stream_on()}>
+                            {m.connect_gemini_stream_on()}
+                          </Select.Item>
+                        </Select.Group>
+                      </Select.Content>
+                    </Select.Root>
+                  </ConnectControlRow>
+                {/if}
               </Field.FieldGroup>
             </section>
 
@@ -673,15 +972,20 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                   {:else}
                     <Empty.Root class="min-h-72 border-y">
                       <Empty.Header>
-                        {#if models.length}
+                        {#if codeModels.length}
                           <Empty.Title>{m.common_select_model()}</Empty.Title>
+                        {:else if codeIsImage}
+                          <Empty.Title>{m.connect_no_image_models()}</Empty.Title>
+                          <Empty.Description>
+                            {m.connect_no_image_models_description()}
+                          </Empty.Description>
                         {:else}
                           <Empty.Title>{m.connect_add_model_first()}</Empty.Title>
                           <Empty.Description>
                             {m.connect_connect_model_service_add_model_generating_code()}
                           </Empty.Description>
                         {/if}
-                      </Empty.Header>{#if models.length === 0}<Empty.Content>
+                      </Empty.Header>{#if codeModels.length === 0}<Empty.Content>
                           <Button onclick={() => manageResource('/models')}>{m.connect_go_models()}</Button>
                         </Empty.Content>{/if}
                     </Empty.Root>

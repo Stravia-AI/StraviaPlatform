@@ -1,3 +1,4 @@
+pub mod client;
 pub(crate) mod config;
 mod execution;
 pub(crate) mod platform;

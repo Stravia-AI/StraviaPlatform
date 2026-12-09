@@ -1,12 +1,19 @@
 import { createContext } from 'svelte'
-import type { ClaudeModelMappings, CliToolId, CodeLanguage, GatewayProtocol } from '#lib/connect.js'
+import type {
+  ClaudeModelMappings,
+  CliToolId,
+  CodeImageOptions,
+  CodeLanguage,
+  CodeProtocol,
+} from '#lib/connect.js'
 
 export interface ConnectDraft {
   tab: 'cli' | 'code' | 'mcp'
   codeLanguage: CodeLanguage
-  codeProtocol: GatewayProtocol
+  codeProtocol: CodeProtocol
   codeModelId: string
   codeKeyId: string
+  codeImageOptions?: CodeImageOptions
   cliToolId: CliToolId
   cliKeyId: string
   claudeModelIds: Record<keyof ClaudeModelMappings, string>
