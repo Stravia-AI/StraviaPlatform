@@ -3296,6 +3296,133 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
   await expect(modelsTable.getByText('gpt-new', { exact: true })).toBeVisible()
 })
 
+test('provider model catalog prompts to confirm purpose for multi-purpose models and allows adding another purpose', async ({
+  page,
+}) => {
+  const provider = {
+    id: 'provider-multi',
+    name: 'OpenAI Multi',
+    vendor: 'openai',
+    protocol: 'openai-compatible',
+    base_url: 'https://api.openai.com/v1',
+    proxy_mode: 'none',
+    channel: 'default',
+    configured_credential_fields: ['api_key'],
+    is_enabled: true,
+    created_at: '2026-08-21T00:00:00Z',
+    updated_at: '2026-08-21T00:00:00Z',
+  }
+  const providerModels = [
+    {
+      id: 'gpt-5.4',
+      name: 'GPT-5.4',
+      route_purposes: ['inference', 'web_search'],
+      available: true,
+      source_kind: 'discovered',
+      snapshot_state: { type: 'imported', source: { type: 'discovery' }, pinned: [] },
+      selection_policy: 'auto',
+      specification: { limit: { context: 400000 }, modalities: { input: ['text', 'image'], output: ['text'] } },
+      revision: 1,
+    },
+  ]
+  let routes: Array<Record<string, unknown>> = []
+  const bindBodies: Record<string, unknown>[] = []
+
+  await page.route('**/api/v1/providers**', async (route) => {
+    const request = route.request()
+    const path = new URL(request.url()).pathname.replace('/api/v1', '')
+    if (path === '/providers' && request.method() === 'GET') {
+      await route.fulfill({ json: { data: [provider] } })
+      return
+    }
+    if (path === `/providers/${provider.id}/models` && request.method() === 'GET') {
+      await route.fulfill({ json: { data: { models: providerModels } } })
+      return
+    }
+    await route.fallback()
+  })
+  await page.route('**/api/v1/models**', async (route) => {
+    const request = route.request()
+    const path = new URL(request.url()).pathname.replace('/api/v1', '')
+    if (path === '/models' && request.method() === 'GET') {
+      await route.fulfill({ json: { data: routes } })
+      return
+    }
+    if (path === '/models/bind' && request.method() === 'POST') {
+      const input = request.postDataJSON() as Record<string, unknown>
+      bindBodies.push(input)
+      const modelId = (input.route_id as string | undefined) ?? (input.model as string)
+      const purpose = (input.purpose as string | undefined) ?? 'inference'
+      const created = {
+        id: `route-${modelId}`,
+        model_id: modelId,
+        display_name: 'GPT-5.4',
+        purpose,
+        balance: 'traffic_equalization',
+        is_enabled: true,
+        created_at: '2026-12-09T00:00:00Z',
+        targets: [
+          {
+            id: `target-${modelId}`,
+            backend_kind: 'provider',
+            model_id: `route-${modelId}`,
+            provider_id: provider.id,
+            model: input.model,
+            enabled: true,
+            priority: 1,
+            created_at: '2026-12-09T00:00:00Z',
+          },
+        ],
+      }
+      routes = [...routes, created]
+      await route.fulfill({ json: { data: created } })
+      return
+    }
+    await route.fallback()
+  })
+
+  await page.goto(`/providers/${provider.id}?view=models`)
+  const addButton = page.getByRole('button', { name: 'Add gpt-5.4 to a model' })
+  await expect(addButton).toHaveText('Add model')
+
+  // Clicking a multi-purpose model opens the secondary confirmation dialog instead of binding immediately.
+  await addButton.click()
+  const dialog = page.getByRole('dialog', { name: 'Confirm model addition' })
+  await expect(dialog).toBeVisible()
+  expect(bindBodies).toHaveLength(0)
+
+  // Choose Web Search and confirm.
+  await dialog.getByRole('radio', { name: /Web Search/i }).click()
+  await dialog.getByRole('button', { name: 'Create model' }).click()
+  await expect(dialog).toBeHidden()
+  expect(bindBodies[0]).toEqual({
+    backend_kind: 'provider',
+    purpose: 'web_search',
+    provider_id: provider.id,
+    model: 'gpt-5.4',
+  })
+
+  // Now the model is used by 1 model, and the "+" button lets the user add the remaining purpose (Inference).
+  const addAnotherButton = page.getByRole('button', { name: 'Add gpt-5.4 for another purpose' })
+  await expect(addAnotherButton).toBeVisible()
+  await addAnotherButton.click()
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByRole('radio', { name: /Inference/ })).toHaveAttribute('aria-checked', 'true')
+  await expect(dialog.getByLabel('New model ID')).toHaveValue('gpt-5.4-inference')
+
+  await dialog.getByRole('button', { name: 'Create model' }).click()
+  await expect(dialog).toBeHidden()
+  expect(bindBodies[1]).toEqual({
+    backend_kind: 'provider',
+    route_id: 'gpt-5.4-inference',
+    purpose: 'inference',
+    provider_id: provider.id,
+    model: 'gpt-5.4',
+  })
+  await expect(page.getByRole('link', { name: 'Used by 2 models' })).toBeVisible()
+  await expect(addAnotherButton).toHaveCount(0)
+})
+
 const listProviders = [
   {
     id: 'zeta-provider',

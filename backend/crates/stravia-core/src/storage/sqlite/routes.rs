@@ -216,8 +216,11 @@ impl SqliteRouteStore {
         validate_map: &crate::provider_models::ProviderModelThinkingMapValidator<'_>,
     ) -> anyhow::Result<()> {
         let rows = sqlx::query_as::<_, TargetMapRow>(
-            "SELECT id, thinking_level_map FROM model_backends \
-             WHERE backend_kind = 'provider' AND provider_id = ? AND model = ? ORDER BY id",
+            "SELECT mb.id, mb.thinking_level_map FROM model_backends mb \
+             JOIN models m ON m.id = mb.model_id \
+             WHERE mb.backend_kind = 'provider' AND mb.provider_id = ? AND mb.model = ? \
+               AND m.purpose = 'inference' \
+             ORDER BY mb.id",
         )
         .bind(provider_id)
         .bind(provider_model_id)

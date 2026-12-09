@@ -50,7 +50,14 @@ import {
   type SpecificationFilter,
 } from '#lib/model-specification-filter.js'
 import ModelSpecificationFilter from '#lib/components/model-specification-filter.svelte'
-import type { Route, ProviderModelSelectionPolicy, ProviderModelSummary, ProviderModelSyncSummary } from '#lib/types.js'
+import type {
+  BindRouteInput,
+  Route,
+  RoutePurpose,
+  ProviderModelSelectionPolicy,
+  ProviderModelSummary,
+  ProviderModelSyncSummary,
+} from '#lib/types.js'
 import type { ProviderModelSubmission } from '#lib/components/price-form.js'
 import ProviderModelEditor from '#lib/components/provider-model-editor.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
@@ -70,7 +77,14 @@ import RequestFailure from '#lib/components/request-failure.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import { allCatalogFilterValue, catalogFilterOptions } from './provider-model-catalog/filter-options'
+import {
+  findCompatibleMatchingRoute,
+  needsBindConfirmation,
+  unusedPurposesForProviderModel,
+  type BindDestinationMode,
+} from './provider-model-catalog/bind-plan.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
+import AddModelDialog from './provider-model-catalog/add-model-dialog.svelte'
 import CatalogConfirmations from './provider-model-catalog/confirmations.svelte'
 import CatalogEditorDrawer from './provider-model-catalog/editor-drawer.svelte'
 import CatalogFilterSheet from './provider-model-catalog/filter-sheet.svelte'
@@ -278,6 +292,9 @@ let specificationDirty = $state(false)
 let rpmDirty = $state(false)
 let rpmSaving = $state(false)
 let addingRouteModelId = $state('')
+let confirmBindModel = $state<ProviderModelSummary | null>(null)
+let confirmBindPreferredPurpose = $state<RoutePurpose | undefined>(undefined)
+let confirmBindError = $state('')
 let internalNavigation = false
 
 const modelsQuery = createQuery(() => ({
@@ -511,8 +528,8 @@ function modelReferences(modelId: string): Array<{ route: Route; target: Route['
   )
 }
 
-function routeForModel(modelId: string): Route | undefined {
-  return routes.find((route) => route.model_id === modelId)
+function routeForModel(model: ProviderModelSummary): Route | undefined {
+  return findCompatibleMatchingRoute(model, routes)
 }
 
 function catalogFilterValue<TValue extends string>(columnId: string, fallback: TValue): TValue {
@@ -565,12 +582,30 @@ function handleProviderModelTableRowClick({ event, original }: DataTableRowPoint
   openProviderModel(original, event)
 }
 
+function openBindConfirmation(model: ProviderModelSummary, preferredPurpose?: RoutePurpose): void {
+  if (!routeReferencesReady || addingRouteModelId) return
+  confirmBindModel = model
+  confirmBindPreferredPurpose = preferredPurpose
+  confirmBindError = ''
+}
+
+function closeBindConfirmation(): void {
+  if (addingRouteModelId) return
+  confirmBindModel = null
+  confirmBindPreferredPurpose = undefined
+  confirmBindError = ''
+}
+
 async function addModelToRoute(model: ProviderModelSummary): Promise<void> {
   if (!routeReferencesReady || addingRouteModelId) return
+  if (needsBindConfirmation(model, routes)) {
+    openBindConfirmation(model)
+    return
+  }
 
   addingRouteModelId = model.id
   try {
-    const existingRoute = routeForModel(model.id)
+    const existingRoute = routeForModel(model)
     await admin.models.bind({ backend_kind: 'provider', provider_id: providerId, model: model.id })
     if (existingRoute) {
       toast.success(m.provider_model_catalog_model_target_added({ id: model.id }))
@@ -580,6 +615,31 @@ async function addModelToRoute(model: ProviderModelSummary): Promise<void> {
     await queryClient.invalidateQueries({ queryKey: ['models'] })
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
+  } finally {
+    addingRouteModelId = ''
+  }
+}
+
+async function confirmAddModelToRoute(
+  input: BindRouteInput,
+  meta: { mode: BindDestinationMode; routeId: string },
+): Promise<void> {
+  if (!confirmBindModel || addingRouteModelId) return
+  addingRouteModelId = confirmBindModel.id
+  confirmBindError = ''
+  try {
+    const bound = await admin.models.bind(input)
+    const displayId = bound.model_id || meta.routeId
+    if (meta.mode === 'existing') {
+      toast.success(m.provider_model_catalog_model_target_added({ id: displayId }))
+    } else {
+      toast.success(m.provider_model_catalog_model_route_created({ id: displayId }))
+    }
+    confirmBindModel = null
+    confirmBindPreferredPurpose = undefined
+    await queryClient.invalidateQueries({ queryKey: ['models'] })
+  } catch (error) {
+    confirmBindError = localizeBackendErrorMessage(error)
   } finally {
     addingRouteModelId = ''
   }
@@ -786,13 +846,27 @@ function clearManualTemplate(): void {
 {#snippet providerModelUsageCell(context: DataTableCellContext<ProviderModelSummary>)}
   {@const model = context.row.original}
   {@const references = modelReferences(model.id)}
-  {@const matchingRoute = routeForModel(model.id)}
+  {@const matchingRoute = routeForModel(model)}
+  {@const unusedPurposes = unusedPurposesForProviderModel(model, routes, providerId)}
   {#if references.length > 0}
-    <a
-      class="inline-flex w-fit items-center rounded-md px-2 py-1 text-sm font-medium hover:bg-muted"
-      href={resolve(`providers/${encodeURIComponent(providerId)}?view=routes`)}>
-      {m.provider_model_catalog_used_by_models({ count: references.length })}
-    </a>
+    <div class="inline-flex items-center gap-1">
+      <a
+        class="inline-flex w-fit items-center rounded-md px-2 py-1 text-sm font-medium hover:bg-muted"
+        href={resolve(`providers/${encodeURIComponent(providerId)}?view=routes`)}>
+        {m.provider_model_catalog_used_by_models({ count: references.length })}
+      </a>
+      {#if routeReferencesReady && model.available && unusedPurposes.length > 0}
+        <button
+          type="button"
+          class="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
+          aria-label={m.provider_model_catalog_add_another_purpose({ id: model.id })}
+          title={m.provider_model_catalog_add_another_purpose({ id: model.id })}
+          disabled={Boolean(addingRouteModelId)}
+          onclick={() => openBindConfirmation(model, unusedPurposes[0])}>
+          <PlusIcon class="size-3.5" />
+        </button>
+      {/if}
+    </div>
   {:else if routeReferencesReady}
     <button
       type="button"
@@ -1098,7 +1172,8 @@ function clearManualTemplate(): void {
       {:else}
         {#each filteredModels as model (model.id)}
           {@const references = modelReferences(model.id)}
-          {@const matchingRoute = routeForModel(model.id)}
+          {@const matchingRoute = routeForModel(model)}
+          {@const unusedPurposes = unusedPurposesForProviderModel(model, routes, providerId)}
           <!-- 紧凑行：身份与「添加／使用」动作成组靠前，其余规格用带标签的 dl，每项保留可见的编辑入口。 -->
           <article class="grid min-w-0 gap-2 border-b py-3 first:border-t" aria-label={`${model.name} ${model.id}`}>
             <div class="flex min-w-0 items-start justify-between gap-3">
@@ -1109,13 +1184,25 @@ function clearManualTemplate(): void {
                 <span class="block truncate font-medium">{model.name}</span>
                 <span class="block truncate font-technical text-xs text-muted-foreground">{model.id}</span>
               </a>
-              <div class="flex shrink-0 items-center">
+              <div class="flex shrink-0 items-center gap-1">
                 {#if references.length > 0}
                   <a
                     class="inline-flex items-center rounded-md px-2 py-1 text-sm font-medium hover:bg-muted"
                     href={resolve(`providers/${encodeURIComponent(providerId)}?view=routes`)}>
                     {m.provider_model_catalog_used_by_models({ count: references.length })}
                   </a>
+                  {#if routeReferencesReady && model.available && unusedPurposes.length > 0}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label={m.provider_model_catalog_add_another_purpose({ id: model.id })}
+                      title={m.provider_model_catalog_add_another_purpose({ id: model.id })}
+                      disabled={Boolean(addingRouteModelId)}
+                      onclick={() => openBindConfirmation(model, unusedPurposes[0])}>
+                      <PlusIcon class="size-3.5" />
+                    </Button>
+                  {/if}
                 {:else if routeReferencesReady}
                   <Button
                     type="button"
@@ -1186,6 +1273,18 @@ function clearManualTemplate(): void {
   onSpecificationChange={setSpecificationFilter}
   onFilterChange={setCatalogFilter}
   onClear={clearFilters} />
+
+<AddModelDialog
+  open={Boolean(confirmBindModel)}
+  model={confirmBindModel}
+  {providerId}
+  {routes}
+  preferredPurpose={confirmBindPreferredPurpose}
+  submitting={Boolean(confirmBindModel && addingRouteModelId === confirmBindModel.id)}
+  submitError={confirmBindError}
+  onOpenChange={(open: boolean) => !open && closeBindConfirmation()}
+  onConfirm={(input: BindRouteInput, meta: { mode: BindDestinationMode; routeId: string }) =>
+    void confirmAddModelToRoute(input, meta)} />
 
 <ManualModelDialog
   open={manualOpen}

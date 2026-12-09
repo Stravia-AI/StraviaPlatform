@@ -1071,7 +1071,7 @@ function buildPolymorphicCreateTarget(
 }
 
 /** 将已保存的路由目标序列化为更新接口所需的 `CreateTarget`（保留 worker / provider 判别字段）。 */
-export function serializeRouteTarget(target: Route['targets'][number]): CreateTarget {
+export function serializeRouteTarget(target: Route['targets'][number], purpose?: RoutePurpose | null): CreateTarget {
   const fields: TargetTimingFields = {
     model: target.model,
     enabled: target.enabled,
@@ -1080,7 +1080,7 @@ export function serializeRouteTarget(target: Route['targets'][number]): CreateTa
     target_retry_budget: target.target_retry_budget,
     target_cooldown_ms: target.target_cooldown_ms,
     config_mode: target.config_mode,
-    thinking_level_map: target.thinking_level_map,
+    thinking_level_map: purpose != null && purpose !== 'inference' ? [] : target.thinking_level_map,
   }
   if (target.backend_kind === 'worker') {
     return buildPolymorphicCreateTarget(

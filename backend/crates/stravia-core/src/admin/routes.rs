@@ -24,6 +24,8 @@ pub enum BindRouteInput {
     Provider {
         #[serde(default)]
         route_id: Option<String>,
+        #[serde(default)]
+        purpose: Option<RoutePurpose>,
         provider_id: String,
         model: String,
         #[serde(default)]
@@ -38,6 +40,8 @@ pub enum BindRouteInput {
     Worker {
         #[serde(default)]
         route_id: Option<String>,
+        #[serde(default)]
+        purpose: Option<RoutePurpose>,
         worker_id: String,
         engine_id: String,
         model: String,
@@ -113,10 +117,12 @@ pub(crate) enum RouteBindTarget {
 pub(crate) enum RouteBind {
     OneClick {
         target: RouteBindTarget,
+        purpose: Option<RoutePurpose>,
     },
     At {
         route_id: String,
         target: RouteBindTarget,
+        purpose: Option<RoutePurpose>,
         priority: i32,
         first_token_timeout_ms: i64,
         target_retry_budget: i32,
@@ -665,6 +671,7 @@ impl<'a> RouteModule<'a> {
                 }
             }
 
+            let allow_thinking_map = route.purpose == Some(RoutePurpose::Inference);
             let mut targets = route_targets_for_update(&route);
             targets.extend(copied_targets.into_iter().map(|target| {
                 let (_, model) = target
@@ -683,7 +690,11 @@ impl<'a> RouteModule<'a> {
                     target_cooldown_ms: Some(target.target_cooldown_ms),
                     max_queue_wait_ms: target.max_queue_wait_ms,
                     config_mode: Some(target.config_mode),
-                    thinking_level_map: target.thinking_level_map,
+                    thinking_level_map: if allow_thinking_map {
+                        target.thinking_level_map
+                    } else {
+                        Vec::new()
+                    },
                 }
             }));
 
@@ -830,12 +841,13 @@ impl<'a> RouteModule<'a> {
         let (
             route_id,
             target,
+            requested_purpose,
             priority,
             first_token_timeout_ms,
             target_retry_budget,
             target_cooldown_ms,
         ) = match input {
-            RouteBind::OneClick { target } => {
+            RouteBind::OneClick { target, purpose } => {
                 let route_id = match &target {
                     RouteBindTarget::Provider { model, .. }
                     | RouteBindTarget::Worker { model, .. } => model.clone(),
@@ -843,6 +855,7 @@ impl<'a> RouteModule<'a> {
                 (
                     route_id,
                     target,
+                    purpose,
                     DEFAULT_TARGET_PRIORITY,
                     DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
                     DEFAULT_TARGET_RETRY_BUDGET,
@@ -852,6 +865,7 @@ impl<'a> RouteModule<'a> {
             RouteBind::At {
                 route_id,
                 target,
+                purpose,
                 priority,
                 first_token_timeout_ms,
                 target_retry_budget,
@@ -896,6 +910,7 @@ impl<'a> RouteModule<'a> {
                 (
                     route_id,
                     target,
+                    purpose,
                     priority,
                     first_token_timeout_ms,
                     target_retry_budget,
@@ -905,7 +920,7 @@ impl<'a> RouteModule<'a> {
         };
         let route_id = normalize_name(&route_id, "model ID sent by clients")?;
         let mut existing = self.gw.storage.routes().get(&route_id).await?;
-        if existing.is_none() && !one_click {
+        if existing.is_none() && !one_click && requested_purpose.is_none() {
             return Err(coded_error(
                 "ROUTE_NOT_FOUND",
                 "Create the Route with an explicit purpose before binding a Target",
@@ -948,17 +963,46 @@ impl<'a> RouteModule<'a> {
                     )
                 };
                 let purpose = match existing.as_ref() {
-                    Some(route) => route
-                        .purpose
-                        .ok_or_else(|| route_unconfigured_error(&route_id))?,
-                    None => eligible().next().ok_or_else(|| {
-                        coded_error(
-                            "ROUTE_PURPOSE_UNREGISTERED",
-                            "No supported Route purpose is registered for this Provider Model",
-                            serde_json::json!({"provider_id": provider_id, "model_id": provider_model_id,
-                                "action": "register_route_purpose"}),
-                        )
-                    })?,
+                    Some(route) => {
+                        let current_purpose = route
+                            .purpose
+                            .ok_or_else(|| route_unconfigured_error(&route_id))?;
+                        if let Some(requested) = requested_purpose
+                            && requested != current_purpose
+                        {
+                            return Err(coded_error(
+                                "ROUTE_PURPOSE_MISMATCH",
+                                "Select a matching Route or manually reconfigure its purpose",
+                                serde_json::json!({"route_id": route_id, "provider_id": provider_id,
+                                    "model_id": provider_model_id, "purpose": current_purpose,
+                                    "requested_purpose": requested,
+                                    "action": "reconfigure_route"}),
+                            ));
+                        }
+                        current_purpose
+                    }
+                    None => match requested_purpose {
+                        Some(requested) => {
+                            if !eligible().any(|candidate| candidate == requested) {
+                                return Err(coded_error(
+                                    "ROUTE_PURPOSE_MISMATCH",
+                                    "Select a matching Route or manually reconfigure its purpose",
+                                    serde_json::json!({"route_id": route_id, "provider_id": provider_id,
+                                        "model_id": provider_model_id, "purpose": requested,
+                                        "action": "reconfigure_route"}),
+                                ));
+                            }
+                            requested
+                        }
+                        None => eligible().next().ok_or_else(|| {
+                            coded_error(
+                                "ROUTE_PURPOSE_UNREGISTERED",
+                                "No supported Route purpose is registered for this Provider Model",
+                                serde_json::json!({"provider_id": provider_id, "model_id": provider_model_id,
+                                    "action": "register_route_purpose"}),
+                            )
+                        })?,
+                    },
                 };
                 if existing.is_some() && !eligible().any(|candidate| candidate == purpose) {
                     return Err(coded_error(
@@ -1041,25 +1085,34 @@ impl<'a> RouteModule<'a> {
                 let mut targets = route_targets_for_update(&existing);
                 let (bound_timeout_ms, bound_retry_budget, bound_cooldown_ms, bound_thinking_map) =
                     if let Some(peer) = shared_peer {
-                        let compatible = thinking_map::ensure_thinking_map_representable(
-                            &provider,
-                            &provider_model_id,
-                            &provider_model.metadata,
-                            &peer.thinking_level_map,
-                        )
-                        .is_ok();
-                        if compatible {
+                        if purpose == RoutePurpose::Inference {
+                            let compatible = thinking_map::ensure_thinking_map_representable(
+                                &provider,
+                                &provider_model_id,
+                                &provider_model.metadata,
+                                &peer.thinking_level_map,
+                            )
+                            .is_ok();
+                            if compatible {
+                                (
+                                    peer.first_token_timeout_ms,
+                                    peer.target_retry_budget,
+                                    peer.target_cooldown_ms,
+                                    peer.thinking_level_map.clone(),
+                                )
+                            } else {
+                                (
+                                    first_token_timeout_ms,
+                                    target_retry_budget,
+                                    target_cooldown_ms,
+                                    Vec::new(),
+                                )
+                            }
+                        } else {
                             (
                                 peer.first_token_timeout_ms,
                                 peer.target_retry_budget,
                                 peer.target_cooldown_ms,
-                                peer.thinking_level_map.clone(),
-                            )
-                        } else {
-                            (
-                                first_token_timeout_ms,
-                                target_retry_budget,
-                                target_cooldown_ms,
                                 Vec::new(),
                             )
                         }
@@ -1156,21 +1209,60 @@ impl<'a> RouteModule<'a> {
                     })
                     .collect();
                 let purpose = match existing.as_ref() {
-                    Some(route) => route
-                        .purpose
-                        .ok_or_else(|| route_unconfigured_error(&route_id))?,
-                    None => eligible.first().copied().ok_or_else(|| {
-                        coded_error(
-                            "ROUTE_PURPOSE_UNREGISTERED",
-                            "No supported Route purpose is registered for this Worker Model",
-                            serde_json::json!({
-                                "worker_id": worker_id,
-                                "worker_engine_id": engine_id,
-                                "model_id": model,
-                                "action": "register_route_purpose",
-                            }),
-                        )
-                    })?,
+                    Some(route) => {
+                        let current_purpose = route
+                            .purpose
+                            .ok_or_else(|| route_unconfigured_error(&route_id))?;
+                        if let Some(requested) = requested_purpose
+                            && requested != current_purpose
+                        {
+                            return Err(coded_error(
+                                "ROUTE_PURPOSE_MISMATCH",
+                                "Select a matching Route or manually reconfigure its purpose",
+                                serde_json::json!({
+                                    "route_id": route_id,
+                                    "worker_id": worker_id,
+                                    "worker_engine_id": engine_id,
+                                    "model_id": model,
+                                    "purpose": current_purpose,
+                                    "requested_purpose": requested,
+                                    "action": "reconfigure_route",
+                                }),
+                            ));
+                        }
+                        current_purpose
+                    }
+                    None => match requested_purpose {
+                        Some(requested) => {
+                            if !eligible.contains(&requested) {
+                                return Err(coded_error(
+                                    "ROUTE_PURPOSE_MISMATCH",
+                                    "Select a matching Route or manually reconfigure its purpose",
+                                    serde_json::json!({
+                                        "route_id": route_id,
+                                        "worker_id": worker_id,
+                                        "worker_engine_id": engine_id,
+                                        "model_id": model,
+                                        "purpose": requested,
+                                        "action": "reconfigure_route",
+                                    }),
+                                ));
+                            }
+                            requested
+                        }
+                        None => eligible.first().copied().ok_or_else(|| {
+                            coded_error(
+                                "ROUTE_PURPOSE_UNREGISTERED",
+                                "No supported Route purpose is registered for this Worker Model",
+                                serde_json::json!({
+                                    "worker_id": worker_id,
+                                    "worker_engine_id": engine_id,
+                                    "model_id": model,
+                                    "action": "register_route_purpose",
+                                }),
+                            )
+                        })?,
+                    },
                 };
                 if existing.is_some() && !eligible.contains(&purpose) {
                     return Err(coded_error(
@@ -1265,6 +1357,14 @@ impl<'a> RouteModule<'a> {
             .get(&route_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("Route not found: {route_id}"))?;
+        let allow_thinking_map = route.purpose == Some(RoutePurpose::Inference);
+        let to_create_target = |target: &TargetConfig| {
+            let mut created = CreateTarget::from_target_config(target);
+            if !allow_thinking_map {
+                created.thinking_level_map.clear();
+            }
+            created
+        };
         let targets = match input.target {
             RouteUnbindTarget::Provider { provider_id, model } => {
                 let provider_id = provider_id.trim();
@@ -1280,7 +1380,7 @@ impl<'a> RouteModule<'a> {
                                 .model()
                                 .is_some_and(|m| same_target_model(m.as_str(), &provider_model_id))
                     })
-                    .map(CreateTarget::from_target_config)
+                    .map(to_create_target)
                     .collect::<Vec<_>>()
             }
             RouteUnbindTarget::Worker {
@@ -1297,7 +1397,7 @@ impl<'a> RouteModule<'a> {
                     .targets
                     .iter()
                     .filter(|target| target.destination != dest)
-                    .map(CreateTarget::from_target_config)
+                    .map(to_create_target)
                     .collect::<Vec<_>>()
             }
         };
@@ -1325,6 +1425,7 @@ impl AdminService {
         let bind = match input {
             BindRouteInput::Provider {
                 route_id,
+                purpose,
                 provider_id,
                 model,
                 priority,
@@ -1337,6 +1438,7 @@ impl AdminService {
                     Some(route_id) => RouteBind::At {
                         route_id,
                         target,
+                        purpose,
                         priority: priority.unwrap_or(DEFAULT_TARGET_PRIORITY),
                         first_token_timeout_ms: first_token_timeout_ms
                             .unwrap_or(DEFAULT_FIRST_TOKEN_TIMEOUT_MS),
@@ -1345,11 +1447,12 @@ impl AdminService {
                         target_cooldown_ms: target_cooldown_ms
                             .unwrap_or(DEFAULT_TARGET_COOLDOWN_MS),
                     },
-                    None => RouteBind::OneClick { target },
+                    None => RouteBind::OneClick { target, purpose },
                 }
             }
             BindRouteInput::Worker {
                 route_id,
+                purpose,
                 worker_id,
                 engine_id,
                 model,
@@ -1369,6 +1472,7 @@ impl AdminService {
                     Some(route_id) => RouteBind::At {
                         route_id,
                         target,
+                        purpose,
                         priority: priority.unwrap_or(DEFAULT_TARGET_PRIORITY),
                         first_token_timeout_ms: first_token_timeout_ms
                             .unwrap_or(DEFAULT_FIRST_TOKEN_TIMEOUT_MS),
@@ -1377,7 +1481,7 @@ impl AdminService {
                         target_cooldown_ms: target_cooldown_ms
                             .unwrap_or(DEFAULT_TARGET_COOLDOWN_MS),
                     },
-                    None => RouteBind::OneClick { target },
+                    None => RouteBind::OneClick { target, purpose },
                 }
             }
         };
@@ -1469,10 +1573,17 @@ fn route_unconfigured_error(route_id: &str) -> anyhow::Error {
 }
 
 fn route_targets_for_update(route: &RouteConfig) -> Vec<CreateTarget> {
+    let allow_thinking_map = route.purpose == Some(RoutePurpose::Inference);
     route
         .targets
         .iter()
-        .map(CreateTarget::from_target_config)
+        .map(|target| {
+            let mut created = CreateTarget::from_target_config(target);
+            if !allow_thinking_map {
+                created.thinking_level_map.clear();
+            }
+            created
+        })
         .collect()
 }
 

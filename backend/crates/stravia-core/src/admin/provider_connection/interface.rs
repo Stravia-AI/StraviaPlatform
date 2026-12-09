@@ -725,6 +725,7 @@ mod tests {
         admin
             .bind_route(BindRouteInput::Provider {
                 route_id: None,
+                purpose: None,
                 provider_id: provider.id.clone(),
                 model: "disposable-model".into(),
                 priority: None,

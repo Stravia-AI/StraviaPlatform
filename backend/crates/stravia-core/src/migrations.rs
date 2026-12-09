@@ -125,7 +125,7 @@ async fn ensure_sqlite_foreign_keys(
 
 /// 已审查外键策略的 SQLite 迁移版本上界；新增迁移必须审查后推进该常量，
 /// 若涉及重建被外键引用的父表，须同时登记到 `SQLITE_FK_REBUILD_VERSIONS`。
-const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 76;
+const SQLITE_FK_POLICY_AUDITED_THROUGH: i64 = 77;
 /// 需要关闭外键约束并在迁移前后做全库 `PRAGMA foreign_key_check` 审计的重构/重建迁移。
 const SQLITE_FK_REBUILD_VERSIONS: &[i64] = &[2, 7, 8, 12, 24, 32, 33, 37, 38, 40, 72];
 
@@ -142,6 +142,7 @@ fn sqlite_migration_keeps_foreign_keys(migration: &sqlx::migrate::Migration) -> 
     // 74 仅新增独立子表 worker_telemetry_buckets（外键引用 workers(id) ON DELETE CASCADE）及索引，不修改既有父表；
     // 75 仅通过前置 Rust 钩子原地升级 Antigravity 连接的 `providers.vendor_options` JSON 并写入完成标记，不修改表结构或外键；
     // 76 仅新增独立子表 worker_telemetry_gpu_buckets（复合外键引用 worker_telemetry_buckets(worker_id, bucket_start_ms) ON DELETE CASCADE），不修改既有父表；
+    // 77 仅清空非 inference 路由下 model_backends.thinking_level_map 的存量非空数组，不修改表结构或外键；
     // 其余已审查的非重建迁移不删除或重建父表，始终保持外键约束开启。
     // 新迁移须审查后推进 SQLITE_FK_POLICY_AUDITED_THROUGH；未知 SQL 不凭版本号继承已审核 SQL 的检查策略。
     if migration.version < 1
@@ -5907,5 +5908,135 @@ mod tests {
             post_bytes - pre_bytes
         );
         isolated.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_v76_to_v77_clears_non_inference_thinking_maps_and_preserves_inference() {
+        let pool = sqlite_pool_through(76).await;
+        let legacy_map = r#"[{"level":"off","control":{"type":"hidden"},"source":"generated"},{"level":"high","control":{"type":"effort","value":"high"},"source":"overridden"}]"#;
+
+        sqlx::query("INSERT INTO providers(id, name, protocol, base_url, api_key) VALUES ('p1', 'Provider', 'openai', 'https://example.invalid', 'key')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO models(id, model_id, purpose) VALUES \
+             ('m-inf', 'route-inf', 'inference'), \
+             ('m-web', 'route-web', 'web_search'), \
+             ('m-img', 'route-img', 'image_generation'), \
+             ('m-null', 'route-null', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (target_id, model_id) in [
+            ("t-inf", "m-inf"),
+            ("t-web", "m-web"),
+            ("t-img", "m-img"),
+            ("t-null", "m-null"),
+        ] {
+            sqlx::query(
+                "INSERT INTO model_backends(id, model_id, provider_id, model, thinking_level_map) VALUES (?, ?, 'p1', 'upstream', ?)",
+            )
+            .bind(target_id)
+            .bind(model_id)
+            .bind(legacy_map)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        migrate_sqlite(&pool, None).await.unwrap();
+        // Idempotent rerun after full upgrade
+        migrate_sqlite(&pool, None).await.unwrap();
+
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, thinking_level_map FROM model_backends ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let by_id: std::collections::BTreeMap<String, String> = rows.into_iter().collect();
+        assert_eq!(by_id["t-inf"], legacy_map);
+        assert_eq!(by_id["t-web"], "[]");
+        assert_eq!(by_id["t-img"], "[]");
+        assert_eq!(by_id["t-null"], "[]");
+    }
+
+    #[tokio::test]
+    async fn postgres_v76_to_v77_clears_non_inference_thinking_maps_when_configured() {
+        let Some(url) = std::env::var("DB_URL")
+            .ok()
+            .or_else(|| std::env::var("DATABASE_URL").ok())
+        else {
+            return;
+        };
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
+            &url,
+            "clear_non_inference_thinking_maps",
+            76,
+            2,
+        )
+        .await
+        .unwrap();
+        let legacy_map = serde_json::json!([
+            {"level": "off", "control": {"type": "hidden"}, "source": "generated"},
+            {"level": "high", "control": {"type": "effort", "value": "high"}, "source": "overridden"}
+        ]);
+
+        let result = tokio::spawn({
+            let pool = isolated.pool.clone();
+            let legacy_map = legacy_map.clone();
+            async move {
+                sqlx::query("INSERT INTO providers(id, name, protocol, base_url, api_key) VALUES ('p1', 'Provider', 'openai', 'https://example.invalid', 'key')")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query(
+                    "INSERT INTO models(id, model_id, purpose) VALUES \
+                     ('m-inf', 'route-inf', 'inference'), \
+                     ('m-web', 'route-web', 'web_search'), \
+                     ('m-img', 'route-img', 'image_generation'), \
+                     ('m-null', 'route-null', NULL)",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                for (target_id, model_id) in [
+                    ("t-inf", "m-inf"),
+                    ("t-web", "m-web"),
+                    ("t-img", "m-img"),
+                    ("t-null", "m-null"),
+                ] {
+                    sqlx::query(
+                        "INSERT INTO model_backends(id, model_id, provider_id, model, thinking_level_map) VALUES ($1, $2, 'p1', 'upstream', $3)",
+                    )
+                    .bind(target_id)
+                    .bind(model_id)
+                    .bind(sqlx::types::Json(&legacy_map))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                }
+
+                migrate_postgres(&pool, None).await.unwrap();
+                migrate_postgres(&pool, None).await.unwrap();
+
+                let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+                    "SELECT id, thinking_level_map FROM model_backends ORDER BY id",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                let by_id: std::collections::BTreeMap<String, serde_json::Value> =
+                    rows.into_iter().collect();
+                assert_eq!(by_id["t-inf"], legacy_map);
+                assert_eq!(by_id["t-web"], serde_json::json!([]));
+                assert_eq!(by_id["t-img"], serde_json::json!([]));
+                assert_eq!(by_id["t-null"], serde_json::json!([]));
+            }
+        })
+        .await;
+        isolated.close().await.unwrap();
+        result.unwrap();
     }
 }

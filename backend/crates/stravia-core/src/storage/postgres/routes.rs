@@ -222,7 +222,7 @@ pub(super) async fn refresh_generated_target_maps(
         String,
         sqlx::types::Json<Vec<crate::thinking::ThinkingLevelMapping>>,
     )>(
-        "SELECT id, thinking_level_map FROM model_backends WHERE backend_kind = 'provider' AND provider_id = $1 AND model = $2 ORDER BY id",
+        "SELECT mb.id, mb.thinking_level_map FROM model_backends mb JOIN models m ON m.id = mb.model_id WHERE mb.backend_kind = 'provider' AND mb.provider_id = $1 AND mb.model = $2 AND m.purpose = 'inference' ORDER BY mb.id",
     )
     .bind(provider_id)
     .bind(provider_model_id)

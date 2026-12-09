@@ -578,6 +578,7 @@ async fn one_click_modality_selection_and_duplicate_binding_revalidate_outputs()
     let missing_route = admin
         .bind_route(BindRouteInput::Provider {
             route_id: Some("not-created".into()),
+            purpose: None,
             provider_id: provider.id.clone(),
             model: "upstream-model".into(),
             priority: None,
@@ -604,6 +605,7 @@ async fn one_click_modality_selection_and_duplicate_binding_revalidate_outputs()
         let result = admin
             .bind_route(BindRouteInput::Provider {
                 route_id: None,
+                purpose: None,
                 provider_id: provider.id.clone(),
                 model: id.into(),
                 priority: None,
@@ -640,6 +642,7 @@ async fn one_click_modality_selection_and_duplicate_binding_revalidate_outputs()
     let error = admin
         .bind_route(BindRouteInput::Provider {
             route_id: None,
+            purpose: None,
             provider_id: provider.id.clone(),
             model: "text".into(),
             priority: None,
@@ -654,6 +657,7 @@ async fn one_click_modality_selection_and_duplicate_binding_revalidate_outputs()
     let connected = admin
         .bind_route(BindRouteInput::Provider {
             route_id: Some("image".into()),
+            purpose: None,
             provider_id: provider.id.clone(),
             model: "dual".into(),
             priority: None,
@@ -666,6 +670,7 @@ async fn one_click_modality_selection_and_duplicate_binding_revalidate_outputs()
     let error = admin
         .bind_route(BindRouteInput::Provider {
             route_id: Some("image".into()),
+            purpose: None,
             provider_id: provider.id.clone(),
             model: "upstream-model".into(),
             priority: None,
@@ -807,6 +812,7 @@ async fn historical_route_requires_explicit_modality_and_disabled_image_referenc
     let error = admin
         .bind_route(BindRouteInput::Provider {
             route_id: Some("historical".into()),
+            purpose: None,
             provider_id: provider.id.clone(),
             model: "dual".into(),
             priority: None,
@@ -1481,6 +1487,7 @@ async fn one_click_bind_is_idempotent_and_uses_upstream_id_as_route_id() -> anyh
             provider_id: provider.id.clone(),
             model: "upstream-model".into(),
         },
+        purpose: None,
     };
 
     let first = routes.bind(input.clone()).await?;
@@ -1539,6 +1546,7 @@ async fn route_ids_are_compared_exactly_when_binding() -> anyhow::Result<()> {
                     provider_id: provider.id.clone(),
                     model: "upstream-model".into(),
                 },
+                purpose: None,
                 priority: 1,
                 first_token_timeout_ms: DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
                 target_retry_budget: DEFAULT_TARGET_RETRY_BUDGET,
@@ -1749,6 +1757,7 @@ async fn bind_treats_case_variants_of_one_inventory_model_as_a_single_target() -
                     provider_id: provider.id.clone(),
                     model: provider_model_id.into(),
                 },
+                purpose: None,
                 priority: 1,
                 first_token_timeout_ms: DEFAULT_FIRST_TOKEN_TIMEOUT_MS,
                 target_retry_budget: DEFAULT_TARGET_RETRY_BUDGET,
@@ -1922,6 +1931,7 @@ async fn unavailable_provider_model_cannot_be_bound_as_a_new_target() -> anyhow:
                 provider_id: provider.id.clone(),
                 model: "upstream-model".into(),
             },
+            purpose: None,
         })
         .await
         .expect_err("unavailable Provider Model must be rejected");
@@ -2005,6 +2015,7 @@ async fn unbinding_the_last_target_deletes_the_route() -> anyhow::Result<()> {
                 provider_id: provider.id.clone(),
                 model: "upstream-model".into(),
             },
+            purpose: None,
         })
         .await?;
 
@@ -3645,6 +3656,7 @@ async fn polymorphic_audio_routes_bind_unbind_billing_and_blockers_roundtrip() -
     let bound_worker_route = admin
         .bind_route(BindRouteInput::Worker {
             route_id: None,
+            purpose: None,
             worker_id: worker.id.clone(),
             engine_id: "audiocpp".into(),
             model: "kokoro-tts".into(),
@@ -3664,6 +3676,7 @@ async fn polymorphic_audio_routes_bind_unbind_billing_and_blockers_roundtrip() -
     let combined = admin
         .bind_route(BindRouteInput::Provider {
             route_id: Some("kokoro-tts".into()),
+            purpose: None,
             provider_id: provider.id.clone(),
             model: "cloud-tts".into(),
             priority: Some(5),
@@ -3801,6 +3814,277 @@ async fn polymorphic_audio_routes_bind_unbind_billing_and_blockers_roundtrip() -
         .expect("ResourceInUseError");
     assert_eq!(mu_del_in_use.blockers.len(), 1);
     assert_eq!(mu_del_in_use.blockers[0].kind, "media_understanding");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_non_inference_thinking_map_does_not_block_bind_unbind_or_copy() -> anyhow::Result<()>
+{
+    use crate::db::models::RoutePurpose::ImageGeneration;
+
+    let (_dir, gateway, provider_a) = route_fixture().await?;
+    let admin = gateway.admin();
+    let provider_b = admin
+        .create_provider(CreateProvider {
+            name: Some("Route Test Provider B".into()),
+            source: ProviderSourceInput::Custom {
+                vendor: "custom".into(),
+                channel: "default".into(),
+                protocol: Some("openai-compatible".into()),
+                base_url: "http://127.0.0.1:10".into(),
+                models_source: None,
+                static_models: None,
+            },
+            credential: ProviderCredentialInput::None,
+            vendor_options: Default::default(),
+            proxy_mode: "none".into(),
+        })
+        .await?;
+
+    for provider_id in [&provider_a.id, &provider_b.id] {
+        register_output_model(
+            &admin,
+            provider_id,
+            "legacy-img",
+            json!({"modalities": {"output": ["image"]}}),
+        )
+        .await?;
+    }
+
+    let legacy_map = generate_thinking_level_map(
+        &crate::provider_models::ProviderModelMetadata::bare("legacy-img"),
+    );
+    assert!(
+        !legacy_map.is_empty(),
+        "legacy fixture must carry non-empty thinking_level_map rows"
+    );
+
+    let seed_legacy = |provider_ids: &[&str]| {
+        let legacy_map = legacy_map.clone();
+        let targets = provider_ids
+            .iter()
+            .map(|pid| CreateTarget {
+                provider_id: (*pid).to_owned(),
+                worker_id: None,
+                worker_engine_id: None,
+                model: "legacy-img".into(),
+                enabled: true,
+                priority: Some(crate::db::models::DEFAULT_TARGET_PRIORITY),
+                first_token_timeout_ms: Some(90_000),
+                target_retry_budget: Some(3),
+                target_cooldown_ms: Some(45_000),
+                max_queue_wait_ms: None,
+                config_mode: Some(TargetConfigMode::Shared),
+                thinking_level_map: legacy_map.clone(),
+            })
+            .collect();
+        crate::db::models::PutRoute {
+            purpose: Some(ImageGeneration),
+            id: None,
+            model_id: "legacy-img".into(),
+            display_name: Some("Legacy Image".into()),
+            selection_strategy: "traffic_equalization".into(),
+            is_enabled: true,
+            targets: Some(targets),
+            default_thinking_level: None,
+            billing: None,
+        }
+    };
+
+    // 1. Seed a legacy non-inference route with non-empty thinking_level_map, then OneClick bind provider_b.
+    let seeded = gateway
+        .storage
+        .routes()
+        .put(seed_legacy(&[&provider_a.id]))
+        .await?;
+    assert!(!seeded.targets[0].thinking_level_map.is_empty());
+
+    let bound = admin
+        .bind_route(BindRouteInput::Provider {
+            route_id: None,
+            purpose: None,
+            provider_id: provider_b.id.clone(),
+            model: "legacy-img".into(),
+            priority: None,
+            first_token_timeout_ms: None,
+            target_retry_budget: None,
+            target_cooldown_ms: None,
+        })
+        .await?;
+    assert_eq!(bound.purpose, Some(ImageGeneration));
+    assert_eq!(bound.targets.len(), 2);
+    assert!(
+        bound
+            .targets
+            .iter()
+            .all(|target| target.thinking_level_map.is_empty()),
+        "non-inference bind must clear legacy thinking_level_map on existing and new targets"
+    );
+    let target_b = bound
+        .targets
+        .iter()
+        .find(|target| {
+            target
+                .provider_id()
+                .is_some_and(|id| id.as_str() == provider_b.id)
+        })
+        .expect("provider_b bound");
+    assert_eq!(target_b.first_token_timeout_ms, 90_000);
+    assert_eq!(target_b.target_retry_budget, 3);
+    assert_eq!(target_b.target_cooldown_ms, 45_000);
+    assert_eq!(target_b.config_mode, TargetConfigMode::Shared);
+
+    // 2. Re-seed legacy thinking_level_map on both targets, then unbind provider_b.
+    let mut dirty = seed_legacy(&[&provider_a.id, &provider_b.id]);
+    dirty.id = Some(bound.id.clone());
+    gateway.storage.routes().put(dirty).await?;
+
+    let after_unbind = admin
+        .unbind_route(UnbindRouteInput::Provider {
+            route_id: "legacy-img".into(),
+            provider_id: provider_b.id.clone(),
+            model: "legacy-img".into(),
+        })
+        .await?
+        .expect("remaining target keeps route");
+    assert_eq!(after_unbind.targets.len(), 1);
+    assert!(after_unbind.targets[0].thinking_level_map.is_empty());
+
+    // 3. Re-seed legacy thinking_level_map on provider_a, then copy_provider_targets into provider_b.
+    let mut dirty_single = seed_legacy(&[&provider_a.id]);
+    dirty_single.id = Some(bound.id);
+    gateway.storage.routes().put(dirty_single).await?;
+
+    RouteModule::new(&admin.gw)
+        .copy_provider_targets(&provider_a.id, &provider_b.id)
+        .await?;
+    let after_copy = admin.get_model("legacy-img").await?;
+    assert_eq!(after_copy.targets.len(), 2);
+    assert!(
+        after_copy
+            .targets
+            .iter()
+            .all(|target| target.thinking_level_map.is_empty())
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn bind_route_respects_explicit_purpose_for_multi_purpose_models() -> anyhow::Result<()> {
+    use crate::db::models::RoutePurpose::{AudioSpeech, ImageGeneration, Inference};
+
+    let (_dir, gateway, provider_a) = route_fixture().await?;
+    let admin = gateway.admin();
+    let provider_b = admin
+        .create_provider(CreateProvider {
+            name: Some("Dual Purpose Provider B".into()),
+            source: ProviderSourceInput::Custom {
+                vendor: "custom".into(),
+                channel: "default".into(),
+                protocol: Some("openai-compatible".into()),
+                base_url: "http://127.0.0.1:11".into(),
+                models_source: None,
+                static_models: None,
+            },
+            credential: ProviderCredentialInput::None,
+            vendor_options: Default::default(),
+            proxy_mode: "none".into(),
+        })
+        .await?;
+
+    for provider_id in [&provider_a.id, &provider_b.id] {
+        register_output_model(
+            &admin,
+            provider_id,
+            "gpt-dual",
+            json!({"modalities": {"output": ["text", "image"]}}),
+        )
+        .await?;
+    }
+
+    // Explicit purpose overrides default first-eligible (Inference) when creating via OneClick.
+    let created_image = admin
+        .bind_route(BindRouteInput::Provider {
+            route_id: None,
+            purpose: Some(ImageGeneration),
+            provider_id: provider_a.id.clone(),
+            model: "gpt-dual".into(),
+            priority: None,
+            first_token_timeout_ms: None,
+            target_retry_budget: None,
+            target_cooldown_ms: None,
+        })
+        .await?;
+    assert_eq!(created_image.model_id, "gpt-dual");
+    assert_eq!(created_image.purpose, Some(ImageGeneration));
+    assert!(created_image.targets[0].thinking_level_map.is_empty());
+
+    // Requesting a conflicting purpose against the existing route_id fails cleanly.
+    let conflict = admin
+        .bind_route(BindRouteInput::Provider {
+            route_id: None,
+            purpose: Some(Inference),
+            provider_id: provider_b.id.clone(),
+            model: "gpt-dual".into(),
+            priority: None,
+            first_token_timeout_ms: None,
+            target_retry_budget: None,
+            target_cooldown_ms: None,
+        })
+        .await
+        .expect_err("binding with mismatched explicit purpose must fail");
+    assert!(conflict.to_string().contains("ROUTE_PURPOSE_MISMATCH"));
+
+    // Providing an explicit custom route_id + purpose creates a second route with that purpose.
+    let created_inference = admin
+        .bind_route(BindRouteInput::Provider {
+            route_id: Some("gpt-dual-inference".into()),
+            purpose: Some(Inference),
+            provider_id: provider_b.id.clone(),
+            model: "gpt-dual".into(),
+            priority: None,
+            first_token_timeout_ms: None,
+            target_retry_budget: None,
+            target_cooldown_ms: None,
+        })
+        .await?;
+    assert_eq!(created_inference.model_id, "gpt-dual-inference");
+    assert_eq!(created_inference.purpose, Some(Inference));
+    assert!(!created_inference.targets[0].thinking_level_map.is_empty());
+
+    // Binding provider_b into the existing image route with matching explicit purpose succeeds.
+    let appended = admin
+        .bind_route(BindRouteInput::Provider {
+            route_id: None,
+            purpose: Some(ImageGeneration),
+            provider_id: provider_b.id.clone(),
+            model: "gpt-dual".into(),
+            priority: None,
+            first_token_timeout_ms: None,
+            target_retry_budget: None,
+            target_cooldown_ms: None,
+        })
+        .await?;
+    assert_eq!(appended.model_id, "gpt-dual");
+    assert_eq!(appended.targets.len(), 2);
+
+    // Unsupported explicit purpose is rejected.
+    let unsupported = admin
+        .bind_route(BindRouteInput::Provider {
+            route_id: Some("gpt-dual-audio".into()),
+            purpose: Some(AudioSpeech),
+            provider_id: provider_a.id.clone(),
+            model: "gpt-dual".into(),
+            priority: None,
+            first_token_timeout_ms: None,
+            target_retry_budget: None,
+            target_cooldown_ms: None,
+        })
+        .await
+        .expect_err("unsupported explicit purpose must be rejected");
+    assert!(unsupported.to_string().contains("ROUTE_PURPOSE_MISMATCH"));
 
     Ok(())
 }

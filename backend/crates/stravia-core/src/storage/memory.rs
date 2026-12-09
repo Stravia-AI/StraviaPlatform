@@ -1397,6 +1397,9 @@ impl ProviderModelStore for MemoryStorage {
                         .as_mut()
                         .context("Provider Model thinking map update has no Route lock")?;
                     for route in routes.iter_mut() {
+                        if route.purpose != Some(crate::db::models::RoutePurpose::Inference) {
+                            continue;
+                        }
                         let mut route_changed = false;
                         for target in route.targets.iter_mut() {
                             if target
@@ -1534,6 +1537,9 @@ impl ProviderModelStore for MemoryStorage {
         let mut prepared = Vec::new();
         if let Some(generated) = input.generated_thinking_level_map.as_deref() {
             for (route_index, route) in routes.iter().enumerate() {
+                if route.purpose != Some(crate::db::models::RoutePurpose::Inference) {
+                    continue;
+                }
                 for (target_index, target) in route.targets.iter().enumerate() {
                     if target
                         .provider_id()

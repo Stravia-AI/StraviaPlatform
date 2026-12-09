@@ -101,6 +101,7 @@ export type BindRouteInput =
   | {
       backend_kind: 'provider'
       route_id?: string
+      purpose?: RoutePurpose
       provider_id: string
       model: string
       priority?: number
@@ -111,6 +112,7 @@ export type BindRouteInput =
   | {
       backend_kind: 'worker'
       route_id?: string
+      purpose?: RoutePurpose
       worker_id: string
       engine_id: string
       model: string

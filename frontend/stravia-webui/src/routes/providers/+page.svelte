@@ -293,7 +293,9 @@ async function deleteModelTarget(route: Route, targetId: string): Promise<void> 
     }
     // unbind 会在最后一个目标消失时删除模型；更新模型始终要求保留目标。
     const updated = await admin.models.update(latest.model_id, {
-      targets: latest.targets.filter((target) => target.id !== targetId).map(serializeRouteTarget),
+      targets: latest.targets
+        .filter((target) => target.id !== targetId)
+        .map((target) => serializeRouteTarget(target, latest.purpose)),
     })
     queryClient.setQueryData<Route[]>(['models'], (current) =>
       current?.map((model) => (model.id === updated.id ? updated : model)),

@@ -869,7 +869,7 @@ describe('route targets form', () => {
     expect(groups).toHaveLength(2)
     expect(groups.map((group) => group.providerType)).toEqual(['worker:gpu-node-1:faster-whisper', 'openai'])
 
-    const serialized = mixedRoute.targets.map(serializeRouteTarget)
+    const serialized = mixedRoute.targets.map((target) => serializeRouteTarget(target, mixedRoute.purpose))
     expect(serialized).toEqual([
       {
         backend_kind: 'worker',
@@ -898,6 +898,30 @@ describe('route targets form', () => {
         thinking_level_map: [],
       },
     ])
+  })
+
+  test('serializeRouteTarget strips legacy thinking_level_map for non-inference routes and keeps it for inference', () => {
+    const legacyTarget: Route['targets'][number] = {
+      id: 't-legacy',
+      backend_kind: 'provider',
+      model_id: 'route-search',
+      provider_id: 'antigravity-4',
+      model: 'gemini-3.5-flash-lite',
+      enabled: true,
+      priority: 1,
+      first_token_timeout_ms: 120_000,
+      target_retry_budget: 5,
+      target_cooldown_ms: 120_000,
+      config_mode: 'shared',
+      created_at: '2026-12-09T00:00:00Z',
+      thinking_level_map: [{ level: 'off', control: { type: 'hidden' }, source: 'generated' }],
+      route_purposes: ['web_search'],
+      purpose_mismatch: false,
+    }
+
+    expect(serializeRouteTarget(legacyTarget, 'web_search').thinking_level_map).toEqual([])
+    expect(serializeRouteTarget(legacyTarget, 'image_generation').thinking_level_map).toEqual([])
+    expect(serializeRouteTarget(legacyTarget, 'inference').thinking_level_map).toEqual(legacyTarget.thinking_level_map)
   })
 })
 
