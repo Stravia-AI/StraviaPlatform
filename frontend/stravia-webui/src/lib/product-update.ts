@@ -416,6 +416,14 @@ export class ProductUpdateController {
 
   private applyStatus(status: UpdateStatus): void {
     this.status = status
+    if (this.notification) {
+      if (!status.available_update || status.skipped) {
+        this.notification = null
+      } else if (this.notification.version !== status.available_update.version) {
+        this.#notifiedVersions.add(status.available_update.version)
+        this.notification = status.available_update
+      }
+    }
     if (!['downloading', 'downloaded', 'installing'].includes(this.state.phase)) {
       this.state = {
         ...initialViewState,

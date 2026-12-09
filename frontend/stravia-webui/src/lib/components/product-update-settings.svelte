@@ -145,7 +145,11 @@ async function checkNow(): Promise<void> {
   void queryClient.invalidateQueries({ queryKey: ['product-update-notes'] })
   if (result === 'up-to-date') toast.success(m.settings_update_up_to_date())
   else if (result === 'available' && updates.status?.available_update) {
-    toast.success(m.settings_update_available({ version: updates.status.available_update.version }))
+    const version = updates.status.available_update.version
+    // 右下角更新卡片已展示同一版本时不重复弹顶部确认，避免上下双 toast。
+    if (updates.notification?.version !== version) {
+      toast.success(m.settings_update_available({ version }))
+    }
   } else if (result === 'error') {
     toast.error(
       m.settings_update_check_failed({

@@ -51,6 +51,7 @@ import * as Dialog from '#lib/components/ui/dialog/index.js'
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import { Label } from '#lib/components/ui/label/index.js'
 import * as Sheet from '#lib/components/ui/sheet/index.js'
+import { INTERACTIVE_TOAST_OPTIONS } from '#lib/components/ui/sonner/options.js'
 import * as Tabs from '#lib/components/ui/tabs/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { syncQueryParams } from '#lib/url-query-nav.js'
@@ -171,8 +172,8 @@ onDestroy(() => {
 function showProgress(name: string, stage: string, bytes?: string, onCancel?: () => void): void {
   if (destroyed) return
   toast.custom(PluginProgressNotification, {
+    ...INTERACTIVE_TOAST_OPTIONS,
     id: progressToastId,
-    style: 'pointer-events: auto;',
     duration: Number.POSITIVE_INFINITY,
     componentProps: { name, stage, bytes, onCancel },
   })

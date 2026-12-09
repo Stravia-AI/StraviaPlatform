@@ -224,7 +224,7 @@ test('reads cached marketplace on load without auto-refresh and keeps cached plu
   await expect(page.getByRole('dialog')).toHaveCount(0)
 })
 
-test('preparation shows a cancellable top-center notification', async ({ page }) => {
+test('preparation shows a cancellable bottom-right notification', async ({ page }) => {
   await mockMarketplace(page)
   const { promise: pending, resolve: releaseRequest } = Promise.withResolvers<void>()
   await page.route('**/api/v1/plugin-marketplace/preview-install', async (route) => {
@@ -237,7 +237,7 @@ test('preparation shows a cancellable top-center notification', async ({ page })
   await page.getByRole('button', { name: 'Install', exact: true }).first().click()
   const notification = page.locator('[data-sonner-toast]').filter({ hasText: 'WorkBuddy' })
   await expect(notification).toContainText('Preparing')
-  await expect(page.locator('[data-sonner-toaster][data-y-position="top"][data-x-position="center"]')).toContainText(
+  await expect(page.locator('[data-sonner-toaster][data-y-position="bottom"][data-x-position="right"]')).toContainText(
     'WorkBuddy',
   )
   await notification.getByRole('button', { name: 'Cancel' }).click()

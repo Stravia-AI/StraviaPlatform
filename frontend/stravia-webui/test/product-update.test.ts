@@ -146,6 +146,29 @@ describe('ProductUpdateCoordinator', () => {
     expect(coordinator.status?.skipped).toBeTrue()
   })
 
+  test('manual check keeps an open notification synced without reopening a dismissed one', async () => {
+    const api = new FakeApi()
+    const coordinator = new ProductUpdateController(api)
+
+    await coordinator.automaticCheck()
+    expect(coordinator.notification?.version).toBe('1.2.0')
+
+    api.status = {
+      ...structuredClone(available),
+      available_update: { ...structuredClone(available.available_update!), version: '1.3.0' },
+    }
+    expect(await coordinator.manualCheck()).toBe('available')
+    expect(coordinator.notification?.version).toBe('1.3.0')
+
+    api.status = { ...structuredClone(available), check_status: 'up-to-date', available_update: null }
+    expect(await coordinator.manualCheck()).toBe('up-to-date')
+    expect(coordinator.notification).toBeNull()
+
+    api.status = structuredClone(available)
+    expect(await coordinator.manualCheck()).toBe('available')
+    expect(coordinator.notification).toBeNull()
+  })
+
   test('manual check reports up-to-date and failures while automatic failures stay quiet', async () => {
     const api = new FakeApi()
     api.status = { ...available, check_status: 'up-to-date', available_update: null }

@@ -8,6 +8,7 @@ import type {
 } from '#lib/types.js'
 import { toast } from 'svelte-sonner'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { INTERACTIVE_TOAST_OPTIONS } from '#lib/components/ui/sonner/options.js'
 
 export interface ModelChanges {
   show: (providerId?: string) => void
@@ -128,17 +129,15 @@ export function syncToast(summary: ProviderModelSyncSummary, reveal: (id: string
   const description = [summaryDescription(summary), summary.error ? modelChangeReason(summary.error) : null]
     .filter(Boolean)
     .join(' · ')
-  const options = {
-    description,
-    ...(summary.record_id
-      ? {
-          action: { label: m.model_changes_details(), onClick: () => reveal(summary.record_id!) },
-          ...(summary.outcome !== 'success' ? { cancel: { label: m.common_retry(), onClick: retry } } : {}),
-        }
-      : summary.outcome !== 'success'
-        ? { action: { label: m.common_retry(), onClick: retry } }
-        : {}),
-  }
+  const actions = summary.record_id
+    ? {
+        action: { label: m.model_changes_details(), onClick: () => reveal(summary.record_id!) },
+        ...(summary.outcome !== 'success' ? { cancel: { label: m.common_retry(), onClick: retry } } : {}),
+      }
+    : summary.outcome !== 'success'
+      ? { action: { label: m.common_retry(), onClick: retry } }
+      : {}
+  const options = { description, ...actions, ...('action' in actions ? INTERACTIVE_TOAST_OPTIONS : {}) }
   if (summary.outcome === 'failure') toast.error(m.model_changes_failed(), options)
   else if (summary.outcome === 'partial_success') toast.warning(m.model_changes_partial(), options)
   else toast.success(description ? m.model_changes_saved() : m.model_changes_no_change(), options)
@@ -152,6 +151,7 @@ export function syncErrorToast(error: unknown, reveal: (id: string) => void, ret
   if (summary) syncToast(summary, reveal, retry)
   else
     toast.error(m.model_changes_failed(), {
+      ...INTERACTIVE_TOAST_OPTIONS,
       description: modelChangeReason(localizeBackendErrorMessage(error)),
       action: { label: m.common_retry(), onClick: retry },
     })

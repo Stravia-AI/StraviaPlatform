@@ -12,6 +12,7 @@ import UpdateNotification from '#lib/components/update-notification.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Dialog from '#lib/components/ui/dialog/index.js'
+import { INTERACTIVE_TOAST_OPTIONS } from '#lib/components/ui/sonner/options.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { openExternalUrl } from '#lib/open-external.js'
 import { supportsInAppInstallProgress } from '#lib/product-update.js'
@@ -52,8 +53,8 @@ $effect(() => {
       if (updates.notification?.version === update.version) updates.dismissNotification()
     }
     toast.custom(UpdateNotification, {
+      ...INTERACTIVE_TOAST_OPTIONS,
       id: notificationId,
-      style: 'pointer-events: auto;',
       duration: Number.POSITIVE_INFINITY,
       onDismiss: dismiss,
       componentProps: {

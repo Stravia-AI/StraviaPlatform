@@ -7,6 +7,7 @@ import { toast } from 'svelte-sonner'
 
 import { admin, isLicenseAcceptanceRequiredError } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { INTERACTIVE_TOAST_OPTIONS } from '#lib/components/ui/sonner/options.js'
 import { formatBytes } from '#lib/format.js'
 import type {
   DiscoverModelItem,
@@ -191,16 +192,20 @@ async function submitDownloadIntent(intent: PendingDownloadIntent, skipMemoryPro
     if (!intent.stayOnCurrentTab) {
       activeTab = 'downloads'
     }
-    toast.success(m.workers_downloads_enqueued_toast({ model: created.worker_model_id }), {
-      action: intent.stayOnCurrentTab
+    toast.success(
+      m.workers_downloads_enqueued_toast({ model: created.worker_model_id }),
+      intent.stayOnCurrentTab
         ? {
-            label: m.workers_discover_view_downloads(),
-            onClick: () => {
-              activeTab = 'downloads'
+            ...INTERACTIVE_TOAST_OPTIONS,
+            action: {
+              label: m.workers_discover_view_downloads(),
+              onClick: () => {
+                activeTab = 'downloads'
+              },
             },
           }
         : undefined,
-    })
+    )
   } catch (err) {
     if (isLicenseAcceptanceRequiredError(err)) {
       licenseGateIntent = intent

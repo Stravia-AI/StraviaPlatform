@@ -368,14 +368,18 @@ test('manual no-change, saved partial result and saved failure expose truthful r
   await expect(page.getByRole('switch', { name: 'Automatic sync' })).toBeChecked()
   await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
   await expect(page.getByRole('dialog')).toHaveCount(0)
+  const topCenterToaster = page.locator('[data-sonner-toaster][data-y-position="top"][data-x-position="center"]')
+  const bottomRightToaster = page.locator('[data-sonner-toaster][data-y-position="bottom"][data-x-position="right"]')
   const sync = page.getByRole('button', { name: 'Sync models', exact: true }).first()
   await sync.click()
-  const unchanged = page.locator('[data-sonner-toast]').filter({ hasText: 'Check complete; model list unchanged' })
+  const unchanged = topCenterToaster
+    .locator('[data-sonner-toast]')
+    .filter({ hasText: 'Check complete; model list unchanged' })
   await expect(unchanged).toBeVisible()
   await expect(unchanged.getByRole('button', { name: 'View details' })).toHaveCount(0)
   result = { ...summary, outcome: 'partial_success', error: 'Saved inventory; credential recovery unavailable' }
   await sync.click()
-  const partial = page
+  const partial = bottomRightToaster
     .locator('[data-sonner-toast]')
     .filter({ hasText: 'Model changes saved, but a later step failed' })
   await expect(partial).toContainText('Specification updated 1')
@@ -383,7 +387,7 @@ test('manual no-change, saved partial result and saved failure expose truthful r
   await expect(partial.getByRole('button', { name: 'Retry' })).toBeVisible()
   result = { ...result, outcome: 'failure', error: 'Discovery unavailable; saved inventory retained' }
   await partial.getByRole('button', { name: 'Retry' }).click()
-  const failure = page.locator('[data-sonner-toast]').filter({ hasText: 'Model sync failed' })
+  const failure = bottomRightToaster.locator('[data-sonner-toast]').filter({ hasText: 'Model sync failed' })
   await expect(failure).toContainText('saved inventory retained')
   await failure.getByRole('button', { name: 'View details' }).click()
   await expect(page.getByRole('dialog').getByLabel('View details', { exact: true })).toContainText(
