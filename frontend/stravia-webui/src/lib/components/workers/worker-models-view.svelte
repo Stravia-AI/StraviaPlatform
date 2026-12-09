@@ -2,6 +2,7 @@
 import * as m from '#lib/paraglide/messages.js'
 import { page } from '$app/state'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import KeyRoundIcon from '@lucide/svelte/icons/key-round'
 import { untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
 
@@ -46,9 +47,10 @@ import WorkerModelsDownloadsTab from './worker-models-downloads-tab.svelte'
 import WorkerModelsInstalledTab from './worker-models-installed-tab.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
+import { Button } from '#lib/components/ui/button/index.js'
 import * as Tabs from '#lib/components/ui/tabs/index.js'
 
-type ModelsTab = 'installed' | 'discover' | 'downloads'
+type ModelsTab = 'installed' | 'discover' | 'hub' | 'downloads'
 
 interface PendingDownloadIntent {
   displayName: string
@@ -77,7 +79,7 @@ const queryClient = useQueryClient()
 
 function parseInitialTab(): ModelsTab {
   const raw = page.url.searchParams.get('tab')?.trim()
-  if (raw === 'discover' || raw === 'downloads' || raw === 'installed') return raw
+  if (raw === 'discover' || raw === 'hub' || raw === 'downloads' || raw === 'installed') return raw
   return 'installed'
 }
 
@@ -414,29 +416,38 @@ function handleDownloadModelUpdate(model: WorkerModelInventoryItem, update: Mode
 </script>
 
 <section
-  class="route-section flex flex-col gap-5"
+  class="route-section flex flex-col gap-4"
   data-slot="worker-models-workspace"
   aria-label={m.workers_tab_models()}>
   <Tabs.Root bind:value={activeTab}>
-    <Tabs.List aria-label={m.workers_tab_models()}>
-      <Tabs.Trigger value="installed" data-models-tab="installed">
-        <span>{m.workers_models_tab_installed()}</span>
-        {#if installedModels.length > 0}
-          <Badge variant="secondary" class="font-technical tabular-nums">{installedModels.length}</Badge>
-        {/if}
-      </Tabs.Trigger>
-      <Tabs.Trigger value="discover" data-models-tab="discover">
-        <span>{m.workers_models_tab_discover()}</span>
-      </Tabs.Trigger>
-      <Tabs.Trigger value="downloads" data-models-tab="downloads">
-        <span>{m.workers_models_tab_downloads()}</span>
-        {#if activeDownloadCount > 0}
-          <Badge variant="default" class="font-technical tabular-nums">{activeDownloadCount}</Badge>
-        {:else if downloadJobs.length > 0}
-          <Badge variant="secondary" class="font-technical tabular-nums">{downloadJobs.length}</Badge>
-        {/if}
-      </Tabs.Trigger>
-    </Tabs.List>
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <Tabs.List aria-label={m.workers_tab_models()}>
+        <Tabs.Trigger value="installed" data-models-tab="installed">
+          <span>{m.workers_models_tab_installed()}</span>
+          {#if installedModels.length > 0}
+            <Badge variant="secondary" class="font-technical tabular-nums">{installedModels.length}</Badge>
+          {/if}
+        </Tabs.Trigger>
+        <Tabs.Trigger value="discover" data-models-tab="discover">
+          <span>{m.workers_models_tab_discover()}</span>
+        </Tabs.Trigger>
+        <Tabs.Trigger value="hub" data-models-tab="hub">
+          <span>{m.workers_discover_mode_hub()}</span>
+        </Tabs.Trigger>
+        <Tabs.Trigger value="downloads" data-models-tab="downloads">
+          <span>{m.workers_models_tab_downloads()}</span>
+          {#if activeDownloadCount > 0}
+            <Badge variant="default" class="font-technical tabular-nums">{activeDownloadCount}</Badge>
+          {:else if downloadJobs.length > 0}
+            <Badge variant="secondary" class="font-technical tabular-nums">{downloadJobs.length}</Badge>
+          {/if}
+        </Tabs.Trigger>
+      </Tabs.List>
+
+      <Button type="button" variant="outline" size="sm" onclick={() => (downloadSettingsOpen = true)}>
+        <KeyRoundIcon data-icon="inline-start" />{m.workers_download_settings_action()}
+      </Button>
+    </div>
 
     <Tabs.Content value="installed" class="pt-4">
       <WorkerModelsInstalledTab
@@ -456,6 +467,20 @@ function handleDownloadModelUpdate(model: WorkerModelInventoryItem, update: Mode
 
     <Tabs.Content value="discover" class="pt-4">
       <WorkerModelsDiscoverTab
+        mode="curated"
+        {worker}
+        {installedModels}
+        {downloadJobs}
+        onOpenModelCard={openModelCard}
+        onDownloadPackage={handleDownloadDiscoverPackage}
+        onDownloadHubSelection={handleDownloadHubSelection}
+        onOpenHubCredentials={() => (downloadSettingsOpen = true)}
+        onGoToDownloads={() => (activeTab = 'downloads')} />
+    </Tabs.Content>
+
+    <Tabs.Content value="hub" class="pt-4">
+      <WorkerModelsDiscoverTab
+        mode="hub"
         {worker}
         {installedModels}
         {downloadJobs}

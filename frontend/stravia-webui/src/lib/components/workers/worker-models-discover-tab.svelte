@@ -4,12 +4,13 @@ import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import BookOpenIcon from '@lucide/svelte/icons/book-open'
 import CheckIcon from '@lucide/svelte/icons/check'
-import CpuIcon from '@lucide/svelte/icons/cpu'
+import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
 import DownloadIcon from '@lucide/svelte/icons/download'
-import KeyRoundIcon from '@lucide/svelte/icons/key-round'
+import GlobeIcon from '@lucide/svelte/icons/globe'
 import LockIcon from '@lucide/svelte/icons/lock'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 import SearchIcon from '@lucide/svelte/icons/search'
+import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import SparklesIcon from '@lucide/svelte/icons/sparkles'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
 import WrenchIcon from '@lucide/svelte/icons/wrench'
@@ -17,6 +18,7 @@ import WrenchIcon from '@lucide/svelte/icons/wrench'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatBytes } from '#lib/format.js'
+import { cn } from '#lib/utils.js'
 import type {
   DiscoverModelItem,
   DiscoverModelPackage,
@@ -49,13 +51,13 @@ import {
 } from '#lib/worker-models-workspace.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
-import TechnicalValue from '#lib/components/technical-value.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Checkbox } from '#lib/components/ui/checkbox/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
+import * as Popover from '#lib/components/ui/popover/index.js'
 import { SegmentedControl, type SegmentedControlOption } from '#lib/components/ui/segmented-control/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
@@ -65,6 +67,7 @@ import { Switch } from '#lib/components/ui/switch/index.js'
 type DiscoverSubMode = 'curated' | 'hub'
 
 interface Props {
+  mode?: DiscoverSubMode
   worker: WorkerDetailView
   installedModels: WorkerModelInventoryItem[]
   downloadJobs?: LiveDownloadJob[]
@@ -81,6 +84,7 @@ interface Props {
 }
 
 let {
+  mode = 'curated',
   worker,
   installedModels,
   downloadJobs = [],
@@ -91,15 +95,10 @@ let {
   onGoToDownloads,
 }: Props = $props()
 
+const VISIBLE_TASK_PILL_LIMIT = 6
+
 const queryClient = useQueryClient()
 const isOnline = $derived(worker.connection_state === 'online' && worker.admin_state !== 'revoked')
-
-let subMode = $state<DiscoverSubMode>('curated')
-
-const subModeOptions: SegmentedControlOption<DiscoverSubMode>[] = $derived([
-  { value: 'curated', label: m.workers_discover_mode_curated() },
-  { value: 'hub', label: m.workers_discover_mode_hub() },
-])
 
 // ── Mode 1: Fast Client-Filtered Catalog ──
 
@@ -114,12 +113,14 @@ let sortOrder = $state<DiscoverSortOrder>('recommended')
 let queryText = $state('')
 let selectedPackageById = $state<Record<string, string>>({})
 let manualRefreshing = $state(false)
+let moreTasksOpen = $state(false)
+let filtersPopoverOpen = $state(false)
 
 // Fetch the full catalog ONCE per worker (5 min staleTime) and filter instantaneously in memory.
 const discoverQuery = createQuery(() => ({
   queryKey: ['worker-models-discover', worker.id],
   queryFn: () => admin.workers.models.discover(worker.id),
-  enabled: subMode === 'curated',
+  enabled: mode === 'curated',
   staleTime: 5 * 60_000,
 }))
 
@@ -139,20 +140,6 @@ async function handleForceRefresh(): Promise<void> {
 const discoverData = $derived(discoverQuery.data)
 const allDiscoverItems = $derived(discoverData?.items ?? [])
 const engineSummaries = $derived(discoverData?.engines ?? [])
-
-// Hardware context summary for top strip
-const hardwareSummary = $derived.by(() => {
-  const hw = worker.hardware_snapshot
-  if (!hw) return null
-  const primaryGpu = hw.gpu_devices.reduce<(typeof hw.gpu_devices)[number] | null>((best, g) => {
-    if (!best || g.total_vram_bytes > best.total_vram_bytes) return g
-    return best
-  }, null)
-  if (primaryGpu && primaryGpu.total_vram_bytes > 0) {
-    return m.workers_discover_hardware_gpu({ name: primaryGpu.name, vram: formatBytes(primaryGpu.total_vram_bytes) })
-  }
-  return m.workers_discover_hardware_cpu({ ram: formatBytes(hw.total_memory_bytes) })
-})
 
 const installedKeys = $derived.by(() => {
   const map: Record<string, true> = {}
@@ -207,6 +194,10 @@ const availableTasks = $derived.by(() => {
     })
 })
 
+const primaryTasks = $derived(availableTasks.slice(0, VISIBLE_TASK_PILL_LIMIT))
+const overflowTasks = $derived(availableTasks.slice(VISIBLE_TASK_PILL_LIMIT))
+const activeOverflowTask = $derived(overflowTasks.find((t) => t.value === taskFilter) ?? null)
+
 const availableLanguages = $derived.by(() => {
   if (discoverData?.facets?.languages?.length) return discoverData.facets.languages
   const seen: Record<string, true> = {}
@@ -223,6 +214,10 @@ const availableLanguages = $derived.by(() => {
 })
 
 const unavailableCount = $derived(allDiscoverItems.filter((item) => !isItemDownloadable(item)).length)
+
+const activeSecondaryFilterCount = $derived(
+  (languageFilter !== 'all' ? 1 : 0) + (streamingOnly ? 1 : 0) + (showUnavailable && fitFilter !== 'all' ? 1 : 0),
+)
 
 const filteredDiscoverItems = $derived.by(() => {
   const q = queryText.trim().toLowerCase()
@@ -253,9 +248,25 @@ const filteredDiscoverItems = $derived.by(() => {
   return sortDiscoverItems(matched, sortOrder)
 })
 
-const featuredItems = $derived.by(() => {
-  if (queryText.trim()) return []
-  return filteredDiscoverItems.filter((item) => Boolean(item.featured) && isItemDownloadable(item)).slice(0, 6)
+const sortOptions: { value: DiscoverSortOrder; label: string }[] = $derived([
+  { value: 'recommended', label: m.workers_discover_sort_recommended() },
+  { value: 'newest', label: m.workers_discover_sort_newest() },
+  { value: 'smallest', label: m.workers_discover_sort_smallest() },
+  { value: 'name', label: m.workers_discover_sort_name() },
+])
+
+const activeSortLabel = $derived(
+  sortOptions.find((o) => o.value === sortOrder)?.label ?? m.workers_discover_sort_recommended(),
+)
+
+const engineVersionSummary = $derived.by(() => {
+  if (engineSummaries.length === 0) return null
+  if (engineSummaries.length === 1) {
+    const e = engineSummaries[0]
+    const ver = e.installed_version || discoverData?.engine_tag
+    return ver ? `${e.display_name} ${ver}` : e.display_name
+  }
+  return null
 })
 
 function categoryLabel(category: string): string {
@@ -306,6 +317,25 @@ function vramBarColor(tone: 'healthy' | 'warning' | 'destructive' | 'neutral'): 
     default:
       return 'bg-muted-foreground/40'
   }
+}
+
+function resetSecondaryFilters(): void {
+  languageFilter = 'all'
+  streamingOnly = false
+  showUnavailable = false
+}
+
+function openItemCard(item: DiscoverModelItem, pkg: DiscoverModelPackage | null): void {
+  const effectiveRepo = pkg?.source_repo ?? item.source_repo
+  if (!effectiveRepo) return
+  onOpenModelCard({
+    hub: 'huggingface',
+    repo_id: effectiveRepo,
+    revision: pkg?.source_revision ?? undefined,
+    engine_family: item.family,
+    display_name: item.display_name,
+    discoverItem: item,
+  })
 }
 
 const fitFilterOptions: SegmentedControlOption<DiscoverFitFilter>[] = $derived([
@@ -415,234 +445,15 @@ function triggerHubDownload(): void {
 }
 </script>
 
-<div class="flex flex-col gap-5" data-slot="worker-models-discover-tab">
-  <!-- Top Bar: Mode switcher + Hardware Context + Actions -->
-  <div class="flex flex-wrap items-center justify-between gap-3">
-    <div class="flex flex-wrap items-center gap-3">
-      <SegmentedControl
-        options={subModeOptions}
-        value={subMode}
-        ariaLabel={m.workers_discover_mode_aria()}
-        onValueChange={(val: DiscoverSubMode) => {
-          subMode = val
-        }} />
-
-      {#if hardwareSummary}
-        <div
-          class="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-muted/40 px-2.5 py-1 font-technical text-xs text-muted-foreground tabular-nums">
-          <CpuIcon class="size-3.5 shrink-0 text-foreground/70" />
-          <span>{hardwareSummary}</span>
-        </div>
-      {/if}
-    </div>
-
-    <div class="flex items-center gap-2">
-      <Button type="button" variant="outline" size="sm" onclick={onOpenHubCredentials}>
-        <KeyRoundIcon data-icon="inline-start" />{m.workers_download_settings_action()}
-      </Button>
-      {#if subMode === 'curated'}
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled={discoverQuery.isFetching || manualRefreshing}
-          onclick={() => void handleForceRefresh()}>
-          {#if discoverQuery.isFetching || manualRefreshing}
-            <Spinner data-icon="inline-start" />
-          {:else}
-            <RefreshCwIcon data-icon="inline-start" />
-          {/if}
-          {m.common_refresh()}
-        </Button>
-      {/if}
-    </div>
-  </div>
-
+<div class="flex flex-col gap-4" data-slot="worker-models-discover-tab">
   {#if !isOnline}
     <p class="text-xs text-muted-foreground">{m.workers_comp_disabled_offline()}</p>
   {/if}
 
-  {#if subMode === 'curated'}
-    <!-- Extensible Category & Engine Bar + Filters -->
-    <div class="flex flex-col gap-3 rounded-lg border border-border bg-card/50 p-3">
-      <!-- Category & Engine pills (auto-expands for future text/image/video & engines) -->
-      {#if availableCategories.length > 1 || engineSummaries.length > 0 || availableTasks.length > 0}
-        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2.5">
-          <div class="flex flex-wrap items-center gap-1.5">
-            {#if availableCategories.length > 1}
-              <Button
-                type="button"
-                size="xs"
-                variant={categoryFilter === 'all' ? 'default' : 'ghost'}
-                onclick={() => {
-                  categoryFilter = 'all'
-                  taskFilter = 'all'
-                }}>
-                {m.workers_discover_category_all()}
-              </Button>
-              {#each availableCategories as cat (cat.value)}
-                <Button
-                  type="button"
-                  size="xs"
-                  variant={categoryFilter === cat.value ? 'default' : 'ghost'}
-                  onclick={() => {
-                    categoryFilter = cat.value
-                    taskFilter = 'all'
-                  }}>
-                  <span>{categoryLabel(cat.value)}</span>
-                  <span class="ml-1 font-technical text-[11px] opacity-70 tabular-nums">{cat.count}</span>
-                </Button>
-              {/each}
-              <span class="mx-1 h-4 w-px bg-border" aria-hidden="true"></span>
-            {/if}
-
-            <!-- Task sub-chips -->
-            <Button
-              type="button"
-              size="xs"
-              variant={taskFilter === 'all' ? 'secondary' : 'ghost'}
-              onclick={() => (taskFilter = 'all')}>
-              {m.workers_discover_all_tasks()}
-            </Button>
-            {#each availableTasks as t (t.value)}
-              <Button
-                type="button"
-                size="xs"
-                variant={taskFilter === t.value ? 'secondary' : 'ghost'}
-                class="font-technical uppercase"
-                onclick={() => (taskFilter = t.value)}>
-                <span>{t.value}</span>
-                <span class="ml-1 text-[11px] opacity-70 tabular-nums">{t.count}</span>
-              </Button>
-            {/each}
-          </div>
-
-          <!-- Engine pills -->
-          {#if engineSummaries.length > 1}
-            <div class="flex flex-wrap items-center gap-1">
-              <Button
-                type="button"
-                size="xs"
-                variant={engineFilter === 'all' ? 'secondary' : 'ghost'}
-                onclick={() => (engineFilter = 'all')}>
-                {m.workers_discover_engine_all()}
-              </Button>
-              {#each engineSummaries as eng (eng.engine_id)}
-                <Button
-                  type="button"
-                  size="xs"
-                  variant={engineFilter === eng.engine_id ? 'secondary' : 'ghost'}
-                  class="font-technical"
-                  onclick={() => (engineFilter = eng.engine_id)}>
-                  {eng.display_name}
-                  {#if eng.installed_version}
-                    <span class="ml-1 opacity-70">{eng.installed_version}</span>
-                  {/if}
-                </Button>
-              {/each}
-            </div>
-          {:else if engineSummaries.length === 1}
-            <Badge variant="outline" class="font-technical text-[11px]">
-              {engineSummaries[0].display_name}
-              {#if engineSummaries[0].installed_version || discoverData?.engine_tag}
-                · {engineSummaries[0].installed_version || discoverData?.engine_tag}
-              {/if}
-            </Badge>
-          {/if}
-        </div>
-      {/if}
-
-      <!-- Search + Secondary Filters + Sort -->
-      <div class="flex flex-wrap items-center gap-2.5">
-        <div class="relative min-w-48 flex-1 sm:max-w-72">
-          <SearchIcon
-            class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            class="pl-8 text-xs"
-            aria-label={m.workers_discover_search_placeholder()}
-            placeholder={m.workers_discover_search_placeholder()}
-            bind:value={queryText} />
-        </div>
-
-        {#if availableLanguages.length > 0 || languageFilter !== 'all'}
-          <Select.Root
-            type="single"
-            value={languageFilter}
-            onValueChange={(val: string) => {
-              languageFilter = val
-            }}>
-            <Select.Trigger class="w-32 text-xs" aria-label={m.workers_discover_filter_language()}>
-              {languageFilter === 'all' ? m.workers_discover_all_languages() : languageFilter}
-            </Select.Trigger>
-            <Select.Content>
-              <Select.Item value="all">{m.workers_discover_all_languages()}</Select.Item>
-              {#each availableLanguages as lang (lang)}
-                <Select.Item value={lang}>{lang}</Select.Item>
-              {/each}
-            </Select.Content>
-          </Select.Root>
-        {/if}
-
-        <Select.Root
-          type="single"
-          value={sortOrder}
-          onValueChange={(val: string) => {
-            sortOrder = val as DiscoverSortOrder
-          }}>
-          <Select.Trigger class="w-36 text-xs" aria-label={m.workers_discover_sort_aria()}>
-            {#if sortOrder === 'newest'}
-              {m.workers_discover_sort_newest()}
-            {:else if sortOrder === 'smallest'}
-              {m.workers_discover_sort_smallest()}
-            {:else if sortOrder === 'name'}
-              {m.workers_discover_sort_name()}
-            {:else}
-              {m.workers_discover_sort_recommended()}
-            {/if}
-          </Select.Trigger>
-          <Select.Content>
-            <Select.Item value="recommended">{m.workers_discover_sort_recommended()}</Select.Item>
-            <Select.Item value="newest">{m.workers_discover_sort_newest()}</Select.Item>
-            <Select.Item value="smallest">{m.workers_discover_sort_smallest()}</Select.Item>
-            <Select.Item value="name">{m.workers_discover_sort_name()}</Select.Item>
-          </Select.Content>
-        </Select.Root>
-
-        <label class="flex cursor-pointer items-center gap-2 px-1 text-xs text-foreground">
-          <Switch bind:checked={streamingOnly} />
-          <span>{m.workers_discover_streaming_only()}</span>
-        </label>
-      </div>
-
-      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2.5">
-        <div class="flex flex-wrap items-center gap-3">
-          <SegmentedControl
-            options={fitFilterOptions}
-            value={fitFilter}
-            ariaLabel={m.workers_discover_fit_filter_aria()}
-            onValueChange={(val: DiscoverFitFilter) => {
-              fitFilter = val
-            }} />
-
-          {#if unavailableCount > 0 && fitFilter !== 'all'}
-            <label class="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
-              <Checkbox bind:checked={showUnavailable} />
-              <span>{m.workers_discover_show_unavailable({ count: unavailableCount })}</span>
-            </label>
-          {/if}
-        </div>
-
-        {#if discoverData}
-          <span class="font-technical text-xs text-muted-foreground tabular-nums">
-            {m.workers_discover_count_shown({ shown: filteredDiscoverItems.length, total: allDiscoverItems.length })}
-          </span>
-        {/if}
-      </div>
-    </div>
-
+  {#if mode === 'curated'}
     {#if discoverData?.source_degraded}
       <Alert.Root variant="warning" data-slot="discover-upstream-degraded">
-        <TriangleAlertIcon />
+        <TriangleAlertIcon class="size-4" />
         <Alert.Title>{m.workers_discover_upstream_degraded_title()}</Alert.Title>
         <Alert.Description>
           {m.workers_discover_upstream_degraded_desc()}
@@ -653,13 +464,295 @@ function triggerHubDownload(): void {
       </Alert.Root>
     {/if}
 
-    {#if discoverQuery.isPending}
-      <div class="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-        <Skeleton class="h-36 w-full rounded-lg" />
-        <Skeleton class="h-36 w-full rounded-lg" />
-        <Skeleton class="h-36 w-full rounded-lg" />
+    <!-- Flat LocModel-inspired 2-row filter header -->
+    <div class="flex flex-col gap-2.5">
+      <!-- Row 1: Hardware fit + primary task pills + overflow popover -->
+      <div class="flex flex-wrap items-center gap-1.5">
+        <SegmentedControl
+          options={fitFilterOptions}
+          value={fitFilter}
+          ariaLabel={m.workers_discover_fit_filter_aria()}
+          onValueChange={(val: DiscoverFitFilter) => {
+            fitFilter = val
+          }} />
+
+        {#if availableCategories.length > 1}
+          <span class="mx-1 h-4 w-px bg-border" aria-hidden="true"></span>
+          <button
+            type="button"
+            class={cn(
+              'inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition-colors',
+              categoryFilter === 'all'
+                ? 'border-foreground bg-foreground text-background'
+                : 'border-border bg-background text-muted-foreground hover:border-foreground/40 hover:text-foreground',
+            )}
+            onclick={() => {
+              categoryFilter = 'all'
+              taskFilter = 'all'
+            }}>
+            {m.workers_discover_category_all()}
+          </button>
+          {#each availableCategories as cat (cat.value)}
+            <button
+              type="button"
+              class={cn(
+                'inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition-colors',
+                categoryFilter === cat.value
+                  ? 'border-foreground bg-foreground text-background'
+                  : 'border-border bg-background text-muted-foreground hover:border-foreground/40 hover:text-foreground',
+              )}
+              onclick={() => {
+                categoryFilter = cat.value
+                taskFilter = 'all'
+              }}>
+              <span>{categoryLabel(cat.value)}</span>
+              <span class="font-technical text-[10px] opacity-75 tabular-nums">{cat.count}</span>
+            </button>
+          {/each}
+        {/if}
+
+        {#if availableTasks.length > 0}
+          <span class="mx-1 h-4 w-px bg-border" aria-hidden="true"></span>
+          <button
+            type="button"
+            class={cn(
+              'inline-flex h-7 items-center rounded-md px-2 text-xs font-medium transition-colors',
+              taskFilter === 'all'
+                ? 'bg-muted text-foreground'
+                : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+            )}
+            onclick={() => (taskFilter = 'all')}>
+            {m.workers_discover_all_tasks()}
+          </button>
+          {#each primaryTasks as t (t.value)}
+            <button
+              type="button"
+              class={cn(
+                'inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs transition-colors',
+                taskFilter === t.value
+                  ? 'bg-primary/15 font-medium text-primary'
+                  : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+              )}
+              onclick={() => (taskFilter = taskFilter === t.value ? 'all' : t.value)}>
+              <span class="font-technical uppercase">{t.value}</span>
+              <span class="font-technical text-[10px] opacity-70 tabular-nums">{t.count}</span>
+            </button>
+          {/each}
+
+          {#if overflowTasks.length > 0}
+            <Popover.Root bind:open={moreTasksOpen}>
+              <Popover.Trigger>
+                {#snippet child({ props })}
+                  <Button
+                    {...props}
+                    type="button"
+                    variant={activeOverflowTask ? 'secondary' : 'ghost'}
+                    size="sm"
+                    class={cn(
+                      'h-7 gap-1 px-2 text-xs',
+                      activeOverflowTask ? 'font-medium text-primary' : 'text-muted-foreground',
+                    )}>
+                    {#if activeOverflowTask}
+                      <span class="font-technical uppercase">{activeOverflowTask.value}</span>
+                      <span class="font-technical text-[10px] opacity-70 tabular-nums">
+                        {activeOverflowTask.count}
+                      </span>
+                    {:else}
+                      <span>{m.workers_discover_more_tasks()}</span>
+                      <span class="font-technical text-[10px] opacity-70 tabular-nums">+{overflowTasks.length}</span>
+                    {/if}
+                    <ChevronDownIcon class="size-3.5" />
+                  </Button>
+                {/snippet}
+              </Popover.Trigger>
+              <Popover.Content align="start" class="w-64 p-2">
+                <div class="flex flex-wrap gap-1">
+                  {#each overflowTasks as t (t.value)}
+                    <button
+                      type="button"
+                      class={cn(
+                        'inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs transition-colors',
+                        taskFilter === t.value
+                          ? 'bg-primary/15 font-medium text-primary'
+                          : 'text-muted-foreground hover:bg-muted hover:text-foreground',
+                      )}
+                      onclick={() => {
+                        taskFilter = taskFilter === t.value ? 'all' : t.value
+                        moreTasksOpen = false
+                      }}>
+                      <span class="font-technical uppercase">{t.value}</span>
+                      <span class="font-technical text-[10px] opacity-70 tabular-nums">{t.count}</span>
+                    </button>
+                  {/each}
+                </div>
+              </Popover.Content>
+            </Popover.Root>
+          {/if}
+        {/if}
+
+        {#if engineSummaries.length > 1}
+          <span class="mx-1 h-4 w-px bg-border" aria-hidden="true"></span>
+          <button
+            type="button"
+            class={cn(
+              'inline-flex h-7 items-center rounded-md px-2 text-xs transition-colors',
+              engineFilter === 'all'
+                ? 'bg-muted font-medium text-foreground'
+                : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+            )}
+            onclick={() => (engineFilter = 'all')}>
+            {m.workers_discover_engine_all()}
+          </button>
+          {#each engineSummaries as eng (eng.engine_id)}
+            <button
+              type="button"
+              class={cn(
+                'inline-flex h-7 items-center gap-1 rounded-md px-2 font-technical text-xs transition-colors',
+                engineFilter === eng.engine_id
+                  ? 'bg-muted font-medium text-foreground'
+                  : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+              )}
+              onclick={() => (engineFilter = engineFilter === eng.engine_id ? 'all' : eng.engine_id)}>
+              <span>{eng.engine_id}</span>
+              <span class="text-[10px] opacity-70 tabular-nums">{eng.model_count}</span>
+            </button>
+          {/each}
+        {/if}
       </div>
-      <div class="flex flex-col gap-3 border-y py-4">
+
+      <!-- Row 2: Search + Sort + Secondary Filters Popover + Status & Refresh -->
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <div class="relative min-w-52 flex-1 sm:max-w-72">
+            <SearchIcon
+              class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              type="search"
+              bind:value={queryText}
+              placeholder={m.workers_discover_search_placeholder()}
+              class="h-8 pl-8 text-xs"
+              aria-label={m.workers_discover_search_placeholder()} />
+          </div>
+
+          <Select.Root
+            type="single"
+            value={sortOrder}
+            onValueChange={(val: string) => {
+              sortOrder = val as DiscoverSortOrder
+            }}>
+            <Select.Trigger class="h-8 w-36 text-xs" aria-label={m.workers_discover_sort_aria()}>
+              {activeSortLabel}
+            </Select.Trigger>
+            <Select.Content>
+              {#each sortOptions as opt (opt.value)}
+                <Select.Item value={opt.value}>{opt.label}</Select.Item>
+              {/each}
+            </Select.Content>
+          </Select.Root>
+
+          <Popover.Root bind:open={filtersPopoverOpen}>
+            <Popover.Trigger>
+              {#snippet child({ props })}
+                <Button
+                  {...props}
+                  type="button"
+                  variant={activeSecondaryFilterCount > 0 ? 'secondary' : 'outline'}
+                  size="sm"
+                  class="h-8 gap-1.5 text-xs">
+                  <SlidersHorizontalIcon class="size-3.5" />
+                  <span>{m.workers_discover_filters_action()}</span>
+                  {#if activeSecondaryFilterCount > 0}
+                    <Badge variant="default" class="h-4 min-w-4 px-1 font-technical text-[10px] tabular-nums">
+                      {activeSecondaryFilterCount}
+                    </Badge>
+                  {/if}
+                </Button>
+              {/snippet}
+            </Popover.Trigger>
+            <Popover.Content align="start" class="w-72 space-y-3 p-3.5">
+              {#if availableLanguages.length > 0}
+                <div class="space-y-1.5">
+                  <span class="block text-xs font-medium text-muted-foreground">
+                    {m.workers_discover_filter_language()}
+                  </span>
+                  <Select.Root
+                    type="single"
+                    value={languageFilter}
+                    onValueChange={(val: string) => {
+                      languageFilter = val
+                    }}>
+                    <Select.Trigger class="h-8 w-full text-xs" aria-label={m.workers_discover_filter_language()}>
+                      {languageFilter === 'all' ? m.workers_discover_all_languages() : languageFilter}
+                    </Select.Trigger>
+                    <Select.Content>
+                      <Select.Item value="all">{m.workers_discover_all_languages()}</Select.Item>
+                      {#each availableLanguages as lang (lang)}
+                        <Select.Item value={lang}>{lang}</Select.Item>
+                      {/each}
+                    </Select.Content>
+                  </Select.Root>
+                </div>
+              {/if}
+
+              <label class="flex cursor-pointer items-center justify-between gap-2 text-xs text-foreground">
+                <span>{m.workers_discover_streaming_only()}</span>
+                <Switch bind:checked={streamingOnly} />
+              </label>
+
+              {#if unavailableCount > 0 && fitFilter !== 'all'}
+                <label
+                  class="flex cursor-pointer items-center gap-2 border-t pt-2.5 text-xs leading-snug text-muted-foreground">
+                  <Checkbox bind:checked={showUnavailable} />
+                  <span>{m.workers_discover_show_unavailable({ count: unavailableCount })}</span>
+                </label>
+              {/if}
+
+              {#if activeSecondaryFilterCount > 0}
+                <div class="border-t pt-2">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    class="h-7 w-full text-xs"
+                    onclick={resetSecondaryFilters}>
+                    {m.workers_discover_filters_reset()}
+                  </Button>
+                </div>
+              {/if}
+            </Popover.Content>
+          </Popover.Root>
+        </div>
+
+        <div class="flex items-center gap-2">
+          {#if discoverData}
+            <span class="font-technical text-xs text-muted-foreground tabular-nums">
+              {m.workers_discover_count_shown({ shown: filteredDiscoverItems.length, total: allDiscoverItems.length })}
+              {#if engineVersionSummary}
+                <span class="mx-1 opacity-50">·</span>{engineVersionSummary}
+              {/if}
+            </span>
+          {/if}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            class="h-8 px-2.5 text-xs"
+            disabled={discoverQuery.isFetching || manualRefreshing}
+            onclick={() => void handleForceRefresh()}>
+            <RefreshCwIcon
+              data-icon="inline-start"
+              class={discoverQuery.isFetching || manualRefreshing ? 'animate-spin' : ''} />
+            {m.common_refresh()}
+          </Button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Model List Body -->
+    {#if discoverQuery.isPending}
+      <div class="space-y-2.5">
+        <Skeleton class="h-16 w-full" />
+        <Skeleton class="h-16 w-full" />
         <Skeleton class="h-16 w-full" />
         <Skeleton class="h-16 w-full" />
       </div>
@@ -670,142 +763,17 @@ function triggerHubDownload(): void {
         retry={() => void handleForceRefresh()}
         retrying={discoverQuery.isFetching || manualRefreshing} />
     {:else if filteredDiscoverItems.length === 0}
-      <div class="flex flex-col items-start gap-2 border-y py-8 text-sm text-muted-foreground">
-        <p>{m.workers_discover_empty()}</p>
+      <div class="flex flex-col items-center gap-3 rounded-lg border border-dashed border-border py-12 text-center">
+        <p class="text-sm text-muted-foreground">{m.workers_discover_empty()}</p>
         {#if fitFilter !== 'all'}
-          <Button type="button" variant="outline" size="xs" onclick={() => (fitFilter = 'all')}>
+          <Button type="button" variant="outline" size="sm" onclick={() => (fitFilter = 'all')}>
             {m.workers_discover_show_all_fits()}
           </Button>
         {/if}
       </div>
     {:else}
-      <!-- Featured Shelf: Per-category newly released models that run smoothly on THIS hardware -->
-      {#if featuredItems.length > 0}
-        <section class="flex flex-col gap-3" data-slot="discover-featured-shelf">
-          <div class="flex items-center gap-2">
-            <SparklesIcon class="size-4 text-primary" />
-            <h2 class="text-sm font-semibold text-foreground">{m.workers_discover_featured_title()}</h2>
-          </div>
-
-          <div class="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-            {#each featuredItems as item (item.family)}
-              {@const pkg = resolveSelectedPackage(item)}
-              {@const pkgFiles = pkg ? buildFilesFromDiscoverPackage(item, pkg) : null}
-              {@const activeFit = pkg?.hardware_fit ?? item.hardware_fit}
-              {@const vramBar = vramUsageRatio(activeFit)}
-              {@const releaseDate = formatShortReleaseDate(item.released_at)}
-              {@const activeJob = pkg ? activeJobByModelKey[`${item.engine_id}::${pkg.worker_model_id}`] : undefined}
-              {@const isInstalled =
-                (pkg != null && Boolean(installedKeys[`${item.engine_id}::${pkg.worker_model_id}`])) ||
-                (item.source_repo != null && Boolean(installedKeys[`repo::${item.source_repo}`]))}
-
-              <article
-                class="flex flex-col justify-between gap-3 rounded-lg border border-border/80 bg-card p-3.5 transition-colors hover:border-border"
-                data-featured-family={item.family}>
-                <div class="space-y-2">
-                  <div class="flex items-start justify-between gap-2">
-                    <div class="min-w-0">
-                      <h3 class="truncate text-sm font-semibold text-foreground">{item.display_name}</h3>
-                      <div class="mt-1 flex flex-wrap items-center gap-1.5">
-                        {#each item.tasks.slice(0, 3) as task (task)}
-                          <Badge variant="outline" class="font-technical text-[10px] uppercase">{task}</Badge>
-                        {/each}
-                        {#if pkg?.quant}
-                          <Badge variant="secondary" class="font-technical text-[10px] uppercase">{pkg.quant}</Badge>
-                        {/if}
-                        {#if hasCnMirror(pkg)}
-                          <Badge variant="secondary" class="text-[10px]">{m.workers_discover_mirror_cn_badge()}</Badge>
-                        {/if}
-                      </div>
-                    </div>
-                    {#if releaseDate}
-                      <span class="shrink-0 font-technical text-[11px] text-muted-foreground tabular-nums">
-                        {releaseDate}
-                      </span>
-                    {/if}
-                  </div>
-
-                  {#if item.description}
-                    <p class="line-clamp-2 text-xs text-muted-foreground">{item.description}</p>
-                  {/if}
-
-                  {#if pkg}
-                    <div class="space-y-1 pt-0.5">
-                      <div
-                        class="flex items-center justify-between font-technical text-[11px] text-muted-foreground tabular-nums">
-                        <span>{formatPackageSize(pkg)}</span>
-                        {#if vramBar}
-                          <span>
-                            {m.workers_card_est_vram_short({ bytes: formatBytes(activeFit.estimated_vram_bytes) })}
-                            ({vramBar.actualPercent}%)
-                          </span>
-                        {/if}
-                      </div>
-                      {#if vramBar}
-                        <div class="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                          <div
-                            class={['h-full rounded-full transition-all', vramBarColor(vramBar.tone)]}
-                            style={`width: ${vramBar.barPercent}%`}>
-                          </div>
-                        </div>
-                      {/if}
-                    </div>
-                  {/if}
-                </div>
-
-                <div class="flex items-center justify-between gap-2 border-t border-border/60 pt-2.5">
-                  {#if pkg?.source_repo || item.source_repo}
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      onclick={() =>
-                        onOpenModelCard({
-                          hub: 'huggingface',
-                          repo_id: (pkg?.source_repo ?? item.source_repo)!,
-                          revision: pkg?.source_revision ?? undefined,
-                          engine_family: item.family,
-                          display_name: item.display_name,
-                          discoverItem: item,
-                        })}>
-                      <BookOpenIcon data-icon="inline-start" />{m.workers_models_action_card()}
-                    </Button>
-                  {:else}
-                    <span></span>
-                  {/if}
-
-                  {#if isInstalled}
-                    <Badge variant="secondary" class="gap-1 text-xs">
-                      <CheckIcon class="size-3" />{m.workers_discover_installed_badge()}
-                    </Badge>
-                  {:else if activeJob}
-                    {@const pct = downloadProgressPercent(activeJob.downloaded_bytes, activeJob.total_bytes)}
-                    <Button type="button" variant="outline" size="xs" onclick={() => onGoToDownloads?.()}>
-                      <Spinner data-icon="inline-start" />
-                      <span class="font-technical tabular-nums">
-                        {activeJob.status === 'queued' || pct == null
-                          ? m.workers_discover_queued_badge()
-                          : m.workers_discover_downloading_badge({ percent: pct })}
-                      </span>
-                    </Button>
-                  {:else if pkg}
-                    <Button
-                      type="button"
-                      size="xs"
-                      disabled={!isOnline || !pkgFiles?.ok}
-                      onclick={() => onDownloadPackage(item, pkg)}>
-                      <DownloadIcon data-icon="inline-start" />{m.workers_discover_download_action()}
-                    </Button>
-                  {/if}
-                </div>
-              </article>
-            {/each}
-          </div>
-        </section>
-      {/if}
-
-      <!-- Full Compact List -->
-      <div class="divide-y divide-border border-y">
+      <!-- LocModel 4-column flat aligned list -->
+      <div class="divide-y divide-border border-y" data-slot="discover-model-list">
         {#each filteredDiscoverItems as item (item.family)}
           {@const selectedPkg = resolveSelectedPackage(item)}
           {@const selectedPkgFiles = selectedPkg ? buildFilesFromDiscoverPackage(item, selectedPkg) : null}
@@ -822,187 +790,219 @@ function triggerHubDownload(): void {
             (item.source_repo != null && Boolean(installedKeys[`repo::${item.source_repo}`]))}
           {@const effectiveRepo = selectedPkg?.source_repo ?? item.source_repo}
           {@const pkgDownloadable = selectedPkg ? isPackageDownloadable(item, selectedPkg) : false}
+          {@const cnMirror = hasCnMirror(selectedPkg)}
 
-          <article class="flex flex-col gap-3 py-4" data-discover-family={item.family}>
-            <div class="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
-              <div class="min-w-0 flex-1 space-y-1.5">
-                <div class="flex flex-wrap items-center gap-2">
-                  <h3 class="text-sm font-semibold text-foreground">{item.display_name}</h3>
-                  <Badge variant="outline" class="font-technical text-[11px]">{item.engine_id}</Badge>
-
-                  {#if item.featured}
-                    <Badge variant="default" class="gap-1 text-[11px]">
-                      <SparklesIcon class="size-3" />{m.workers_discover_featured_badge()}
-                    </Badge>
-                  {/if}
-
-                  {#if fitMeta.tier === 'recommended' || fitMeta.tier === 'insufficient_memory'}
-                    <StatusIndicator compact tone={fitMeta.tone} label={fitMeta.label} />
-                  {:else}
-                    <Badge variant={fitMeta.tier === 'compatible' ? 'secondary' : 'outline'} class="text-[11px]">
-                      {fitMeta.label}
-                    </Badge>
-                  {/if}
-
-                  {#if hasCnMirror(selectedPkg)}
-                    <Badge variant="secondary" class="text-[11px]">{m.workers_discover_mirror_cn_badge()}</Badge>
-                  {/if}
-
-                  {#if selectedPkg && !pkgDownloadable && selectedPkg.download_block_reason}
-                    <Badge variant="outline" class="text-[11px] text-muted-foreground">
-                      {m.workers_discover_unsupported_badge()}
-                    </Badge>
-                  {/if}
-
-                  <Badge variant={licMeta.tone === 'warning' ? 'outline' : 'secondary'} class="text-[11px]">
-                    {item.license_id || licMeta.label}
-                  </Badge>
-
-                  {#if item.gated}
-                    <Badge variant="outline" class="gap-1 border-warning/40 text-[11px] text-warning">
-                      <LockIcon class="size-3" />{m.workers_license_gated_badge()}
-                    </Badge>
-                  {/if}
-
-                  {#if isInstalled}
-                    <Badge variant="secondary" class="gap-1 text-[11px]">
-                      <CheckIcon class="size-3" />{m.workers_discover_installed_badge()}
-                    </Badge>
-                  {/if}
-                </div>
-
-                {#if item.description}
-                  <p class="text-xs text-muted-foreground">{item.description}</p>
+          <article
+            class="grid grid-cols-1 gap-3 px-2 py-3.5 transition-colors hover:bg-muted/25 lg:grid-cols-[minmax(0,1fr)_13rem_11.5rem_8.5rem] lg:items-center lg:gap-4"
+            data-discover-family={item.family}>
+            <!-- Col 1: Identity, ≤3 badges, description, quiet metadata -->
+            <div class="min-w-0 space-y-1">
+              <div class="flex flex-wrap items-center gap-1.5">
+                {#if effectiveRepo}
+                  <button
+                    type="button"
+                    class="truncate text-left text-sm font-semibold text-foreground transition-colors hover:text-primary hover:underline"
+                    onclick={() => openItemCard(item, selectedPkg)}>
+                    {item.display_name}
+                  </button>
+                {:else}
+                  <h3 class="truncate text-sm font-semibold text-foreground">{item.display_name}</h3>
                 {/if}
 
-                <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted-foreground">
-                  {#if effectiveRepo}
-                    <TechnicalValue value={effectiveRepo} />
-                  {/if}
-                  {#if releaseDate}
-                    <span class="font-technical tabular-nums">
-                      {m.workers_discover_released_label({ date: releaseDate })}
-                    </span>
-                  {/if}
-                  {#if activeFit.tier !== 'size_unknown' && activeFit.estimated_vram_bytes > 0}
-                    <span class="inline-flex items-center gap-2 font-technical tabular-nums">
-                      <span>
-                        {m.workers_card_est_vram_short({ bytes: formatBytes(activeFit.estimated_vram_bytes) })}
-                        {#if activeFit.available_memory_bytes != null}
-                          / {formatBytes(activeFit.available_memory_bytes)}
-                        {/if}
-                      </span>
-                      {#if vramBar}
-                        <span class="inline-block h-1.5 w-14 overflow-hidden rounded-full bg-muted align-middle">
-                          <span
-                            class={['block h-full rounded-full', vramBarColor(vramBar.tone)]}
-                            style={`width: ${vramBar.barPercent}%`}>
-                          </span>
-                        </span>
-                      {/if}
-                    </span>
-                  {/if}
-                </div>
+                {#each item.tasks.slice(0, 2) as task (task)}
+                  <Badge variant="outline" class="h-5 px-1.5 font-technical text-[10px] uppercase">{task}</Badge>
+                {/each}
 
-                <div class="flex flex-wrap items-center gap-1.5 text-xs">
-                  {#each item.tasks as task (task)}
-                    <Badge variant="outline" class="font-technical text-[11px] uppercase">{task}</Badge>
-                  {/each}
-                  {#if item.supports_streaming}
-                    <Badge variant="secondary" class="text-[11px]">{m.workers_discover_streaming_badge()}</Badge>
-                  {/if}
-                  {#if item.languages.length > 0}
-                    <span class="font-technical text-muted-foreground">{item.languages.join(', ')}</span>
-                  {/if}
-                </div>
+                {#if item.featured}
+                  <Badge variant="secondary" class="h-5 gap-0.5 px-1.5 text-[10px] text-primary">
+                    <SparklesIcon class="size-2.5" />{m.workers_discover_new_badge()}
+                  </Badge>
+                {:else if item.gated}
+                  <Badge variant="outline" class="h-5 gap-0.5 border-warning/40 px-1.5 text-[10px] text-warning">
+                    <LockIcon class="size-2.5" />{m.workers_license_gated_badge()}
+                  </Badge>
+                {:else if engineSummaries.length > 1}
+                  <Badge variant="outline" class="h-5 px-1.5 font-technical text-[10px]">{item.engine_id}</Badge>
+                {/if}
+
+                {#if releaseDate}
+                  <span class="font-technical text-[11px] text-muted-foreground/80 tabular-nums">{releaseDate}</span>
+                {/if}
               </div>
 
-              <!-- Package picker + Card + Inline Download / Progress / Install Engine CTA -->
-              <div class="flex flex-wrap items-center gap-2">
-                {#if item.packages.length > 1 && selectedPkg}
-                  <Select.Root
-                    type="single"
-                    value={selectedPkg.package_id}
-                    onValueChange={(val: string) => setSelectedPackage(item.family, val)}>
-                    <Select.Trigger
-                      class="w-auto min-w-48 max-w-full gap-2 text-xs"
-                      aria-label={m.workers_discover_package_aria()}>
-                      <span class="truncate font-technical tabular-nums">
-                        {selectedPkg.label || selectedPkg.package_id} ({formatPackageSize(selectedPkg)})
-                      </span>
-                    </Select.Trigger>
-                    <Select.Content>
-                      {#each item.packages as pkg (pkg.package_id)}
-                        <Select.Item value={pkg.package_id}>
-                          {pkg.label || pkg.package_id} · {formatPackageSize(pkg)}
-                          {#if !isPackageDownloadable(item, pkg)}
-                            · {m.workers_discover_unsupported_badge()}
-                          {/if}
-                        </Select.Item>
-                      {/each}
-                    </Select.Content>
-                  </Select.Root>
-                {:else if selectedPkg}
-                  <span class="font-technical text-xs text-muted-foreground tabular-nums">
-                    {selectedPkg.quant ? `${selectedPkg.quant.toUpperCase()} · ` : ''}{formatPackageSize(selectedPkg)}
+              {#if item.description}
+                <p class="line-clamp-2 text-xs leading-relaxed text-pretty text-muted-foreground">
+                  {item.description}
+                </p>
+              {/if}
+
+              <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+                <span class={licMeta.tone === 'warning' ? 'font-medium text-warning' : ''}>
+                  {item.license_id || licMeta.label}
+                </span>
+                {#if item.supports_streaming}
+                  <span aria-hidden="true">·</span>
+                  <span>{m.workers_discover_streaming_badge()}</span>
+                {/if}
+                {#if item.languages.length > 0}
+                  <span aria-hidden="true">·</span>
+                  <span
+                    class="font-technical"
+                    title={item.languages.length > 3 ? item.languages.join(', ') : undefined}>
+                    {item.languages.length > 3
+                      ? m.workers_discover_languages_count({ count: item.languages.length })
+                      : item.languages.join(', ')}
                   </span>
                 {/if}
-
-                {#if effectiveRepo}
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onclick={() =>
-                      onOpenModelCard({
-                        hub: 'huggingface',
-                        repo_id: effectiveRepo,
-                        revision: selectedPkg?.source_revision ?? undefined,
-                        engine_family: item.family,
-                        display_name: item.display_name,
-                        discoverItem: item,
-                      })}>
-                    <BookOpenIcon data-icon="inline-start" />{m.workers_models_action_card()}
-                  </Button>
+                {#if cnMirror}
+                  <span aria-hidden="true">·</span>
+                  <span class="inline-flex items-center gap-0.5">
+                    <GlobeIcon class="size-3" />{m.workers_discover_mirror_cn_badge()}
+                  </span>
                 {/if}
-
-                {#if fitMeta.requiresEngineInstall}
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    href={`${resolve('/workers/[id]', { id: worker.id })}?view=overview#worker-components`}>
-                    <WrenchIcon data-icon="inline-start" />{m.workers_discover_install_engine_action()}
-                  </Button>
-                {:else if activeJob}
-                  {@const pct = downloadProgressPercent(activeJob.downloaded_bytes, activeJob.total_bytes)}
-                  <Button type="button" variant="outline" size="sm" onclick={() => onGoToDownloads?.()}>
-                    <Spinner data-icon="inline-start" />
-                    <span class="font-technical tabular-nums">
-                      {activeJob.status === 'queued' || pct == null
-                        ? m.workers_discover_queued_badge()
-                        : m.workers_discover_downloading_badge({ percent: pct })}
-                    </span>
-                  </Button>
-                {:else if selectedPkg}
-                  <Button
-                    type="button"
-                    variant={fitMeta.requiresSoftConfirm ? 'outline' : 'default'}
-                    size="sm"
-                    disabled={!isOnline || !selectedPkgFiles?.ok}
-                    onclick={() => onDownloadPackage(item, selectedPkg)}>
-                    <DownloadIcon data-icon="inline-start" />{m.workers_discover_download_action()}
-                  </Button>
+                {#if item.gated && item.featured}
+                  <span aria-hidden="true">·</span>
+                  <span class="inline-flex items-center gap-0.5 text-warning">
+                    <LockIcon class="size-3" />{m.workers_license_gated_badge()}
+                  </span>
                 {/if}
               </div>
+
+              {#if !fitMeta.requiresEngineInstall && selectedPkg && selectedPkgFiles && !selectedPkgFiles.ok}
+                <p class="text-[11px] text-muted-foreground/85">
+                  {selectedPkg.download_block_reason && selectedPkg.download_block_reason !== 'metadata_missing'
+                    ? selectedPkg.download_block_reason
+                    : downloadFileBlockMessage(selectedPkgFiles.reason)}
+                </p>
+              {/if}
             </div>
 
-            {#if !fitMeta.requiresEngineInstall && selectedPkg && selectedPkgFiles && !selectedPkgFiles.ok}
-              <p class="text-xs text-muted-foreground">
-                {selectedPkg.download_block_reason && selectedPkg.download_block_reason !== 'metadata_missing'
-                  ? selectedPkg.download_block_reason
-                  : downloadFileBlockMessage(selectedPkgFiles.reason)}
-              </p>
-            {/if}
+            <!-- Col 2: Fixed-width quantization picker + size -->
+            <div class="min-w-0">
+              {#if item.packages.length > 1 && selectedPkg}
+                <Select.Root
+                  type="single"
+                  value={selectedPkg.package_id}
+                  onValueChange={(val: string) => setSelectedPackage(item.family, val)}>
+                  <Select.Trigger class="h-8 w-full text-xs" aria-label={m.workers_discover_package_aria()}>
+                    <span class="truncate font-technical">{selectedPkg.label || selectedPkg.package_id}</span>
+                  </Select.Trigger>
+                  <Select.Content>
+                    {#each item.packages as pkg (pkg.package_id)}
+                      <Select.Item value={pkg.package_id}>
+                        <span class="font-technical">{pkg.label || pkg.package_id}</span>
+                        <span class="ml-2 font-technical text-xs text-muted-foreground tabular-nums">
+                          {formatPackageSize(pkg)}
+                        </span>
+                        {#if !isPackageDownloadable(item, pkg)}
+                          <span class="ml-1.5 text-[11px] text-muted-foreground">
+                            · {m.workers_discover_unsupported_badge()}
+                          </span>
+                        {/if}
+                      </Select.Item>
+                    {/each}
+                  </Select.Content>
+                </Select.Root>
+              {:else if selectedPkg}
+                <div class="truncate font-technical text-xs font-medium text-foreground">
+                  {selectedPkg.label || selectedPkg.quant?.toUpperCase() || selectedPkg.package_id}
+                </div>
+              {/if}
+
+              {#if selectedPkg}
+                <div
+                  class="mt-1 flex items-center gap-1.5 font-technical text-[11px] text-muted-foreground tabular-nums">
+                  <span>{formatPackageSize(selectedPkg)}</span>
+                  {#if !pkgDownloadable}
+                    <span aria-hidden="true">·</span>
+                    <span>{m.workers_discover_unsupported_badge()}</span>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+
+            <!-- Col 3: Aligned Hardware Fit + VRAM Utilization Bar -->
+            <div class="min-w-0">
+              <div class="flex items-center justify-between gap-2 text-xs">
+                {#if fitMeta.tier === 'recommended' || fitMeta.tier === 'insufficient_memory'}
+                  <StatusIndicator compact tone={fitMeta.tone} label={fitMeta.label} />
+                {:else}
+                  <Badge variant={fitMeta.tier === 'compatible' ? 'secondary' : 'outline'} class="h-5 text-[11px]">
+                    {fitMeta.label}
+                  </Badge>
+                {/if}
+                {#if activeFit.tier !== 'size_unknown' && activeFit.estimated_vram_bytes > 0}
+                  <span class="font-technical text-[11px] text-muted-foreground tabular-nums">
+                    {formatBytes(activeFit.estimated_vram_bytes)}
+                    {#if vramBar}
+                      <span class="opacity-70">({vramBar.actualPercent}%)</span>
+                    {/if}
+                  </span>
+                {/if}
+              </div>
+              {#if vramBar}
+                <div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                  <div
+                    class={cn('h-full rounded-full transition-[width] duration-200', vramBarColor(vramBar.tone))}
+                    style={`width: ${vramBar.barPercent}%`}>
+                  </div>
+                </div>
+              {/if}
+            </div>
+
+            <!-- Col 4: Single Primary CTA + quiet Model Card icon button -->
+            <div class="flex items-center justify-end gap-1.5">
+              {#if effectiveRepo}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={m.workers_discover_open_card_aria({ name: item.display_name })}
+                  title={m.workers_models_action_card()}
+                  onclick={() => openItemCard(item, selectedPkg)}>
+                  <BookOpenIcon class="size-3.5 text-muted-foreground" />
+                </Button>
+              {/if}
+
+              {#if fitMeta.requiresEngineInstall}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  class="h-8 shrink-0 text-xs"
+                  href={`${resolve('/workers/[id]', { id: worker.id })}?view=overview#worker-components`}>
+                  <WrenchIcon data-icon="inline-start" />{m.workers_discover_install_engine_action()}
+                </Button>
+              {:else if activeJob}
+                {@const pct = downloadProgressPercent(activeJob.downloaded_bytes, activeJob.total_bytes)}
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  class="h-8 shrink-0 text-xs"
+                  onclick={() => onGoToDownloads?.()}>
+                  <Spinner data-icon="inline-start" />
+                  <span class="font-technical tabular-nums">
+                    {activeJob.status === 'queued' || pct == null
+                      ? m.workers_discover_queued_badge()
+                      : m.workers_discover_downloading_badge({ percent: pct })}
+                  </span>
+                </Button>
+              {:else if isInstalled}
+                <Badge variant="secondary" class="h-7 shrink-0 gap-1 px-2.5 text-xs">
+                  <CheckIcon class="size-3" />{m.workers_discover_installed_badge()}
+                </Badge>
+              {:else if selectedPkg}
+                <Button
+                  type="button"
+                  variant={fitMeta.requiresSoftConfirm ? 'outline' : 'default'}
+                  size="sm"
+                  class="h-8 shrink-0 text-xs"
+                  disabled={!isOnline || !selectedPkgFiles?.ok}
+                  onclick={() => onDownloadPackage(item, selectedPkg)}>
+                  <DownloadIcon data-icon="inline-start" />{m.workers_discover_download_action()}
+                </Button>
+              {/if}
+            </div>
           </article>
         {/each}
       </div>

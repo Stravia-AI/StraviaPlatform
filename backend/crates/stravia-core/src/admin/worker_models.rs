@@ -1249,7 +1249,7 @@ impl AdminService {
                         tracing::warn!(
                             worker_id = %worker_id,
                             engine_tag = %tag,
-                            error = %err,
+                            error = ?err,
                             "upstream engine specs fetch failed; degrading gracefully"
                         );
                         source_degraded = true;
