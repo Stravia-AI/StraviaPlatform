@@ -19,7 +19,7 @@ status: accepted
   - 将依赖库拆分为纯用户态 `syslibs/core/` 与按宿主机缺失才补齐的 `syslibs/gpu-fallback/`，仅定向注入 `iris-remote-worker` 子进程的 `LD_LIBRARY_PATH`，绝不污染 `stravia-worker` 主进程或音频引擎 CUDA/Vulkan 驱动。
   - 下载重型组件前强制执行本地 `Preflight Doctor`（校验 OS/Arch、≥ 2× 解压空间、Linux 非特权 userns 与 GPU 驱动就绪度），不满足前置条件时阻止盲下并给出可行动指引。
 - **零官方模型目录、内容寻址模型池与分级强校验**：
-  - 不自建官方 Worker 模型目录（不扩张 [ADR-0018](0018-use-revisioned-stravia-model-catalog.md) 承担海量开源音频权重翻译与重签），改为「上游引擎 `model_specs` 按版本去重缓存 + 远端 Hub（Hugging Face / HF-Mirror / ModelScope）实时搜索与白名单清洗 Model Card + 本地文件离线导入」三条零维护发现路径。
+  - 不自建官方 Worker 模型目录（不扩张 [ADR-0018](0018-use-revisioned-stravia-model-catalog.md) 承担海量开源音频权重翻译与重签），改为「上游引擎 `model_specs` 按版本去重缓存 + 远端 Hub（Hugging Face / HF-Mirror / ModelScope）实时搜索与白名单清洗 Model Card + 本地文件离线导入」三条零维护发现路径。为避免客户端串行拉取上百个上游 spec 及跨 Hub 文件树超时，`StraviaUpdater` 对外公开只读免鉴权的预融合元数据快照端点（`/api/v1/worker-catalog/index.json` 与 `/api/v1/worker-catalog/{engine_id}/{tag}.json`，仅预聚合 `model_specs` 与 HF/ModelScope 文件树大小、SHA256、镜像可用性及发布时间，约 100 KB gzip + ETag，支持 SWR 缓存与不可达时并发直连回退）；模型权重本身仍始终由目标 Worker 直连远端 Hub（优先官方 ModelScope `audio-cpp/*` 同名镜像）下载，绝不经 `StraviaUpdater` 中转。
   - 以具体安装变体作为一等 `WorkerModelId`（支持同家族多量化档位共存）；权重文件始终由目标 Worker 直连远端 Hub 并发 Range 下载（支持多镜像 256 KiB 探针测速择优与失败切换），绝不经 Platform 或 `StraviaUpdater` 中转。
   - 底层采用 `<runtime-root>/models/blobs/sha256/` 内容寻址池实现跨模型共享组件去重，强制分级校验（LFS/ModelScope 全量 `sha256`、HF 非 LFS 小文件 `size` + Git blob SHA-1、`.gguf`/`.safetensors` 魔数预检）、下载前净增量磁盘预检、原子提交与硬链接优先视图物化及引用计数 GC。
   - 非商用/条件/Gated 权重在实例内首次下载前强制弹出许可确认并持久化；Gated Hub Token 由 Platform 加密托管，仅在命中受限仓库时内存瞬时下发 Worker、绝不落盘、仅向精确官方域附带 `Authorization` 并在跨主机重定向时自动剥离。

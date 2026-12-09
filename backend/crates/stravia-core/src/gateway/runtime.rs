@@ -778,7 +778,10 @@ impl Gateway {
         let worker_engine_upstream_source: Arc<
             parking_lot::RwLock<Arc<dyn crate::worker::WorkerEngineUpstreamSource>>,
         > = Arc::new(parking_lot::RwLock::new(Arc::new(
-            crate::worker::GitHubAudioCppSource::new(http_client.clone()),
+            crate::worker::GitHubAudioCppSource::with_updater_base_url(
+                http_client.clone(),
+                config.update_source_url.clone(),
+            ),
         )));
         let worker_download_scheduler = Arc::new(crate::worker::WorkerDownloadScheduler::new(
             Arc::clone(&storage),

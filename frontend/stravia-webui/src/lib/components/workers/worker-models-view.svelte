@@ -60,6 +60,8 @@ interface PendingDownloadIntent {
   licenseClass?: WorkerModelLicenseClass | null
   gated?: boolean
   gatedTokenConfigured?: boolean
+  /** Keep current tab (e.g. Discover) so users can queue multiple downloads smoothly. */
+  stayOnCurrentTab?: boolean
 }
 
 interface Props {
@@ -186,8 +188,19 @@ async function submitDownloadIntent(intent: PendingDownloadIntent, skipMemoryPro
     upsertJobInCache(created)
     void queryClient.invalidateQueries({ queryKey: ['worker', worker.id] })
     cardOpen = false
-    activeTab = 'downloads'
-    toast.success(m.workers_downloads_enqueued_toast({ model: created.worker_model_id }))
+    if (!intent.stayOnCurrentTab) {
+      activeTab = 'downloads'
+    }
+    toast.success(m.workers_downloads_enqueued_toast({ model: created.worker_model_id }), {
+      action: intent.stayOnCurrentTab
+        ? {
+            label: m.workers_discover_view_downloads(),
+            onClick: () => {
+              activeTab = 'downloads'
+            },
+          }
+        : undefined,
+    })
   } catch (err) {
     if (isLicenseAcceptanceRequiredError(err)) {
       licenseGateIntent = intent
@@ -253,14 +266,16 @@ function handleDownloadDiscoverPackage(item: DiscoverModelItem, pkg: DiscoverMod
     toast.error(downloadFileBlockMessage(resolved.reason))
     return
   }
+  const effectiveRepo = pkg.source_repo ?? item.source_repo ?? null
+  const effectiveRevision = pkg.source_revision ?? 'main'
   const payload: EnqueueModelDownloadRequest = {
     engine_id: item.engine_id,
     worker_model_id: pkg.worker_model_id,
     files: resolved.files,
     source_metadata: {
       source_kind: 'engine_spec',
-      source_repo: item.source_repo ?? null,
-      source_revision: 'main',
+      source_repo: effectiveRepo,
+      source_revision: effectiveRevision,
       license_id: item.license_id ?? null,
       license_class: item.license_class,
       gated: item.gated,
@@ -278,10 +293,11 @@ function handleDownloadDiscoverPackage(item: DiscoverModelItem, pkg: DiscoverMod
     hardwareFit: pkg.hardware_fit,
     licenseUrl: item.license_url,
     hub: 'huggingface',
-    repoId: item.source_repo ?? null,
+    repoId: effectiveRepo,
     licenseId: item.license_id,
     licenseClass: item.license_class,
     gated: item.gated,
+    stayOnCurrentTab: activeTab === 'discover',
   })
 }
 
@@ -437,10 +453,12 @@ function handleDownloadModelUpdate(model: WorkerModelInventoryItem, update: Mode
       <WorkerModelsDiscoverTab
         {worker}
         {installedModels}
+        {downloadJobs}
         onOpenModelCard={openModelCard}
         onDownloadPackage={handleDownloadDiscoverPackage}
         onDownloadHubSelection={handleDownloadHubSelection}
-        onOpenHubCredentials={() => (downloadSettingsOpen = true)} />
+        onOpenHubCredentials={() => (downloadSettingsOpen = true)}
+        onGoToDownloads={() => (activeTab = 'downloads')} />
     </Tabs.Content>
 
     <Tabs.Content value="downloads" class="pt-4">

@@ -6,11 +6,14 @@
 //! accelerated source implementation via [`crate::GatewayExtensions`] without
 //! modifying CE code.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use flate2::read::GzDecoder;
+use futures::stream::{self, StreamExt as _};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,11 +26,15 @@ use crate::worker::EngineSpecSourceKind;
 
 pub const DEFAULT_UPSTREAM_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_UPSTREAM_CACHE_ENTRIES: usize = 256;
+const DEFAULT_UPDATER_BASE_URL: &str = "https://updater.stravia.cn";
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 const DEFAULT_GITHUB_RAW_BASE: &str = "https://raw.githubusercontent.com";
 const AUDIO_CPP_GITHUB_REPO: &str = "0xShug0/audio.cpp";
 const DEFAULT_HF_BASE: &str = "https://huggingface.co";
 const DEFAULT_MODELSCOPE_BASE: &str = "https://modelscope.cn";
+const SPEC_FETCH_CONCURRENCY: usize = 16;
+const HUB_ENRICH_CONCURRENCY: usize = 8;
+const MAX_FALLBACK_ENRICH_REPOS: usize = 16;
 
 /// Single release asset parsed from an upstream engine release (e.g. `audio-<tag>-lib-...`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +115,13 @@ pub trait WorkerEngineUpstreamSource: Send + Sync {
         version: Option<&str>,
     ) -> anyhow::Result<UpstreamEngineRelease>;
 
+    /// Resolve the latest published catalog tag for an engine (lightweight index lookup,
+    /// falling back to `fetch_release(engine_id, None)`).
+    async fn fetch_latest_catalog_tag(&self, engine_id: &str) -> anyhow::Result<Option<String>> {
+        let release = self.fetch_release(engine_id, None).await?;
+        Ok(Some(release.tag))
+    }
+
     /// Fetch `model_specs/*.json` and `docs/model_licenses.md` for `(engine_id, engine_tag)`.
     /// Returns `Ok(None)` when `if_none_match` matches upstream (HTTP 304).
     async fn fetch_engine_specs(
@@ -177,10 +191,12 @@ fn hub_token_fingerprint(gated_token: Option<&str>) -> String {
     }
 }
 
-/// Community Edition default upstream source connecting directly to GitHub (`0xShug0/audio.cpp`)
-/// and remote model hubs with 15-minute in-memory TTL caching.
+/// Default upstream source: prefers the public enriched updater catalog snapshot
+/// (`/api/v1/worker-catalog/...`, zero-license, gzip + ETag) and seamlessly falls back
+/// to concurrent direct GitHub (`0xShug0/audio.cpp`) + remote model hub resolution.
 pub struct GitHubAudioCppSource {
     http_client: reqwest::Client,
+    updater_base_url: Option<String>,
     github_api_base: String,
     github_raw_base: String,
     hf_base_url: String,
@@ -192,8 +208,29 @@ pub struct GitHubAudioCppSource {
 
 impl GitHubAudioCppSource {
     pub fn new(http_client: reqwest::Client) -> Self {
+        Self::with_updater_base_url(http_client, None)
+    }
+
+    /// Construct using an optional custom updater base URL (`None` defaults to the
+    /// public `https://updater.stravia.cn` catalog service; an empty string disables it).
+    pub fn with_updater_base_url(
+        http_client: reqwest::Client,
+        updater_base_url: Option<String>,
+    ) -> Self {
+        let resolved_updater = match updater_base_url {
+            None => Some(DEFAULT_UPDATER_BASE_URL.to_owned()),
+            Some(raw) => {
+                let trimmed = raw.trim().trim_end_matches('/');
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+        };
         Self {
             http_client,
+            updater_base_url: resolved_updater,
             github_api_base: DEFAULT_GITHUB_API_BASE.to_owned(),
             github_raw_base: DEFAULT_GITHUB_RAW_BASE.to_owned(),
             hf_base_url: DEFAULT_HF_BASE.to_owned(),
@@ -214,6 +251,7 @@ impl GitHubAudioCppSource {
     ) -> Self {
         Self {
             http_client,
+            updater_base_url: None,
             github_api_base: github_api_base.into().trim_end_matches('/').to_owned(),
             github_raw_base: github_raw_base.into().trim_end_matches('/').to_owned(),
             hf_base_url: hf_base_url.into().trim_end_matches('/').to_owned(),
@@ -222,6 +260,398 @@ impl GitHubAudioCppSource {
             release_cache: Arc::new(Mutex::new(HashMap::new())),
             hub_cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Attach or override the public updater catalog base URL (useful for fixture tests).
+    pub fn with_updater_url(mut self, updater_base_url: impl Into<String>) -> Self {
+        let trimmed = updater_base_url
+            .into()
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        self.updater_base_url = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        self
+    }
+
+    async fn try_fetch_updater_catalog_tag(&self, engine_id: &str) -> Option<String> {
+        let base = self.updater_base_url.as_deref()?;
+        let url = format!("{base}/api/v1/worker-catalog/index.json");
+        let resp = self
+            .http_client
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, "StraviaPlatform/1.0")
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: serde_json::Value = resp.json().await.ok()?;
+        body.get("engines")?
+            .as_array()?
+            .iter()
+            .find(|e| e.get("engine_id").and_then(|v| v.as_str()) == Some(engine_id))
+            .and_then(|e| e.get("latest_tag"))
+            .and_then(|v| v.as_str())
+            .filter(|tag| !tag.trim().is_empty())
+            .map(ToOwned::to_owned)
+    }
+
+    async fn try_fetch_updater_catalog(
+        &self,
+        engine_id: &str,
+        engine_tag: &str,
+        if_none_match: Option<&str>,
+    ) -> anyhow::Result<Option<UpstreamEngineSpecsBundle>> {
+        let Some(base) = self.updater_base_url.as_deref() else {
+            anyhow::bail!("updater base url disabled");
+        };
+        let safe_tag = engine_tag.trim();
+        let url = format!("{base}/api/v1/worker-catalog/audio-cpp/{safe_tag}.json");
+        let mut req = self
+            .http_client
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, "StraviaPlatform/1.0")
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+            .timeout(Duration::from_secs(12));
+        if let Some(etag) = if_none_match {
+            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        let resp = req.send().await?;
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        let resp = resp.error_for_status()?;
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let is_gzip = resp
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
+        let raw_bytes = resp.bytes().await?;
+        let plain_bytes = if is_gzip {
+            let mut decoder = GzDecoder::new(&raw_bytes[..]);
+            let mut out = Vec::new();
+            decoder.read_to_end(&mut out)?;
+            out
+        } else {
+            raw_bytes.to_vec()
+        };
+        let payload: serde_json::Value = serde_json::from_slice(&plain_bytes)?;
+
+        let resolved_tag = payload
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(engine_tag)
+            .to_owned();
+        let published_at = payload
+            .get("published_at")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+
+        let mut specs = Vec::new();
+        if let Some(map) = payload.get("model_specs").and_then(|v| v.as_object()) {
+            for (filename, spec) in map {
+                let mut spec_val = spec.clone();
+                if let Some(obj) = spec_val.as_object_mut()
+                    && !obj.contains_key("family")
+                {
+                    let stem = filename
+                        .trim_start_matches("model_specs/")
+                        .trim_end_matches(".json");
+                    obj.insert(
+                        "family".to_owned(),
+                        serde_json::Value::String(stem.to_owned()),
+                    );
+                }
+                specs.push(spec_val);
+            }
+        } else if let Some(arr) = payload.get("model_specs").and_then(|v| v.as_array()) {
+            specs.extend(arr.iter().cloned());
+        }
+        anyhow::ensure!(
+            !specs.is_empty(),
+            "updater worker catalog returned empty model_specs"
+        );
+
+        let licenses_json = payload
+            .get("model_licenses_md")
+            .and_then(|v| v.as_str())
+            .map(parse_model_licenses_markdown)
+            .unwrap_or_else(|| serde_json::json!({}));
+        let hub_repos = payload
+            .get("hub_repos")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+
+        let specs_json = serde_json::json!({
+            "specs": specs,
+            "hub_repos": hub_repos,
+            "published_at": published_at,
+        });
+
+        Ok(Some(UpstreamEngineSpecsBundle {
+            engine_id: engine_id.to_owned(),
+            engine_tag: resolved_tag,
+            specs_json,
+            licenses_json,
+            etag,
+            source_kind: EngineSpecSourceKind::StraviaUpdater,
+        }))
+    }
+
+    async fn enrich_hub_repos_direct(
+        &self,
+        specs: &[serde_json::Value],
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut repo_revisions: BTreeMap<String, String> = BTreeMap::new();
+        for spec in specs {
+            if let Some(dl) = spec
+                .get("package_defaults")
+                .and_then(|d| d.get("download"))
+                .and_then(|v| v.as_object())
+            {
+                let kind = dl.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                if kind != "unsupported"
+                    && let Some(repo) = dl.get("repo").and_then(|v| v.as_str())
+                {
+                    let rev = dl
+                        .get("revision")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("main")
+                        .to_owned();
+                    repo_revisions.entry(repo.to_owned()).or_insert(rev);
+                }
+            }
+            if let Some(pkgs) = spec.get("packages").and_then(|v| v.as_array()) {
+                for pkg in pkgs {
+                    if let Some(dl) = pkg.get("download").and_then(|v| v.as_object()) {
+                        let kind = dl.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                        if kind != "unsupported"
+                            && let Some(repo) = dl.get("repo").and_then(|v| v.as_str())
+                        {
+                            let rev = dl
+                                .get("revision")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("main")
+                                .to_owned();
+                            repo_revisions.entry(repo.to_owned()).or_insert(rev);
+                        }
+                    }
+                }
+            }
+            if let Some(repo) = spec.get("source_repo").and_then(|v| v.as_str())
+                && !repo.trim().is_empty()
+            {
+                repo_revisions
+                    .entry(repo.trim().to_owned())
+                    .or_insert_with(|| "main".to_owned());
+            }
+        }
+
+        // Prioritize the shared audio-cpp mono-repo first, then cap total direct enrichment repos.
+        let mut targets: Vec<(String, String)> = Vec::new();
+        if let Some(rev) = repo_revisions.remove("audio-cpp/audio.cpp-gguf") {
+            targets.push(("audio-cpp/audio.cpp-gguf".to_owned(), rev));
+        }
+        for (repo, rev) in repo_revisions {
+            if targets.len() >= MAX_FALLBACK_ENRICH_REPOS {
+                break;
+            }
+            targets.push((repo, rev));
+        }
+
+        let results: Vec<(String, serde_json::Value)> = stream::iter(targets)
+            .map(|(repo, rev)| async move {
+                let entry = self.fetch_direct_hub_repo_metadata(&repo, &rev).await;
+                entry.map(|val| (repo, val))
+            })
+            .buffer_unordered(HUB_ENRICH_CONCURRENCY)
+            .filter_map(|opt| async move { opt })
+            .collect()
+            .await;
+
+        let mut map = serde_json::Map::new();
+        for (repo, val) in results {
+            map.insert(repo, val);
+        }
+        map
+    }
+
+    async fn fetch_direct_hub_repo_metadata(
+        &self,
+        repo: &str,
+        revision: &str,
+    ) -> Option<serde_json::Value> {
+        let mut files_map = serde_json::Map::new();
+        let mut modelscope_repo: Option<String> = None;
+        let mut created_at: Option<String> = None;
+        let mut last_modified: Option<String> = None;
+        let mut gated = false;
+        let mut license: Option<String> = None;
+
+        // 1. Try ModelScope (`audio-cpp/*` -> same-name mirror, plus HereIsMark fallback for gguf).
+        let ms_candidates: Vec<String> = if repo.eq_ignore_ascii_case("audio-cpp/audio.cpp-gguf") {
+            vec![
+                "audio-cpp/audio.cpp-gguf".to_owned(),
+                "HereIsMark/audio.cpp-gguf".to_owned(),
+            ]
+        } else if repo.starts_with("audio-cpp/") {
+            vec![repo.to_owned()]
+        } else {
+            Vec::new()
+        };
+
+        for candidate in ms_candidates {
+            if let Ok(summaries) = self
+                .resolve_modelscope(
+                    &self.modelscope_base_url,
+                    &HubResolveQuery::InspectRepo {
+                        repo_id: candidate.clone(),
+                        revision: None,
+                        include_readme: false,
+                    },
+                    None,
+                )
+                .await
+                && let Some(summary) = summaries.into_iter().next()
+                && !summary.files.is_empty()
+            {
+                modelscope_repo = Some(candidate);
+                if license.is_none() {
+                    license = summary.license_id;
+                }
+                for f in summary.files {
+                    let (sha256, git_blob_sha1) = match f.checksum {
+                        Some(FileChecksum::Sha256 { sha256 }) => (Some(sha256), None),
+                        Some(FileChecksum::GitBlobSha1 { oid, .. }) => (None, Some(oid)),
+                        None => (None, None),
+                    };
+                    files_map.insert(
+                        f.path,
+                        serde_json::json!({
+                            "size_bytes": f.size_bytes,
+                            "sha256": sha256,
+                            "git_blob_sha1": git_blob_sha1,
+                            "lfs": f.lfs,
+                            "hubs": ["modelscope"],
+                        }),
+                    );
+                }
+                break;
+            }
+        }
+
+        // 2. Try Hugging Face (fast bounded call) to fill missing files and release timestamps.
+        if let Ok(summaries) = self
+            .resolve_huggingface(
+                &self.hf_base_url,
+                &HubResolveQuery::InspectRepo {
+                    repo_id: repo.to_owned(),
+                    revision: Some(revision.to_owned()),
+                    include_readme: false,
+                },
+                None,
+            )
+            .await
+            && let Some(summary) = summaries.into_iter().next()
+        {
+            gated = summary.gated;
+            if license.is_none() {
+                license = summary.license_id;
+            }
+            for f in summary.files {
+                let (sha256, git_blob_sha1) = match f.checksum {
+                    Some(FileChecksum::Sha256 { sha256 }) => (Some(sha256), None),
+                    Some(FileChecksum::GitBlobSha1 { oid, .. }) => (None, Some(oid)),
+                    None => (None, None),
+                };
+                if let Some(existing) = files_map.get_mut(&f.path).and_then(|v| v.as_object_mut()) {
+                    if existing
+                        .get("size_bytes")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        == 0
+                        && f.size_bytes > 0
+                    {
+                        existing.insert("size_bytes".to_owned(), serde_json::json!(f.size_bytes));
+                    }
+                    if existing.get("sha256").is_none_or(|v| v.is_null())
+                        && let Some(s) = sha256
+                    {
+                        existing.insert("sha256".to_owned(), serde_json::json!(s));
+                    }
+                    if existing.get("git_blob_sha1").is_none_or(|v| v.is_null())
+                        && let Some(o) = git_blob_sha1
+                    {
+                        existing.insert("git_blob_sha1".to_owned(), serde_json::json!(o));
+                    }
+                    if let Some(hubs) = existing.get_mut("hubs").and_then(|v| v.as_array_mut())
+                        && !hubs.iter().any(|h| h.as_str() == Some("huggingface"))
+                    {
+                        hubs.push(serde_json::json!("huggingface"));
+                    }
+                } else {
+                    files_map.insert(
+                        f.path,
+                        serde_json::json!({
+                            "size_bytes": f.size_bytes,
+                            "sha256": sha256,
+                            "git_blob_sha1": git_blob_sha1,
+                            "lfs": f.lfs,
+                            "hubs": ["huggingface"],
+                        }),
+                    );
+                }
+            }
+        }
+
+        // Also try HF model meta for `createdAt` / `lastModified` when available.
+        let meta_url = format!("{}/api/models/{repo}", self.hf_base_url);
+        if let Ok(resp) = self
+            .http_client
+            .get(&meta_url)
+            .header(reqwest::header::USER_AGENT, "StraviaPlatform/1.0")
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(meta) = resp.json::<serde_json::Value>().await
+        {
+            created_at = meta
+                .get("createdAt")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+            last_modified = meta
+                .get("lastModified")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+        }
+
+        if files_map.is_empty() && created_at.is_none() && last_modified.is_none() {
+            return None;
+        }
+
+        Some(serde_json::json!({
+            "repo": repo,
+            "revision": revision,
+            "modelscope_repo": modelscope_repo,
+            "created_at": created_at,
+            "last_modified": last_modified,
+            "gated": gated,
+            "license": license,
+            "files": files_map,
+        }))
     }
 
     fn github_headers(&self) -> reqwest::header::HeaderMap {
@@ -554,6 +984,16 @@ impl WorkerEngineUpstreamSource for GitHubAudioCppSource {
         Ok(release)
     }
 
+    async fn fetch_latest_catalog_tag(&self, engine_id: &str) -> anyhow::Result<Option<String>> {
+        if engine_id == ENGINE_ID_AUDIO_CPP
+            && let Some(tag) = self.try_fetch_updater_catalog_tag(engine_id).await
+        {
+            return Ok(Some(tag));
+        }
+        let release = self.fetch_release(engine_id, None).await?;
+        Ok(Some(release.tag))
+    }
+
     async fn fetch_engine_specs(
         &self,
         engine_id: &str,
@@ -564,6 +1004,25 @@ impl WorkerEngineUpstreamSource for GitHubAudioCppSource {
             engine_id == ENGINE_ID_AUDIO_CPP,
             "unsupported engine_id `{engine_id}` for GitHubAudioCppSource"
         );
+
+        // Primary fast path: pre-joined public updater catalog snapshot (single gzipped request).
+        if self.updater_base_url.is_some() {
+            match self
+                .try_fetch_updater_catalog(engine_id, engine_tag, if_none_match)
+                .await
+            {
+                Ok(bundle_opt) => return Ok(bundle_opt),
+                Err(err) => {
+                    tracing::warn!(
+                        engine_id,
+                        engine_tag,
+                        error = %err,
+                        "public updater worker catalog unavailable; falling back to concurrent GitHub + hub resolution"
+                    );
+                }
+            }
+        }
+
         let tree_url = format!(
             "{}/repos/{AUDIO_CPP_GITHUB_REPO}/git/trees/{engine_tag}?recursive=1",
             self.github_api_base
@@ -606,62 +1065,84 @@ impl WorkerEngineUpstreamSource for GitHubAudioCppSource {
             }
         }
 
-        let mut specs = Vec::new();
-        for path in spec_paths {
-            let raw_url = format!(
-                "{}/{AUDIO_CPP_GITHUB_REPO}/{engine_tag}/{path}",
-                self.github_raw_base
-            );
-            if let Ok(raw_resp) = self
-                .http_client
-                .get(&raw_url)
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await
-                && raw_resp.status().is_success()
-                && let Ok(mut spec_val) = raw_resp.json::<serde_json::Value>().await
-            {
-                if let Some(obj) = spec_val.as_object_mut()
-                    && !obj.contains_key("family")
-                {
-                    let stem = path
-                        .trim_start_matches("model_specs/")
-                        .trim_end_matches(".json");
-                    obj.insert(
-                        "family".to_owned(),
-                        serde_json::Value::String(stem.to_owned()),
-                    );
+        // Concurrent bounded fan-out for all model_specs/*.json files (16x faster than serial).
+        let specs: Vec<serde_json::Value> = stream::iter(spec_paths)
+            .map(|path| {
+                let raw_url = format!(
+                    "{}/{AUDIO_CPP_GITHUB_REPO}/{engine_tag}/{path}",
+                    self.github_raw_base
+                );
+                let client = self.http_client.clone();
+                async move {
+                    let raw_resp = client
+                        .get(&raw_url)
+                        .timeout(Duration::from_secs(10))
+                        .send()
+                        .await
+                        .ok()?;
+                    if !raw_resp.status().is_success() {
+                        return None;
+                    }
+                    let mut spec_val = raw_resp.json::<serde_json::Value>().await.ok()?;
+                    if let Some(obj) = spec_val.as_object_mut()
+                        && !obj.contains_key("family")
+                    {
+                        let stem = path
+                            .trim_start_matches("model_specs/")
+                            .trim_end_matches(".json");
+                        obj.insert(
+                            "family".to_owned(),
+                            serde_json::Value::String(stem.to_owned()),
+                        );
+                    }
+                    Some(spec_val)
                 }
-                specs.push(spec_val);
-            }
-        }
+            })
+            .buffer_unordered(SPEC_FETCH_CONCURRENCY)
+            .filter_map(|opt| async move { opt })
+            .collect()
+            .await;
 
-        let licenses_json = if has_licenses_md {
-            let raw_url = format!(
-                "{}/{AUDIO_CPP_GITHUB_REPO}/{engine_tag}/docs/model_licenses.md",
-                self.github_raw_base
-            );
-            match self
-                .http_client
-                .get(&raw_url)
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => {
-                    let md = resp.text().await.unwrap_or_default();
-                    parse_model_licenses_markdown(&md)
+        let licenses_fut = async {
+            if has_licenses_md {
+                let raw_url = format!(
+                    "{}/{AUDIO_CPP_GITHUB_REPO}/{engine_tag}/docs/model_licenses.md",
+                    self.github_raw_base
+                );
+                match self
+                    .http_client
+                    .get(&raw_url)
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        let md = resp.text().await.unwrap_or_default();
+                        parse_model_licenses_markdown(&md)
+                    }
+                    _ => serde_json::json!({}),
                 }
-                _ => serde_json::json!({}),
+            } else {
+                serde_json::json!({})
             }
+        };
+
+        let (licenses_json, hub_repos) =
+            tokio::join!(licenses_fut, self.enrich_hub_repos_direct(&specs));
+
+        let specs_json = if hub_repos.is_empty() {
+            serde_json::Value::Array(specs)
         } else {
-            serde_json::json!({})
+            serde_json::json!({
+                "specs": specs,
+                "hub_repos": hub_repos,
+            })
         };
 
         Ok(Some(UpstreamEngineSpecsBundle {
             engine_id: engine_id.to_owned(),
             engine_tag: engine_tag.to_owned(),
-            specs_json: serde_json::Value::Array(specs),
+            specs_json,
             licenses_json,
             etag,
             source_kind: EngineSpecSourceKind::GithubUpstream,
@@ -1235,5 +1716,138 @@ mod tests {
                 "audio-cpp/audio.cpp-gguf".to_owned()
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn fetches_gzipped_public_updater_catalog_and_respects_304() {
+        use axum::{Router, body::Body, extract::Request, http::StatusCode, response::Response};
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write as _;
+
+        let catalog_json = serde_json::json!({
+            "schema_version": 1,
+            "engine_id": "audio.cpp",
+            "tag": "v0.9.7",
+            "published_at": "2026-11-30T20:07:48Z",
+            "model_specs": {
+                "qwen3_tts.json": {
+                    "display_name": "Qwen3-TTS",
+                    "tasks": ["tts"],
+                    "packages": []
+                }
+            },
+            "model_licenses_md": "| Model | License | Commercial Use | Notes | Link |\n| --- | --- | --- | --- | --- |\n| `qwen3_tts` | Apache-2.0 | Yes | ok | https://example.com |\n",
+            "hub_repos": {
+                "audio-cpp/audio.cpp-gguf": {
+                    "modelscope_repo": "audio-cpp/audio.cpp-gguf",
+                    "files": {
+                        "Qwen3-TTS/model.gguf": {
+                            "size_bytes": 123456,
+                            "sha256": "abcd",
+                            "hubs": ["modelscope", "huggingface"]
+                        }
+                    }
+                }
+            }
+        });
+        let plain = serde_json::to_vec(&catalog_json).unwrap();
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&plain).unwrap();
+        let gz = Arc::new(enc.finish().unwrap());
+
+        let app = Router::new().fallback(move |req: Request| {
+            let gz = Arc::clone(&gz);
+            async move {
+                let path = req.uri().path().to_owned();
+                if path == "/api/v1/worker-catalog/index.json" {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&serde_json::json!({
+                                "schema_version": 1,
+                                "engines": [{
+                                    "engine_id": "audio.cpp",
+                                    "latest_tag": "v0.9.7"
+                                }]
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap();
+                }
+                if path == "/api/v1/worker-catalog/audio-cpp/v0.9.7.json" {
+                    if req
+                        .headers()
+                        .get("if-none-match")
+                        .and_then(|v| v.to_str().ok())
+                        == Some("\"etag-cat-1\"")
+                    {
+                        return Response::builder()
+                            .status(StatusCode::NOT_MODIFIED)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .header("content-encoding", "gzip")
+                        .header("etag", "\"etag-cat-1\"")
+                        .body(Body::from((*gz).clone()))
+                        .unwrap();
+                }
+                Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Body::empty())
+                    .unwrap()
+            }
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let source = GitHubAudioCppSource::with_base_urls(
+            reqwest::Client::new(),
+            &base,
+            &base,
+            &base,
+            &base,
+        )
+        .with_updater_url(&base);
+
+        let tag = source
+            .fetch_latest_catalog_tag(ENGINE_ID_AUDIO_CPP)
+            .await
+            .unwrap();
+        assert_eq!(tag.as_deref(), Some("v0.9.7"));
+
+        let bundle = source
+            .fetch_engine_specs(ENGINE_ID_AUDIO_CPP, "v0.9.7", None)
+            .await
+            .unwrap()
+            .expect("expected 200 catalog bundle");
+        assert_eq!(bundle.source_kind, EngineSpecSourceKind::StraviaUpdater);
+        assert_eq!(bundle.etag.as_deref(), Some("\"etag-cat-1\""));
+        assert_eq!(bundle.specs_json["specs"][0]["family"], "qwen3_tts");
+        assert_eq!(
+            bundle.specs_json["hub_repos"]["audio-cpp/audio.cpp-gguf"]["files"]["Qwen3-TTS/model.gguf"]
+                ["size_bytes"],
+            123456
+        );
+        assert_eq!(
+            bundle.licenses_json["qwen3_tts"]["license_id"],
+            "Apache-2.0"
+        );
+
+        let not_mod = source
+            .fetch_engine_specs(ENGINE_ID_AUDIO_CPP, "v0.9.7", Some("\"etag-cat-1\""))
+            .await
+            .unwrap();
+        assert!(not_mod.is_none());
+
+        server.abort();
     }
 }

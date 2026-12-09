@@ -650,7 +650,8 @@ export interface ComponentJobAccepted {
 
 // ── 4-Tier Hardware Fit, Installed Model Ops, Discovery, Hub, Card & Downloads ──
 
-export type HardwareFitTier = 'recommended' | 'compatible' | 'insufficient_memory' | 'engine_unavailable'
+export type HardwareFitTier =
+  'recommended' | 'compatible' | 'insufficient_memory' | 'engine_unavailable' | 'size_unknown'
 
 export interface HardwareFitEstimate {
   tier: HardwareFitTier
@@ -739,11 +740,36 @@ export interface StorageGcResponse {
 }
 
 export interface WorkerModelDiscoverQuery {
+  engine?: string
+  category?: string
   task?: string
   language?: string
   streaming?: boolean
   fit?: HardwareFitTier
+  downloadable_only?: boolean
   refresh?: boolean
+}
+
+export interface DiscoverFacetCount {
+  value: string
+  count: number
+}
+
+export interface DiscoverFacets {
+  categories: DiscoverFacetCount[]
+  tasks: DiscoverFacetCount[]
+  engines: DiscoverFacetCount[]
+  languages: string[]
+}
+
+export interface DiscoverEngineSummary {
+  engine_id: string
+  display_name: string
+  installed: boolean
+  installed_version?: string | null
+  latest_tag?: string | null
+  categories: string[]
+  model_count: number
 }
 
 export interface DiscoverModelPackage {
@@ -751,8 +777,15 @@ export interface DiscoverModelPackage {
   worker_model_id: string
   label?: string | null
   quant?: string | null
+  format?: string | null
+  is_default?: boolean
   weight_bytes: number
   hardware_fit: HardwareFitEstimate
+  downloadable?: boolean
+  download_block_reason?: string | null
+  source_repo?: string | null
+  source_revision?: string | null
+  available_hubs?: string[]
   files: Array<Record<string, unknown>>
 }
 
@@ -761,6 +794,8 @@ export interface DiscoverModelItem {
   display_name: string
   description: string
   engine_id: string
+  category?: string
+  status?: string | null
   tasks: string[]
   languages: string[]
   supports_streaming: boolean
@@ -773,6 +808,11 @@ export interface DiscoverModelItem {
   license_url?: string | null
   gated: boolean
   license_accepted: boolean
+  released_at?: string | null
+  featured?: boolean
+  featured_rank?: number | null
+  featured_reason?: string | null
+  downloadable?: boolean
   hardware_fit: HardwareFitEstimate
   packages: DiscoverModelPackage[]
 }
@@ -784,6 +824,9 @@ export interface WorkerModelDiscoverResponse {
   source_kind: EngineSpecSourceKind
   source_degraded: boolean
   degraded_reason?: string | null
+  cached_at?: number | null
+  engines?: DiscoverEngineSummary[]
+  facets?: DiscoverFacets
   items: DiscoverModelItem[]
 }
 

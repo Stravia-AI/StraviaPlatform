@@ -21,15 +21,19 @@ import {
   componentProgressPercent,
   DEFAULT_DISCOVER_FIT_FILTER,
   downloadProgressPercent,
+  formatShortReleaseDate,
   hardwareFitPresentation,
   isValidSelectionPolicy,
   matchesDiscoverFitFilter,
   parseTtsDefaults,
   patchComponentJobsFromSse,
   patchDownloadJobsFromSse,
+  pickDefaultDiscoverPackage,
   serializeTtsDefaults,
+  sortDiscoverItems,
   VALID_SELECTION_POLICIES,
   validateVoiceAliasRows,
+  vramUsageRatio,
   type LiveComponentJobState,
   type LiveDownloadJob,
 } from '../src/lib/worker-models-workspace'
@@ -124,6 +128,67 @@ describe('hardware fit tiers & discover filtering', () => {
       requiresSoftConfirm: false,
       requiresEngineInstall: true,
     })
+    expect(hardwareFitPresentation('size_unknown', 'en-US')).toMatchObject({
+      tier: 'size_unknown',
+      tone: 'neutral',
+      requiresSoftConfirm: false,
+      requiresEngineInstall: false,
+    })
+    expect(matchesDiscoverFitFilter('size_unknown', 'suitable')).toBe(false)
+    expect(matchesDiscoverFitFilter('size_unknown', 'all')).toBe(true)
+  })
+
+  test('computes VRAM bar tone and picks downloadable default packages', () => {
+    expect(vramUsageRatio({ tier: 'size_unknown', estimated_vram_bytes: 0, available_memory_bytes: 16e9 })).toBeNull()
+    expect(
+      vramUsageRatio({ tier: 'recommended', estimated_vram_bytes: 4e9, available_memory_bytes: 16e9 }),
+    ).toMatchObject({ actualPercent: 25, tone: 'healthy' })
+    expect(
+      vramUsageRatio({ tier: 'compatible', estimated_vram_bytes: 14e9, available_memory_bytes: 16e9 }),
+    ).toMatchObject({ actualPercent: 88, tone: 'warning' })
+    expect(
+      vramUsageRatio({ tier: 'insufficient_memory', estimated_vram_bytes: 20e9, available_memory_bytes: 16e9 }),
+    ).toMatchObject({ actualPercent: 125, barPercent: 100, tone: 'destructive' })
+
+    expect(formatShortReleaseDate('2026-12-07T10:00:00Z')).toBe('2026-12-07')
+
+    const item: DiscoverModelItem = {
+      family: 'audio8_asr',
+      display_name: 'Audio8 ASR',
+      description: '',
+      engine_id: 'audio.cpp',
+      tasks: ['asr'],
+      languages: ['en'],
+      supports_streaming: false,
+      builtin_voices: [],
+      model_source_key: 'audio-cpp/audio.cpp-gguf',
+      license_class: 'commercial_allowed',
+      gated: false,
+      license_accepted: true,
+      hardware_fit: { tier: 'recommended', estimated_vram_bytes: 1e9, reason: 'ok' },
+      packages: [
+        {
+          package_id: 'unsupported_gguf',
+          worker_model_id: 'audiocpp/unsupported_gguf',
+          is_default: true,
+          downloadable: false,
+          weight_bytes: 0,
+          hardware_fit: { tier: 'size_unknown', estimated_vram_bytes: 0, reason: 'unknown' },
+          files: [],
+        },
+        {
+          package_id: 'downloadable_sf',
+          worker_model_id: 'audiocpp/downloadable_sf',
+          is_default: false,
+          downloadable: true,
+          weight_bytes: 500_000_000,
+          hardware_fit: { tier: 'recommended', estimated_vram_bytes: 800_000_000, reason: 'ok' },
+          files: [],
+        },
+      ],
+    }
+    expect(pickDefaultDiscoverPackage(item)?.package_id).toBe('downloadable_sf')
+    expect(sortDiscoverItems([item], 'newest')).toHaveLength(1)
   })
 })
 

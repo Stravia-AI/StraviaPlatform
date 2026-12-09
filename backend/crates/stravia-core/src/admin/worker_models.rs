@@ -1,7 +1,7 @@
 //! Worker installed model operations, zero-catalog discovery, sanitized Model Card,
 //! instance-wide license gate, local import/GC, and persistent model download queue APIs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -30,10 +30,12 @@ use crate::worker::{
 const MODEL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const MODEL_IMPORT_GC_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_ARENA_OVERHEAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB fallback
+const ENGINE_SPEC_CACHE_STALE_MS: i64 = 15 * 60 * 1000; // 15 minutes SWR threshold
+const MAX_FEATURED_PER_GROUP: usize = 4;
 
-// ── 4-Tier Hardware Fit Estimation ──
+// ── Hardware Fit Estimation ──
 
-/// Deterministic 4-tier hardware fit classification for a model on a specific worker node.
+/// Deterministic hardware fit classification for a model on a specific worker node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HardwareFitTier {
@@ -41,6 +43,7 @@ pub enum HardwareFitTier {
     Compatible,
     InsufficientMemory,
     EngineUnavailable,
+    SizeUnknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,14 +58,17 @@ pub struct HardwareFitEstimate {
 }
 
 /// Deterministic VRAM/memory estimation formula:
-/// `est_vram ≈ weight_bytes * 1.25 + arena_overhead`
+/// `est_vram ≈ weight_bytes * 1.25 + arena_overhead` (0 when weight is unknown).
 pub fn compute_estimated_vram_bytes(weight_bytes: u64, arena_overhead_bytes: Option<u64>) -> u64 {
+    if weight_bytes == 0 {
+        return 0;
+    }
     let scaled = ((weight_bytes as f64) * 1.25).ceil() as u64;
     let overhead = arena_overhead_bytes.unwrap_or(DEFAULT_ARENA_OVERHEAD_BYTES);
     scaled.saturating_add(overhead)
 }
 
-/// Estimate 4-tier hardware fit for a model on a worker given its `HardwareSnapshot` and `RuntimeSnapshot`.
+/// Estimate hardware fit for a model on a worker given its `HardwareSnapshot` and `RuntimeSnapshot`.
 pub fn estimate_hardware_fit(
     weight_bytes: u64,
     arena_overhead_bytes: Option<u64>,
@@ -89,6 +95,24 @@ pub fn estimate_hardware_fit(
             available_memory_bytes: None,
             active_backend: None,
             reason: "audio.cpp engine runtime is not installed on this worker".to_owned(),
+        };
+    }
+
+    if weight_bytes == 0 {
+        let active_backend = installed_audio_engine.map(|e| e.variant.to_ascii_lowercase());
+        return HardwareFitEstimate {
+            tier: HardwareFitTier::SizeUnknown,
+            estimated_vram_bytes: 0,
+            available_memory_bytes: hardware.and_then(|hw| {
+                hw.gpu_devices
+                    .iter()
+                    .map(|g| g.total_vram_bytes)
+                    .max()
+                    .filter(|&v| v > 0)
+                    .or(Some(hw.total_memory_bytes))
+            }),
+            active_backend,
+            reason: "model file sizes have not been resolved from upstream hub".to_owned(),
         };
     }
 
@@ -268,6 +292,10 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct WorkerModelDiscoverQuery {
     #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
     pub task: Option<String>,
     #[serde(default)]
     pub language: Option<String>,
@@ -276,7 +304,41 @@ pub struct WorkerModelDiscoverQuery {
     #[serde(default)]
     pub fit: Option<HardwareFitTier>,
     #[serde(default)]
+    pub downloadable_only: Option<bool>,
+    #[serde(default)]
     pub refresh: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverFacetCount {
+    pub value: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverFacets {
+    #[serde(default)]
+    pub categories: Vec<DiscoverFacetCount>,
+    #[serde(default)]
+    pub tasks: Vec<DiscoverFacetCount>,
+    #[serde(default)]
+    pub engines: Vec<DiscoverFacetCount>,
+    #[serde(default)]
+    pub languages: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverEngineSummary {
+    pub engine_id: String,
+    pub display_name: String,
+    pub installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_tag: Option<String>,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    pub model_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,8 +349,22 @@ pub struct DiscoverModelPackage {
     pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
     pub weight_bytes: u64,
     pub hardware_fit: HardwareFitEstimate,
+    #[serde(default)]
+    pub downloadable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_block_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
+    #[serde(default)]
+    pub available_hubs: Vec<String>,
     #[serde(default)]
     pub files: Vec<serde_json::Value>,
 }
@@ -299,6 +375,12 @@ pub struct DiscoverModelItem {
     pub display_name: String,
     pub description: String,
     pub engine_id: String,
+    /// Top-level modality category (`audio`, `text`, `image`, `video`).
+    #[serde(default = "default_audio_category")]
+    pub category: String,
+    /// Upstream support tier (`supported`, `community`, `experimental`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     pub tasks: Vec<String>,
     pub languages: Vec<String>,
     pub supports_streaming: bool,
@@ -315,8 +397,22 @@ pub struct DiscoverModelItem {
     pub license_url: Option<String>,
     pub gated: bool,
     pub license_accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_at: Option<String>,
+    #[serde(default)]
+    pub featured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub featured_rank: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub featured_reason: Option<String>,
+    #[serde(default)]
+    pub downloadable: bool,
     pub hardware_fit: HardwareFitEstimate,
     pub packages: Vec<DiscoverModelPackage>,
+}
+
+fn default_audio_category() -> String {
+    "audio".to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,6 +425,12 @@ pub struct WorkerModelDiscoverResponse {
     pub source_degraded: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub degraded_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_at: Option<i64>,
+    #[serde(default)]
+    pub engines: Vec<DiscoverEngineSummary>,
+    #[serde(default)]
+    pub facets: DiscoverFacets,
     pub items: Vec<DiscoverModelItem>,
 }
 
@@ -532,14 +634,6 @@ fn is_weight_file(path: &str) -> bool {
     lower.ends_with(".gguf") || lower.ends_with(".safetensors") || lower.ends_with(".bin")
 }
 
-fn normalize_task_filter(raw: &str) -> &'static str {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "tts" | "speech" | "audio_speech" => "tts",
-        "asr" | "stt" | "transcription" | "audio_transcription" => "asr",
-        _ => "",
-    }
-}
-
 fn extract_str_array(val: Option<&serde_json::Value>) -> Vec<String> {
     val.and_then(|v| v.as_array())
         .map(|arr| {
@@ -558,32 +652,54 @@ fn build_candidate_mirrors(
     let mut mirrors = Vec::new();
     match hub {
         HubKind::HuggingFace => {
-            for (idx, mirror_url) in settings.hf_mirrors.iter().enumerate() {
-                if !mirror_url.trim().is_empty() {
-                    mirrors.push(MirrorCandidate {
-                        name: format!("hf-mirror-{}", idx + 1),
-                        base_url: mirror_url.trim().to_owned(),
-                        official: false,
-                        mapped_repo_id: None,
-                    });
-                }
-            }
-            if let Some(repo) = repo_id
-                && let Some(ms_repo) = settings.modelscope_repo_mappings.get(repo)
-            {
-                mirrors.push(MirrorCandidate {
-                    name: "modelscope-mirror".to_owned(),
+            let ms_mirrors: Vec<MirrorCandidate> = repo_id
+                .map(|repo| settings.resolve_modelscope_repos(repo))
+                .unwrap_or_default()
+                .into_iter()
+                .enumerate()
+                .map(|(idx, ms_repo)| MirrorCandidate {
+                    name: if idx == 0 {
+                        "modelscope-mirror".to_owned()
+                    } else {
+                        format!("modelscope-mirror-{}", idx + 1)
+                    },
                     base_url: "https://modelscope.cn".to_owned(),
                     official: false,
-                    mapped_repo_id: Some(ms_repo.clone()),
-                });
-            }
-            mirrors.push(MirrorCandidate {
+                    mapped_repo_id: Some(ms_repo),
+                })
+                .collect();
+            let hf_mirrors: Vec<MirrorCandidate> = settings
+                .hf_mirrors
+                .iter()
+                .enumerate()
+                .filter(|(_, url)| !url.trim().is_empty())
+                .map(|(idx, mirror_url)| MirrorCandidate {
+                    name: format!("hf-mirror-{}", idx + 1),
+                    base_url: mirror_url.trim().to_owned(),
+                    official: false,
+                    mapped_repo_id: None,
+                })
+                .collect();
+            let hf_official = MirrorCandidate {
                 name: "huggingface-official".to_owned(),
                 base_url: "https://huggingface.co".to_owned(),
                 official: true,
                 mapped_repo_id: None,
-            });
+            };
+
+            match settings.mirror_preference {
+                MirrorPreference::PreferGlobal => {
+                    mirrors.push(hf_official);
+                    mirrors.extend(ms_mirrors);
+                    mirrors.extend(hf_mirrors);
+                }
+                MirrorPreference::PreferCn | MirrorPreference::Auto => {
+                    // Direct ModelScope CDN mirrors avoid 308 upstream bounces and are preferred first.
+                    mirrors.extend(ms_mirrors);
+                    mirrors.extend(hf_mirrors);
+                    mirrors.push(hf_official);
+                }
+            }
         }
         HubKind::ModelScope => {
             mirrors.push(MirrorCandidate {
@@ -1054,25 +1170,33 @@ impl AdminService {
             .and_then(|r| r.runtime_snapshot.as_ref())
             .or(worker.runtime_snapshot.as_ref());
 
-        let installed_tag = rt_snap.and_then(|rt| {
+        let installed_engine_snap = rt_snap.and_then(|rt| {
             rt.installed_engines
                 .iter()
                 .find(|e| e.engine_id.as_str() == ENGINE_ID_AUDIO_CPP)
-                .map(|e| e.version.clone())
         });
+        let installed_tag = installed_engine_snap.map(|e| e.version.clone());
 
         let upstream = self.gw.worker_engine_upstream_source();
         let workers_store = self.gw.storage.workers();
+        let download_settings =
+            crate::worker::WorkerDownloadSettings::load(self.gw.storage.settings())
+                .await
+                .unwrap_or_default();
         let force_refresh = query.refresh.unwrap_or(false);
 
         let mut source_degraded = false;
         let mut degraded_reason: Option<String> = None;
 
-        // Determine target tag: installed tag, else latest upstream release tag, else latest cache.
-        let target_tag = match installed_tag {
+        // Determine target tag: installed tag, else latest catalog tag (fast index), else latest cache.
+        let target_tag = match installed_tag.clone() {
             Some(tag) => Some(tag),
-            None => match upstream.fetch_release(ENGINE_ID_AUDIO_CPP, None).await {
-                Ok(rel) => Some(rel.tag),
+            None => match upstream.fetch_latest_catalog_tag(ENGINE_ID_AUDIO_CPP).await {
+                Ok(Some(tag)) => Some(tag),
+                Ok(None) => workers_store
+                    .get_latest_engine_spec_cache(ENGINE_ID_AUDIO_CPP)
+                    .await?
+                    .map(|c| c.engine_tag),
                 Err(err) => {
                     source_degraded = true;
                     degraded_reason = Some(err.to_string());
@@ -1084,18 +1208,29 @@ impl AdminService {
             },
         };
 
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let cache_record = if let Some(tag) = &target_tag {
             let existing = workers_store
                 .get_engine_spec_cache(ENGINE_ID_AUDIO_CPP, tag)
                 .await?;
-            if existing.is_none() || force_refresh {
-                let if_none_match = existing.as_ref().and_then(|c| c.etag.as_deref());
+            let needs_legacy_upgrade = existing
+                .as_ref()
+                .is_some_and(|c| cache_needs_hub_enrichment_upgrade(&c.specs_json));
+            let is_stale = existing
+                .as_ref()
+                .is_some_and(|c| now_ms.saturating_sub(c.fetched_at) > ENGINE_SPEC_CACHE_STALE_MS);
+
+            if existing.is_none() || force_refresh || needs_legacy_upgrade {
+                let if_none_match = if force_refresh || needs_legacy_upgrade {
+                    None
+                } else {
+                    existing.as_ref().and_then(|c| c.etag.as_deref())
+                };
                 match upstream
                     .fetch_engine_specs(ENGINE_ID_AUDIO_CPP, tag, if_none_match)
                     .await
                 {
                     Ok(Some(bundle)) => {
-                        let now_ms = chrono::Utc::now().timestamp_millis();
                         let saved = workers_store
                             .upsert_engine_spec_cache(UpsertWorkerEngineSpecCache {
                                 engine_id: bundle.engine_id,
@@ -1104,7 +1239,7 @@ impl AdminService {
                                 licenses_json: bundle.licenses_json,
                                 etag: bundle.etag,
                                 source_kind: bundle.source_kind,
-                                fetched_at: now_ms,
+                                fetched_at: chrono::Utc::now().timestamp_millis(),
                             })
                             .await?;
                         Some(saved)
@@ -1129,6 +1264,32 @@ impl AdminService {
                     }
                 }
             } else {
+                // Stale-while-revalidate: serve immediately from cache, refresh in background.
+                if is_stale {
+                    let bg_upstream = std::sync::Arc::clone(&upstream);
+                    let bg_storage = std::sync::Arc::clone(&self.gw.storage);
+                    let bg_tag = tag.clone();
+                    let bg_etag = existing.as_ref().and_then(|c| c.etag.clone());
+                    tokio::spawn(async move {
+                        if let Ok(Some(bundle)) = bg_upstream
+                            .fetch_engine_specs(ENGINE_ID_AUDIO_CPP, &bg_tag, bg_etag.as_deref())
+                            .await
+                        {
+                            let _ = bg_storage
+                                .workers()
+                                .upsert_engine_spec_cache(UpsertWorkerEngineSpecCache {
+                                    engine_id: bundle.engine_id,
+                                    engine_tag: bundle.engine_tag,
+                                    specs_json: bundle.specs_json,
+                                    licenses_json: bundle.licenses_json,
+                                    etag: bundle.etag,
+                                    source_kind: bundle.source_kind,
+                                    fetched_at: chrono::Utc::now().timestamp_millis(),
+                                })
+                                .await;
+                        }
+                    });
+                }
                 existing
             }
         } else {
@@ -1145,210 +1306,97 @@ impl AdminService {
             .as_ref()
             .map(|c| c.source_kind)
             .unwrap_or_else(|| upstream.source_kind());
+        let cached_at = cache_record.as_ref().map(|c| c.fetched_at);
 
-        let mut items = Vec::new();
+        let mut all_items = Vec::new();
         if let Some(cache) = cache_record.as_ref() {
-            let specs_array = cache.specs_json.as_array().cloned().unwrap_or_default();
+            let (specs_array, hub_repos, release_published_at) =
+                extract_specs_and_hub_repos(&cache.specs_json);
             let licenses_obj = cache.licenses_json.as_object();
 
             for spec in specs_array {
-                let family = spec
-                    .get("family")
-                    .or_else(|| spec.get("id"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_owned();
-                if family.is_empty() {
-                    continue;
+                if let Some(item) = build_discover_model_item(
+                    &spec,
+                    hub_repos,
+                    release_published_at.as_deref(),
+                    licenses_obj,
+                    hardware,
+                    rt_snap,
+                    &accepted_pairs,
+                    &download_settings,
+                ) {
+                    all_items.push(item);
                 }
-                let tasks: Vec<String> = extract_str_array(spec.get("tasks"))
-                    .into_iter()
-                    .map(|t| {
-                        let norm = normalize_task_filter(&t);
-                        if norm.is_empty() {
-                            t.to_ascii_lowercase()
-                        } else {
-                            norm.to_owned()
-                        }
-                    })
-                    .collect();
-                // Only surface `tts` / `asr` families.
-                if !tasks.iter().any(|t| t == "tts" || t == "asr") {
-                    continue;
-                }
+            }
+        }
 
-                let display_name = spec
-                    .get("display_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&family)
-                    .to_owned();
-                let description = spec
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_owned();
-                let languages = extract_str_array(spec.get("languages"));
-                let modes = extract_str_array(spec.get("modes"));
-                let supports_streaming = spec
-                    .get("supports_streaming")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or_else(|| {
-                        modes.iter().any(|m| {
-                            m.eq_ignore_ascii_case("streaming") || m.eq_ignore_ascii_case("stream")
-                        })
-                    });
-                let builtin_voices = extract_str_array(
-                    spec.pointer("/ui/builtin_voices")
-                        .or_else(|| spec.get("builtin_voices")),
-                );
-                let default_voice = spec
-                    .pointer("/ui/default_voice")
-                    .or_else(|| spec.get("default_voice"))
-                    .and_then(|v| v.as_str())
-                    .map(ToOwned::to_owned);
-                let source_repo = spec
-                    .get("source_repo")
-                    .or_else(|| spec.get("repo_id"))
-                    .and_then(|v| v.as_str())
-                    .map(ToOwned::to_owned);
-                let arena_overhead_bytes = spec
-                    .get("graph_arena_mb")
-                    .or_else(|| spec.get("arena_mb"))
-                    .and_then(|v| v.as_u64())
-                    .map(|mb| mb.saturating_mul(1024 * 1024));
+        // Compute per-category featured recent recommendations BEFORE applying optional filters
+        // so featured badges remain consistent across filter views.
+        assign_featured_recommendations(&mut all_items);
 
-                let lic_entry = licenses_obj.and_then(|m| m.get(&family.to_ascii_lowercase()));
-                let license_id = lic_entry
-                    .and_then(|e| e.get("license_id"))
-                    .and_then(|v| v.as_str())
-                    .or_else(|| spec.get("license").and_then(|v| v.as_str()))
-                    .map(ToOwned::to_owned);
-                let commercial_str = lic_entry
-                    .and_then(|e| e.get("commercial_use"))
-                    .and_then(|v| v.as_str());
-                let license_url = lic_entry
-                    .and_then(|e| e.get("license_url"))
-                    .and_then(|v| v.as_str())
-                    .map(ToOwned::to_owned);
-                let license_class = classify_license_str(commercial_str, license_id.as_deref());
-                let gated = spec.get("gated").and_then(|v| v.as_bool()).unwrap_or(false);
-                let model_source_key = source_repo
-                    .clone()
-                    .unwrap_or_else(|| format!("audiocpp/{family}"));
-                let license_accepted = !license_requires_acceptance(license_class, gated)
-                    || license_id.as_ref().is_some_and(|lid| {
-                        accepted_pairs.contains(&(model_source_key.clone(), lid.clone()))
-                    });
+        // Sort deterministically: featured first, then downloadable + best hardware fit, then newest release, then name.
+        all_items.sort_by(compare_discover_items);
 
-                let mut packages = Vec::new();
-                if let Some(raw_pkgs) = spec.get("packages").and_then(|v| v.as_array()) {
-                    for pkg in raw_pkgs {
-                        let pkg_id = pkg
-                            .get("id")
-                            .or_else(|| pkg.get("package_id"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default();
-                        if pkg_id.is_empty() {
-                            continue;
-                        }
-                        let weight_bytes = pkg
-                            .get("weight_bytes")
-                            .or_else(|| pkg.get("size_bytes"))
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let pkg_arena = pkg
-                            .get("arena_mb")
-                            .and_then(|v| v.as_u64())
-                            .map(|mb| mb.saturating_mul(1024 * 1024))
-                            .or(arena_overhead_bytes);
-                        let fit = estimate_hardware_fit(weight_bytes, pkg_arena, hardware, rt_snap);
-                        packages.push(DiscoverModelPackage {
-                            package_id: pkg_id.to_owned(),
-                            worker_model_id: format!("audiocpp/{pkg_id}"),
-                            label: pkg
-                                .get("label")
-                                .and_then(|v| v.as_str())
-                                .map(ToOwned::to_owned),
-                            quant: pkg
-                                .get("quant")
-                                .and_then(|v| v.as_str())
-                                .map(ToOwned::to_owned),
-                            weight_bytes,
-                            hardware_fit: fit,
-                            files: pkg
-                                .get("files")
-                                .and_then(|v| v.as_array())
-                                .cloned()
-                                .unwrap_or_default(),
-                        });
+        let facets = compute_discover_facets(&all_items);
+        let engines = vec![DiscoverEngineSummary {
+            engine_id: ENGINE_ID_AUDIO_CPP.to_owned(),
+            display_name: "audio.cpp".to_owned(),
+            installed: installed_engine_snap.is_some(),
+            installed_version: installed_tag,
+            latest_tag: target_tag.clone(),
+            categories: vec!["audio".to_owned()],
+            model_count: all_items.len(),
+        }];
+
+        // Apply optional query filters.
+        let items: Vec<DiscoverModelItem> = all_items
+            .into_iter()
+            .filter(|item| {
+                if let Some(engine_q) = &query.engine {
+                    let needle = engine_q.trim();
+                    if !needle.is_empty() && !item.engine_id.eq_ignore_ascii_case(needle) {
+                        return false;
                     }
                 }
-
-                let best_fit = packages
-                    .iter()
-                    .min_by_key(|p| fit_rank(p.hardware_fit.tier))
-                    .map(|p| p.hardware_fit.clone())
-                    .unwrap_or_else(|| {
-                        let fallback_weight = spec
-                            .get("weight_bytes")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        estimate_hardware_fit(
-                            fallback_weight,
-                            arena_overhead_bytes,
-                            hardware,
-                            rt_snap,
-                        )
-                    });
-
-                // Apply query filters.
+                if let Some(cat_q) = &query.category {
+                    let needle = cat_q.trim();
+                    if !needle.is_empty() && !item.category.eq_ignore_ascii_case(needle) {
+                        return false;
+                    }
+                }
                 if let Some(task_q) = &query.task {
-                    let norm_q = normalize_task_filter(task_q);
-                    if !norm_q.is_empty() && !tasks.iter().any(|t| t == norm_q) {
-                        continue;
+                    let norm_q = normalize_discover_task(task_q);
+                    if !norm_q.is_empty() && !item.tasks.iter().any(|t| t == &norm_q) {
+                        return false;
                     }
                 }
                 if let Some(lang_q) = &query.language {
                     let needle = lang_q.trim().to_ascii_lowercase();
                     if !needle.is_empty()
-                        && !languages.iter().any(|l| l.to_ascii_lowercase() == needle)
+                        && !item
+                            .languages
+                            .iter()
+                            .any(|l| l.to_ascii_lowercase() == needle)
                     {
-                        continue;
+                        return false;
                     }
                 }
                 if let Some(streaming_q) = query.streaming
-                    && supports_streaming != streaming_q
+                    && item.supports_streaming != streaming_q
                 {
-                    continue;
+                    return false;
                 }
                 if let Some(fit_q) = query.fit
-                    && best_fit.tier != fit_q
+                    && item.hardware_fit.tier != fit_q
                 {
-                    continue;
+                    return false;
                 }
-
-                items.push(DiscoverModelItem {
-                    family,
-                    display_name,
-                    description,
-                    engine_id: ENGINE_ID_AUDIO_CPP.to_owned(),
-                    tasks,
-                    languages,
-                    supports_streaming,
-                    builtin_voices,
-                    default_voice,
-                    source_repo,
-                    model_source_key,
-                    license_id,
-                    license_class,
-                    license_url,
-                    gated,
-                    license_accepted,
-                    hardware_fit: best_fit,
-                    packages,
-                });
-            }
-        }
+                if query.downloadable_only == Some(true) && !item.downloadable {
+                    return false;
+                }
+                true
+            })
+            .collect();
 
         Ok(WorkerModelDiscoverResponse {
             worker_id: worker.id,
@@ -1357,6 +1405,9 @@ impl AdminService {
             source_kind,
             source_degraded,
             degraded_reason,
+            cached_at,
+            engines,
+            facets,
             items,
         })
     }
@@ -1580,13 +1631,16 @@ impl AdminService {
             .workers()
             .get_latest_engine_spec_cache(ENGINE_ID_AUDIO_CPP)
             .await?
-            && let Some(specs) = cache.specs_json.as_array()
         {
+            let (specs, _, _) = extract_specs_and_hub_repos(&cache.specs_json);
             let matched = specs.iter().find(|s| {
                 req.engine_family
                     .as_deref()
                     .is_some_and(|f| s.get("family").and_then(|v| v.as_str()) == Some(f))
                     || s.get("source_repo").and_then(|v| v.as_str()) == Some(repo_id.as_str())
+                    || s.pointer("/package_defaults/download/repo")
+                        .and_then(|v| v.as_str())
+                        == Some(repo_id.as_str())
             });
             if let Some(spec) = matched {
                 tasks = extract_str_array(spec.get("tasks"));
@@ -2372,8 +2426,799 @@ fn fit_rank(tier: HardwareFitTier) -> u8 {
     match tier {
         HardwareFitTier::Recommended => 0,
         HardwareFitTier::Compatible => 1,
-        HardwareFitTier::InsufficientMemory => 2,
-        HardwareFitTier::EngineUnavailable => 3,
+        HardwareFitTier::SizeUnknown => 2,
+        HardwareFitTier::InsufficientMemory => 3,
+        HardwareFitTier::EngineUnavailable => 4,
+    }
+}
+
+/// Extract `(specs_slice, hub_repos_map_opt, release_published_at_opt)` from either
+/// legacy JSON array `specs_json` or enriched object `{ specs, hub_repos, published_at }`.
+fn extract_specs_and_hub_repos(
+    specs_json: &serde_json::Value,
+) -> (
+    Vec<serde_json::Value>,
+    Option<&serde_json::Map<String, serde_json::Value>>,
+    Option<String>,
+) {
+    if let Some(arr) = specs_json.as_array() {
+        return (arr.clone(), None, None);
+    }
+    if let Some(obj) = specs_json.as_object() {
+        let specs = obj
+            .get("specs")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let hub_repos = obj.get("hub_repos").and_then(|v| v.as_object());
+        let published_at = obj
+            .get("published_at")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        return (specs, hub_repos, published_at);
+    }
+    (Vec::new(), None, None)
+}
+
+/// Detect legacy cached `specs_json` (plain array whose packages have string file paths
+/// without resolved hub metadata) so the first request after upgrade transparently enriches sizes.
+fn cache_needs_hub_enrichment_upgrade(specs_json: &serde_json::Value) -> bool {
+    let Some(arr) = specs_json.as_array() else {
+        return false;
+    };
+    arr.iter().any(|spec| {
+        spec.get("packages")
+            .and_then(|v| v.as_array())
+            .is_some_and(|pkgs| {
+                pkgs.iter().any(|pkg| {
+                    pkg.get("files")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|files| files.iter().any(|f| f.is_string()))
+                })
+            })
+    })
+}
+
+fn normalize_discover_task(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "tts" | "text_to_speech" | "text-to-speech" | "speech" | "audio_speech"
+        | "voice_synthesis" => "tts".to_owned(),
+        "asr"
+        | "stt"
+        | "speech_to_text"
+        | "speech-to-text"
+        | "transcription"
+        | "audio_transcription" => "asr".to_owned(),
+        "voice_clone" | "voice-clone" | "clone" => "clone".to_owned(),
+        "voice_design" | "voice-design" | "design" => "design".to_owned(),
+        "music" | "music_generation" | "bgm" | "song" => "music".to_owned(),
+        "audio_edit" | "edit" | "inpaint" | "stem" => "edit".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn infer_item_category(spec: &serde_json::Value, tasks: &[String]) -> String {
+    if let Some(cat) = spec
+        .get("modality")
+        .or_else(|| spec.get("category"))
+        .and_then(|v| v.as_str())
+    {
+        match cat.trim().to_ascii_lowercase().as_str() {
+            "text" | "llm" | "chat" | "embedding" | "rerank" => return "text".to_owned(),
+            "image" | "vision" | "image_generation" => return "image".to_owned(),
+            "video" | "video_generation" => return "video".to_owned(),
+            "audio" | "tts" | "asr" | "music" | "speech" | "edit" | "clone" => {
+                return "audio".to_owned();
+            }
+            _ => {}
+        }
+    }
+    if tasks
+        .iter()
+        .any(|t| matches!(t.as_str(), "chat" | "embedding" | "rerank" | "text"))
+    {
+        return "text".to_owned();
+    }
+    if tasks.iter().any(|t| t.contains("image")) {
+        return "image".to_owned();
+    }
+    if tasks.iter().any(|t| t.contains("video")) {
+        return "video".to_owned();
+    }
+    "audio".to_owned()
+}
+
+fn extract_arena_overhead_bytes(spec: &serde_json::Value) -> Option<u64> {
+    if let Some(mb) = spec
+        .get("graph_arena_mb")
+        .or_else(|| spec.get("arena_mb"))
+        .and_then(|v| v.as_u64())
+    {
+        return Some(mb.saturating_mul(1024 * 1024));
+    }
+    // Upstream audio.cpp specs declare arena sizes under `options.session[]` as `*_graph_arena_mb`.
+    let session_opts = spec
+        .pointer("/options/session")
+        .and_then(|v| v.as_array())?;
+    let mut sum_mb = 0u64;
+    let mut found = false;
+    for opt in session_opts {
+        let name = opt.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if name.ends_with("graph_arena_mb") || name.ends_with("arena_mb") {
+            if let Some(mb) = opt.get("default").and_then(|v| v.as_u64()) {
+                sum_mb = sum_mb.saturating_add(mb);
+                found = true;
+            }
+        }
+    }
+    if found && sum_mb > 0 {
+        Some(sum_mb.saturating_mul(1024 * 1024))
+    } else {
+        None
+    }
+}
+
+struct EffectiveDownloadSpec {
+    kind: String,
+    repo: Option<String>,
+    revision: String,
+    gated: bool,
+    reason: Option<String>,
+}
+
+fn resolve_effective_download_spec(
+    spec: &serde_json::Value,
+    pkg: &serde_json::Value,
+) -> EffectiveDownloadSpec {
+    let default_dl = spec
+        .pointer("/package_defaults/download")
+        .and_then(|v| v.as_object());
+    let pkg_dl = pkg.get("download").and_then(|v| v.as_object());
+
+    let kind = pkg_dl
+        .and_then(|d| d.get("kind").and_then(|v| v.as_str()))
+        .or_else(|| default_dl.and_then(|d| d.get("kind").and_then(|v| v.as_str())))
+        .unwrap_or("huggingface_snapshot")
+        .to_owned();
+    let repo = pkg_dl
+        .and_then(|d| d.get("repo").and_then(|v| v.as_str()))
+        .or_else(|| default_dl.and_then(|d| d.get("repo").and_then(|v| v.as_str())))
+        .or_else(|| {
+            spec.get("source_repo")
+                .or_else(|| spec.get("repo_id"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let revision = pkg_dl
+        .and_then(|d| d.get("revision").and_then(|v| v.as_str()))
+        .or_else(|| default_dl.and_then(|d| d.get("revision").and_then(|v| v.as_str())))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main")
+        .to_owned();
+    let gated = pkg_dl
+        .and_then(|d| d.get("gated").and_then(|v| v.as_bool()))
+        .or_else(|| default_dl.and_then(|d| d.get("gated").and_then(|v| v.as_bool())))
+        .or_else(|| spec.get("gated").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    let reason = pkg_dl
+        .and_then(|d| d.get("reason").and_then(|v| v.as_str()))
+        .or_else(|| default_dl.and_then(|d| d.get("reason").and_then(|v| v.as_str())))
+        .map(ToOwned::to_owned);
+
+    EffectiveDownloadSpec {
+        kind,
+        repo,
+        revision,
+        gated,
+        reason,
+    }
+}
+
+fn build_file_candidate_urls(
+    repo: &str,
+    revision: &str,
+    hub_path: &str,
+    hub_repo_meta: Option<&serde_json::Value>,
+    available_hubs: &[String],
+    settings: &crate::worker::WorkerDownloadSettings,
+) -> Vec<String> {
+    let mut ms_urls = Vec::new();
+    let mut hf_mirror_urls = Vec::new();
+    let mut hf_official_urls = Vec::new();
+
+    let mut ms_repos = Vec::new();
+    if let Some(ms_repo) = hub_repo_meta
+        .and_then(|m| m.get("modelscope_repo"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        ms_repos.push(ms_repo.to_owned());
+    }
+    for mapped in settings.resolve_modelscope_repos(repo) {
+        if !ms_repos.iter().any(|existing| existing == &mapped) {
+            ms_repos.push(mapped);
+        }
+    }
+
+    let has_ms = available_hubs.is_empty()
+        || available_hubs.iter().any(|h| h == "modelscope")
+        || !ms_repos.is_empty();
+    if has_ms {
+        for ms_repo in ms_repos {
+            ms_urls.push(format!(
+                "https://modelscope.cn/models/{ms_repo}/resolve/master/{hub_path}"
+            ));
+        }
+    }
+
+    for mirror in &settings.hf_mirrors {
+        let base = mirror.trim().trim_end_matches('/');
+        if !base.is_empty() {
+            hf_mirror_urls.push(format!("{base}/{repo}/resolve/{revision}/{hub_path}"));
+        }
+    }
+    hf_official_urls.push(format!(
+        "https://huggingface.co/{repo}/resolve/{revision}/{hub_path}"
+    ));
+
+    let mut ordered = Vec::new();
+    match settings.mirror_preference {
+        MirrorPreference::PreferGlobal => {
+            ordered.extend(hf_official_urls);
+            ordered.extend(ms_urls);
+            ordered.extend(hf_mirror_urls);
+        }
+        MirrorPreference::PreferCn | MirrorPreference::Auto => {
+            ordered.extend(ms_urls);
+            ordered.extend(hf_mirror_urls);
+            ordered.extend(hf_official_urls);
+        }
+    }
+    ordered
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_discover_model_item(
+    spec: &serde_json::Value,
+    hub_repos: Option<&serde_json::Map<String, serde_json::Value>>,
+    release_published_at: Option<&str>,
+    licenses_obj: Option<&serde_json::Map<String, serde_json::Value>>,
+    hardware: Option<&HardwareSnapshot>,
+    rt_snap: Option<&RuntimeSnapshot>,
+    accepted_pairs: &HashSet<(String, String)>,
+    download_settings: &crate::worker::WorkerDownloadSettings,
+) -> Option<DiscoverModelItem> {
+    let family = spec
+        .get("family")
+        .or_else(|| spec.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    if family.is_empty() {
+        return None;
+    }
+
+    let mut tasks: Vec<String> = extract_str_array(spec.get("tasks"))
+        .into_iter()
+        .map(|t| normalize_discover_task(&t))
+        .filter(|t| !t.is_empty())
+        .collect();
+    tasks.sort();
+    tasks.dedup();
+    if tasks.is_empty()
+        && let Some(cat) = spec.get("category").and_then(|v| v.as_str())
+    {
+        let norm = normalize_discover_task(cat);
+        if !norm.is_empty() {
+            tasks.push(norm);
+        }
+    }
+    if tasks.is_empty() {
+        return None;
+    }
+
+    let category = infer_item_category(spec, &tasks);
+    let status = spec
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let display_name = spec
+        .get("display_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&family)
+        .to_owned();
+    let description = spec
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let languages = extract_str_array(spec.get("languages"));
+    let modes = extract_str_array(spec.get("modes"));
+    let supports_streaming = spec
+        .get("supports_streaming")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| {
+            modes
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("streaming") || m.eq_ignore_ascii_case("stream"))
+        });
+    let builtin_voices = extract_str_array(
+        spec.pointer("/ui/builtin_voices")
+            .or_else(|| spec.get("builtin_voices")),
+    );
+    let default_voice = spec
+        .pointer("/ui/default_voice")
+        .or_else(|| spec.get("default_voice"))
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let default_repo = spec
+        .pointer("/package_defaults/download/repo")
+        .or_else(|| spec.get("source_repo"))
+        .or_else(|| spec.get("repo_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let arena_overhead_bytes = extract_arena_overhead_bytes(spec);
+
+    let lic_entry = licenses_obj.and_then(|m| m.get(&family.to_ascii_lowercase()));
+    let license_id = lic_entry
+        .and_then(|e| e.get("license_id"))
+        .and_then(|v| v.as_str())
+        .or_else(|| spec.get("license").and_then(|v| v.as_str()))
+        .map(ToOwned::to_owned);
+    let commercial_str = lic_entry
+        .and_then(|e| e.get("commercial_use"))
+        .and_then(|v| v.as_str());
+    let license_url = lic_entry
+        .and_then(|e| e.get("license_url"))
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let license_class = classify_license_str(commercial_str, license_id.as_deref());
+    let mut item_gated = spec
+        .pointer("/package_defaults/download/gated")
+        .or_else(|| spec.get("gated"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mut packages = Vec::new();
+    let mut discovered_repos: Vec<String> = Vec::new();
+
+    if let Some(raw_pkgs) = spec.get("packages").and_then(|v| v.as_array()) {
+        for pkg in raw_pkgs {
+            let pkg_id = pkg
+                .get("id")
+                .or_else(|| pkg.get("package_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if pkg_id.is_empty() {
+                continue;
+            }
+
+            let dl_spec = resolve_effective_download_spec(spec, pkg);
+            if dl_spec.gated {
+                item_gated = true;
+            }
+            if let Some(repo) = &dl_spec.repo
+                && !discovered_repos.iter().any(|r| r == repo)
+            {
+                discovered_repos.push(repo.clone());
+            }
+
+            let strip_prefix = pkg
+                .get("strip_prefix")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    spec.pointer("/package_defaults/strip_prefix")
+                        .and_then(|v| v.as_str())
+                });
+
+            let hub_repo_meta = dl_spec
+                .repo
+                .as_deref()
+                .and_then(|r| hub_repos.and_then(|map| map.get(r)));
+            let hub_files_obj = hub_repo_meta
+                .and_then(|m| m.get("files"))
+                .and_then(|v| v.as_object());
+
+            let raw_files = pkg
+                .get("files")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+
+            let mut resolved_files: Vec<serde_json::Value> = Vec::new();
+            let mut sum_weight_bytes = 0u64;
+            let mut unresolved_files = 0usize;
+            let mut pkg_hubs: HashSet<String> = HashSet::new();
+
+            if dl_spec.kind != "unsupported" {
+                for raw_file in &raw_files {
+                    if let Some(obj) = raw_file.as_object() {
+                        // Legacy or already-structured `ModelDownloadFile` object.
+                        if let Some(sz) = obj.get("size_bytes").and_then(|v| v.as_u64()) {
+                            sum_weight_bytes = sum_weight_bytes.saturating_add(sz);
+                        }
+                        resolved_files.push(raw_file.clone());
+                    } else if let Some(path_str) = raw_file.as_str() {
+                        let norm_path = path_str.trim().trim_start_matches('/');
+                        if norm_path.is_empty() {
+                            continue;
+                        }
+                        let file_key = strip_prefix
+                            .and_then(|p| norm_path.strip_prefix(p))
+                            .unwrap_or(norm_path)
+                            .to_owned();
+                        if let Some(meta) = hub_files_obj.and_then(|m| m.get(norm_path)) {
+                            let size_bytes =
+                                meta.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let checksum = if let Some(sha) = meta
+                                .get("sha256")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                Some(FileChecksum::Sha256 {
+                                    sha256: sha.to_owned(),
+                                })
+                            } else if let Some(oid) = meta
+                                .get("git_blob_sha1")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                Some(FileChecksum::GitBlobSha1 {
+                                    oid: oid.to_owned(),
+                                    size: size_bytes,
+                                })
+                            } else {
+                                None
+                            };
+
+                            let file_hubs = extract_str_array(meta.get("hubs"));
+                            for h in &file_hubs {
+                                pkg_hubs.insert(h.clone());
+                            }
+
+                            if let (Some(checksum), Some(repo)) =
+                                (checksum, dl_spec.repo.as_deref())
+                            {
+                                let candidate_urls = build_file_candidate_urls(
+                                    repo,
+                                    &dl_spec.revision,
+                                    norm_path,
+                                    hub_repo_meta,
+                                    &file_hubs,
+                                    download_settings,
+                                );
+                                sum_weight_bytes = sum_weight_bytes.saturating_add(size_bytes);
+                                if let Ok(val) = serde_json::to_value(ModelDownloadFile {
+                                    file_key,
+                                    size_bytes,
+                                    checksum,
+                                    candidate_urls,
+                                    hub_path: Some(norm_path.to_owned()),
+                                }) {
+                                    resolved_files.push(val);
+                                }
+                            } else {
+                                unresolved_files += 1;
+                            }
+                        } else {
+                            unresolved_files += 1;
+                        }
+                    }
+                }
+            }
+
+            let explicit_weight = pkg
+                .get("weight_bytes")
+                .or_else(|| pkg.get("size_bytes"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let weight_bytes = if sum_weight_bytes > 0 {
+                sum_weight_bytes
+            } else {
+                explicit_weight
+            };
+
+            let (downloadable, download_block_reason) = if dl_spec.kind == "unsupported" {
+                (
+                    false,
+                    Some(
+                        dl_spec
+                            .reason
+                            .unwrap_or_else(|| "unsupported_remote_download".to_owned()),
+                    ),
+                )
+            } else if !resolved_files.is_empty() && unresolved_files == 0 {
+                (true, None)
+            } else if raw_files.is_empty() && explicit_weight > 0 {
+                // Legacy synthetic spec without explicit file list
+                (false, Some("metadata_missing".to_owned()))
+            } else {
+                (false, Some("metadata_missing".to_owned()))
+            };
+
+            let pkg_arena = pkg
+                .get("arena_mb")
+                .and_then(|v| v.as_u64())
+                .map(|mb| mb.saturating_mul(1024 * 1024))
+                .or(arena_overhead_bytes);
+            let fit = estimate_hardware_fit(weight_bytes, pkg_arena, hardware, rt_snap);
+
+            let mut available_hubs: Vec<String> = pkg_hubs.into_iter().collect();
+            available_hubs.sort();
+
+            packages.push(DiscoverModelPackage {
+                package_id: pkg_id.to_owned(),
+                worker_model_id: format!("audiocpp/{pkg_id}"),
+                label: pkg
+                    .get("display_name")
+                    .or_else(|| pkg.get("label"))
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned),
+                quant: pkg
+                    .get("precision")
+                    .or_else(|| pkg.get("quant"))
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned),
+                format: pkg
+                    .get("format")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned),
+                is_default: pkg
+                    .get("default")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                weight_bytes,
+                hardware_fit: fit,
+                downloadable,
+                download_block_reason,
+                source_repo: dl_spec.repo,
+                source_revision: Some(dl_spec.revision),
+                available_hubs,
+                files: resolved_files,
+            });
+        }
+    }
+
+    let source_repo = default_repo.or_else(|| discovered_repos.first().cloned());
+    let model_source_key = source_repo
+        .clone()
+        .unwrap_or_else(|| format!("audiocpp/{family}"));
+    let license_accepted = !license_requires_acceptance(license_class, item_gated)
+        || license_id
+            .as_ref()
+            .is_some_and(|lid| accepted_pairs.contains(&(model_source_key.clone(), lid.clone())));
+
+    let downloadable = packages.iter().any(|p| p.downloadable);
+
+    // Prefer hardware fit of downloadable packages so unsupported local-only packages don't mask real fit.
+    let best_fit = packages
+        .iter()
+        .filter(|p| p.downloadable)
+        .min_by_key(|p| (fit_rank(p.hardware_fit.tier), !p.is_default))
+        .or_else(|| {
+            packages
+                .iter()
+                .min_by_key(|p| (fit_rank(p.hardware_fit.tier), !p.is_default))
+        })
+        .map(|p| p.hardware_fit.clone())
+        .unwrap_or_else(|| {
+            let fallback_weight = spec
+                .get("weight_bytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            estimate_hardware_fit(fallback_weight, arena_overhead_bytes, hardware, rt_snap)
+        });
+
+    // Resolve `released_at`: explicit spec timestamp -> dedicated hub repo created/updated time -> release published_at.
+    let released_at = spec
+        .get("released_at")
+        .or_else(|| spec.get("created_at"))
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            let preferred_repo = discovered_repos
+                .iter()
+                .find(|r| !r.eq_ignore_ascii_case("audio-cpp/audio.cpp-gguf"))
+                .or(source_repo.as_ref())?;
+            let meta = hub_repos?.get(preferred_repo)?;
+            meta.get("created_at")
+                .or_else(|| meta.get("modelscope_created_at"))
+                .or_else(|| meta.get("last_modified"))
+                .or_else(|| meta.get("modelscope_last_updated"))
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| release_published_at.map(ToOwned::to_owned));
+
+    Some(DiscoverModelItem {
+        family,
+        display_name,
+        description,
+        engine_id: ENGINE_ID_AUDIO_CPP.to_owned(),
+        category,
+        status,
+        tasks,
+        languages,
+        supports_streaming,
+        builtin_voices,
+        default_voice,
+        source_repo,
+        model_source_key,
+        license_id,
+        license_class,
+        license_url,
+        gated: item_gated,
+        license_accepted,
+        released_at,
+        featured: false,
+        featured_rank: None,
+        featured_reason: None,
+        downloadable,
+        hardware_fit: best_fit,
+        packages,
+    })
+}
+
+fn primary_recommendation_group(item: &DiscoverModelItem) -> String {
+    if item.category != "audio" {
+        return item.category.clone();
+    }
+    for task in ["tts", "asr", "music", "edit", "clone"] {
+        if item.tasks.iter().any(|t| t == task) {
+            return format!("audio:{task}");
+        }
+    }
+    "audio:other".to_owned()
+}
+
+fn parse_rfc3339_epoch(ts: Option<&str>) -> i64 {
+    ts.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp())
+        .unwrap_or(0)
+}
+
+/// Select per-category/task-group featured recent models that run smoothly on THIS machine.
+///
+/// Eligibility:
+/// - `downloadable == true` (has verified hub files + checksums)
+/// - `status != "experimental"`
+/// - `hardware_fit.tier == Recommended` (or `Compatible` on CPU-only workers)
+///
+/// Ranking within each group:
+/// 1. Recency (`released_at` descending — newly published models first)
+/// 2. Official `supported` status before `community`
+/// 3. Commercial-friendly license (`CommercialAllowed`) bonus
+/// 4. Smaller default footprint tie-breaker
+fn assign_featured_recommendations(items: &mut [DiscoverModelItem]) {
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        let is_experimental = item
+            .status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("experimental"));
+        let is_cpu_only = item
+            .hardware_fit
+            .active_backend
+            .as_deref()
+            .is_some_and(|b| b.eq_ignore_ascii_case("cpu"));
+        let fit_eligible = item.hardware_fit.tier == HardwareFitTier::Recommended
+            || (is_cpu_only && item.hardware_fit.tier == HardwareFitTier::Compatible);
+        if item.downloadable && !is_experimental && fit_eligible {
+            groups
+                .entry(primary_recommendation_group(item))
+                .or_default()
+                .push(idx);
+        }
+    }
+
+    for (_group, mut indices) in groups {
+        indices.sort_by(|&a, &b| {
+            let ia = &items[a];
+            let ib = &items[b];
+            let ts_a = parse_rfc3339_epoch(ia.released_at.as_deref());
+            let ts_b = parse_rfc3339_epoch(ib.released_at.as_deref());
+            let supp_a = ia.status.as_deref() == Some("supported");
+            let supp_b = ib.status.as_deref() == Some("supported");
+            let comm_a = ia.license_class == ModelLicenseClass::CommercialAllowed;
+            let comm_b = ib.license_class == ModelLicenseClass::CommercialAllowed;
+            let best_wt_a = ia
+                .packages
+                .iter()
+                .filter(|p| p.downloadable && p.weight_bytes > 0)
+                .map(|p| p.weight_bytes)
+                .min()
+                .unwrap_or(u64::MAX);
+            let best_wt_b = ib
+                .packages
+                .iter()
+                .filter(|p| p.downloadable && p.weight_bytes > 0)
+                .map(|p| p.weight_bytes)
+                .min()
+                .unwrap_or(u64::MAX);
+
+            ts_b.cmp(&ts_a)
+                .then_with(|| supp_b.cmp(&supp_a))
+                .then_with(|| comm_b.cmp(&comm_a))
+                .then_with(|| best_wt_a.cmp(&best_wt_b))
+                .then_with(|| ia.display_name.cmp(&ib.display_name))
+        });
+
+        for (rank_idx, item_idx) in indices.into_iter().take(MAX_FEATURED_PER_GROUP).enumerate() {
+            let item = &mut items[item_idx];
+            item.featured = true;
+            item.featured_rank = Some((rank_idx + 1) as u32);
+            item.featured_reason =
+                Some(if item.hardware_fit.tier == HardwareFitTier::Recommended {
+                    "new_release_optimal_fit".to_owned()
+                } else {
+                    "new_release_compatible_fit".to_owned()
+                });
+        }
+    }
+}
+
+fn compare_discover_items(a: &DiscoverModelItem, b: &DiscoverModelItem) -> std::cmp::Ordering {
+    b.featured
+        .cmp(&a.featured)
+        .then_with(|| {
+            a.featured_rank
+                .unwrap_or(u32::MAX)
+                .cmp(&b.featured_rank.unwrap_or(u32::MAX))
+        })
+        .then_with(|| b.downloadable.cmp(&a.downloadable))
+        .then_with(|| fit_rank(a.hardware_fit.tier).cmp(&fit_rank(b.hardware_fit.tier)))
+        .then_with(|| {
+            parse_rfc3339_epoch(b.released_at.as_deref())
+                .cmp(&parse_rfc3339_epoch(a.released_at.as_deref()))
+        })
+        .then_with(|| {
+            a.display_name
+                .to_ascii_lowercase()
+                .cmp(&b.display_name.to_ascii_lowercase())
+        })
+}
+
+fn compute_discover_facets(items: &[DiscoverModelItem]) -> DiscoverFacets {
+    let mut cat_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut task_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut engine_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut lang_set: BTreeMap<String, ()> = BTreeMap::new();
+
+    for item in items {
+        *cat_counts.entry(item.category.clone()).or_insert(0) += 1;
+        *engine_counts.entry(item.engine_id.clone()).or_insert(0) += 1;
+        for t in &item.tasks {
+            *task_counts.entry(t.clone()).or_insert(0) += 1;
+        }
+        for l in &item.languages {
+            let norm = l.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                lang_set.insert(norm, ());
+            }
+        }
+    }
+
+    DiscoverFacets {
+        categories: cat_counts
+            .into_iter()
+            .map(|(value, count)| DiscoverFacetCount { value, count })
+            .collect(),
+        tasks: task_counts
+            .into_iter()
+            .map(|(value, count)| DiscoverFacetCount { value, count })
+            .collect(),
+        engines: engine_counts
+            .into_iter()
+            .map(|(value, count)| DiscoverFacetCount { value, count })
+            .collect(),
+        languages: lang_set.into_keys().collect(),
     }
 }
 
@@ -2662,5 +3507,203 @@ mod tests {
         assert_eq!(resumed.status, WorkerDownloadJobStatus::Queued);
 
         Ok(())
+    }
+
+    #[test]
+    fn size_unknown_fit_never_falsely_marks_zero_weight_as_recommended() {
+        let hw = sample_hardware(Some(24), 64);
+        let rt = sample_runtime(Some("cuda"));
+        let est = estimate_hardware_fit(0, None, Some(&hw), Some(&rt));
+        assert_eq!(est.tier, HardwareFitTier::SizeUnknown);
+        assert_eq!(est.estimated_vram_bytes, 0);
+    }
+
+    #[test]
+    fn parses_audio_cpp_schema_joins_hub_files_and_ranks_featured_recent_models() {
+        let hw = sample_hardware(Some(12), 32);
+        let rt = sample_runtime(Some("cuda"));
+        let settings = crate::worker::WorkerDownloadSettings::default();
+        assert_eq!(
+            settings.resolve_modelscope_repos("audio-cpp/audio.cpp-gguf"),
+            vec![
+                "audio-cpp/audio.cpp-gguf".to_owned(),
+                "HereIsMark/audio.cpp-gguf".to_owned(),
+            ]
+        );
+        assert_eq!(
+            settings.resolve_modelscope_repos("audio-cpp/VibeVoice-7B-GGUF"),
+            vec!["audio-cpp/VibeVoice-7B-GGUF".to_owned()]
+        );
+
+        let hub_repos_val = serde_json::json!({
+            "audio-cpp/audio.cpp-gguf": {
+                "repo": "audio-cpp/audio.cpp-gguf",
+                "revision": "main",
+                "modelscope_repo": "audio-cpp/audio.cpp-gguf",
+                "created_at": "2026-07-14T05:56:32.000Z",
+                "last_modified": "2026-12-08T11:28:59.000Z",
+                "files": {
+                    "Qwen3-TTS/qwen3-tts-1.7b-q8_0.gguf": {
+                        "size_bytes": 1_950_000_000u64,
+                        "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                        "hubs": ["modelscope", "huggingface"]
+                    },
+                    "Legacy-TTS/old-tts-q8_0.gguf": {
+                        "size_bytes": 800_000_000u64,
+                        "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+                        "hubs": ["modelscope", "huggingface"]
+                    }
+                }
+            },
+            "audio-cpp/New-TTS-2026-GGUF": {
+                "repo": "audio-cpp/New-TTS-2026-GGUF",
+                "revision": "main",
+                "modelscope_repo": "audio-cpp/New-TTS-2026-GGUF",
+                "created_at": "2026-12-07T10:00:00Z",
+                "files": {
+                    "model-q8_0.gguf": {
+                        "size_bytes": 1_200_000_000u64,
+                        "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+                        "hubs": ["modelscope", "huggingface"]
+                    }
+                }
+            }
+        });
+        let hub_repos = hub_repos_val.as_object();
+        let accepted = HashSet::new();
+
+        let new_tts_spec = serde_json::json!({
+            "family": "new_tts_2026",
+            "display_name": "New TTS 2026",
+            "category": "tts",
+            "status": "supported",
+            "tasks": ["tts"],
+            "languages": ["zh", "en"],
+            "options": {
+                "session": [
+                    { "name": "lm_graph_arena_mb", "default": 256 },
+                    { "name": "vocoder_graph_arena_mb", "default": 128 }
+                ]
+            },
+            "package_defaults": {
+                "download": {
+                    "kind": "huggingface_snapshot",
+                    "repo": "audio-cpp/New-TTS-2026-GGUF",
+                    "revision": "main",
+                    "gated": false
+                }
+            },
+            "packages": [
+                {
+                    "id": "new_tts_q8_0",
+                    "display_name": "New TTS Q8_0",
+                    "default": true,
+                    "format": "gguf",
+                    "precision": "q8_0",
+                    "files": ["model-q8_0.gguf"]
+                },
+                {
+                    "id": "new_tts_local_only",
+                    "display_name": "Local Convert Only",
+                    "download": {
+                        "kind": "unsupported",
+                        "reason": "Requires local conversion"
+                    },
+                    "files": []
+                }
+            ]
+        });
+
+        let older_tts_spec = serde_json::json!({
+            "family": "qwen3_tts",
+            "display_name": "Qwen3-TTS",
+            "category": "tts",
+            "status": "supported",
+            "tasks": ["tts", "clone"],
+            "languages": ["zh", "en"],
+            "package_defaults": {
+                "download": {
+                    "kind": "huggingface_snapshot",
+                    "repo": "audio-cpp/audio.cpp-gguf",
+                    "revision": "main"
+                }
+            },
+            "packages": [
+                {
+                    "id": "qwen3_tts_1_7b_q8_0",
+                    "display_name": "Qwen3-TTS 1.7B Q8_0",
+                    "default": true,
+                    "format": "gguf",
+                    "precision": "q8_0",
+                    "strip_prefix": "Qwen3-TTS/",
+                    "files": ["Qwen3-TTS/qwen3-tts-1.7b-q8_0.gguf"]
+                }
+            ]
+        });
+
+        let mut items = vec![
+            build_discover_model_item(
+                &older_tts_spec,
+                hub_repos,
+                Some("2026-11-30T20:00:00Z"),
+                None,
+                Some(&hw),
+                Some(&rt),
+                &accepted,
+                &settings,
+            )
+            .unwrap(),
+            build_discover_model_item(
+                &new_tts_spec,
+                hub_repos,
+                Some("2026-11-30T20:00:00Z"),
+                None,
+                Some(&hw),
+                Some(&rt),
+                &accepted,
+                &settings,
+            )
+            .unwrap(),
+        ];
+
+        // Verify exact resolved weight, strip_prefix file_key, ModelScope-first candidate URLs, and unsupported block.
+        let qwen = &items[0];
+        assert!(qwen.downloadable);
+        assert_eq!(qwen.packages[0].weight_bytes, 1_950_000_000);
+        assert_eq!(qwen.packages[0].quant.as_deref(), Some("q8_0"));
+        assert_eq!(
+            qwen.packages[0].files[0]["file_key"],
+            "qwen3-tts-1.7b-q8_0.gguf"
+        );
+        assert!(
+            qwen.packages[0].files[0]["candidate_urls"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("https://modelscope.cn/models/audio-cpp/audio.cpp-gguf/")
+        );
+
+        let new_tts = &items[1];
+        assert!(new_tts.downloadable);
+        assert!(new_tts.packages[0].downloadable);
+        assert!(!new_tts.packages[1].downloadable);
+        assert_eq!(
+            new_tts.packages[1].download_block_reason.as_deref(),
+            Some("Requires local conversion")
+        );
+        // Arena sum = 256 + 128 = 384 MiB
+        assert_eq!(
+            new_tts.packages[0].hardware_fit.estimated_vram_bytes,
+            compute_estimated_vram_bytes(1_200_000_000, Some(384 * 1024 * 1024))
+        );
+
+        assign_featured_recommendations(&mut items);
+        items.sort_by(compare_discover_items);
+        // Newer 2026-12-07 model MUST rank #1 featured ahead of 2026-07-14 model!
+        assert_eq!(items[0].family, "new_tts_2026");
+        assert!(items[0].featured);
+        assert_eq!(items[0].featured_rank, Some(1));
+        assert_eq!(items[1].family, "qwen3_tts");
+        assert!(items[1].featured);
+        assert_eq!(items[1].featured_rank, Some(2));
     }
 }

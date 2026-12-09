@@ -66,10 +66,13 @@ fn default_hf_mirrors() -> Vec<String> {
 }
 
 fn default_modelscope_repo_mappings() -> BTreeMap<String, String> {
-    BTreeMap::from([(
-        "audio-cpp/audio.cpp-gguf".to_owned(),
-        "HereIsMark/audio.cpp-gguf".to_owned(),
-    )])
+    BTreeMap::from([
+        ("audio-cpp/*".to_owned(), "audio-cpp/*".to_owned()),
+        (
+            "audio-cpp/audio.cpp-gguf".to_owned(),
+            "audio-cpp/audio.cpp-gguf".to_owned(),
+        ),
+    ])
 }
 
 fn default_shard_concurrency() -> Option<u32> {
@@ -106,6 +109,46 @@ impl Default for WorkerDownloadSettings {
 }
 
 impl WorkerDownloadSettings {
+    /// Resolve ordered ModelScope mirror repo IDs for a Hugging Face `owner/repo` ID.
+    ///
+    /// Precedence:
+    /// 1. Exact key match in `modelscope_repo_mappings`
+    /// 2. Organization wildcard match (`owner/*` -> `target_owner/*`)
+    /// 3. Built-in secondary fallback `HereIsMark/audio.cpp-gguf` for `audio-cpp/audio.cpp-gguf`
+    pub fn resolve_modelscope_repos(&self, repo_id: &str) -> Vec<String> {
+        let trimmed = repo_id.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut push_unique = |candidate: String| {
+            if !candidate.is_empty() && !out.iter().any(|existing: &String| existing == &candidate)
+            {
+                out.push(candidate);
+            }
+        };
+
+        if let Some(exact) = self.modelscope_repo_mappings.get(trimmed) {
+            push_unique(exact.clone());
+        }
+
+        if let Some((owner, name)) = trimmed.split_once('/') {
+            let wildcard_key = format!("{owner}/*");
+            if let Some(target_pattern) = self.modelscope_repo_mappings.get(&wildcard_key) {
+                if let Some(target_owner) = target_pattern.strip_suffix("/*") {
+                    push_unique(format!("{target_owner}/{name}"));
+                } else {
+                    push_unique(target_pattern.clone());
+                }
+            }
+        }
+
+        if trimmed.eq_ignore_ascii_case("audio-cpp/audio.cpp-gguf") {
+            push_unique("HereIsMark/audio.cpp-gguf".to_owned());
+        }
+        out
+    }
+
     pub fn normalize(&mut self) {
         self.hf_mirrors = self
             .hf_mirrors

@@ -268,7 +268,10 @@ const safeLicenseUrl = $derived(
                     <div class="flex flex-wrap items-center gap-2">
                       <span class="text-xs font-medium text-foreground">{pkg.label || pkg.package_id}</span>
                       {#if pkg.quant}
-                        <Badge variant="outline" class="font-technical text-[11px]">{pkg.quant}</Badge>
+                        <Badge variant="outline" class="font-technical text-[11px] uppercase">{pkg.quant}</Badge>
+                      {/if}
+                      {#if pkg.available_hubs?.includes('modelscope')}
+                        <Badge variant="secondary" class="text-[11px]">{m.workers_discover_mirror_cn_badge()}</Badge>
                       {/if}
                       {#if pkgFit.tier === 'recommended' || pkgFit.tier === 'insufficient_memory'}
                         <StatusIndicator compact tone={pkgFit.tone} label={pkgFit.label} />
@@ -279,12 +282,17 @@ const safeLicenseUrl = $derived(
                       {/if}
                     </div>
                     <p class="font-technical text-xs text-muted-foreground tabular-nums">
-                      {formatBytes(pkg.weight_bytes)} · {m.workers_card_est_vram_short({
-                        bytes: formatBytes(pkg.hardware_fit.estimated_vram_bytes),
-                      })}
+                      {pkg.weight_bytes > 0 ? formatBytes(pkg.weight_bytes) : m.workers_discover_size_unknown()}
+                      {#if pkg.hardware_fit.estimated_vram_bytes > 0}
+                        · {m.workers_card_est_vram_short({ bytes: formatBytes(pkg.hardware_fit.estimated_vram_bytes) })}
+                      {/if}
                     </p>
                     {#if !pkgFit.requiresEngineInstall && !pkgFiles.ok}
-                      <p class="text-xs text-muted-foreground">{downloadFileBlockMessage(pkgFiles.reason)}</p>
+                      <p class="text-xs text-muted-foreground">
+                        {pkg.download_block_reason && pkg.download_block_reason !== 'metadata_missing'
+                          ? pkg.download_block_reason
+                          : downloadFileBlockMessage(pkgFiles.reason)}
+                      </p>
                     {/if}
                   </div>
 

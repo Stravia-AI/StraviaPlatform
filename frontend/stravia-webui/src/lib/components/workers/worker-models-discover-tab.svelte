@@ -1,14 +1,16 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
-import { createQuery } from '@tanstack/svelte-query'
+import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import BookOpenIcon from '@lucide/svelte/icons/book-open'
 import CheckIcon from '@lucide/svelte/icons/check'
+import CpuIcon from '@lucide/svelte/icons/cpu'
 import DownloadIcon from '@lucide/svelte/icons/download'
 import KeyRoundIcon from '@lucide/svelte/icons/key-round'
 import LockIcon from '@lucide/svelte/icons/lock'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 import SearchIcon from '@lucide/svelte/icons/search'
+import SparklesIcon from '@lucide/svelte/icons/sparkles'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
 import WrenchIcon from '@lucide/svelte/icons/wrench'
 
@@ -29,10 +31,20 @@ import {
   buildHubWorkerModelId,
   DEFAULT_DISCOVER_FIT_FILTER,
   downloadFileBlockMessage,
+  downloadProgressPercent,
+  formatShortReleaseDate,
   hardwareFitPresentation,
+  isActiveDownloadStatus,
+  isItemDownloadable,
+  isPackageDownloadable,
   licenseClassPresentation,
   matchesDiscoverFitFilter,
+  pickDefaultDiscoverPackage,
+  sortDiscoverItems,
+  vramUsageRatio,
   type DiscoverFitFilter,
+  type DiscoverSortOrder,
+  type LiveDownloadJob,
   type ModelCardTarget,
 } from '#lib/worker-models-workspace.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -55,6 +67,7 @@ type DiscoverSubMode = 'curated' | 'hub'
 interface Props {
   worker: WorkerDetailView
   installedModels: WorkerModelInventoryItem[]
+  downloadJobs?: LiveDownloadJob[]
   onOpenModelCard: (target: ModelCardTarget) => void
   onDownloadPackage: (item: DiscoverModelItem, pkg: DiscoverModelPackage) => void
   onDownloadHubSelection: (
@@ -64,17 +77,21 @@ interface Props {
     engineId: string,
   ) => void
   onOpenHubCredentials: () => void
+  onGoToDownloads?: () => void
 }
 
 let {
   worker,
   installedModels,
+  downloadJobs = [],
   onOpenModelCard,
   onDownloadPackage,
   onDownloadHubSelection,
   onOpenHubCredentials,
+  onGoToDownloads,
 }: Props = $props()
 
+const queryClient = useQueryClient()
 const isOnline = $derived(worker.connection_state === 'online' && worker.admin_state !== 'revoked')
 
 let subMode = $state<DiscoverSubMode>('curated')
@@ -84,29 +101,58 @@ const subModeOptions: SegmentedControlOption<DiscoverSubMode>[] = $derived([
   { value: 'hub', label: m.workers_discover_mode_hub() },
 ])
 
-// ── Mode 1: Engine Compatible List ──
+// ── Mode 1: Fast Client-Filtered Catalog ──
 
+let categoryFilter = $state<string>('all')
+let engineFilter = $state<string>('all')
 let taskFilter = $state<string>('all')
 let languageFilter = $state<string>('all')
 let streamingOnly = $state(false)
-// Default to 'suitable' (recommended + compatible) so worker-ready models surface first!
+let showUnavailable = $state(false)
 let fitFilter = $state<DiscoverFitFilter>(DEFAULT_DISCOVER_FIT_FILTER)
+let sortOrder = $state<DiscoverSortOrder>('recommended')
 let queryText = $state('')
 let selectedPackageById = $state<Record<string, string>>({})
+let manualRefreshing = $state(false)
 
+// Fetch the full catalog ONCE per worker (5 min staleTime) and filter instantaneously in memory.
 const discoverQuery = createQuery(() => ({
-  queryKey: ['worker-models-discover', worker.id, taskFilter, languageFilter, streamingOnly],
-  queryFn: () =>
-    admin.workers.models.discover(worker.id, {
-      task: taskFilter === 'all' ? undefined : taskFilter,
-      language: languageFilter === 'all' ? undefined : languageFilter,
-      streaming: streamingOnly ? true : undefined,
-    }),
+  queryKey: ['worker-models-discover', worker.id],
+  queryFn: () => admin.workers.models.discover(worker.id),
   enabled: subMode === 'curated',
+  staleTime: 5 * 60_000,
 }))
+
+async function handleForceRefresh(): Promise<void> {
+  if (manualRefreshing) return
+  manualRefreshing = true
+  try {
+    const fresh = await admin.workers.models.discover(worker.id, { refresh: true })
+    queryClient.setQueryData(['worker-models-discover', worker.id], fresh)
+  } catch {
+    await discoverQuery.refetch()
+  } finally {
+    manualRefreshing = false
+  }
+}
 
 const discoverData = $derived(discoverQuery.data)
 const allDiscoverItems = $derived(discoverData?.items ?? [])
+const engineSummaries = $derived(discoverData?.engines ?? [])
+
+// Hardware context summary for top strip
+const hardwareSummary = $derived.by(() => {
+  const hw = worker.hardware_snapshot
+  if (!hw) return null
+  const primaryGpu = hw.gpu_devices.reduce<(typeof hw.gpu_devices)[number] | null>((best, g) => {
+    if (!best || g.total_vram_bytes > best.total_vram_bytes) return g
+    return best
+  }, null)
+  if (primaryGpu && primaryGpu.total_vram_bytes > 0) {
+    return m.workers_discover_hardware_gpu({ name: primaryGpu.name, vram: formatBytes(primaryGpu.total_vram_bytes) })
+  }
+  return m.workers_discover_hardware_cpu({ ram: formatBytes(hw.total_memory_bytes) })
+})
 
 const installedKeys = $derived.by(() => {
   const map: Record<string, true> = {}
@@ -117,7 +163,52 @@ const installedKeys = $derived.by(() => {
   return map
 })
 
+const activeJobByModelKey = $derived.by(() => {
+  const map: Record<string, LiveDownloadJob> = {}
+  for (const job of downloadJobs) {
+    if (!isActiveDownloadStatus(job.status)) continue
+    map[`${job.engine_id}::${job.worker_model_id}`] = job
+  }
+  return map
+})
+
+const availableCategories = $derived.by(() => {
+  if (discoverData?.facets?.categories?.length) {
+    return discoverData.facets.categories
+  }
+  const counts: Record<string, number> = {}
+  for (const item of allDiscoverItems) {
+    const cat = item.category || 'audio'
+    counts[cat] = (counts[cat] ?? 0) + 1
+  }
+  return Object.entries(counts).map(([value, count]) => ({ value, count }))
+})
+
+const availableTasks = $derived.by(() => {
+  const counts: Record<string, number> = {}
+  for (const item of allDiscoverItems) {
+    if (categoryFilter !== 'all' && (item.category || 'audio') !== categoryFilter) continue
+    if (engineFilter !== 'all' && item.engine_id !== engineFilter) continue
+    if (!showUnavailable && !isItemDownloadable(item)) continue
+    for (const task of item.tasks) {
+      counts[task] = (counts[task] ?? 0) + 1
+    }
+  }
+  const priority = ['tts', 'asr', 'clone', 'music', 'edit', 'design', 'chat', 'embedding', 'image', 'video']
+  return Object.entries(counts)
+    .map(([value, count]) => ({ value, count }))
+    .sort((a, b) => {
+      const ia = priority.indexOf(a.value)
+      const ib = priority.indexOf(b.value)
+      if (ia !== -1 && ib !== -1) return ia - ib
+      if (ia !== -1) return -1
+      if (ib !== -1) return 1
+      return b.count - a.count
+    })
+})
+
 const availableLanguages = $derived.by(() => {
+  if (discoverData?.facets?.languages?.length) return discoverData.facets.languages
   const seen: Record<string, true> = {}
   const list: string[] = []
   for (const item of allDiscoverItems) {
@@ -131,9 +222,19 @@ const availableLanguages = $derived.by(() => {
   return list.sort()
 })
 
+const unavailableCount = $derived(allDiscoverItems.filter((item) => !isItemDownloadable(item)).length)
+
 const filteredDiscoverItems = $derived.by(() => {
   const q = queryText.trim().toLowerCase()
-  return allDiscoverItems.filter((item) => {
+  const matched = allDiscoverItems.filter((item) => {
+    if (categoryFilter !== 'all' && (item.category || 'audio') !== categoryFilter) return false
+    if (engineFilter !== 'all' && item.engine_id !== engineFilter) return false
+    if (taskFilter !== 'all' && !item.tasks.includes(taskFilter)) return false
+    if (languageFilter !== 'all' && !item.languages.some((l) => l.toLowerCase() === languageFilter.toLowerCase())) {
+      return false
+    }
+    if (streamingOnly && !item.supports_streaming) return false
+    if (!showUnavailable && fitFilter !== 'all' && !isItemDownloadable(item)) return false
     if (!matchesDiscoverFitFilter(item.hardware_fit.tier, fitFilter)) return false
     if (!q) return true
     const hay = [
@@ -149,7 +250,28 @@ const filteredDiscoverItems = $derived.by(() => {
       .toLowerCase()
     return hay.includes(q)
   })
+  return sortDiscoverItems(matched, sortOrder)
 })
+
+const featuredItems = $derived.by(() => {
+  if (queryText.trim()) return []
+  return filteredDiscoverItems.filter((item) => Boolean(item.featured) && isItemDownloadable(item)).slice(0, 6)
+})
+
+function categoryLabel(category: string): string {
+  switch (category) {
+    case 'audio':
+      return m.workers_discover_category_audio()
+    case 'text':
+      return m.workers_discover_category_text()
+    case 'image':
+      return m.workers_discover_category_image()
+    case 'video':
+      return m.workers_discover_category_video()
+    default:
+      return category.toUpperCase()
+  }
+}
 
 function resolveSelectedPackage(item: DiscoverModelItem): DiscoverModelPackage | null {
   if (item.packages.length === 0) return null
@@ -158,15 +280,32 @@ function resolveSelectedPackage(item: DiscoverModelItem): DiscoverModelPackage |
     const match = item.packages.find((p) => p.package_id === chosenId)
     if (match) return match
   }
-  return (
-    item.packages.find((p) => p.hardware_fit.tier === 'recommended') ??
-    item.packages.find((p) => p.hardware_fit.tier === 'compatible') ??
-    item.packages[0]
-  )
+  return pickDefaultDiscoverPackage(item)
 }
 
 function setSelectedPackage(family: string, packageId: string): void {
   selectedPackageById = { ...selectedPackageById, [family]: packageId }
+}
+
+function formatPackageSize(pkg: DiscoverModelPackage): string {
+  return pkg.weight_bytes > 0 ? formatBytes(pkg.weight_bytes) : m.workers_discover_size_unknown()
+}
+
+function hasCnMirror(pkg: DiscoverModelPackage | null): boolean {
+  return Boolean(pkg?.available_hubs?.includes('modelscope'))
+}
+
+function vramBarColor(tone: 'healthy' | 'warning' | 'destructive' | 'neutral'): string {
+  switch (tone) {
+    case 'healthy':
+      return 'bg-emerald-500'
+    case 'warning':
+      return 'bg-amber-500'
+    case 'destructive':
+      return 'bg-destructive'
+    default:
+      return 'bg-muted-foreground/40'
+  }
 }
 
 const fitFilterOptions: SegmentedControlOption<DiscoverFitFilter>[] = $derived([
@@ -177,7 +316,7 @@ const fitFilterOptions: SegmentedControlOption<DiscoverFitFilter>[] = $derived([
 
 // ── Mode 2: Search Model Hub ──
 
-let hubKind = $state<HubKind>('huggingface')
+let hubKind = $state<HubKind>('modelscope')
 let hubRepoId = $state('')
 let hubRevision = $state('')
 let hubEngineFamily = $state('audio.cpp')
@@ -194,8 +333,8 @@ let hubSelectedFiles = $state<Record<string, boolean>>({})
 const hubResolved = $derived(hubRepos.find((r) => r.repo_id === hubSelectedRepoId) ?? hubRepos[0] ?? null)
 
 const hubKindOptions: SegmentedControlOption<HubKind>[] = $derived([
-  { value: 'huggingface', label: 'Hugging Face' },
   { value: 'modelscope', label: 'ModelScope' },
+  { value: 'huggingface', label: 'Hugging Face' },
 ])
 
 const selectedHubFilenames = $derived(
@@ -277,15 +416,25 @@ function triggerHubDownload(): void {
 </script>
 
 <div class="flex flex-col gap-5" data-slot="worker-models-discover-tab">
-  <!-- Mode switcher -->
+  <!-- Top Bar: Mode switcher + Hardware Context + Actions -->
   <div class="flex flex-wrap items-center justify-between gap-3">
-    <SegmentedControl
-      options={subModeOptions}
-      value={subMode}
-      ariaLabel={m.workers_discover_mode_aria()}
-      onValueChange={(val: DiscoverSubMode) => {
-        subMode = val
-      }} />
+    <div class="flex flex-wrap items-center gap-3">
+      <SegmentedControl
+        options={subModeOptions}
+        value={subMode}
+        ariaLabel={m.workers_discover_mode_aria()}
+        onValueChange={(val: DiscoverSubMode) => {
+          subMode = val
+        }} />
+
+      {#if hardwareSummary}
+        <div
+          class="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-muted/40 px-2.5 py-1 font-technical text-xs text-muted-foreground tabular-nums">
+          <CpuIcon class="size-3.5 shrink-0 text-foreground/70" />
+          <span>{hardwareSummary}</span>
+        </div>
+      {/if}
+    </div>
 
     <div class="flex items-center gap-2">
       <Button type="button" variant="outline" size="sm" onclick={onOpenHubCredentials}>
@@ -296,9 +445,9 @@ function triggerHubDownload(): void {
           type="button"
           variant="outline"
           size="sm"
-          disabled={discoverQuery.isFetching}
-          onclick={() => void discoverQuery.refetch()}>
-          {#if discoverQuery.isFetching}
+          disabled={discoverQuery.isFetching || manualRefreshing}
+          onclick={() => void handleForceRefresh()}>
+          {#if discoverQuery.isFetching || manualRefreshing}
             <Spinner data-icon="inline-start" />
           {:else}
             <RefreshCwIcon data-icon="inline-start" />
@@ -314,10 +463,98 @@ function triggerHubDownload(): void {
   {/if}
 
   {#if subMode === 'curated'}
-    <!-- Mode 1: Engine Compatible List -->
+    <!-- Extensible Category & Engine Bar + Filters -->
     <div class="flex flex-col gap-3 rounded-lg border border-border bg-card/50 p-3">
+      <!-- Category & Engine pills (auto-expands for future text/image/video & engines) -->
+      {#if availableCategories.length > 1 || engineSummaries.length > 0 || availableTasks.length > 0}
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2.5">
+          <div class="flex flex-wrap items-center gap-1.5">
+            {#if availableCategories.length > 1}
+              <Button
+                type="button"
+                size="xs"
+                variant={categoryFilter === 'all' ? 'default' : 'ghost'}
+                onclick={() => {
+                  categoryFilter = 'all'
+                  taskFilter = 'all'
+                }}>
+                {m.workers_discover_category_all()}
+              </Button>
+              {#each availableCategories as cat (cat.value)}
+                <Button
+                  type="button"
+                  size="xs"
+                  variant={categoryFilter === cat.value ? 'default' : 'ghost'}
+                  onclick={() => {
+                    categoryFilter = cat.value
+                    taskFilter = 'all'
+                  }}>
+                  <span>{categoryLabel(cat.value)}</span>
+                  <span class="ml-1 font-technical text-[11px] opacity-70 tabular-nums">{cat.count}</span>
+                </Button>
+              {/each}
+              <span class="mx-1 h-4 w-px bg-border" aria-hidden="true"></span>
+            {/if}
+
+            <!-- Task sub-chips -->
+            <Button
+              type="button"
+              size="xs"
+              variant={taskFilter === 'all' ? 'secondary' : 'ghost'}
+              onclick={() => (taskFilter = 'all')}>
+              {m.workers_discover_all_tasks()}
+            </Button>
+            {#each availableTasks as t (t.value)}
+              <Button
+                type="button"
+                size="xs"
+                variant={taskFilter === t.value ? 'secondary' : 'ghost'}
+                class="font-technical uppercase"
+                onclick={() => (taskFilter = t.value)}>
+                <span>{t.value}</span>
+                <span class="ml-1 text-[11px] opacity-70 tabular-nums">{t.count}</span>
+              </Button>
+            {/each}
+          </div>
+
+          <!-- Engine pills -->
+          {#if engineSummaries.length > 1}
+            <div class="flex flex-wrap items-center gap-1">
+              <Button
+                type="button"
+                size="xs"
+                variant={engineFilter === 'all' ? 'secondary' : 'ghost'}
+                onclick={() => (engineFilter = 'all')}>
+                {m.workers_discover_engine_all()}
+              </Button>
+              {#each engineSummaries as eng (eng.engine_id)}
+                <Button
+                  type="button"
+                  size="xs"
+                  variant={engineFilter === eng.engine_id ? 'secondary' : 'ghost'}
+                  class="font-technical"
+                  onclick={() => (engineFilter = eng.engine_id)}>
+                  {eng.display_name}
+                  {#if eng.installed_version}
+                    <span class="ml-1 opacity-70">{eng.installed_version}</span>
+                  {/if}
+                </Button>
+              {/each}
+            </div>
+          {:else if engineSummaries.length === 1}
+            <Badge variant="outline" class="font-technical text-[11px]">
+              {engineSummaries[0].display_name}
+              {#if engineSummaries[0].installed_version || discoverData?.engine_tag}
+                · {engineSummaries[0].installed_version || discoverData?.engine_tag}
+              {/if}
+            </Badge>
+          {/if}
+        </div>
+      {/if}
+
+      <!-- Search + Secondary Filters + Sort -->
       <div class="flex flex-wrap items-center gap-2.5">
-        <div class="relative min-w-48 flex-1 sm:max-w-64">
+        <div class="relative min-w-48 flex-1 sm:max-w-72">
           <SearchIcon
             class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
           <Input
@@ -327,22 +564,6 @@ function triggerHubDownload(): void {
             bind:value={queryText} />
         </div>
 
-        <Select.Root
-          type="single"
-          value={taskFilter}
-          onValueChange={(val: string) => {
-            taskFilter = val
-          }}>
-          <Select.Trigger class="w-32 text-xs" aria-label={m.workers_discover_filter_task()}>
-            {taskFilter === 'all' ? m.workers_discover_all_tasks() : taskFilter.toUpperCase()}
-          </Select.Trigger>
-          <Select.Content>
-            <Select.Item value="all">{m.workers_discover_all_tasks()}</Select.Item>
-            <Select.Item value="tts">TTS</Select.Item>
-            <Select.Item value="asr">ASR</Select.Item>
-          </Select.Content>
-        </Select.Root>
-
         {#if availableLanguages.length > 0 || languageFilter !== 'all'}
           <Select.Root
             type="single"
@@ -350,7 +571,7 @@ function triggerHubDownload(): void {
             onValueChange={(val: string) => {
               languageFilter = val
             }}>
-            <Select.Trigger class="w-36 text-xs" aria-label={m.workers_discover_filter_language()}>
+            <Select.Trigger class="w-32 text-xs" aria-label={m.workers_discover_filter_language()}>
               {languageFilter === 'all' ? m.workers_discover_all_languages() : languageFilter}
             </Select.Trigger>
             <Select.Content>
@@ -362,6 +583,31 @@ function triggerHubDownload(): void {
           </Select.Root>
         {/if}
 
+        <Select.Root
+          type="single"
+          value={sortOrder}
+          onValueChange={(val: string) => {
+            sortOrder = val as DiscoverSortOrder
+          }}>
+          <Select.Trigger class="w-36 text-xs" aria-label={m.workers_discover_sort_aria()}>
+            {#if sortOrder === 'newest'}
+              {m.workers_discover_sort_newest()}
+            {:else if sortOrder === 'smallest'}
+              {m.workers_discover_sort_smallest()}
+            {:else if sortOrder === 'name'}
+              {m.workers_discover_sort_name()}
+            {:else}
+              {m.workers_discover_sort_recommended()}
+            {/if}
+          </Select.Trigger>
+          <Select.Content>
+            <Select.Item value="recommended">{m.workers_discover_sort_recommended()}</Select.Item>
+            <Select.Item value="newest">{m.workers_discover_sort_newest()}</Select.Item>
+            <Select.Item value="smallest">{m.workers_discover_sort_smallest()}</Select.Item>
+            <Select.Item value="name">{m.workers_discover_sort_name()}</Select.Item>
+          </Select.Content>
+        </Select.Root>
+
         <label class="flex cursor-pointer items-center gap-2 px-1 text-xs text-foreground">
           <Switch bind:checked={streamingOnly} />
           <span>{m.workers_discover_streaming_only()}</span>
@@ -369,13 +615,23 @@ function triggerHubDownload(): void {
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2.5">
-        <SegmentedControl
-          options={fitFilterOptions}
-          value={fitFilter}
-          ariaLabel={m.workers_discover_fit_filter_aria()}
-          onValueChange={(val: DiscoverFitFilter) => {
-            fitFilter = val
-          }} />
+        <div class="flex flex-wrap items-center gap-3">
+          <SegmentedControl
+            options={fitFilterOptions}
+            value={fitFilter}
+            ariaLabel={m.workers_discover_fit_filter_aria()}
+            onValueChange={(val: DiscoverFitFilter) => {
+              fitFilter = val
+            }} />
+
+          {#if unavailableCount > 0 && fitFilter !== 'all'}
+            <label class="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+              <Checkbox bind:checked={showUnavailable} />
+              <span>{m.workers_discover_show_unavailable({ count: unavailableCount })}</span>
+            </label>
+          {/if}
+        </div>
+
         {#if discoverData}
           <span class="font-technical text-xs text-muted-foreground tabular-nums">
             {m.workers_discover_count_shown({ shown: filteredDiscoverItems.length, total: allDiscoverItems.length })}
@@ -398,16 +654,21 @@ function triggerHubDownload(): void {
     {/if}
 
     {#if discoverQuery.isPending}
+      <div class="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+        <Skeleton class="h-36 w-full rounded-lg" />
+        <Skeleton class="h-36 w-full rounded-lg" />
+        <Skeleton class="h-36 w-full rounded-lg" />
+      </div>
       <div class="flex flex-col gap-3 border-y py-4">
-        <Skeleton class="h-20 w-full" />
-        <Skeleton class="h-20 w-full" />
+        <Skeleton class="h-16 w-full" />
+        <Skeleton class="h-16 w-full" />
       </div>
     {:else if discoverQuery.isError}
       <RequestFailure
         title={m.workers_discover_load_failed()}
         message={localizeBackendErrorMessage(discoverQuery.error)}
-        retry={() => discoverQuery.refetch()}
-        retrying={discoverQuery.isFetching} />
+        retry={() => void handleForceRefresh()}
+        retrying={discoverQuery.isFetching || manualRefreshing} />
     {:else if filteredDiscoverItems.length === 0}
       <div class="flex flex-col items-start gap-2 border-y py-8 text-sm text-muted-foreground">
         <p>{m.workers_discover_empty()}</p>
@@ -418,16 +679,149 @@ function triggerHubDownload(): void {
         {/if}
       </div>
     {:else}
+      <!-- Featured Shelf: Per-category newly released models that run smoothly on THIS hardware -->
+      {#if featuredItems.length > 0}
+        <section class="flex flex-col gap-3" data-slot="discover-featured-shelf">
+          <div class="flex items-center gap-2">
+            <SparklesIcon class="size-4 text-primary" />
+            <h2 class="text-sm font-semibold text-foreground">{m.workers_discover_featured_title()}</h2>
+          </div>
+
+          <div class="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {#each featuredItems as item (item.family)}
+              {@const pkg = resolveSelectedPackage(item)}
+              {@const pkgFiles = pkg ? buildFilesFromDiscoverPackage(item, pkg) : null}
+              {@const activeFit = pkg?.hardware_fit ?? item.hardware_fit}
+              {@const vramBar = vramUsageRatio(activeFit)}
+              {@const releaseDate = formatShortReleaseDate(item.released_at)}
+              {@const activeJob = pkg ? activeJobByModelKey[`${item.engine_id}::${pkg.worker_model_id}`] : undefined}
+              {@const isInstalled =
+                (pkg != null && Boolean(installedKeys[`${item.engine_id}::${pkg.worker_model_id}`])) ||
+                (item.source_repo != null && Boolean(installedKeys[`repo::${item.source_repo}`]))}
+
+              <article
+                class="flex flex-col justify-between gap-3 rounded-lg border border-border/80 bg-card p-3.5 transition-colors hover:border-border"
+                data-featured-family={item.family}>
+                <div class="space-y-2">
+                  <div class="flex items-start justify-between gap-2">
+                    <div class="min-w-0">
+                      <h3 class="truncate text-sm font-semibold text-foreground">{item.display_name}</h3>
+                      <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                        {#each item.tasks.slice(0, 3) as task (task)}
+                          <Badge variant="outline" class="font-technical text-[10px] uppercase">{task}</Badge>
+                        {/each}
+                        {#if pkg?.quant}
+                          <Badge variant="secondary" class="font-technical text-[10px] uppercase">{pkg.quant}</Badge>
+                        {/if}
+                        {#if hasCnMirror(pkg)}
+                          <Badge variant="secondary" class="text-[10px]">{m.workers_discover_mirror_cn_badge()}</Badge>
+                        {/if}
+                      </div>
+                    </div>
+                    {#if releaseDate}
+                      <span class="shrink-0 font-technical text-[11px] text-muted-foreground tabular-nums">
+                        {releaseDate}
+                      </span>
+                    {/if}
+                  </div>
+
+                  {#if item.description}
+                    <p class="line-clamp-2 text-xs text-muted-foreground">{item.description}</p>
+                  {/if}
+
+                  {#if pkg}
+                    <div class="space-y-1 pt-0.5">
+                      <div
+                        class="flex items-center justify-between font-technical text-[11px] text-muted-foreground tabular-nums">
+                        <span>{formatPackageSize(pkg)}</span>
+                        {#if vramBar}
+                          <span>
+                            {m.workers_card_est_vram_short({ bytes: formatBytes(activeFit.estimated_vram_bytes) })}
+                            ({vramBar.actualPercent}%)
+                          </span>
+                        {/if}
+                      </div>
+                      {#if vramBar}
+                        <div class="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                          <div
+                            class={['h-full rounded-full transition-all', vramBarColor(vramBar.tone)]}
+                            style={`width: ${vramBar.barPercent}%`}>
+                          </div>
+                        </div>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+
+                <div class="flex items-center justify-between gap-2 border-t border-border/60 pt-2.5">
+                  {#if pkg?.source_repo || item.source_repo}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onclick={() =>
+                        onOpenModelCard({
+                          hub: 'huggingface',
+                          repo_id: (pkg?.source_repo ?? item.source_repo)!,
+                          revision: pkg?.source_revision ?? undefined,
+                          engine_family: item.family,
+                          display_name: item.display_name,
+                          discoverItem: item,
+                        })}>
+                      <BookOpenIcon data-icon="inline-start" />{m.workers_models_action_card()}
+                    </Button>
+                  {:else}
+                    <span></span>
+                  {/if}
+
+                  {#if isInstalled}
+                    <Badge variant="secondary" class="gap-1 text-xs">
+                      <CheckIcon class="size-3" />{m.workers_discover_installed_badge()}
+                    </Badge>
+                  {:else if activeJob}
+                    {@const pct = downloadProgressPercent(activeJob.downloaded_bytes, activeJob.total_bytes)}
+                    <Button type="button" variant="outline" size="xs" onclick={() => onGoToDownloads?.()}>
+                      <Spinner data-icon="inline-start" />
+                      <span class="font-technical tabular-nums">
+                        {activeJob.status === 'queued' || pct == null
+                          ? m.workers_discover_queued_badge()
+                          : m.workers_discover_downloading_badge({ percent: pct })}
+                      </span>
+                    </Button>
+                  {:else if pkg}
+                    <Button
+                      type="button"
+                      size="xs"
+                      disabled={!isOnline || !pkgFiles?.ok}
+                      onclick={() => onDownloadPackage(item, pkg)}>
+                      <DownloadIcon data-icon="inline-start" />{m.workers_discover_download_action()}
+                    </Button>
+                  {/if}
+                </div>
+              </article>
+            {/each}
+          </div>
+        </section>
+      {/if}
+
+      <!-- Full Compact List -->
       <div class="divide-y divide-border border-y">
         {#each filteredDiscoverItems as item (item.family)}
           {@const selectedPkg = resolveSelectedPackage(item)}
           {@const selectedPkgFiles = selectedPkg ? buildFilesFromDiscoverPackage(item, selectedPkg) : null}
           {@const activeFit = selectedPkg?.hardware_fit ?? item.hardware_fit}
           {@const fitMeta = hardwareFitPresentation(activeFit.tier)}
+          {@const vramBar = vramUsageRatio(activeFit)}
           {@const licMeta = licenseClassPresentation(item.license_class)}
+          {@const releaseDate = formatShortReleaseDate(item.released_at)}
+          {@const activeJob = selectedPkg
+            ? activeJobByModelKey[`${item.engine_id}::${selectedPkg.worker_model_id}`]
+            : undefined}
           {@const isInstalled =
             (selectedPkg != null && Boolean(installedKeys[`${item.engine_id}::${selectedPkg.worker_model_id}`])) ||
             (item.source_repo != null && Boolean(installedKeys[`repo::${item.source_repo}`]))}
+          {@const effectiveRepo = selectedPkg?.source_repo ?? item.source_repo}
+          {@const pkgDownloadable = selectedPkg ? isPackageDownloadable(item, selectedPkg) : false}
 
           <article class="flex flex-col gap-3 py-4" data-discover-family={item.family}>
             <div class="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
@@ -436,11 +830,27 @@ function triggerHubDownload(): void {
                   <h3 class="text-sm font-semibold text-foreground">{item.display_name}</h3>
                   <Badge variant="outline" class="font-technical text-[11px]">{item.engine_id}</Badge>
 
+                  {#if item.featured}
+                    <Badge variant="default" class="gap-1 text-[11px]">
+                      <SparklesIcon class="size-3" />{m.workers_discover_featured_badge()}
+                    </Badge>
+                  {/if}
+
                   {#if fitMeta.tier === 'recommended' || fitMeta.tier === 'insufficient_memory'}
                     <StatusIndicator compact tone={fitMeta.tone} label={fitMeta.label} />
                   {:else}
                     <Badge variant={fitMeta.tier === 'compatible' ? 'secondary' : 'outline'} class="text-[11px]">
                       {fitMeta.label}
+                    </Badge>
+                  {/if}
+
+                  {#if hasCnMirror(selectedPkg)}
+                    <Badge variant="secondary" class="text-[11px]">{m.workers_discover_mirror_cn_badge()}</Badge>
+                  {/if}
+
+                  {#if selectedPkg && !pkgDownloadable && selectedPkg.download_block_reason}
+                    <Badge variant="outline" class="text-[11px] text-muted-foreground">
+                      {m.workers_discover_unsupported_badge()}
                     </Badge>
                   {/if}
 
@@ -465,16 +875,33 @@ function triggerHubDownload(): void {
                   <p class="text-xs text-muted-foreground">{item.description}</p>
                 {/if}
 
-                <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-                  {#if item.source_repo}
-                    <TechnicalValue value={item.source_repo} />
+                <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted-foreground">
+                  {#if effectiveRepo}
+                    <TechnicalValue value={effectiveRepo} />
                   {/if}
-                  <span class="font-technical tabular-nums">
-                    {m.workers_card_est_vram_short({ bytes: formatBytes(activeFit.estimated_vram_bytes) })}
-                    {#if activeFit.available_memory_bytes != null}
-                      / {formatBytes(activeFit.available_memory_bytes)}
-                    {/if}
-                  </span>
+                  {#if releaseDate}
+                    <span class="font-technical tabular-nums">
+                      {m.workers_discover_released_label({ date: releaseDate })}
+                    </span>
+                  {/if}
+                  {#if activeFit.tier !== 'size_unknown' && activeFit.estimated_vram_bytes > 0}
+                    <span class="inline-flex items-center gap-2 font-technical tabular-nums">
+                      <span>
+                        {m.workers_card_est_vram_short({ bytes: formatBytes(activeFit.estimated_vram_bytes) })}
+                        {#if activeFit.available_memory_bytes != null}
+                          / {formatBytes(activeFit.available_memory_bytes)}
+                        {/if}
+                      </span>
+                      {#if vramBar}
+                        <span class="inline-block h-1.5 w-14 overflow-hidden rounded-full bg-muted align-middle">
+                          <span
+                            class={['block h-full rounded-full', vramBarColor(vramBar.tone)]}
+                            style={`width: ${vramBar.barPercent}%`}>
+                          </span>
+                        </span>
+                      {/if}
+                    </span>
+                  {/if}
                 </div>
 
                 <div class="flex flex-wrap items-center gap-1.5 text-xs">
@@ -490,7 +917,7 @@ function triggerHubDownload(): void {
                 </div>
               </div>
 
-              <!-- Package picker + Card + Download / Install Engine CTA -->
+              <!-- Package picker + Card + Inline Download / Progress / Install Engine CTA -->
               <div class="flex flex-wrap items-center gap-2">
                 {#if item.packages.length > 1 && selectedPkg}
                   <Select.Root
@@ -498,27 +925,30 @@ function triggerHubDownload(): void {
                     value={selectedPkg.package_id}
                     onValueChange={(val: string) => setSelectedPackage(item.family, val)}>
                     <Select.Trigger
-                      class="w-auto min-w-44 max-w-full gap-2 text-xs"
+                      class="w-auto min-w-48 max-w-full gap-2 text-xs"
                       aria-label={m.workers_discover_package_aria()}>
-                      <span class="truncate">
-                        {selectedPkg.label || selectedPkg.package_id} ({formatBytes(selectedPkg.weight_bytes)})
+                      <span class="truncate font-technical tabular-nums">
+                        {selectedPkg.label || selectedPkg.package_id} ({formatPackageSize(selectedPkg)})
                       </span>
                     </Select.Trigger>
                     <Select.Content>
                       {#each item.packages as pkg (pkg.package_id)}
                         <Select.Item value={pkg.package_id}>
-                          {pkg.label || pkg.package_id} · {formatBytes(pkg.weight_bytes)}
+                          {pkg.label || pkg.package_id} · {formatPackageSize(pkg)}
+                          {#if !isPackageDownloadable(item, pkg)}
+                            · {m.workers_discover_unsupported_badge()}
+                          {/if}
                         </Select.Item>
                       {/each}
                     </Select.Content>
                   </Select.Root>
                 {:else if selectedPkg}
                   <span class="font-technical text-xs text-muted-foreground tabular-nums">
-                    {selectedPkg.quant ? `${selectedPkg.quant} · ` : ''}{formatBytes(selectedPkg.weight_bytes)}
+                    {selectedPkg.quant ? `${selectedPkg.quant.toUpperCase()} · ` : ''}{formatPackageSize(selectedPkg)}
                   </span>
                 {/if}
 
-                {#if item.source_repo}
+                {#if effectiveRepo}
                   <Button
                     type="button"
                     variant="outline"
@@ -526,8 +956,9 @@ function triggerHubDownload(): void {
                     onclick={() =>
                       onOpenModelCard({
                         hub: 'huggingface',
-                        repo_id: item.source_repo!,
-                        engine_family: item.engine_id,
+                        repo_id: effectiveRepo,
+                        revision: selectedPkg?.source_revision ?? undefined,
+                        engine_family: item.family,
                         display_name: item.display_name,
                         discoverItem: item,
                       })}>
@@ -542,6 +973,16 @@ function triggerHubDownload(): void {
                     href={`${resolve('/workers/[id]', { id: worker.id })}?view=overview#worker-components`}>
                     <WrenchIcon data-icon="inline-start" />{m.workers_discover_install_engine_action()}
                   </Button>
+                {:else if activeJob}
+                  {@const pct = downloadProgressPercent(activeJob.downloaded_bytes, activeJob.total_bytes)}
+                  <Button type="button" variant="outline" size="sm" onclick={() => onGoToDownloads?.()}>
+                    <Spinner data-icon="inline-start" />
+                    <span class="font-technical tabular-nums">
+                      {activeJob.status === 'queued' || pct == null
+                        ? m.workers_discover_queued_badge()
+                        : m.workers_discover_downloading_badge({ percent: pct })}
+                    </span>
+                  </Button>
                 {:else if selectedPkg}
                   <Button
                     type="button"
@@ -554,15 +995,20 @@ function triggerHubDownload(): void {
                 {/if}
               </div>
             </div>
+
             {#if !fitMeta.requiresEngineInstall && selectedPkg && selectedPkgFiles && !selectedPkgFiles.ok}
-              <p class="text-xs text-muted-foreground">{downloadFileBlockMessage(selectedPkgFiles.reason)}</p>
+              <p class="text-xs text-muted-foreground">
+                {selectedPkg.download_block_reason && selectedPkg.download_block_reason !== 'metadata_missing'
+                  ? selectedPkg.download_block_reason
+                  : downloadFileBlockMessage(selectedPkgFiles.reason)}
+              </p>
             {/if}
           </article>
         {/each}
       </div>
     {/if}
   {:else}
-    <!-- Mode 2: Search Model Hub (Hugging Face / ModelScope) -->
+    <!-- Mode 2: Search Model Hub (ModelScope / Hugging Face) -->
     <form
       class="flex flex-col gap-4 rounded-lg border border-border bg-card/50 p-4"
       data-slot="hub-resolve-form"
@@ -590,7 +1036,7 @@ function triggerHubDownload(): void {
             class="font-technical text-xs"
             disabled={hubResolving}
             bind:value={hubRepoId}
-            placeholder="hexgrad/Kokoro-82M" />
+            placeholder="audio-cpp/audio.cpp-gguf" />
         </Field.Field>
 
         <Field.Field>

@@ -69,8 +69,9 @@ export const DEFAULT_DISCOVER_FIT_FILTER: DiscoverFitFilter = 'suitable'
 export const HARDWARE_FIT_ORDER: Record<HardwareFitTier, number> = {
   recommended: 0,
   compatible: 1,
-  insufficient_memory: 2,
-  engine_unavailable: 3,
+  size_unknown: 2,
+  insufficient_memory: 3,
+  engine_unavailable: 4,
 }
 
 export function matchesDiscoverFitFilter(tier: HardwareFitTier, filter: DiscoverFitFilter): boolean {
@@ -122,7 +123,117 @@ export function hardwareFitPresentation(tier: HardwareFitTier, locale: Locale = 
         requiresSoftConfirm: false,
         requiresEngineInstall: true,
       }
+    case 'size_unknown':
+      return {
+        tier,
+        tone: 'neutral',
+        label: m.workers_fit_size_unknown({}, options),
+        requiresSoftConfirm: false,
+        requiresEngineInstall: false,
+      }
   }
+}
+
+export interface VramUsageBarInfo {
+  /** Clamped 0–100 width percentage for the visual bar. */
+  barPercent: number
+  /** Actual usage percentage (may exceed 100 when OOM). */
+  actualPercent: number
+  tone: 'healthy' | 'warning' | 'destructive' | 'neutral'
+}
+
+export function vramUsageRatio(fit: {
+  tier: HardwareFitTier
+  estimated_vram_bytes: number
+  available_memory_bytes?: number | null
+}): VramUsageBarInfo | null {
+  if (fit.tier === 'size_unknown' || fit.estimated_vram_bytes <= 0) return null
+  const avail = fit.available_memory_bytes
+  if (!avail || avail <= 0) return null
+  const actualPercent = Math.round((fit.estimated_vram_bytes / avail) * 100)
+  const barPercent = Math.min(100, Math.max(4, actualPercent))
+  const tone: VramUsageBarInfo['tone'] =
+    actualPercent > 100 ? 'destructive' : actualPercent > 80 ? 'warning' : 'healthy'
+  return { barPercent, actualPercent, tone }
+}
+
+export function isPackageDownloadable(item: DiscoverModelItem, pkg: DiscoverModelPackage): boolean {
+  if (typeof pkg.downloadable === 'boolean') return pkg.downloadable
+  return buildFilesFromDiscoverPackage(item, pkg).ok
+}
+
+export function isItemDownloadable(item: DiscoverModelItem): boolean {
+  if (typeof item.downloadable === 'boolean') return item.downloadable
+  return item.packages.some((pkg) => isPackageDownloadable(item, pkg))
+}
+
+export function pickDefaultDiscoverPackage(item: DiscoverModelItem): DiscoverModelPackage | null {
+  if (item.packages.length === 0) return null
+  const downloadablePkgs = item.packages.filter((pkg) => isPackageDownloadable(item, pkg))
+  const pool = downloadablePkgs.length > 0 ? downloadablePkgs : item.packages
+  return (
+    pool.find((p) => p.is_default && p.hardware_fit.tier === 'recommended') ??
+    pool.find((p) => p.is_default && p.hardware_fit.tier === 'compatible') ??
+    pool.find((p) => p.hardware_fit.tier === 'recommended') ??
+    pool.find((p) => p.hardware_fit.tier === 'compatible') ??
+    pool.find((p) => p.is_default) ??
+    pool[0]
+  )
+}
+
+export type DiscoverSortOrder = 'recommended' | 'newest' | 'smallest' | 'name'
+
+export function sortDiscoverItems(items: readonly DiscoverModelItem[], sort: DiscoverSortOrder): DiscoverModelItem[] {
+  const copy = items.slice()
+  const parseTs = (iso?: string | null): number => {
+    if (!iso) return 0
+    const ms = Date.parse(iso)
+    return Number.isFinite(ms) ? ms : 0
+  }
+  const minWeight = (item: DiscoverModelItem): number => {
+    const pkg = pickDefaultDiscoverPackage(item)
+    return pkg && pkg.weight_bytes > 0 ? pkg.weight_bytes : Number.MAX_SAFE_INTEGER
+  }
+  switch (sort) {
+    case 'newest':
+      copy.sort(
+        (a, b) => parseTs(b.released_at) - parseTs(a.released_at) || a.display_name.localeCompare(b.display_name),
+      )
+      break
+    case 'smallest':
+      copy.sort((a, b) => minWeight(a) - minWeight(b) || a.display_name.localeCompare(b.display_name))
+      break
+    case 'name':
+      copy.sort((a, b) => a.display_name.localeCompare(b.display_name))
+      break
+    case 'recommended':
+    default:
+      copy.sort((a, b) => {
+        const featDiff = Number(Boolean(b.featured)) - Number(Boolean(a.featured))
+        if (featDiff !== 0) return featDiff
+        const rankDiff = (a.featured_rank ?? 9999) - (b.featured_rank ?? 9999)
+        if (rankDiff !== 0) return rankDiff
+        const dlDiff = Number(isItemDownloadable(b)) - Number(isItemDownloadable(a))
+        if (dlDiff !== 0) return dlDiff
+        const fitDiff = HARDWARE_FIT_ORDER[a.hardware_fit.tier] - HARDWARE_FIT_ORDER[b.hardware_fit.tier]
+        if (fitDiff !== 0) return fitDiff
+        const tsDiff = parseTs(b.released_at) - parseTs(a.released_at)
+        if (tsDiff !== 0) return tsDiff
+        return a.display_name.localeCompare(b.display_name)
+      })
+      break
+  }
+  return copy
+}
+
+export function formatShortReleaseDate(iso: string | null | undefined): string | null {
+  if (!iso) return null
+  const trimmed = iso.trim()
+  const match = /^(\d{4}-\d{2}-\d{2})/.exec(trimmed)
+  if (match) return match[1]
+  const parsed = Date.parse(trimmed)
+  if (!Number.isFinite(parsed)) return null
+  return new Date(parsed).toISOString().slice(0, 10)
 }
 
 // ── License Presentation ──
@@ -345,7 +456,8 @@ export function buildFilesFromDiscoverPackage(
   item: DiscoverModelItem,
   pkg: DiscoverModelPackage,
 ): ResolvedDownloadFiles {
-  const revision = 'main'
+  const effectiveRepo = pkg.source_repo ?? item.source_repo ?? null
+  const revision = pkg.source_revision?.trim() || 'main'
   const files: ModelDownloadFile[] = []
   let sawMissingChecksum = false
 
@@ -370,8 +482,8 @@ export function buildFilesFromDiscoverPackage(
       candidateUrls = rawFile.candidate_urls.filter((u): u is string => typeof u === 'string' && Boolean(u.trim()))
     } else if (typeof rawFile.url === 'string' && rawFile.url.trim()) {
       candidateUrls = [rawFile.url.trim()]
-    } else if (item.source_repo) {
-      candidateUrls = [buildHubCandidateUrl('huggingface', item.source_repo, revision, hubPath)]
+    } else if (effectiveRepo) {
+      candidateUrls = [buildHubCandidateUrl('huggingface', effectiveRepo, revision, hubPath)]
     }
     files.push({ file_key: fileKey, size_bytes: sizeBytes, checksum, candidate_urls: candidateUrls, hub_path: hubPath })
   }
