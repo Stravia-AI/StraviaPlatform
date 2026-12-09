@@ -80,13 +80,13 @@ impl HookSession for MediaPlanningSession {
             }
             return Ok(ActionBatch::default());
         }
-        if let HookEvent::ClientOutput { response, .. } = &event {
-            if self.media_results.is_empty() {
+        if let HookEvent::ClientOutput { .. } = &event {
+            let turn_ids = collect_trusted_media_turn_ids(&self.media_results);
+            if turn_ids.is_empty() {
                 return Ok(ActionBatch::default());
             }
-            let response = record_trusted_media_results(response, &self.media_results);
             return Ok(ActionBatch::one(HookAction::PatchResponse(
-                ResponsePatch::ReplaceCanonical(Box::new(response)),
+                ResponsePatch::SetTrustedMediaTurnIds(turn_ids),
             )));
         }
         let HookEvent::Request {
@@ -415,12 +415,8 @@ fn materialize_media_turns(
     turn_ids
 }
 
-fn record_trusted_media_results(
-    response: &stravia_runtime_contract::protocol::ir::AiResponse,
-    media_results: &[serde_json::Value],
-) -> stravia_runtime_contract::protocol::ir::AiResponse {
-    let mut response = response.clone();
-    response.trusted_media_turn_ids = media_results
+fn collect_trusted_media_turn_ids(media_results: &[serde_json::Value]) -> Vec<String> {
+    media_results
         .iter()
         .filter_map(|result| {
             let path = result.get("path")?.as_str()?;
@@ -428,8 +424,7 @@ fn record_trusted_media_results(
                 .ok()
                 .map(|turn_id| turn_id.as_str().to_owned())
         })
-        .collect();
-    response
+        .collect()
 }
 
 fn classify_targets(model: &Route) -> (Vec<String>, Vec<String>, Vec<String>) {
@@ -519,29 +514,18 @@ mod tests {
     }
 
     #[test]
-    fn media_result_records_trusted_turn_without_client_extension() {
-        let mut response =
-            stravia_runtime_contract::protocol::ir::AiResponse::new("response", "model");
-        response.push_output_text("answer");
-        let projected = record_trusted_media_results(
-            &response,
-            &[serde_json::json!({
-                "path": "stravia://turns/abcdefghijklmnopqrstuvwxyzab",
-                "completion": "complete",
+    fn media_result_collects_trusted_turn_ids_without_client_extension() {
+        let turn_ids = collect_trusted_media_turn_ids(&[serde_json::json!({
+            "path": "stravia://turns/abcdefghijklmnopqrstuvwxyzab",
+            "completion": "complete",
+            "artifacts": [],
+            "report": {
+                "answer": "details",
                 "artifacts": [],
-                "report": {
-                    "answer": "details",
-                    "artifacts": [],
-                    "limitations": []
-                }
-            })],
-        );
-        assert_eq!(
-            projected.trusted_media_turn_ids,
-            vec!["abcdefghijklmnopqrstuvwxyzab"]
-        );
-        assert_eq!(projected.items.len(), 1);
-        assert_eq!(projected.items[0].output_text_ref(), Some("answer"));
+                "limitations": []
+            }
+        })]);
+        assert_eq!(turn_ids, vec!["abcdefghijklmnopqrstuvwxyzab"]);
     }
 
     #[test]

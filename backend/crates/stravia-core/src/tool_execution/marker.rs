@@ -22,6 +22,7 @@ pub(crate) struct DetachedPlatformExecution {
     call: PlatformToolCall,
     context: ToolExecutionContext,
     published_cancellation: CancellationToken,
+    abort_cancellation: Option<CancellationToken>,
     limit: std::time::Duration,
     accepted_at: tokio::time::Instant,
 }
@@ -50,9 +51,23 @@ impl DetachedPlatformExecution {
             call,
             context,
             published_cancellation,
+            abort_cancellation: None,
             limit,
             accepted_at: tokio::time::Instant::now(),
         }
+    }
+
+    /// 绑定引擎级中止令牌：仅当执行句柄在未完成交接前被丢弃时取消，
+    /// 不影响父 Run 的客户端断连或流发送通道。
+    pub(crate) fn with_abort_cancellation(mut self, abort: CancellationToken) -> Self {
+        let bounded = self.context.cancellation.child_token();
+        bounded.cancel_with(&abort);
+        self.context.cancellation = bounded;
+        let published = self.published_cancellation.child_token();
+        published.cancel_with(&abort);
+        self.published_cancellation = published;
+        self.abort_cancellation = Some(abort);
+        self
     }
 
     pub(crate) fn is_always_hidden(&self) -> bool {
@@ -166,6 +181,22 @@ pub(crate) struct PreparedMarkerExecution {
     model_turn_id: String,
 }
 
+struct AbortOnDrop(Option<CancellationToken>);
+
+impl AbortOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.take() {
+            token.cancel();
+        }
+    }
+}
+
 pub(crate) struct StartedMarkerDelivery {
     marker_reference: String,
     raw_result:
@@ -173,6 +204,7 @@ pub(crate) struct StartedMarkerDelivery {
     transformed_result:
         tokio::sync::oneshot::Sender<stravia_runtime_contract::hook::PlatformToolResult>,
     persisted: tokio::sync::oneshot::Receiver<Result<(), history_marker::HistoryMarkerError>>,
+    abort_guard: AbortOnDrop,
 }
 
 impl StartedMarkerDelivery {
@@ -198,18 +230,25 @@ impl StartedMarkerDelivery {
         self,
         result: Option<stravia_runtime_contract::hook::PlatformToolResult>,
     ) -> Result<(), history_marker::HistoryMarkerError> {
+        let Self {
+            marker_reference,
+            transformed_result,
+            persisted,
+            mut abort_guard,
+            ..
+        } = self;
+        // 已完成结果交接，解除孤儿中止守卫。
+        abort_guard.disarm();
         if let Some(result) = result {
-            self.transformed_result.send(result).map_err(|_| {
+            transformed_result.send(result).map_err(|_| {
                 history_marker::HistoryMarkerError::Storage(format!(
-                    "Platform delivery {} ended before processing its result",
-                    self.marker_reference
+                    "Platform delivery {marker_reference} ended before processing its result"
                 ))
             })?;
         }
-        self.persisted.await.map_err(|_| {
+        persisted.await.map_err(|_| {
             history_marker::HistoryMarkerError::Storage(format!(
-                "Platform delivery {} ended before persisting its result",
-                self.marker_reference
+                "Platform delivery {marker_reference} ended before persisting its result"
             ))
         })?
     }
@@ -438,6 +477,7 @@ impl Gateway {
             .map(|prepared| {
                 let marker_reference = prepared.marker_reference.clone();
                 let owner_id = prepared.owner_id.clone();
+                let abort_cancellation = prepared.execution.abort_cancellation.clone();
                 let store = Arc::clone(&self.history_markers);
                 let principal = principal.clone();
                 let task_marker_reference = marker_reference.clone();
@@ -499,6 +539,7 @@ impl Gateway {
                     raw_result,
                     transformed_result,
                     persisted,
+                    abort_guard: AbortOnDrop(abort_cancellation),
                 }
             })
             .collect()

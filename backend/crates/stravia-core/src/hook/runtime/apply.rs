@@ -100,10 +100,12 @@ pub(super) fn apply_response_actions(
     let original = response.clone();
     let mut staged = response.clone();
     let mut control = None;
-    let modified = batch
-        .actions
-        .iter()
-        .any(|action| matches!(action, HookAction::PatchResponse(_)));
+    let modified = batch.actions.iter().any(|action| {
+        matches!(
+            action,
+            HookAction::PatchResponse(patch) if patch.modifies_client_output()
+        )
+    });
 
     for action in batch.actions {
         match action {
@@ -182,6 +184,9 @@ pub(super) fn apply_response_patch(
             if !found {
                 return Err(format!("tool call not found: {call_id}"));
             }
+        }
+        ResponsePatch::SetTrustedMediaTurnIds(turn_ids) => {
+            response.trusted_media_turn_ids = turn_ids;
         }
     }
     Ok(())

@@ -1730,3 +1730,135 @@ async fn platform_tool_malformed_arguments_are_refused_at_execution() {
         result.content
     );
 }
+
+struct TrustedMediaMetadataSession(Vec<String>);
+
+#[async_trait]
+impl HookSession for TrustedMediaMetadataSession {
+    async fn handle(&mut self, event: HookEvent<'_>) -> Result<ActionBatch, String> {
+        if matches!(event, HookEvent::ClientOutput { .. }) {
+            return Ok(ActionBatch::one(HookAction::PatchResponse(
+                ResponsePatch::SetTrustedMediaTurnIds(self.0.clone()),
+            )));
+        }
+        Ok(ActionBatch::default())
+    }
+
+    fn requires_terminal_buffering(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn client_output_trusted_media_turn_ids_patch_is_not_counted_as_visible_modification() {
+    let turn_ids = vec!["abcdefghijklmnopqrstuvwxyzab".to_owned()];
+    let expected = turn_ids.clone();
+    let runtime = HookRuntime::new(vec![Arc::new(TestHook {
+        descriptor: HookDescriptor {
+            event_kinds: vec![EventKind::ClientOutput],
+            ..HookDescriptor::all("trusted-media-meta")
+        },
+        make: Arc::new(move || Box::new(TrustedMediaMetadataSession(turn_ids.clone()))),
+    })]);
+    let request = AiRequest::new("model", Vec::<AiItem>::new());
+    let mut run = runtime
+        .begin(session_context(), &request, ContextCompleteness::Full, 0)
+        .unwrap();
+    run.set_route(route_context());
+    assert!(!run.requires_terminal_buffering());
+    let mut response = AiResponse::new("response", "model");
+    response.push_output_text("visible answer");
+
+    let outcome = run.on_client_output_outcome(&mut response).await.unwrap();
+    assert!(
+        !outcome.modified,
+        "internal trusted_media_turn_ids metadata must not mark client output modified"
+    );
+    assert_eq!(response.trusted_media_turn_ids, expected);
+    assert_eq!(response.output_text(), "visible answer");
+}
+
+#[tokio::test]
+async fn early_abort_cancellation_cancels_abandoned_marker_delivery_on_drop() {
+    let directory = tempfile::tempdir().unwrap();
+    let gateway = crate::Gateway::new(crate::config::GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let runtime = HookRuntime::with_tools(
+        Vec::new(),
+        PlatformToolRegistry::new(vec![Arc::new(ControlledDeliveryTool {
+            entered: entered.clone(),
+            release: release.clone(),
+        })])
+        .unwrap(),
+    );
+    let context = session_context();
+    let principal = context.principal.clone();
+    let run_cancellation = context.cancellation.clone();
+    let run = runtime
+        .begin(
+            context,
+            &AiRequest::new("model", Vec::new()),
+            ContextCompleteness::Full,
+            0,
+        )
+        .unwrap();
+    let execution = run
+        .detached_platform_execution(
+            PlatformToolCall {
+                tool_id: ToolId::new("controlled-delivery"),
+                call: stravia_runtime_contract::protocol::ir::ToolCall {
+                    id: "early-abort-call".into(),
+                    name: "controlled_delivery".into(),
+                    arguments: "{}".into(),
+                },
+            },
+            stravia_runtime_contract::CancellationToken::new(),
+        )
+        .with_abort_cancellation(stravia_runtime_contract::CancellationToken::new());
+    let (marker, execution) = gateway
+        .prepare_marker_execution(&principal, execution, None, "turn".into(), None)
+        .await
+        .unwrap();
+    gateway
+        .history_markers
+        .publish(&principal, std::slice::from_ref(&marker.reference))
+        .await
+        .unwrap();
+    let delivery = gateway.start_history_marker_executions(principal.clone(), vec![execution]);
+    entered.notified().await;
+
+    // 仅丢弃未交接的早启执行句柄，不取消父 Run 令牌，也不释放工具阻塞。
+    drop(delivery);
+    assert!(
+        !run_cancellation.is_cancelled(),
+        "dropping an early delivery must not cancel the parent run token"
+    );
+
+    let restored = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        gateway
+            .history_markers
+            .wait_terminal(&principal, &marker.reference),
+    )
+    .await
+    .expect("abandoned early platform execution must cancel immediately instead of hanging")
+    .unwrap()
+    .unwrap();
+    let Some(crate::history_marker::HiddenHistorySegment::Platform {
+        result: ContentBlock::ToolResult {
+            content, is_error, ..
+        },
+        ..
+    }) = restored.segment
+    else {
+        panic!("published Marker must persist cancelled terminal segment");
+    };
+    assert_eq!(is_error, Some(true));
+    assert_eq!(content["error"]["code"], "cancelled");
+}

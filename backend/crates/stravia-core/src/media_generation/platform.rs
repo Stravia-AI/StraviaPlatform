@@ -308,6 +308,9 @@ impl PlatformTool for GenerateTool {
             PlatformExecutionPolicy::Bounded
         }
     }
+    fn parallel_safe(&self) -> bool {
+        true
+    }
     fn parameters(&self) -> Value {
         input_schema()
     }

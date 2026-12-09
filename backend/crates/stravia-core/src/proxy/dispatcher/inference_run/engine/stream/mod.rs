@@ -401,14 +401,27 @@ pub(super) async fn handle_model_turn_stream(input: ModelTurnStreamInput) -> Rou
                         aborted = true;
                         terminal_failure.get_or_insert_with(|| failure.public_stream_error());
                         // A commit already reached the wire, so there is no
-                        // preflight channel left to render the failure through.
-                        if !matches!(
-                            failure,
-                            LegFailure::Completion(CompletionFailure::AfterCommit(_))
-                        ) {
-                            preflight_failure.get_or_insert_with(|| {
-                                render_leg_failure(failure, &request, ingress, true, commit)
-                            });
+                        // preflight channel left to render the failure through,
+                        // but diagnostics must still be recorded internally.
+                        match failure {
+                            LegFailure::Completion(CompletionFailure::AfterCommit(message)) => {
+                                tracing::error!(
+                                    error = %message,
+                                    "inference hook failed after client output commit"
+                                );
+                                observer.record_response_failure(
+                                    crate::interaction_observation::FailureDiagnostic::platform(
+                                        "hook_failed",
+                                        message,
+                                        500,
+                                    ),
+                                );
+                            }
+                            failure => {
+                                preflight_failure.get_or_insert_with(|| {
+                                    render_leg_failure(failure, &request, ingress, true, commit)
+                                });
+                            }
                         }
                     }
                     Some(LegAdvance::Disrupted(progress)) => {

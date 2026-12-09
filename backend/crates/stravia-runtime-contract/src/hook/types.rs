@@ -201,6 +201,14 @@ pub enum ResponsePatch {
     SetReasoning(Option<String>),
     ReplaceItems(Vec<AiItem>),
     SetToolArguments { call_id: String, arguments: String },
+    /// 记录本轮已验证的媒体理解 Turn ID（仅内部 Generation Chain 持久化，不改变客户端可见输出）。
+    SetTrustedMediaTurnIds(Vec<String>),
+}
+
+impl ResponsePatch {
+    pub fn modifies_client_output(&self) -> bool {
+        !matches!(self, Self::SetTrustedMediaTurnIds(_))
+    }
 }
 
 #[derive(Debug, Clone)]

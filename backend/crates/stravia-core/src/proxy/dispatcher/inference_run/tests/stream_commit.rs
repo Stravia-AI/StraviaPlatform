@@ -1700,6 +1700,31 @@ async fn post_commit_hook_failures_end_the_stream_without_retry_or_response_chai
         assert_eq!(first_calls.load(Ordering::SeqCst), 1, "{}", failure.id());
         assert_eq!(fallback_calls.load(Ordering::SeqCst), 0, "{}", failure.id());
 
+        gateway
+            .observation
+            .flush()
+            .await
+            .expect("flush post-commit hook failure");
+        let recorded_failures = gateway
+            .observation
+            .client_errors(Default::default())
+            .await
+            .expect("post-commit hook failure diagnostics");
+        assert!(
+            recorded_failures.items.iter().any(|entry| {
+                entry.error.source.as_deref() == Some("platform")
+                    && entry.error.code.as_deref() == Some("hook_failed")
+                    && entry
+                        .error
+                        .message
+                        .as_deref()
+                        .is_some_and(|message| !message.is_empty())
+            }),
+            "{}: missing internal hook_failed diagnostic: {:?}",
+            failure.id(),
+            recorded_failures.items
+        );
+
         let response_id = body
             .lines()
             .filter_map(|line| line.strip_prefix("data: "))
@@ -1813,5 +1838,384 @@ async fn terminal_stream_hook_response_replaces_output_before_http_commit() {
     assert!(!body.contains("must not escape"), "{body}");
     assert_eq!(body.matches("[DONE]").count(), 1, "{body}");
     assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
+    close_test_gateway(gateway, data_dir).await;
+}
+
+struct PostCommitTrustedMediaHook(Vec<String>);
+struct PostCommitTrustedMediaSession(Vec<String>);
+
+impl stravia_runtime_contract::hook::Hook for PostCommitTrustedMediaHook {
+    fn descriptor(&self) -> stravia_runtime_contract::hook::HookDescriptor {
+        stravia_runtime_contract::hook::HookDescriptor {
+            event_kinds: vec![stravia_runtime_contract::hook::EventKind::ClientOutput],
+            ..stravia_runtime_contract::hook::HookDescriptor::all("post-commit-trusted-media")
+        }
+    }
+
+    fn create_session(
+        &self,
+        _context: &stravia_runtime_contract::hook::SessionContext,
+    ) -> Box<dyn stravia_runtime_contract::hook::HookSession> {
+        Box::new(PostCommitTrustedMediaSession(self.0.clone()))
+    }
+}
+
+#[async_trait]
+impl stravia_runtime_contract::hook::HookSession for PostCommitTrustedMediaSession {
+    async fn handle(
+        &mut self,
+        event: stravia_runtime_contract::hook::HookEvent<'_>,
+    ) -> Result<stravia_runtime_contract::hook::ActionBatch, String> {
+        if matches!(
+            event,
+            stravia_runtime_contract::hook::HookEvent::ClientOutput { .. }
+        ) {
+            return Ok(stravia_runtime_contract::hook::ActionBatch::one(
+                stravia_runtime_contract::hook::HookAction::PatchResponse(
+                    stravia_runtime_contract::hook::ResponsePatch::SetTrustedMediaTurnIds(
+                        self.0.clone(),
+                    ),
+                ),
+            ));
+        }
+        Ok(stravia_runtime_contract::hook::ActionBatch::default())
+    }
+
+    fn requires_terminal_buffering(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn post_commit_trusted_media_metadata_patch_completes_stream_without_after_commit_error() {
+    let trusted_turn_id = "abcdefghijklmnopqrstuvwxyzab".to_owned();
+    let (base_url, provider_calls) =
+        serve_sse_sequence(vec![openai_sse("committed media answer")]).await;
+    let data_dir = tempfile::tempdir().expect("temp data dir");
+    let config = crate::config::GatewayConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let gateway = Gateway::builder(config)
+        .hook(Arc::new(PostCommitTrustedMediaHook(vec![
+            trusted_turn_id.clone(),
+        ])))
+        .build()
+        .await
+        .expect("gateway init");
+    configure_route(&gateway, "trusted-media-stream", &[base_url]).await;
+
+    let response = execute_protocol_request(
+        gateway.clone(),
+        "trusted-media-stream",
+        OPEN_RESPONSES_2026_04_24,
+        "/v1/responses",
+        true,
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("stream body");
+    let body = String::from_utf8(body.to_vec()).expect("UTF-8 stream body");
+    assert!(body.contains("committed media answer"), "{body}");
+    assert!(body.contains("response.completed"), "{body}");
+    assert!(!body.contains("response.failed"), "{body}");
+    assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
+
+    gateway.observation.flush().await.expect("flush observation");
+    let failures = gateway
+        .observation
+        .client_errors(Default::default())
+        .await
+        .expect("client errors");
+    assert!(failures.items.is_empty(), "unexpected errors: {:?}", failures.items);
+
+    let response_id = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+        .find_map(|event| {
+            event
+                .pointer("/response/id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .expect("gateway response ID");
+    let api_key = gateway
+        .admin()
+        .list_api_keys()
+        .await
+        .expect("list test API keys")
+        .into_iter()
+        .next()
+        .expect("test API key");
+    let principal = stravia_runtime_contract::Principal::new(api_key.id);
+    let nodes = gateway
+        .turn_chains
+        .materialize(
+            &principal,
+            stravia_runtime_contract::turn_chain::TurnNodeKind::Response,
+            &stravia_runtime_contract::turn_chain::TurnNodeId::new(response_id),
+        )
+        .await
+        .expect("materialize persisted generation node");
+    let persisted = nodes.last().expect("persisted generation node");
+    assert_eq!(
+        persisted.payload["trusted_media_turn_ids"],
+        serde_json::json!([trusted_turn_id])
+    );
+    close_test_gateway(gateway, data_dir).await;
+}
+
+struct BlockingEarlyPlatformTool {
+    entered: Arc<tokio::sync::Notify>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl stravia_runtime_contract::hook::PlatformTool for BlockingEarlyPlatformTool {
+    fn id(&self) -> stravia_runtime_contract::hook::ToolId {
+        stravia_runtime_contract::hook::ToolId::new("blocking-early-tool")
+    }
+
+    fn external_name(&self) -> &str {
+        "BlockingEarlyTool"
+    }
+
+    fn preserve_external_name(&self) -> bool {
+        true
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+
+    fn execution_policy(
+        &self,
+        _arguments: &serde_json::Value,
+    ) -> stravia_runtime_contract::hook::PlatformExecutionPolicy {
+        stravia_runtime_contract::hook::PlatformExecutionPolicy::Bounded
+    }
+
+    async fn execute(
+        &self,
+        _arguments: serde_json::Value,
+        _context: stravia_runtime_contract::hook::ToolExecutionContext,
+    ) -> Result<
+        stravia_runtime_contract::hook::PlatformToolOutput,
+        stravia_runtime_contract::hook::PlatformToolError,
+    > {
+        struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _guard = DropFlag(Arc::clone(&self.cancelled));
+        self.entered.notify_one();
+        std::future::pending::<()>().await;
+        unreachable!()
+    }
+}
+
+struct EarlyToolWithPostCommitFailureHook;
+struct EarlyToolWithPostCommitFailureSession;
+
+impl stravia_runtime_contract::hook::Hook for EarlyToolWithPostCommitFailureHook {
+    fn descriptor(&self) -> stravia_runtime_contract::hook::HookDescriptor {
+        stravia_runtime_contract::hook::HookDescriptor {
+            event_kinds: vec![
+                stravia_runtime_contract::hook::EventKind::Request,
+                stravia_runtime_contract::hook::EventKind::ClientOutput,
+            ],
+            ..stravia_runtime_contract::hook::HookDescriptor::all("early-tool-after-commit")
+        }
+    }
+
+    fn create_session(
+        &self,
+        _context: &stravia_runtime_contract::hook::SessionContext,
+    ) -> Box<dyn stravia_runtime_contract::hook::HookSession> {
+        Box::new(EarlyToolWithPostCommitFailureSession)
+    }
+}
+
+#[async_trait]
+impl stravia_runtime_contract::hook::HookSession for EarlyToolWithPostCommitFailureSession {
+    async fn handle(
+        &mut self,
+        event: stravia_runtime_contract::hook::HookEvent<'_>,
+    ) -> Result<stravia_runtime_contract::hook::ActionBatch, String> {
+        match event {
+            stravia_runtime_contract::hook::HookEvent::Request { .. } => {
+                Ok(stravia_runtime_contract::hook::ActionBatch::one(
+                    stravia_runtime_contract::hook::HookAction::ExposeTool(
+                        stravia_runtime_contract::hook::ToolId::new("blocking-early-tool"),
+                    ),
+                ))
+            }
+            stravia_runtime_contract::hook::HookEvent::ClientOutput { .. } => {
+                Ok(stravia_runtime_contract::hook::ActionBatch::one(
+                    stravia_runtime_contract::hook::HookAction::PatchResponse(
+                        stravia_runtime_contract::hook::ResponsePatch::SetContent(
+                            "illegal post-commit patch".into(),
+                        ),
+                    ),
+                ))
+            }
+            _ => Ok(stravia_runtime_contract::hook::ActionBatch::default()),
+        }
+    }
+
+    fn requires_terminal_buffering(&self) -> bool {
+        false
+    }
+}
+
+struct EarlyToolAfterCommitExecutor {
+    entered: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl crate::model_turn::ModelTurnExecutor for EarlyToolAfterCommitExecutor {
+    async fn execute(
+        &self,
+        input: crate::model_turn::TurnInput,
+    ) -> Result<crate::model_turn::ModelTurn, stravia_runtime_contract::model_turn::ModelTurnError>
+    {
+        use stravia_runtime_contract::model_turn::CanonicalEvent;
+        use stravia_runtime_contract::protocol::ir::{AiStreamDelta, ToolCall};
+
+        let request = Arc::unwrap_or_clone(input.request);
+        let route = stravia_runtime_contract::hook::RouteContext {
+            model_id: request.model.clone(),
+            provider_id: "early-tool-provider".into(),
+            target_id: "early-tool-target".into(),
+            egress: Some(OPEN_RESPONSES_2026_04_24),
+        };
+        let call = ToolCall {
+            id: "call_early_orphan".into(),
+            name: "BlockingEarlyTool".into(),
+            arguments: "{}".into(),
+        };
+        let mut completed = AiResponse::new("early-orphan-upstream", "provider-model");
+        completed.push_output_text("starting early platform tool");
+        completed.push_tool_call(call.clone());
+        completed.stop_reason = Some("tool_calls".into());
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = tx.send(Ok(CanonicalEvent::Delta(AiStreamDelta::TextDelta(
+            "starting early platform tool".into(),
+        ))));
+        let _ = tx.send(Ok(CanonicalEvent::Delta(AiStreamDelta::ToolCallComplete {
+            index: 0,
+            tool_call: call,
+        })));
+        let entered = Arc::clone(&self.entered);
+        tokio::spawn(async move {
+            entered.notified().await;
+            let _ = tx.send(Ok(CanonicalEvent::Delta(AiStreamDelta::Done {
+                stop_reason: "tool_calls".into(),
+            })));
+            let _ = tx.send(Ok(CanonicalEvent::Completed(Box::new(completed))));
+        });
+
+        let mut turn = crate::model_turn::ModelTurn::in_memory(route, request, []);
+        turn.output = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        turn.streamed = true;
+        Ok(turn)
+    }
+}
+
+#[tokio::test]
+async fn post_commit_hook_failure_cancels_early_platform_tool_instead_of_orphaning() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let data_dir = tempfile::tempdir().expect("temp data dir");
+    let config = crate::config::GatewayConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let gateway = Gateway::builder(config)
+        .hook(Arc::new(EarlyToolWithPostCommitFailureHook))
+        .platform_tool(Arc::new(BlockingEarlyPlatformTool {
+            entered: Arc::clone(&entered),
+            cancelled: Arc::clone(&cancelled),
+        }))
+        .build()
+        .await
+        .expect("gateway init");
+    configure_route(
+        &gateway,
+        "early-orphan-cancel",
+        &["http://127.0.0.1:9/v1".to_owned()],
+    )
+    .await;
+
+    let headers = authorized_headers(&gateway).await;
+    let mut request = AiRequest::new("early-orphan-cancel", Vec::new());
+    request.stream.enabled = true;
+    request.meta.source_protocol = Some(OPEN_RESPONSES_2026_04_24);
+    let response = execute(RunInput {
+        gateway: gateway.clone(),
+        executor: Arc::new(EarlyToolAfterCommitExecutor {
+            entered: Arc::clone(&entered),
+        }),
+        headers,
+        envelope: RawEnvelope::new(
+            Some(serde_json::json!({
+                "model": "early-orphan-cancel",
+                "input": "trigger early platform tool",
+                "stream": true
+            })),
+            HashMap::new(),
+            "POST",
+            "/v1/responses",
+        ),
+        request,
+        ingress: OPEN_RESPONSES_2026_04_24,
+        context: RequestContext::new(OPEN_RESPONSES_2026_04_24, std::time::Duration::from_secs(10)),
+    })
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("stream body");
+        String::from_utf8(bytes.to_vec()).expect("UTF-8 stream body")
+    })
+    .await
+    .expect("stream should fail promptly without waiting on orphaned tool");
+    assert!(body.contains("response.failed"), "{body}");
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !cancelled.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("abandoned early platform tool must receive cancellation signal");
+
+    gateway.observation.flush().await.expect("flush observation");
+    let failures = gateway
+        .observation
+        .client_errors(Default::default())
+        .await
+        .expect("recorded failure");
+    assert!(
+        failures.items.iter().any(|entry| {
+            entry.error.code.as_deref() == Some("hook_failed")
+                && entry.error.message.as_deref().is_some_and(|message| {
+                    message.contains("ClientOutput Hook modified output after Client Output Commit")
+                })
+        }),
+        "missing AfterCommit diagnostic: {:?}",
+        failures.items
+    );
     close_test_gateway(gateway, data_dir).await;
 }

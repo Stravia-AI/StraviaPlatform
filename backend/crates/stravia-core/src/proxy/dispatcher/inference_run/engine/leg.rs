@@ -603,10 +603,12 @@ impl ModelLegConsume {
                 .into_iter()
                 .next()
                 .expect("classified Platform Tool call");
-            let execution = run.detached_platform_execution(
-                platform_call,
-                stravia_runtime_contract::CancellationToken::new(),
-            );
+            let execution = run
+                .detached_platform_execution(
+                    platform_call,
+                    stravia_runtime_contract::CancellationToken::new(),
+                )
+                .with_abort_cancellation(stravia_runtime_contract::CancellationToken::new());
             let (markers, jobs) = match prepare_platform_markers(
                 &self.completion,
                 vec![execution],
