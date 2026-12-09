@@ -1439,6 +1439,34 @@ async fn deferred_inline_media_emits_handles_and_expands_while_bedrock_stays_eag
     };
     assert_eq!(bedrock_data, &encoded_png);
 
+    // Private binary/framed protocols such as Devin Connect must also opt out
+    // and receive eager base64 bytes so protobuf/Connect framing and gzip remain intact.
+    let mut devin_req = Arc::clone(&base_req);
+    let devin_registry = ingest::materialize_request_for_vendor(
+        &gateway,
+        &owner,
+        &mut devin_req,
+        None,
+        "devin-connect",
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(devin_registry.is_none());
+    let MessageContent::Blocks(devin_blocks) = &devin_req.items[0].content else {
+        panic!("expected blocks");
+    };
+    let ContentBlock::Image {
+        source: MediaSource::Base64 {
+            data: devin_data, ..
+        },
+        ..
+    } = &devin_blocks[0]
+    else {
+        panic!("expected eager base64 for devin-connect");
+    };
+    assert_eq!(devin_data, &encoded_png);
+
     gateway.shutdown().await;
 }
 

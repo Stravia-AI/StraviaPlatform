@@ -172,23 +172,38 @@ impl InlineMediaRegistry {
 /// Returns whether the target protocol can defer inline base64 materialization
 /// to the host network layer.
 ///
-/// Protocols whose guest computes a cryptographic signature over the serialized
-/// wire body (such as AWS Bedrock SigV4) must continue using eager inline bytes.
+/// Host-side expansion performs literal ASCII token substitution on outbound
+/// HTTP/WebSocket request bodies right before transport encoding. Only standard
+/// JSON wire protocols whose guests treat `MediaSource::Base64.data` as opaque
+/// text can safely use deferred handles. Protocols that sign the serialized
+/// body in the guest (AWS Bedrock SigV4), use binary/length-prefixed framing
+/// or guest-side compression (e.g. `devin-connect`, `cursor-run-inference-v1`),
+/// decode/validate media bytes in the guest (e.g. `kiro-*`), or use any other
+/// private vendor protocol (`egress_protocol == None`) must receive eager
+/// inline bytes.
 pub(crate) fn supports_deferred_inline_media(
     egress_protocol: Option<ProtocolId>,
     vendor_protocol: &str,
 ) -> bool {
-    if egress_protocol.is_some_and(|id| id.protocol == Protocol::BedrockConverse) {
-        return false;
-    }
     let normalized = vendor_protocol.trim().to_ascii_lowercase();
-    if normalized == "bedrock"
-        || normalized.starts_with("bedrock/")
-        || normalized.contains("bedrock")
-    {
+    if normalized.contains("bedrock") {
         return false;
     }
-    true
+    let protocol = egress_protocol
+        .map(|id| id.protocol)
+        .or_else(|| Protocol::from_identifier(&normalized));
+    matches!(
+        protocol,
+        Some(
+            Protocol::OpenAICompatible
+                | Protocol::OpenResponses
+                | Protocol::AnthropicMessages
+                | Protocol::GoogleGemini
+                | Protocol::CohereChat
+                | Protocol::WatsonxTextChat
+                | Protocol::GatewayLanguageModel
+        )
+    )
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -221,8 +236,9 @@ mod tests {
         ArtifactByteStream, ArtifactDownload, ArtifactRef, ArtifactSettings,
     };
     use stravia_runtime_contract::protocol::ids::{
-        ANTHROPIC_MESSAGES_2023_06_01, BEDROCK_CONVERSE_V1, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
-        OPEN_RESPONSES_2026_04_24, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        ANTHROPIC_MESSAGES_2023_06_01, BEDROCK_CONVERSE_V1, COHERE_CHAT_V2,
+        GATEWAY_LANGUAGE_MODEL_V4, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+        OPEN_RESPONSES_2026_04_24, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1, WATSONX_TEXT_CHAT_V1,
     };
 
     struct MemoryArtifactStore {
@@ -394,19 +410,44 @@ mod tests {
     }
 
     #[test]
-    fn bedrock_opts_out_of_deferred_inline_media() {
+    fn only_known_json_protocols_opt_into_deferred_inline_media() {
+        // Signed and private/binary/validating protocols must receive eager inline bytes.
         assert!(!supports_deferred_inline_media(
             Some(BEDROCK_CONVERSE_V1),
-            "aws-bedrock/converse/v1"
+            "bedrock-converse/converse/v1"
         ));
         assert!(!supports_deferred_inline_media(None, "bedrock"));
+        assert!(!supports_deferred_inline_media(None, "devin-connect"));
+        assert!(!supports_deferred_inline_media(
+            None,
+            "devin-connect/get-chat-message/v1"
+        ));
+        assert!(!supports_deferred_inline_media(
+            None,
+            "cursor-run-inference-v1"
+        ));
+        assert!(!supports_deferred_inline_media(
+            None,
+            "kiro-generate-assistant-response-oauth"
+        ));
+        assert!(!supports_deferred_inline_media(
+            None,
+            "kiro-generate-assistant-response-sso-oidc"
+        ));
+        assert!(!supports_deferred_inline_media(
+            None,
+            "acme/private-binary-v1"
+        ));
+
+        // Standard JSON wire protocols (including Antigravity via Gemini, Claude Code via
+        // Anthropic, and Codex via Open Responses) safely support host-side token expansion.
         assert!(supports_deferred_inline_media(
             Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA),
             "google-gemini/generate-content/v1beta"
         ));
         assert!(supports_deferred_inline_media(
             Some(ANTHROPIC_MESSAGES_2023_06_01),
-            "anthropic/messages/2023-06-01"
+            "anthropic-messages/messages/2023-06-01"
         ));
         assert!(supports_deferred_inline_media(
             Some(OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1),
@@ -416,6 +457,21 @@ mod tests {
             Some(OPEN_RESPONSES_2026_04_24),
             "open-responses/responses/2026-04-24"
         ));
-        assert!(supports_deferred_inline_media(None, "antigravity"));
+        assert!(supports_deferred_inline_media(
+            Some(COHERE_CHAT_V2),
+            "cohere-chat/chat/v2"
+        ));
+        assert!(supports_deferred_inline_media(
+            Some(WATSONX_TEXT_CHAT_V1),
+            "watsonx-text-chat/chat/v1"
+        ));
+        assert!(supports_deferred_inline_media(
+            Some(GATEWAY_LANGUAGE_MODEL_V4),
+            "gateway-language-model/language-model/v4"
+        ));
+        assert!(supports_deferred_inline_media(
+            None,
+            "google-gemini/generate-content/v1beta"
+        ));
     }
 }

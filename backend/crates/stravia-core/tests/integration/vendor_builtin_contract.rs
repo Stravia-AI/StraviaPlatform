@@ -3180,6 +3180,274 @@ async fn manually_installed_devin_discovers_families_assigns_a_router_and_stream
     Ok(())
 }
 
+fn parse_connect_request_images(body: &[u8]) -> anyhow::Result<(bool, Vec<(String, Vec<u8>)>)> {
+    use base64::Engine as _;
+    use std::io::Read as _;
+
+    anyhow::ensure!(body.len() >= 5, "Connect frame shorter than 5 bytes");
+    let flags = body[0];
+    let declared_len = u32::from_be_bytes(body[1..5].try_into().unwrap()) as usize;
+    let payload = &body[5..];
+    anyhow::ensure!(
+        declared_len == payload.len(),
+        "Connect frame length mismatch: header={declared_len}, actual={}",
+        payload.len()
+    );
+    let compressed = (flags & 0x01) != 0;
+    let proto_bytes = if compressed {
+        let mut decoder = flate2::read::GzDecoder::new(payload);
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out)?;
+        out
+    } else {
+        payload.to_vec()
+    };
+
+    fn read_varint(buf: &[u8], pos: &mut usize) -> anyhow::Result<u64> {
+        let mut shift = 0u32;
+        let mut val = 0u64;
+        loop {
+            let byte = *buf
+                .get(*pos)
+                .ok_or_else(|| anyhow::anyhow!("truncated protobuf varint"))?;
+            *pos += 1;
+            val |= u64::from(byte & 0x7f) << shift;
+            if (byte & 0x80) == 0 {
+                return Ok(val);
+            }
+            shift += 7;
+            anyhow::ensure!(shift < 64, "protobuf varint overflow");
+        }
+    }
+
+    fn parse_fields(buf: &[u8]) -> anyhow::Result<Vec<(u32, u8, &[u8])>> {
+        let mut out: Vec<(u32, u8, &[u8])> = Vec::new();
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let tag = read_varint(buf, &mut pos)?;
+            let number = (tag >> 3) as u32;
+            let wire = (tag & 0x07) as u8;
+            anyhow::ensure!(number > 0, "invalid protobuf field 0");
+            match wire {
+                0 => {
+                    let _ = read_varint(buf, &mut pos)?;
+                    out.push((number, wire, &[]));
+                }
+                1 => {
+                    anyhow::ensure!(pos + 8 <= buf.len(), "truncated fixed64");
+                    pos += 8;
+                    out.push((number, wire, &[]));
+                }
+                2 => {
+                    let len = usize::try_from(read_varint(buf, &mut pos)?)?;
+                    let slice = buf
+                        .get(pos..pos + len)
+                        .ok_or_else(|| anyhow::anyhow!("truncated length-delimited field"))?;
+                    pos += len;
+                    out.push((number, wire, slice));
+                }
+                5 => {
+                    anyhow::ensure!(pos + 4 <= buf.len(), "truncated fixed32");
+                    pos += 4;
+                    out.push((number, wire, &[]));
+                }
+                other => anyhow::bail!("unsupported wire type {other}"),
+            }
+        }
+        Ok(out)
+    }
+
+    let mut images = Vec::new();
+    for (num, wire, bytes) in parse_fields(&proto_bytes)? {
+        if num == 3 && wire == 2 {
+            for (mnum, mwire, mbytes) in parse_fields(bytes)? {
+                if mnum == 10 && mwire == 2 {
+                    let mut b64 = None;
+                    let mut mime = None;
+                    for (inum, iwire, ibytes) in parse_fields(mbytes)? {
+                        if inum == 1 && iwire == 2 {
+                            b64 = Some(std::str::from_utf8(ibytes)?.to_owned());
+                        } else if inum == 2 && iwire == 2 {
+                            mime = Some(std::str::from_utf8(ibytes)?.to_owned());
+                        }
+                    }
+                    let b64 = b64.ok_or_else(|| anyhow::anyhow!("ImageData missing #1 base64"))?;
+                    anyhow::ensure!(
+                        !b64.starts_with("stravia_b64_"),
+                        "unexpanded deferred media token leaked into protobuf: {b64}"
+                    );
+                    let decoded = base64::engine::general_purpose::STANDARD.decode(&b64)?;
+                    images.push((mime.unwrap_or_default(), decoded));
+                }
+            }
+        }
+    }
+    Ok((compressed, images))
+}
+
+#[tokio::test]
+async fn manually_installed_devin_sends_valid_connect_protobuf_images_uncompressed_and_gzipped()
+-> anyhow::Result<()> {
+    use base64::Engine as _;
+
+    // 1x1 PNG (< 8 KiB -> uncompressed Connect frame) and 10 KiB synthetic PNG payload
+    // (>= 8 KiB -> gzip-compressed Connect frame).
+    let small_png: Vec<u8> = vec![
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let mut large_png = small_png.clone();
+    large_png.extend((0..10_000usize).map(|i| (i.wrapping_mul(31) & 0xff) as u8));
+    let small_data_url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&small_png)
+    );
+    let large_data_url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&large_png)
+    );
+
+    let (base_url, server) = local_upstream(5, |request| {
+        if request.path.ends_with("/GetCliModelConfigs") {
+            MockResponse::bytes("application/proto", devin_catalog_fixture())
+        } else if request.path.ends_with("/AssignModel") {
+            MockResponse::bytes("application/proto", devin_assignment_fixture())
+        } else if request.path.ends_with("/GetChatMessage") {
+            match parse_connect_request_images(&request.body) {
+                Ok(_) => MockResponse::bytes("application/connect+proto", devin_chat_fixture()),
+                Err(error) => MockResponse {
+                    status: "400 Bad Request",
+                    content_type: "application/json",
+                    body: serde_json::to_vec(&json!({ "error": error.to_string() })).unwrap(),
+                },
+            }
+        } else {
+            MockResponse {
+                status: "404 Not Found",
+                content_type: "application/json",
+                body: br#"{"error":"unexpected Devin path"}"#.to_vec(),
+            }
+        }
+    })
+    .await?;
+
+    let (_directory, gateway) = gateway().await?;
+    install_distributed_vendor_plugin(&gateway, "devin").await?;
+    let provider = gateway
+        .storage
+        .providers()
+        .create(CreateProviderRecord {
+            name: "Devin image provider".into(),
+            vendor: Some("devin".into()),
+            protocol: "devin-connect".into(),
+            base_url,
+            preset_key: None,
+            channel: Some("devin".into()),
+            models_source: None,
+            static_models: None,
+            api_key: String::new(),
+            adapter_credentials: "{}".into(),
+            vendor_options: "{}".into(),
+            auth_mode: "oauth".into(),
+            proxy_mode: "none".to_string(),
+        })
+        .await?;
+    gateway
+        .storage
+        .oauth_credentials()
+        .upsert(
+            &provider.id,
+            UpsertOAuthCredential {
+                driver_key: "devin".into(),
+                scheme: "oauth_auth_code_pkce".into(),
+                access_token: "devin-test-token".into(),
+                ..UpsertOAuthCredential::default()
+            },
+        )
+        .await?;
+    gateway.admin().sync_provider_models(&provider.id).await?;
+    let route = gateway
+        .admin()
+        .create_model(CreateRoute {
+            purpose: stravia_core::db::models::RoutePurpose::Inference,
+            model_id: "devin-image-route".into(),
+            display_name: None,
+            balance: None,
+            targets: vec![stravia_core::db::models::CreateTarget {
+                provider_id: provider.id,
+                worker_id: None,
+                worker_engine_id: None,
+                model: "claude-opus-4.8".into(),
+                enabled: true,
+                priority: None,
+                first_token_timeout_ms: None,
+                target_retry_budget: None,
+                target_cooldown_ms: None,
+                max_queue_wait_ms: None,
+                config_mode: None,
+                thinking_level_map: Vec::new(),
+            }],
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await?;
+    let key = gateway
+        .admin()
+        .create_api_key(CreateApiKey {
+            key: None,
+            name: "Devin image key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            mcp_access_enabled: true,
+            transparent_injection_enabled: false,
+            transparent_injections: Default::default(),
+            allow_all_models: None,
+            model_ids: vec![route.id.into()],
+            spend_limit: None,
+        })
+        .await?;
+
+    for data_url in [&small_data_url, &large_data_url] {
+        let (status, response) = chat(
+            gateway.clone(),
+            &key.token,
+            json!({
+                "model": route.model_id,
+                "stream": false,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "describe image"},
+                        {"type": "image_url", "image_url": {"url": data_url}}
+                    ]
+                }]
+            }),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["choices"][0]["message"]["content"], "devin answer");
+    }
+
+    let requests = server.await??;
+    let chat_requests: Vec<_> = requests
+        .iter()
+        .filter(|request| request.path.ends_with("/GetChatMessage"))
+        .collect();
+    assert_eq!(chat_requests.len(), 2);
+
+    let (small_compressed, small_images) = parse_connect_request_images(&chat_requests[0].body)?;
+    assert!(!small_compressed, "small image frame should stay uncompressed");
+    assert_eq!(small_images, vec![("image/png".to_string(), small_png)]);
+
+    let (large_compressed, large_images) = parse_connect_request_images(&chat_requests[1].body)?;
+    assert!(large_compressed, "large image frame (>= 8KiB) should be gzip-compressed");
+    assert_eq!(large_images, vec![("image/png".to_string(), large_png)]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn devin_oauth_start_is_owned_by_the_manually_installed_component_without_contacting_production()
 -> anyhow::Result<()> {
