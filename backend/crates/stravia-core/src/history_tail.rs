@@ -722,7 +722,7 @@ impl Window {
             }
         }
         let keep_user_index = (assistant_start > 0 && assistant_start < self.units.len())
-            .then_some(assistant_start - 1)
+            .then(|| assistant_start - 1)
             .filter(|&idx| {
                 self.units[idx]
                     .plain_user_text
@@ -2554,5 +2554,27 @@ mod tests {
                 ..
             } if status == "inferred" && source == "int-exact"
         ));
+    }
+
+    #[test]
+    fn assistant_only_window_inserts_into_tail_index_without_underflow() {
+        let reply = long_answer("assistant-only-window");
+        let source =
+            Window::capture_delivered::<AiItem, AiItem>(&[], std::slice::from_ref(&reply)).unwrap();
+        let mut index = TailIndex::default();
+        index.insert(
+            "run-assistant-only".into(),
+            source,
+            i64::MAX,
+            "principal",
+            "int-assistant-only",
+        );
+
+        assert!(index.window("run-assistant-only").is_some());
+        let input = Window::capture(&[reply, long_user("follow-up")]).unwrap();
+        assert_eq!(
+            index.fingerprint_runs(&input, "principal"),
+            vec!["run-assistant-only".to_owned()]
+        );
     }
 }
