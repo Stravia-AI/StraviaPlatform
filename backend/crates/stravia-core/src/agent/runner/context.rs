@@ -6,7 +6,7 @@ pub(super) struct ParentAgentContext {
     pub(super) processed_input_items: usize,
     pub(super) snapshot: Option<ParentAgentSnapshot>,
     pub(super) root_turn_id: Option<AgentTurnId>,
-    pub(super) state_checkpoint_id: Option<uuid::Uuid>,
+    pub(super) state_checkpoint_id: Option<String>,
     pub(super) context_window_id: Option<uuid::Uuid>,
     pub(super) context_window_index: Option<u64>,
     pub(super) user_prompt_index: u64,
@@ -245,7 +245,7 @@ impl AgentRunner {
         let state_checkpoint_id = payload
             .payload
             .get("state_checkpoint_id")
-            .map(|value| serde_json::from_value::<Option<uuid::Uuid>>(value.clone()))
+            .map(|value| serde_json::from_value::<Option<String>>(value.clone()))
             .transpose()
             .map_err(|error| AgentRunError::new("parent_turn_invalid", error.to_string()))?
             .flatten();

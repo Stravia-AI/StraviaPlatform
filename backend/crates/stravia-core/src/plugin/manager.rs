@@ -857,7 +857,9 @@ impl VendorPlugins {
             .as_ref()
             .and_then(|record| Version::parse(&record.version).ok());
         let preview = PluginPreview {
-            id: stravia_runtime_contract::identifier::new_id(),
+            id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::PLG,
+            ),
             vendor_id: descriptor.vendor_id.clone(),
             name: descriptor.display_name.clone(),
             author: (!descriptor.authors.is_empty()).then(|| descriptor.authors.join(", ")),

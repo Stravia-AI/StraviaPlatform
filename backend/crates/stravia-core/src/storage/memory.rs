@@ -398,7 +398,9 @@ impl ProviderStore for MemoryStorage {
     async fn create(&self, input: CreateProviderRecord) -> anyhow::Result<Provider> {
         let now = now_rfc3339();
         let provider = Provider {
-            id: stravia_runtime_contract::identifier::new_id(),
+            id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::PRV,
+            ),
             name: input.name,
             vendor: input.vendor,
             protocol: input.protocol,
@@ -533,7 +535,9 @@ impl ProviderStore for MemoryStorage {
                         .context("cost plan timestamp overflow")?,
                 );
                 plans.push(ProviderCostPlan {
-                    id: stravia_runtime_contract::identifier::new_id(),
+                    id: stravia_runtime_contract::identifier::new_type_id(
+                        stravia_runtime_contract::identifier::prefix::PRV,
+                    ),
                     provider_id: id.to_string(),
                     effective_from,
                     basis: CostBasis::Usage,
@@ -983,7 +987,9 @@ impl RouteStore for MemoryStorage {
             .id
             .as_ref()
             .map(|id| id.as_str().to_owned())
-            .unwrap_or_else(stravia_runtime_contract::identifier::new_id);
+            .unwrap_or_else(|| {
+                stravia_runtime_contract::identifier::RouteRecordId::new().into_string()
+            });
         if is_update && !routes.iter().any(|route| route.id == storage_id) {
             anyhow::bail!("Route not found for update");
         }
@@ -1058,7 +1064,11 @@ impl RouteStore for MemoryStorage {
                 TargetConfig {
                     id: previous
                         .map(|current| current.id.clone())
-                        .unwrap_or_else(|| stravia_runtime_contract::identifier::new_id().into()),
+                        .unwrap_or_else(|| {
+                            stravia_runtime_contract::identifier::TargetRecordId::new()
+                                .into_string()
+                                .into()
+                        }),
                     model_id: storage_id.clone().into(),
                     destination,
                     enabled: target.enabled,
@@ -1793,7 +1803,9 @@ impl OAuthCredentialStore for MemoryOAuthCredentialStore {
             .unwrap_or(0);
         let cred = OAuthCredential {
             provider_id: provider_id.to_string(),
-            connection_id: stravia_runtime_contract::identifier::new_id(),
+            connection_id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::OAU,
+            ),
             driver_key: input.driver_key,
             scheme: input.scheme,
             access_token: input.access_token,
@@ -2068,7 +2080,9 @@ impl MoneyStore for MemoryStorage {
                 .context("cost plan timestamp overflow")?,
         );
         let plan = ProviderCostPlan {
-            id: stravia_runtime_contract::identifier::new_id(),
+            id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::PRV,
+            ),
             provider_id: provider_id.to_string(),
             effective_from,
             basis: input.basis,

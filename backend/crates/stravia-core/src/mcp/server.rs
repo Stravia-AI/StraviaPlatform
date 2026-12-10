@@ -614,7 +614,9 @@ fn record_admission_rejection(
     response: &Response,
 ) {
     let mut observer = gateway.observation.observe_ingress(IngressStart {
-        id: stravia_runtime_contract::identifier::new_id(),
+        id: stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::REQ,
+        ),
         method: method.as_str().to_owned(),
         path: path.to_owned(),
         protocol: "mcp".into(),

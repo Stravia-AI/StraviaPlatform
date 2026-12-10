@@ -172,7 +172,9 @@ impl PlatformOpHandle {
         retention_days: u32,
     ) -> Self {
         let domain = domain.into();
-        let op_id = stravia_runtime_contract::identifier::new_id();
+        let op_id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::OP,
+        );
         let redaction_mode = if matches!(domain.as_str(), "oauth_refresh" | "oauth_session") {
             RedactionMode::OAuthAuth
         } else {

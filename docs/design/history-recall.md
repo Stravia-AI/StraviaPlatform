@@ -22,7 +22,7 @@ History Recall 让平台对话中的模型只读浏览、读取和检索当前 A
 | `stravia://history/<root-id>/<interaction-id>` | 一轮 Interaction Transcript。 |
 | `stravia://history/<root-id>/<interaction-id>/tools/<n>` | 第 `n` 次工具调用的完整参数和结果。 |
 
-目录以 `/` 结尾，文件不得以 `/` 结尾；不提供别名。新 ID 为 28 位小写字母，既有路径段接受 `[A-Za-z0-9_-]{1,64}`。
+目录以 `/` 结尾，文件不得以 `/` 结尾；不提供别名。新交互 ID 为 7 词紧凑词表 `CamelCase` ID，路径段同时双读既有 28 位小写字母与 TypeID（`[A-Za-z0-9_-]{1,64}`，见 [ADR-0114](../adr/0114-three-layer-identifiers-compact-vocab-and-friendly-markers.md)）。
 Interaction 必须属于指定链路；工具序号从 1 起按调用开始事件分配，不取客户端 call ID。
 
 选择器与输出字段见 [StraviaRead 统一契约](agent-core.md#straviaread-统一读取契约)。

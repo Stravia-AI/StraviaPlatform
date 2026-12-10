@@ -36,7 +36,9 @@ impl WebProviderStore for SqliteWebProviderStore {
     }
 
     async fn create(&self, input: CreateWebProvider) -> anyhow::Result<WebProvider> {
-        let id = stravia_runtime_contract::identifier::new_id();
+        let id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::WPRV,
+        );
         let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "INSERT INTO web_providers (id, name, kind, api_key, proxy_mode, config_json)

@@ -487,8 +487,9 @@ mod tests {
 
     fn marker() -> String {
         format!(
-            "{}abcdefghijklmnopqrstuvwxyzab{}",
+            "{}{}{}",
             stravia_credential_protection::marker::PREFIX,
+            stravia_runtime_contract::identifier::encode_compact_spaced([0, 1, 2, 3, 4, 5, 6]),
             stravia_credential_protection::marker::SUFFIX
         )
     }

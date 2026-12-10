@@ -17,6 +17,15 @@ pub use detection::{
 };
 pub use detection::{builtin_rule_ids, rule_catalog};
 
+/// Run all built-in Betterleaks credential rules against arbitrary text without custom rules.
+pub async fn detect_builtin_text(text: String) -> Result<Vec<CredentialMatch>, RedactionError> {
+    let rules = detection::Rules {
+        custom: Arc::default(),
+        disabled: Arc::default(),
+    };
+    detection::test_text(text, rules).await
+}
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -534,9 +543,9 @@ mod tests {
         Mapping {
             reference: format!(
                 "{}{}{}",
-                marker::PREFIX,
-                "g".repeat(marker::IDENTIFIER_LEN),
-                marker::SUFFIX
+                marker::LEGACY_PREFIX,
+                "g".repeat(marker::LEGACY_IDENTIFIER_LEN),
+                marker::LEGACY_SUFFIX
             ),
             secret: "sk-known-9f2c41".into(),
             rule_ids: RuleIds::from(
@@ -593,11 +602,11 @@ mod tests {
         let mut excluded = mapping(&[]);
         excluded.reference = format!(
             "{}{}{}",
-            marker::PREFIX,
-            "h".repeat(marker::IDENTIFIER_LEN),
-            marker::SUFFIX
+            marker::LEGACY_PREFIX,
+            "h".repeat(marker::LEGACY_IDENTIFIER_LEN),
+            marker::LEGACY_SUFFIX
         );
-        excluded.secret = "g".repeat(marker::IDENTIFIER_LEN);
+        excluded.secret = "g".repeat(marker::LEGACY_IDENTIFIER_LEN);
         let mappings = [included, excluded];
         let mut request = AiRequest::new("model", Vec::new());
         request.instructions = Some(format!("{} {}", mappings[0].reference, mappings[1].secret));

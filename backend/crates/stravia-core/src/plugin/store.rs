@@ -47,7 +47,7 @@ struct MemoryPluginStore {
 
 type AtomicLineageCells = HashMap<(String, String), BTreeSet<(String, String, String)>>;
 type BoundaryFactCandidates =
-    HashMap<(String, String, String, i64, String, uuid::Uuid), BTreeSet<String>>;
+    HashMap<(String, String, String, i64, String, String), BTreeSet<String>>;
 type AtomicLoadRow = (i64, Option<i64>, Option<Vec<u8>>, Option<String>);
 
 #[derive(Default)]
@@ -285,16 +285,12 @@ fn decode_boundary_rows(
             id.as_ref()?;
             Some((|| {
                 Ok(crate::generation_chain::HistoryBoundaryCandidate {
-                    id: uuid::Uuid::parse_str(id.as_deref().ok_or(PluginStorageError::Storage)?)
-                        .map_err(|_| PluginStorageError::Storage)?,
+                    id: id.ok_or(PluginStorageError::Storage)?,
                     window_id: uuid::Uuid::parse_str(
                         window.as_deref().ok_or(PluginStorageError::Storage)?,
                     )
                     .map_err(|_| PluginStorageError::Storage)?,
-                    source_admission_id: uuid::Uuid::parse_str(
-                        admission.as_deref().ok_or(PluginStorageError::Storage)?,
-                    )
-                    .map_err(|_| PluginStorageError::Storage)?,
+                    source_admission_id: admission.ok_or(PluginStorageError::Storage)?,
                     source_item_gap: u64::try_from(item.ok_or(PluginStorageError::Storage)?)
                         .map_err(|_| PluginStorageError::Storage)?,
                     source_unit_gap: u64::try_from(unit.ok_or(PluginStorageError::Storage)?)

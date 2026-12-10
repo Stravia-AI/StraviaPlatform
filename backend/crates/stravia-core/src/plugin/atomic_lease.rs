@@ -10,7 +10,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use stravia_runtime_contract::CancellationToken;
-use uuid::Uuid;
+use stravia_runtime_contract::identifier::GenerationChainId;
 
 use super::store::{PluginStorageError, PluginStore};
 
@@ -87,7 +87,7 @@ struct AtomicLeaseInner {
     store: PluginStore,
     principal: String,
     admission: String,
-    lease_id: Uuid,
+    lease_id: String,
     failure: Arc<Mutex<Option<AtomicLeaseFailure>>>,
     pending_model_turns: Mutex<Vec<PendingModelTurn>>,
     cancellation: CancellationToken,
@@ -115,21 +115,14 @@ impl AtomicLeaseGuard {
     pub(crate) async fn fork_at_epoch(
         store: PluginStore,
         principal: String,
-        admission_id: Uuid,
-        parent_checkpoint_id: Option<Uuid>,
+        admission_id: impl Into<String>,
+        parent_checkpoint_id: Option<&str>,
         epoch: i64,
     ) -> Result<Self, PluginStorageError> {
-        let lease_id = Uuid::new_v4();
-        let admission = admission_id.to_string();
-        let parent = parent_checkpoint_id.map(|id| id.to_string());
+        let lease_id = GenerationChainId::new().into_string();
+        let admission = admission_id.into();
         store
-            .fork_atomic_state_at_epoch(
-                &principal,
-                &admission,
-                parent.as_deref(),
-                &lease_id.to_string(),
-                epoch,
-            )
+            .fork_atomic_state_at_epoch(&principal, &admission, parent_checkpoint_id, &lease_id, epoch)
             .await?;
         Ok(Self::start(store, principal, admission, lease_id))
     }
@@ -138,18 +131,13 @@ impl AtomicLeaseGuard {
     pub(crate) async fn acquire_at_epoch(
         store: PluginStore,
         principal: String,
-        admission_id: Uuid,
+        admission_id: impl Into<String>,
         epoch: i64,
     ) -> Result<Self, PluginStorageError> {
-        let lease_id = Uuid::new_v4();
-        let admission = admission_id.to_string();
+        let lease_id = GenerationChainId::new().into_string();
+        let admission = admission_id.into();
         store
-            .acquire_atomic_state_lease_at_epoch(
-                &principal,
-                &admission,
-                &lease_id.to_string(),
-                epoch,
-            )
+            .acquire_atomic_state_lease_at_epoch(&principal, &admission, &lease_id, epoch)
             .await?;
         Ok(Self::start(store, principal, admission, lease_id))
     }
@@ -159,19 +147,19 @@ impl AtomicLeaseGuard {
     pub(crate) fn from_established(
         store: PluginStore,
         principal: String,
-        admission_id: Uuid,
-        lease_id: Uuid,
+        admission_id: impl Into<String>,
+        lease_id: impl Into<String>,
     ) -> Self {
-        Self::start(store, principal, admission_id.to_string(), lease_id)
+        Self::start(store, principal, admission_id.into(), lease_id.into())
     }
 
-    fn start(store: PluginStore, principal: String, admission: String, lease_id: Uuid) -> Self {
+    fn start(store: PluginStore, principal: String, admission: String, lease_id: String) -> Self {
         let failure = Arc::new(Mutex::new(None));
         let cancellation = CancellationToken::new();
         let heartbeat_store = store.clone();
         let heartbeat_principal = principal.clone();
         let heartbeat_admission = admission.clone();
-        let heartbeat_lease = lease_id.to_string();
+        let heartbeat_lease = lease_id.clone();
         let heartbeat_failure = Arc::clone(&failure);
         let heartbeat_cancellation = cancellation.clone();
         let heartbeat = tokio::spawn(async move {
@@ -204,8 +192,8 @@ impl AtomicLeaseGuard {
         }
     }
 
-    pub(crate) fn lease_id(&self) -> Uuid {
-        self.inner.lease_id
+    pub(crate) fn lease_id(&self) -> &str {
+        &self.inner.lease_id
     }
 
     pub(crate) fn store(&self) -> &PluginStore {
@@ -252,9 +240,8 @@ impl AtomicLeaseGuard {
         }
         let context = crate::plugin::execution::AtomicConversationContext {
             principal: self.inner.principal.clone(),
-            admission_id: Uuid::parse_str(&self.inner.admission)
-                .map_err(|_| PluginStorageError::Storage)?,
-            atomic_lease_id: self.inner.lease_id,
+            admission_id: self.inner.admission.clone(),
+            atomic_lease_id: self.inner.lease_id.clone(),
         };
         if let Err(error) = self
             .inner
@@ -290,7 +277,7 @@ impl AtomicLeaseGuard {
 
     /// The backend checks the durable lease in the same transaction as the
     /// snapshot, even if the last heartbeat succeeded locally.
-    pub(crate) async fn checkpoint(&self, checkpoint_id: Uuid) -> Result<(), PluginStorageError> {
+    pub(crate) async fn checkpoint(&self, checkpoint_id: &str) -> Result<(), PluginStorageError> {
         self.flush_pending_model_turns().await?;
         if let Some(failure) = self.failure() {
             return Err(failure.into());
@@ -301,8 +288,8 @@ impl AtomicLeaseGuard {
             .checkpoint_atomic_state(
                 &self.inner.principal,
                 &self.inner.admission,
-                &checkpoint_id.to_string(),
-                &self.inner.lease_id.to_string(),
+                checkpoint_id,
+                &self.inner.lease_id,
             )
             .await;
         if let Err(error) = &result {

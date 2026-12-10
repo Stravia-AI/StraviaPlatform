@@ -1,31 +1,25 @@
 use std::collections::{HashMap, HashSet};
 
-use stravia_runtime_contract::protocol::ir::AiItem;
-use stravia_runtime_contract::protocol::ir::AiRequest;
-use stravia_runtime_contract::protocol::ir::CacheControl;
-use stravia_runtime_contract::protocol::ir::MessageContent;
-use stravia_runtime_contract::protocol::ir::Role;
+use stravia_runtime_contract::protocol::ir::{
+    AiItem, AiRequest, CacheControl, LEGACY_HISTORY_MARKER_PREFIX, LEGACY_HISTORY_MARKER_SUFFIX,
+    MessageContent, Role, STRAVIA_HISTORY_REF_BADGE_PREFIX, STRAVIA_HISTORY_REF_BADGE_SUFFIX,
+    STRAVIA_HISTORY_REF_MD_PREFIX, STRAVIA_HISTORY_REF_MD_SUFFIX, STRAVIA_TAG_BADGE_END,
+    STRAVIA_TAG_MD_END, STRAVIA_TEXT_MD_PREFIX, STRAVIA_THINKING_BADGE_PREFIX,
+    STRAVIA_THINKING_MD_PREFIX, extract_history_marker_reference, format_history_marker_badge,
+    format_history_marker_md,
+};
 
 use super::*;
 
-pub const HISTORY_MARKER_PREFIX: &str = "<!--sh:";
-const HISTORY_MARKER_SUFFIX: &str = "-->";
+pub const HISTORY_MARKER_PREFIX: &str = STRAVIA_HISTORY_REF_MD_PREFIX;
 pub const PROJECTION_DELIMITER_PREFIX: &str = "<!--sp:";
-const PROJECTION_DELIMITER_SUFFIX: &str = "-->";
+const LEGACY_PROJECTION_DELIMITER_SUFFIX: &str = "-->";
+const MD_TAG_END_PREFIX: &str = "<!-- /Stravia";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProjectionMode {
     Text,
     Preview,
-}
-
-impl ProjectionMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Text => "t",
-            Self::Preview => "p",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,17 +28,16 @@ enum ProjectionBoundary {
     End,
 }
 
-impl ProjectionBoundary {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Start => "s",
-            Self::End => "e",
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DelimiterFamily {
+    Badge,
+    HtmlComment,
+    Legacy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProjectionDelimiter {
+    family: DelimiterFamily,
     reference: String,
     ordinal: usize,
     mode: ProjectionMode,
@@ -102,44 +95,72 @@ pub(crate) fn render_history_marker_reference(reference: &str) -> String {
     render_history_marker_token(reference)
 }
 
+pub(crate) fn render_history_marker_badge(reference: &str) -> String {
+    format_history_marker_badge(reference)
+}
+
 /// Responses `reasoning.encrypted_content` is the one reasoning slot that stateless clients
 /// (Codex, AI SDK) return verbatim, while they drop or rewrite readable `content`. A projected
 /// Thinking Marker therefore rides there as a bare marker comment, whichever upstream
 /// produced the protected block.
 pub(crate) fn render_history_marker_token(reference: &str) -> String {
-    format!("{HISTORY_MARKER_PREFIX}{reference}{HISTORY_MARKER_SUFFIX}")
+    format_history_marker_md(reference)
 }
 
-/// Provider ciphertext is opaque base64-like data and never begins with the private prefix,
-/// so the prefix alone separates Stravia-issued tokens from real protected payloads.
+/// Provider ciphertext is opaque base64-like data and never begins with our private prefix,
+/// so the prefix alone separates Stravia-issued tokens (new or legacy) from real protected payloads.
 pub(crate) fn is_history_marker_token(encrypted_content: &str) -> bool {
-    encrypted_content.starts_with(HISTORY_MARKER_PREFIX)
+    encrypted_content.starts_with(STRAVIA_HISTORY_REF_MD_PREFIX)
+        || encrypted_content.starts_with(LEGACY_HISTORY_MARKER_PREFIX)
 }
 
-fn render_projection_delimiter(
-    reference: &str,
-    ordinal: usize,
-    mode: ProjectionMode,
-    boundary: ProjectionBoundary,
-) -> String {
-    format!(
-        "{PROJECTION_DELIMITER_PREFIX}{reference}:{}:{ordinal}:{}{PROJECTION_DELIMITER_SUFFIX}",
-        mode.as_str(),
-        boundary.as_str()
-    )
+pub(crate) fn render_badge_thinking_start(reference: &str, ordinal: usize) -> String {
+    if ordinal == 0 {
+        format!("{STRAVIA_THINKING_BADGE_PREFIX}{reference}]")
+    } else {
+        format!("{STRAVIA_THINKING_BADGE_PREFIX}{reference} #{ordinal}]")
+    }
 }
 
-fn render_projection_span(
-    reference: &str,
-    ordinal: usize,
-    mode: ProjectionMode,
-    visible: &str,
-) -> String {
+pub(crate) fn render_badge_thinking_end() -> &'static str {
+    STRAVIA_TAG_BADGE_END
+}
+
+pub(crate) fn render_badge_thinking_span(reference: &str, ordinal: usize, visible: &str) -> String {
     format!(
         "{}{visible}{}",
-        render_projection_delimiter(reference, ordinal, mode, ProjectionBoundary::Start),
-        render_projection_delimiter(reference, ordinal, mode, ProjectionBoundary::End)
+        render_badge_thinking_start(reference, ordinal),
+        render_badge_thinking_end()
     )
+}
+
+pub(crate) fn render_md_thinking_start(reference: &str, ordinal: usize) -> String {
+    if ordinal == 0 {
+        format!("{STRAVIA_THINKING_MD_PREFIX}{reference} -->")
+    } else {
+        format!("{STRAVIA_THINKING_MD_PREFIX}{reference} #{ordinal} -->")
+    }
+}
+
+pub(crate) fn render_md_thinking_end() -> &'static str {
+    STRAVIA_TAG_MD_END
+}
+
+#[cfg(test)]
+pub(crate) fn render_md_thinking_span(reference: &str, ordinal: usize, visible: &str) -> String {
+    format!(
+        "{}{visible}{}",
+        render_md_thinking_start(reference, ordinal),
+        render_md_thinking_end()
+    )
+}
+
+fn render_md_text_start(reference: &str, ordinal: usize) -> String {
+    if ordinal == 0 {
+        format!("{STRAVIA_TEXT_MD_PREFIX}{reference} -->")
+    } else {
+        format!("{STRAVIA_TEXT_MD_PREFIX}{reference} #{ordinal} -->")
+    }
 }
 
 #[cfg(test)]
@@ -148,43 +169,90 @@ pub(crate) fn render_text_projection_span(
     ordinal: usize,
     visible: &str,
 ) -> String {
-    render_projection_span(reference, ordinal, ProjectionMode::Text, visible)
+    format!(
+        "{}{visible}{STRAVIA_TAG_MD_END}",
+        render_md_text_start(reference, ordinal)
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn render_preview_projection_span(
     reference: &str,
     ordinal: usize,
     visible: &str,
 ) -> String {
-    render_projection_span(reference, ordinal, ProjectionMode::Preview, visible)
+    render_md_thinking_span(reference, ordinal, visible)
 }
 
-pub(crate) fn render_preview_projection_start(reference: &str, ordinal: usize) -> String {
-    render_projection_delimiter(
-        reference,
-        ordinal,
-        ProjectionMode::Preview,
-        ProjectionBoundary::Start,
+fn render_legacy_projection_delimiter(
+    reference: &str,
+    ordinal: usize,
+    mode: ProjectionMode,
+    boundary: ProjectionBoundary,
+) -> String {
+    let mode_str = match mode {
+        ProjectionMode::Text => "t",
+        ProjectionMode::Preview => "p",
+    };
+    let boundary_str = match boundary {
+        ProjectionBoundary::Start => "s",
+        ProjectionBoundary::End => "e",
+    };
+    format!(
+        "{PROJECTION_DELIMITER_PREFIX}{reference}:{mode_str}:{ordinal}:{boundary_str}{LEGACY_PROJECTION_DELIMITER_SUFFIX}"
     )
 }
 
-pub(crate) fn render_preview_projection_end(reference: &str, ordinal: usize) -> String {
-    render_projection_delimiter(
-        reference,
-        ordinal,
-        ProjectionMode::Preview,
-        ProjectionBoundary::End,
-    )
+fn parse_friendly_ref_and_ordinal(payload: &str) -> Option<(String, usize)> {
+    if let Some((reference, ord_str)) = payload.split_once(" #") {
+        let ordinal = ord_str.parse::<usize>().ok()?;
+        if !valid_reference(reference) || (ord_str.len() > 1 && ord_str.starts_with('0')) {
+            return None;
+        }
+        return Some((reference.to_owned(), ordinal));
+    }
+    valid_reference(payload).then(|| (payload.to_owned(), 0))
 }
 
 /// 把恰好一个跨协议投影 span 拆成 `(prefix, body, suffix)`；正文与两段字面量拼回
 /// 后必须逐字节等于原文。文本形态不符合（多个 span、非法定界符、无法配对）时返回
-/// `None`，调用方整串存为一个文本单元。
+/// `None`，调用方整串存为一个文本单元。同时支持新 `<!-- Stravia Text · ... -->` 与旧 `<!--sp:...:t:...-->`。
 pub(crate) fn split_projected_text(text: &str) -> Option<(String, String, String)> {
+    if let Some(start) = text.find(STRAVIA_TEXT_MD_PREFIX) {
+        let payload = &text[start + STRAVIA_TEXT_MD_PREFIX.len()..];
+        let comment_end = payload.find(STRAVIA_HISTORY_REF_MD_SUFFIX)?;
+        let (reference, ordinal) = parse_friendly_ref_and_ordinal(&payload[..comment_end])?;
+        let start_literal_end = start
+            .checked_add(STRAVIA_TEXT_MD_PREFIX.len())?
+            .checked_add(comment_end)?
+            .checked_add(STRAVIA_HISTORY_REF_MD_SUFFIX.len())?;
+        if &text[start..start_literal_end] != render_md_text_start(&reference, ordinal) {
+            return None;
+        }
+        let body_start = start_literal_end;
+        let end = body_start + text[body_start..].find(STRAVIA_TAG_MD_END)?;
+        let body = &text[body_start..end];
+        let after_end = &text[end + STRAVIA_TAG_MD_END.len()..];
+        if body.contains(STRAVIA_TEXT_MD_PREFIX)
+            || body.contains(STRAVIA_TAG_MD_END)
+            || body.contains(PROJECTION_DELIMITER_PREFIX)
+            || after_end.contains(STRAVIA_TEXT_MD_PREFIX)
+            || after_end.contains(PROJECTION_DELIMITER_PREFIX)
+        {
+            return None;
+        }
+        let prefix = &text[..body_start];
+        let suffix = &text[end..];
+        if format!("{prefix}{body}{suffix}") != text {
+            return None;
+        }
+        return Some((prefix.to_owned(), body.to_owned(), suffix.to_owned()));
+    }
+
     let start = text.find(PROJECTION_DELIMITER_PREFIX)?;
     let payload = &text[start + PROJECTION_DELIMITER_PREFIX.len()..];
-    let comment_end = payload.find(PROJECTION_DELIMITER_SUFFIX)?;
-    let delimiter = parse_projection_delimiter(&payload[..comment_end])?;
+    let comment_end = payload.find(LEGACY_PROJECTION_DELIMITER_SUFFIX)?;
+    let delimiter = parse_legacy_projection_delimiter(&payload[..comment_end])?;
     // 只有正文投影（`t`）拆正文；预览定界符保持整串。
     if delimiter.mode != ProjectionMode::Text || delimiter.boundary != ProjectionBoundary::Start {
         return None;
@@ -192,10 +260,10 @@ pub(crate) fn split_projected_text(text: &str) -> Option<(String, String, String
     let start_literal_end = start
         .checked_add(PROJECTION_DELIMITER_PREFIX.len())?
         .checked_add(comment_end)?
-        .checked_add(PROJECTION_DELIMITER_SUFFIX.len())?;
+        .checked_add(LEGACY_PROJECTION_DELIMITER_SUFFIX.len())?;
     let start_literal = &text[start..start_literal_end];
     if start_literal
-        != render_projection_delimiter(
+        != render_legacy_projection_delimiter(
             &delimiter.reference,
             delimiter.ordinal,
             delimiter.mode,
@@ -204,7 +272,7 @@ pub(crate) fn split_projected_text(text: &str) -> Option<(String, String, String
     {
         return None;
     }
-    let end_literal = render_projection_delimiter(
+    let end_literal = render_legacy_projection_delimiter(
         &delimiter.reference,
         delimiter.ordinal,
         delimiter.mode,
@@ -228,14 +296,14 @@ pub(crate) fn split_projected_text(text: &str) -> Option<(String, String, String
 }
 
 pub(crate) fn new_reference() -> String {
-    stravia_runtime_contract::identifier::new_id()
+    stravia_runtime_contract::identifier::new_llm_id()
 }
 
 pub(crate) fn valid_reference(reference: &str) -> bool {
-    stravia_runtime_contract::identifier::valid_id(reference)
+    stravia_runtime_contract::identifier::is_accepted_llm_id(reference)
 }
 
-fn parse_projection_delimiter(payload: &str) -> Option<ProjectionDelimiter> {
+fn parse_legacy_projection_delimiter(payload: &str) -> Option<ProjectionDelimiter> {
     let mut parts = payload.split(':');
     let reference = parts.next()?;
     let mode = match parts.next()? {
@@ -253,6 +321,7 @@ fn parse_projection_delimiter(payload: &str) -> Option<ProjectionDelimiter> {
         return None;
     }
     Some(ProjectionDelimiter {
+        family: DelimiterFamily::Legacy,
         reference: reference.to_owned(),
         ordinal,
         mode,
@@ -262,23 +331,41 @@ fn parse_projection_delimiter(payload: &str) -> Option<ProjectionDelimiter> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrivateSyntaxKind {
-    HistoryMarker,
-    ProjectionDelimiter,
+    MdRef,
+    MdThinking,
+    MdText,
+    MdEnd,
+    BadgeRef,
+    BadgeThinking,
+    BadgeEnd,
+    LegacyMarker,
+    LegacyProjection,
 }
 
 fn next_private_syntax(text: &str) -> Option<(usize, PrivateSyntaxKind)> {
-    match (
-        text.find(HISTORY_MARKER_PREFIX),
-        text.find(PROJECTION_DELIMITER_PREFIX),
-    ) {
-        (Some(marker), Some(delimiter)) if marker <= delimiter => {
-            Some((marker, PrivateSyntaxKind::HistoryMarker))
+    const PATTERNS: [(&str, PrivateSyntaxKind); 9] = [
+        (STRAVIA_HISTORY_REF_MD_PREFIX, PrivateSyntaxKind::MdRef),
+        (STRAVIA_THINKING_MD_PREFIX, PrivateSyntaxKind::MdThinking),
+        (STRAVIA_TEXT_MD_PREFIX, PrivateSyntaxKind::MdText),
+        (MD_TAG_END_PREFIX, PrivateSyntaxKind::MdEnd),
+        (STRAVIA_HISTORY_REF_BADGE_PREFIX, PrivateSyntaxKind::BadgeRef),
+        (STRAVIA_THINKING_BADGE_PREFIX, PrivateSyntaxKind::BadgeThinking),
+        (STRAVIA_TAG_BADGE_END, PrivateSyntaxKind::BadgeEnd),
+        (LEGACY_HISTORY_MARKER_PREFIX, PrivateSyntaxKind::LegacyMarker),
+        (PROJECTION_DELIMITER_PREFIX, PrivateSyntaxKind::LegacyProjection),
+    ];
+    let mut best: Option<(usize, PrivateSyntaxKind)> = None;
+    for (prefix, kind) in PATTERNS {
+        if let Some(pos) = text.find(prefix)
+            && best.is_none_or(|(best_pos, _)| pos < best_pos)
+        {
+            best = Some((pos, kind));
+            if pos == 0 {
+                break;
+            }
         }
-        (Some(_), Some(delimiter)) => Some((delimiter, PrivateSyntaxKind::ProjectionDelimiter)),
-        (Some(marker), None) => Some((marker, PrivateSyntaxKind::HistoryMarker)),
-        (None, Some(delimiter)) => Some((delimiter, PrivateSyntaxKind::ProjectionDelimiter)),
-        (None, None) => None,
     }
+    best
 }
 
 fn consume_malformed_private_syntax(text: &str) -> &str {
@@ -292,38 +379,163 @@ fn tokenize_private_syntax(text: &str) -> Vec<PrivateToken> {
         if start > 0 {
             tokens.push(PrivateToken::Visible(remaining[..start].to_owned()));
         }
-        if syntax_kind == PrivateSyntaxKind::HistoryMarker {
-            let payload = &remaining[start + HISTORY_MARKER_PREFIX.len()..];
-            let Some(comment_end) = payload.find(HISTORY_MARKER_SUFFIX) else {
-                remaining = consume_malformed_private_syntax(payload);
-                continue;
-            };
-            let reference = &payload[..comment_end];
-            if valid_reference(reference) {
-                tokens.push(PrivateToken::Marker(reference.to_owned()));
+        match syntax_kind {
+            PrivateSyntaxKind::MdRef => {
+                let payload = &remaining[start + STRAVIA_HISTORY_REF_MD_PREFIX.len()..];
+                let Some(comment_end) = payload.find(STRAVIA_HISTORY_REF_MD_SUFFIX) else {
+                    remaining = consume_malformed_private_syntax(payload);
+                    continue;
+                };
+                let reference = &payload[..comment_end];
+                if valid_reference(reference) {
+                    tokens.push(PrivateToken::Marker(reference.to_owned()));
+                }
+                let mut consumed = comment_end + STRAVIA_HISTORY_REF_MD_SUFFIX.len();
+                if payload[consumed..].starts_with('\n') {
+                    consumed += 1;
+                }
+                remaining = &payload[consumed..];
             }
-            let mut consumed = comment_end + HISTORY_MARKER_SUFFIX.len();
-            if payload[consumed..].starts_with('\n') {
-                consumed += 1;
+            PrivateSyntaxKind::BadgeRef => {
+                let payload = &remaining[start + STRAVIA_HISTORY_REF_BADGE_PREFIX.len()..];
+                let Some(end) = payload.find(STRAVIA_HISTORY_REF_BADGE_SUFFIX) else {
+                    remaining = consume_malformed_private_syntax(payload);
+                    continue;
+                };
+                let reference = &payload[..end];
+                if valid_reference(reference) {
+                    tokens.push(PrivateToken::Marker(reference.to_owned()));
+                }
+                let mut consumed = end + STRAVIA_HISTORY_REF_BADGE_SUFFIX.len();
+                if payload[consumed..].starts_with('\n') {
+                    consumed += 1;
+                }
+                remaining = &payload[consumed..];
             }
-            remaining = &payload[consumed..];
-            continue;
+            PrivateSyntaxKind::MdThinking | PrivateSyntaxKind::MdText => {
+                let prefix = if syntax_kind == PrivateSyntaxKind::MdThinking {
+                    STRAVIA_THINKING_MD_PREFIX
+                } else {
+                    STRAVIA_TEXT_MD_PREFIX
+                };
+                let mode = if syntax_kind == PrivateSyntaxKind::MdThinking {
+                    ProjectionMode::Preview
+                } else {
+                    ProjectionMode::Text
+                };
+                let payload = &remaining[start + prefix.len()..];
+                let Some(comment_end) = payload.find(STRAVIA_HISTORY_REF_MD_SUFFIX) else {
+                    remaining = consume_malformed_private_syntax(payload);
+                    continue;
+                };
+                if let Some((reference, ordinal)) =
+                    parse_friendly_ref_and_ordinal(&payload[..comment_end])
+                {
+                    tokens.push(PrivateToken::Delimiter(ProjectionDelimiter {
+                        family: DelimiterFamily::HtmlComment,
+                        reference,
+                        ordinal,
+                        mode,
+                        boundary: ProjectionBoundary::Start,
+                    }));
+                }
+                remaining = &payload[comment_end + STRAVIA_HISTORY_REF_MD_SUFFIX.len()..];
+            }
+            PrivateSyntaxKind::MdEnd => {
+                let rest = &remaining[start..];
+                if let Some(after) = rest.strip_prefix(STRAVIA_TAG_MD_END) {
+                    tokens.push(PrivateToken::Delimiter(ProjectionDelimiter {
+                        family: DelimiterFamily::HtmlComment,
+                        reference: String::new(),
+                        ordinal: 0,
+                        mode: ProjectionMode::Preview,
+                        boundary: ProjectionBoundary::End,
+                    }));
+                    remaining = after;
+                } else {
+                    remaining = consume_malformed_private_syntax(&rest[MD_TAG_END_PREFIX.len()..]);
+                }
+            }
+            PrivateSyntaxKind::BadgeThinking => {
+                let payload = &remaining[start + STRAVIA_THINKING_BADGE_PREFIX.len()..];
+                let Some(end) = payload.find(']') else {
+                    remaining = consume_malformed_private_syntax(payload);
+                    continue;
+                };
+                if let Some((reference, ordinal)) = parse_friendly_ref_and_ordinal(&payload[..end])
+                {
+                    tokens.push(PrivateToken::Delimiter(ProjectionDelimiter {
+                        family: DelimiterFamily::Badge,
+                        reference,
+                        ordinal,
+                        mode: ProjectionMode::Preview,
+                        boundary: ProjectionBoundary::Start,
+                    }));
+                }
+                remaining = &payload[end + 1..];
+            }
+            PrivateSyntaxKind::BadgeEnd => {
+                tokens.push(PrivateToken::Delimiter(ProjectionDelimiter {
+                    family: DelimiterFamily::Badge,
+                    reference: String::new(),
+                    ordinal: 0,
+                    mode: ProjectionMode::Preview,
+                    boundary: ProjectionBoundary::End,
+                }));
+                remaining = &remaining[start + STRAVIA_TAG_BADGE_END.len()..];
+            }
+            PrivateSyntaxKind::LegacyMarker => {
+                let payload = &remaining[start + LEGACY_HISTORY_MARKER_PREFIX.len()..];
+                let Some(comment_end) = payload.find(LEGACY_HISTORY_MARKER_SUFFIX) else {
+                    remaining = consume_malformed_private_syntax(payload);
+                    continue;
+                };
+                let reference = &payload[..comment_end];
+                if valid_reference(reference) {
+                    tokens.push(PrivateToken::Marker(reference.to_owned()));
+                }
+                let mut consumed = comment_end + LEGACY_HISTORY_MARKER_SUFFIX.len();
+                if payload[consumed..].starts_with('\n') {
+                    consumed += 1;
+                }
+                remaining = &payload[consumed..];
+            }
+            PrivateSyntaxKind::LegacyProjection => {
+                let payload = &remaining[start + PROJECTION_DELIMITER_PREFIX.len()..];
+                let Some(comment_end) = payload.find(LEGACY_PROJECTION_DELIMITER_SUFFIX) else {
+                    remaining = consume_malformed_private_syntax(payload);
+                    continue;
+                };
+                if let Some(delimiter) =
+                    parse_legacy_projection_delimiter(&payload[..comment_end])
+                {
+                    tokens.push(PrivateToken::Delimiter(delimiter));
+                }
+                remaining = &payload[comment_end + LEGACY_PROJECTION_DELIMITER_SUFFIX.len()..];
+            }
         }
-
-        let payload = &remaining[start + PROJECTION_DELIMITER_PREFIX.len()..];
-        let Some(comment_end) = payload.find(PROJECTION_DELIMITER_SUFFIX) else {
-            remaining = consume_malformed_private_syntax(payload);
-            continue;
-        };
-        if let Some(delimiter) = parse_projection_delimiter(&payload[..comment_end]) {
-            tokens.push(PrivateToken::Delimiter(delimiter));
-        }
-        remaining = &payload[comment_end + PROJECTION_DELIMITER_SUFFIX.len()..];
     }
     if !remaining.is_empty() {
         tokens.push(PrivateToken::Visible(remaining.to_owned()));
     }
     tokens
+}
+
+fn delimiters_pair(start: &ProjectionDelimiter, end: &ProjectionDelimiter) -> bool {
+    if start.boundary != ProjectionBoundary::Start
+        || end.boundary != ProjectionBoundary::End
+        || start.family != end.family
+    {
+        return false;
+    }
+    match start.family {
+        DelimiterFamily::Legacy => {
+            end.reference == start.reference
+                && end.ordinal == start.ordinal
+                && end.mode == start.mode
+        }
+        DelimiterFamily::Badge | DelimiterFamily::HtmlComment => true,
+    }
 }
 
 fn scalar_block(kind: &ScalarKind, text: String) -> ContentBlock {
@@ -384,11 +596,7 @@ fn parse_scalar(text: &str, kind: ScalarKind) -> Vec<CarrierAtom> {
                     && matches!(&tokens[index + 1], PrivateToken::Visible(_))
                     && matches!(
                         &tokens[index + 2],
-                        PrivateToken::Delimiter(end)
-                            if end.boundary == ProjectionBoundary::End
-                                && end.reference == start.reference
-                                && end.ordinal == start.ordinal
-                                && end.mode == start.mode
+                        PrivateToken::Delimiter(end) if delimiters_pair(start, end)
                     ) =>
             {
                 let PrivateToken::Visible(text) = &tokens[index + 1] else {
@@ -399,7 +607,24 @@ fn parse_scalar(text: &str, kind: ScalarKind) -> Vec<CarrierAtom> {
                     mode: start.mode,
                     source: scalar_block(&kind, text.clone()),
                 });
+                if start.family != DelimiterFamily::Legacy && start.mode == ProjectionMode::Preview
+                {
+                    atoms.push(CarrierAtom::Marker(start.reference.clone()));
+                }
                 index += 3;
+            }
+            PrivateToken::Delimiter(start)
+                if start.boundary == ProjectionBoundary::Start
+                    && start.family != DelimiterFamily::Legacy
+                    && start.mode == ProjectionMode::Preview
+                    && index + 1 < tokens.len()
+                    && matches!(
+                        &tokens[index + 1],
+                        PrivateToken::Delimiter(end) if delimiters_pair(start, end)
+                    ) =>
+            {
+                atoms.push(CarrierAtom::Marker(start.reference.clone()));
+                index += 2;
             }
             PrivateToken::Delimiter(_) => {
                 index += 1;
@@ -410,13 +635,53 @@ fn parse_scalar(text: &str, kind: ScalarKind) -> Vec<CarrierAtom> {
 }
 
 fn strip_markers(text: &str) -> (String, Vec<String>) {
+    let tokens = tokenize_private_syntax(text);
     let mut cleaned = String::with_capacity(text.len());
     let mut references = Vec::new();
-    for token in tokenize_private_syntax(text) {
-        match token {
-            PrivateToken::Visible(text) => cleaned.push_str(&text),
-            PrivateToken::Marker(reference) => references.push(reference),
-            PrivateToken::Delimiter(_) => {}
+    let mut index = 0;
+    while index < tokens.len() {
+        match &tokens[index] {
+            PrivateToken::Visible(text) => {
+                cleaned.push_str(text);
+                index += 1;
+            }
+            PrivateToken::Marker(reference) => {
+                references.push(reference.clone());
+                index += 1;
+            }
+            PrivateToken::Delimiter(start)
+                if start.boundary == ProjectionBoundary::Start
+                    && start.family != DelimiterFamily::Legacy
+                    && start.mode == ProjectionMode::Preview
+                    && index + 2 < tokens.len()
+                    && matches!(&tokens[index + 1], PrivateToken::Visible(_))
+                    && matches!(
+                        &tokens[index + 2],
+                        PrivateToken::Delimiter(end) if delimiters_pair(start, end)
+                    ) =>
+            {
+                if let PrivateToken::Visible(body) = &tokens[index + 1] {
+                    cleaned.push_str(body);
+                }
+                references.push(start.reference.clone());
+                index += 3;
+            }
+            PrivateToken::Delimiter(start)
+                if start.boundary == ProjectionBoundary::Start
+                    && start.family != DelimiterFamily::Legacy
+                    && start.mode == ProjectionMode::Preview
+                    && index + 1 < tokens.len()
+                    && matches!(
+                        &tokens[index + 1],
+                        PrivateToken::Delimiter(end) if delimiters_pair(start, end)
+                    ) =>
+            {
+                references.push(start.reference.clone());
+                index += 2;
+            }
+            PrivateToken::Delimiter(_) => {
+                index += 1;
+            }
         }
     }
     (cleaned.trim_matches('\n').to_owned(), references)
@@ -427,14 +692,51 @@ pub(crate) fn strip_markers_text(text: &str) -> String {
 }
 
 fn private_references(text: &str, include_projections: bool) -> Vec<String> {
+    let tokens = tokenize_private_syntax(text);
     let mut references = Vec::new();
-    for token in tokenize_private_syntax(text) {
-        match token {
-            PrivateToken::Marker(reference) => references.push(reference),
-            PrivateToken::Delimiter(delimiter) if include_projections => {
-                references.push(delimiter.reference);
+    let mut index = 0;
+    while index < tokens.len() {
+        match &tokens[index] {
+            PrivateToken::Marker(reference) => {
+                references.push(reference.clone());
+                index += 1;
             }
-            PrivateToken::Visible(_) | PrivateToken::Delimiter(_) => {}
+            PrivateToken::Delimiter(start)
+                if start.boundary == ProjectionBoundary::Start
+                    && start.family != DelimiterFamily::Legacy
+                    && start.mode == ProjectionMode::Preview
+                    && index + 2 < tokens.len()
+                    && matches!(&tokens[index + 1], PrivateToken::Visible(_))
+                    && matches!(
+                        &tokens[index + 2],
+                        PrivateToken::Delimiter(end) if delimiters_pair(start, end)
+                    ) =>
+            {
+                references.push(start.reference.clone());
+                index += 3;
+            }
+            PrivateToken::Delimiter(start)
+                if start.boundary == ProjectionBoundary::Start
+                    && start.family != DelimiterFamily::Legacy
+                    && start.mode == ProjectionMode::Preview
+                    && index + 1 < tokens.len()
+                    && matches!(
+                        &tokens[index + 1],
+                        PrivateToken::Delimiter(end) if delimiters_pair(start, end)
+                    ) =>
+            {
+                references.push(start.reference.clone());
+                index += 2;
+            }
+            PrivateToken::Delimiter(delimiter)
+                if include_projections && !delimiter.reference.is_empty() =>
+            {
+                references.push(delimiter.reference.clone());
+                index += 1;
+            }
+            PrivateToken::Visible(_) | PrivateToken::Delimiter(_) => {
+                index += 1;
+            }
         }
     }
     references
@@ -453,24 +755,49 @@ pub(crate) fn history_marker_commit_references(items: &[AiItem]) -> Vec<String> 
         if item.role != Role::Assistant {
             continue;
         }
-        let mut collect = |text: &str| references.extend(private_references(text, true));
         match &item.content {
-            MessageContent::Text(text) => collect(text),
+            MessageContent::Text(text) => references.extend(private_references(text, true)),
             MessageContent::Blocks(blocks) => {
                 for block in blocks {
                     match block {
-                        ContentBlock::Text { text, .. } => collect(text),
+                        ContentBlock::Text { text, .. } => {
+                            references.extend(private_references(text, true));
+                        }
                         ContentBlock::Thinking {
                             thinking: text,
                             signature: None,
-                        } => collect(text),
+                        } => references.extend(private_references(text, true)),
+                        ContentBlock::Thinking {
+                            thinking: text,
+                            signature: Some(sig),
+                        } => {
+                            if let Some(reference) =
+                                stravia_runtime_contract::protocol::ir::decode_signature_marker(sig)
+                                && valid_reference(reference)
+                            {
+                                references.extend(private_references(text, true));
+                                references.push(reference.to_owned());
+                            }
+                        }
+                        ContentBlock::ServerToolUse { id, .. } => {
+                            if let Some(reference) = synthetic_server_tool_marker_reference(id) {
+                                references.push(reference.to_owned());
+                            }
+                        }
+                        ContentBlock::PlatformToolActivity(activity) => {
+                            if let Some(reference) = activity.marker_reference()
+                                && valid_reference(reference)
+                            {
+                                references.push(reference.to_owned());
+                            }
+                        }
                         ContentBlock::Reasoning {
                             summary,
                             content,
                             encrypted_content: None,
                         } => {
                             for text in summary.iter().chain(content) {
-                                collect(text);
+                                references.extend(private_references(text, true));
                             }
                         }
                         // 无状态客户端只原样回传 `encrypted_content`，Marker 令牌是该 item 唯一的依赖。
@@ -480,9 +807,9 @@ pub(crate) fn history_marker_commit_references(items: &[AiItem]) -> Vec<String> 
                             encrypted_content: Some(token),
                         } if is_history_marker_token(token) => {
                             for text in summary.iter().chain(content) {
-                                collect(text);
+                                references.extend(private_references(text, true));
                             }
-                            collect(token);
+                            references.extend(private_references(token, true));
                         }
                         _ => {}
                     }
@@ -545,10 +872,16 @@ pub(crate) fn history_marker_references_iter<'a>(
                             content,
                             encrypted_content: Some(token),
                         } if is_history_marker_token(token) => {
+                            let token_refs = strip_markers(token).1;
                             for text in summary.iter().chain(content) {
-                                references.extend(strip_markers(text).1);
+                                references.extend(
+                                    strip_markers(text)
+                                        .1
+                                        .into_iter()
+                                        .filter(|r| !token_refs.contains(r)),
+                                );
                             }
-                            references.extend(strip_markers(token).1);
+                            references.extend(token_refs);
                         }
                         ContentBlock::PlatformToolActivity(activity) => {
                             if let Some(reference) = activity.marker_reference() {
@@ -672,7 +1005,7 @@ fn synthetic_server_tool_marker_reference(id: &str) -> Option<&str> {
 }
 
 fn contains_private_syntax(text: &str) -> bool {
-    text.contains(HISTORY_MARKER_PREFIX) || text.contains(PROJECTION_DELIMITER_PREFIX)
+    next_private_syntax(text).is_some()
 }
 
 fn block_needs_parsing(block: &ContentBlock) -> bool {
@@ -767,14 +1100,41 @@ fn parse_item(item: AiItem) -> ParsedItem {
                         }
                     }
                     ContentBlock::Thinking {
+                        thinking,
                         signature: Some(sig),
-                        ..
                     } => {
                         changed = true;
                         if let Some(reference) =
                             stravia_runtime_contract::protocol::ir::decode_signature_marker(sig)
                             && valid_reference(reference)
                         {
+                            // Platform activity text starts with `[Stravia · ...]` (not a thinking/ref tag)
+                            // and is never kept as visible reasoning; cross-provider thinking previews
+                            // are emitted as Projection(Preview) so they fold away when the Thinking marker
+                            // resolves and degrade to readable thinking if expired/unpublished.
+                            let is_activity = thinking.lines().next().is_some_and(
+                                stravia_runtime_contract::protocol::ir::is_stravia_activity_line,
+                            );
+                            if !thinking.is_empty() && !is_activity {
+                                if contains_private_syntax(thinking) {
+                                    atoms.extend(
+                                        parse_scalar(thinking, ScalarKind::Thinking)
+                                            .into_iter()
+                                            .filter(|atom| {
+                                                !matches!(atom, CarrierAtom::Marker(r) if r == reference)
+                                            }),
+                                    );
+                                } else {
+                                    atoms.push(CarrierAtom::Projection {
+                                        reference: reference.to_owned(),
+                                        mode: ProjectionMode::Preview,
+                                        source: ContentBlock::Thinking {
+                                            thinking: thinking.clone(),
+                                            signature: None,
+                                        },
+                                    });
+                                }
+                            }
                             atoms.push(CarrierAtom::Marker(reference.to_owned()));
                         }
                     }
@@ -802,6 +1162,10 @@ fn parse_item(item: AiItem) -> ParsedItem {
                         encrypted_content,
                     } => {
                         changed = true;
+                        let token_reference = encrypted_content
+                            .as_deref()
+                            .and_then(extract_history_marker_reference)
+                            .filter(|reference| valid_reference(reference));
                         let synthetic_activity_reasoning = encrypted_content
                             .as_deref()
                             .is_some_and(is_history_marker_token)
@@ -811,40 +1175,50 @@ fn parse_item(item: AiItem) -> ParsedItem {
                                 )
                             });
                         if !synthetic_activity_reasoning {
-                            for text in summary {
-                                let cleaned =
-                                    stravia_runtime_contract::protocol::ir::strip_stravia_activity_lines(
-                                        text,
-                                    );
-                                let effective = cleaned.as_deref().unwrap_or(text);
-                                if !effective.is_empty() {
-                                    atoms.extend(parse_scalar(
-                                        effective,
-                                        ScalarKind::ReasoningSummary,
-                                    ));
-                                }
-                            }
-                            for text in content {
-                                let cleaned =
-                                    stravia_runtime_contract::protocol::ir::strip_stravia_activity_lines(
-                                        text,
-                                    );
-                                let effective = cleaned.as_deref().unwrap_or(text);
-                                if !effective.is_empty() {
-                                    atoms.extend(parse_scalar(
-                                        effective,
-                                        ScalarKind::ReasoningContent,
-                                    ));
+                            for (kind, parts) in [
+                                (ScalarKind::ReasoningSummary, summary),
+                                (ScalarKind::ReasoningContent, content),
+                            ] {
+                                for text in parts {
+                                    let cleaned =
+                                        stravia_runtime_contract::protocol::ir::strip_stravia_activity_lines(
+                                            text,
+                                        );
+                                    let effective = cleaned.as_deref().unwrap_or(text);
+                                    if !effective.is_empty() {
+                                        if contains_private_syntax(effective) {
+                                            atoms.extend(
+                                                parse_scalar(effective, kind.clone())
+                                                    .into_iter()
+                                                    .filter(|atom| {
+                                                        !matches!(
+                                                            atom,
+                                                            CarrierAtom::Marker(r)
+                                                                if token_reference == Some(r.as_str())
+                                                        )
+                                                    }),
+                                            );
+                                        } else if let Some(reference) = token_reference {
+                                            atoms.push(CarrierAtom::Projection {
+                                                reference: reference.to_owned(),
+                                                mode: ProjectionMode::Preview,
+                                                source: scalar_block(&kind, effective.to_owned()),
+                                            });
+                                        } else {
+                                            atoms.push(CarrierAtom::Visible(scalar_block(
+                                                &kind,
+                                                effective.to_owned(),
+                                            )));
+                                        }
+                                    }
                                 }
                             }
                         }
                         // The token is the item's authoritative reference and follows its preview,
                         // matching the order the projection emitted. A token that names no valid
                         // reference contributes nothing, so malformed state is cleared, never forwarded.
-                        if let Some(token) = encrypted_content {
-                            atoms.extend(
-                                strip_markers(token).1.into_iter().map(CarrierAtom::Marker),
-                            );
+                        if let Some(reference) = token_reference {
+                            atoms.push(CarrierAtom::Marker(reference.to_owned()));
                         }
                     }
                     _ => unreachable!("Only private/synthetic carriers need parsing"),
@@ -1440,10 +1814,9 @@ mod tests {
     #[test]
     fn generated_reference_uses_shared_identifier_contract() {
         let reference = new_reference();
-        assert_eq!(
-            reference.len(),
-            stravia_runtime_contract::identifier::ID_LEN
-        );
+        assert!(stravia_runtime_contract::identifier::is_valid_llm_id(
+            &reference
+        ));
         assert!(valid_reference(&reference));
     }
 
@@ -1471,7 +1844,7 @@ mod tests {
             activity: "Searching the web".into(),
         };
         let rendered = render_history_marker(&marker);
-        assert_eq!(rendered, "<!--sh:abcdefghijklmnopqrstuvwxyzab-->");
+        assert_eq!(rendered, "<!-- Stravia Ref · abcdefghijklmnopqrstuvwxyzab -->");
         assert_eq!(
             strip_markers(&rendered),
             (String::new(), vec![REFERENCE.into()])
@@ -1481,17 +1854,41 @@ mod tests {
             strip_markers(&format!("{rendered}\n")),
             (String::new(), vec![REFERENCE.into()])
         );
+        // Legacy `<!--sh:...-->` format remains readable during dual-read window.
+        assert_eq!(
+            strip_markers("<!--sh:abcdefghijklmnopqrstuvwxyzab-->"),
+            (String::new(), vec![REFERENCE.into()])
+        );
+        // Badge ref format in OpenAI Chat `reasoning_content`.
+        let badge = render_history_marker_badge(REFERENCE);
+        assert_eq!(badge, "[Stravia · Ref · abcdefghijklmnopqrstuvwxyzab]");
+        assert_eq!(
+            strip_markers(&badge),
+            (String::new(), vec![REFERENCE.into()])
+        );
     }
 
     #[test]
     fn projection_delimiters_use_compact_fields() {
         assert_eq!(
             render_text_projection_span(REFERENCE, 12, "visible"),
-            "<!--sp:abcdefghijklmnopqrstuvwxyzab:t:12:s-->visible<!--sp:abcdefghijklmnopqrstuvwxyzab:t:12:e-->"
+            "<!-- Stravia Text · abcdefghijklmnopqrstuvwxyzab #12 -->visible<!-- /Stravia -->"
         );
         assert_eq!(
             render_preview_projection_span(REFERENCE, 3, "preview"),
-            "<!--sp:abcdefghijklmnopqrstuvwxyzab:p:3:s-->preview<!--sp:abcdefghijklmnopqrstuvwxyzab:p:3:e-->"
+            "<!-- Stravia Thinking · abcdefghijklmnopqrstuvwxyzab #3 -->preview<!-- /Stravia -->"
+        );
+        assert_eq!(
+            render_preview_projection_span(REFERENCE, 0, "preview"),
+            "<!-- Stravia Thinking · abcdefghijklmnopqrstuvwxyzab -->preview<!-- /Stravia -->"
+        );
+        assert_eq!(
+            render_badge_thinking_span(REFERENCE, 0, "thought"),
+            "[Stravia · Thinking · abcdefghijklmnopqrstuvwxyzab]thought[/Stravia]"
+        );
+        assert_eq!(
+            render_badge_thinking_span(REFERENCE, 2, "thought"),
+            "[Stravia · Thinking · abcdefghijklmnopqrstuvwxyzab #2]thought[/Stravia]"
         );
     }
 

@@ -181,7 +181,9 @@ impl MoneyStore for SqliteStorage {
                 (Some(period), Some(frozen), Some(currency))
             }
         };
-        let id = stravia_runtime_contract::identifier::new_id();
+        let id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::PRV,
+        );
         let now = Utc::now();
         let previous: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(effective_from), 0) FROM provider_cost_plans \

@@ -284,7 +284,7 @@ def diagnostic_provider(admin_env: dict[str, Any]):
                 if replayed.get("encrypted_content") != _PROJECTED_REASONING_SIGNATURE:
                     self._write_json(422, {"error": {"type": "invalid_context", "message": "protected reasoning state was not restored"}})
                     return
-                if "<!--sh:" in json.dumps(body):
+                if "<!--sh:" in json.dumps(body) or "[Stravia · " in json.dumps(body) or "<!-- Stravia " in json.dumps(body):
                     self._write_json(422, {"error": {"type": "invalid_context", "message": "public reasoning projection was forwarded"}})
                     return
                 expected_messages = [
@@ -523,7 +523,7 @@ def test_projected_reasoning_links_diagnostics_after_model_instruction_change(di
                     returned[field] += choice.get("delta", {}).get(field) or ""
     else:
         returned = body["choices"][0]["message"]
-    assert "<!--sh:" in returned["reasoning_content"]
+    assert "[Stravia · Thinking · " in returned["reasoning_content"] or "[Stravia · Ref · " in returned["reasoning_content"]
 
     def source_finished() -> dict[str, Any] | None:
         for item in _all_interactions(conversation.env, conversation.route_id):

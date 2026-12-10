@@ -1557,7 +1557,7 @@ impl GenerationChainStore {
                 .is_some_and(|node| node.persisted.effective_state.prompt_zero_proven()),
             parent_atomic_checkpoint_id: nodes
                 .last()
-                .and_then(|node| node.persisted.effective_state.atomic_checkpoint_id),
+                .and_then(|node| node.persisted.effective_state.atomic_checkpoint_id.clone()),
             parent_virtual_window: nodes
                 .last()
                 .and_then(|node| node.persisted.effective_state.virtual_window),
@@ -1641,7 +1641,7 @@ impl GenerationChainStore {
             parent_prompt_admission_id: materialized.effective_state.prompt_admission_id.clone(),
             parent_prompt_metadata: materialized.effective_state.prompt_metadata.clone(),
             parent_prompt_zero_proven: materialized.effective_state.prompt_zero_proven(),
-            parent_atomic_checkpoint_id: materialized.effective_state.atomic_checkpoint_id,
+            parent_atomic_checkpoint_id: materialized.effective_state.atomic_checkpoint_id.clone(),
             parent_virtual_window: materialized.effective_state.virtual_window,
             parent_logical_turn: materialized.effective_state.logical_turn,
             ordinal_delta_unproven: false,
@@ -2107,9 +2107,7 @@ impl GenerationChainStore {
             replace_client_history.then(|| EffectiveHistoryMutation::Replace {
                 items: HistoryItems::shared(&client_items[..client_history_end]),
             });
-        let atomic_checkpoint_id = effective_state
-            .atomic_checkpoint_id
-            .map(|id| id.to_string());
+        let atomic_checkpoint_id = effective_state.atomic_checkpoint_id.clone();
         let payload = serde_json::to_value(PersistedResponseNode {
             client_delta: RequestDelta {
                 messages: Cow::Borrowed(&client_delta_items),

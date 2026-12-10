@@ -88,7 +88,9 @@ impl CrashRecord {
             .collect();
         Self {
             schema_version: 1,
-            crash_id: stravia_runtime_contract::identifier::new_id(),
+            crash_id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::CRSH,
+            ),
             occurred_at,
             stravia_version: env!("CARGO_PKG_VERSION").to_owned(),
             os: std::env::consts::OS.to_owned(),

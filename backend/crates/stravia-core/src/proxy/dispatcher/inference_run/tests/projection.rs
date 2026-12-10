@@ -432,12 +432,18 @@ async fn responses_delivered_protected_thinking_replay_preserves_parent() {
             assert!(
                 reasoning[0]["encrypted_content"]
                     .as_str()
-                    .is_some_and(|token| token.starts_with("<!--sh:")),
+                    .is_some_and(|token| token.starts_with("<!-- Stravia Ref · ")),
                 "readable={readable}, stream={stream}: {delivered}"
             );
             assert!(
                 !reasoning[0]["content"].to_string().contains("<!--sh:")
-                    && !reasoning[0]["summary"].to_string().contains("<!--sh:"),
+                    && !reasoning[0]["summary"].to_string().contains("<!--sh:")
+                    && !reasoning[0]["content"].to_string().contains("<!--sp:")
+                    && !reasoning[0]["summary"].to_string().contains("<!--sp:")
+                    && !reasoning[0]["content"].to_string().contains("<!-- Stravia ")
+                    && !reasoning[0]["summary"].to_string().contains("<!-- Stravia ")
+                    && !reasoning[0]["content"].to_string().contains("[Stravia · ")
+                    && !reasoning[0]["summary"].to_string().contains("[Stravia · "),
                 "readable={readable}, stream={stream}: {delivered}"
             );
             wait_for_observed_run_finish(&mut events).await;
@@ -602,17 +608,20 @@ async fn responses_thinking_paragraphs_replay_original_parts_through_chat() {
         }
     }
 
-    // Ignore transport-only HTML comments, not source whitespace. This models the
+    // Ignore transport-only friendly tags, not source whitespace. This models the
     // visible Markdown and also permits comparing independently generated references.
     fn visible(mut carrier: &str) -> String {
         let mut result = String::new();
-        while let Some(start) = carrier.find("<!--s") {
+        while let Some(start) = carrier
+            .find("[Stravia · ")
+            .or_else(|| carrier.find("[/Stravia]"))
+        {
             result.push_str(&carrier[..start]);
             let end = carrier[start..]
-                .find("-->")
-                .expect("closed private comment")
+                .find(']')
+                .expect("closed friendly badge tag")
                 + start
-                + 3;
+                + 1;
             carrier = &carrier[end..];
         }
         result.push_str(carrier);
@@ -726,10 +735,14 @@ async fn responses_thinking_paragraphs_replay_original_parts_through_chat() {
             "{reasoning}{}",
             message["content"].as_str().unwrap_or_default()
         );
+        let unique_refs: std::collections::HashSet<String> =
+            crate::history_marker::history_marker_references(&[
+                stravia_runtime_contract::protocol::ir::AiItem::thinking(&carriers, None),
+            ])
+            .into_iter()
+            .collect();
         assert_eq!(
-            carriers
-                .matches(crate::history_marker::HISTORY_MARKER_PREFIX)
-                .count(),
+            unique_refs.len(),
             2,
             "one recoverable marker per independent block, not per summary part: {carriers}"
         );
@@ -911,32 +924,30 @@ async fn non_stream_projection_matches_ordered_content_and_replays_canonical_his
     let platform_marker = content
         .find(crate::history_marker::HISTORY_MARKER_PREFIX)
         .expect("content-carried Platform Marker");
+    let thinking_start = content
+        .find("<!-- Stravia Thinking · ")
+        .expect("content-carried Thinking start tag");
     let r2 = content.find("> R2").expect("quoted Post-Text Thinking");
-    let thinking_marker = content
-        [platform_marker + crate::history_marker::HISTORY_MARKER_PREFIX.len()..]
-        .find(crate::history_marker::HISTORY_MARKER_PREFIX)
-        .map(|offset| platform_marker + crate::history_marker::HISTORY_MARKER_PREFIX.len() + offset)
-        .expect("content-carried Thinking Marker");
+    let thinking_end = content
+        .find("<!-- /Stravia -->")
+        .expect("content-carried Thinking end tag");
     let c2 = content.rfind("C2").expect("second Text");
     assert!(
         c1 < platform_marker
-            && platform_marker < r2
-            && r2 < thinking_marker
-            && thinking_marker < c2,
+            && platform_marker < thinking_start
+            && thinking_start < r2
+            && r2 < thinking_end
+            && thinking_end < c2,
         "{content}"
     );
-    assert_eq!(
-        content
-            .matches(crate::history_marker::PROJECTION_DELIMITER_PREFIX)
-            .count(),
-        2,
-        "{content}"
-    );
+    assert_eq!(content.matches("<!-- Stravia Thinking · ").count(), 1, "{content}");
+    assert_eq!(content.matches("<!-- /Stravia -->").count(), 1, "{content}");
     assert!(!content.contains(":text:"), "{content}");
     assert_eq!(
-        content
-            .matches(crate::history_marker::HISTORY_MARKER_PREFIX)
-            .count(),
+        crate::history_marker::history_marker_references(&[
+            stravia_runtime_contract::protocol::ir::AiItem::output_text(content),
+        ])
+        .len(),
         2,
         "{content}"
     );
@@ -1140,11 +1151,16 @@ async fn failed_platform_call_and_successful_retry_preserve_marker_and_result_or
     let content = body["choices"][0]["message"]["content"]
         .as_str()
         .expect("retry content");
-    let marker_positions = content
+    let platform_positions = content
         .match_indices(crate::history_marker::HISTORY_MARKER_PREFIX)
         .map(|(position, _)| position)
         .collect::<Vec<_>>();
-    assert_eq!(marker_positions.len(), 4, "{content}");
+    let thinking_positions = content
+        .match_indices("<!-- Stravia Thinking · ")
+        .map(|(position, _)| position)
+        .collect::<Vec<_>>();
+    assert_eq!(platform_positions.len(), 2, "{content}");
+    assert_eq!(thinking_positions.len(), 2, "{content}");
     let first_attempt = content
         .find("attempt one")
         .expect("first attempt narration");
@@ -1153,14 +1169,14 @@ async fn failed_platform_call_and_successful_retry_preserve_marker_and_result_or
     let final_reasoning = content.find("> R3").expect("final reasoning");
     let final_answer = content.find("final answer").expect("final answer");
     assert!(
-        first_attempt < marker_positions[0]
-            && marker_positions[0] < second_reasoning
-            && second_reasoning < marker_positions[1]
-            && marker_positions[1] < second_attempt
-            && second_attempt < marker_positions[2]
-            && marker_positions[2] < final_reasoning
-            && final_reasoning < marker_positions[3]
-            && marker_positions[3] < final_answer,
+        first_attempt < platform_positions[0]
+            && platform_positions[0] < thinking_positions[0]
+            && thinking_positions[0] < second_reasoning
+            && second_reasoning < second_attempt
+            && second_attempt < platform_positions[1]
+            && platform_positions[1] < thinking_positions[1]
+            && thinking_positions[1] < final_reasoning
+            && final_reasoning < final_answer,
         "{content}"
     );
     assert_eq!(provider_calls.load(Ordering::SeqCst), 3);
@@ -1269,30 +1285,34 @@ async fn platform_stream_projects_post_text_thinking_into_ordered_content() {
         "{body}"
     );
     assert_eq!(
-        runs[1]
-            .1
-            .matches(crate::history_marker::PROJECTION_DELIMITER_PREFIX)
-            .count(),
-        2,
-        "one Post-Text Thinking block must use one Preview delimiter pair: {body}"
+        runs[1].1.matches("<!-- Stravia Thinking · ").count(),
+        1,
+        "one Post-Text Thinking block must use one Preview start tag: {body}"
+    );
+    assert_eq!(
+        runs[1].1.matches("<!-- /Stravia -->").count(),
+        1,
+        "one Post-Text Thinking block must use one Preview end tag: {body}"
     );
     let content = &runs[1].1;
     let c1 = content.find("C1").expect("first Text");
     let platform_marker = content
         .find(crate::history_marker::HISTORY_MARKER_PREFIX)
         .expect("Platform Marker");
+    let thinking_start = content
+        .find("<!-- Stravia Thinking · ")
+        .expect("Thinking start tag");
     let preview = content.find("> R2").expect("quoted Thinking preview");
-    let thinking_marker = content
-        [platform_marker + crate::history_marker::HISTORY_MARKER_PREFIX.len()..]
-        .find(crate::history_marker::HISTORY_MARKER_PREFIX)
-        .map(|offset| platform_marker + crate::history_marker::HISTORY_MARKER_PREFIX.len() + offset)
-        .expect("Thinking Marker");
+    let thinking_end = content
+        .find("<!-- /Stravia -->")
+        .expect("Thinking end tag");
     let c2 = content.rfind("C2").expect("second Text");
     assert!(
         c1 < platform_marker
-            && platform_marker < preview
-            && preview < thinking_marker
-            && thinking_marker < c2,
+            && platform_marker < thinking_start
+            && thinking_start < preview
+            && preview < thinking_end
+            && thinking_end < c2,
         "{body}"
     );
     assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
@@ -1336,16 +1356,23 @@ async fn post_text_thinking_without_tool_call_gets_its_own_ordered_marker() {
         .collect::<String>();
 
     let c1 = content.find("C1").expect("first Text");
+    let thinking_start = content
+        .find("<!-- Stravia Thinking · ")
+        .expect("Thinking start tag");
     let preview = content.find("> R2").expect("quoted Thinking preview");
-    let marker = content
-        .find(crate::history_marker::HISTORY_MARKER_PREFIX)
-        .expect("Thinking Marker");
+    let thinking_end = content
+        .find("<!-- /Stravia -->")
+        .expect("Thinking end tag");
     let c2 = content.rfind("C2").expect("second Text");
-    assert!(c1 < preview && preview < marker && marker < c2, "{body}");
+    assert!(
+        c1 < thinking_start && thinking_start < preview && preview < thinking_end && thinking_end < c2,
+        "{body}"
+    );
     assert_eq!(
-        content
-            .matches(crate::history_marker::HISTORY_MARKER_PREFIX)
-            .count(),
+        crate::history_marker::history_marker_references(&[
+            stravia_runtime_contract::protocol::ir::AiItem::output_text(&content),
+        ])
+        .len(),
         1,
         "{body}"
     );
@@ -1929,12 +1956,18 @@ async fn anthropic_redacted_thinking_replays_through_responses_downstream() {
                     assert!(
                         item["encrypted_content"]
                             .as_str()
-                            .is_some_and(|token| token.starts_with("<!--sh:")),
+                            .is_some_and(|token| token.starts_with("<!-- Stravia Ref · ")),
                         "{name} stream={stream}: marker token missing from {item}"
                     );
                     assert!(
                         !item["content"].to_string().contains("<!--sh:")
-                            && !item["summary"].to_string().contains("<!--sh:"),
+                            && !item["summary"].to_string().contains("<!--sh:")
+                            && !item["content"].to_string().contains("<!--sp:")
+                            && !item["summary"].to_string().contains("<!--sp:")
+                            && !item["content"].to_string().contains("<!-- Stravia ")
+                            && !item["summary"].to_string().contains("<!-- Stravia ")
+                            && !item["content"].to_string().contains("[Stravia · ")
+                            && !item["summary"].to_string().contains("[Stravia · "),
                         "{name} stream={stream}: marker text leaked into readable reasoning {item}"
                     );
                 }

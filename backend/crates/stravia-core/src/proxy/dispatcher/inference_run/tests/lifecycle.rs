@@ -270,8 +270,10 @@ async fn edited_visible_reasoning_restores_the_authoritative_protected_block() {
         first_body["choices"][0]["message"]["content"],
         "first answer"
     );
-    assert!(projected.contains("<!--sh:"), "{projected}");
-    assert_eq!(projected.matches("<!--sh:").count(), 2);
+    assert!(projected.contains("[Stravia · Thinking · "), "{projected}");
+    assert!(projected.contains("[/Stravia]"), "{projected}");
+    assert!(!projected.contains("<!--sh:"), "{projected}");
+    assert!(!projected.contains("<!--sp:"), "{projected}");
     let references = crate::history_marker::history_marker_references(&[
         stravia_runtime_contract::protocol::ir::AiItem::thinking(projected, None),
     ]);
@@ -1058,24 +1060,28 @@ async fn signed_reasoning_stream_replay_uses_one_preview_and_authoritative_marke
         "{projected}"
     );
     assert_eq!(
-        projected
-            .matches(crate::history_marker::PROJECTION_DELIMITER_PREFIX)
-            .count(),
-        2,
-        "signed preview must have one preview start/end pair: {projected}"
+        projected.matches("[Stravia · Thinking · ").count(),
+        1,
+        "signed preview must have one preview start tag: {projected}"
     );
     assert_eq!(
-        projected
-            .matches(crate::history_marker::HISTORY_MARKER_PREFIX)
-            .count(),
+        projected.matches("[/Stravia]").count(),
+        1,
+        "signed preview must have one preview end tag: {projected}"
+    );
+    assert_eq!(
+        crate::history_marker::history_marker_references(&[
+            stravia_runtime_contract::protocol::ir::AiItem::thinking(&projected, None),
+        ])
+        .len(),
         1,
         "{projected}"
     );
-    let preview_end = projected.find(":p:0:e-->").expect("preview delimiter end");
-    let marker_start = projected
-        .find(crate::history_marker::HISTORY_MARKER_PREFIX)
-        .expect("History Marker carrier");
-    assert!(preview_end < marker_start, "{projected}");
+    let preview_start = projected
+        .find("[Stravia · Thinking · ")
+        .expect("preview start tag");
+    let preview_end = projected.find("[/Stravia]").expect("preview end tag");
+    assert!(preview_start < preview_end, "{projected}");
 
     let mut second_request = AiRequest::new(
         "signed-chat-replay",
@@ -1200,12 +1206,26 @@ async fn protected_reasoning_replay_preserves_parallel_public_tool_calls() {
     first_request.stream.enabled = true;
     first_request.tools = Some(tools.clone());
     let marker_from_stream = |body: &str| {
+        if let Some(marker_start) = body.find("[Stravia · Thinking · ") {
+            let marker_end = body[marker_start..]
+                .find("[/Stravia]")
+                .map(|offset| marker_start + offset + "[/Stravia]".len())
+                .expect("badge thinking suffix");
+            return body[marker_start..marker_end].to_owned();
+        }
+        if let Some(marker_start) = body.find("[Stravia · Ref · ") {
+            let marker_end = body[marker_start..]
+                .find(']')
+                .map(|offset| marker_start + offset + 1)
+                .expect("badge marker suffix");
+            return body[marker_start..marker_end].to_owned();
+        }
         let marker_start = body
-            .find("<!--sh:")
+            .find("<!-- Stravia Ref · ")
             .unwrap_or_else(|| panic!("projected marker content: {body}"));
         let marker_end = body[marker_start..]
-            .find("-->")
-            .map(|offset| marker_start + offset + "-->".len())
+            .find(" -->")
+            .map(|offset| marker_start + offset + " -->".len())
             .expect("marker suffix");
         body[marker_start..marker_end].to_owned()
     };
@@ -1423,7 +1443,7 @@ async fn open_responses_owns_response_identity_and_logical_model() {
     assert!(
         body["id"]
             .as_str()
-            .is_some_and(stravia_runtime_contract::identifier::valid_id),
+            .is_some_and(stravia_runtime_contract::identifier::is_valid_llm_id),
         "{body}"
     );
     assert_eq!(body["model"], "logical-model", "{body}");
@@ -1594,7 +1614,7 @@ async fn hidden_rounds_are_iterative_and_platform_tools_keep_response_order() {
     assert_eq!(resource["usage"]["completion_tokens"], 2);
     assert_eq!(resource["usage"]["total_tokens"], 4);
     assert_eq!(
-        body.matches("<!--sh:").count(),
+        body.matches("[Stravia · Ref · ").count() + body.matches("<!-- Stravia Ref · ").count(),
         2,
         "each Platform execution must retain an independent Marker"
     );

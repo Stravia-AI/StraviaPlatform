@@ -1385,7 +1385,9 @@ fn sync_record(
     changes: Vec<ModelChangeItem>,
 ) -> ModelChangeRecord {
     ModelChangeRecord {
-        id: stravia_runtime_contract::identifier::new_id(),
+        id: stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::PRV,
+        ),
         provider_id: provider.id.clone(),
         provider_name: provider.name.clone(),
         provider_deleted: false,

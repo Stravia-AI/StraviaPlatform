@@ -208,7 +208,11 @@ def _create_key(
 def _assert_no_synthetic_leak(blob: str, context: str) -> None:
     for forbidden in (
         "[Stravia ·",
+        "[/Stravia]",
+        "<!-- Stravia ",
+        "<!-- /Stravia -->",
         "stravia_activity",
+        "stravia:h:",
         "stravia_sh:",
         "<!--sh:",
         "srvtoolu_stravia_",
@@ -1614,7 +1618,7 @@ def test_all_four_downstream_protocols_multiturn_replay(
     )
     assert any(
         b.get("type") == "thinking"
-        and str(b.get("signature", "")).startswith("stravia_sh:")
+        and str(b.get("signature", "")).startswith("stravia:h:")
         for b in anth_t1_blocks
     ), f"expected Anthropic thinking signature for StraviaRead: {anth_t1_blocks}"
 
@@ -1658,7 +1662,7 @@ def test_all_four_downstream_protocols_multiturn_replay(
             b
             for b in anth_off_blocks
             if b.get("type") == "thinking"
-            and str(b.get("signature", "")).startswith("stravia_sh:")
+            and str(b.get("signature", "")).startswith("stravia:h:")
         ]
         assert hidden_thinking, f"off mode must still emit hidden signature: {anth_off_blocks}"
         assert hidden_thinking[0].get("thinking", "") == "", hidden_thinking
@@ -1701,7 +1705,7 @@ def test_all_four_downstream_protocols_multiturn_replay(
         )
         gem_parts = _reconstruct_gemini_parts(gem_t1)
         sig_parts = [
-            p for p in gem_parts if str(p.get("thoughtSignature", "")).startswith("stravia_sh:")
+            p for p in gem_parts if str(p.get("thoughtSignature", "")).startswith("stravia:h:")
         ]
         assert sig_parts, f"Gemini {mode} must emit stravia_sh thoughtSignature: {gem_parts}"
         thought_text = "".join(p.get("text", "") for p in gem_parts if p.get("thought"))
@@ -2316,8 +2320,8 @@ def test_platform_tool_display_off_multiturn_all_four_protocols(
             },
         )
         rc, txt = _reconstruct_openai_chat(chat_t1)
-        assert "[Stravia ·" not in rc and "[Stravia ·" not in txt, (rc, txt)
-        assert "<!--sh:" in rc, f"off mode OpenAI Chat must still emit hidden marker: {rc!r}"
+        assert "[Stravia · StraviaRead]" not in rc and "[Stravia ·" not in txt, (rc, txt)
+        assert "[Stravia · Ref · " in rc, f"off mode OpenAI Chat must still emit hidden marker: {rc!r}"
         _sse_request(
             f"{env['proxy']}/v1/chat/completions",
             {"Authorization": f"Bearer {api_key}"},

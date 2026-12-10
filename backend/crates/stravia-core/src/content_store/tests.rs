@@ -148,7 +148,7 @@ fn projected_text_splits_around_shared_body() {
     let (prefix, body, suffix) = syntax::split_projected_text(&text).unwrap();
     assert_eq!(body, "body");
     assert!(prefix.starts_with("lead"));
-    assert!(prefix.contains("<!--sp:"));
+    assert!(prefix.contains("<!-- Stravia Text · "));
     assert!(suffix.ends_with("tail"));
     assert_eq!(format!("{prefix}{body}{suffix}"), text);
 

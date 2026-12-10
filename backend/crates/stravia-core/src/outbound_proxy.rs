@@ -88,7 +88,9 @@ impl OutboundProxyEntry {
     pub fn normalize(&mut self) {
         self.id = self.id.trim().to_owned();
         if self.id.is_empty() {
-            self.id = uuid::Uuid::new_v4().to_string();
+            self.id = stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::PXY,
+            );
         }
         self.name = self.name.trim().to_owned();
         self.url = self.url.trim().to_owned();

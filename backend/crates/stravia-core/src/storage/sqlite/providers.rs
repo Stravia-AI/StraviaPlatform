@@ -35,7 +35,9 @@ impl ProviderStore for SqliteProviderStore {
     }
 
     async fn create(&self, input: CreateProviderRecord) -> anyhow::Result<Provider> {
-        let id = stravia_runtime_contract::identifier::new_id();
+        let id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::PRV,
+        );
         let vendor = normalize_provider_vendor(input.vendor.as_deref());
         let models_source = input.effective_models_source().map(ToString::to_string);
         if !is_valid_provider_auth_mode(&input.auth_mode) {
@@ -226,7 +228,9 @@ impl ProviderStore for SqliteProviderStore {
                  price_usd_nanos, price_custom_nanos, price_currency, created_at) \
                  VALUES (?, ?, ?, 'usage', NULL, NULL, NULL, NULL, ?)",
             )
-            .bind(stravia_runtime_contract::identifier::new_id())
+            .bind(stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::PRV,
+            ))
             .bind(id)
             .bind(effective_from)
             .bind(now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))

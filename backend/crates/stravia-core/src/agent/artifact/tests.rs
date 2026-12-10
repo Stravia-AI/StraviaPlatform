@@ -127,6 +127,10 @@ async fn artifact_ingest_reuse_and_thinking_wait_for_same_pool_write_lease() {
 
 #[test]
 fn artifact_reference_requires_an_exact_digest_identity() {
+    let compact = stravia_runtime_contract::identifier::new_llm_id();
+    let compact_id = ArtifactId::from_reference(&format!("stravia://artifacts/{compact}")).unwrap();
+    assert_eq!(compact_id.as_str(), compact);
+
     let digest = "a".repeat(stravia_runtime_contract::identifier::DIGEST_ID_LEN);
     let id = ArtifactId::from_reference(&format!("stravia://artifacts/{digest}")).unwrap();
     assert_eq!(id.as_str(), digest);
@@ -1555,7 +1559,10 @@ async fn stable_artifact_id_is_shared_by_ingest_chunkings_and_store_reconstructi
         )
         .await
         .expect("direct ingestion");
-    assert!(stravia_runtime_contract::identifier::valid_digest_id(
+    assert!(stravia_runtime_contract::identifier::is_valid_llm_id(
+        direct.id.as_str()
+    ));
+    assert!(stravia_runtime_contract::identifier::is_accepted_artifact_id(
         direct.id.as_str()
     ));
     assert_eq!(
@@ -2062,4 +2069,18 @@ async fn failed_duplicate_complete_upload_keeps_existing_ready_artifact() {
         .await
         .expect("existing Artifact still readable");
     assert_eq!(bytes, Bytes::from_static(b"existing"));
+}
+
+#[test]
+fn derived_artifact_id_collision_counter_produces_distinct_valid_ids() {
+    let digest = [0x42_u8; 32];
+    let first = stravia_runtime_contract::identifier::derive_artifact_id(&digest, 0);
+    let second = stravia_runtime_contract::identifier::derive_artifact_id(&digest, 1);
+    assert!(stravia_runtime_contract::identifier::is_valid_llm_id(&first));
+    assert!(stravia_runtime_contract::identifier::is_valid_llm_id(&second));
+    assert_ne!(first, second);
+    assert_eq!(
+        first,
+        stravia_runtime_contract::identifier::derive_artifact_id(&digest, 0)
+    );
 }

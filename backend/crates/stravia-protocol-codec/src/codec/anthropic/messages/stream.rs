@@ -324,7 +324,11 @@ impl AnthropicResponseFormatter {
                 }
             }
             if let Some((reasoning, signature)) = item.thinking_ref() {
-                if reasoning.is_empty() {
+                if reasoning.is_empty()
+                    && !signature.is_some_and(
+                        stravia_runtime_contract::protocol::ir::is_stravia_signature_marker,
+                    )
+                {
                     continue;
                 }
                 let mut block = serde_json::json!({
@@ -1016,6 +1020,11 @@ impl AnthropicStreamFormatter {
                 }
                 AiStreamDelta::ThinkingSignature(signature) => {
                     self.emit_thinking_signature(&mut events, signature);
+                    if stravia_runtime_contract::protocol::ir::is_stravia_signature_marker(
+                        signature,
+                    ) {
+                        self.close_thinking_block_if_open(&mut events);
+                    }
                 }
                 AiStreamDelta::PlatformToolActivityStart {
                     activity_id,

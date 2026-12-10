@@ -57,13 +57,13 @@ pub fn output_schema() -> Value {
     serde_json::json!({
         "type": "object",
         "properties": {
-            "path": { "type": "string", "pattern": "^stravia://turns/[a-z]{28}$" },
+            "path": { "type": "string", "pattern": "^stravia://turns/(([A-Z][a-z]{2,6}){7}|[a-z]{28})$" },
             "completion": { "type": "string", "enum": ["complete", "partial"] },
             "artifacts": {
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "properties": { "path": { "type": "string", "pattern": "^stravia://artifacts/[a-z]{55}$" } },
+                    "properties": { "path": { "type": "string", "pattern": "^stravia://artifacts/(([A-Z][a-z]{2,6}){7}|[a-z]{55})$" } },
                     "required": ["path"],
                     "additionalProperties": false
                 }

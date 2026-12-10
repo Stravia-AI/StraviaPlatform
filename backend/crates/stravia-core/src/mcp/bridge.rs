@@ -47,7 +47,9 @@ pub(crate) async fn call_platform_tool<T: PlatformTool + Clone>(
         )
     });
     let caller_cancellation = cancellation.clone();
-    let run_id = stravia_runtime_contract::identifier::new_id();
+    let run_id = stravia_runtime_contract::identifier::new_type_id(
+        stravia_runtime_contract::identifier::prefix::RUN,
+    );
     let execution_context = ToolExecutionContext {
         request_id: run_id.clone(),
         run_id,

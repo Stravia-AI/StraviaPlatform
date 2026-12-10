@@ -167,8 +167,8 @@ async fn fork_lease_at_epoch(
     admissions: Option<&dyn PromptAdmissionStore>,
     plugin_store: &PluginStore,
     principal: &Principal,
-    admission_id: uuid::Uuid,
-    parent_checkpoint_id: Option<uuid::Uuid>,
+    admission_id: String,
+    parent_checkpoint_id: Option<&str>,
     epoch_fence: EpochFence<'_>,
     cancellation: &CancellationToken,
 ) -> Result<AtomicAdmission, TurnLineageError> {
@@ -227,7 +227,7 @@ async fn fork_lease_at_epoch(
     let lease = AtomicLeaseGuard::fork_at_epoch(
         plugin_store.clone(),
         principal_key.clone(),
-        admission_id,
+        admission_id.clone(),
         parent_checkpoint_id,
         epoch,
     )
@@ -238,7 +238,7 @@ async fn fork_lease_at_epoch(
     let context = AtomicConversationContext {
         principal: principal_key,
         admission_id,
-        atomic_lease_id: lease.lease_id(),
+        atomic_lease_id: lease.lease_id().to_owned(),
     };
     Ok(AtomicAdmission { context, lease })
 }
@@ -349,7 +349,7 @@ impl TurnLineage {
             let atomic = write.atomic_conversation_context()?;
             let window = write.virtual_window()?;
             let candidate = history_boundary_candidate(
-                atomic.admission_id,
+                &atomic.admission_id,
                 window,
                 request,
                 history_boundary_gap,
@@ -410,12 +410,14 @@ impl TurnLineage {
         cancellation: &CancellationToken,
         history_epoch: i64,
         prepared: Option<&PreparedCompactionInput>,
-        parent_checkpoint_id: Option<uuid::Uuid>,
+        parent_checkpoint_id: Option<&str>,
         compaction_source_generation_id: Option<String>,
         generation_root_id: Option<String>,
         parent_target: GenerationParentTarget,
     ) -> Result<Self, TurnLineageError> {
-        let admission_id = uuid::Uuid::new_v4();
+        let admission_id =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+        let prompt_uuid = uuid::Uuid::new_v4();
         let created_at_ms = chrono::Utc::now().timestamp_millis();
         let atomic = fork_lease_at_epoch(
             Some(admissions),
@@ -432,10 +434,10 @@ impl TurnLineage {
         .await?;
 
         let metadata = prepared.and_then(|prepared| {
-            prepared.user_prompt_metadata_for_admission(admission_id, created_at_ms)
+            prepared.user_prompt_metadata_for_admission(prompt_uuid, created_at_ms)
         });
         let logical_turn = prepared
-            .and_then(|prepared| prepared.logical_turn_for_admission(admission_id, created_at_ms));
+            .and_then(|prepared| prepared.logical_turn_for_admission(prompt_uuid, created_at_ms));
         let virtual_window = prepared
             .map(|prepared| prepared.source_window_for_admission(uuid::Uuid::new_v4()))
             .or_else(|| {
@@ -447,7 +449,7 @@ impl TurnLineage {
         let client_conversation = prepared
             .map(|prepared| {
                 let (id, created_at_ms) =
-                    prepared.client_conversation_for_admission(admission_id, created_at_ms);
+                    prepared.client_conversation_for_admission(prompt_uuid, created_at_ms);
                 ClientConversation { id, created_at_ms }
             })
             .or_else(|| {
@@ -489,7 +491,8 @@ impl TurnLineage {
         context: &mut crate::plugin::execution::VendorCallContext,
     ) -> anyhow::Result<Option<AtomicLeaseGuard>> {
         let guard = if context.atomic_state.is_none() {
-            let admission_id = uuid::Uuid::new_v4();
+            let admission_id =
+                stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
             let atomic = fork_lease_at_epoch(
                 Some(admissions),
                 plugin_store,
@@ -597,15 +600,17 @@ impl TurnLineage {
             .resolve(principal, &request.items)
             .await?
             .map(Arc::new);
-        let admission_id = uuid::Uuid::new_v4();
+        let admission_id =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+        let prompt_uuid = uuid::Uuid::new_v4();
         let principal_key = principal.continuation_key();
         let lease = AtomicLeaseGuard::fork_at_epoch(
             plugin_store.clone(),
             principal_key.clone(),
-            admission_id,
+            admission_id.clone(),
             resolved
                 .as_deref()
-                .and_then(|source| source.atomic_checkpoint_id),
+                .and_then(|source| source.atomic_checkpoint_id.as_deref()),
             epoch,
         )
         .await
@@ -616,18 +621,18 @@ impl TurnLineage {
             context: AtomicConversationContext {
                 principal: principal_key,
                 admission_id,
-                atomic_lease_id: lease.lease_id(),
+                atomic_lease_id: lease.lease_id().to_owned(),
             },
             lease,
         };
         let created_at_ms = chrono::Utc::now().timestamp_millis();
         let logical_turn = LogicalTurn {
-            id: admission_id,
+            id: prompt_uuid,
             created_at_ms,
         };
         let virtual_window = VirtualWindow::root();
         let client_conversation = ClientConversation {
-            id: admission_id.to_string(),
+            id: prompt_uuid.to_string(),
             created_at_ms,
         };
         let mut lineage = existing.unwrap_or_else(|| Self {
@@ -784,10 +789,11 @@ impl TurnLineage {
 /// Configuration for admitting one `Agent Runner` loop's shared lineage.
 pub(crate) struct AgentRunLineageConfig<'a> {
     pub(crate) principal: &'a Principal,
-    pub(crate) admission_id: uuid::Uuid,
+    pub(crate) admission_id: String,
+    pub(crate) logical_turn_id: uuid::Uuid,
     pub(crate) created_at_ms: i64,
     pub(crate) generation_root_id: String,
-    pub(crate) parent_checkpoint_id: Option<uuid::Uuid>,
+    pub(crate) parent_checkpoint_id: Option<String>,
     pub(crate) history_epoch: Option<i64>,
     pub(crate) virtual_window: Option<VirtualWindow>,
     pub(crate) user_prompt_index: u64,
@@ -799,7 +805,7 @@ pub(crate) struct AgentRunLineageConfig<'a> {
 /// Long-lived lineage held across all Model Turns in a single `Agent Runner` loop.
 pub(crate) struct AgentRunLineage {
     principal: Principal,
-    admission_id: uuid::Uuid,
+    admission_id: String,
     atomic: Option<AtomicAdmission>,
     logical_turn: LogicalTurn,
     virtual_window: Option<VirtualWindow>,
@@ -826,8 +832,8 @@ impl AgentRunLineage {
                     admissions,
                     store,
                     config.principal,
-                    config.admission_id,
-                    config.parent_checkpoint_id,
+                    config.admission_id.clone(),
+                    config.parent_checkpoint_id.as_deref(),
                     EpochFence::Expected {
                         epoch: expected_epoch,
                         mismatch_message: "Agent history was cleared",
@@ -844,7 +850,7 @@ impl AgentRunLineage {
             admission_id: config.admission_id,
             atomic,
             logical_turn: LogicalTurn {
-                id: config.admission_id,
+                id: config.logical_turn_id,
                 created_at_ms: config.created_at_ms,
             },
             virtual_window: config.virtual_window,
@@ -874,7 +880,7 @@ impl AgentRunLineage {
         let boundary = input_gap.and_then(|gap| {
             let window = self.virtual_window?;
             let candidate =
-                history_boundary_candidate(self.admission_id, window, source_request, gap)?;
+                history_boundary_candidate(&self.admission_id, window, source_request, gap)?;
             Some(BoundaryProvenance {
                 source: Arc::clone(source_request),
                 writer_source: Arc::clone(source_request),
@@ -898,14 +904,15 @@ impl AgentRunLineage {
         }
     }
 
-    pub(crate) async fn checkpoint(&self) -> Result<Option<uuid::Uuid>, TurnLineageError> {
+    pub(crate) async fn checkpoint(&self) -> Result<Option<String>, TurnLineageError> {
         let Some(atomic) = &self.atomic else {
             return Ok(None);
         };
-        let checkpoint = uuid::Uuid::new_v4();
+        let checkpoint =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
         atomic
             .lease
-            .checkpoint(checkpoint)
+            .checkpoint(&checkpoint)
             .await
             .map_err(|error| TurnLineageError::AtomicStateUnavailable(error.to_string()))?;
         Ok(Some(checkpoint))
@@ -1482,8 +1489,13 @@ mod tests {
     fn stage_reasoning_change_preserves_boundary_identity_at_unchanged_gap() {
         let source = Arc::new(AiRequest::new("model", vec![AiItem::output_text("answer")]));
         let window = VirtualWindow::root();
-        let original =
-            history_boundary_candidate(uuid::Uuid::new_v4(), window, &source, 1).unwrap();
+        let original = history_boundary_candidate(
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string(),
+            window,
+            &source,
+            1,
+        )
+        .unwrap();
         let mut reasoning = source.reasoning.clone();
         reasoning.level = Some(ThinkingLevel::High);
         let mut effective = Arc::clone(&source);
@@ -1548,7 +1560,8 @@ mod tests {
         let admissions = storage.prompt_admissions();
         let cancellation = CancellationToken::new();
 
-        let admission_id = uuid::Uuid::new_v4();
+        let admission_id =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
         let window = VirtualWindow::root();
         let original_request = Arc::new(AiRequest::new(
             "route-1",
@@ -1559,7 +1572,8 @@ mod tests {
             Some(&plugin_store),
             AgentRunLineageConfig {
                 principal: &principal,
-                admission_id,
+                admission_id: admission_id.clone(),
+                logical_turn_id: uuid::Uuid::new_v4(),
                 created_at_ms: 1_000,
                 generation_root_id: "root-lineage".into(),
                 parent_checkpoint_id: None,
@@ -1760,7 +1774,9 @@ mod tests {
             None,
             AgentRunLineageConfig {
                 principal: &principal,
-                admission_id: uuid::Uuid::new_v4(),
+                admission_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+                    .into_string(),
+                logical_turn_id: uuid::Uuid::new_v4(),
                 created_at_ms: 10,
                 generation_root_id: "root".into(),
                 parent_checkpoint_id: None,

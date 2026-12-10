@@ -778,7 +778,9 @@ impl FlightRecorderEngine {
         redaction_mode: RedactionMode,
         created_at: i64,
     ) -> FlightTraceHandle {
-        let trace_id = stravia_runtime_contract::identifier::new_id();
+        let trace_id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::TRC,
+        );
         let initial_run_id = match &owner {
             TraceOwner::InferenceRun { run_id, .. } => Some(run_id.clone()),
             _ => None,
@@ -2853,7 +2855,9 @@ impl RecorderWorker {
         retention_days: u32,
     ) -> io::Result<PinnedManifest> {
         let op_id = format!("crash-{}", crash.crash_id);
-        let trace_id = stravia_runtime_contract::identifier::new_id();
+        let trace_id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::TRC,
+        );
         let expires_at = crash
             .occurred_at
             .saturating_add(i64::from(retention_days.max(1)) * 24 * 60 * 60 * 1000);
@@ -3850,13 +3854,17 @@ fn retire_legacy_trace_directories_async(root: PathBuf) {
         ) {
             continue;
         }
-        if name.starts_with(".deleting-") || stravia_runtime_contract::identifier::valid_id(&name) {
+        if name.starts_with(".deleting-")
+            || stravia_runtime_contract::identifier::is_accepted_internal_id(&name)
+        {
             let target = if name.starts_with(".deleting-") {
                 entry.path()
             } else {
                 let deleting = root.join(format!(
                     ".deleting-legacy-{}",
-                    stravia_runtime_contract::identifier::new_id()
+                    stravia_runtime_contract::identifier::new_type_id(
+                        stravia_runtime_contract::identifier::prefix::TRC,
+                    )
                 ));
                 if fs::rename(entry.path(), &deleting).is_ok() {
                     deleting

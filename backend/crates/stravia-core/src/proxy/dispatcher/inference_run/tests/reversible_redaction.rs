@@ -304,7 +304,8 @@ async fn platform_tool_roundtrip(websocket: bool, array_output: bool) {
         assert!(!wire.contains(TOOL_SECRET));
     }
     let second = request_snapshot[1].to_string();
-    let references = regex::Regex::new(r"<!--sr:[a-z]{28}-->").unwrap();
+    let references =
+        regex::Regex::new(r"<!-- Stravia Secret · [a-z]{3,7}(?: [a-z]{3,7}){6} -->").unwrap();
     assert_eq!(
         references
             .find_iter(&second)

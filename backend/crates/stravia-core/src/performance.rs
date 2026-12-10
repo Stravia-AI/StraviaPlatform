@@ -905,7 +905,9 @@ impl Visit for StatusVisitor {
 
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "request_id" {
-            if self.capture_request_id && stravia_runtime_contract::identifier::valid_id(value) {
+            if self.capture_request_id
+                && stravia_runtime_contract::identifier::is_accepted_internal_id(value)
+            {
                 self.request_id = Some(value.to_owned());
             }
         } else if field.name() == "command_kind" {

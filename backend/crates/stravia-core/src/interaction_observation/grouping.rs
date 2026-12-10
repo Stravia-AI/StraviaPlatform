@@ -219,7 +219,7 @@ impl GroupingIndex {
             diagnostic_source_run_id = Some(source.run_id.clone());
             interrupt_parent = true;
             (
-                stravia_runtime_contract::identifier::new_id(),
+                stravia_runtime_contract::identifier::new_llm_id(),
                 Some(source.run_id.clone()),
                 false,
             )
@@ -262,14 +262,18 @@ impl GroupingIndex {
                 parent_interaction_id = Some(parent.interaction_id.clone());
                 interrupt_parent = true;
                 (
-                    stravia_runtime_contract::identifier::new_id(),
+                    stravia_runtime_contract::identifier::new_llm_id(),
                     Some(parent.run_id.clone()),
                     false,
                 )
             }
         } else if input.generation_parent_id.is_some() {
             grouping_reason = "unmatched_parent";
-            (stravia_runtime_contract::identifier::new_id(), None, false)
+            (
+                stravia_runtime_contract::identifier::new_llm_id(),
+                None,
+                false,
+            )
         } else if let Some(source) = diagnostic {
             diagnostic_source_run_id = Some(source.run_id.clone());
             if !source.user_after_match && source.tail_merge_eligible(input.ingress_received_at) {
@@ -284,7 +288,7 @@ impl GroupingIndex {
                 parent_interaction_id = Some(source.interaction_id.clone());
                 interrupt_parent = source.user_after_match;
                 (
-                    stravia_runtime_contract::identifier::new_id(),
+                    stravia_runtime_contract::identifier::new_llm_id(),
                     Some(source.run_id.clone()),
                     false,
                 )
@@ -297,7 +301,11 @@ impl GroupingIndex {
                 true,
             )
         } else {
-            (stravia_runtime_contract::identifier::new_id(), None, false)
+            (
+                stravia_runtime_contract::identifier::new_llm_id(),
+                None,
+                false,
+            )
         };
         // 工具续接等归属证据优先，但不应把同一交互内的完整请求重试再当作新输入。
         let inferred_retry = inferred_retry

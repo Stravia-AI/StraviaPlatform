@@ -26,7 +26,9 @@ impl OAuthCredentialStore for SqliteOAuthCredentialStore {
         provider_id: &str,
         input: UpsertOAuthCredential,
     ) -> anyhow::Result<OAuthCredential> {
-        let connection_id = stravia_runtime_contract::identifier::new_id();
+        let connection_id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::OAU,
+        );
         let mut connection = self.pool.begin_write().await?;
         sqlx::query(
     r#"INSERT INTO provider_oauth_credentials

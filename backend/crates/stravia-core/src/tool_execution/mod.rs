@@ -402,7 +402,9 @@ impl Gateway {
             )
             .await
             .map_err(|error| failure(error.to_string()))?;
-        let owner = stravia_runtime_contract::identifier::new_id();
+        let owner = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::OP,
+        );
         let live = Arc::new(LiveExecution {
             cancellation,
             changed: Notify::new(),

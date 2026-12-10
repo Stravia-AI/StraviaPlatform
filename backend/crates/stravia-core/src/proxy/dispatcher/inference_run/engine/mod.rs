@@ -401,7 +401,7 @@ struct StandaloneCompactionInput<'a> {
     compaction_records: &'a crate::model_turn::CompactionPublications,
     history_epoch: i64,
     prepared: Option<&'a crate::generation_chain::PreparedCompactionInput>,
-    atomic_parent_checkpoint_id: Option<uuid::Uuid>,
+    atomic_parent_checkpoint_id: Option<String>,
     compaction_source_generation_id: Option<String>,
     generation_root_id: Option<String>,
     parent_target: crate::router::GenerationParentTarget,
@@ -556,7 +556,7 @@ async fn execute_standalone_compaction(input: StandaloneCompactionInput<'_>) -> 
         &ctx.cancellation,
         history_epoch,
         prepared,
-        atomic_parent_checkpoint_id,
+        atomic_parent_checkpoint_id.as_deref(),
         compaction_source_generation_id,
         generation_root_id,
         parent_target,
@@ -850,7 +850,7 @@ fn prepare_orchestration<'a>(
                 };
             request = Arc::clone(&prepared.request);
             let workspace = prepared.discovery_workspace.take();
-            let atomic_parent_checkpoint_id = prepared.atomic_parent_checkpoint_id;
+            let atomic_parent_checkpoint_id = prepared.atomic_parent_checkpoint_id.clone();
             (
                 prepared.parent_id.clone(),
                 prepared.root_id.clone(),
@@ -1179,7 +1179,9 @@ fn prepare_orchestration<'a>(
         let session_context = stravia_runtime_contract::hook::SessionContext {
             tools_fixed: false,
             request_id: ctx.request_id.clone(),
-            run_id: stravia_runtime_contract::identifier::new_id(),
+            run_id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::RUN,
+            ),
             interaction_id: Some(observer.interaction_id()),
             ingress,
             transport: stravia_runtime_contract::hook::TransportKind::Http,

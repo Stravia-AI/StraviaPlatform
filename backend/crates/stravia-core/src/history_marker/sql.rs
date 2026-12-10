@@ -486,7 +486,7 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
         marker_reference: &str,
         input: PublicExecutionInput,
     ) -> Result<String, HistoryMarkerError> {
-        let id = stravia_runtime_contract::identifier::new_id();
+        let id = stravia_runtime_contract::identifier::new_llm_id();
         let principal = principal.continuation_key();
         let now = Self::now();
         let retention_ms = i64::try_from(input.retention.as_millis()).unwrap_or(i64::MAX);

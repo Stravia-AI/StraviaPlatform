@@ -46,7 +46,7 @@ Observation 不是模型历史、执行调度或 Generation Chain 的事实源�
 
 - 强匹配须达到完整语义单元和公开字节门槛，含完整 User／Assistant 交互或闭合工具关系；典型最低为 2 单元、256 canonical UTF-8 字节、64 Assistant 字节。仅短提示或相同会话名不足以归并。
 - 尾部诊断允许忽略文本单元末尾空白（不影响严格 Generation Chain 与 `received_items` 证明），并在来源侧跳过被客户端整体省略的思考投影单元（客户端回传但篡改思考时仍中断）。对于无 Marker 的纯文本长回答（公开正文不少于 256 字节）且唯一命中来源，若紧邻前一条 User 为来源 User 在换行边界处的严格前缀（如宿主仅在当轮临时附加上下文块、入历史时剥离），允许该 User 补齐 `user + answer` 证据；短回答仍不强行匹配。
-- 当常规尾匹配返回 `no_match`、且本次请求最后一个连续 Assistant 轮次携带已交付的高熵 History Marker（`<!--sh:...-->`，随 Client Output Commit 写入 `observation_delivered_markers`）时，若同 Principal 下该轮全部 Marker 唯一收敛到同一已交付来源、交付不晚于本次入口且剥离 Marker 与尾随空白后的可见正文一致，则按同一 ADR-0053 第 4 级语义建立诊断归属（尾后有新 User 建 child Interaction，无新 User 且在五分钟窗内合并，不伪造执行父边）。
+- 当常规尾匹配返回 `no_match`、且本次请求最后一个连续 Assistant 轮次携带已交付的高熵 History Marker（新格式如 `<!-- Stravia Ref · ... -->` / `[Stravia · Ref · ...]` / `stravia:h:...` 或双读旧 `<!--sh:...-->`，随 Client Output Commit 写入 `observation_delivered_markers`）时，若同 Principal 下该轮全部 Marker 唯一收敛到同一已交付来源、交付不晚于本次入口且剥离 Marker 与尾随空白后的可见正文一致，则按同一 ADR-0053 第 4 级语义建立诊断归属（尾后有新 User 建 child Interaction，无新 User 且在五分钟窗内合并，不伪造执行父边）。
 - 带合法 History Marker 的公开思考投影可核对原样连续性，不恢复隐藏内容，也不计为公开回答。签名、密文等不透明原生状态只以域分隔摘要校验连续性，不计入强匹配阈值；变化即不匹配。无可证回放身份的私有思考使用不可匹配边界。
 - 冷缺窗口可从仍保留的 Generation 客户端视图按需重建；不能完整索引或超出候选核验预算，报告 `index_unavailable` 或 `resource_limit`，不把部分扫描当唯一来源。物理清理过的来源不能复活。
 - `retained_tail_associated` 是诊断推断；`native_compaction_associated` 是已登记原生状态跨越已验证边界，独立于确认的 Generation 父边。三者不互相替代。

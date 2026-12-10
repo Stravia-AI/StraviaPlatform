@@ -8138,9 +8138,12 @@ dependencies = [
  "sha2 0.11.1",
  "shellexpand",
  "stravia-core",
+ "stravia-credential-protection",
+ "stravia-runtime-contract",
  "stravia-sql",
  "stravia-vendor-runtime",
  "tempfile",
+ "tiktoken-rs",
  "tokio",
  "tokio-rustls",
  "toml 1.2.3+spec-1.1.0",
@@ -8220,6 +8223,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -8643,6 +8647,7 @@ dependencies = [
  "async-trait",
  "serde",
  "serde_json",
+ "stravia-runtime-contract",
  "thiserror 2.0.21",
  "url",
 ]

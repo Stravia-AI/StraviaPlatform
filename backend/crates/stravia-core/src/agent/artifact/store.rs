@@ -108,7 +108,7 @@ impl LocalArtifactStore {
         &self,
         upload_id: &str,
     ) -> Result<(OwnedMutexGuard<()>, UploadLock), ArtifactError> {
-        if !valid_id(upload_id) && !valid_digest_id(upload_id) {
+        if !is_safe_storage_id(upload_id) {
             return Err(ArtifactError::NotFound);
         }
         let lock = {
@@ -162,6 +162,59 @@ impl LocalArtifactStore {
         Ok((local, persistent))
     }
 
+    async fn lock_content_digest(
+        &self,
+        upload: &mut UploadLock,
+        digest_hex: &str,
+    ) -> Result<Option<(OwnedMutexGuard<()>, UploadLock)>, ArtifactError> {
+        debug_assert!(
+            digest_hex.len() == 64 && digest_hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid content digest hex: {digest_hex:?}"
+        );
+        match upload {
+            UploadLock::Postgres(transaction) => {
+                // 复用上传已持有的连接；按完整 256-bit 摘要串行化同内容并发发布。
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 3))")
+                    .bind(digest_hex)
+                    .execute(&mut **transaction)
+                    .await
+                    .map_err(storage_error)?;
+                Ok(None)
+            }
+            UploadLock::Local(_file) => {
+                let key = format!("digest:{digest_hex}");
+                let lock = {
+                    let mut locks = self.upload_locks.lock().await;
+                    Arc::clone(
+                        locks
+                            .entry(key)
+                            .or_insert_with(|| Arc::new(Mutex::new(()))),
+                    )
+                };
+                let local = lock.lock_owned().await;
+                let directory = self.root.join("locks").join("digests");
+                tokio::fs::create_dir_all(&directory)
+                    .await
+                    .map_err(storage_error)?;
+                let path = directory.join(digest_hex);
+                let file = tokio::task::spawn_blocking(move || {
+                    let file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .truncate(false)
+                        .read(true)
+                        .write(true)
+                        .open(path)?;
+                    file.lock()?;
+                    Ok::<_, std::io::Error>(file)
+                })
+                .await
+                .map_err(storage_error)?
+                .map_err(storage_error)?;
+                Ok(Some((local, UploadLock::Local(file))))
+            }
+        }
+    }
+
     async fn lock_publication(
         &self,
         upload: &mut UploadLock,
@@ -194,6 +247,58 @@ impl LocalArtifactStore {
                 })
             }
         }
+    }
+
+    async fn find_ready_by_digest(
+        &self,
+        upload: &UploadRow,
+        digest_hex: &str,
+    ) -> Result<Option<ArtifactId>, ArtifactError> {
+        let existing: Option<String> = match &self.database {
+            ArtifactDatabase::Sqlite(pool) => sqlx::query_scalar(
+                "SELECT id FROM artifacts \
+                 WHERE content_digest = ? AND principal = ? AND mime_type = ? AND size = ? AND state = 'ready'",
+            )
+            .bind(digest_hex)
+            .bind(&upload.principal)
+            .bind(&upload.mime_type)
+            .bind(upload.declared_size)
+            .fetch_optional(pool)
+            .await
+            .map_err(storage_error)?,
+            ArtifactDatabase::Postgres(pool) => sqlx::query_scalar(
+                "SELECT id FROM artifacts \
+                 WHERE content_digest = $1 AND principal = $2 AND mime_type = $3 AND size = $4 AND state = 'ready'",
+            )
+            .bind(digest_hex)
+            .bind(&upload.principal)
+            .bind(&upload.mime_type)
+            .bind(upload.declared_size)
+            .fetch_optional(pool)
+            .await
+            .map_err(storage_error)?,
+        };
+        Ok(existing.map(ArtifactId::new))
+    }
+
+    async fn id_exists(&self, artifact_id: &ArtifactId) -> Result<bool, ArtifactError> {
+        let exists: bool = match &self.database {
+            ArtifactDatabase::Sqlite(pool) => {
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = ?)")
+                    .bind(artifact_id.as_str())
+                    .fetch_one(pool)
+                    .await
+                    .map_err(storage_error)?
+            }
+            ArtifactDatabase::Postgres(pool) => {
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = $1)")
+                    .bind(artifact_id.as_str())
+                    .fetch_one(pool)
+                    .await
+                    .map_err(storage_error)?
+            }
+        };
+        Ok(exists)
     }
 
     async fn load_upload(&self, upload_id: &str) -> Result<Option<UploadRow>, ArtifactError> {
@@ -248,8 +353,8 @@ impl LocalArtifactStore {
         request: ArtifactUploadRequest,
     ) -> Result<ArtifactUpload, ArtifactError> {
         validate_upload_request(&request)?;
-        let artifact_id = ArtifactId::new(new_id());
-        let upload_id = new_id();
+        let artifact_id = ArtifactId::new(new_type_id(prefix::UPL));
+        let upload_id = new_type_id(prefix::UPL);
         let upload_token = hex_bytes(&rand::random::<[u8; 32]>());
         let token_hash = sha256_hex(upload_token.as_bytes());
         let created_at = self.now();
@@ -373,7 +478,7 @@ impl LocalArtifactStore {
         part_number: u32,
         mut bytes: ArtifactByteStream,
     ) -> Result<UploadedArtifactPart, ArtifactError> {
-        if !valid_id(upload_id) {
+        if !is_accepted_upload_id(upload_id) {
             return Err(ArtifactError::NotFound);
         }
         if part_number == 0 {
@@ -520,7 +625,7 @@ impl LocalArtifactStore {
         upload_token: &str,
         parts: &[UploadedArtifactPart],
     ) -> Result<ArtifactRef, ArtifactError> {
-        if !valid_id(upload_id) {
+        if !is_accepted_upload_id(upload_id) {
             return Err(ArtifactError::NotFound);
         }
         let mut upload_guard = self.lock_upload(upload_id).await?;
@@ -610,15 +715,39 @@ impl LocalArtifactStore {
         output.flush().await.map_err(storage_error)?;
         drop(output);
         let content_digest: [u8; 32] = content_digest.finalize().into();
-        let artifact_id = ArtifactId::new(encode_digest(&content_digest));
-        // 发布锁串行化独立上传/进程；共享读取锁阻止 sweeper 删除将复用的对象，
-        // 不阻塞已经在读取相同内容的客户端。
-        let publication_guard = self
-            .lock_publication(&mut upload_guard.1, &artifact_id)
+        let digest_hex = hex_bytes(&content_digest);
+        // 先按完整 256-bit 摘要串行化同内容并发发布，再对命中的外显 ID 取发布锁与共享读锁，
+        // 阻止 sweeper 删除将复用的对象且不阻塞并发读取相同内容的客户端。
+        let digest_guard = self
+            .lock_content_digest(&mut upload_guard.1, &digest_hex)
             .await?;
+        let existing_id = self.find_ready_by_digest(&row, &digest_hex).await?;
+        let (artifact_id, publication_guard) = if let Some(existing_id) = existing_id {
+            let guard = self
+                .lock_publication(&mut upload_guard.1, &existing_id)
+                .await?;
+            (existing_id, guard)
+        } else {
+            let mut attempt = 0u32;
+            loop {
+                let candidate = ArtifactId::new(derive_artifact_id(&content_digest, attempt));
+                let guard = self
+                    .lock_publication(&mut upload_guard.1, &candidate)
+                    .await?;
+                if !self.id_exists(&candidate).await? {
+                    break (candidate, guard);
+                }
+                drop(guard);
+                self.upload_locks.lock().await.remove(candidate.as_str());
+                attempt = attempt.checked_add(1).ok_or_else(|| {
+                    ArtifactError::Storage("Artifact ID derivation exhausted".into())
+                })?;
+            }
+        };
         let store = self.clone();
         let principal = principal.clone();
         let upload_id = upload_id.to_owned();
+        let digest_lock_key = format!("digest:{digest_hex}");
         Self::complete_guarded(async move {
         if store.reuse_ready(&row, &artifact_id, &temporary).await? {
     tokio::fs::remove_file(&temporary).await
@@ -643,10 +772,12 @@ impl LocalArtifactStore {
             .await?;
         }
     }
-    store.mark_ready(&row.artifact_id, &artifact_id).await?;
+    store.mark_ready(&row.artifact_id, &artifact_id, &digest_hex).await?;
         }
         drop(publication_guard);
         store.upload_locks.lock().await.remove(artifact_id.as_str());
+        drop(digest_guard);
+        store.upload_locks.lock().await.remove(&digest_lock_key);
         if let Err(error) = tokio::fs::remove_dir_all(store.staging_dir(&upload_id)).await
     && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -1222,6 +1353,7 @@ impl LocalArtifactStore {
         &self,
         staging_id: &str,
         artifact_id: &ArtifactId,
+        content_digest: &str,
     ) -> Result<(), ArtifactError> {
         match &self.database {
             ArtifactDatabase::Sqlite(pool) => {
@@ -1229,12 +1361,13 @@ impl LocalArtifactStore {
                 sqlx::query(
                     "INSERT INTO artifacts \
              (id, principal, mime_type, size, backend_key, state, expires_at, created_at, \
-              storage_backend, storage_endpoint, storage_bucket) \
+              storage_backend, storage_endpoint, storage_bucket, content_digest) \
              SELECT ?, principal, mime_type, size, backend_key, 'ready', expires_at, created_at, \
-                    storage_backend, storage_endpoint, storage_bucket \
+                    storage_backend, storage_endpoint, storage_bucket, ? \
              FROM artifacts WHERE id = ? AND state = 'staging'",
                 )
                 .bind(artifact_id.as_str())
+                .bind(content_digest)
                 .bind(staging_id)
                 .execute(&mut *transaction)
                 .await
@@ -1251,12 +1384,13 @@ impl LocalArtifactStore {
                 sqlx::query(
                     "INSERT INTO artifacts \
              (id, principal, mime_type, size, backend_key, state, expires_at, created_at, \
-              storage_backend, storage_endpoint, storage_bucket) \
+              storage_backend, storage_endpoint, storage_bucket, content_digest) \
              SELECT $1, principal, mime_type, size, backend_key, 'ready', expires_at, created_at, \
-                    storage_backend, storage_endpoint, storage_bucket \
-             FROM artifacts WHERE id = $2 AND state = 'staging'",
+                    storage_backend, storage_endpoint, storage_bucket, $2 \
+             FROM artifacts WHERE id = $3 AND state = 'staging'",
                 )
                 .bind(artifact_id.as_str())
+                .bind(content_digest)
                 .bind(staging_id)
                 .execute(&mut *transaction)
                 .await
@@ -1424,7 +1558,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn object_id_for_key(key: &str) -> Result<&str, ArtifactError> {
     let id = key
         .strip_prefix("objects/")
-        .filter(|id| valid_id(id))
+        .filter(|id| is_safe_storage_id(id))
         .ok_or_else(|| ArtifactError::Storage("invalid Artifact object key".into()))?;
     Ok(id)
 }

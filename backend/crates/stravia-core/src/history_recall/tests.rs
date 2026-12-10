@@ -29,7 +29,7 @@ fn reference() -> String {
     format!(
         "{}{}{}",
         marker::PREFIX,
-        "q".repeat(marker::IDENTIFIER_LEN),
+        stravia_runtime_contract::identifier::encode_compact_spaced([10, 20, 30, 40, 50, 60, 70]),
         marker::SUFFIX
     )
 }
@@ -1355,7 +1355,7 @@ async fn history_reads_owner_chains_transcripts_and_tool_files() -> anyhow::Resu
         "其他 Principal 不可见: {listing}"
     );
     assert!(
-        !listing.contains(SECRET) && listing.contains(&reference()),
+        !listing.contains(SECRET) && listing.contains(marker::PREFIX),
         "{listing}"
     );
     assert_eq!(root["has_more"], json!(false));

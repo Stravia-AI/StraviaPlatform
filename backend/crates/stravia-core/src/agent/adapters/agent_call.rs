@@ -197,7 +197,9 @@ impl McpTool for AgentCallMcpTool {
         // attribution; an inherited scope (Hook/Platform tool) is reused.
         let scope = crate::mcp::bridge::StandaloneMcpObservationScope::enter(&self.gateway, || {
             crate::mcp::bridge::StandaloneMcpObservation {
-                run_id: stravia_runtime_contract::identifier::new_id(),
+                run_id: stravia_runtime_contract::identifier::new_type_id(
+                    stravia_runtime_contract::identifier::prefix::RUN,
+                ),
                 principal_id: principal.api_key_id().to_owned(),
                 tool_name: self.name.clone(),
                 route_id: self.name.clone(),
@@ -444,7 +446,7 @@ fn agent_call_input_schema() -> Value {
             },
             "previous_path": {
                 "type": "string",
-                "pattern": "^stravia://turns/[a-z]{28}$",
+                "pattern": "^stravia://turns/(([A-Z][a-z]{2,6}){7}|[a-z]{28})$",
                 "maxLength": MAX_AGENT_CALL_TURN_ID_BYTES
             },
             "artifacts": {
@@ -455,7 +457,7 @@ fn agent_call_input_schema() -> Value {
                     "properties": {
                         "path": {
                             "type": "string",
-                            "pattern": "^stravia://artifacts/[a-z]{55}$",
+                            "pattern": "^stravia://artifacts/(([A-Z][a-z]{2,6}){7}|[a-z]{55})$",
                             "maxLength": MAX_AGENT_CALL_ARTIFACT_ID_BYTES
                         }
                     },

@@ -581,7 +581,9 @@ impl Gateway {
                 std::time::Instant::now() + timeout,
             )
         });
-        let run_id = stravia_runtime_contract::identifier::new_id();
+        let run_id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::RUN,
+        );
         let exec_ctx = stravia_runtime_contract::hook::ToolExecutionContext {
             request_id: run_id.clone(),
             run_id,

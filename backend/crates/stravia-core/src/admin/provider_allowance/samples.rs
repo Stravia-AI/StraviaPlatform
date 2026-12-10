@@ -61,7 +61,9 @@ impl AllowanceSampleStore {
                     .or(allowance.used.as_ref())
                     .or(allowance.limit.as_ref());
                 AllowanceSample {
-                    id: stravia_runtime_contract::identifier::new_id(),
+                    id: stravia_runtime_contract::identifier::new_type_id(
+                        stravia_runtime_contract::identifier::prefix::PRV,
+                    ),
                     provider_id: snapshot.provider_id.clone(),
                     allowance_key: allowance.key.clone(),
                     sampled_at,

@@ -370,7 +370,9 @@ impl AdminService {
             candidate.provider_id.as_deref(),
             provider,
         )?;
-        let state = stravia_runtime_contract::identifier::new_id();
+        let state = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::OAU,
+        );
         let (response, publication) = if auth_descriptor.flow
             == stravia_vendor_sdk::AuthFlow::Manual
         {

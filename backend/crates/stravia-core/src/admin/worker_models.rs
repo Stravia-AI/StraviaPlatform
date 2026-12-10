@@ -835,7 +835,9 @@ impl AdminService {
             .delete_model(
                 worker_id,
                 ModelDeleteRequest {
-                    request_id: RequestId::new(stravia_runtime_contract::identifier::new_id()),
+                    request_id: RequestId::new(stravia_runtime_contract::identifier::new_type_id(
+                        stravia_runtime_contract::identifier::prefix::REQ,
+                    )),
                     engine_id: WorkerEngineId::new(engine_id.to_owned()),
                     worker_model_id: WorkerModelId::new(model_id.to_owned()),
                     run_gc,
@@ -1040,7 +1042,9 @@ impl AdminService {
             .probe_local_models(
                 worker_id,
                 ModelProbeLocalRequest {
-                    request_id: RequestId::new(stravia_runtime_contract::identifier::new_id()),
+                    request_id: RequestId::new(stravia_runtime_contract::identifier::new_type_id(
+                        stravia_runtime_contract::identifier::prefix::REQ,
+                    )),
                     path: path.to_owned(),
                     engine_id: req.engine_id.map(WorkerEngineId::new),
                 },
@@ -1076,7 +1080,9 @@ impl AdminService {
             .import_local_models(
                 worker_id,
                 ModelImportLocalRequest {
-                    request_id: RequestId::new(stravia_runtime_contract::identifier::new_id()),
+                    request_id: RequestId::new(stravia_runtime_contract::identifier::new_type_id(
+                        stravia_runtime_contract::identifier::prefix::REQ,
+                    )),
                     engine_id: WorkerEngineId::new(req.engine_id.trim().to_owned()),
                     worker_model_id: WorkerModelId::new(req.worker_model_id.trim().to_owned()),
                     source_paths: req.source_paths,
@@ -1136,7 +1142,9 @@ impl AdminService {
             .storage_gc(
                 worker_id,
                 StorageGcRequest {
-                    request_id: RequestId::new(stravia_runtime_contract::identifier::new_id()),
+                    request_id: RequestId::new(stravia_runtime_contract::identifier::new_type_id(
+                        stravia_runtime_contract::identifier::prefix::REQ,
+                    )),
                     dry_run: req.dry_run,
                     prune_stale_staging: req.prune_stale_staging,
                 },
@@ -2400,7 +2408,9 @@ impl AdminService {
             .hub_resolve(
                 worker_id,
                 HubResolveRequest {
-                    request_id: RequestId::new(stravia_runtime_contract::identifier::new_id()),
+                    request_id: RequestId::new(stravia_runtime_contract::identifier::new_type_id(
+                        stravia_runtime_contract::identifier::prefix::REQ,
+                    )),
                     hub,
                     endpoint_base_url: endpoint_base_url.map(ToOwned::to_owned),
                     query,

@@ -427,7 +427,10 @@ fn assert_protected_continuation(request: &Value) {
     assert!(!wire.contains(SYNTHETIC_USER_SECRET));
     assert!(!wire.contains(SYNTHETIC_CONTROL_SECRET));
     // Native continuation references the already protected prefix instead of resending it.
-    assert!(wire.contains("<!--sr:") || request["previous_response_id"].is_string());
+    assert!(
+        wire.contains(stravia_credential_protection::marker::PREFIX)
+            || request["previous_response_id"].is_string()
+    );
 }
 
 async fn legacy_boundary_continuation(
@@ -599,7 +602,7 @@ async fn legacy_boundary_continuation(
         assert!(!wire.contains(SYNTHETIC_USER_SECRET));
         assert!(!wire.contains(SYNTHETIC_CONTROL_SECRET));
         assert!(
-            wire.contains("<!--sr:"),
+            wire.contains(stravia_credential_protection::marker::PREFIX),
             "expected redaction markers: {wire}"
         );
     }

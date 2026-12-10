@@ -99,7 +99,9 @@ impl AdminService {
             listener_port: options.listener_port,
             redirect_uri: options.redirect_uri,
             fallback_reason: options.fallback_reason,
-            id: stravia_runtime_contract::identifier::new_id(),
+            id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::OAU,
+            ),
             provider_id: candidate.provider_id.clone(),
             driver_key: candidate.vendor_id,
             channel: candidate.channel,
@@ -163,7 +165,9 @@ impl AdminService {
             listener_port: None,
             redirect_uri: String::new(),
             fallback_reason: None,
-            id: stravia_runtime_contract::identifier::new_id(),
+            id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::OAU,
+            ),
             provider_id: candidate.provider_id,
             driver_key: candidate.vendor_id,
             channel: candidate.channel,

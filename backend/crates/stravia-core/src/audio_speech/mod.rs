@@ -18,7 +18,6 @@ use bytes::Bytes;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 use stravia_runtime_contract::artifact::{ArtifactId, ArtifactSource};
-use stravia_runtime_contract::identifier::new_id;
 use stravia_runtime_contract::model_turn::ModelTurnError;
 use stravia_runtime_contract::protocol::ir::AiRequest;
 use stravia_runtime_contract::{CancellationToken, Deadline, Principal};
@@ -773,7 +772,14 @@ struct SpeechTurnObservation {
 
 impl SpeechTurnObservation {
     fn new(observer: Option<RunObserver>, route: &RouteConfig) -> Self {
-        let id = observer.as_ref().map(|_| new_id()).unwrap_or_default();
+        let id = observer
+            .as_ref()
+            .map(|_| {
+                stravia_runtime_contract::identifier::new_type_id(
+                    stravia_runtime_contract::identifier::prefix::TRN,
+                )
+            })
+            .unwrap_or_default();
         if let Some(observer) = &observer {
             observer.record(RunEvent::ModelTurnStarted {
                 retention_detached: false,
@@ -883,7 +889,9 @@ impl AudioSpeechService {
         request: SpeechRequest,
         cancellation: CancellationToken,
     ) -> Result<SpeechDelivery, AudioSpeechError> {
-        let request_id = new_id();
+        let request_id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::REQ,
+        );
         let mut ingress_observer = self.gateway.observation.observe_ingress(IngressStart {
             id: request_id.clone(),
             method: "POST".to_owned(),
@@ -1810,7 +1818,9 @@ impl AudioSpeechService {
             ));
         }
 
-        let task_id = TaskId::new(new_id());
+        let task_id = TaskId::new(stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::TSK,
+        ));
         let timeout_ms = remaining_timeout_ms(deadline);
 
         let open_req = OpenStreamRequest {
@@ -1990,7 +2000,9 @@ impl AudioSpeechService {
             ));
         }
 
-        let task_id = TaskId::new(new_id());
+        let task_id = TaskId::new(stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::TSK,
+        ));
         let timeout_ms = remaining_timeout_ms(deadline);
         let allowed_mime_prefixes = if validated.response_format == AudioFormat::Pcm {
             vec!["audio/".to_owned(), "application/octet-stream".to_owned()]

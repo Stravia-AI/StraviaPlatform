@@ -13,7 +13,10 @@ workspace = true
 default = ["full"]
 full = [
   "dep:stravia-core",
+  "dep:stravia-credential-protection",
+  "dep:stravia-runtime-contract",
   "dep:stravia-vendor-runtime",
+  "dep:tiktoken-rs",
   "dep:tokio",
   "dep:rcgen",
   "dep:tokio-rustls",
@@ -52,7 +55,10 @@ required-features = ["full"]
 
 [dependencies]
 stravia-core = { workspace = true, optional = true }
+stravia-credential-protection = { workspace = true, optional = true }
+stravia-runtime-contract = { workspace = true, optional = true }
 stravia-vendor-runtime = { workspace = true, optional = true }
+tiktoken-rs = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"], optional = true }
 rcgen = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }

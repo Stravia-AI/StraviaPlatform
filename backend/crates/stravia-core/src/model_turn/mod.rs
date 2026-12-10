@@ -444,7 +444,9 @@ impl ModelTurn {
         let events = events.into_iter().collect::<Vec<_>>();
         Self {
             tool_feedback_enabled: false,
-            model_turn_id: stravia_runtime_contract::identifier::new_id(),
+            model_turn_id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::TRN,
+            ),
             target: TargetIdentity {
                 actual_model: request.model.clone(),
                 provider_id: route.provider_id.clone(),

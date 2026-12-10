@@ -43,9 +43,9 @@ fn scope(
 
 fn candidate(id: u128, admission: &str) -> crate::generation_chain::HistoryBoundaryCandidate {
     crate::generation_chain::HistoryBoundaryCandidate {
-        id: uuid::Uuid::from_u128(id),
+        id: uuid::Uuid::from_u128(id).to_string(),
         window_id: uuid::Uuid::from_u128(42),
-        source_admission_id: uuid::Uuid::parse_str(admission).unwrap(),
+        source_admission_id: admission.to_owned(),
         source_item_gap: id as u64,
         source_unit_gap: id as u64 + 1,
         source_prefix_hash: [id as u8; 32],

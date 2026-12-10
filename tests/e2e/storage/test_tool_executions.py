@@ -47,7 +47,7 @@ class HandoffHandler(StreamRequestHandler):
 
     def handle(self) -> None:
         execution_id = self.rfile.readline(64).decode("ascii").strip()
-        assert re.fullmatch("[a-z]{28}", execution_id), execution_id
+        assert re.fullmatch(r"([A-Z][a-z]{2,6}){7}", execution_id), execution_id
         release = None
         finished: Queue[bytes] = Queue()
         with self.server.lock:
@@ -382,7 +382,10 @@ def test_public_tool_execution_cleanup_and_restart(
                 delta = event["choices"][0]["delta"] if event.get("choices") else {}
                 projected += delta.get("reasoning_content") or ""
                 projected += delta.get("content") or ""
-                marker = re.search(r"<!--sh:[a-z]{28}-->", projected)
+                marker = re.search(
+                    r"\[Stravia · Ref · ([A-Z][a-z]{2,6}){7}\]|<!-- Stravia Ref · ([A-Z][a-z]{2,6}){7} -->",
+                    projected,
+                )
             cancelled_marker = marker.group()
             release_cancelled = upstream.images.get(timeout=30)
             if connection.sock is not None:

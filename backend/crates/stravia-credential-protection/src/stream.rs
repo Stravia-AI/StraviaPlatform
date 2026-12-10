@@ -128,12 +128,11 @@ impl ReferenceScanner {
         used: &mut BTreeSet<String>,
         output: &mut impl TextOutput,
     ) -> Result<(), RedactionError> {
-        let position = self.pending.len();
-        let matches = ch.is_ascii() && marker::matches_byte(position, ch as u8);
-        if matches {
-            self.pending.push(ch);
-            self.spelling.push_str(raw);
-            if self.pending.len() == marker::REFERENCE_LEN {
+        self.pending.push(ch);
+        self.spelling.push_str(raw);
+        match marker::check_prefix(&self.pending) {
+            marker::PrefixState::Continue => {}
+            marker::PrefixState::Complete => {
                 if let Some(mapping) = mappings
                     .iter()
                     .find(|mapping| mapping.reference == self.pending && text::active(mapping))
@@ -152,15 +151,19 @@ impl ReferenceScanner {
                     self.flush(output);
                 }
             }
-        } else {
-            self.flush(output);
-            // A valid unfinished reference contains no second '<', so only
-            // the current character can begin an overlapping candidate.
-            if ch == '<' {
-                self.pending.push(ch);
-                self.spelling.push_str(raw);
-            } else {
-                output.push_str(raw);
+            marker::PrefixState::Invalid => {
+                self.pending.pop();
+                let keep_len = self.spelling.len().saturating_sub(raw.len());
+                self.spelling.truncate(keep_len);
+                self.flush(output);
+                // A valid unfinished reference contains no second '<', so only
+                // the current character can begin an overlapping candidate.
+                if ch == '<' {
+                    self.pending.push(ch);
+                    self.spelling.push_str(raw);
+                } else {
+                    output.push_str(raw);
+                }
             }
         }
         Ok(())
@@ -764,6 +767,84 @@ mod tests {
             }
             assert_eq!(output, expected, "split at {split}");
             assert_eq!(restorer.take_restored_references(), [reference]);
+        }
+    }
+
+    #[test]
+    fn new_vocab_redaction_marker_restores_across_every_split_and_json_escapes() {
+        let fresh = marker::new_reference();
+        let unknown_fresh = marker::new_reference();
+        let legacy = "<!--sr:abcdefghijklmnopqrstuvwxyzab-->";
+        let secret = "sk-live-new-\"quoted\"\nvalue";
+        let legacy_secret = "sk-legacy-secret";
+        let mappings = [
+            Mapping {
+                reference: fresh.clone(),
+                secret: secret.into(),
+                rule_ids: Default::default(),
+                last_detected_at: 0,
+            },
+            Mapping {
+                reference: legacy.into(),
+                secret: legacy_secret.into(),
+                rule_ids: Default::default(),
+                last_detected_at: 0,
+            },
+        ];
+        // Plain streaming across every UTF-8 char boundary (including `·`)
+        let input = format!("前缀<<{fresh} 和 {legacy} 以及 {unknown_fresh} <!-- foo --> <!-- Stravia Secret · ");
+        let expected = input
+            .replace(&fresh, secret)
+            .replace(legacy, legacy_secret);
+        for split in input
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain(std::iter::once(input.len()))
+        {
+            let mut restorer = StreamRestorer::new();
+            let mut output = String::new();
+            for chunk in [&input[..split], &input[split..]] {
+                for delta in restorer
+                    .push(AiStreamDelta::TextDelta(chunk.into()), &mappings)
+                    .unwrap()
+                {
+                    let AiStreamDelta::TextDelta(text) = delta else {
+                        panic!("unexpected delta");
+                    };
+                    output.push_str(&text);
+                }
+            }
+            for delta in restorer.finish(&mappings).unwrap() {
+                let AiStreamDelta::TextDelta(text) = delta else {
+                    panic!("unexpected trailing delta");
+                };
+                output.push_str(&text);
+            }
+            assert_eq!(output, expected, "plain split at {split}");
+            let restored = restorer.take_restored_references();
+            assert!(restored.contains(&fresh));
+            assert!(restored.contains(&legacy.to_owned()));
+        }
+
+        // JSON streaming with `\u00b7` escaped middle dot
+        let escaped_fresh = fresh.replace('·', "\\u00b7");
+        let json_input = format!(r#"{{"token":"pre {escaped_fresh} post","keep":"{unknown_fresh}"}}"#);
+        let encoded_secret = serde_json::to_string(secret).unwrap();
+        let expected_json = json_input.replace(&escaped_fresh, &encoded_secret[1..encoded_secret.len() - 1]);
+        for split in json_input
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain(std::iter::once(json_input.len()))
+        {
+            let mut scanner = JsonScanner::default();
+            let mut used = BTreeSet::new();
+            let mut output = String::new();
+            for chunk in [&json_input[..split], &json_input[split..]] {
+                output.push_str(&scanner.push(chunk, &mappings, &mut used).unwrap());
+            }
+            output.push_str(&scanner.finish());
+            assert_eq!(output, expected_json, "json split at {split}");
+            assert_eq!(used, BTreeSet::from([fresh.clone()]));
         }
     }
 

@@ -193,21 +193,17 @@ impl GenerationChain {
         for node in chain.nodes {
             let (id, mut node) = decode_response_node(node).ok()?;
             let persisted_config = node.effective_request.as_ref()?;
-            let admission = node
-                .effective_state
-                .prompt_admission_id
-                .as_deref()
-                .and_then(|id| uuid::Uuid::parse_str(id).ok());
+            let admission = node.effective_state.prompt_admission_id.as_deref();
             let source_history = recovered
                 .iter()
-                .any(|fact| admission == Some(fact.source_admission_id))
+                .any(|fact| admission == Some(fact.source_admission_id.as_str()))
                 .then(|| history.clone());
             let (replace, input) = owned_mutation(node.effective_history_mutation.take())
                 .unwrap_or_else(|| (false, Cow::Borrowed(node.client_delta.messages.as_ref())));
             apply_history_input(&mut history, replace, input);
             let input_end = history.len();
             for fact in &mut recovered {
-                if admission != Some(fact.source_admission_id) {
+                if admission != Some(fact.source_admission_id.as_str()) {
                     continue;
                 }
                 // 旧版 stage 保存已解析的 Target controls；仅完整指纹相同的当前

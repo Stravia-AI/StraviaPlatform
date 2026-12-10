@@ -16,7 +16,7 @@ pub(super) struct SoftLineageEntry {
     pub(super) history_epoch: i64,
     pub(super) conversation_id: String,
     pub(super) conversation_created_at_ms: i64,
-    pub(super) atomic_checkpoint_id: Option<uuid::Uuid>,
+    pub(super) atomic_checkpoint_id: Option<String>,
     pub(super) virtual_window: Option<VirtualWindow>,
     pub(super) logical_turn: Option<LogicalTurn>,
 }
@@ -276,7 +276,7 @@ mod tests {
         }
     }
 
-    fn sample_entry(epoch: i64, ckpt: Option<uuid::Uuid>) -> SoftLineageEntry {
+    fn sample_entry(epoch: i64, ckpt: Option<String>) -> SoftLineageEntry {
         SoftLineageEntry {
             conversation_id: "conv-1".into(),
             conversation_created_at_ms: 1_000,
@@ -296,7 +296,7 @@ mod tests {
     #[test]
     fn soft_lineage_recovers_after_prefix_compaction_and_isolates_principal_and_epoch() {
         let index = SoftLineageIndex::default();
-        let ckpt = uuid::Uuid::from_u128(0x3001);
+        let ckpt = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
         let delivered_in = vec![
             text(
                 Role::User,
@@ -320,7 +320,7 @@ mod tests {
             "principal-a",
             "gen-1".into(),
             window,
-            sample_entry(1, Some(ckpt)),
+            sample_entry(1, Some(ckpt.clone())),
             10_000,
         );
 
@@ -377,7 +377,7 @@ mod tests {
     #[test]
     fn soft_lineage_tool_continuation_tracks_trailing_user_presence() {
         let index = SoftLineageIndex::default();
-        let ckpt = uuid::Uuid::from_u128(0x3002);
+        let ckpt = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
         let delivered_in = vec![text(Role::User, "Read Cargo.toml for me.")];
         let delivered_out = vec![assistant_tool_call("call-abc-1", "read_file")];
         let window = SoftLineageIndex::capture_delivered(&delivered_in, &delivered_out).unwrap();
@@ -385,7 +385,7 @@ mod tests {
             "principal-a",
             "gen-tool".into(),
             window,
-            sample_entry(1, Some(ckpt)),
+            sample_entry(1, Some(ckpt.clone())),
             20_000,
         );
 
@@ -415,7 +415,7 @@ mod tests {
     #[test]
     fn soft_lineage_recovers_short_turn_via_delivered_history_marker_with_guards() {
         let index = SoftLineageIndex::default();
-        let ckpt = uuid::Uuid::from_u128(0x3003);
+        let ckpt = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
         let reference = "hbhhegswprvwdkzlnhfcvfczuegu";
         let delivered_in = vec![text(
             Role::User,
@@ -430,7 +430,7 @@ mod tests {
             "principal-a",
             "gen-marker".into(),
             window,
-            sample_entry(1, Some(ckpt)),
+            sample_entry(1, Some(ckpt.clone())),
             30_000,
         );
 
@@ -506,7 +506,10 @@ mod tests {
                 "principal-a",
                 gen_id,
                 window,
-                sample_entry(1, Some(uuid::Uuid::from_u128(0x4000 + i as u128))),
+                sample_entry(
+                    1,
+                    Some(uuid::Uuid::from_u128(0x4000 + i as u128).to_string()),
+                ),
                 now_ms,
             );
         }
@@ -526,7 +529,10 @@ mod tests {
                 "principal-a",
                 format!("gen-wide-{i}"),
                 many_units_template.clone(),
-                sample_entry(1, Some(uuid::Uuid::from_u128(0x5000 + i as u128))),
+                sample_entry(
+                    1,
+                    Some(uuid::Uuid::from_u128(0x5000 + i as u128).to_string()),
+                ),
                 now_ms,
             );
         }
@@ -535,7 +541,7 @@ mod tests {
 
         // 12 小时后（仍在 24h TTL 内）写入一笔满窗级长上下文轮次，随后客户端压缩前段历史保留热尾续接。
         let twelve_hours_later = start_ms + 12 * 60 * 60 * 1000;
-        let ckpt_latest = uuid::Uuid::from_u128(0x9999);
+        let ckpt_latest = uuid::Uuid::from_u128(0x9999).to_string();
         let retained_tail_user = text(
             Role::User,
             &format!(
@@ -566,7 +572,7 @@ mod tests {
         ];
         let latest_out = vec![retained_tail_assistant.clone()];
         let latest_window = SoftLineageIndex::capture_delivered(&latest_in, &latest_out).unwrap();
-        let mut latest_entry = sample_entry(1, Some(ckpt_latest));
+        let mut latest_entry = sample_entry(1, Some(ckpt_latest.clone()));
         latest_entry.conversation_id = "conv-active".into();
         index.insert_delivered(
             "principal-a",

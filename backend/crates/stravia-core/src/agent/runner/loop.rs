@@ -295,8 +295,10 @@ impl AgentRunner {
             }
         };
         let turn_id = AgentTurnId::agent();
-        let admission_id = uuid::Uuid::new_v4();
-        let user_prompt_id = admission_id.to_string();
+        let admission_id =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+        let logical_turn_uuid = uuid::Uuid::new_v4();
+        let user_prompt_id = logical_turn_uuid.to_string();
         let user_prompt_created_at_ms = chrono::Utc::now().timestamp_millis();
         let (client_conversation_id, client_conversation_created_at_ms) = if root_turn_id.is_none()
         {
@@ -316,6 +318,7 @@ impl AgentRunner {
             crate::generation_chain::AgentRunLineageConfig {
                 principal: &input.principal,
                 admission_id,
+                logical_turn_id: logical_turn_uuid,
                 created_at_ms: user_prompt_created_at_ms,
                 generation_root_id: generation_session_id.as_str().to_owned(),
                 parent_checkpoint_id,
@@ -981,7 +984,7 @@ impl AgentRunner {
                 principal: commit.input.principal.clone(),
                 kind: TurnNodeKind::Agent,
                 payload_version: 1,
-                atomic_checkpoint_id: commit.state_checkpoint_id.map(|id| id.to_string()),
+                atomic_checkpoint_id: commit.state_checkpoint_id.clone(),
                 payload: serde_json::json!({
                     "state_checkpoint_id": commit.state_checkpoint_id,
                     "context_window_id": commit.context_window_id,
@@ -1034,7 +1037,7 @@ struct TurnCommitContext<'a> {
     model_id: &'a str,
     thinking_level: Option<stravia_runtime_contract::thinking::ThinkingLevel>,
     turn_id: &'a AgentTurnId,
-    state_checkpoint_id: Option<uuid::Uuid>,
+    state_checkpoint_id: Option<String>,
     context_window_id: Option<uuid::Uuid>,
     context_window_index: Option<u64>,
     user_prompt_id: &'a str,

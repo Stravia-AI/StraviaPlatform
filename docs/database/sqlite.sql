@@ -103,7 +103,7 @@ CREATE TABLE artifacts (
     state        TEXT NOT NULL CHECK (state IN ('staging', 'ready')),
     expires_at   INTEGER NOT NULL,
     created_at   INTEGER NOT NULL
-, storage_backend TEXT NOT NULL DEFAULT 'internal', storage_endpoint TEXT, storage_bucket TEXT);
+, storage_backend TEXT NOT NULL DEFAULT 'internal', storage_endpoint TEXT, storage_bucket TEXT, content_digest TEXT);
 
 CREATE TABLE audio_transcript_derivatives (
     source_artifact_id     TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
@@ -1344,6 +1344,10 @@ CREATE INDEX idx_api_keys_token ON api_keys(token);
 CREATE INDEX idx_artifact_download_grants_hold ON artifact_download_grants(artifact_id, expires_at);
 
 CREATE INDEX idx_artifact_uploads_expiry ON artifact_uploads(expires_at);
+
+CREATE UNIQUE INDEX idx_artifacts_content_digest
+    ON artifacts(content_digest)
+    WHERE content_digest IS NOT NULL;
 
 CREATE INDEX idx_artifacts_expiry ON artifacts(expires_at);
 

@@ -41,7 +41,9 @@ impl ApiKeyStore for PostgresApiKeyStore {
     }
 
     async fn create(&self, input: CreateApiKey) -> anyhow::Result<ApiKeyWithBindings> {
-        let id = stravia_runtime_contract::identifier::new_id();
+        let id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::KEY,
+        );
         let key = input
             .key
             .unwrap_or_else(|| format!("sk-{}", uuid::Uuid::new_v4().simple()));

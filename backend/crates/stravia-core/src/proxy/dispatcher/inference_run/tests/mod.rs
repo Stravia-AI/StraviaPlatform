@@ -459,7 +459,7 @@ async fn hidden_round_request_hook_response_is_delivered_impl() {
         .expect("hidden-round Hook response body");
     let body = String::from_utf8_lossy(&body);
     assert!(
-        body.contains(crate::history_marker::HISTORY_MARKER_PREFIX),
+        body.contains("[Stravia · Ref · "),
         "{body}"
     );
     assert!(body.contains("hook completed hidden round"), "{body}");
@@ -480,12 +480,7 @@ async fn hidden_round_request_hook_response_is_delivered_impl() {
         .filter_map(|chunk| chunk["choices"][0]["delta"]["reasoning_content"].as_str())
         .collect::<String>();
     assert_eq!(visible, "hook completed hidden round");
-    assert_eq!(
-        reasoning
-            .matches(crate::history_marker::HISTORY_MARKER_PREFIX)
-            .count(),
-        1
-    );
+    assert_eq!(reasoning.matches("[Stravia · Ref · ").count(), 1);
     let request = stravia_protocol_codec::transform::ProtocolTransform::global()
         .bind(
             OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
@@ -561,13 +556,12 @@ async fn platform_only_stream_continues_with_marker_impl() {
         .expect("Platform-only stream body");
     let body = String::from_utf8_lossy(&body);
     assert!(
-        body.contains(crate::history_marker::HISTORY_MARKER_PREFIX),
+        body.contains("[Stravia · Ref · "),
         "{body}"
     );
     assert!(!body.contains(r#""content":"\n\n<!--sh:"#), "{body}");
     assert_eq!(
-        body.matches(crate::history_marker::HISTORY_MARKER_PREFIX)
-            .count(),
+        body.matches("[Stravia · Ref · ").count(),
         1,
         "{body}"
     );
@@ -585,7 +579,7 @@ async fn platform_only_stream_continues_with_marker_impl() {
         })
         .collect::<String>();
     assert!(
-        assistant_reasoning.contains(crate::history_marker::HISTORY_MARKER_PREFIX),
+        assistant_reasoning.contains("[Stravia · Ref · "),
         "{assistant_reasoning}"
     );
     assert!(
@@ -2143,7 +2137,7 @@ async fn buffered_platform_only_executes_hidden_round_impl() {
         .expect("buffered Platform-only response body");
     let body = String::from_utf8_lossy(&body);
     assert!(
-        body.contains(crate::history_marker::HISTORY_MARKER_PREFIX),
+        body.contains("[Stravia · Ref · "),
         "{body}"
     );
     assert!(body.contains("final answer"), "{body}");
@@ -2211,7 +2205,7 @@ async fn hidden_round_request_hook_rejection_is_delivered_impl() {
         .expect("hidden-round Hook rejection body");
     let body = String::from_utf8_lossy(&body);
     assert!(
-        body.contains(crate::history_marker::HISTORY_MARKER_PREFIX),
+        body.contains("[Stravia · Ref · "),
         "{body}"
     );
     assert!(body.contains("hidden round rejected"), "{body}");
@@ -2324,15 +2318,15 @@ async fn mixed_tool_continuation_replays_impl() {
     assert!(first_body.contains("client-call"), "{first_body}");
     assert!(!first_body.contains("platform-call"), "{first_body}");
     assert!(
-        first_body.contains(crate::history_marker::HISTORY_MARKER_PREFIX),
+        first_body.contains("[Stravia · Ref · "),
         "{first_body}"
     );
     let reference_start = first_body
-        .find(crate::history_marker::HISTORY_MARKER_PREFIX)
+        .find("[Stravia · Ref · ")
         .expect("History Marker")
-        + crate::history_marker::HISTORY_MARKER_PREFIX.len();
+        + "[Stravia · Ref · ".len();
     let reference_end = first_body[reference_start..]
-        .find("-->")
+        .find(']')
         .expect("History Marker suffix")
         + reference_start;
     let marker =
@@ -2530,10 +2524,13 @@ async fn platform_markers_are_ingress_neutral_impl() {
         let marker_is_reasoning = if ingress == OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1 {
             body_json["choices"][0]["message"]["reasoning_content"]
                 .as_str()
-                .is_some_and(|text| text.contains(crate::history_marker::HISTORY_MARKER_PREFIX))
+                .is_some_and(|text| text.contains("[Stravia · Ref · "))
                 && !body_json["choices"][0]["message"]["content"]
                     .as_str()
-                    .is_some_and(|text| text.contains(crate::history_marker::HISTORY_MARKER_PREFIX))
+                    .is_some_and(|text| {
+                        text.contains("[Stravia · Ref · ")
+                            || text.contains(crate::history_marker::HISTORY_MARKER_PREFIX)
+                    })
         } else if ingress == OPEN_RESPONSES_2026_04_24 {
             body_json["output"]
                 .as_array()

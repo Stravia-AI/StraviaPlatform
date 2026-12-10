@@ -402,11 +402,12 @@ async fn recompaction_excludes_source_prefix_and_native_window_from_new_user_del
     );
     assert!(source.stage(&mut answer, &generation_source(), None));
     source.persist().await.unwrap();
-    let compact_checkpoint = uuid::Uuid::new_v4();
+    let compact_checkpoint =
+        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
     source
         .atomic_lease()
         .unwrap()
-        .checkpoint(compact_checkpoint)
+        .checkpoint(&compact_checkpoint)
         .await
         .unwrap();
     let state = stravia_protocol_codec::codec::open_responses::decoder::decode_input_item(
@@ -423,7 +424,7 @@ async fn recompaction_excludes_source_prefix_and_native_window_from_new_user_del
                 ]))),
                 source_window: source.virtual_window(),
                 user_prompt_metadata: source_metadata.clone(),
-                atomic_checkpoint_id: Some(compact_checkpoint),
+                atomic_checkpoint_id: Some(compact_checkpoint.clone()),
                 source_generation_id: Some(source.id().to_owned()),
                 source_record_ids: Vec::new(),
                 operation_id: "first-boundary".into(),

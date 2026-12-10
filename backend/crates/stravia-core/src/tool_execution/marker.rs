@@ -307,7 +307,9 @@ impl Gateway {
                 crate::hook::activity::LiveToolProgressSink::new(marker.reference.clone(), tx),
             ));
         }
-        let owner_id = stravia_runtime_contract::identifier::new_id();
+        let owner_id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::OP,
+        );
         if self
             .history_markers
             .claim_execution(principal, &marker.reference, &owner_id, execution.limit())

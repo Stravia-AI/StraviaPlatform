@@ -664,7 +664,9 @@ impl ReadTool {
         let _guard = if self.internal {
             None
         } else {
-            let run_id = stravia_runtime_contract::identifier::new_id();
+            let run_id = stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::RUN,
+            );
             before_execution(
                 &context.cancellation,
                 service.capture_run_snapshot(&run_id, context.principal.api_key_id()),

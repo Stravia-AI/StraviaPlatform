@@ -14,7 +14,10 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use stravia_runtime_contract::{
     Principal,
     agent::ArtifactPolicy,
-    identifier::{encode_digest, new_id, valid_digest_id, valid_id},
+    identifier::{
+        derive_artifact_id, is_accepted_artifact_id, is_accepted_upload_id, is_safe_storage_id,
+        new_type_id, prefix,
+    },
 };
 
 pub use stravia_runtime_contract::artifact::*;

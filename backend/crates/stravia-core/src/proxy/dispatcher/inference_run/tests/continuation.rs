@@ -175,24 +175,31 @@ async fn native_feedback_proxy_roundtrip(scenario: FeedbackScenario, streamed: b
         assert!(body.contains(alias), "{body}");
         assert!(body.contains("native-1"), "{body}");
         assert!(!body.contains(HISTORY_MARKER_PREFIX), "{body}");
+        assert!(!body.contains("[Stravia · Ref · "), "{body}");
     } else {
         assert!(!body.contains(alias), "{body}");
         assert!(!body.contains("native-1"), "{body}");
         assert!(!body.contains(PRIVATE_NATIVE_ARGUMENT), "{body}");
         assert!(!body.contains(NATIVE_HINT), "{body}");
-        assert!(body.contains(HISTORY_MARKER_PREFIX), "{body}");
+        assert!(
+            body.contains("[Stravia · Ref · ") || body.contains(HISTORY_MARKER_PREFIX),
+            "{body}"
+        );
         if matches!(scenario, FeedbackScenario::Mixed) {
             assert_eq!(inputs.len(), 1, "client call holds the next leg");
             assert!(body.contains(CLIENT_ALIAS_LIKE_TOOL), "{body}");
             assert!(body.contains("client-call"), "{body}");
             assert!(body.contains("keep this exact tool"), "{body}");
-            let reference = body
-                .split_once(HISTORY_MARKER_PREFIX)
-                .unwrap()
-                .1
-                .split_once("-->")
-                .unwrap()
-                .0;
+            let reference = if let Some((_, rest)) = body.split_once("[Stravia · Ref · ") {
+                rest.split_once(']').unwrap().0
+            } else {
+                body.split_once(HISTORY_MARKER_PREFIX)
+                    .unwrap()
+                    .1
+                    .split_once(" -->")
+                    .unwrap()
+                    .0
+            };
             let principal = crate::proxy::security::Security::new(gateway.storage.auth())
                 .required_principal(
                     &crate::proxy::security::ClientCredential::from_inference_headers(&headers),
@@ -232,10 +239,10 @@ async fn native_feedback_proxy_roundtrip(scenario: FeedbackScenario, streamed: b
                     inputs[3].1.is_none(),
                     "fourth leg may answer without feedback"
                 );
-                assert_eq!(body.matches(HISTORY_MARKER_PREFIX).count(), 3);
+                assert_eq!(body.matches("[Stravia · Ref · ").count(), 3);
             } else {
                 assert_eq!(inputs.len(), 2);
-                assert_eq!(body.matches(HISTORY_MARKER_PREFIX).count(), 1);
+                assert_eq!(body.matches("[Stravia · Ref · ").count(), 1);
             }
         }
     }

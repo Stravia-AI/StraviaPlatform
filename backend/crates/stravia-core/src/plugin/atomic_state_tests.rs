@@ -665,7 +665,7 @@ async fn memory_checkpoint_survives_turn_and_compaction_references() -> anyhow::
                 user_prompt_metadata: None,
                 source_history: None,
                 source_window: None,
-                atomic_checkpoint_id: Some(checkpoint),
+                atomic_checkpoint_id: Some(checkpoint_id.clone()),
                 source_generation_id: None,
                 source_record_ids: Vec::new(),
                 operation_id: "retention-test".into(),
@@ -1735,11 +1735,12 @@ async fn sqlite_model_turn_cursor_reopen_and_fencing() -> anyhow::Result<()> {
     let store = PluginStore::sqlite(pool.clone());
     let context = AtomicConversationContext {
         principal: "cursor-reopen".into(),
-        admission_id: uuid::Uuid::new_v4(),
-        atomic_lease_id: uuid::Uuid::new_v4(),
+        admission_id: stravia_runtime_contract::identifier::GenerationChainId::new().into_string(),
+        atomic_lease_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+            .into_string(),
     };
-    let admission = context.admission_id.to_string();
-    let lease = context.atomic_lease_id.to_string();
+    let admission = context.admission_id.clone();
+    let lease = context.atomic_lease_id.clone();
     store
         .fork_atomic_state(&context.principal, &admission, None, &lease)
         .await?;
@@ -1810,15 +1811,16 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
         .id;
     let retry_context = AtomicConversationContext {
         principal: "cursor-retry".into(),
-        admission_id: uuid::Uuid::new_v4(),
-        atomic_lease_id: uuid::Uuid::new_v4(),
+        admission_id: stravia_runtime_contract::identifier::GenerationChainId::new().into_string(),
+        atomic_lease_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+            .into_string(),
     };
     store
         .fork_atomic_state(
             &retry_context.principal,
-            &retry_context.admission_id.to_string(),
+            &retry_context.admission_id,
             None,
-            &retry_context.atomic_lease_id.to_string(),
+            &retry_context.atomic_lease_id,
         )
         .await?;
     assert!(matches!(
@@ -1871,27 +1873,22 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
         .register_model_turn(&retry_context, "third", &provider_a, None)
         .await?;
     assert_eq!((next.index, next.mixed_providers), (2, true));
-    let admission = uuid::Uuid::new_v4();
-    let branch = uuid::Uuid::new_v4();
-    let lease = uuid::Uuid::new_v4();
-    let branch_lease = uuid::Uuid::new_v4();
+    let admission = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let branch = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let lease = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let branch_lease = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
     let context = AtomicConversationContext {
         principal: "cursor-test".into(),
-        admission_id: admission,
-        atomic_lease_id: lease,
+        admission_id: admission.clone(),
+        atomic_lease_id: lease.clone(),
     };
     let branch_context = AtomicConversationContext {
         principal: "cursor-test".into(),
-        admission_id: branch,
-        atomic_lease_id: branch_lease,
+        admission_id: branch.clone(),
+        atomic_lease_id: branch_lease.clone(),
     };
     store
-        .fork_atomic_state(
-            "cursor-test",
-            &admission.to_string(),
-            None,
-            &lease.to_string(),
-        )
+        .fork_atomic_state("cursor-test", &admission, None, &lease)
         .await?;
     let first = store
         .register_model_turn(&context, "turn-1", &provider_a, None)
@@ -1906,12 +1903,7 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
         .await?;
     assert_eq!((mixed.index, mixed.mixed_providers), (0, true));
     store
-        .checkpoint_atomic_state(
-            "cursor-test",
-            &admission.to_string(),
-            "cursor-checkpoint",
-            &lease.to_string(),
-        )
+        .checkpoint_atomic_state("cursor-test", &admission, "cursor-checkpoint", &lease)
         .await?;
     let next = store
         .register_model_turn(&context, "turn-2", &provider_a, None)
@@ -1920,9 +1912,9 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
     store
         .fork_atomic_state(
             "cursor-test",
-            &branch.to_string(),
+            &branch,
             Some("cursor-checkpoint"),
-            &branch_lease.to_string(),
+            &branch_lease,
         )
         .await?;
     let inherited = store
@@ -1949,19 +1941,21 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
     );
     // Second fork from the same checkpoint must mark the new lineage as branched = true
     // across Memory, mirrored SQLite, SQLite, and PostgreSQL.
-    let second_branch = uuid::Uuid::new_v4();
-    let second_branch_lease = uuid::Uuid::new_v4();
+    let second_branch =
+        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let second_branch_lease =
+        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
     let second_branch_context = AtomicConversationContext {
         principal: "cursor-test".into(),
-        admission_id: second_branch,
-        atomic_lease_id: second_branch_lease,
+        admission_id: second_branch.clone(),
+        atomic_lease_id: second_branch_lease.clone(),
     };
     store
         .fork_atomic_state(
             "cursor-test",
-            &second_branch.to_string(),
+            &second_branch,
             Some("cursor-checkpoint"),
-            &second_branch_lease.to_string(),
+            &second_branch_lease,
         )
         .await?;
     let branched_turn = store
@@ -1992,7 +1986,8 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
         (1, true, false)
     );
     let fenced = AtomicConversationContext {
-        atomic_lease_id: uuid::Uuid::new_v4(),
+        atomic_lease_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+            .into_string(),
         ..context.clone()
     };
     assert!(matches!(

@@ -196,7 +196,11 @@ impl AttemptObservation {
     ) -> Self {
         let id = observer
             .as_ref()
-            .map(|_| stravia_runtime_contract::identifier::new_id())
+            .map(|_| {
+                stravia_runtime_contract::identifier::new_type_id(
+                    stravia_runtime_contract::identifier::prefix::ATT,
+                )
+            })
             .unwrap_or_default();
         if let Some(observer) = &observer {
             observer.record(RunEvent::TargetAttemptStarted {
@@ -234,7 +238,11 @@ impl AttemptObservation {
     ) -> Self {
         let id = observer
             .as_ref()
-            .map(|_| stravia_runtime_contract::identifier::new_id())
+            .map(|_| {
+                stravia_runtime_contract::identifier::new_type_id(
+                    stravia_runtime_contract::identifier::prefix::ATT,
+                )
+            })
             .unwrap_or_default();
         if let Some(observer) = &observer {
             observer.record(RunEvent::TargetAttemptStarted {

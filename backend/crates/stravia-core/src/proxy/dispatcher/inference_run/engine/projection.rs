@@ -13,19 +13,23 @@ use std::sync::Arc;
 
 use crate::history_marker::{
     HISTORY_MARKER_PREFIX, HistoryMarker, HistoryMarkerError, HistoryMarkerStore,
-    PROJECTION_DELIMITER_PREFIX, ThinkingMarkerInput, render_history_marker,
-    render_history_marker_token, render_preview_projection_end, render_preview_projection_span,
-    render_preview_projection_start,
+    PROJECTION_DELIMITER_PREFIX, ThinkingMarkerInput, render_badge_thinking_end,
+    render_badge_thinking_span, render_badge_thinking_start, render_history_marker,
+    render_history_marker_badge, render_history_marker_token, render_md_thinking_end,
+    render_md_thinking_start,
 };
 use stravia_protocol_codec::transform::ThinkingCarrierFacts;
 use stravia_runtime_contract::Principal;
-use stravia_runtime_contract::protocol::ids::OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1;
-use stravia_runtime_contract::protocol::ir::AiItem;
-use stravia_runtime_contract::protocol::ir::AiResponse;
-use stravia_runtime_contract::protocol::ir::AiStreamDelta;
-use stravia_runtime_contract::protocol::ir::ContentBlock;
-use stravia_runtime_contract::protocol::ir::MessageContent;
-use stravia_runtime_contract::protocol::ir::Role;
+use stravia_runtime_contract::protocol::ids::{
+    ANTHROPIC_MESSAGES_2023_06_01, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+    OPEN_RESPONSES_2026_04_24, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+};
+use stravia_runtime_contract::protocol::ir::{
+    AiItem, AiResponse, AiStreamDelta, ContentBlock, LEGACY_HISTORY_MARKER_PREFIX, MessageContent,
+    Role, STRAVIA_HISTORY_REF_BADGE_PREFIX, STRAVIA_TAG_BADGE_END, STRAVIA_TAG_MD_END,
+    STRAVIA_TEXT_MD_PREFIX, STRAVIA_THINKING_BADGE_PREFIX, STRAVIA_THINKING_MD_PREFIX,
+    encode_signature_marker,
+};
 
 const UPLOAD_PLACEHOLDER: &str = "<stravia-upload-key>";
 
@@ -371,7 +375,7 @@ impl QuotedThinkingPreviewEncoder {
             self.started = true;
             quoted = format!(
                 "{}\n\n> {quoted}",
-                render_preview_projection_start(&self.reference, 0)
+                render_md_thinking_start(&self.reference, 0)
             );
         }
         quoted
@@ -384,11 +388,11 @@ impl QuotedThinkingPreviewEncoder {
         if !self.started {
             quoted = format!(
                 "{}\n\n> {quoted}",
-                render_preview_projection_start(&self.reference, 0)
+                render_md_thinking_start(&self.reference, 0)
             );
         }
         quoted.push_str("\n\n");
-        quoted.push_str(&render_preview_projection_end(&self.reference, 0));
+        quoted.push_str(render_md_thinking_end());
         quoted
     }
 
@@ -476,6 +480,28 @@ struct LiveProtectedPreview {
     carrier: Option<ProtectedPreviewCarrier>,
     ordinal: usize,
     canonical_text: String,
+    pending_private_prefix: String,
+}
+
+impl LiveProtectedPreview {
+    fn escape_chunk(&mut self, text: &str) -> String {
+        let mut combined = std::mem::take(&mut self.pending_private_prefix);
+        combined.push_str(text);
+        let lookbehind = private_prefix_lookbehind(&combined);
+        let emit_end = combined.len() - lookbehind;
+        self.pending_private_prefix
+            .push_str(&combined[emit_end..]);
+        escape_private_syntax(&combined[..emit_end])
+    }
+
+    fn flush_escaped(&mut self) -> String {
+        let tail = std::mem::take(&mut self.pending_private_prefix);
+        if tail.is_empty() {
+            String::new()
+        } else {
+            escape_private_syntax(&tail)
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -783,6 +809,7 @@ impl ClientProjectionSession {
                 || self.state.post_text_started(),
                 |preview| preview.post_text,
             );
+        let had_pre_text_entry = self.state.pre_text_protected_previews.contains_key(&output_index);
         let reserved = self.state.reserved_thinking_marker(output_index).cloned();
         let preview_started = self.state.thinking_preview_started(output_index);
         let markers = self
@@ -825,24 +852,36 @@ impl ClientProjectionSession {
         .filter(|block| is_thinking(block));
         let preview_streamed = preview_started || !preview_deltas.is_empty();
         for (position, marker) in markers.iter().enumerate() {
-            if self.state.ingress
-                == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
-            {
-                marker_blocks
-                    .next()
-                    .ok_or(HistoryMarkerError::InvalidPayload)?;
+            let block = marker_blocks
+                .next()
+                .ok_or(HistoryMarkerError::InvalidPayload)?;
+            if self.state.uses_responses_carrier() {
                 // A block without a streamed preview (redacted data) still owns a reasoning item;
                 // the empty delta opens it so the token never depends on index agreement.
                 if position > 0 || !preview_streamed {
                     marker_deltas.push(AiStreamDelta::ThinkingDelta(String::new()));
                 }
                 marker_deltas.push(responses_marker_done(output_index, marker));
+            } else if self.state.uses_signature_carrier() {
+                marker_deltas.push(AiStreamDelta::ThinkingSignature(encode_signature_marker(
+                    &marker.reference,
+                )));
             } else {
-                marker_deltas.push(marker_delta_for(
-                    self.state.openai_compatible,
-                    post_text,
-                    render_history_marker(marker),
-                ));
+                // OpenAI-compatible Chat: paired preview tags (`[Stravia · Thinking · <id>]`…`[/Stravia]`
+                // or `<!-- Stravia Thinking · <id> -->`…`<!-- /Stravia -->`) already carry the marker;
+                // emit a bare Ref tag only when the block had no visible preview (e.g. RedactedThinking).
+                let block_has_preview = if preview_started {
+                    position == 0
+                } else {
+                    !had_pre_text_entry && public_thinking_text(block).is_some()
+                };
+                if !block_has_preview {
+                    marker_deltas.push(marker_delta_for(
+                        self.state.openai_compatible,
+                        post_text,
+                        marker,
+                    ));
+                }
             }
         }
         if !markers.is_empty() {
@@ -1889,48 +1928,69 @@ impl ClientProjectionSession {
                                 .await?;
                             (marker, true)
                         };
-                        if self.state.ingress
-                            == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
-                        {
+                        if self.state.uses_responses_carrier() {
                             let mut carrier =
                                 self.state.responses_thinking_carrier(&block, &marker);
                             carrier.meta = meta.take();
                             projected.push(carrier);
+                            if newly_persisted {
+                                staged_deltas.push(AiStreamDelta::ThinkingDelta(String::new()));
+                                staged_deltas.push(responses_marker_done(output_index, &marker));
+                            }
+                        } else if self.state.uses_signature_carrier() {
+                            let mut carrier =
+                                self.state.signature_thinking_carrier(&block, &marker);
+                            carrier.meta = meta.take();
+                            projected.push(carrier);
+                            if newly_persisted {
+                                if let Some(text) = public_thinking_text(&block) {
+                                    staged_deltas.push(AiStreamDelta::ThinkingDelta(text));
+                                }
+                                staged_deltas.push(AiStreamDelta::ThinkingSignature(
+                                    encode_signature_marker(&marker.reference),
+                                ));
+                            }
                         } else if self.state.openai_compatible && block_post_text {
                             if let Some(mut preview) = self.state.post_text_preview(&block, &marker)
                             {
+                                if newly_persisted
+                                    && let Some(text) = preview.output_text_ref()
+                                {
+                                    staged_deltas.push(AiStreamDelta::TextDelta(text.to_owned()));
+                                }
                                 preview.meta = meta.take();
                                 projected.push(preview);
+                            } else {
+                                let mut marker_item = marker_item_for(true, true, &marker);
+                                marker_item.meta = meta.take();
+                                projected.push(marker_item);
+                                if newly_persisted {
+                                    staged_deltas.push(marker_delta_for(true, true, &marker));
+                                }
                             }
                         } else if let Some(visible) =
-                            self.state.visible_protected_block(&block, &marker)
+                            self.state.badge_protected_block(&block, &marker)
                         {
+                            if newly_persisted {
+                                staged_deltas.extend(
+                                    self.state.preview_deltas(output_index, &block, &marker),
+                                );
+                            }
                             push_projection_block(&mut projected, visible, &mut meta);
-                        }
-                        if self.state.ingress
-                            != stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
-                        {
-                            let mut marker_item = marker_item_for(
-                                self.state.openai_compatible,
-                                block_post_text,
-                                &marker,
-                            );
+                        } else {
+                            let mut marker_item =
+                                marker_item_for(self.state.openai_compatible, false, &marker);
                             marker_item.meta = meta.take();
                             projected.push(marker_item);
-                        }
-                        if newly_persisted {
-                            if self.state.ingress
-                                == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
-                            {
-                                staged_deltas.push(AiStreamDelta::ThinkingDelta(String::new()));
-                                staged_deltas.push(responses_marker_done(output_index, &marker));
-                            } else {
+                            if newly_persisted {
                                 staged_deltas.push(marker_delta_for(
                                     self.state.openai_compatible,
-                                    block_post_text,
-                                    render_history_marker(&marker),
+                                    false,
+                                    &marker,
                                 ));
                             }
+                        }
+                        if newly_persisted {
                             staged_references.push(ProjectedMarkerReference {
                                 reference: marker.reference,
                                 platform: false,
@@ -2052,19 +2112,26 @@ fn responses_marker_done(output_index: usize, marker: &HistoryMarker) -> AiStrea
 }
 
 fn marker_item_for(openai_compatible: bool, post_text: bool, marker: &HistoryMarker) -> AiItem {
-    let rendered = render_history_marker(marker);
     if openai_compatible && post_text {
-        AiItem::output_text(rendered)
+        AiItem::output_text(render_history_marker(marker))
+    } else if openai_compatible {
+        AiItem::thinking(render_history_marker_badge(&marker.reference), None)
     } else {
-        AiItem::thinking(rendered, None)
+        AiItem::thinking(render_history_marker(marker), None)
     }
 }
 
-fn marker_delta_for(openai_compatible: bool, post_text: bool, rendered: String) -> AiStreamDelta {
+fn marker_delta_for(
+    openai_compatible: bool,
+    post_text: bool,
+    marker: &HistoryMarker,
+) -> AiStreamDelta {
     if openai_compatible && post_text {
-        AiStreamDelta::TextDelta(rendered)
+        AiStreamDelta::TextDelta(render_history_marker(marker))
+    } else if openai_compatible {
+        AiStreamDelta::ThinkingDelta(render_history_marker_badge(&marker.reference))
     } else {
-        AiStreamDelta::ThinkingDelta(rendered)
+        AiStreamDelta::ThinkingDelta(render_history_marker(marker))
     }
 }
 
@@ -2118,6 +2185,21 @@ impl ProjectionState {
             openai_compatible: ingress == OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
             ..Self::default()
         }
+    }
+
+    fn uses_responses_carrier(&self) -> bool {
+        self.ingress == OPEN_RESPONSES_2026_04_24
+    }
+
+    fn uses_signature_carrier(&self) -> bool {
+        matches!(
+            self.ingress,
+            ANTHROPIC_MESSAGES_2023_06_01 | GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA
+        )
+    }
+
+    fn uses_hidden_carrier(&self) -> bool {
+        self.uses_responses_carrier() || self.uses_signature_carrier()
     }
 
     pub(super) fn begin_model_leg(&mut self) {
@@ -2244,6 +2326,7 @@ impl ProjectionState {
                     carrier: None,
                     ordinal: 0,
                     canonical_text: String::new(),
+                    pending_private_prefix: String::new(),
                 });
         }
     }
@@ -2262,6 +2345,7 @@ impl ProjectionState {
         {
             return self.project_delta(output_index, delta);
         }
+        let hidden_carrier = self.uses_hidden_carrier();
         let preview = self
             .pre_text_protected_previews
             .get_mut(&output_index)
@@ -2300,29 +2384,36 @@ impl ProjectionState {
             return Vec::new();
         }
         preview.canonical_text.push_str(&text);
+        if hidden_carrier {
+            // Open Responses / Anthropic / Gemini carry the History Marker in a hidden
+            // protocol metadata slot; readable thinking text stays completely delimiter-free.
+            preview.carrier = Some(carrier);
+            return vec![carrier.delta(text, obfuscation)];
+        }
         let mut projected = Vec::with_capacity(2);
         if let Some(previous) = preview.carrier
             && previous != carrier
         {
+            let flushed = preview.flush_escaped();
             projected.push(previous.delta(
-                format!(
-                    "\n\n{}",
-                    render_preview_projection_end(&preview.marker.reference, preview.ordinal)
-                ),
+                format!("{flushed}\n\n{}", render_badge_thinking_end()),
                 None,
             ));
             preview.ordinal += 1;
         }
-        let text = if preview.carrier == Some(carrier) {
-            text
+        let escaped = preview.escape_chunk(&text);
+        let emitted = if preview.carrier == Some(carrier) {
+            escaped
         } else {
             format!(
-                "{}\n\n{text}",
-                render_preview_projection_start(&preview.marker.reference, preview.ordinal)
+                "{}\n\n{escaped}",
+                render_badge_thinking_start(&preview.marker.reference, preview.ordinal)
             )
         };
         preview.carrier = Some(carrier);
-        projected.push(carrier.delta(text, obfuscation));
+        if !emitted.is_empty() {
+            projected.push(carrier.delta(emitted, obfuscation));
+        }
         projected
     }
 
@@ -2394,20 +2485,16 @@ impl ProjectionState {
         if let Some(preview) = self.live_previews.remove(&output_index) {
             return vec![preview.carrier.text_delta(preview.encoder.finish())];
         }
+        let hidden_carrier = self.uses_hidden_carrier();
         self.pre_text_protected_previews
             .remove(&output_index)
-            .and_then(|preview| {
+            .and_then(|mut preview| {
+                if hidden_carrier {
+                    return None;
+                }
                 preview.carrier.map(|carrier| {
-                    carrier.delta(
-                        format!(
-                            "\n\n{}",
-                            render_preview_projection_end(
-                                &preview.marker.reference,
-                                preview.ordinal
-                            )
-                        ),
-                        None,
-                    )
+                    let flushed = preview.flush_escaped();
+                    carrier.delta(format!("{flushed}\n\n{}", render_badge_thinking_end()), None)
                 })
             })
             .into_iter()
@@ -2420,7 +2507,12 @@ impl ProjectionState {
         block: &ContentBlock,
         marker: &HistoryMarker,
     ) -> Vec<AiStreamDelta> {
-        let Some(visible) = self.visible_protected_block(block, marker) else {
+        let visible = if self.uses_hidden_carrier() {
+            self.clean_protected_block(block)
+        } else {
+            self.badge_protected_block(block, marker)
+        };
+        let Some(visible) = visible else {
             return Vec::new();
         };
         match visible {
@@ -2458,37 +2550,47 @@ impl ProjectionState {
         }
     }
 
-    pub(super) fn visible_protected_block(
+    fn clean_protected_block(&self, block: &ContentBlock) -> Option<ContentBlock> {
+        let visible = match block {
+            ContentBlock::Thinking { thinking, .. } => {
+                if thinking.is_empty() {
+                    return None;
+                }
+                ContentBlock::Thinking {
+                    thinking: thinking.clone(),
+                    signature: None,
+                }
+            }
+            ContentBlock::Reasoning {
+                summary, content, ..
+            } => {
+                if summary.iter().chain(content).all(|part| part.is_empty()) {
+                    return None;
+                }
+                ContentBlock::Reasoning {
+                    summary: summary.clone(),
+                    content: content.clone(),
+                    encrypted_content: None,
+                }
+            }
+            ContentBlock::RedactedThinking { .. } => return None,
+            other => other.clone(),
+        };
+        Some(visible)
+    }
+
+    fn badge_protected_block(
         &self,
         block: &ContentBlock,
         marker: &HistoryMarker,
     ) -> Option<ContentBlock> {
-        let mut visible = match block {
-            ContentBlock::Thinking {
-                thinking,
-                signature: Some(_),
-            } => ContentBlock::Thinking {
-                thinking: thinking.clone(),
-                signature: None,
-            },
-            ContentBlock::Reasoning {
-                summary,
-                content,
-                encrypted_content: Some(_),
-            } => ContentBlock::Reasoning {
-                summary: summary.clone(),
-                content: content.clone(),
-                encrypted_content: None,
-            },
-            ContentBlock::RedactedThinking { .. } => return None,
-            other => other.clone(),
-        };
-        render_preview_spans(&mut visible, marker);
+        let mut visible = self.clean_protected_block(block)?;
+        render_badge_preview_spans(&mut visible, marker);
         Some(visible)
     }
 
     fn responses_thinking_carrier(&self, block: &ContentBlock, marker: &HistoryMarker) -> AiItem {
-        let (mut summary, mut content) = match self.visible_protected_block(block, marker) {
+        let (mut summary, mut content) = match self.clean_protected_block(block) {
             Some(ContentBlock::Reasoning {
                 summary, content, ..
             }) => (summary, content),
@@ -2514,6 +2616,11 @@ impl ProjectionState {
             content,
             Some(render_history_marker_token(&marker.reference)),
         )
+    }
+
+    fn signature_thinking_carrier(&self, block: &ContentBlock, marker: &HistoryMarker) -> AiItem {
+        let thinking = public_thinking_text(block).unwrap_or_default();
+        AiItem::thinking(thinking, Some(encode_signature_marker(&marker.reference)))
     }
 
     pub(super) fn post_text_preview(
@@ -2562,14 +2669,15 @@ fn public_thinking_text(block: &ContentBlock) -> Option<String> {
     }
 }
 
-fn render_preview_spans(block: &mut ContentBlock, marker: &HistoryMarker) {
+fn render_badge_preview_spans(block: &mut ContentBlock, marker: &HistoryMarker) {
     match block {
         ContentBlock::Thinking { thinking, .. } => {
             if !thinking.is_empty() {
-                *thinking = render_preview_projection_span(
+                let escaped = escape_private_syntax(thinking);
+                *thinking = render_badge_thinking_span(
                     &marker.reference,
                     0,
-                    &format!("\n\n{thinking}\n\n"),
+                    &format!("\n\n{escaped}\n\n"),
                 );
             }
         }
@@ -2582,10 +2690,11 @@ fn render_preview_spans(block: &mut ContentBlock, marker: &HistoryMarker) {
                 .filter(|text| !text.is_empty())
                 .enumerate()
             {
-                *text = render_preview_projection_span(
+                let escaped = escape_private_syntax(text);
+                *text = render_badge_thinking_span(
                     &marker.reference,
                     ordinal,
-                    &format!("\n\n{text}\n\n"),
+                    &format!("\n\n{escaped}\n\n"),
                 );
             }
         }
@@ -2600,18 +2709,40 @@ fn render_quoted_preview(reference: &str, text: &str) -> String {
     rendered
 }
 
+const ESCAPED_PRIVATE_PREFIXES: &[&str] = &[
+    HISTORY_MARKER_PREFIX,
+    STRAVIA_THINKING_MD_PREFIX,
+    STRAVIA_TEXT_MD_PREFIX,
+    STRAVIA_TAG_MD_END,
+    "<!-- /Stravia",
+    STRAVIA_HISTORY_REF_BADGE_PREFIX,
+    STRAVIA_THINKING_BADGE_PREFIX,
+    STRAVIA_TAG_BADGE_END,
+    LEGACY_HISTORY_MARKER_PREFIX,
+    PROJECTION_DELIMITER_PREFIX,
+];
+
 fn private_prefix_lookbehind(text: &str) -> usize {
-    [HISTORY_MARKER_PREFIX, PROJECTION_DELIMITER_PREFIX]
-        .into_iter()
+    ESCAPED_PRIVATE_PREFIXES
+        .iter()
         .flat_map(|prefix| {
-            (1..prefix.len()).filter(move |&length| text.ends_with(&prefix[..length]))
+            (1..prefix.len()).filter(move |&length| {
+                prefix.is_char_boundary(length) && text.ends_with(&prefix[..length])
+            })
         })
         .max()
         .unwrap_or(0)
 }
 
 fn escape_private_syntax(text: &str) -> String {
-    text.replace(HISTORY_MARKER_PREFIX, "&lt;!--sh:")
+    text.replace(HISTORY_MARKER_PREFIX, "&lt;!-- Stravia Ref · ")
+        .replace(STRAVIA_THINKING_MD_PREFIX, "&lt;!-- Stravia Thinking · ")
+        .replace(STRAVIA_TEXT_MD_PREFIX, "&lt;!-- Stravia Text · ")
+        .replace("<!-- /Stravia", "&lt;!-- /Stravia")
+        .replace(STRAVIA_HISTORY_REF_BADGE_PREFIX, "[ Stravia · Ref · ")
+        .replace(STRAVIA_THINKING_BADGE_PREFIX, "[ Stravia · Thinking · ")
+        .replace(STRAVIA_TAG_BADGE_END, "[/ Stravia]")
+        .replace(LEGACY_HISTORY_MARKER_PREFIX, "&lt;!--sh:")
         .replace(PROJECTION_DELIMITER_PREFIX, "&lt;!--sp:")
 }
 
@@ -2769,8 +2900,14 @@ mod tests {
         assert_eq!(output.len(), 2);
         assert_eq!(output[0], done[0]["item"]);
         let preview = output[0]["content"][0]["text"].as_str().unwrap();
-        assert!(preview.contains("Inspect the file."));
-        assert!(preview.contains(":e-->"));
+        assert_eq!(preview, "Inspect the file.");
+        assert!(
+            output[0]["encrypted_content"]
+                .as_str()
+                .is_some_and(crate::history_marker::is_history_marker_token),
+            "Responses reasoning carrier must carry the hidden marker token: {:?}",
+            output[0]
+        );
         let mut replay = ResponsesDecoder
             .decode_request(json!({"model": "model", "input": output}))
             .unwrap();
@@ -3309,8 +3446,13 @@ mod tests {
         }
         let marker_position = visible
             .iter()
-            .position(|delta| {
-                matches!(delta, AiStreamDelta::ThinkingDelta(text) if text.contains(HISTORY_MARKER_PREFIX))
+            .position(|delta| match delta {
+                AiStreamDelta::ThinkingDelta(text)
+                | AiStreamDelta::ReasoningSummaryDelta { text, .. } => {
+                    text.contains(STRAVIA_HISTORY_REF_BADGE_PREFIX)
+                        || text.contains(STRAVIA_THINKING_BADGE_PREFIX)
+                }
+                _ => false,
             })
             .expect("marker uses the thinking carrier");
         let text_position = visible
@@ -3439,6 +3581,7 @@ mod tests {
                 }
             }
             let tokens = reasoning_tokens_of(&live);
+            let signatures = signature_markers_of(&live);
             let rendered = text_of(
                 &live
                     .into_iter()
@@ -3452,16 +3595,34 @@ mod tests {
                     })
                     .collect::<Vec<_>>(),
             );
+            let text_refs =
+                crate::history_marker::history_marker_references(&[AiItem::thinking(&rendered, None)]);
             assert_eq!(
-                rendered.matches(HISTORY_MARKER_PREFIX).count() + tokens.len(),
+                text_refs.len() + tokens.len() + signatures.len(),
                 1,
-                "{ingress}: {rendered}"
+                "{ingress}: rendered={rendered:?}, tokens={tokens:?}, signatures={signatures:?}"
             );
             assert_eq!(
                 tokens.len(),
                 usize::from(ingress == OPEN_RESPONSES_2026_04_24),
                 "only Responses delivers the Marker as a reasoning token"
             );
+            assert_eq!(
+                signatures.len(),
+                usize::from(matches!(
+                    ingress,
+                    ANTHROPIC_MESSAGES_2023_06_01 | GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA
+                )),
+                "Anthropic and Gemini deliver the Marker as a hidden signature"
+            );
+            if ingress != OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1 {
+                assert!(
+                    !rendered.contains(STRAVIA_THINKING_BADGE_PREFIX)
+                        && !rendered.contains(STRAVIA_THINKING_MD_PREFIX)
+                        && !rendered.contains(PROJECTION_DELIMITER_PREFIX),
+                    "hidden-carrier protocols must emit zero visible delimiters: {ingress}: {rendered}"
+                );
+            }
             let mut response = AiResponse::new("response-bound", "logical-model");
             response.items = vec![
                 original.clone(),
@@ -3480,7 +3641,7 @@ mod tests {
                 Some(token) => {
                     AiItem::reasoning(Vec::new(), vec![rendered.clone()], Some(token.clone()))
                 }
-                None => AiItem::thinking(rendered, None),
+                None => AiItem::thinking(rendered, signatures.first().cloned()),
             };
             let mut replay = stravia_runtime_contract::protocol::ir::AiRequest::new(
                 "deepseek-model",
@@ -3575,11 +3736,14 @@ mod tests {
                     .expect("publish marker");
             }
             let rendered = text_of(&live);
+            let signatures = signature_markers_of(&live);
             assert!(!rendered.contains("late-cipher"));
-            assert_eq!(rendered.matches(HISTORY_MARKER_PREFIX).count(), 1);
+            assert_eq!(rendered, "public summary");
+            assert_eq!(signatures.len(), 1, "{ingress}: {signatures:?}");
+            let signature = signatures.into_iter().next();
             let mut replay = stravia_runtime_contract::protocol::ir::AiRequest::new(
                 "responses-model",
-                vec![AiItem::thinking(rendered, None)],
+                vec![AiItem::thinking(rendered.clone(), signature.clone())],
             );
             crate::history_marker::resolve_request_markers(store.as_ref(), &principal, &mut replay)
                 .await
@@ -3614,8 +3778,8 @@ mod tests {
             assert_eq!(
                 crate::history_marker::history_marker_references(&response.items),
                 crate::history_marker::history_marker_references(&[AiItem::thinking(
-                    text_of(&live),
-                    None
+                    rendered,
+                    signature
                 )])
             );
         }
@@ -3774,7 +3938,8 @@ mod tests {
         assert!(rendered.starts_with("answer"), "{rendered}");
         assert!(rendered.contains("> **first**\n> second"), "{rendered}");
         assert_eq!(
-            rendered.matches(HISTORY_MARKER_PREFIX).count(),
+            crate::history_marker::history_marker_references(&[AiItem::output_text(&rendered)])
+                .len(),
             1,
             "{rendered}"
         );
@@ -3841,7 +4006,16 @@ mod tests {
         assert!(rendered.contains("**first**second"), "{rendered}");
         assert!(rendered.ends_with("answer"), "{rendered}");
         assert!(!rendered.contains("opaque-signature"), "{rendered}");
-        assert_eq!(rendered.matches(":s-->").count(), 1, "{rendered}");
+        assert_eq!(
+            rendered.matches(STRAVIA_THINKING_BADGE_PREFIX).count(),
+            1,
+            "{rendered}"
+        );
+        assert_eq!(
+            rendered.matches(STRAVIA_TAG_BADGE_END).count(),
+            1,
+            "{rendered}"
+        );
         for batch in batches {
             session
                 .report_delivery(batch, ProjectionDelivery::Sent)
@@ -4197,7 +4371,9 @@ mod tests {
         }
         let delivered = text_of(&visible);
         let marker = delivered
-            .find(HISTORY_MARKER_PREFIX)
+            .find(STRAVIA_THINKING_BADGE_PREFIX)
+            .or_else(|| delivered.find(STRAVIA_HISTORY_REF_BADGE_PREFIX))
+            .or_else(|| delivered.find(HISTORY_MARKER_PREFIX))
             .expect("projected marker");
         let answer = delivered.find("answer").expect("following text");
         assert!(
@@ -4235,17 +4411,41 @@ mod tests {
             .collect()
     }
 
-    fn marker_reference(batch: &ProjectedDeltaBatch) -> String {
-        let text = text_of(batch.deltas());
-        crate::history_marker::history_marker_references(&[AiItem::output_text(text)])
-            .into_iter()
-            .next()
-            .expect("projected History Marker reference")
+    /// Signature markers Anthropic/Gemini clients receive in `thinking.signature` / `thoughtSignature`.
+    fn signature_markers_of(deltas: &[AiStreamDelta]) -> Vec<String> {
+        deltas
+            .iter()
+            .filter_map(|delta| match delta {
+                AiStreamDelta::ThinkingSignature(sig)
+                    if stravia_runtime_contract::protocol::ir::is_stravia_signature_marker(sig) =>
+                {
+                    Some(sig.clone())
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     fn preview_reference(deltas: &[AiStreamDelta]) -> String {
-        text_of(deltas)
-            .split_once(PROJECTION_DELIMITER_PREFIX)
+        let text = text_of(deltas);
+        if let Some(rest) = text.split_once(STRAVIA_THINKING_MD_PREFIX).map(|(_, r)| r) {
+            return rest
+                .split([' ', '#'])
+                .next()
+                .expect("projected MD Thinking reference")
+                .to_owned();
+        }
+        if let Some(rest) = text
+            .split_once(STRAVIA_THINKING_BADGE_PREFIX)
+            .map(|(_, r)| r)
+        {
+            return rest
+                .split([']', ' ', '#'])
+                .next()
+                .expect("projected Badge Thinking reference")
+                .to_owned();
+        }
+        text.split_once(PROJECTION_DELIMITER_PREFIX)
             .expect("projected Thinking Preview delimiter")
             .1
             .split(':')
@@ -4273,6 +4473,7 @@ mod tests {
             .project_live_deltas(vec![AiStreamDelta::ThinkingDelta("reason".into())], false)
             .await
             .expect("project Preview");
+        let reference = preview_reference(preview[0].deltas());
         for batch in preview {
             session
                 .report_delivery(batch, ProjectionDelivery::Sent)
@@ -4285,7 +4486,6 @@ mod tests {
             .expect("close Thinking");
         assert_eq!(closed.len(), 2, "Marker barrier precedes later Text");
         let marker = closed.remove(0);
-        let reference = marker_reference(&marker);
         assert!(
             store
                 .resolve(&principal, &reference)
@@ -4319,16 +4519,16 @@ mod tests {
             .project_live_deltas(vec![AiStreamDelta::TextDelta("answer".into())], false)
             .await
             .expect("project answer");
-        session
+        let preview = session
             .project_live_deltas(vec![AiStreamDelta::ThinkingDelta("reason".into())], false)
             .await
             .expect("project Preview");
+        let reference = preview_reference(preview[0].deltas());
         let mut closed = session
             .project_live_deltas(vec![AiStreamDelta::TextDelta("later".into())], true)
             .await
             .expect("close Thinking");
         let marker = closed.remove(0);
-        let reference = marker_reference(&marker);
 
         session
             .report_delivery(marker, ProjectionDelivery::Cancelled)
@@ -4636,7 +4836,10 @@ mod tests {
 
         assert_eq!(projected.len(), 1);
         let visible = text_of(projected[0].deltas());
-        assert!(visible.contains(HISTORY_MARKER_PREFIX), "{visible}");
+        assert!(
+            visible.contains(STRAVIA_HISTORY_REF_BADGE_PREFIX),
+            "{visible}"
+        );
         assert!(!visible.contains("opaque"), "{visible}");
     }
 
@@ -4846,7 +5049,7 @@ mod tests {
             .iter()
             .map(|batch| text_of(batch.deltas()))
             .collect::<String>();
-        assert!(preview.contains(PROJECTION_DELIMITER_PREFIX), "{preview}");
+        assert!(preview.contains(STRAVIA_THINKING_MD_PREFIX), "{preview}");
         assert_ne!(preview, "reason");
     }
 
@@ -4921,7 +5124,8 @@ mod tests {
             .filter_map(AiItem::output_text_ref)
             .collect::<String>();
         assert!(visible.contains("> later reasoning"), "{visible}");
-        assert!(visible.contains(HISTORY_MARKER_PREFIX), "{visible}");
+        assert!(visible.contains(STRAVIA_THINKING_MD_PREFIX), "{visible}");
+        assert!(visible.contains(STRAVIA_TAG_MD_END), "{visible}");
     }
 
     #[tokio::test]
@@ -5020,18 +5224,21 @@ mod tests {
 
         assert!(matches!(first[0].deltas(), [AiStreamDelta::TextDelta(_)]));
         assert!(rendered.contains("\n> \n> R2"), "{rendered}");
-        let marker = closed
-            .iter()
-            .find(|batch| text_of(batch.deltas()).contains(HISTORY_MARKER_PREFIX))
-            .map(marker_reference)
-            .expect("persisted Thinking Marker");
-        assert_eq!(marker, reference);
+        assert!(rendered.contains(STRAVIA_TAG_MD_END), "{rendered}");
+        let markers = crate::history_marker::history_marker_references(&[AiItem::output_text(
+            &rendered,
+        )]);
+        assert_eq!(markers, vec![reference]);
     }
 
     #[test]
     fn preview_neutralizes_private_syntax_across_delta_boundaries() {
         let input = "<!--sh:abcdefghijklmnopqrstuvwxyzab-->\n\
-                     <!--sp:abcdefghijklmnopqrstuvwxyzab:p:0:e-->";
+                     <!--sp:abcdefghijklmnopqrstuvwxyzab:p:0:e-->\n\
+                     <!-- Stravia Ref · AppleDataNodePathUserCodeLink -->\n\
+                     <!-- /Stravia -->\n\
+                     [Stravia · Thinking · AppleDataNodePathUserCodeLink]\n\
+                     [/Stravia]";
         let mut expected = None;
         for split in input
             .char_indices()
@@ -5051,12 +5258,20 @@ mod tests {
             let body_start = rendered.find("\n> ").expect("preview body");
             let body = &rendered[body_start
                 ..rendered
-                    .rfind(PROJECTION_DELIMITER_PREFIX)
+                    .rfind(STRAVIA_TAG_MD_END)
                     .expect("real end")];
             assert!(!body.contains(HISTORY_MARKER_PREFIX), "{rendered}");
+            assert!(!body.contains(LEGACY_HISTORY_MARKER_PREFIX), "{rendered}");
             assert!(!body.contains(PROJECTION_DELIMITER_PREFIX), "{rendered}");
+            assert!(!body.contains(STRAVIA_TAG_MD_END), "{rendered}");
+            assert!(!body.contains(STRAVIA_THINKING_BADGE_PREFIX), "{rendered}");
+            assert!(!body.contains(STRAVIA_TAG_BADGE_END), "{rendered}");
             assert!(body.contains("&lt;!--sh:"), "{rendered}");
             assert!(body.contains("&lt;!--sp:"), "{rendered}");
+            assert!(body.contains("&lt;!-- Stravia Ref · "), "{rendered}");
+            assert!(body.contains("&lt;!-- /Stravia"), "{rendered}");
+            assert!(body.contains("[ Stravia · Thinking · "), "{rendered}");
+            assert!(body.contains("[/ Stravia]"), "{rendered}");
         }
     }
 
@@ -5079,7 +5294,7 @@ mod tests {
 
         let start = expected.find('\n').expect("Preview layout starts");
         let end = expected
-            .rfind(PROJECTION_DELIMITER_PREFIX)
+            .rfind(STRAVIA_TAG_MD_END)
             .expect("Preview end");
         let body = &expected[start + 1..end];
         assert!(
@@ -5253,7 +5468,7 @@ mod tests {
             .project_live_deltas(vec![AiStreamDelta::TextDelta("C1".into())], false)
             .await
             .expect("project Text");
-        session
+        let first_preview = session
             .project_live_deltas(vec![AiStreamDelta::ThinkingDelta("R1".into())], false)
             .await
             .expect("project first Thinking Preview");
@@ -5267,11 +5482,17 @@ mod tests {
             )
             .await
             .expect("close first Thinking block");
-        let first = first_batches
+        let first_rendered = first_preview
             .iter()
-            .find(|batch| text_of(batch.deltas()).contains(HISTORY_MARKER_PREFIX))
-            .map(marker_reference)
-            .expect("first marker");
+            .chain(&first_batches)
+            .map(|batch| text_of(batch.deltas()))
+            .collect::<String>();
+        let first = crate::history_marker::history_marker_references(&[AiItem::output_text(
+            first_rendered,
+        )])
+        .into_iter()
+        .next()
+        .expect("first marker");
         let mut first_response = AiResponse::new("first", "model");
         first_response.items = vec![AiItem::output_text("C1"), AiItem::thinking("R1", None)];
         let _ = session
@@ -5279,7 +5500,7 @@ mod tests {
             .await
             .expect("consume first live projection");
 
-        session
+        let second_preview = session
             .project_live_deltas(vec![AiStreamDelta::ThinkingDelta("R2".into())], false)
             .await
             .expect("project second Thinking Preview");
@@ -5293,11 +5514,17 @@ mod tests {
             )
             .await
             .expect("close second Thinking block");
-        let second = second_batches
+        let second_rendered = second_preview
             .iter()
-            .find(|batch| text_of(batch.deltas()).contains(HISTORY_MARKER_PREFIX))
-            .map(marker_reference)
-            .expect("second marker");
+            .chain(&second_batches)
+            .map(|batch| text_of(batch.deltas()))
+            .collect::<String>();
+        let second = crate::history_marker::history_marker_references(&[AiItem::output_text(
+            second_rendered,
+        )])
+        .into_iter()
+        .next()
+        .expect("second marker");
 
         assert_ne!(first, second);
     }

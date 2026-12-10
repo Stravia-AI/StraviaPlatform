@@ -569,6 +569,20 @@ fn is_empty_thought_signature_carrier(part: &Value) -> bool {
     })
 }
 
+fn is_non_stravia_empty_thought_signature_carrier(part: &Value) -> bool {
+    part.as_object().is_some_and(|fields| {
+        fields.len() == 3
+            && fields.get("text").and_then(Value::as_str) == Some("")
+            && fields.get("thought") == Some(&Value::Bool(true))
+            && fields
+                .get("thoughtSignature")
+                .and_then(Value::as_str)
+                .is_some_and(|sig| {
+                    !stravia_runtime_contract::protocol::ir::is_stravia_signature_marker(sig)
+                })
+    })
+}
+
 fn is_unsigned_non_thought_text(part: &Value) -> bool {
     part.as_object().is_some_and(|fields| {
         fields.get("text").is_some_and(Value::is_string)
@@ -598,7 +612,7 @@ fn move_signature(carrier: &mut Value, target: &mut Value) {
 }
 
 pub(super) fn attach_call_signature(carrier: &mut Value, call: &mut Value) -> bool {
-    if !is_empty_thought_signature_carrier(carrier)
+    if !is_non_stravia_empty_thought_signature_carrier(carrier)
         || call.get("functionCall").is_none()
         || call.get("thoughtSignature").is_some()
     {
@@ -623,10 +637,12 @@ pub(super) fn pair_thought_signatures(parts: &mut Vec<Value>) {
 
     // Pass 2: 尾随空文本签名载体（如 Gemini 3/4 正文末帧 `{"text":"","thoughtSignature":...}`）
     // 挂回紧邻的前一条无签名非 thought 正文 part，避免发出多余的空 thought part。
+    // Stravia 隐藏历史标记（`stravia:h:` / `stravia_sh:`）不得吸附到非 thought 正文 part 上，
+    // 以保持其 `thought: true` 语义与块顺序。
     let mut index = 1;
     while index < parts.len() {
         let (before, after) = parts.split_at_mut(index);
-        if is_empty_thought_signature_carrier(&after[0])
+        if is_non_stravia_empty_thought_signature_carrier(&after[0])
             && is_unsigned_non_thought_text(&before[index - 1])
         {
             move_signature(&mut after[0], &mut before[index - 1]);
@@ -637,11 +653,11 @@ pub(super) fn pair_thought_signatures(parts: &mut Vec<Value>) {
     }
 
     // Pass 3: 前置空文本签名载体（如无明文推理的 Responses reasoning + message 回放）
-    // 挂回紧邻的下一条无签名非 thought 正文 part。
+    // 挂回紧邻的下一条无签名非 thought 正文 part；同样排除 Stravia 隐藏历史标记。
     let mut index = 0;
     while index + 1 < parts.len() {
         let (before, after) = parts.split_at_mut(index + 1);
-        if is_empty_thought_signature_carrier(&before[index])
+        if is_non_stravia_empty_thought_signature_carrier(&before[index])
             && is_unsigned_non_thought_text(&after[0])
         {
             move_signature(&mut before[index], &mut after[0]);

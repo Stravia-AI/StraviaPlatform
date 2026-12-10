@@ -394,9 +394,9 @@ impl std::error::Error for PersistError {}
 /// The identifier is reused for all transport attempts of one ModelTurn.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct HistoryBoundaryCandidate {
-    pub id: uuid::Uuid,
+    pub id: String,
     pub window_id: uuid::Uuid,
-    pub source_admission_id: uuid::Uuid,
+    pub source_admission_id: String,
     pub source_item_gap: u64,
     pub source_unit_gap: u64,
     pub source_prefix_hash: [u8; 32],
@@ -433,7 +433,7 @@ pub(crate) struct PreparedCompactionInput {
     pub user_prompt_metadata: Option<UserPromptMetadata>,
     compact_prompt_counts: Option<(u64, u64)>,
     prompt_count_proven: bool,
-    pub atomic_parent_checkpoint_id: Option<uuid::Uuid>,
+    pub atomic_parent_checkpoint_id: Option<String>,
     source_window: Option<VirtualWindow>,
     source_logical_turn: Option<LogicalTurn>,
     pub has_matching_pending_tool_result: bool,
@@ -668,7 +668,7 @@ impl GenerationChain {
                 write.parent.compaction_input_range.as_ref(),
             )
         };
-        let atomic_parent_checkpoint_id = write.parent.parent_atomic_checkpoint_id;
+        let atomic_parent_checkpoint_id = write.parent.parent_atomic_checkpoint_id.clone();
         let source_window = if write.window_proof_missing {
             None
         } else if let Some(boundary) = write.pending_window_boundary.as_ref() {
@@ -1140,7 +1140,7 @@ impl GenerationChain {
                 if parent.parent_virtual_window.is_none() && native.source_history.is_some() {
                     parent.parent_virtual_window = native.source_window;
                 }
-                if let Some(checkpoint) = native.atomic_checkpoint_id {
+                if let Some(checkpoint) = native.atomic_checkpoint_id.clone() {
                     parent.parent_atomic_checkpoint_id = Some(checkpoint);
                 }
                 if let Some(turn) = native.logical_turn {
@@ -1279,7 +1279,7 @@ impl GenerationChain {
             .map_err(|_| BeginError::CompactionUnavailable)?;
         if write.parent.parent_id.as_deref() == Some(source_id.as_str()) {
             if write.parent.parent_atomic_checkpoint_id.is_some() {
-                parent.parent_atomic_checkpoint_id = write.parent.parent_atomic_checkpoint_id;
+                parent.parent_atomic_checkpoint_id = write.parent.parent_atomic_checkpoint_id.clone();
             }
             if write.parent.parent_logical_turn.is_some() {
                 parent.parent_logical_turn = write.parent.parent_logical_turn;
@@ -1385,7 +1385,7 @@ struct GenerationChainState {
     #[serde(default)]
     prompt_zero_proven: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    atomic_checkpoint_id: Option<uuid::Uuid>,
+    atomic_checkpoint_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     virtual_window: Option<VirtualWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1535,7 +1535,7 @@ struct ActiveGenerationChain {
     parent_prompt_admission_id: Option<String>,
     parent_prompt_metadata: Option<UserPromptMetadata>,
     parent_prompt_zero_proven: bool,
-    parent_atomic_checkpoint_id: Option<uuid::Uuid>,
+    parent_atomic_checkpoint_id: Option<String>,
     parent_virtual_window: Option<VirtualWindow>,
     parent_logical_turn: Option<LogicalTurn>,
     ordinal_delta_unproven: bool,

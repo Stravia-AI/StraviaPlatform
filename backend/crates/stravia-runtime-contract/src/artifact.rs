@@ -1,4 +1,4 @@
-use crate::{Principal, identifier::valid_digest_id};
+use crate::{Principal, identifier::is_accepted_artifact_id};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::Stream;
@@ -26,7 +26,7 @@ impl ArtifactId {
     pub fn from_reference(reference: &str) -> Result<Self, ArtifactError> {
         let id = reference
             .strip_prefix("stravia://artifacts/")
-            .filter(|id| valid_digest_id(id))
+            .filter(|id| is_accepted_artifact_id(id))
             .ok_or_else(|| ArtifactError::Invalid("invalid Artifact Reference".into()))?;
         Ok(Self::new(id))
     }

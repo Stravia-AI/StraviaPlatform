@@ -48,15 +48,20 @@ pub use parameters::{
     ParameterReset, RequestParameters, ServiceTier, SessionParameters, Truncation, Verbosity,
 };
 pub use platform_tool_activity::{
-    ACTIVITY_TITLE_PARAM, MAX_ACTIVITY_TITLE_CHARS, PlatformToolActivity, PlatformToolActivityKind,
-    PlatformToolActivityResult, PlatformToolActivitySearchSource, PlatformToolActivityStatus,
-    PlatformToolActivityStep, STRAVIA_ACTIVITY_LINE_PREFIX,
+    ACTIVITY_TITLE_PARAM, LEGACY_HISTORY_MARKER_PREFIX, LEGACY_HISTORY_MARKER_SUFFIX,
+    LEGACY_STRAVIA_SIGNATURE_MARKER_PREFIX, MAX_ACTIVITY_TITLE_CHARS, PlatformToolActivity,
+    PlatformToolActivityKind, PlatformToolActivityResult, PlatformToolActivitySearchSource,
+    PlatformToolActivityStatus, PlatformToolActivityStep, STRAVIA_ACTIVITY_LINE_PREFIX,
+    STRAVIA_HISTORY_REF_BADGE_PREFIX, STRAVIA_HISTORY_REF_BADGE_SUFFIX,
+    STRAVIA_HISTORY_REF_MD_PREFIX, STRAVIA_HISTORY_REF_MD_SUFFIX,
     STRAVIA_RESPONSES_ACTIVITY_ITEM_ID_PREFIX, STRAVIA_SIGNATURE_MARKER_PREFIX,
-    decode_signature_marker, encode_signature_marker, extract_history_marker_reference,
-    format_activity_done_line, format_activity_elapsed_ms, format_activity_lines,
-    format_activity_progress_line, format_activity_result_detail, format_activity_start_line,
-    is_pure_stravia_activity_text, is_stravia_activity_line, is_stravia_signature_marker,
-    strip_stravia_activity_lines,
+    STRAVIA_TAG_BADGE_END, STRAVIA_TAG_MD_END, STRAVIA_TEXT_MD_PREFIX,
+    STRAVIA_THINKING_BADGE_PREFIX, STRAVIA_THINKING_MD_PREFIX, decode_signature_marker,
+    encode_signature_marker, extract_history_marker_reference, format_activity_done_line,
+    format_activity_elapsed_ms, format_activity_lines, format_activity_progress_line,
+    format_activity_result_detail, format_activity_start_line, format_history_marker_badge,
+    format_history_marker_md, is_pure_stravia_activity_text, is_stravia_activity_line,
+    is_stravia_signature_marker, strip_stravia_activity_lines,
 };
 
 // ── Request ───────────────────────────────────────────────────────────────────

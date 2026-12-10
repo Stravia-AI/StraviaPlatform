@@ -17,6 +17,7 @@
 - [0088-carry-responses-thinking-markers-in-encrypted-content.md](0088-carry-responses-thinking-markers-in-encrypted-content.md)：在 Responses encrypted content 中携带 Thinking Marker。
 - [ADR-0100](0100-simplify-thinking-level-map.md)：收敛思考等级映射为 Effort/Hidden，移除内部 Budget 计算并下沉旧协议翻译到出口层。
 - [ADR-0113](0113-project-platform-tool-activity-via-unified-ir.md)：以统一 `PlatformToolActivity` IR 实时投影平台工具活动，按四协议对称编解码并移除 Anthropic 联网搜索整轮缓冲特例。
+- [ADR-0114](0114-three-layer-identifiers-compact-vocab-and-friendly-markers.md)：建立三层正交标识体系（内部 TypeID、LLM 紧凑词表 ID、Artifact 摘要解耦），三协议消除思考预览可见标签，OpenAI Chat 按载体分治呈现友好标签并短期双读旧格式。
 
 ## 历史链与上下文
 

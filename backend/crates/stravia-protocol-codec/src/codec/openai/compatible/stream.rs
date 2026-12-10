@@ -321,14 +321,15 @@ fn openai_projected_text_parts(resp: &AiResponse) -> (String, String) {
                                 .as_deref()
                                 .filter(|marker| !marker.is_empty())
                             {
+                                let formatted = format_openai_activity_marker(marker, post_text);
                                 if post_text {
-                                    content.push_str(marker);
+                                    content.push_str(&formatted);
                                     content.push('\n');
                                 } else {
                                     if !reasoning.is_empty() && !reasoning.ends_with('\n') {
                                         reasoning.push('\n');
                                     }
-                                    reasoning.push_str(marker);
+                                    reasoning.push_str(&formatted);
                                     reasoning.push('\n');
                                 }
                             }
@@ -884,15 +885,16 @@ impl OpenAIStreamFormatter {
     }
 
     fn emit_activity_marker(&mut self, marker: &str, events: &mut Vec<SseEvent>) {
+        let formatted = format_openai_activity_marker(marker, self.saw_content_text);
         let chunk = if self.saw_content_text {
             serde_json::json!({
                 "id": self.id,
                 "object": "chat.completion.chunk",
                 "model": self.model,
-                "choices": [{"index": self.native_choice_index, "delta": {"content": format!("{marker}\n")}, "finish_reason": null}]
+                "choices": [{"index": self.native_choice_index, "delta": {"content": format!("{formatted}\n")}, "finish_reason": null}]
             })
         } else {
-            let line = self.format_reasoning_line(marker);
+            let line = self.format_reasoning_line(&formatted);
             serde_json::json!({
                 "id": self.id,
                 "object": "chat.completion.chunk",
@@ -901,6 +903,20 @@ impl OpenAIStreamFormatter {
             })
         };
         events.push(SseEvent::new(None, chunk.to_string()));
+    }
+}
+
+fn format_openai_activity_marker(raw_marker: &str, post_text: bool) -> String {
+    if let Some(reference) =
+        stravia_runtime_contract::protocol::ir::extract_history_marker_reference(raw_marker)
+    {
+        if post_text {
+            stravia_runtime_contract::protocol::ir::format_history_marker_md(reference)
+        } else {
+            stravia_runtime_contract::protocol::ir::format_history_marker_badge(reference)
+        }
+    } else {
+        raw_marker.to_owned()
     }
 }
 

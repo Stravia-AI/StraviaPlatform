@@ -419,7 +419,9 @@ impl PluginMarketplace {
         }
         drop(fetched);
         Ok(SourcePreview {
-            preview_id: uuid::Uuid::new_v4().to_string(),
+            preview_id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::PLG,
+            ),
             id: repo.id.to_string(),
             repository_id: repo.id,
             repository: repo.name,

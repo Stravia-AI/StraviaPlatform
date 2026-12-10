@@ -173,7 +173,7 @@ impl GenerationChainWrite {
     pub(crate) fn history_boundary_candidate(&self) -> Option<HistoryBoundaryCandidate> {
         let context = self.atomic_context.as_ref()?;
         history_boundary_candidate(
-            context.admission_id,
+            &context.admission_id,
             self.virtual_window?,
             &self.request,
             self.history_delta_start?,
@@ -531,8 +531,11 @@ impl GenerationChainWrite {
         } else {
             inherited_window.unwrap_or_else(VirtualWindow::root)
         };
-        let admission_id = uuid::Uuid::new_v4();
-        let id = admission_id.to_string();
+        let admission_id =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+        let prompt_uuid = uuid::Uuid::new_v4();
+        let prompt_uuid_str = prompt_uuid.to_string();
+        let id = admission_id.clone();
         let created_at_ms = chrono::Utc::now().timestamp_millis();
         let inherited_turn = if isolated {
             None
@@ -558,23 +561,23 @@ impl GenerationChainWrite {
         let logical_turn = if let Some(soft) = soft_lineage.as_ref() {
             if soft.via_tool_continuation && !soft.user_after_match {
                 inherited_turn.unwrap_or(LogicalTurn {
-                    id: admission_id,
+                    id: prompt_uuid,
                     created_at_ms,
                 })
             } else {
                 LogicalTurn {
-                    id: admission_id,
+                    id: prompt_uuid,
                     created_at_ms,
                 }
             }
         } else if increment != 0 {
             LogicalTurn {
-                id: admission_id,
+                id: prompt_uuid,
                 created_at_ms,
             }
         } else {
             inherited_turn.unwrap_or(LogicalTurn {
-                id: admission_id,
+                id: prompt_uuid,
                 created_at_ms,
             })
         };
@@ -668,7 +671,7 @@ impl GenerationChainWrite {
                 })
                 .or(compaction_conversation)
                 .or_else(|| inherited_turn.map(|turn| (turn.id.to_string(), turn.created_at_ms)))
-                .unwrap_or_else(|| (id.clone(), created_at_ms))
+                .unwrap_or_else(|| (prompt_uuid_str.clone(), created_at_ms))
         };
         let (user_prompt_id, user_prompt_created_at_ms) = if ordinal == 0 {
             (None, None)
@@ -681,13 +684,13 @@ impl GenerationChainWrite {
                 Some(metadata.user_prompt_created_at_ms),
             )
         } else {
-            (Some(id.clone()), Some(created_at_ms))
+            (Some(prompt_uuid_str), Some(created_at_ms))
         };
         let mut parent_guard = None;
         let mut parent_checkpoint = soft_lineage
             .as_ref()
-            .and_then(|soft| soft.entry.atomic_checkpoint_id)
-            .or(self.parent.parent_atomic_checkpoint_id);
+            .and_then(|soft| soft.entry.atomic_checkpoint_id.clone())
+            .or_else(|| self.parent.parent_atomic_checkpoint_id.clone());
         if let Some(state) = &self.chain.atomic_state
             && parent_checkpoint.is_none()
             && self.parent.parent_id.is_none()
@@ -695,16 +698,16 @@ impl GenerationChainWrite {
             && let Some(parent_admission) = parent.as_ref()
         {
             // Capture failed admitted state under a separate fenced lease.
-            let parent_id = uuid::Uuid::parse_str(&parent_admission.id)?;
             let guard = crate::plugin::atomic_lease::AtomicLeaseGuard::acquire_at_epoch(
                 state.clone(),
                 principal.clone(),
-                parent_id,
+                parent_admission.id.clone(),
                 history_epoch,
             )
             .await?;
-            let snapshot = uuid::Uuid::new_v4();
-            guard.checkpoint(snapshot).await?;
+            let snapshot =
+                stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+            guard.checkpoint(&snapshot).await?;
             parent_checkpoint = Some(snapshot);
             parent_guard = Some(guard);
         }
@@ -770,14 +773,14 @@ impl GenerationChainWrite {
         };
         let (atomic_context, atomic_guard) = if let Some(state) = &self.chain.atomic_state {
             if store.shares_sql_database() && state.is_sql_backed() {
-                let lease_id = uuid::Uuid::new_v4();
-                let parent_str = parent_checkpoint.map(|id| id.to_string());
+                let lease_id =
+                    stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
                 let committed = state
                     .fork_atomic_state_and_insert_prompt_admission(
                         &principal,
                         &admission.id,
-                        parent_str.as_deref(),
-                        &lease_id.to_string(),
+                        parent_checkpoint.as_deref(),
+                        &lease_id,
                         history_epoch,
                         &admission,
                     )
@@ -787,8 +790,8 @@ impl GenerationChainWrite {
                     let guard = crate::plugin::atomic_lease::AtomicLeaseGuard::from_established(
                         state.clone(),
                         principal.clone(),
-                        admission_id,
-                        lease_id,
+                        admission_id.clone(),
+                        lease_id.clone(),
                     );
                     let context = crate::plugin::execution::AtomicConversationContext {
                         principal,
@@ -800,8 +803,8 @@ impl GenerationChainWrite {
                     let guard = crate::plugin::atomic_lease::AtomicLeaseGuard::fork_at_epoch(
                         state.clone(),
                         principal.clone(),
-                        admission_id,
-                        parent_checkpoint,
+                        admission_id.clone(),
+                        parent_checkpoint.as_deref(),
                         history_epoch,
                     )
                     .await?;
@@ -809,7 +812,7 @@ impl GenerationChainWrite {
                     let context = crate::plugin::execution::AtomicConversationContext {
                         principal,
                         admission_id,
-                        atomic_lease_id: guard.lease_id(),
+                        atomic_lease_id: guard.lease_id().to_owned(),
                     };
                     (Some(context), Some(guard))
                 }
@@ -817,8 +820,8 @@ impl GenerationChainWrite {
                 let guard = crate::plugin::atomic_lease::AtomicLeaseGuard::fork_at_epoch(
                     state.clone(),
                     principal.clone(),
-                    admission_id,
-                    parent_checkpoint,
+                    admission_id.clone(),
+                    parent_checkpoint.as_deref(),
                     history_epoch,
                 )
                 .await?;
@@ -827,7 +830,7 @@ impl GenerationChainWrite {
                 let context = crate::plugin::execution::AtomicConversationContext {
                     principal,
                     admission_id,
-                    atomic_lease_id: guard.lease_id(),
+                    atomic_lease_id: guard.lease_id().to_owned(),
                 };
                 (Some(context), Some(guard))
             }
@@ -947,7 +950,7 @@ async fn warm_soft_lineage_from_store(
             history_epoch,
             conversation_id: admission.conversation_id,
             conversation_created_at_ms: admission.conversation_created_at_ms,
-            atomic_checkpoint_id: materialized.effective_state.atomic_checkpoint_id,
+            atomic_checkpoint_id: materialized.effective_state.atomic_checkpoint_id.clone(),
             virtual_window,
             logical_turn,
         };

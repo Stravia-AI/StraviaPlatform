@@ -1132,6 +1132,7 @@ CREATE TABLE public.artifacts (
     storage_backend text DEFAULT 'internal'::text NOT NULL,
     storage_endpoint text,
     storage_bucket text,
+    content_digest text,
     CONSTRAINT artifacts_size_check CHECK ((size >= 0)),
     CONSTRAINT artifacts_state_check CHECK ((state = ANY (ARRAY['staging'::text, 'ready'::text])))
 );
@@ -6009,6 +6010,13 @@ CREATE INDEX idx_artifact_download_grants_hold ON public.artifact_download_grant
 --
 
 CREATE INDEX idx_artifact_uploads_expiry ON public.artifact_uploads USING btree (expires_at);
+
+
+--
+-- Name: idx_artifacts_content_digest; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_artifacts_content_digest ON public.artifacts USING btree (content_digest) WHERE (content_digest IS NOT NULL);
 
 
 --

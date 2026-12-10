@@ -15,15 +15,15 @@ impl TurnNodeId {
     }
 
     pub fn response() -> Self {
-        Self(crate::identifier::new_id())
+        Self(crate::identifier::new_llm_id())
     }
 
     pub fn agent() -> Self {
-        Self(crate::identifier::new_id())
+        Self(crate::identifier::new_llm_id())
     }
 
     pub fn web_search() -> Self {
-        Self(crate::identifier::new_id())
+        Self(crate::identifier::new_llm_id())
     }
 
     pub fn as_str(&self) -> &str {
@@ -33,7 +33,7 @@ impl TurnNodeId {
     pub fn from_reference(reference: &str) -> Result<Self, TurnReferenceError> {
         let id = reference
             .strip_prefix("stravia://turns/")
-            .filter(|id| crate::identifier::valid_id(id))
+            .filter(|id| crate::identifier::is_accepted_llm_id(id))
             .ok_or(TurnReferenceError)?;
         Ok(Self::new(id))
     }

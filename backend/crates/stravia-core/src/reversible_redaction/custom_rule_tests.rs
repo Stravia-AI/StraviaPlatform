@@ -216,7 +216,7 @@ async fn enabled_custom_rules_protect_requests_and_show_up_in_tests() {
     assert!(!protected.contains("1234"));
     assert!(protected.contains("never-sent") && protected.contains("a b c"));
     assert!(
-        protected.contains("acme-<!--sr:"),
+        protected.contains("acme-<!-- Stravia Secret · "),
         "text outside the group is kept"
     );
 

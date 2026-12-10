@@ -186,7 +186,7 @@ async fn delivered_terminal_publishes_response_chain() {
                 .map(str::to_owned)
         })
         .expect("gateway response ID");
-    assert!(stravia_runtime_contract::identifier::valid_id(&response_id));
+    assert!(stravia_runtime_contract::identifier::is_valid_llm_id(&response_id));
 
     let mut continuation = AiRequest::new("delivered-terminal", Vec::new());
     continuation.stream.enabled = true;

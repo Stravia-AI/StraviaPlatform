@@ -18,7 +18,7 @@ from tests.e2e.admin.test_observations import _create_route, _proxy
 
 
 SECRET = "ghp_8Dq7mP2vL9sX4aR6tK3nF5wH1jB0cYzUeIoG"
-REFERENCE = re.compile(r"<!--sr:[a-z]{28}-->")
+REFERENCE = re.compile(r"<!-- Stravia Secret · [a-z]{3,7}(?: [a-z]{3,7}){6} -->")
 
 
 @contextmanager

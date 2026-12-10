@@ -46,7 +46,7 @@
 
 ## 可逆脱敏映射与发布
 
-可逆脱敏映射以 Principal 为唯一权限范围：同 API Key 的并发请求与重启可复用有效记录，其他 Key 的字典不参与检测、替换或还原。**Redaction Marker** 为 `<!--sr:<28 位 ASCII 小写字母>-->`，使用独立随机 ID，无秘密或授权含义；它不是 History Marker。
+可逆脱敏映射以 Principal 为唯一权限范围：同 API Key 的并发请求与重启可复用有效记录，其他 Key 的字典不参与检测、替换或还原。**Redaction Marker** 为 `<!-- Stravia Secret · <7 个 v1 词表小写词> -->`（短期双读旧 `<!--sr:<28 位 ASCII 小写字母>-->`，见 [ADR-0114](../adr/0114-three-layer-identifiers-compact-vocab-and-friendly-markers.md)），使用独立随机 77-bit 紧凑 ID，无秘密或授权含义；它不是 History Marker。
 
 1. 在已完成 Request Hook 与历史恢复的 canonical 请求中检测可读文本，按秘密值去重。先可靠登记新映射，再对本次出站视图做最长优先、单次精确替换，不能替换成未持久化标记。
 2. 创建时保存规则归因 `rule_ids`。已知字面值只有在映射未过期且至少有一条归因规则仍启用时参与替换或管理遮罩；无法归因的保留映射可继续保护但不产生归因复用。真实启用规则重新检出时仍可替换，不篡改创建归因。

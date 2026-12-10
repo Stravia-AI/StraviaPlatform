@@ -65,7 +65,7 @@ metrics = "0.24.2"
 metrics-exporter-prometheus = { version = "0.18.1", default-features = false }
 sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
 log = "0.4"
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
 chrono = { version = "0.4", default-features = false }
 chrono-tz = { version = "0.10.4", features = ["case-insensitive"] }
 rust_decimal = { version = "1.42", features = ["serde-with-arbitrary-precision"] }

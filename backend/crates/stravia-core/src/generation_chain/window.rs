@@ -70,7 +70,7 @@ pub(super) fn source_prefix_before_boundary(
 }
 
 pub(crate) fn history_boundary_candidate(
-    admission_id: uuid::Uuid,
+    admission_id: impl Into<String>,
     window: VirtualWindow,
     request: &stravia_runtime_contract::protocol::ir::AiRequest,
     item_gap: usize,
@@ -78,9 +78,9 @@ pub(crate) fn history_boundary_candidate(
     let prefix = request.items.get(..item_gap)?;
     let (source_prefix_hash, units) = canonical::history_context_hash_with_count(prefix);
     Some(super::HistoryBoundaryCandidate {
-        id: uuid::Uuid::new_v4(),
+        id: stravia_runtime_contract::identifier::GenerationChainId::new().into_string(),
         window_id: window.id,
-        source_admission_id: admission_id,
+        source_admission_id: admission_id.into(),
         source_item_gap: u64::try_from(item_gap).ok()?,
         source_unit_gap: u64::try_from(units).ok()?,
         source_prefix_hash,

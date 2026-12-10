@@ -122,8 +122,8 @@ pub(crate) struct VendorFailureCredentialVersion(pub(crate) ProviderCredentialVe
 #[derive(Clone, Debug)]
 pub(crate) struct AtomicConversationContext {
     pub(crate) principal: String,
-    pub(crate) admission_id: uuid::Uuid,
-    pub(crate) atomic_lease_id: uuid::Uuid,
+    pub(crate) admission_id: String,
+    pub(crate) atomic_lease_id: String,
 }
 
 pub(crate) struct ModelTurnRegistration {
@@ -975,7 +975,7 @@ impl Gateway {
                 );
                 prepared.provider.operation_metadata.insert(
                     "atomic_admission_id".into(),
-                    Value::String(registration.atomic_state.admission_id.to_string()),
+                    Value::String(registration.atomic_state.admission_id.clone()),
                 );
             }
         }
@@ -2112,15 +2112,17 @@ mod tests {
         let store = PluginStore::sqlite(pool);
         let context = AtomicConversationContext {
             principal: "turn-registration".into(),
-            admission_id: uuid::Uuid::new_v4(),
-            atomic_lease_id: uuid::Uuid::new_v4(),
+            admission_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+                .into_string(),
+            atomic_lease_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+                .into_string(),
         };
         store
             .fork_atomic_state(
                 &context.principal,
-                &context.admission_id.to_string(),
+                &context.admission_id,
                 None,
-                &context.atomic_lease_id.to_string(),
+                &context.atomic_lease_id,
             )
             .await?;
         let a = ModelTurnRegistration::new("turn-a".into(), context.clone());
@@ -2140,15 +2142,17 @@ mod tests {
 
         let second_context = AtomicConversationContext {
             principal: "same-turn-registration".into(),
-            admission_id: uuid::Uuid::new_v4(),
-            atomic_lease_id: uuid::Uuid::new_v4(),
+            admission_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+                .into_string(),
+            atomic_lease_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+                .into_string(),
         };
         store
             .fork_atomic_state(
                 &second_context.principal,
-                &second_context.admission_id.to_string(),
+                &second_context.admission_id,
                 None,
-                &second_context.atomic_lease_id.to_string(),
+                &second_context.atomic_lease_id,
             )
             .await?;
         let first = ModelTurnRegistration::new("first".into(), second_context.clone());
@@ -2170,34 +2174,34 @@ mod tests {
 
         // Verify fork_count -> branched flag: first child is linear (false), second fork from
         // the same parent checkpoint is branched (true).
-        let parent_admission = uuid::Uuid::new_v4();
-        let parent_lease = uuid::Uuid::new_v4();
+        let parent_admission =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+        let parent_lease =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
         store
-            .fork_atomic_state(
-                "fork-principal",
-                &parent_admission.to_string(),
-                None,
-                &parent_lease.to_string(),
-            )
+            .fork_atomic_state("fork-principal", &parent_admission, None, &parent_lease)
             .await?;
-        let checkpoint_id = uuid::Uuid::new_v4().to_string();
+        let checkpoint_id =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
         store
             .checkpoint_atomic_state(
                 "fork-principal",
-                &parent_admission.to_string(),
+                &parent_admission,
                 &checkpoint_id,
-                &parent_lease.to_string(),
+                &parent_lease,
             )
             .await?;
 
-        let child1_admission = uuid::Uuid::new_v4();
-        let child1_lease = uuid::Uuid::new_v4();
+        let child1_admission =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+        let child1_lease =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
         store
             .fork_atomic_state(
                 "fork-principal",
-                &child1_admission.to_string(),
+                &child1_admission,
                 Some(&checkpoint_id),
-                &child1_lease.to_string(),
+                &child1_lease,
             )
             .await?;
         let child1 = ModelTurnRegistration::new(
@@ -2214,14 +2218,16 @@ mod tests {
         );
 
         // Second child from the same parent checkpoint marks lineage branched = true.
-        let child2_admission = uuid::Uuid::new_v4();
-        let child2_lease = uuid::Uuid::new_v4();
+        let child2_admission =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+        let child2_lease =
+            stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
         store
             .fork_atomic_state(
                 "fork-principal",
-                &child2_admission.to_string(),
+                &child2_admission,
                 Some(&checkpoint_id),
-                &child2_lease.to_string(),
+                &child2_lease,
             )
             .await?;
         let child2 = ModelTurnRegistration::new(

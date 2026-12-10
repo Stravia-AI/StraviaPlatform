@@ -277,7 +277,9 @@ impl RouteStore for SqliteRouteStore {
             .id
             .as_ref()
             .map(|id| id.as_str().to_owned())
-            .unwrap_or_else(stravia_runtime_contract::identifier::new_id);
+            .unwrap_or_else(|| {
+                stravia_runtime_contract::identifier::RouteRecordId::new().into_string()
+            });
         let billing_present = route.billing.is_some();
         let billing_json = route
             .billing
@@ -368,7 +370,9 @@ impl RouteStore for SqliteRouteStore {
                     .iter()
                     .find(|(_, existing_dest)| existing_dest == &dest)
                     .map(|(existing_id, _)| existing_id.clone())
-                    .unwrap_or_else(stravia_runtime_contract::identifier::new_id);
+                    .unwrap_or_else(|| {
+                        stravia_runtime_contract::identifier::TargetRecordId::new().into_string()
+                    });
                 let (
                     backend_kind,
                     provider_id,

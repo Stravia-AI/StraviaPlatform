@@ -13,6 +13,7 @@ mod scenarios;
 
 mod schema;
 mod verify_egress_shape;
+mod vocab;
 
 #[derive(Parser)]
 #[command(
@@ -50,6 +51,8 @@ enum Command {
     PrintScenarios,
     /// Export final-state PostgreSQL or SQLite DDL after applying all migrations in isolation.
     DumpSchema(schema::DumpSchemaArgs),
+    /// Offline generator for the frozen v1 2048-word compact LLM identifier vocabulary.
+    GenerateVocab(vocab::GenerateVocabArgs),
 }
 
 #[tokio::main]
@@ -66,6 +69,7 @@ async fn main() -> Result<()> {
         Command::Replay(args) => replay::run(args).await,
         Command::PrintScenarios => print_scenarios(),
         Command::DumpSchema(args) => schema::run(args).await,
+        Command::GenerateVocab(args) => vocab::run(args).await,
     }
 }
 

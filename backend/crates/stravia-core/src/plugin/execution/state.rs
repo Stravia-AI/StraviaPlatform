@@ -472,8 +472,8 @@ impl ScopedHostServices {
                 })?;
                 (
                     Some(context.principal.clone()),
-                    Some(context.admission_id.to_string()),
-                    Some(context.atomic_lease_id.to_string()),
+                    Some(context.admission_id.clone()),
+                    Some(context.atomic_lease_id.clone()),
                 )
             }
         };

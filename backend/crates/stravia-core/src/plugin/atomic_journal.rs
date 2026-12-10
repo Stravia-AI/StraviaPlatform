@@ -344,9 +344,9 @@ impl PluginStore {
                                     if existing.is_none() {
                                         let item_gap = i64::try_from(candidate.source_item_gap).map_err(|_| PluginStorageError::Limit)?;
                                         let unit_gap = i64::try_from(candidate.source_unit_gap).map_err(|_| PluginStorageError::Limit)?;
-                                        let fact_id = uuid::Uuid::new_v4().to_string();
+                                        let fact_id = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
                                         sqlx::query("INSERT INTO vendor_atomic_boundary_facts(node_id,principal,vendor_id,provider_id,provider_fence,owner_admission_id,previous_id,boundary_id,window_id,source_admission_id,source_item_gap,source_unit_gap,prefix_hash,controls_hash) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)")
-                                            .bind(&fact_id).bind(&s.principal).bind(&s.vendor_id).bind(&s.provider_id).bind(s.provider_fence).bind(&s.admission).bind(previous.as_deref()).bind(&boundary_id).bind(candidate.window_id.to_string()).bind(candidate.source_admission_id.to_string()).bind(item_gap).bind(unit_gap).bind(candidate.source_prefix_hash.as_slice()).bind(candidate.source_controls_hash.as_slice()).execute(&mut *tx).await.map_err(storage_error)?;
+                                            .bind(&fact_id).bind(&s.principal).bind(&s.vendor_id).bind(&s.provider_id).bind(s.provider_fence).bind(&s.admission).bind(previous.as_deref()).bind(&boundary_id).bind(candidate.window_id.to_string()).bind(&candidate.source_admission_id).bind(item_gap).bind(unit_gap).bind(candidate.source_prefix_hash.as_slice()).bind(candidate.source_controls_hash.as_slice()).execute(&mut *tx).await.map_err(storage_error)?;
                                         sqlx::query("UPDATE vendor_atomic_lineages SET boundary_head=$1 WHERE principal=$2 AND admission_id=$3").bind(&fact_id).bind(&s.principal).bind(&s.admission).execute(&mut *tx).await.map_err(storage_error)?;
                                     }
                                 }
@@ -563,11 +563,12 @@ impl PluginStore {
                                 s.provider_id.clone(),
                                 s.provider_fence,
                                 s.admission.clone(),
-                                candidate.id,
+                                candidate.id.clone(),
                             );
                             let found = data.boundary_fact_candidates.contains_key(&index_key);
                             if !found {
-                                let id = uuid::Uuid::new_v4().to_string();
+                                let id = stravia_runtime_contract::identifier::GenerationChainId::new()
+                                    .into_string();
                                 let fact = MemoryBoundaryFact {
                                     principal: s.principal.clone(),
                                     vendor_id: s.vendor_id.clone(),

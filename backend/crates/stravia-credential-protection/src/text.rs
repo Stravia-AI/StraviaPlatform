@@ -135,7 +135,9 @@ fn build_replace_matcher<'a>(
     let patterns: Vec<&str> = if restore {
         needles.collect()
     } else {
-        needles.chain(std::iter::once(marker::PREFIX)).collect()
+        needles
+            .chain([marker::PREFIX, marker::LEGACY_PREFIX])
+            .collect()
     };
     if patterns.is_empty() {
         return None;
@@ -1455,7 +1457,9 @@ pub(super) fn restore_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::marker::{IDENTIFIER_LEN, PREFIX, SUFFIX};
+    use crate::marker::{
+        LEGACY_IDENTIFIER_LEN as IDENTIFIER_LEN, LEGACY_PREFIX as PREFIX, LEGACY_SUFFIX as SUFFIX,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use stravia_runtime_contract::Principal;
     use stravia_runtime_contract::hook::{ContextCompleteness, ContextSnapshot};

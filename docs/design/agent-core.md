@@ -209,7 +209,7 @@ API Key 的 `transparent_injection_enabled` 是总开关；`transparent_injectio
 
 Artifact 是归属 Principal 的不可变内容；引用 `stravia://artifacts/<id>` 不授权，不走 DNS 或本地路径解析。
 同一 Principal 可跨对话复用。
-最终 ID 用版本域、带长度的 Principal 与声明 MIME 及完整内容计算 SHA-256，编码为 55 位小写 base26；
+最终内容摘要用版本域、带长度的 Principal 与声明 MIME 及完整内容计算 256-bit SHA-256（存 `content_digest` 列按 Principal 唯一去重），外显 ID 经域分离摘要确定性派生为 7 词紧凑词表 `CamelCase` ID（碰撞时递增尝试计数重试，短期双读既有 55 位小写 base26 ID，见 [ADR-0114](../adr/0114-three-layer-identifiers-compact-vocab-and-friendly-markers.md)）；
 不接受客户端摘要或旧随机 ID。暂存身份和物理存储键不公开，完整收存才发布稳定引用；同一身份并发发布串行。
 
 ### 上传

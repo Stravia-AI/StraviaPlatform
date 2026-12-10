@@ -194,7 +194,9 @@ async fn generate_speech_parsed(
     );
     let scope = crate::mcp::bridge::StandaloneMcpObservationScope::enter(gateway, || {
         crate::mcp::bridge::StandaloneMcpObservation {
-            run_id: stravia_runtime_contract::identifier::new_id(),
+            run_id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::RUN,
+            ),
             principal_id: principal.api_key_id().to_owned(),
             tool_name: super::platform::TOOL_NAME.to_owned(),
             route_id: route.model_id.to_string(),
@@ -329,7 +331,9 @@ async fn generate_image_parsed(
     );
     let scope = crate::mcp::bridge::StandaloneMcpObservationScope::enter(gateway, || {
         crate::mcp::bridge::StandaloneMcpObservation {
-            run_id: stravia_runtime_contract::identifier::new_id(),
+            run_id: stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::RUN,
+            ),
             principal_id: principal.api_key_id().to_owned(),
             tool_name: super::platform::TOOL_NAME.to_owned(),
             route_id: route.model_id.to_string(),

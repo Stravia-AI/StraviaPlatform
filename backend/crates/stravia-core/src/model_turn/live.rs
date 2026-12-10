@@ -108,7 +108,9 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
         };
         let estimated_input_tokens =
             crate::router::selection::estimate_uncached_input_tokens(&input.request);
-        let model_turn_id = stravia_runtime_contract::identifier::new_id();
+        let model_turn_id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::TRN,
+        );
         let operation_started = Instant::now();
         let standalone = input.purpose == super::ModelTurnPurpose::Compact;
         let observer = input.observer.clone();
@@ -401,7 +403,9 @@ fn register_compaction_stream(spec: CompactionStreamSpec) -> super::CanonicalEve
             let operation_id = if matches!(mode, CompactionMode::Standalone) {
                 model_turn_id.clone()
             } else {
-                stravia_runtime_contract::identifier::new_id()
+                stravia_runtime_contract::identifier::new_type_id(
+                    stravia_runtime_contract::identifier::prefix::CMP,
+                )
             };
             let operation_event =
                 |phase, registration_id, error_code| RunEvent::CompactionOperation {
@@ -449,8 +453,9 @@ fn register_compaction_stream(spec: CompactionStreamSpec) -> super::CanonicalEve
                 }
             };
             let atomic_checkpoint_id = if let Some(lease) = atomic_lease.as_ref() {
-                let checkpoint = uuid::Uuid::new_v4();
-                if let Err(error) = lease.checkpoint(checkpoint).await {
+                let checkpoint =
+                    stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+                if let Err(error) = lease.checkpoint(&checkpoint).await {
                     event = Err(ModelTurnError::new(
                         "atomic_state_unavailable",
                         error.to_string(),

@@ -480,7 +480,9 @@ impl AdminService {
         self.ensure_component_allowed(component_id)?;
 
         let preflight = ComponentPreflight {
-            request_id: RequestId::new(stravia_runtime_contract::identifier::new_id()),
+            request_id: RequestId::new(stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::REQ,
+            )),
             component_id: ComponentId::new(component_id.to_owned()),
             variant: req.variant,
             version: req.version,
@@ -551,7 +553,9 @@ impl AdminService {
             (release.tag, resolved_source)
         };
 
-        let job_id = stravia_runtime_contract::identifier::new_id();
+        let job_id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::JOB,
+        );
         let install = ComponentInstall {
             job_id: JobId::new(job_id.clone()),
             component_id: ComponentId::new(component_id.to_owned()),
@@ -642,7 +646,9 @@ impl AdminService {
         } else {
             ComponentDrainMode::Graceful
         });
-        let job_id = stravia_runtime_contract::identifier::new_id();
+        let job_id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::JOB,
+        );
         let uninstall = ComponentUninstall {
             job_id: JobId::new(job_id.clone()),
             component_id: ComponentId::new(component_id.to_owned()),

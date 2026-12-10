@@ -22,7 +22,6 @@ use image::{ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stravia_runtime_contract::artifact::{ArtifactSettings, bytes_stream};
-use stravia_runtime_contract::identifier::new_id;
 use stravia_runtime_contract::protocol::ir::{AiRequest, Usage};
 use stravia_runtime_contract::{CancellationToken, Deadline, Principal};
 use stravia_vendor_sdk::{
@@ -1141,7 +1140,9 @@ impl ImageGenerationService {
         request: OpenAiImageGenerateRequest,
         cancellation: CancellationToken,
     ) -> Result<Value, ImageGatewayError> {
-        let request_id = new_id();
+        let request_id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::REQ,
+        );
         let ingress_observer = self.gateway.observation.observe_ingress(IngressStart {
             id: request_id.clone(),
             method: "POST".to_owned(),
@@ -1188,7 +1189,9 @@ impl ImageGenerationService {
         request: OpenAiImageEditRequest,
         cancellation: CancellationToken,
     ) -> Result<Value, ImageGatewayError> {
-        let request_id = new_id();
+        let request_id = stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::REQ,
+        );
         let ingress_observer = self.gateway.observation.observe_ingress(IngressStart {
             id: request_id.clone(),
             method: "POST".to_owned(),
