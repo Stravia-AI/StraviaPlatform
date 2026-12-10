@@ -40,11 +40,12 @@ impl OpenAIEncoder {
                         .expect("encoded message")
                         .remove("phase");
                 }
-                if group.is_some()
-                    && group == previous_group
-                    && let Some(previous) = messages.last_mut()
+                let same_response_group = group.is_some() && group == previous_group;
+                if let Some(previous) = messages.last_mut()
                     && previous.get("role").and_then(Value::as_str) == Some("assistant")
                     && message.get("role").and_then(Value::as_str) == Some("assistant")
+                    && (same_response_group
+                        || (has_tool_calls(previous) && has_tool_calls(&message)))
                 {
                     merge_response_assistant(previous, message, &mut omitted_fields);
                 } else {
@@ -265,8 +266,19 @@ fn tool_choice_to_value(tc: ToolChoice) -> Option<Value> {
     })
 }
 
-/// The caller has verified the platform response-group identity; item order,
-/// source protocol and phase are not used to guess message boundaries.
+fn has_tool_calls(message: &Value) -> bool {
+    message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|calls| !calls.is_empty())
+}
+
+/// Merge adjacent assistant messages when either:
+/// - the caller verified a shared platform response-group identity, or
+/// - both messages carry `tool_calls`, which Chat Completions forbids placing
+///   in consecutive assistant messages without intervening tool results.
+///
+/// Plain text/reasoning boundaries without a verified group are not guessed.
 fn merge_response_assistant(previous: &mut Value, next: Value, omitted_fields: &mut Vec<String>) {
     let previous = previous.as_object_mut().expect("encoded assistant");
     let Value::Object(fields) = next else {
@@ -277,6 +289,9 @@ fn merge_response_assistant(previous: &mut Value, next: Value, omitted_fields: &
             continue;
         }
         if key == "content" {
+            if matches!(&value, Value::Null) || value.as_str() == Some("") {
+                continue;
+            }
             append_chat_content(previous.entry(key).or_insert(Value::Null), value);
             continue;
         }

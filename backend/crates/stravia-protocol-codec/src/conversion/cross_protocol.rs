@@ -475,12 +475,19 @@ fn openai_encoder_remaps_duplicate_tool_call_ids() {
         .and_then(|v| v.as_array())
         .expect("messages array");
 
+    let assistant_count = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(|v| v.as_str()) == Some("assistant"))
+        .count();
+    assert_eq!(assistant_count, 1);
+
     let ids: Vec<String> = messages
         .iter()
-        .filter_map(|m| {
+        .flat_map(|m| {
             m.get("tool_calls")
                 .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
+                .into_iter()
+                .flatten()
         })
         .filter_map(|tc| tc.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
         .collect();

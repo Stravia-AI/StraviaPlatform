@@ -106,6 +106,127 @@ fn ungrouped_chat_messages_preserve_boundaries_and_parallel_calls() {
 }
 
 #[test]
+fn adjacent_ungrouped_assistant_tool_calls_merge_for_chat_validity() {
+    use crate::transform::ProtocolTransform;
+    use stravia_runtime_contract::protocol::ids::{
+        OPEN_RESPONSES_2026_04_24, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+    };
+
+    // Mirrors stateless Open Responses replay with two parallel tool rounds
+    // and surrounding plain assistant text items (no response-group metadata).
+    let input = serde_json::json!({
+        "model": "deepseek-flash",
+        "store": false,
+        "input": [
+            {"role": "user", "content": "Check system logs."},
+            {"role": "assistant", "content": "Checking recent journald logs."},
+            {"type": "function_call", "call_id": "call_00_a", "name": "execute_code", "arguments": "{\"step\":1}"},
+            {"type": "function_call", "call_id": "call_01_b", "name": "execute_code", "arguments": "{\"step\":2}"},
+            {"type": "function_call_output", "call_id": "call_00_a", "output": "out_a"},
+            {"type": "function_call_output", "call_id": "call_01_b", "output": "out_b"},
+            {"type": "function_call", "call_id": "call_00_c", "name": "execute_code", "arguments": "{\"step\":3}"},
+            {"type": "function_call", "call_id": "call_01_d", "name": "execute_code", "arguments": "{\"step\":4}"},
+            {"type": "function_call_output", "call_id": "call_00_c", "output": "out_c"},
+            {"type": "function_call_output", "call_id": "call_01_d", "output": "out_d"},
+            {"role": "assistant", "content": "This turn did not complete."}
+        ]
+    });
+
+    let pair = ProtocolTransform::global()
+        .bind(
+            OPEN_RESPONSES_2026_04_24,
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        )
+        .unwrap();
+    let request = pair.decode_request(input).unwrap();
+    let body = pair.encode_request(request).unwrap().body;
+
+    assert_eq!(
+        body["messages"],
+        serde_json::json!([
+            {"role": "user", "content": "Check system logs."},
+            {"role": "assistant", "content": "Checking recent journald logs."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_00_a", "type": "function", "function": {"name": "execute_code", "arguments": "{\"step\":1}"}},
+                    {"id": "call_01_b", "type": "function", "function": {"name": "execute_code", "arguments": "{\"step\":2}"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_00_a", "content": "out_a"},
+            {"role": "tool", "tool_call_id": "call_01_b", "content": "out_b"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_00_c", "type": "function", "function": {"name": "execute_code", "arguments": "{\"step\":3}"}},
+                    {"id": "call_01_d", "type": "function", "function": {"name": "execute_code", "arguments": "{\"step\":4}"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_00_c", "content": "out_c"},
+            {"role": "tool", "tool_call_id": "call_01_d", "content": "out_d"},
+            {"role": "assistant", "content": "This turn did not complete."}
+        ])
+    );
+
+    // Protocol-agnostic IR case: content-less Blocks([ToolUse]) followed by
+    // empty-text assistant tool call must merge without injecting `"content": null`.
+    let raw_request = AiRequest::new(
+        "model",
+        vec![
+            AiItem {
+                role: Role::Assistant,
+                content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+                    id: "call_1".into(),
+                    name: "lookup".into(),
+                    input: serde_json::json!({"k": 1}),
+                    cache_control: None,
+                }]),
+                tool_calls: Some(vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "lookup".into(),
+                    arguments: "{\"k\":1}".into(),
+                }]),
+                tool_call_id: None,
+                meta: None,
+            },
+            AiItem {
+                role: Role::Assistant,
+                content: MessageContent::Text(String::new().into()),
+                tool_calls: Some(vec![ToolCall {
+                    id: "call_2".into(),
+                    name: "lookup".into(),
+                    arguments: "{\"k\":2}".into(),
+                }]),
+                tool_call_id: None,
+                meta: None,
+            },
+            AiItem {
+                role: Role::Tool,
+                content: MessageContent::Text("r1".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: Some("call_1".into()),
+                meta: None,
+            },
+            AiItem {
+                role: Role::Tool,
+                content: MessageContent::Text("r2".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: Some("call_2".into()),
+                meta: None,
+            },
+        ],
+    );
+    let (raw_body, _) = OpenAIEncoder.encode_request(raw_request).unwrap();
+    let merged = &raw_body["messages"][0];
+    assert!(merged.get("content").is_none(), "{merged}");
+    assert_eq!(merged["tool_calls"].as_array().unwrap().len(), 2);
+    assert_eq!(merged["tool_calls"][0]["id"], "call_1");
+    assert_eq!(merged["tool_calls"][1]["id"], "call_2");
+}
+
+#[test]
 fn chat_logprobs_merge_and_identifier_precedence_use_unified_intent() {
     use super::super::decoder::OpenAIDecoder;
     for (controls, expected) in [
@@ -927,7 +1048,8 @@ fn assert_replayed_reasoning_is_valid(body: serde_json::Value) {
     let messages = body["messages"].as_array().expect("messages array");
 
     let mut reasoning_merged = false;
-    for message in messages {
+    let mut call_assistant_count = 0;
+    for (idx, message) in messages.iter().enumerate() {
         if message["role"] != "assistant" {
             continue;
         }
@@ -939,12 +1061,25 @@ fn assert_replayed_reasoning_is_valid(body: serde_json::Value) {
             has_content || has_calls,
             "assistant message without content or tool_calls: {message}"
         );
+        if has_calls {
+            call_assistant_count += 1;
+            let call_ids: Vec<&str> = message["tool_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|call| call["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(call_ids, ["call_00", "call_01"]);
+            assert_eq!(messages[idx + 1]["role"], "tool");
+            assert_eq!(messages[idx + 2]["role"], "tool");
+        }
         if message.get("reasoning_content").and_then(|c| c.as_str())
             == Some("inspect the repo first")
         {
             reasoning_merged = true;
         }
     }
+    assert_eq!(call_assistant_count, 1, "{messages:?}");
     assert!(
         reasoning_merged,
         "standalone reasoning text must survive without inventing a response boundary: {messages:?}"
