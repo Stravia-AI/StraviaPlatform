@@ -1,6 +1,8 @@
 {
   "channel_oauth": "Antigravity OAuth",
   "channel_description": "Use Antigravity subscription models, web search, and account quota monitoring.",
+  "channel_google_ai_ultra": "Google AI Ultra (OpenCode)",
+  "channel_google_ai_ultra_description": "Use Google AI Ultra subscription models through OpenCode's Google Interactions API with DPoP OAuth.",
   "system_prompt_prefix": "Antigravity system prompt prefix",
   "system_prompt_prefix_description": "Enabled by default to avoid triggering Antigravity keyword limits (HTTP 429). Keeps only the native prefix in the system prompt and moves custom system instructions to the start of the conversation; turn off to send as-is.",
   "acp_prompt_group": "ACP system prompt options",
@@ -14,6 +16,21 @@
   "acp_append_prompt_description": "Appended after </user_information> in systemInstruction to restrict tools to caller-provided mcp_client_* declarations, ignore placeholder paths, and apply turn-1 system instructions. Leave empty to auto-generate a randomized English template on save.",
   "acp_system_prompt_ack": "Caller system prompt acknowledgment",
   "acp_system_prompt_ack_description": "Minimal English assistant reply inserted right after bridged caller system instructions at the start of the conversation. Leave empty to auto-generate on save.",
+  "opencode_system_prompt_prefix": "OpenCode minimal system prompt & MCP tool alignment",
+  "opencode_system_prompt_prefix_description": "Enabled by default to align requests with OpenCode 2.5.1. Uses OpenCode's minimal zero-built-in-tool system prompt, bridges custom system instructions to the start of the conversation, and exposes caller tools under OpenCode's <server>_<tool> MCP naming convention; turn off to send as-is.",
+  "opencode_prompt_group": "OpenCode system prompt options",
+  "opencode_prompt_generator_label": "Generate unique config",
+  "opencode_prompt_generator_description": "Use the Platform Task Model to generate a unique, English-only set of workspace directory, MCP server name, append instruction, and prompt acknowledgment (falls back to a local randomized template if generation fails).",
+  "opencode_workspace_dir": "Workspace directory (<env>)",
+  "opencode_workspace_dir_description": "Path rendered for Working directory and Workspace root folder inside OpenCode's <env> block. Leave empty to auto-generate a randomized English path on save.",
+  "opencode_mcp_server": "MCP server prefix",
+  "opencode_mcp_server_description": "OpenCode MCP server name used to prefix caller tools as <server>_<tool> and render <mcp_instructions> (default: client).",
+  "opencode_append_prompt": "MCP / adapter policy instruction",
+  "opencode_append_prompt_description": "Rendered inside <mcp_instructions> (or after </env> when no tools are declared) to establish turn-1 system prompt precedence, map bare tool names to <server>_<tool>, and ignore <env> placeholder paths. Leave empty to auto-generate a randomized English template on save.",
+  "opencode_system_prompt_ack": "Caller system prompt acknowledgment",
+  "opencode_system_prompt_ack_description": "Minimal English assistant reply inserted right after bridged caller system instructions at the start of input. Leave empty to auto-generate on save.",
   "authorization_code": "Authorization code",
-  "authorization_description": "Sign in through Google, then paste the code displayed by the Antigravity callback page. Third-party OAuth access may violate Google's terms and lead to account suspension."
+  "authorization_description": "Sign in through Google, then paste the code displayed by the Antigravity callback page. Third-party OAuth access may violate Google's terms and lead to account suspension.",
+  "ultra_callback_url": "Callback URL",
+  "ultra_callback_url_description": "Sign in through Google in your browser; if the local redirect cannot connect, paste the full http://127.0.0.1:... callback URL from the browser address bar."
 }

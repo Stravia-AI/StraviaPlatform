@@ -2091,3 +2091,717 @@ async fn antigravity_foreign_thought_signature_rejection_strips_only_foreign_and
     gateway.shutdown().await;
     Ok(())
 }
+
+async fn ultra_inference_listener(
+    sse_body: String,
+) -> anyhow::Result<(
+    SocketAddr,
+    Vec<u8>,
+    tokio::task::JoinHandle<anyhow::Result<(Vec<u8>, String, Vec<u8>)>>,
+)> {
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["generativelanguage.googleapis.com".into()])?;
+    let certificate = cert.der().to_vec();
+    let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.der().clone()], key)?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let task = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await?;
+        let mut peek = vec![0; 65540];
+        let hello = loop {
+            socket.readable().await?;
+            let count = socket.peek(&mut peek).await?;
+            anyhow::ensure!(count != 0, "TLS connection closed before ClientHello");
+            if count >= 5 {
+                let length = 5 + u16::from_be_bytes([peek[3], peek[4]]) as usize;
+                if count >= length {
+                    break peek[..length].to_vec();
+                }
+            }
+            tokio::task::yield_now().await;
+        };
+        let mut stream = acceptor.accept(socket).await?;
+        let mut request = Vec::new();
+        let mut buffer = [0; 4096];
+        let end = loop {
+            let count = stream.read(&mut buffer).await?;
+            anyhow::ensure!(
+                count > 0 && request.len() < 1024 * 1024,
+                "incomplete Google AI Ultra inference request"
+            );
+            request.extend_from_slice(&buffer[..count]);
+            if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break end + 4;
+            }
+        };
+        let head = String::from_utf8(request[..end].to_vec())?;
+        let content_length = head
+            .split("\r\n")
+            .find_map(|line| {
+                let (name, value) = line.split_once(": ")?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.parse::<usize>().ok())
+                    .flatten()
+            })
+            .context("Google AI Ultra request must carry Content-Length")?;
+        while request.len() - end < content_length {
+            let count = stream.read(&mut buffer).await?;
+            anyhow::ensure!(
+                count > 0 && request.len() < 4 * 1024 * 1024,
+                "incomplete Google AI Ultra request body"
+            );
+            request.extend_from_slice(&buffer[..count]);
+        }
+        let req_body = request[end..end + content_length].to_vec();
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse_body}",
+                    sse_body.len()
+                )
+                .as_bytes(),
+            )
+            .await?;
+        stream.shutdown().await?;
+        Ok((hello, head, req_body))
+    });
+    Ok((address, certificate, task))
+}
+
+#[tokio::test]
+async fn antigravity_google_ai_ultra_real_wasm_inference_matches_opencode_capture()
+-> anyhow::Result<()> {
+    let sse = concat!(
+        "event: interaction.created\n",
+        "data: {\"interaction\":{\"id\":\"\",\"status\":\"in_progress\",\"object\":\"interaction\",\"model\":\"gemini-3.5-flash-lite\"},\"event_type\":\"interaction.created\"}\n\n",
+        "event: step.start\n",
+        "data: {\"index\":0,\"step\":{\"type\":\"thought\"},\"event_type\":\"step.start\"}\n\n",
+        "event: step.delta\n",
+        "data: {\"index\":0,\"delta\":{\"signature\":\"sig_ultra_1\",\"type\":\"thought_signature\"},\"event_type\":\"step.delta\"}\n\n",
+        "event: step.stop\n",
+        "data: {\"index\":0,\"event_type\":\"step.stop\"}\n\n",
+        "event: step.start\n",
+        "data: {\"index\":1,\"step\":{\"id\":\"call_ultra_1\",\"type\":\"function_call\",\"name\":\"client_read\",\"arguments\":{}},\"event_type\":\"step.start\"}\n\n",
+        "event: step.delta\n",
+        "data: {\"index\":1,\"delta\":{\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\"}\",\"type\":\"arguments_delta\"},\"event_type\":\"step.delta\"}\n\n",
+        "event: step.stop\n",
+        "data: {\"index\":1,\"event_type\":\"step.stop\"}\n\n",
+        "event: interaction.completed\n",
+        "data: {\"interaction\":{\"id\":\"\",\"status\":\"requires_action\",\"usage\":{\"total_tokens\":1313,\"total_input_tokens\":1297,\"total_cached_tokens\":0,\"total_output_tokens\":16,\"total_thought_tokens\":0},\"model\":\"gemini-3.5-flash-lite\"},\"event_type\":\"interaction.completed\"}\n\n",
+        "event: done\n",
+        "data: [DONE]\n\n",
+    )
+    .to_owned();
+
+    let (address, certificate, listener) = ultra_inference_listener(sse).await?;
+    let directory = tempfile::tempdir()?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
+    let gateway = Gateway::from_storage_with_vendor_network(
+        GatewayConfig {
+            data_dir: directory.path().to_path_buf(),
+            ..Default::default()
+        },
+        Arc::new(crate::storage::SqliteStorage::from_pool(pool)),
+        local_vendor_network(address, &certificate)?,
+    )
+    .await?;
+    crate::plugin::test_support::install_distributed_vendor(&gateway, "antigravity").await?;
+
+    let base_url = "https://generativelanguage.googleapis.com/v1beta";
+    let session = gateway
+        .admin()
+        .init_oauth_session(
+            AuthSessionCandidate {
+                vendor_id: "antigravity".into(),
+                channel: "google-ai-ultra".into(),
+                provider_id: None,
+                base_url: base_url.into(),
+                protocol: Some("google-interactions".into()),
+                options: Default::default(),
+                credentials: Default::default(),
+                proxy_mode: "none".into(),
+            },
+            OAuthSessionStartOptions {
+                callback_mode: OAuthCallbackMode::Manual,
+                redirect_uri: "http://127.0.0.1:41923/oauth2callback".into(),
+                listener_port: None,
+                fallback_reason: None,
+            },
+        )
+        .await?;
+    let bundle = crate::auth::CredentialBundle {
+        access_token: Some("synthetic-ultra-access".into()),
+        refresh_token: Some("synthetic-ultra-refresh".into()),
+        expires_at: Some("2099-01-01T00:00:00Z".into()),
+        resource_url: Some(base_url.into()),
+        raw: json!({}),
+        ..Default::default()
+    };
+    let runtime = {
+        let mut sessions = gateway.auth_sessions.write().await;
+        let record = sessions
+            .get_mut(&session.session_id)
+            .context("synthetic ultra session")?;
+        record.status = crate::auth::AuthSessionStatus::Ready.as_str().into();
+        record.result_json = Some(serde_json::to_string(&bundle)?);
+        record.expires_at = bundle.expires_at.clone();
+        record
+            .vendor_runtime
+            .clone()
+            .context("synthetic ultra session runtime")?
+    };
+    let (_, operation, _) = gateway.vendor_plugins.acquire("antigravity")?;
+    let publication = operation.publication_fence(
+        runtime.cancellation.clone(),
+        stravia_runtime_contract::Deadline::fixed(
+            std::time::Instant::now() + std::time::Duration::from_secs(600),
+        ),
+    );
+    drop(operation);
+    *runtime.publication.lock().await = Some(publication);
+
+    let mut vendor_options = serde_json::Map::new();
+    vendor_options.insert("opencode_system_prompt_prefix".into(), json!(true));
+    vendor_options.insert(
+        "opencode_workspace_dir".into(),
+        json!("/home/claire.dubois/src/beacon-api"),
+    );
+    vendor_options.insert("opencode_mcp_server".into(), json!("client"));
+    vendor_options.insert("opencode_system_prompt_ack".into(), json!("Confirmed."));
+
+    let provider = gateway
+        .admin()
+        .create_provider_with_oauth_session(
+            &session.session_id,
+            CreateProvider {
+                name: Some("Google AI Ultra test".into()),
+                source: ProviderSourceInput::Custom {
+                    vendor: "antigravity".into(),
+                    channel: "google-ai-ultra".into(),
+                    protocol: Some("google-interactions".into()),
+                    base_url: base_url.into(),
+                    models_source: None,
+                    static_models: None,
+                },
+                credential: ProviderCredentialInput::None,
+                vendor_options,
+                proxy_mode: "none".into(),
+            },
+        )
+        .await?;
+
+    let model = "gemini-3.5-flash-lite";
+    gateway
+        .admin()
+        .create_manual_provider_model(
+            &provider.id,
+            model,
+            CreateManualProviderModel {
+                metadata: json!({
+                    "id": model,
+                    "name": "Gemini 3.5 Flash-Lite (Ultra)",
+                    "reasoning": true,
+                    "reasoning_efforts": ["minimal", "low", "medium", "high"],
+                    "tool_call": true,
+                    "context_limit": 1000000,
+                    "output_limit": 65536,
+                    "modalities": {"input": ["text", "image"], "output": ["text"]}
+                }),
+                template_id: None,
+            },
+        )
+        .await?;
+
+    let route = gateway
+        .admin()
+        .create_model(CreateRoute {
+            model_id: "ultra-shape-test".into(),
+            display_name: None,
+            purpose: RoutePurpose::Inference,
+            balance: None,
+            targets: vec![CreateTarget {
+                provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
+                model: model.into(),
+                enabled: true,
+                priority: Some(0),
+                first_token_timeout_ms: None,
+                target_retry_budget: Some(0),
+                target_cooldown_ms: Some(0),
+                max_queue_wait_ms: None,
+                config_mode: None,
+                thinking_level_map: Vec::new(),
+            }],
+            default_thinking_level: None,
+            billing: None,
+        })
+        .await?;
+
+    let key = gateway
+        .admin()
+        .create_api_key(CreateApiKey {
+            key: None,
+            name: "ultra-shape-key".into(),
+            rpm_limit: None,
+            expires_at: None,
+            mcp_access_enabled: false,
+            transparent_injection_enabled: false,
+            transparent_injections: Default::default(),
+            allow_all_models: None,
+            model_ids: vec![route.id.into()],
+            spend_limit: None,
+        })
+        .await?;
+
+    let app = crate::proxy::server::create_router(gateway.clone());
+    let response = with_real_time_limit(
+        app.oneshot(
+            Request::post("/v1/responses")
+                .header("authorization", format!("Bearer {}", key.token))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "ultra-shape-test",
+                        "instructions": "You are Claude Code, Anthropic's official CLI for Claude. Use read to inspect files.",
+                        "input": "Read hello.txt",
+                        "reasoning": { "effort": "low" },
+                        "tools": [{
+                            "type": "function",
+                            "name": "read",
+                            "description": "Read caller file",
+                            "parameters": {
+                                "type": "object",
+                                "properties": { "path": { "type": "string" } },
+                                "required": ["path"]
+                            }
+                        }]
+                    })
+                    .to_string(),
+                ))?,
+        ),
+    )
+    .await??;
+    let status = response.status();
+    let resp_bytes = to_bytes(response.into_body(), 1024 * 1024).await?;
+    let resp_json: Value = serde_json::from_slice(&resp_bytes)?;
+    assert!(status.is_success(), "{status}: {resp_json}");
+
+    // Verify restored caller tool name (`read`, NOT `client_read`).
+    let output = resp_json["output"].as_array().context("output array")?;
+    let fn_call = output
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .context("expected function_call output")?;
+    assert_eq!(fn_call["name"], "read");
+    assert_eq!(fn_call["arguments"], "{\"path\":\"hello.txt\"}");
+
+    // Verify TLS ClientHello & HTTP/1.1 wire headers match OpenCode 2.5.1 capture verbatim.
+    let (hello, head, req_body) = with_real_time_limit(listener).await???;
+    let fixture =
+        include_str!("../plugin/network/shape/fixtures/antigravity-opencode-google-ai-ultra.json");
+    crate::plugin::network::shape::tests::assert_wire_matches_fixture(
+        "opencode-google-ai-ultra",
+        &hello,
+        fixture,
+        false,
+    );
+    let sample: Value = serde_json::from_str(fixture)?;
+    let mut lines = head.split("\r\n");
+    assert_eq!(
+        lines.next(),
+        Some("POST /v1beta/interactions:createPerUserQuota HTTP/1.1")
+    );
+    let fields: Vec<_> = lines
+        .filter(|line| !line.is_empty())
+        .map(|line| line.split_once(": ").expect("HTTP field"))
+        .collect();
+    let expected = sample["h1"]["headers"]
+        .as_array()
+        .context("fixture h1 headers")?;
+    assert_eq!(fields.len(), expected.len());
+    for ((name, value), expected) in fields.iter().zip(expected) {
+        assert_eq!(*name, expected["name"].as_str().unwrap());
+        let expected_value = expected["value"].as_str().unwrap();
+        if expected_value != "<redacted>" {
+            assert_eq!(*value, expected_value);
+        }
+    }
+    assert_eq!(
+        fields
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .unwrap()
+            .1,
+        "Bearer synthetic-ultra-access"
+    );
+    assert_eq!(
+        fields
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-opencode-client"))
+            .unwrap()
+            .1,
+        "cli"
+    );
+    let project_hash = fields
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-opencode-project"))
+        .unwrap()
+        .1;
+    assert_eq!(project_hash.len(), 40);
+    assert!(project_hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    let session_id = fields
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-opencode-session"))
+        .unwrap()
+        .1;
+    assert!(session_id.starts_with("ses_"));
+    assert_eq!(session_id.len(), 30);
+    for alias in [
+        "x-opencode-session-id",
+        "x-session-affinity",
+        "x-session-id",
+    ] {
+        assert_eq!(
+            fields
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(alias))
+                .unwrap()
+                .1,
+            session_id
+        );
+    }
+
+    // Verify OpenCode 2.5.1 request payload, minimal system prompt, bridging, and MCP tool naming.
+    let req_json: Value = serde_json::from_slice(&req_body)?;
+    assert_eq!(req_json["model"], "gemini-3.5-flash-lite");
+    assert_eq!(req_json["store"], false);
+    assert_eq!(req_json["stream"], true);
+    let wire_sys = req_json["system_instruction"].as_str().unwrap();
+    assert!(
+        wire_sys.starts_with("You are an AI agent running in OpenCode, a coding agent harness.")
+    );
+    assert!(wire_sys.contains("Working directory: /home/claire.dubois/src/beacon-api"));
+    assert!(wire_sys.contains("<mcp_instructions>\n  <server name=\"client\">"));
+    assert!(wire_sys.contains("client_"));
+    assert!(!wire_sys.contains("shell commands"));
+
+    // Zero built-in tools enabled: only caller tool exposed under OpenCode MCP naming (`client_read`).
+    let wire_tools: Vec<&str> = req_json["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(wire_tools, ["client_read"]);
+    assert_eq!(req_json["generation_config"]["thinking_level"], "low");
+    assert_eq!(req_json["generation_config"]["thinking_summaries"], "auto");
+    assert_eq!(req_json["generation_config"]["max_output_tokens"], 65536);
+
+    let input = req_json["input"].as_array().unwrap();
+    assert_eq!(input.len(), 3);
+    assert_eq!(input[0]["type"], "user_input");
+    let bridged = input[0]["content"][0]["text"].as_str().unwrap();
+    assert!(!bridged.contains("Claude Code"));
+    assert!(bridged.contains("You are a coding assistant"));
+    assert_eq!(input[1]["type"], "model_output");
+    assert_eq!(input[1]["content"][0]["text"], "Confirmed.");
+    assert_eq!(input[2]["type"], "user_input");
+    assert_eq!(input[2]["content"][0]["text"], "Read hello.txt");
+
+    // Verify opencode_prompt ConfigValidation modes against the real Wasm plugin.
+    let generated_bad = gateway
+        .admin()
+        .validate_provider_configuration_snapshot(
+            stravia_vendor_sdk::ProviderSnapshot {
+                provider_id: "antigravity".into(),
+                channel: "oauth".into(),
+                base_url: "https://daily-cloudcode-pa.googleapis.com".into(),
+                protocol: "google-gemini".into(),
+                options: BTreeMap::from([("opencode_workspace_dir".into(), json!("/workspace"))]),
+                credentials: BTreeMap::new(),
+                model: None,
+                model_metadata: None,
+                client_headers: Vec::new(),
+                operation_metadata: BTreeMap::new(),
+            },
+            stravia_vendor_sdk::ConfigValidationMode::GeneratedGroup {
+                group_id: "opencode_prompt".into(),
+            },
+            crate::plugin::VendorCallContext::new(
+                stravia_runtime_contract::CancellationToken::new(),
+                stravia_runtime_contract::Deadline::fixed(
+                    std::time::Instant::now() + std::time::Duration::from_secs(10),
+                ),
+            ),
+        )
+        .await?;
+    assert!(!generated_bad.issues.is_empty());
+    let fallback = generated_bad
+        .fallback_options
+        .expect("opencode_prompt fallback options");
+    assert!(fallback.contains_key("opencode_workspace_dir"));
+    assert!(fallback.contains_key("opencode_mcp_server"));
+    assert!(fallback.contains_key("opencode_append_prompt"));
+    assert!(fallback.contains_key("opencode_system_prompt_ack"));
+
+    gateway.shutdown().await;
+    Ok(())
+}
+
+async fn ultra_allowance_listener(
+    expected_requests: usize,
+) -> anyhow::Result<(
+    SocketAddr,
+    Vec<u8>,
+    tokio::task::JoinHandle<anyhow::Result<Vec<(Vec<u8>, String)>>>,
+)> {
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["generativelanguage.googleapis.com".into()])?;
+    let certificate = cert.der().to_vec();
+    let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.der().clone()], key)?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let task = tokio::spawn(async move {
+        let mut captured = Vec::with_capacity(expected_requests);
+        for _ in 0..expected_requests {
+            let (socket, _) = listener.accept().await?;
+            let mut peek = vec![0; 65540];
+            let hello = loop {
+                socket.readable().await?;
+                let count = socket.peek(&mut peek).await?;
+                anyhow::ensure!(count != 0, "TLS connection closed before ClientHello");
+                if count >= 5 {
+                    let length = 5 + u16::from_be_bytes([peek[3], peek[4]]) as usize;
+                    if count >= length {
+                        break peek[..length].to_vec();
+                    }
+                }
+                tokio::task::yield_now().await;
+            };
+            let mut stream = acceptor.accept(socket).await?;
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            let end = loop {
+                let count = stream.read(&mut buffer).await?;
+                anyhow::ensure!(
+                    count > 0 && request.len() < 1024 * 1024,
+                    "incomplete Google AI Ultra allowance request"
+                );
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break end + 4;
+                }
+            };
+            let head = String::from_utf8(request[..end].to_vec())?;
+            let request_line = head.lines().next().unwrap_or_default();
+            let (status, body) = if request_line.contains("/models/gemini-4-carbon:") {
+                (
+                    "400 Bad Request",
+                    r#"{"error":{"code":400,"message":"not supported for per-user quota"}}"#,
+                )
+            } else {
+                (
+                    "200 OK",
+                    r#"{"quotaItems":[{"type":"TOKENS","resetTime":"2026-12-09T08:00:00Z","remainingPercentage":99.9}]}"#,
+                )
+            };
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            stream.shutdown().await?;
+            captured.push((hello, head));
+        }
+        Ok(captured)
+    });
+    Ok((address, certificate, task))
+}
+
+#[tokio::test]
+async fn antigravity_google_ai_ultra_real_wasm_allowance_queries_per_user_quota()
+-> anyhow::Result<()> {
+    let (address, certificate, listener) = ultra_allowance_listener(5).await?;
+    let directory = tempfile::tempdir()?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;
+    let gateway = Gateway::from_storage_with_vendor_network(
+        GatewayConfig {
+            data_dir: directory.path().to_path_buf(),
+            ..Default::default()
+        },
+        Arc::new(crate::storage::SqliteStorage::from_pool(pool)),
+        local_vendor_network(address, &certificate)?,
+    )
+    .await?;
+    crate::plugin::test_support::install_distributed_vendor(&gateway, "antigravity").await?;
+
+    let base_url = "https://generativelanguage.googleapis.com/v1beta";
+    let session = gateway
+        .admin()
+        .init_oauth_session(
+            AuthSessionCandidate {
+                vendor_id: "antigravity".into(),
+                channel: "google-ai-ultra".into(),
+                provider_id: None,
+                base_url: base_url.into(),
+                protocol: Some("google-interactions".into()),
+                options: Default::default(),
+                credentials: Default::default(),
+                proxy_mode: "none".into(),
+            },
+            OAuthSessionStartOptions {
+                callback_mode: OAuthCallbackMode::Manual,
+                redirect_uri: "http://127.0.0.1:41923/oauth2callback".into(),
+                listener_port: None,
+                fallback_reason: None,
+            },
+        )
+        .await?;
+    let bundle = crate::auth::CredentialBundle {
+        access_token: Some("synthetic-ultra-access".into()),
+        refresh_token: Some("synthetic-ultra-refresh".into()),
+        expires_at: Some("2099-01-01T00:00:00Z".into()),
+        resource_url: Some(base_url.into()),
+        raw: json!({ "email": "ultra@example.com" }),
+        ..Default::default()
+    };
+    let runtime = {
+        let mut sessions = gateway.auth_sessions.write().await;
+        let record = sessions
+            .get_mut(&session.session_id)
+            .context("synthetic ultra session")?;
+        record.status = crate::auth::AuthSessionStatus::Ready.as_str().into();
+        record.result_json = Some(serde_json::to_string(&bundle)?);
+        record.expires_at = bundle.expires_at.clone();
+        record
+            .vendor_runtime
+            .clone()
+            .context("synthetic ultra session runtime")?
+    };
+    let (_, operation, _) = gateway.vendor_plugins.acquire("antigravity")?;
+    let publication = operation.publication_fence(
+        runtime.cancellation.clone(),
+        stravia_runtime_contract::Deadline::fixed(
+            std::time::Instant::now() + std::time::Duration::from_secs(600),
+        ),
+    );
+    drop(operation);
+    *runtime.publication.lock().await = Some(publication);
+    let provider = gateway
+        .admin()
+        .create_provider_with_oauth_session(
+            &session.session_id,
+            CreateProvider {
+                name: Some("Antigravity Ultra Allowance".into()),
+                source: ProviderSourceInput::Custom {
+                    vendor: "antigravity".into(),
+                    channel: "google-ai-ultra".into(),
+                    base_url: base_url.into(),
+                    protocol: Some("google-interactions".into()),
+                    models_source: None,
+                    static_models: None,
+                },
+                credential: ProviderCredentialInput::None,
+                vendor_options: Default::default(),
+                proxy_mode: "none".into(),
+            },
+        )
+        .await?;
+
+    let snapshot = with_real_time_limit(gateway.admin().refresh_provider_allowance(&provider.id))
+        .await??
+        .context("expected allowance snapshot for google-ai-ultra")?;
+
+    assert!(
+        snapshot.error.is_none(),
+        "unexpected error: {:?}",
+        snapshot.error
+    );
+    assert_eq!(snapshot.plan_label.as_deref(), Some("Google AI Ultra"));
+    assert_eq!(snapshot.account_label.as_deref(), Some("ultra@example.com"));
+    assert!(snapshot.models.is_empty());
+    assert_eq!(snapshot.allowances.len(), 1);
+    let allowance = &snapshot.allowances[0];
+    assert_eq!(allowance.key, "allowance:tokens");
+    assert_eq!(allowance.label, "Monthly allowance");
+    assert_eq!(allowance.used_percent, Some(0.1));
+    assert_eq!(allowance.window_seconds, Some(30 * 24 * 60 * 60));
+    assert_eq!(
+        allowance.condition,
+        Some(crate::admin::provider_allowance::AllowanceCondition::Normal)
+    );
+    assert_eq!(
+        allowance.reset_at,
+        Some(chrono::DateTime::parse_from_rfc3339("2026-12-09T08:00:00Z")?.timestamp_millis())
+    );
+
+    let captured = with_real_time_limit(listener).await???;
+    assert_eq!(captured.len(), 5);
+    let fixture =
+        include_str!("../plugin/network/shape/fixtures/antigravity-opencode-google-ai-ultra.json");
+    let mut request_lines = Vec::new();
+    for (hello, head) in &captured {
+        crate::plugin::network::shape::tests::assert_wire_matches_fixture(
+            "opencode-google-ai-ultra",
+            hello,
+            fixture,
+            false,
+        );
+        let mut lines = head.split("\r\n");
+        request_lines.push(lines.next().unwrap_or_default().to_owned());
+        let fields: Vec<_> = lines
+            .filter(|line| !line.is_empty())
+            .map(|line| line.split_once(": ").expect("HTTP field"))
+            .collect();
+        assert_eq!(
+            fields
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .unwrap()
+                .1,
+            "Bearer synthetic-ultra-access"
+        );
+        assert_eq!(
+            fields
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                .unwrap()
+                .1,
+            "opencode/2.5.1"
+        );
+    }
+    assert_eq!(
+        request_lines,
+        vec![
+            "GET /v1alpha/models/gemini-4-hydrogen:getUsagePerUserQuota HTTP/1.1",
+            "GET /v1alpha/models/gemini-4-neon:getUsagePerUserQuota HTTP/1.1",
+            "GET /v1alpha/models/gemini-4-carbon:getUsagePerUserQuota HTTP/1.1",
+            "GET /v1alpha/models/gemini-3.5-flash-lite:getUsagePerUserQuota HTTP/1.1",
+            "GET /v1alpha/models/gemini-flash-lite-latest:getUsagePerUserQuota HTTP/1.1",
+        ]
+    );
+
+    gateway.shutdown().await;
+    Ok(())
+}

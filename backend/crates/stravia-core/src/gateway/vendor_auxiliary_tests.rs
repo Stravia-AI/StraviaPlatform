@@ -167,6 +167,8 @@ impl crate::plugin::network::transport::Resolver for LoopbackOnlyResolver {
                     | "daily-cloudcode-pa.googleapis.com"
                     | "cloudcode-pa.googleapis.com"
                     | "aicode.googleapis.com"
+                    | "generativelanguage.googleapis.com"
+                    | "www.googleapis.com"
                     | "auth.openai.com"
                     | "chatgpt.com"
                     | "api.anthropic.com"

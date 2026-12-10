@@ -1,6 +1,8 @@
 {
   "channel_oauth": "Antigravity OAuth",
   "channel_description": "使用 Antigravity 订阅模型、网页搜索与账户额度监控。",
+  "channel_google_ai_ultra": "Google AI Ultra (OpenCode)",
+  "channel_google_ai_ultra_description": "通过 OpenCode 的 Google Interactions API（DPoP OAuth）使用 Google AI Ultra 订阅模型。",
   "system_prompt_prefix": "Antigravity 系统提示词前缀",
   "system_prompt_prefix_description": "默认开启，避免系统提示词触发上游关键词限制而报 429 错误。开启后，系统区仅保留默认前缀，原系统指令会放到对话开头发送；关闭则按原样发送。",
   "acp_prompt_group": "ACP 系统提示词配置",
@@ -14,6 +16,21 @@
   "acp_append_prompt_description": "追加在 systemInstruction 的 </user_information> 之后，用于限定仅调用 mcp_client_* 工具、忽略占位路径并约束首轮系统指令优先级。留空将在保存时自动随机生成英文模板。",
   "acp_system_prompt_ack": "调用方系统提示词确认回复",
   "acp_system_prompt_ack_description": "将调用方系统提示词迁入对话开头后插入的极简英文助手确认回复（contents[1]）。留空将在保存时自动随机生成。",
+  "opencode_system_prompt_prefix": "OpenCode 最小系统提示词与 MCP 工具对齐",
+  "opencode_system_prompt_prefix_description": "默认开启，按 OpenCode 2.5.1 标准对齐请求。开启后使用零内置工具的 OpenCode 最小系统提示词，将调用方系统提示词中性化并迁入对话开头，同时按 OpenCode MCP 规范（<server>_<tool>）命名调用方工具；关闭则按原样发送。",
+  "opencode_prompt_group": "OpenCode 系统提示词配置",
+  "opencode_prompt_generator_label": "快速生成独一无二的配置",
+  "opencode_prompt_generator_description": "使用已配置的平台任务模型生成独一无二的纯英文工作区目录、MCP 服务名、策略指示与确认回复；校验或生成失败时自动降级为本地随机模板。",
+  "opencode_workspace_dir": "工作区目录（<env>）",
+  "opencode_workspace_dir_description": "渲染到 OpenCode <env> 块中 Working directory 与 Workspace root folder 的路径。留空将在保存时自动随机生成英文路径。",
+  "opencode_mcp_server": "MCP 服务前缀",
+  "opencode_mcp_server_description": "用于按 OpenCode MCP 规范（<server>_<tool>）命名调用方工具及渲染 <mcp_instructions> 的服务名（默认：client）。",
+  "opencode_append_prompt": "MCP / 适配策略指示",
+  "opencode_append_prompt_description": "渲染到 <mcp_instructions>（无工具时追加在 </env> 之后），用于声明首轮系统指令优先级、将裸工具名映射到 <server>_<tool> 并忽略 <env> 占位路径。留空将在保存时自动随机生成英文模板。",
+  "opencode_system_prompt_ack": "调用方系统提示词确认回复",
+  "opencode_system_prompt_ack_description": "将调用方系统提示词迁入对话开头后插入的极简英文助手确认回复（input[1]）。留空将在保存时自动随机生成。",
   "authorization_code": "授权码",
-  "authorization_description": "通过 Google 登录后，粘贴 Antigravity 回调页面显示的授权码。第三方 OAuth 接入可能违反 Google 条款并导致账号暂停。"
+  "authorization_description": "通过 Google 登录后，粘贴 Antigravity 回调页面显示的授权码。第三方 OAuth 接入可能违反 Google 条款并导致账号暂停。",
+  "ultra_callback_url": "回调地址",
+  "ultra_callback_url_description": "在浏览器完成 Google 登录；若本地回调端口不可达，请复制浏览器地址栏中完整的 http://127.0.0.1:... 回调 URL 并粘贴到此处。"
 }
