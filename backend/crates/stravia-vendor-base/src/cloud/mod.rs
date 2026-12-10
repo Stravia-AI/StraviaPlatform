@@ -1946,6 +1946,7 @@ fn channel(
 ) -> ChannelDescriptor {
     ChannelDescriptor {
         id: id.into(),
+        catalog_id: None,
         name,
         description: None,
         auth: None,

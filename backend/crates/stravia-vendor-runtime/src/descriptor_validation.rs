@@ -235,6 +235,15 @@ pub fn validate_provider(provider: &ProviderDescriptor) -> Result<(), Descriptor
         if !channel_ids.insert(ch.id.clone()) {
             return Err(DescriptorError::DuplicateChannel(ch.id.clone()));
         }
+        if ch
+            .catalog_id
+            .as_deref()
+            .is_some_and(|catalog_id| !valid_id(catalog_id))
+        {
+            return Err(DescriptorError::InvalidCatalogId(
+                ch.catalog_id.clone().unwrap_or_default(),
+            ));
+        }
         if ch.capabilities.is_empty() {
             return Err(DescriptorError::ChannelWithoutCapabilities(ch.id.clone()));
         }
@@ -537,6 +546,7 @@ mod tests {
             description: None,
             channels: vec![ChannelDescriptor {
                 id: "default".into(),
+                catalog_id: None,
                 name: LocalizedText::english("Default"),
                 description: None,
                 auth: None,
@@ -1078,6 +1088,20 @@ mod tests {
             Err(DescriptorError::InvalidConfigGroupGeneratorPlaceholder(
                 "profile".into()
             ))
+        );
+    }
+
+    #[test]
+    fn channel_catalog_id_is_validated_like_provider_catalog_id() {
+        let mut valid = provider("acme");
+        valid.channels[0].catalog_id = Some("google".into());
+        assert!(validate_descriptor(&manifest("acme", VendorKind::Dedicated, vec![valid])).is_ok());
+
+        let mut invalid = provider("acme");
+        invalid.channels[0].catalog_id = Some("Google/Bad".into());
+        assert_eq!(
+            validate_descriptor(&manifest("acme", VendorKind::Dedicated, vec![invalid])),
+            Err(DescriptorError::InvalidCatalogId("Google/Bad".into()))
         );
     }
 }

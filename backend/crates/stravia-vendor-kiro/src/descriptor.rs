@@ -47,6 +47,7 @@ pub(super) fn descriptor() -> VendorDescriptor {
     ]);
     let channel = |id: &str, name, description, protocol: &str| ChannelDescriptor {
         id: id.into(),
+        catalog_id: None,
         name,
         description: Some(description),
         auth: Some(AuthDescriptor {

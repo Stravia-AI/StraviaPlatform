@@ -142,6 +142,7 @@ impl VendorGuest for ManagementContractVendor {
                 description: None,
                 channels: vec![ChannelDescriptor {
                     id: "default".into(),
+                    catalog_id: None,
                     name: crate::messages::channel_default(),
                     description: None,
                     auth: Some(AuthDescriptor {
@@ -715,6 +716,7 @@ fn core_test_descriptor() -> VendorDescriptor {
             channels: vec![
                 ChannelDescriptor {
                     id: "default".into(),
+                    catalog_id: None,
                     name: crate::messages::channel_default(),
                     description: None,
                     auth: None,
@@ -730,6 +732,7 @@ fn core_test_descriptor() -> VendorDescriptor {
                 },
                 ChannelDescriptor {
                     id: "oauth".into(),
+                    catalog_id: None,
                     name: text("OAuth"),
                     description: None,
                     auth: Some(AuthDescriptor {
@@ -765,6 +768,7 @@ fn core_test_descriptor() -> VendorDescriptor {
                 },
                 ChannelDescriptor {
                     id: "oauth-manual".into(),
+                    catalog_id: None,
                     name: text("OAuth Manual"),
                     description: None,
                     auth: Some(AuthDescriptor {

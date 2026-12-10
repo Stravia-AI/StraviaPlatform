@@ -133,6 +133,7 @@ pub fn descriptor() -> VendorDescriptor {
             ),
             channels: vec![ChannelDescriptor {
                 id: CHANNEL_ID.into(),
+                catalog_id: None,
                 name: crate::messages::channel_grok_oauth(),
                 description: None,
                 auth: Some(AuthDescriptor {

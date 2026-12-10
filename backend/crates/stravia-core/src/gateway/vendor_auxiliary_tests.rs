@@ -4632,3 +4632,235 @@ async fn grok_allowance_maps_plan_usage_and_spend_limit_to_supported_kinds() -> 
     server.task.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn google_ai_ultra_sync_enriches_modalities_efforts_limits_and_cost_from_google_catalog()
+-> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: directory.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await?;
+    crate::plugin::test_support::install_distributed_vendor(&gateway, "antigravity").await?;
+
+    let google_scope = serde_json::to_vec(&json!({
+        "gemini-4-hydrogen": {
+            "id": "gemini-4-hydrogen",
+            "name": "Gemini 4 Hydrogen",
+            "family": "gemini",
+            "attachment": true,
+            "reasoning": true,
+            "tool_call": true,
+            "reasoning_options": [{ "type": "effort", "values": ["low", "medium", "high", "xhigh"] }],
+            "modalities": { "input": ["text", "image", "video", "audio", "pdf"], "output": ["text"] },
+            "limit": { "context": 1048576, "output": 65536 },
+            "cost": { "input": 1.5, "output": 7.5, "cache_read": 0.075 }
+        },
+        "gemini-4-neon": {
+            "id": "gemini-4-neon",
+            "name": "Gemini 4 Neon",
+            "family": "gemini",
+            "attachment": true,
+            "reasoning": true,
+            "tool_call": true,
+            "reasoning_options": [{ "type": "effort", "values": ["low", "medium", "high", "xhigh"] }],
+            "modalities": { "input": ["text", "image", "video", "audio", "pdf"], "output": ["text"] },
+            "limit": { "context": 1048576, "output": 65536 },
+            "cost": { "input": 3, "output": 15, "cache_read": 0.15 }
+        },
+        "gemini-4-carbon": {
+            "id": "gemini-4-carbon",
+            "name": "Gemini 4 Carbon",
+            "family": "gemini",
+            "attachment": true,
+            "reasoning": true,
+            "tool_call": true,
+            "reasoning_options": [{ "type": "effort", "values": ["low", "medium", "high"] }],
+            "modalities": { "input": ["text", "image", "video", "audio", "pdf"], "output": ["text"] },
+            "limit": { "context": 1048576, "output": 32768 },
+            "cost": { "input": 4, "output": 20, "cache_read": 0.2 }
+        },
+        "gemini-3.5-flash-lite": {
+            "id": "gemini-3.5-flash-lite",
+            "name": "Gemini 3.5 Flash Lite",
+            "family": "gemini-flash-lite",
+            "attachment": true,
+            "reasoning": true,
+            "tool_call": true,
+            "reasoning_options": [{ "type": "effort", "values": ["minimal", "low", "medium", "high"] }],
+            "modalities": { "input": ["text", "image", "video", "audio", "pdf"], "output": ["text"] },
+            "limit": { "context": 1048576, "output": 65536 },
+            "cost": { "input": 0.3, "output": 2.5, "cache_read": 0.03 }
+        },
+        "gemini-flash-lite-latest": {
+            "id": "gemini-flash-lite-latest",
+            "name": "Gemini Flash-Lite Latest",
+            "family": "gemini-flash-lite",
+            "attachment": true,
+            "reasoning": true,
+            "tool_call": true,
+            "reasoning_options": [{ "type": "effort", "values": ["minimal", "low", "medium", "high"] }],
+            "modalities": { "input": ["text", "image", "video", "audio", "pdf"], "output": ["text"] },
+            "limit": { "context": 1048576, "output": 65536 },
+            "cost": { "input": 0.3, "output": 2.5, "cache_read": 0.03 }
+        }
+    }))?;
+    gateway
+        .provider_catalog
+        .install_provider_scope("google", &google_scope)
+        .await?;
+
+    let base_url = "https://generativelanguage.googleapis.com/v1beta";
+    let session = gateway
+        .admin()
+        .init_oauth_session(
+            AuthSessionCandidate {
+                vendor_id: "antigravity".into(),
+                channel: "google-ai-ultra".into(),
+                provider_id: None,
+                base_url: base_url.into(),
+                protocol: Some("google-interactions".into()),
+                options: Default::default(),
+                credentials: Default::default(),
+                proxy_mode: "none".into(),
+            },
+            OAuthSessionStartOptions {
+                callback_mode: OAuthCallbackMode::Manual,
+                redirect_uri: "http://127.0.0.1:41923/oauth2callback".into(),
+                listener_port: None,
+                fallback_reason: None,
+            },
+        )
+        .await?;
+    let bundle = crate::auth::CredentialBundle {
+        access_token: Some("ultra-tok".into()),
+        refresh_token: Some("ultra-refresh".into()),
+        expires_at: Some("2099-01-01T00:00:00Z".into()),
+        resource_url: Some(base_url.into()),
+        raw: json!({}),
+        ..Default::default()
+    };
+    let runtime = {
+        let mut sessions = gateway.auth_sessions.write().await;
+        let record = sessions
+            .get_mut(&session.session_id)
+            .context("synthetic ultra session")?;
+        record.status = crate::auth::AuthSessionStatus::Ready.as_str().into();
+        record.result_json = Some(serde_json::to_string(&bundle)?);
+        record.expires_at = bundle.expires_at.clone();
+        record
+            .vendor_runtime
+            .clone()
+            .context("synthetic ultra session runtime")?
+    };
+    let (_, operation, _) = gateway.vendor_plugins.acquire("antigravity")?;
+    let publication = operation.publication_fence(
+        runtime.cancellation.clone(),
+        stravia_runtime_contract::Deadline::fixed(
+            std::time::Instant::now() + Duration::from_secs(600),
+        ),
+    );
+    drop(operation);
+    *runtime.publication.lock().await = Some(publication);
+    let provider = gateway
+        .admin()
+        .create_provider_with_oauth_session(
+            &session.session_id,
+            CreateProvider {
+                name: Some("Google AI Ultra".to_owned()),
+                source: ProviderSourceInput::Custom {
+                    vendor: "antigravity".into(),
+                    channel: "google-ai-ultra".into(),
+                    protocol: Some("google-interactions".into()),
+                    base_url: base_url.into(),
+                    models_source: None,
+                    static_models: None,
+                },
+                credential: ProviderCredentialInput::None,
+                vendor_options: Default::default(),
+                proxy_mode: "none".into(),
+            },
+        )
+        .await?;
+
+    let summary = gateway.admin().sync_provider_models(&provider.id).await?;
+    assert_eq!(summary.added, 5);
+
+    let neon = gateway
+        .admin()
+        .get_provider_model(&provider.id, "gemini-4-neon")
+        .await?;
+    assert_eq!(
+        neon.snapshot_state,
+        crate::provider_models::SnapshotState::Imported {
+            source: crate::provider_models::SourceStamp::ProviderCatalog {
+                provider_id: "google".to_owned(),
+            },
+            pinned: std::collections::BTreeSet::new(),
+        }
+    );
+    let modalities = neon.metadata.modalities.as_ref().expect("neon modalities");
+    assert_eq!(
+        modalities.input,
+        vec!["text", "image", "video", "audio", "pdf"]
+    );
+    assert_eq!(modalities.output, vec!["text"]);
+    assert_eq!(
+        neon.metadata.reasoning_efforts.as_deref(),
+        Some(
+            &[
+                "low".to_owned(),
+                "medium".to_owned(),
+                "high".to_owned(),
+                "xhigh".to_owned(),
+            ][..]
+        )
+    );
+    let limit = neon.metadata.limit.as_ref().expect("neon limit");
+    assert_eq!(limit.context, Some(1_048_576));
+    let cost = neon.metadata.cost.as_ref().expect("neon cost");
+    assert_eq!(cost.prices.input, Some(rust_decimal::Decimal::new(3, 0)));
+    assert_eq!(cost.prices.output, Some(rust_decimal::Decimal::new(15, 0)));
+    assert_eq!(
+        cost.prices.cache_read,
+        Some(rust_decimal::Decimal::new(15, 2))
+    );
+
+    let carbon = gateway
+        .admin()
+        .get_provider_model(&provider.id, "gemini-4-carbon")
+        .await?;
+    assert_eq!(
+        carbon.metadata.reasoning_efforts.as_deref(),
+        Some(&["low".to_owned(), "medium".to_owned(), "high".to_owned()][..])
+    );
+    let carbon_cost = carbon.metadata.cost.as_ref().expect("carbon cost");
+    assert_eq!(
+        carbon_cost.prices.input,
+        Some(rust_decimal::Decimal::new(4, 0))
+    );
+    assert_eq!(
+        carbon_cost.prices.output,
+        Some(rust_decimal::Decimal::new(20, 0))
+    );
+
+    let flash_lite = gateway
+        .admin()
+        .get_provider_model(&provider.id, "gemini-3.5-flash-lite")
+        .await?;
+    assert_eq!(
+        flash_lite.metadata.reasoning_efforts.as_deref(),
+        Some(
+            &[
+                "minimal".to_owned(),
+                "low".to_owned(),
+                "medium".to_owned(),
+                "high".to_owned(),
+            ][..]
+        )
+    );
+
+    gateway.shutdown().await;
+    Ok(())
+}

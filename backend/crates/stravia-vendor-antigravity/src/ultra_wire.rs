@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use stravia_protocol_contract::protocol::ir::{
-    AiErrorKind, AiRequest, AiResponse, AiStreamDelta, ContentBlock, MediaSource, MessageContent,
-    Role, ToolCall, ToolCallId, ToolChoice, Usage,
+    AiErrorKind, AiRequest, AiResponse, AiStreamDelta, ContentBlock, DocumentSource, MediaSource,
+    MessageContent, Role, ToolCall, ToolCallId, ToolChoice, Usage,
 };
 use stravia_protocol_contract::thinking::{TargetThinkingControl, ThinkingLevel, effort_is_off};
 use stravia_vendor_common::{ResponseAccumulator, common};
@@ -358,7 +358,7 @@ pub(crate) fn build_request_body(
         }));
     }
 
-    let mut conversation_steps = convert_items_to_steps(&request.items);
+    let mut conversation_steps = convert_items_to_steps(&request.items)?;
     if let Some(map) = tool_names.as_mut() {
         for step in &mut conversation_steps {
             let kind = step.get("type").and_then(Value::as_str);
@@ -379,7 +379,6 @@ pub(crate) fn build_request_body(
     let generation_config = build_generation_config(
         provider,
         request,
-        model,
         !wire_tools.is_empty(),
         prefix_enabled,
         tool_names.as_ref(),
@@ -477,12 +476,11 @@ fn normalize_tool_parameters(schema: &Value) -> Value {
 fn build_generation_config(
     provider: &ProviderSnapshot,
     request: &AiRequest,
-    model: &str,
     has_tools: bool,
     prefix_enabled: bool,
     tool_names: Option<&OpencodeToolNameMap>,
 ) -> GenerationConfigBody {
-    let (thinking_level, thinking_off) = resolve_thinking_level(provider, request, model);
+    let (thinking_level, thinking_off) = resolve_thinking_level(request);
     // Per OpenCode `google-ai-plan.ts`: always request `thinking_summaries: "auto"`
     // unless thinking is explicitly turned off.
     let thinking_summaries = (!thinking_off).then_some("auto");
@@ -517,68 +515,22 @@ fn build_generation_config(
     }
 }
 
-fn resolve_thinking_level(
-    provider: &ProviderSnapshot,
-    request: &AiRequest,
-    model: &str,
-) -> (Option<String>, bool) {
-    let map = provider
-        .model_metadata
-        .as_ref()
-        .and_then(|meta| {
-            meta.extensions
-                .get(crate::ultra_catalog::THINKING_MAP_EXTENSION_KEY)
-        })
-        .and_then(crate::ultra_catalog::parse_thinking_level_map)
-        .or_else(|| crate::ultra_catalog::static_thinking_map(model));
-
-    let requested: Option<ThinkingLevel> = match request.reasoning.target_control.as_ref() {
+fn resolve_thinking_level(request: &AiRequest) -> (Option<String>, bool) {
+    match request.reasoning.target_control.as_ref() {
         Some(TargetThinkingControl::Effort { value }) => {
             if effort_is_off(value) {
-                Some(ThinkingLevel::Off)
-            } else {
-                ThinkingLevel::from_wire(value).ok()
+                return (None, true);
             }
+            let level = value.trim().to_ascii_lowercase();
+            ((!level.is_empty()).then_some(level), false)
         }
-        Some(TargetThinkingControl::Hidden) => None,
-        None => request.reasoning.level,
-    };
-
-    let Some(level) = requested else {
-        return (None, false);
-    };
-    if level == ThinkingLevel::Off {
-        return (None, true);
+        Some(TargetThinkingControl::Hidden) => (None, false),
+        None => match request.reasoning.level {
+            None => (None, false),
+            Some(ThinkingLevel::Off) => (None, true),
+            Some(level) => (Some(level.as_str().to_owned()), false),
+        },
     }
-
-    if let Some(map) = map {
-        let key = match level {
-            ThinkingLevel::Off => "off",
-            ThinkingLevel::Minimal => "minimal",
-            ThinkingLevel::Low => "low",
-            ThinkingLevel::Medium => "medium",
-            ThinkingLevel::High => "high",
-            ThinkingLevel::Xhigh | ThinkingLevel::Max => "xhigh",
-        };
-        if let Some(mapped) = map.get(key) {
-            return (mapped.clone(), false);
-        }
-        if matches!(level, ThinkingLevel::Xhigh | ThinkingLevel::Max)
-            && let Some(Some(high)) = map.get("high")
-        {
-            return (Some(high.clone()), false);
-        }
-        return (None, false);
-    }
-
-    let resolved = match level {
-        ThinkingLevel::Off => None,
-        ThinkingLevel::Minimal => Some("minimal".into()),
-        ThinkingLevel::Low => Some("low".into()),
-        ThinkingLevel::Medium => Some("medium".into()),
-        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => Some("high".into()),
-    };
-    (resolved, false)
 }
 
 fn encode_tool_choice(
@@ -615,7 +567,9 @@ fn encode_tool_choice(
     }
 }
 
-fn convert_items_to_steps(items: &[stravia_protocol_contract::protocol::ir::AiItem]) -> Vec<Value> {
+fn convert_items_to_steps(
+    items: &[stravia_protocol_contract::protocol::ir::AiItem],
+) -> Result<Vec<Value>, PluginError> {
     let mut steps = Vec::new();
     let mut tool_names_by_id: BTreeMap<String, String> = BTreeMap::new();
     let mut idx = 0;
@@ -628,7 +582,7 @@ fn convert_items_to_steps(items: &[stravia_protocol_contract::protocol::ir::AiIt
             }
             Role::User => {
                 let mut user_parts = Vec::new();
-                collect_user_parts(&item.content, &mut user_parts);
+                collect_user_parts(&item.content, &mut user_parts)?;
                 if !user_parts.is_empty() {
                     steps.push(json!({
                         "type": "user_input",
@@ -880,39 +834,218 @@ fn convert_items_to_steps(items: &[stravia_protocol_contract::protocol::ir::AiIt
         }
     }
 
-    steps
+    Ok(steps)
 }
 
-fn collect_user_parts(content: &MessageContent, out: &mut Vec<Value>) {
+const OFFICE_DOCUMENT_MIME_TYPES: &[&str] = &[
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.oasis.opendocument.presentation",
+    "application/vnd.ms-excel",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.oasis.opendocument.spreadsheet",
+];
+
+fn is_supported_document_mime(mime: &str) -> bool {
+    mime.eq_ignore_ascii_case("application/pdf")
+        || mime.eq_ignore_ascii_case("text/csv")
+        || OFFICE_DOCUMENT_MIME_TYPES
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(mime))
+}
+
+fn is_interactions_uri(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("gs://")
+}
+
+fn parse_base64_data_url(url: &str) -> Option<(&str, &str)> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("data:")
+        .or_else(|| trimmed.strip_prefix("DATA:"))?;
+    let (meta, data) = rest.split_once(',')?;
+    let mut parts = meta.split(';');
+    let mime = parts.next()?.trim();
+    if mime.is_empty() || !parts.any(|p| p.trim().eq_ignore_ascii_case("base64")) {
+        return None;
+    }
+    Some((mime, data.trim()))
+}
+
+fn classify_file_kind(mime: &str) -> Result<&'static str, PluginError> {
+    let normalized = mime.trim().to_ascii_lowercase();
+    if normalized.starts_with("image/") {
+        Ok("image")
+    } else if normalized.starts_with("audio/") {
+        Ok("audio")
+    } else if normalized.starts_with("video/") {
+        Ok("video")
+    } else if is_supported_document_mime(&normalized) {
+        Ok("document")
+    } else {
+        Err(invalid(format!(
+            "Google Interactions does not support {mime} document input"
+        )))
+    }
+}
+
+fn encode_interactions_media(
+    kind: &str,
+    source: &MediaSource,
+    explicit_mime: Option<&str>,
+) -> Result<Value, PluginError> {
+    let explicit_mime = explicit_mime.map(str::trim).filter(|m| !m.is_empty());
+    match source {
+        MediaSource::Base64 { media_type, data } => {
+            let mime = if !media_type.trim().is_empty() {
+                media_type.trim()
+            } else {
+                explicit_mime.ok_or_else(|| {
+                    invalid(format!(
+                        "Google Interactions {kind} input is missing media_type"
+                    ))
+                })?
+            };
+            Ok(json!({
+                "type": kind,
+                "mime_type": mime,
+                "data": data,
+            }))
+        }
+        MediaSource::Url(url) => {
+            let trimmed = url.trim();
+            if let Some((mime, data)) = parse_base64_data_url(trimmed) {
+                return Ok(json!({
+                    "type": kind,
+                    "mime_type": mime,
+                    "data": data,
+                }));
+            }
+            if !is_interactions_uri(trimmed) {
+                return Err(invalid(format!(
+                    "Google Interactions does not support {kind} URL scheme"
+                )));
+            }
+            let mut part = Map::new();
+            part.insert("type".into(), Value::String(kind.to_owned()));
+            part.insert("uri".into(), Value::String(trimmed.to_owned()));
+            if let Some(mime) = explicit_mime {
+                part.insert("mime_type".into(), Value::String(mime.to_owned()));
+            }
+            Ok(Value::Object(part))
+        }
+        MediaSource::FileId { file_id, .. } => {
+            let trimmed = file_id.trim();
+            if !is_interactions_uri(trimmed) {
+                return Err(invalid(format!(
+                    "Google Interactions does not support non-URI file_id for {kind} input"
+                )));
+            }
+            let mut part = Map::new();
+            part.insert("type".into(), Value::String(kind.to_owned()));
+            part.insert("uri".into(), Value::String(trimmed.to_owned()));
+            if let Some(mime) = explicit_mime {
+                part.insert("mime_type".into(), Value::String(mime.to_owned()));
+            }
+            Ok(Value::Object(part))
+        }
+    }
+}
+
+fn collect_user_parts(content: &MessageContent, out: &mut Vec<Value>) -> Result<(), PluginError> {
     match content {
         MessageContent::Text(text) => {
             if !text.is_empty() {
                 out.push(json!({ "type": "text", "text": text.as_str() }));
             }
         }
-        MessageContent::Blocks(blocks) => {
-            for block in blocks {
-                match block {
-                    ContentBlock::Text { text, .. } => {
-                        if !text.is_empty() {
-                            out.push(json!({ "type": "text", "text": text.as_str() }));
-                        }
-                    }
-                    ContentBlock::Image {
-                        source: MediaSource::Base64 { media_type, data },
-                        ..
-                    } => {
-                        out.push(json!({
-                            "type": "image",
-                            "mime_type": media_type,
-                            "data": data
-                        }));
-                    }
-                    _ => {}
+        MessageContent::Blocks(blocks) => collect_user_blocks(blocks, out)?,
+    }
+    Ok(())
+}
+
+fn collect_user_blocks(blocks: &[ContentBlock], out: &mut Vec<Value>) -> Result<(), PluginError> {
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text, .. } => {
+                if !text.is_empty() {
+                    out.push(json!({ "type": "text", "text": text.as_str() }));
                 }
             }
+            ContentBlock::Image { source, .. } => {
+                out.push(encode_interactions_media("image", source, None)?);
+            }
+            ContentBlock::Audio { source } => {
+                out.push(encode_interactions_media("audio", source, None)?);
+            }
+            ContentBlock::Video { source, media_type } => {
+                out.push(encode_interactions_media(
+                    "video",
+                    source,
+                    media_type.as_deref(),
+                )?);
+            }
+            ContentBlock::File { source, media_type } => {
+                if let MediaSource::Url(url) = source
+                    && let Some((mime, data)) = parse_base64_data_url(url)
+                {
+                    let kind = classify_file_kind(mime)?;
+                    out.push(json!({
+                        "type": kind,
+                        "mime_type": mime,
+                        "data": data,
+                    }));
+                    continue;
+                }
+                let mime = match source {
+                    MediaSource::Base64 {
+                        media_type: src_mime,
+                        ..
+                    } if !src_mime.trim().is_empty() => Some(src_mime.trim()),
+                    _ => media_type
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty()),
+                }
+                .ok_or_else(|| invalid("Google Interactions file input requires media_type"))?;
+                let kind = classify_file_kind(mime)?;
+                out.push(encode_interactions_media(kind, source, Some(mime))?);
+            }
+            ContentBlock::Document { source, .. } => match source {
+                DocumentSource::Base64Pdf { data } => {
+                    out.push(json!({
+                        "type": "document",
+                        "mime_type": "application/pdf",
+                        "data": data,
+                    }));
+                }
+                DocumentSource::PlainText { data } => {
+                    if !data.is_empty() {
+                        out.push(json!({ "type": "text", "text": data }));
+                    }
+                }
+                DocumentSource::Url(url) => {
+                    let source = MediaSource::Url(url.clone());
+                    out.push(encode_interactions_media(
+                        "document",
+                        &source,
+                        Some("application/pdf"),
+                    )?);
+                }
+                DocumentSource::Blocks { content } => {
+                    collect_user_blocks(content, out)?;
+                }
+            },
+            ContentBlock::ToolResult { .. } => {}
+            _ => {}
         }
     }
+    Ok(())
 }
 
 fn build_function_result_step(call_id: &str, name: &str, content: &Value, is_error: bool) -> Value {
@@ -932,7 +1065,7 @@ fn format_tool_result_value(content: &Value) -> Value {
     match content {
         Value::String(text) => Value::String(text.clone()),
         Value::Array(items) => {
-            let mut has_image = false;
+            let mut has_media = false;
             let mut structured = Vec::new();
             let mut texts = Vec::new();
             for item in items {
@@ -943,19 +1076,62 @@ fn format_tool_result_value(content: &Value) -> Value {
                             structured.push(json!({ "type": "text", "text": text }));
                         }
                     }
-                    Some("image") => {
-                        if let Some(src) = item.get("source")
-                            && let (Some(mime), Some(data)) = (
-                                src.get("media_type").and_then(Value::as_str),
-                                src.get("data").and_then(Value::as_str),
-                            )
-                        {
-                            has_image = true;
-                            structured.push(json!({
-                                "type": "image",
-                                "mime_type": mime,
-                                "data": data
-                            }));
+                    Some(raw_kind @ ("image" | "audio" | "video" | "document" | "file")) => {
+                        if let Some(src) = item.get("source") {
+                            let explicit_mime = src
+                                .get("media_type")
+                                .and_then(Value::as_str)
+                                .or_else(|| item.get("media_type").and_then(Value::as_str))
+                                .map(str::trim)
+                                .filter(|m| !m.is_empty());
+                            if let (Some(mime), Some(data)) =
+                                (explicit_mime, src.get("data").and_then(Value::as_str))
+                            {
+                                let kind = if raw_kind == "file" {
+                                    classify_file_kind(mime).unwrap_or("document")
+                                } else {
+                                    raw_kind
+                                };
+                                has_media = true;
+                                structured.push(json!({
+                                    "type": kind,
+                                    "mime_type": mime,
+                                    "data": data
+                                }));
+                            } else if let Some(url) = src.get("url").and_then(Value::as_str) {
+                                if let Some((mime, data)) = parse_base64_data_url(url) {
+                                    let kind = if raw_kind == "file" {
+                                        classify_file_kind(mime).unwrap_or("document")
+                                    } else {
+                                        raw_kind
+                                    };
+                                    has_media = true;
+                                    structured.push(json!({
+                                        "type": kind,
+                                        "mime_type": mime,
+                                        "data": data
+                                    }));
+                                } else if is_interactions_uri(url) {
+                                    let kind = if raw_kind == "file" {
+                                        explicit_mime
+                                            .and_then(|mime| classify_file_kind(mime).ok())
+                                            .unwrap_or("document")
+                                    } else {
+                                        raw_kind
+                                    };
+                                    has_media = true;
+                                    let mut part = Map::new();
+                                    part.insert("type".into(), Value::String(kind.to_owned()));
+                                    part.insert("uri".into(), Value::String(url.trim().to_owned()));
+                                    if let Some(mime) = explicit_mime {
+                                        part.insert(
+                                            "mime_type".into(),
+                                            Value::String(mime.to_owned()),
+                                        );
+                                    }
+                                    structured.push(Value::Object(part));
+                                }
+                            }
                         }
                     }
                     _ => {
@@ -965,7 +1141,7 @@ fn format_tool_result_value(content: &Value) -> Value {
                     }
                 }
             }
-            if has_image {
+            if has_media {
                 Value::Array(structured)
             } else if !texts.is_empty() {
                 Value::String(texts.join("\n"))
@@ -1611,7 +1787,7 @@ fn parse_retry_after_header(headers: &Fields) -> Option<Duration> {
     None
 }
 
-fn invalid(message: &str) -> PluginError {
+fn invalid(message: impl Into<String>) -> PluginError {
     common::plugin_error(ErrorKind::Invalid, message)
 }
 
@@ -1857,5 +2033,165 @@ mod tests {
             br#"{"error":{"message":"Request had insufficient authentication scopes."}}"#,
         );
         assert!(matches!(scope.kind, ErrorKind::Auth));
+    }
+
+    #[test]
+    fn resolve_thinking_level_forwards_host_target_control_without_downgrading_xhigh() {
+        let provider = ultra_provider(false);
+        let mut req = base_request(None, "Solve", false);
+
+        for effort in ["minimal", "low", "medium", "high", "xhigh"] {
+            req.reasoning.target_control = Some(TargetThinkingControl::Effort {
+                value: effort.into(),
+            });
+            let (body, _) = build_request_body(&provider, &req, "gemini-4-neon", false).unwrap();
+            let json = serde_json::to_value(&body).unwrap();
+            assert_eq!(json["generation_config"]["thinking_level"], effort);
+            assert_eq!(json["generation_config"]["thinking_summaries"], "auto");
+        }
+
+        // Fallback to raw request.reasoning.level when target_control is absent.
+        req.reasoning.target_control = None;
+        req.reasoning.level = Some(ThinkingLevel::Xhigh);
+        let (body, _) = build_request_body(&provider, &req, "gemini-4-neon", false).unwrap();
+        let json = serde_json::to_value(&body).unwrap();
+        assert_eq!(json["generation_config"]["thinking_level"], "xhigh");
+
+        // Explicit off disables both thinking_level and thinking_summaries.
+        req.reasoning.target_control = Some(TargetThinkingControl::Effort {
+            value: "none".into(),
+        });
+        let (body, _) = build_request_body(&provider, &req, "gemini-4-neon", false).unwrap();
+        let json = serde_json::to_value(&body).unwrap();
+        assert!(json["generation_config"].get("thinking_level").is_none());
+        assert!(
+            json["generation_config"]
+                .get("thinking_summaries")
+                .is_none()
+        );
+
+        // Hidden omits thinking_level while preserving auto summaries.
+        req.reasoning.target_control = Some(TargetThinkingControl::Hidden);
+        let (body, _) = build_request_body(&provider, &req, "gemini-4-neon", false).unwrap();
+        let json = serde_json::to_value(&body).unwrap();
+        assert!(json["generation_config"].get("thinking_level").is_none());
+        assert_eq!(json["generation_config"]["thinking_summaries"], "auto");
+    }
+
+    #[test]
+    fn multimodal_user_blocks_encode_image_audio_video_pdf_and_reject_unsupported() {
+        let provider = ultra_provider(false);
+        let item = stravia_protocol_contract::protocol::ir::AiItem {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![
+                ContentBlock::Text {
+                    text: std::sync::Arc::new("inspect all".into()),
+                    cache_control: None,
+                },
+                ContentBlock::Image {
+                    source: MediaSource::Base64 {
+                        media_type: "image/png".into(),
+                        data: "aW1n".into(),
+                    },
+                    detail: None,
+                    cache_control: None,
+                },
+                ContentBlock::Audio {
+                    source: MediaSource::Base64 {
+                        media_type: "audio/mpeg".into(),
+                        data: "YXVk".into(),
+                    },
+                },
+                ContentBlock::Video {
+                    source: MediaSource::Url("https://example.com/clip.mp4".into()),
+                    media_type: Some("video/mp4".into()),
+                },
+                ContentBlock::File {
+                    source: MediaSource::Base64 {
+                        media_type: "application/pdf".into(),
+                        data: "cGRm".into(),
+                    },
+                    media_type: None,
+                },
+                ContentBlock::Document {
+                    source: DocumentSource::Base64Pdf {
+                        data: "ZG9j".into(),
+                    },
+                    title: None,
+                    context: None,
+                    cache_control: None,
+                },
+            ]),
+            tool_call_id: None,
+            tool_calls: None,
+            meta: None,
+        };
+        let req = AiRequest::new("gemini-4-neon", vec![item]);
+        let (body, _) = build_request_body(&provider, &req, "gemini-4-neon", false).unwrap();
+        let json = serde_json::to_value(&body).unwrap();
+        let parts = json["input"][0]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 6);
+        assert_eq!(parts[0], json!({ "type": "text", "text": "inspect all" }));
+        assert_eq!(
+            parts[1],
+            json!({ "type": "image", "mime_type": "image/png", "data": "aW1n" })
+        );
+        assert_eq!(
+            parts[2],
+            json!({ "type": "audio", "mime_type": "audio/mpeg", "data": "YXVk" })
+        );
+        assert_eq!(
+            parts[3],
+            json!({ "type": "video", "mime_type": "video/mp4", "uri": "https://example.com/clip.mp4" })
+        );
+        assert_eq!(
+            parts[4],
+            json!({ "type": "document", "mime_type": "application/pdf", "data": "cGRm" })
+        );
+        assert_eq!(
+            parts[5],
+            json!({ "type": "document", "mime_type": "application/pdf", "data": "ZG9j" })
+        );
+
+        // Unsupported document MIME fails explicitly instead of being silently dropped.
+        let bad_mime = AiRequest::new(
+            "gemini-4-neon",
+            vec![stravia_protocol_contract::protocol::ir::AiItem {
+                role: Role::User,
+                content: MessageContent::Blocks(vec![ContentBlock::File {
+                    source: MediaSource::Base64 {
+                        media_type: "application/zip".into(),
+                        data: "emlw".into(),
+                    },
+                    media_type: None,
+                }]),
+                tool_call_id: None,
+                tool_calls: None,
+                meta: None,
+            }],
+        );
+        let err = build_request_body(&provider, &bad_mime, "gemini-4-neon", false).unwrap_err();
+        assert!(matches!(err.kind, ErrorKind::Invalid));
+
+        // Non-URI FileId fails explicitly.
+        let bad_file_id = AiRequest::new(
+            "gemini-4-neon",
+            vec![stravia_protocol_contract::protocol::ir::AiItem {
+                role: Role::User,
+                content: MessageContent::Blocks(vec![ContentBlock::Image {
+                    source: MediaSource::FileId {
+                        file_id: "file-opaque-123".into(),
+                        detail: None,
+                    },
+                    detail: None,
+                    cache_control: None,
+                }]),
+                tool_call_id: None,
+                tool_calls: None,
+                meta: None,
+            }],
+        );
+        let err = build_request_body(&provider, &bad_file_id, "gemini-4-neon", false).unwrap_err();
+        assert!(matches!(err.kind, ErrorKind::Invalid));
     }
 }

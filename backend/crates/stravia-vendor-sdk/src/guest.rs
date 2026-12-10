@@ -1677,6 +1677,7 @@ mod profile_admission_tests {
             description: None,
             channels: vec![ChannelDescriptor {
                 id: "default".into(),
+                catalog_id: None,
                 name: crate::LocalizedText::english("Default"),
                 description: None,
                 auth: None,

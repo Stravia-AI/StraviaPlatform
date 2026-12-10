@@ -97,6 +97,7 @@ pub(crate) fn descriptor() -> VendorDescriptor {
             description: Some("Devin CLI OAuth and Connect-RPC API".into()),
             channels: vec![ChannelDescriptor {
                 id: "devin".into(),
+                catalog_id: None,
                 name: crate::messages::channel_devin(),
                 description: Some(crate::messages::channel_description()),
                 auth: Some(AuthDescriptor {

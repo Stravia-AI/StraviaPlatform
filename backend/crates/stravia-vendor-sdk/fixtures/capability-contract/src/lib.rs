@@ -137,6 +137,7 @@ impl VendorGuest for CapabilityContractVendor {
                 description: None,
                 channels: vec![ChannelDescriptor {
                     id: profile.channel().into(),
+                    catalog_id: None,
                     name: if profile == Profile::DedicatedDeepseek {
                         crate::messages::dedicated_search()
                     } else {

@@ -104,6 +104,7 @@ pub fn descriptor() -> VendorDescriptor {
             ),
             channels: vec![ChannelDescriptor {
                 id: CHANNEL_ID.into(),
+                catalog_id: None,
                 name: crate::messages::channel_default(),
                 description: Some(crate::messages::channel_description()),
                 auth: None,

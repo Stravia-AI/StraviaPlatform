@@ -430,6 +430,7 @@ pub fn descriptor() -> VendorDescriptor {
             ),
             channels: vec![ChannelDescriptor {
                 id: CHANNEL_ID.into(),
+                catalog_id: None,
                 name: messages::default_channel(),
                 description: None,
                 auth: None,

@@ -2383,6 +2383,7 @@ mod profile_admission_tests {
             description: None,
             channels: vec![ChannelDescriptor {
                 id: "default".into(),
+                catalog_id: None,
                 name: stravia_vendor_sdk::LocalizedText::english("Default"),
                 description: None,
                 auth: None,

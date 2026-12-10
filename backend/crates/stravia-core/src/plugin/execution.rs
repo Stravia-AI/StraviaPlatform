@@ -606,9 +606,7 @@ impl Gateway {
                     .is_none_or(|value| value.trim().is_empty())
             {
                 let catalog_id = descriptor
-                    .catalog_id
-                    .as_deref()
-                    .filter(|value| !value.trim().is_empty())
+                    .effective_catalog_id(connection.provider.channel.as_deref())
                     .or_else(|| {
                         connection
                             .provider
@@ -2242,6 +2240,7 @@ mod tests {
     fn header_channel(id: &str, names: &[&str]) -> stravia_vendor_sdk::ChannelDescriptor {
         stravia_vendor_sdk::ChannelDescriptor {
             id: id.into(),
+            catalog_id: None,
             name: stravia_vendor_sdk::LocalizedText::english(id),
             description: None,
             auth: None,

@@ -36,6 +36,7 @@ fn anthropic_descriptor() -> ProviderDescriptor {
         description: Some("Anthropic Messages API.".into()),
         channels: vec![ChannelDescriptor {
             id: DEFAULT_CHANNEL.into(),
+            catalog_id: None,
             name: crate::messages::anthropic_api_channel(),
             description: Some(crate::messages::anthropic_api_channel_description()),
             auth: None,

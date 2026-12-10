@@ -3223,6 +3223,7 @@ impl HostServices for DualStackServices {
                 | "cloudcode-pa.googleapis.com"
                 | "aicode.googleapis.com"
                 | "oauth2.googleapis.com"
+                | "generativelanguage.googleapis.com"
         ));
         self.hosts_seen
             .lock()
@@ -5519,6 +5520,191 @@ async fn aicode_classifies_protected_reasoning_rejection_and_hidden_summary_inje
         sent.pointer("/contents/1/parts/0/thoughtSignature"),
         Some(&json!(SKIP_SENTINEL_B64)),
         "active thinkingLevel with includeThoughts=false must still inject skip sentinel: {sent}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires `task build:vendors:all`"]
+async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhigh_multimodal() {
+    use stravia_runtime_contract::protocol::ir::{
+        AiItem, AiRequest, ContentBlock, MediaSource, MessageContent, Role,
+    };
+    use stravia_runtime_contract::thinking::TargetThinkingControl;
+
+    let sse = concat!(
+        "event: step.start\n",
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n",
+        "event: step.delta\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+        "event: interaction.completed\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"usage\":{\"total_input_tokens\":5,\"total_output_tokens\":2}}}\n\n",
+    );
+    let captured_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let capture = Arc::clone(&captured_body);
+
+    let app = Router::new().fallback(move |_headers: HeaderMap, uri: OriginalUri, body: Bytes| {
+        let capture = Arc::clone(&capture);
+        async move {
+            if uri.path().ends_with("/interactions:createPerUserQuota") {
+                *capture.lock() = Some(serde_json::from_slice(&body).unwrap());
+                (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let services = Arc::new(DualStackServices {
+        root: format!("http://{}", listener.local_addr().unwrap()),
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        state: Mutex::new(None),
+        conversation: Arc::new(FixtureCell(Mutex::new(StateSnapshot {
+            revision: 0,
+            payload: None,
+        }))),
+        provider_state: Mutex::new(BTreeMap::new()),
+        deltas: Mutex::new(Vec::new()),
+        hosts_seen: Mutex::new(Vec::new()),
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (runtime, plugin) = load_plugin().await;
+
+    let descriptor = plugin.descriptor();
+    let provider_desc = &descriptor.providers[0];
+    assert_eq!(provider_desc.catalog_id, None);
+    let oauth_channel = provider_desc
+        .channels
+        .iter()
+        .find(|ch| ch.id == "oauth")
+        .expect("oauth channel");
+    assert_eq!(oauth_channel.catalog_id, None);
+    let ultra_channel = provider_desc
+        .channels
+        .iter()
+        .find(|ch| ch.id == "google-ai-ultra")
+        .expect("google-ai-ultra channel");
+    assert_eq!(ultra_channel.catalog_id.as_deref(), Some("google"));
+
+    let ultra_provider = ProviderSnapshot {
+        provider_id: "antigravity".into(),
+        channel: "google-ai-ultra".into(),
+        base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
+        protocol: "google-interactions".into(),
+        options: BTreeMap::from([("opencode_system_prompt_prefix".into(), json!(false))]),
+        credentials: BTreeMap::from([("access_token".into(), json!("ultra-tok"))]),
+        model: Some("gemini-4-neon".into()),
+        model_metadata: None,
+        client_headers: Vec::new(),
+        operation_metadata: BTreeMap::new(),
+    };
+
+    // Discover returns the 5 release IDs without fabricated cost/modalities/efforts.
+    let (discover_op, discover_payload) = OperationInput::Discover {
+        provider: ultra_provider.clone(),
+        request: stravia_vendor_sdk::DiscoverRequest { cursor: None },
+    }
+    .encode_for_host()
+    .unwrap();
+    let output = runtime
+        .execute(
+            plugin,
+            "google-ai-ultra",
+            discover_op,
+            discover_payload,
+            OperationScope::new(
+                Arc::clone(&services) as Arc<dyn HostServices>,
+                CancellationToken::new(),
+                Deadline::from_now(Duration::from_secs(60)),
+                0,
+            ),
+        )
+        .await
+        .unwrap();
+    let OperationOutput::Discover(discovered) = output else {
+        panic!("expected Discover output");
+    };
+    let ids: Vec<&str> = discovered.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-3.5-flash-lite",
+            "gemini-flash-lite-latest",
+        ]
+    );
+    for model in &discovered.models {
+        assert!(
+            model.metadata.is_empty(),
+            "google-ai-ultra discovery must leave catalog enrichment to host google scope: {:?}",
+            model.metadata
+        );
+    }
+
+    // Infer with xhigh + audio + PDF encodes wire request accurately over WIT.
+    let mut request = AiRequest::new(
+        "gemini-4-neon",
+        vec![AiItem {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![
+                ContentBlock::Audio {
+                    source: MediaSource::Base64 {
+                        media_type: "audio/mpeg".into(),
+                        data: "YXVk".into(),
+                    },
+                },
+                ContentBlock::File {
+                    source: MediaSource::Base64 {
+                        media_type: "application/pdf".into(),
+                        data: "cGRm".into(),
+                    },
+                    media_type: None,
+                },
+            ]),
+            tool_call_id: None,
+            tool_calls: None,
+            meta: None,
+        }],
+    );
+    request.reasoning.target_control = Some(TargetThinkingControl::Effort {
+        value: "xhigh".into(),
+    });
+
+    let (infer_op, infer_payload) = OperationInput::Infer {
+        provider: ultra_provider,
+        request,
+    }
+    .encode_for_host()
+    .unwrap();
+    let output = runtime
+        .execute(
+            plugin,
+            "google-ai-ultra",
+            infer_op,
+            infer_payload,
+            OperationScope::new(
+                Arc::clone(&services) as Arc<dyn HostServices>,
+                CancellationToken::new(),
+                Deadline::from_now(Duration::from_secs(60)),
+                0,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(output, OperationOutput::Infer(_)));
+
+    let sent = captured_body.lock().clone().expect("request captured");
+    assert_eq!(sent["generation_config"]["thinking_level"], "xhigh");
+    assert_eq!(
+        sent["input"][0]["content"],
+        json!([
+            { "type": "audio", "mime_type": "audio/mpeg", "data": "YXVk" },
+            { "type": "document", "mime_type": "application/pdf", "data": "cGRm" },
+        ])
     );
     server.abort();
 }

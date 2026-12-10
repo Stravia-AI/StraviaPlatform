@@ -65,6 +65,7 @@ impl VendorGuest for LifecycleContractVendor {
                 description: None,
                 channels: vec![ChannelDescriptor {
                     id: "default".into(),
+                    catalog_id: None,
                     name: crate::messages::channel_default(),
                     description: None,
                     auth: None,
