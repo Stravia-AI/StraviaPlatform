@@ -348,6 +348,8 @@ impl ProviderModelMetadata {
         let mut metadata: Self =
             serde_json::from_value(value).context("decode Provider Model metadata")?;
         metadata.id = Some(model_id.to_string());
+        // 上游目录对纯生图、音频等非对话模型常用 `limit.context = 0` 占位，归并为空（未登记）。
+        metadata.limit = metadata.registered_limit();
         metadata.validate()?;
         Ok(metadata)
     }
@@ -423,11 +425,18 @@ impl ProviderModelMetadata {
         )
     }
 
+    pub fn registered_context(&self) -> Option<u64> {
+        self.limit.as_ref().and_then(ModelLimit::registered_context)
+    }
+
+    pub fn registered_limit(&self) -> Option<ModelLimit> {
+        self.registered_context().map(|context| ModelLimit {
+            context: Some(context),
+        })
+    }
+
     pub fn has_specification(&self) -> bool {
-        let declared_limit = self
-            .limit
-            .as_ref()
-            .is_some_and(|limit| limit.context.is_some());
+        let declared_limit = self.registered_context().is_some();
         let declared_modalities = self.modalities.is_some();
         declared_limit
             || declared_modalities
@@ -532,6 +541,13 @@ impl ModelModalities {
 #[serde(default)]
 pub struct ModelLimit {
     pub context: Option<u64>,
+}
+
+impl ModelLimit {
+    /// 上游目录常以 `0` 占位表示非对话模型无上下文窗口，业务层按未登记处理。
+    pub fn registered_context(&self) -> Option<u64> {
+        self.context.filter(|context| *context > 0)
+    }
 }
 
 /// 价格以十进制字符串对外序列化；读取仍接受来源目录中的 JSON 数字。
@@ -1847,7 +1863,7 @@ impl ProviderModelSummary {
             selection_policy: record.selection_policy,
             specification: ModelSpecification {
                 reasoning_efforts: record.metadata.reasoning_efforts.clone(),
-                limit: record.metadata.limit.clone(),
+                limit: record.metadata.registered_limit(),
                 modalities: Some(record.metadata.effective_modalities().clone()),
             },
             revision: record.revision,
@@ -1886,6 +1902,7 @@ impl ProviderModelDetail {
             } else {
                 Vec::new()
             };
+        record.metadata.limit = record.metadata.registered_limit();
         record
             .metadata
             .modalities
@@ -2161,5 +2178,75 @@ mod tests {
             assert_eq!(metadata.status.as_deref(), expected, "raw={raw:?}");
             assert_eq!(metadata.lifecycle_status(), expected, "raw={raw:?}");
         }
+    }
+
+    #[test]
+    fn zero_context_limit_is_normalized_to_unregistered() {
+        let imported = ProviderModelMetadata::from_source_value(
+            "gpt-image-2",
+            json!({
+                "limit": { "context": 0 },
+                "modalities": { "input": ["text", "image"], "output": ["image"] }
+            }),
+        )
+        .unwrap();
+        assert_eq!(imported.limit, None);
+        assert_eq!(imported.registered_context(), None);
+        assert!(imported.has_specification());
+
+        let zero_only =
+            ProviderModelMetadata::from_value("gpt-image-2", json!({ "limit": { "context": 0 } }))
+                .unwrap();
+        assert_eq!(zero_only.limit, None);
+        assert!(!zero_only.has_specification());
+
+        let positive = ProviderModelMetadata::from_source_value(
+            "gpt-5",
+            json!({ "limit": { "context": 272_000 } }),
+        )
+        .unwrap();
+        assert_eq!(positive.registered_context(), Some(272_000));
+        assert_eq!(
+            positive.limit,
+            Some(super::ModelLimit {
+                context: Some(272_000)
+            })
+        );
+
+        // 历史库中已持久化的 limit.context = 0 在列表与详情读取时均投影为未登记，
+        // 同时保留原始反序列化值以便下次同步识别差异并清理落库字段。
+        let legacy: ProviderModelMetadata = serde_json::from_value(json!({
+            "id": "gpt-image-2",
+            "name": "GPT Image 2",
+            "limit": { "context": 0 },
+            "modalities": { "input": ["text", "image"], "output": ["image"] }
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy.limit.as_ref().and_then(|limit| limit.context),
+            Some(0)
+        );
+        assert_eq!(legacy.registered_context(), None);
+
+        let record = super::ProviderModelRecord {
+            provider_id: "p1".into(),
+            model_id: "gpt-image-2".into(),
+            source_kind: super::ProviderModelSourceKind::Discovered,
+            snapshot_state: SnapshotState::Local,
+            source_metadata: None,
+            metadata_source_provider_id: Some("openai".into()),
+            presence: super::ProviderModelPresence::Present,
+            selection_policy: super::ProviderModelSelectionPolicy::Auto,
+            metadata: legacy,
+            cost_rules: Vec::new(),
+            revision: 1,
+            created_at: "2026-12-10T00:00:00Z".into(),
+            updated_at: "2026-12-10T00:00:00Z".into(),
+        };
+        let summary = super::ProviderModelSummary::from_record(&record, false);
+        assert_eq!(summary.specification.limit, None);
+
+        let detail = super::ProviderModelDetail::from_record(record, false);
+        assert_eq!(detail.metadata.limit, None);
     }
 }

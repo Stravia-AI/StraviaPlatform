@@ -1414,7 +1414,7 @@ fn specification_diff(
     fn facts(metadata: &ProviderModelMetadata) -> anyhow::Result<[Value; 6]> {
         Ok([
             serde_json::to_value(&metadata.name)?,
-            serde_json::to_value(metadata.limit.as_ref().and_then(|limit| limit.context))?,
+            serde_json::to_value(metadata.registered_context())?,
             serde_json::to_value(metadata.modalities.as_ref().map(|m| &m.input))?,
             serde_json::to_value(metadata.modalities.as_ref().map(|m| &m.output))?,
             serde_json::to_value(&metadata.reasoning_efforts)?,
@@ -1517,8 +1517,12 @@ fn metadata_from_discovered_model(
     if capabilities.contains("image_output") {
         ensure_discovered_modality(&mut object, "output", "image")?;
     }
-    // 上游直接声明的 context window 覆盖目录默认窗口。
-    if let Some(context) = object.get("context_window").and_then(Value::as_u64) {
+    // 上游直接声明的正数 context window 覆盖目录默认窗口；0 视为未声明以免覆盖目录值。
+    if let Some(context) = object
+        .get("context_window")
+        .and_then(Value::as_u64)
+        .filter(|context| *context > 0)
+    {
         let limit = object
             .entry("limit")
             .or_insert_with(|| Value::Object(serde_json::Map::new()));
@@ -1723,5 +1727,56 @@ mod tests {
             sync_failure_cause(&coded),
             "coded:THINKING_CONTROL_UNREPRESENTABLE"
         );
+    }
+
+    #[test]
+    fn discovered_explicit_null_status_and_zero_context_override_catalog_metadata() {
+        let catalog = Some(serde_json::json!({
+            "id": "gpt-image-2",
+            "name": "GPT-Image-2",
+            "status": "deprecated",
+            "limit": { "context": 0 },
+            "modalities": { "input": ["text", "image"], "output": ["image"] }
+        }));
+        let model = stravia_vendor_sdk::DiscoveredModel {
+            id: "gpt-image-2".into(),
+            display_name: "GPT Image 2".into(),
+            family: Some("gpt-image".into()),
+            selector: None,
+            capabilities: vec!["media_image".into()],
+            metadata: std::collections::BTreeMap::from([
+                ("status".into(), Value::Null),
+                (
+                    "modalities".into(),
+                    serde_json::json!({ "input": ["text", "image"], "output": ["image"] }),
+                ),
+            ]),
+        };
+
+        let merged = metadata_from_discovered_model("gpt-image-2", model, catalog).unwrap();
+        assert_eq!(merged.status, None);
+        assert_eq!(merged.limit, None);
+        assert_eq!(merged.registered_context(), None);
+
+        // 上游返回 context_window = 0 不应覆盖目录中有效的正数上下文窗口。
+        let catalog_with_context = Some(serde_json::json!({
+            "id": "gpt-5",
+            "name": "GPT-5",
+            "limit": { "context": 272_000 }
+        }));
+        let discovered_zero = stravia_vendor_sdk::DiscoveredModel {
+            id: "gpt-5".into(),
+            display_name: "GPT-5".into(),
+            family: None,
+            selector: None,
+            capabilities: Vec::new(),
+            metadata: std::collections::BTreeMap::from([(
+                "context_window".into(),
+                serde_json::json!(0),
+            )]),
+        };
+        let preserved =
+            metadata_from_discovered_model("gpt-5", discovered_zero, catalog_with_context).unwrap();
+        assert_eq!(preserved.registered_context(), Some(272_000));
     }
 }

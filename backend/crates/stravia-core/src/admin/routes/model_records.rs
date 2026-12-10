@@ -405,11 +405,7 @@ impl RouteModule<'_> {
                             else {
                                 continue;
                             };
-                            let context_window = record
-                                .metadata
-                                .limit
-                                .as_ref()
-                                .and_then(|limit| limit.context);
+                            let context_window = record.metadata.registered_context();
                             let modalities = record.metadata.effective_modalities();
                             let search_channel = if probe_remote_compaction
                                 && record

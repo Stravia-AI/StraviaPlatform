@@ -330,15 +330,21 @@ pub(crate) fn plan_type_from_jwt(token: &str) -> Option<String> {
 }
 
 /// Resolves the normalized ChatGPT plan from OAuth JWT claims (`access_token`
-/// first so a fresh access token overrides a stale `id_token`, then `id_token`).
+/// first so a fresh access token overrides a stale `id_token`, then top-level
+/// `id_token` and persisted `raw.id_token`).
 pub(crate) fn provider_plan_type(provider: &ProviderSnapshot) -> Option<String> {
-    ["access_token", "id_token"].into_iter().find_map(|key| {
+    [
+        provider.credentials.get("access_token"),
+        provider.credentials.get("id_token"),
         provider
             .credentials
-            .get(key)
-            .and_then(Value::as_str)
-            .and_then(plan_type_from_jwt)
-    })
+            .get("raw")
+            .and_then(|raw| raw.get("id_token")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .find_map(plan_type_from_jwt)
 }
 
 pub(crate) fn is_free_plan(provider: &ProviderSnapshot) -> bool {
@@ -581,6 +587,32 @@ mod tests {
             snapshot_with_tokens(&jwt_with_plan(None), Some(&jwt_with_plan(Some("free"))));
         assert!(is_free_plan(&id_only));
         assert!(!supports_builtin_image_model(&id_only));
+
+        // Falls back to persisted raw.id_token (runtime OAuth bundle layout).
+        let mut raw_team = snapshot_with_tokens(&jwt_with_plan(None), None);
+        raw_team.credentials.insert(
+            "raw".to_owned(),
+            json!({"id_token": jwt_with_plan(Some("team"))}),
+        );
+        assert!(!is_free_plan(&raw_team));
+        assert!(supports_builtin_image_model(&raw_team));
+
+        let mut raw_free = snapshot_with_tokens("opaque-token", None);
+        raw_free.credentials.insert(
+            "raw".to_owned(),
+            json!({"id_token": jwt_with_plan(Some("free"))}),
+        );
+        assert!(is_free_plan(&raw_free));
+        assert!(!supports_builtin_image_model(&raw_free));
+
+        // Fresh access_token still overrides a stale raw.id_token.
+        let mut upgraded_raw = snapshot_with_tokens(&jwt_with_plan(Some("team")), None);
+        upgraded_raw.credentials.insert(
+            "raw".to_owned(),
+            json!({"id_token": jwt_with_plan(Some("free"))}),
+        );
+        assert!(!is_free_plan(&upgraded_raw));
+        assert!(supports_builtin_image_model(&upgraded_raw));
 
         // Missing or opaque plan claim fails closed for built-in image advertisement.
         for opaque in [

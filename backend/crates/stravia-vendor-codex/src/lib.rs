@@ -506,6 +506,9 @@ fn discover(
 
 fn codex_image_model() -> DiscoveredModel {
     let mut metadata = BTreeMap::new();
+    // Explicitly declare active lifecycle so OpenAI Platform API catalog's
+    // deprecation of `gpt-image-2` does not mark Codex's built-in image model unavailable.
+    metadata.insert("status".into(), Value::Null);
     metadata.insert(
         "modalities".into(),
         serde_json::json!({"input": ["text", "image"], "output": ["image"]}),
@@ -675,6 +678,9 @@ fn decorate_discovered_model(model: &mut DiscoveredModel) {
         .iter()
         .any(|capability| !capability.trim().is_empty());
     let is_codex_image_model = model.id == media_generation::IMAGE_MODEL;
+    if is_codex_image_model && !model.metadata.contains_key("status") {
+        model.metadata.insert("status".into(), Value::Null);
+    }
     if is_codex_image_model
         && !has_supplier_capabilities
         && !model.metadata.contains_key("modalities")
@@ -1297,6 +1303,7 @@ mod tests {
         let builtin = codex_image_model();
         assert_eq!(builtin.id, media_generation::IMAGE_MODEL);
         assert_eq!(builtin.capabilities, vec!["media_image"]);
+        assert_eq!(builtin.metadata.get("status"), Some(&Value::Null));
         assert_eq!(
             builtin.metadata["modalities"],
             json!({"input": ["text", "image"], "output": ["image"]})
@@ -1305,6 +1312,7 @@ mod tests {
         let decorated = discovered_model(&json!({"slug": media_generation::IMAGE_MODEL}))
             .expect("gpt-image-2 decorated");
         assert_eq!(decorated.capabilities, vec!["media_image"]);
+        assert_eq!(decorated.metadata.get("status"), Some(&Value::Null));
         assert_eq!(
             decorated.metadata["modalities"],
             json!({"input": ["text", "image"], "output": ["image"]})

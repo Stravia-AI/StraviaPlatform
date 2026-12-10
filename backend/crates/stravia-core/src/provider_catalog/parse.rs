@@ -230,7 +230,8 @@ pub(super) fn parse_catalog_model(
             output_modalities,
         }),
         limits: Some(CatalogLimits {
-            context: optional_u64(limit.and_then(|item| item.get("context")))?,
+            context: optional_u64(limit.and_then(|item| item.get("context")))?
+                .filter(|context| *context > 0),
         }),
         cost: Some(CatalogCost {
             input: optional_decimal(cost.and_then(|item| item.get("input")))?,
