@@ -481,4 +481,121 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[test]
+    fn soft_lineage_evicts_oldest_entries_when_full_and_matches_recent_compacted_tail() {
+        let index = SoftLineageIndex::default();
+        let start_ms: i64 = 1_700_000_000_000;
+        let heavy_payload = "h".repeat(420 * 1024);
+
+        // 紧凑索引下，12 小时内写入 45 笔 420 KiB 重度长请求应全部留在 16 MiB 预算内，不再触发早期挤兑。
+        for i in 0..45usize {
+            let gen_id = format!("gen-heavy-{i}");
+            let delivered_in = vec![text(
+                Role::User,
+                &format!("turn-{i}-payload-{heavy_payload}"),
+            )];
+            let delivered_out = vec![text(
+                Role::Assistant,
+                &format!("turn-{i}-reply-{}", "r".repeat(256)),
+            )];
+            let window =
+                SoftLineageIndex::capture_delivered(&delivered_in, &delivered_out).unwrap();
+            let now_ms = start_ms + (i as i64) * 60_000;
+            index.insert_delivered(
+                "principal-a",
+                gen_id,
+                window,
+                sample_entry(1, Some(uuid::Uuid::from_u128(0x4000 + i as u128))),
+                now_ms,
+            );
+        }
+        assert!(index.has_run("gen-heavy-0"));
+        assert!(index.has_run("gen-heavy-44"));
+
+        // 继续写入数百笔满 500-unit 窗口，真正撑满 16 MiB 后，确认仍会淘汰最老条目而非静默丢弃新交付。
+        let many_units_in: Vec<AiItem> = (0..499usize)
+            .map(|k| text(Role::User, &format!("unit-padding-{k}")))
+            .collect();
+        let many_units_out = vec![text(Role::Assistant, "many-units-reply")];
+        let many_units_template =
+            SoftLineageIndex::capture_delivered(&many_units_in, &many_units_out).unwrap();
+        for i in 0..400usize {
+            let now_ms = start_ms + (60 + i as i64) * 60_000;
+            index.insert_delivered(
+                "principal-a",
+                format!("gen-wide-{i}"),
+                many_units_template.clone(),
+                sample_entry(1, Some(uuid::Uuid::from_u128(0x5000 + i as u128))),
+                now_ms,
+            );
+        }
+        assert!(!index.has_run("gen-heavy-0"));
+        assert!(index.has_run("gen-wide-399"));
+
+        // 12 小时后（仍在 24h TTL 内）写入一笔满窗级长上下文轮次，随后客户端压缩前段历史保留热尾续接。
+        let twelve_hours_later = start_ms + 12 * 60 * 60 * 1000;
+        let ckpt_latest = uuid::Uuid::from_u128(0x9999);
+        let retained_tail_user = text(
+            Role::User,
+            &format!(
+                "Retained hot tail user context after compaction: {}",
+                "u".repeat(26 * 1024)
+            ),
+        );
+        let retained_tail_assistant = text(
+            Role::Assistant,
+            &format!(
+                "Retained hot tail assistant reply after compaction: {}",
+                "a".repeat(26 * 1024)
+            ),
+        );
+        let latest_in = vec![
+            text(
+                Role::User,
+                &format!(
+                    "Early context that will be compacted away by the client: {}",
+                    "e".repeat(380 * 1024)
+                ),
+            ),
+            text(
+                Role::Assistant,
+                "Acknowledged early context before compaction.",
+            ),
+            retained_tail_user.clone(),
+        ];
+        let latest_out = vec![retained_tail_assistant.clone()];
+        let latest_window = SoftLineageIndex::capture_delivered(&latest_in, &latest_out).unwrap();
+        let mut latest_entry = sample_entry(1, Some(ckpt_latest));
+        latest_entry.conversation_id = "conv-active".into();
+        index.insert_delivered(
+            "principal-a",
+            "gen-latest".into(),
+            latest_window,
+            latest_entry,
+            twelve_hours_later,
+        );
+
+        assert!(index.has_run("gen-latest"));
+
+        let compacted_next = vec![
+            text(Role::User, "[Compacted summary of earlier turns]"),
+            retained_tail_user,
+            retained_tail_assistant,
+            text(Role::User, "Follow-up question after compaction."),
+        ];
+        let matched = index
+            .match_request(
+                "principal-a",
+                &compacted_next,
+                1,
+                twelve_hours_later + 5_000,
+                true,
+            )
+            .expect("compacted hot tail must soft-match recent delivered turn after eviction");
+        assert_eq!(matched.entry.conversation_id, "conv-active");
+        assert_eq!(matched.entry.atomic_checkpoint_id, Some(ckpt_latest));
+        assert!(!matched.via_tool_continuation);
+        assert!(matched.user_after_match);
+    }
 }

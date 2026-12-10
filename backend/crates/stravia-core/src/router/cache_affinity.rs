@@ -12,6 +12,9 @@ use stravia_runtime_contract::protocol::ir::Usage;
 
 pub(crate) const CACHE_AFFINITY_MIN_PROMPT_TOKENS: u32 = 20_000;
 const DEFAULT_CACHE_AFFINITY_CAPACITY: usize = 1_024;
+/// 单桶字节预算上限：避免多条重度会话撑爆 `RuntimeCache` 的 `Affinity` 类别份额
+/// 或在 Redis 模式下触发 100ms 写超时。
+const DEFAULT_MAX_BUCKET_BYTES: usize = 512 * 1024;
 const PUBLICATION_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Clone)]
@@ -19,6 +22,7 @@ pub(crate) struct CacheAffinity {
     runtime_cache: RuntimeCache,
     mutation: Arc<Mutex<()>>,
     capacity: usize,
+    max_bucket_bytes: usize,
     cache_namespace: Arc<str>,
 }
 
@@ -49,6 +53,7 @@ impl CacheAffinity {
             runtime_cache,
             mutation: Arc::new(Mutex::new(())),
             capacity: DEFAULT_CACHE_AFFINITY_CAPACITY,
+            max_bucket_bytes: DEFAULT_MAX_BUCKET_BYTES,
             cache_namespace: uuid::Uuid::new_v4().to_string().into(),
         }
     }
@@ -57,6 +62,14 @@ impl CacheAffinity {
     fn with_capacity(capacity: usize) -> Self {
         Self {
             capacity,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    fn with_max_bucket_bytes(max_bucket_bytes: usize) -> Self {
+        Self {
+            max_bucket_bytes,
             ..Self::default()
         }
     }
@@ -111,18 +124,24 @@ impl CacheAffinity {
         {
             return;
         }
-        let item_hashes = ir::canonical::item_hashes(&request.items);
+        let mut item_hashes = ir::canonical::item_hashes(&request.items);
         if item_hashes.is_empty() {
             return;
         }
-        if self.capacity == 0 {
+        if self.capacity == 0 || self.max_bucket_bytes == 0 {
             return;
         }
+        item_hashes.shrink_to_fit();
         let key = self.namespace_key(principal, route_id, request);
         let record = CacheAffinityRecord {
             item_hashes,
             target_key: target_key.to_owned(),
         };
+        let incoming_bytes = record_estimated_bytes(&record);
+        let base_bytes = std::mem::size_of::<VecDeque<CacheAffinityRecord>>();
+        if base_bytes.saturating_add(incoming_bytes) > self.max_bucket_bytes {
+            return;
+        }
         // 所有 clone 共用 RMW 门；等待锁和 Redis 读写共用可选发布的总 deadline。
         // 超时直接放弃，不让已完成推理的 reservation/Observation 无限排队。
         let publication = async {
@@ -133,23 +152,24 @@ impl CacheAffinity {
                 .await
                 .map(|records| records.as_ref().clone())
                 .unwrap_or_default();
-            records.retain(|existing| {
-                existing.item_hashes != record.item_hashes
-                    || existing.target_key != record.target_key
-            });
-            while records.len() >= self.capacity {
-                records.pop_front();
+            // 新记录位于队尾且比旧记录更新：任意被 `record.item_hashes` 前缀严格覆盖的旧记录
+            // 在最长公共前缀匹配下都完全被 `record` 支配，淘汰后可将线性对话存储从 O(T^2) 降为 O(T)。
+            records.retain(|existing| !record.item_hashes.starts_with(&existing.item_hashes));
+            let mut records_bytes: usize = records.iter().map(record_estimated_bytes).sum();
+            while !records.is_empty()
+                && (records.len() >= self.capacity
+                    || base_bytes
+                        .saturating_add(records_bytes)
+                        .saturating_add(incoming_bytes)
+                        > self.max_bucket_bytes)
+            {
+                if let Some(evicted) = records.pop_front() {
+                    records_bytes = records_bytes.saturating_sub(record_estimated_bytes(&evicted));
+                }
             }
             records.push_back(record);
-            let estimated_bytes = std::mem::size_of::<VecDeque<CacheAffinityRecord>>()
-                + records.capacity() * std::mem::size_of::<CacheAffinityRecord>()
-                + records
-                    .iter()
-                    .map(|record| {
-                        record.item_hashes.capacity() * std::mem::size_of::<[u8; 32]>()
-                            + record.target_key.capacity()
-                    })
-                    .sum::<usize>();
+            records.shrink_to_fit();
+            let estimated_bytes = bucket_estimated_bytes(&records);
             self.runtime_cache
                 .put(
                     "affinity",
@@ -178,6 +198,24 @@ impl CacheAffinity {
                 .expect("cache affinity namespace serialization")
         )
     }
+}
+
+fn record_estimated_bytes(record: &CacheAffinityRecord) -> usize {
+    std::mem::size_of::<CacheAffinityRecord>()
+        + record.item_hashes.capacity() * std::mem::size_of::<[u8; 32]>()
+        + record.target_key.capacity()
+}
+
+fn bucket_estimated_bytes(records: &VecDeque<CacheAffinityRecord>) -> usize {
+    std::mem::size_of::<VecDeque<CacheAffinityRecord>>()
+        + records.capacity() * std::mem::size_of::<CacheAffinityRecord>()
+        + records
+            .iter()
+            .map(|record| {
+                record.item_hashes.capacity() * std::mem::size_of::<[u8; 32]>()
+                    + record.target_key.capacity()
+            })
+            .sum::<usize>()
 }
 
 fn namespace(principal: &Principal, route_id: &str, request: &AiRequest) -> CacheAffinityNamespace {
@@ -513,6 +551,106 @@ mod tests {
         assert_eq!(
             index.preferred_target(&owner, "route", &second).await,
             Some("provider:second".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn linear_turns_collapse_superseded_prefixes_to_single_entry() {
+        let runtime_cache = RuntimeCache::tinyufo(1024 * 1024);
+        let index = CacheAffinity::new(runtime_cache.clone());
+        let owner = Principal::new("owner");
+        let eligible_usage = usage(Some(CACHE_AFFINITY_MIN_PROMPT_TOKENS));
+
+        let mut turns: Vec<String> = Vec::new();
+        for i in 0..40usize {
+            turns.push(format!("turn-{i}"));
+            let refs: Vec<&str> = turns.iter().map(String::as_str).collect();
+            index
+                .record_success(
+                    &owner,
+                    "route",
+                    &request(&refs),
+                    "provider:primary",
+                    &eligible_usage,
+                )
+                .await;
+        }
+
+        let probe_refs: Vec<&str> = turns.iter().map(String::as_str).collect();
+        let key = index.namespace_key(&owner, "route", &request(&probe_refs));
+        let bucket = runtime_cache
+            .get::<VecDeque<CacheAffinityRecord>>("affinity", &key)
+            .await
+            .expect("bucket must exist");
+        assert_eq!(bucket.len(), 1);
+        assert_eq!(bucket[0].item_hashes.len(), 40);
+
+        // 对早期分支续接仍命中同一最长公共前缀目标。
+        assert_eq!(
+            index
+                .preferred_target(&owner, "route", &request(&["turn-0", "turn-1", "fork"]))
+                .await,
+            Some("provider:primary".into())
+        );
+
+        // 另一目标若在更长超前缀成功，旧前缀被新记录支配并覆盖。
+        turns.push("turn-40".into());
+        let extended_refs: Vec<&str> = turns.iter().map(String::as_str).collect();
+        index
+            .record_success(
+                &owner,
+                "route",
+                &request(&extended_refs),
+                "provider:secondary",
+                &eligible_usage,
+            )
+            .await;
+        let bucket = runtime_cache
+            .get::<VecDeque<CacheAffinityRecord>>("affinity", &key)
+            .await
+            .expect("bucket must exist");
+        assert_eq!(bucket.len(), 1);
+        assert_eq!(
+            index
+                .preferred_target(&owner, "route", &request(&["turn-0", "turn-1", "fork"]))
+                .await,
+            Some("provider:secondary".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn bucket_byte_budget_evicts_oldest_without_dropping_bucket() {
+        let eligible_usage = usage(Some(CACHE_AFFINITY_MIN_PROMPT_TOKENS));
+        let owner = Principal::new("owner");
+        let make_req = |tag: &str| {
+            let items: Vec<String> = (0..10).map(|i| format!("{tag}-item-{i}")).collect();
+            let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+            request(&refs)
+        };
+        let r1 = make_req("s1");
+        let r2 = make_req("s2");
+        let r3 = make_req("s3");
+        // 预算只够容纳约 2 条 10-item 记录（每条 ~400 B）。
+        let index = CacheAffinity::with_max_bucket_bytes(1024);
+
+        index
+            .record_success(&owner, "route", &r1, "provider:1", &eligible_usage)
+            .await;
+        index
+            .record_success(&owner, "route", &r2, "provider:2", &eligible_usage)
+            .await;
+        index
+            .record_success(&owner, "route", &r3, "provider:3", &eligible_usage)
+            .await;
+
+        assert_eq!(index.preferred_target(&owner, "route", &r1).await, None);
+        assert_eq!(
+            index.preferred_target(&owner, "route", &r2).await,
+            Some("provider:2".into())
+        );
+        assert_eq!(
+            index.preferred_target(&owner, "route", &r3).await,
+            Some("provider:3".into())
         );
     }
 }

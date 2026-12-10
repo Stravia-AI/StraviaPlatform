@@ -1,6 +1,6 @@
 use aws_lc_rs::digest::{Context as Sha256Context, SHA256};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use stravia_runtime_contract::protocol::ir::canonical;
 use stravia_runtime_contract::protocol::ir::{AiItem, ContentBlock, MessageContent};
 
@@ -57,16 +57,172 @@ struct ReceivedItem {
 fn user_inputs(items: &[ReceivedItem]) -> impl Iterator<Item = [u8; 32]> + '_ {
     items.iter().filter_map(|item| item.input)
 }
+
+/// 缓存到 `TailIndex.received_inputs` 的紧凑输入证明：只保留逐项身份摘要与末尾工具结果标记，
+/// 不常驻整份 512 KiB `units` 内容。
+#[derive(Clone)]
+pub(crate) struct ReceivedProof {
+    items: Vec<ReceivedItem>,
+    has_tool_result_in_tail: bool,
+}
+
+impl ReceivedProof {
+    fn from_window(window: &Window) -> Option<Self> {
+        let mut items = window.received_items.clone()?;
+        if items.is_empty() {
+            return None;
+        }
+        items.shrink_to_fit();
+        Some(Self {
+            items,
+            has_tool_result_in_tail: window.has_tool_result_in_tail(),
+        })
+    }
+
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.items.capacity() * std::mem::size_of::<ReceivedItem>()
+    }
+
+    pub(crate) fn is_received_prefix_with_only_new_users(&self, input: &Window) -> bool {
+        let Some(new) = input.received_items.as_deref() else {
+            return false;
+        };
+        received_prefix_with_only_new_users(&self.items, new)
+    }
+
+    pub(crate) fn is_received_input_with_edited_user_tail(&self, input: &Window) -> bool {
+        let Some(new) = input.received_items.as_deref() else {
+            return false;
+        };
+        self.has_tool_result_in_tail && received_input_with_edited_user_tail(&self.items, new)
+    }
+
+    pub(crate) fn is_received_prefix_with_tool_continuation(&self, input: &Window) -> bool {
+        let Some(new) = input.received_items.as_deref() else {
+            return false;
+        };
+        received_prefix_with_tool_continuation(&self.items, new, input)
+    }
+}
+
+fn received_prefix_with_only_new_users(old: &[ReceivedItem], new: &[ReceivedItem]) -> bool {
+    !old.is_empty()
+        && old.len() < new.len()
+        && new.starts_with(old)
+        && new[old.len()..].iter().all(|item| item.user_only)
+}
+
+fn received_input_with_edited_user_tail(old: &[ReceivedItem], new: &[ReceivedItem]) -> bool {
+    let Some(boundary) = old.iter().rposition(|item| !item.user_only).map(|i| i + 1) else {
+        return false;
+    };
+    boundary < old.len()
+        && boundary < new.len()
+        && new.starts_with(&old[..boundary])
+        && new[boundary..].iter().all(|item| item.user_only)
+        && old[boundary..] != new[boundary..]
+}
+
+fn received_prefix_with_tool_continuation(
+    old: &[ReceivedItem],
+    new: &[ReceivedItem],
+    input: &Window,
+) -> bool {
+    !old.is_empty()
+        && user_inputs(old).eq(user_inputs(new))
+        && input.current_tail_tool_ids().is_some()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnitRole {
+    User,
+    Assistant,
+    Tool,
+    SystemOrDeveloper,
+    Other,
+}
+
 #[derive(Clone)]
 struct Unit {
-    value: Value,
     hash: [u8; 32],
     bytes: usize,
+    role: UnitRole,
     /// True when projected from a model reasoning/thinking block (never
     /// compaction, text, or tool calls). Lets diagnostic tail matching skip
     /// client-omitted `reasoning_content` on the source side without tolerating
     /// modified or unverified thinking when present on input.
     omittable_thinking: bool,
+    is_private_digest: bool,
+    has_tool_call: bool,
+    is_min_answer_text: bool,
+    is_long_assistant_text: bool,
+    tool_call_id: Option<Box<str>>,
+    tool_result_id: Option<Box<str>>,
+    /// 仅保存纯文本 User 单元原文，用于无 Marker 长回复场景的换行前缀上下文剥离匹配；
+    /// 存入 `TailIndex` 前会裁剪，仅保留末尾连续 assistant 前紧邻的唯一一条含 `\n` 的记录。
+    plain_user_text: Option<Box<str>>,
+}
+
+impl Unit {
+    fn from_value(value: &Value, hash: [u8; 32], bytes: usize, omittable_thinking: bool) -> Self {
+        let is_private_digest = value.get(PRIVATE_DIGEST).is_some();
+        let role = match value.get("role").and_then(Value::as_str) {
+            Some("user") => UnitRole::User,
+            Some("assistant") => UnitRole::Assistant,
+            Some("tool") => UnitRole::Tool,
+            Some("system" | "developer") => UnitRole::SystemOrDeveloper,
+            _ => UnitRole::Other,
+        };
+        let tool_call = value.get("tool_call");
+        let has_tool_call = tool_call.is_some();
+        let tool_call_id = tool_call
+            .and_then(|call| call.get("id"))
+            .and_then(Value::as_str)
+            .map(Box::from);
+        let tool_result_id = (role == UnitRole::Tool)
+            .then(|| value.get("tool_call_id").and_then(Value::as_str))
+            .flatten()
+            .map(Box::from);
+        let assistant_text = (role == UnitRole::Assistant
+            && value.pointer("/content/type").and_then(Value::as_str) == Some("text"))
+        .then(|| value.pointer("/content/text").and_then(Value::as_str))
+        .flatten();
+        let is_min_answer_text = assistant_text.is_some_and(|text| text.len() >= MIN_ANSWER_BYTES);
+        let is_long_assistant_text = assistant_text.is_some_and(|text| {
+            crate::history_marker::strip_markers_text(text)
+                .trim_end()
+                .len()
+                >= MIN_MATCH_BYTES
+        });
+        let plain_user_text = plain_user_text(value).map(Box::from);
+        Self {
+            hash,
+            bytes,
+            role,
+            omittable_thinking,
+            is_private_digest,
+            has_tool_call,
+            is_min_answer_text,
+            is_long_assistant_text,
+            tool_call_id,
+            tool_result_id,
+            plain_user_text,
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.tool_call_id.as_ref().map_or(0, |s| s.len())
+            + self.tool_result_id.as_ref().map_or(0, |s| s.len())
+            + self.plain_user_text.as_ref().map_or(0, |s| s.len())
+    }
+
+    fn non_empty_tool_call_id(&self) -> Option<&str> {
+        self.tool_call_id.as_deref().filter(|id| !id.is_empty())
+    }
+
+    fn non_empty_tool_result_id(&self) -> Option<&str> {
+        self.tool_result_id.as_deref().filter(|id| !id.is_empty())
+    }
 }
 
 /// Hash the exact JSON bytes without retaining a second serialized copy.
@@ -307,23 +463,17 @@ fn capture_last_assistant_markers<T: std::borrow::Borrow<AiItem>>(
     let (visible_text_hash, visible_text_bytes) = assistant_visible_text_digest(assistant_slice)?;
     let tail_start = units
         .iter()
-        .rposition(|unit| unit.value.get("role").and_then(Value::as_str) == Some("assistant"))
+        .rposition(|unit| unit.role == UnitRole::Assistant)
         .map_or(units.len(), |index| index + 1);
     let mut unit_start = tail_start;
-    while unit_start > 0
-        && units[unit_start - 1]
-            .value
-            .get("role")
-            .and_then(Value::as_str)
-            == Some("assistant")
-    {
+    while unit_start > 0 && units[unit_start - 1].role == UnitRole::Assistant {
         unit_start -= 1;
     }
     let has_user_after = units
         .get(tail_start..)
         .into_iter()
         .flatten()
-        .any(|unit| unit.value.get("role").and_then(Value::as_str) == Some("user"));
+        .any(|unit| unit.role == UnitRole::User);
     let has_suffix_after = tail_start < units.len();
     Some(LastAssistantMarkers {
         references,
@@ -386,12 +536,12 @@ impl Window {
                     return Self::overflow_window(items, units, bytes);
                 };
                 bytes += unit_bytes;
-                units.push(Unit {
+                units.push(Unit::from_value(
+                    &value,
                     hash,
-                    bytes: unit_bytes,
-                    value,
+                    unit_bytes,
                     omittable_thinking,
-                });
+                ));
             }
         }
         units.reverse();
@@ -522,10 +672,7 @@ impl Window {
         let (Some(old), Some(new)) = (&self.received_items, &input.received_items) else {
             return false;
         };
-        !old.is_empty()
-            && old.len() < new.len()
-            && new.starts_with(old)
-            && new[old.len()..].iter().all(|item| item.user_only)
+        received_prefix_with_only_new_users(old, new)
     }
 
     /// 工具结果之前的完整输入必须不变，只允许编辑其后的普通 User 尾段。
@@ -534,22 +681,7 @@ impl Window {
         let (Some(old), Some(new)) = (&self.received_items, &input.received_items) else {
             return false;
         };
-        let Some(boundary) = old.iter().rposition(|item| !item.user_only).map(|i| i + 1) else {
-            return false;
-        };
-        boundary < old.len()
-            && boundary < new.len()
-            && new.starts_with(&old[..boundary])
-            && new[boundary..].iter().all(|item| item.user_only)
-            && old[boundary..] != new[boundary..]
-            && self
-                .units
-                .iter()
-                .rev()
-                .take_while(|unit| {
-                    unit.value.get("role").and_then(Value::as_str) != Some("assistant")
-                })
-                .any(|unit| tool_result_id(&unit.value).is_some())
+        self.has_tool_result_in_tail() && received_input_with_edited_user_tail(old, new)
     }
 
     /// 判断当前请求没有相对来源 Run 新增任何用户输入，只是沿着当前工具结果继续。
@@ -561,13 +693,55 @@ impl Window {
         let (Some(old), Some(new)) = (&self.received_items, &input.received_items) else {
             return false;
         };
-        !old.is_empty()
-            && user_inputs(old).eq(user_inputs(new))
-            && input.current_tail_tool_ids().is_some()
+        received_prefix_with_tool_continuation(old, new, input)
+    }
+
+    fn has_tool_result_in_tail(&self) -> bool {
+        self.units
+            .iter()
+            .rev()
+            .take_while(|unit| unit.role != UnitRole::Assistant)
+            .any(|unit| unit.non_empty_tool_result_id().is_some())
+    }
+
+    /// 入库 `TailIndex` 前裁剪不再需要的临时字段：
+    /// - 释放 `received_items` 与 `last_assistant_markers`（仅输入侧或 `ReceivedProof` 需要）；
+    /// - `plain_user_text` 仅保留紧邻末尾连续 assistant（含可省略思考）之前那唯一一条
+    ///   包含 `'\n'` 的纯文本 user（其余 unit 永远不可能进入 `user_stripped_appended_context`）；
+    /// - `shrink_to_fit` 回收 Vec 扩容冗余容量。
+    fn compact_for_index(&mut self) {
+        self.received_items = None;
+        self.last_assistant_markers = None;
+        let mut assistant_start = self.units.len();
+        while assistant_start > 0 {
+            let unit = &self.units[assistant_start - 1];
+            if unit.role == UnitRole::Assistant || unit.omittable_thinking {
+                assistant_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let keep_user_index = (assistant_start > 0 && assistant_start < self.units.len())
+            .then_some(assistant_start - 1)
+            .filter(|&idx| {
+                self.units[idx]
+                    .plain_user_text
+                    .as_deref()
+                    .is_some_and(|text| text.contains('\n'))
+            });
+        for (idx, unit) in self.units.iter_mut().enumerate() {
+            if Some(idx) != keep_user_index {
+                unit.plain_user_text = None;
+            }
+        }
+        self.units.shrink_to_fit();
+        self.delivered_markers.shrink_to_fit();
     }
 
     fn retained_bytes(&self) -> usize {
-        self.bytes
+        std::mem::size_of::<Self>()
+            + self.units.capacity() * std::mem::size_of::<Unit>()
+            + self.units.iter().map(Unit::heap_bytes).sum::<usize>()
             + self.received_items.as_ref().map_or(0, |items| {
                 items.capacity() * std::mem::size_of::<ReceivedItem>()
             })
@@ -642,24 +816,13 @@ fn hash_hex(hash: &[u8; 32]) -> String {
         })
 }
 
-fn tool_call_id(value: &Value) -> Option<&str> {
-    value
-        .get("tool_call")
-        .and_then(|call| call.get("id"))
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-}
-
-fn tool_result_id(value: &Value) -> Option<&str> {
-    (value.get("role").and_then(Value::as_str) == Some("tool"))
-        .then(|| value.get("tool_call_id").and_then(Value::as_str))
-        .flatten()
-        .filter(|id| !id.is_empty())
-}
-
 impl Window {
+    fn last_hash(&self) -> Option<[u8; 32]> {
+        self.units.last().map(|unit| unit.hash)
+    }
+
     pub(crate) fn last_hash_hex(&self) -> Option<String> {
-        self.units.last().map(|unit| hash_hex(&unit.hash))
+        self.last_hash().map(|hash| hash_hex(&hash))
     }
 
     pub(crate) fn unit_hash_hexes(&self) -> Vec<String> {
@@ -670,12 +833,12 @@ impl Window {
         let mut pending = Vec::new();
         let mut seen = HashSet::new();
         for unit in &self.units {
-            if let Some(id) = tool_call_id(&unit.value) {
+            if let Some(id) = unit.non_empty_tool_call_id() {
                 if !seen.insert(id) {
                     return None;
                 }
                 pending.push(id.to_owned());
-            } else if let Some(id) = tool_result_id(&unit.value) {
+            } else if let Some(id) = unit.non_empty_tool_result_id() {
                 pending.retain(|pending_id| pending_id != id);
             }
         }
@@ -686,19 +849,19 @@ impl Window {
         let tail_start = self
             .units
             .iter()
-            .rposition(|unit| unit.value.get("role").and_then(Value::as_str) == Some("assistant"))
+            .rposition(|unit| unit.role == UnitRole::Assistant)
             .map_or(0, |index| index + 1);
         let tail = &self.units[tail_start..];
         if !tail
             .iter()
-            .any(|unit| tool_result_id(&unit.value).is_some())
+            .any(|unit| unit.non_empty_tool_result_id().is_some())
         {
             return None;
         }
         let mut ids = Vec::new();
         let mut seen = HashSet::new();
         for unit in tail {
-            if let Some(id) = tool_result_id(&unit.value) {
+            if let Some(id) = unit.non_empty_tool_result_id() {
                 if !seen.insert(id) {
                     return None;
                 }
@@ -714,18 +877,18 @@ impl Window {
             .get(end..)
             .into_iter()
             .flatten()
-            .any(|unit| unit.value.get("role").and_then(Value::as_str) == Some("user"))
+            .any(|unit| unit.role == UnitRole::User)
     }
 
     pub(crate) fn user_in_tail(&self) -> bool {
         let tail_start = self
             .units
             .iter()
-            .rposition(|unit| unit.value.get("role").and_then(Value::as_str) == Some("assistant"))
+            .rposition(|unit| unit.role == UnitRole::Assistant)
             .map_or(0, |index| index + 1);
         self.units[tail_start..]
             .iter()
-            .any(|unit| unit.value.get("role").and_then(Value::as_str) == Some("user"))
+            .any(|unit| unit.role == UnitRole::User)
     }
 
     pub(crate) fn has_suffix_after(&self, start: usize, units: usize) -> bool {
@@ -733,148 +896,208 @@ impl Window {
     }
 }
 
-#[derive(Default)]
+struct IndexedTail {
+    window: Window,
+    expires_at: i64,
+    principal: String,
+    interaction_id: String,
+    last_hash: Option<[u8; 32]>,
+    pending_tools: Vec<String>,
+    retained_bytes: usize,
+}
+
+struct IndexedReceived {
+    proof: ReceivedProof,
+    expires_at: i64,
+    retained_bytes: usize,
+}
+
+fn remove_run_from_bucket<K: Eq + std::hash::Hash>(
+    map: &mut HashMap<K, Vec<String>>,
+    key: &K,
+    run: &str,
+) {
+    if let Some(runs) = map.get_mut(key) {
+        if let Some(pos) = runs.iter().position(|id| id == run) {
+            runs.swap_remove(pos);
+        }
+        if runs.is_empty() {
+            map.remove(key);
+        }
+    }
+}
+
 pub(crate) struct TailIndex {
-    windows: HashMap<String, Window>,
-    received_inputs: HashMap<String, Window>,
-    received_expiries: HashMap<String, i64>,
-    /// Insertion order breaks equal-expiry ties during receipt-priority eviction.
-    cache_order: VecDeque<(bool, String)>,
-    interactions: HashMap<String, String>,
-    principals: HashMap<String, String>,
-    last_hashes: HashMap<String, Vec<String>>,
+    windows: HashMap<String, IndexedTail>,
+    received_inputs: HashMap<String, IndexedReceived>,
+    /// `(expires_at, insertion_seq, is_received, run_id)`：
+    /// 保证 `sweep(now)` 无过期时 O(1)，容量淘汰按最早过期 + FIFO O(log N) 弹出。
+    expiry_order: BTreeSet<(i64, u64, bool, String)>,
+    next_seq: u64,
+    last_hashes: HashMap<[u8; 32], Vec<String>>,
     pending_tools: HashMap<String, Vec<String>>,
     delivered_markers: HashMap<String, Vec<String>>,
-    expiries: HashMap<String, i64>,
     bytes: usize,
+    max_bytes: usize,
 }
-impl TailIndex {
-    pub(crate) fn sweep(&mut self, now: i64) {
-        self.received_expiries.retain(|_, expiry| *expiry > now);
-        self.received_inputs
-            .retain(|id, _| self.received_expiries.contains_key(id));
-        self.expiries.retain(|_, expiry| *expiry > now);
-        self.windows.retain(|id, _| self.expiries.contains_key(id));
-        self.interactions
-            .retain(|id, _| self.expiries.contains_key(id));
-        self.principals
-            .retain(|id, _| self.expiries.contains_key(id));
-        self.last_hashes.retain(|_, runs| {
-            runs.retain(|id| self.expiries.contains_key(id));
-            !runs.is_empty()
-        });
-        self.pending_tools.retain(|_, runs| {
-            runs.retain(|id| self.expiries.contains_key(id));
-            !runs.is_empty()
-        });
-        self.delivered_markers.retain(|_, runs| {
-            runs.retain(|id| self.expiries.contains_key(id));
-            !runs.is_empty()
-        });
-        self.cache_order.retain(|(received, run)| {
-            if *received {
-                self.received_inputs.contains_key(run)
-            } else {
-                self.windows.contains_key(run)
-            }
-        });
-        self.bytes = self
-            .windows
-            .values()
-            .chain(self.received_inputs.values())
-            .map(Window::retained_bytes)
-            .sum();
+
+impl Default for TailIndex {
+    fn default() -> Self {
+        Self {
+            windows: HashMap::new(),
+            received_inputs: HashMap::new(),
+            expiry_order: BTreeSet::new(),
+            next_seq: 0,
+            last_hashes: HashMap::new(),
+            pending_tools: HashMap::new(),
+            delivered_markers: HashMap::new(),
+            bytes: 0,
+            max_bytes: MAX_INDEX_BYTES,
+        }
     }
-    pub(crate) fn cache_received_input(&mut self, run: String, window: Window, expires_at: i64) {
-        if window.received_items.as_ref().is_none_or(Vec::is_empty)
-            || self.received_inputs.contains_key(&run)
-        {
-            return;
+}
+
+impl TailIndex {
+    #[cfg(test)]
+    fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            ..Self::default()
         }
-        // New receipts must not lose their proof merely because old delivered
-        // tails filled the cache. Persisted sources remain reconstructible.
-        while self.bytes + window.retained_bytes() > MAX_INDEX_BYTES {
-            let Some(position) = self
-                .cache_order
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, (received, run))| {
-                    if *received {
-                        self.received_expiries.get(run)
-                    } else {
-                        self.expiries.get(run)
-                    }
-                })
-                .map(|(position, _)| position)
-            else {
-                return;
-            };
-            let Some((received, oldest)) = self.cache_order.remove(position) else {
-                return;
-            };
-            if received {
-                if let Some(window) = self.received_inputs.remove(&oldest) {
-                    self.bytes = self.bytes.saturating_sub(window.retained_bytes());
-                }
-                self.received_expiries.remove(&oldest);
-            } else {
-                if let Some(window) = self.windows.remove(&oldest) {
-                    self.bytes = self.bytes.saturating_sub(window.retained_bytes());
-                }
-                self.expiries.remove(&oldest);
-                self.principals.remove(&oldest);
-                self.interactions.remove(&oldest);
-                self.last_hashes.retain(|_, runs| {
-                    runs.retain(|run| run != &oldest);
-                    !runs.is_empty()
-                });
-                self.pending_tools.retain(|_, runs| {
-                    runs.retain(|run| run != &oldest);
-                    !runs.is_empty()
-                });
-                self.delivered_markers.retain(|_, runs| {
-                    runs.retain(|run| run != &oldest);
-                    !runs.is_empty()
-                });
-            }
-        }
-        self.bytes += window.retained_bytes();
-        self.cache_order.push_back((true, run.clone()));
-        self.received_expiries.insert(run.clone(), expires_at);
-        self.received_inputs.insert(run, window);
     }
 
-    pub(crate) fn received_input(&self, run: &str, now: i64) -> Option<&Window> {
-        (self.received_expiries.get(run).copied()? > now)
-            .then(|| self.received_inputs.get(run))
-            .flatten()
+    fn remove_received(&mut self, run: &str) {
+        if let Some(entry) = self.received_inputs.remove(run) {
+            self.bytes = self.bytes.saturating_sub(entry.retained_bytes);
+        }
     }
+
+    fn remove_tail(&mut self, run: &str) {
+        let Some(entry) = self.windows.remove(run) else {
+            return;
+        };
+        self.bytes = self.bytes.saturating_sub(entry.retained_bytes);
+        if let Some(hash) = entry.last_hash {
+            remove_run_from_bucket(&mut self.last_hashes, &hash, run);
+        }
+        for id in &entry.pending_tools {
+            remove_run_from_bucket(&mut self.pending_tools, id, run);
+        }
+        for reference in entry.window.delivered_markers() {
+            remove_run_from_bucket(&mut self.delivered_markers, reference, run);
+        }
+    }
+
+    pub(crate) fn sweep(&mut self, now: i64) {
+        while let Some(&(expiry, _, _, _)) = self.expiry_order.first() {
+            if expiry > now {
+                break;
+            }
+            let Some((_, _, received, run)) = self.expiry_order.pop_first() else {
+                break;
+            };
+            if received {
+                self.remove_received(&run);
+            } else {
+                self.remove_tail(&run);
+            }
+        }
+    }
+
+    fn evict_for_capacity(&mut self, incoming_bytes: usize) -> bool {
+        if incoming_bytes > self.max_bytes {
+            return false;
+        }
+        while self.bytes.saturating_add(incoming_bytes) > self.max_bytes {
+            let Some((_, _, received, oldest)) = self.expiry_order.pop_first() else {
+                return false;
+            };
+            if received {
+                self.remove_received(&oldest);
+            } else {
+                self.remove_tail(&oldest);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn cache_received_input(&mut self, run: String, window: Window, expires_at: i64) {
+        if self.received_inputs.contains_key(&run) {
+            return;
+        }
+        let Some(proof) = ReceivedProof::from_window(&window) else {
+            return;
+        };
+        let retained_bytes = proof.retained_bytes() + run.len();
+        // New receipts must not lose their proof merely because old delivered
+        // tails filled the cache. Persisted sources remain reconstructible.
+        if !self.evict_for_capacity(retained_bytes) {
+            return;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.bytes += retained_bytes;
+        self.expiry_order
+            .insert((expires_at, seq, true, run.clone()));
+        self.received_inputs.insert(
+            run,
+            IndexedReceived {
+                proof,
+                expires_at,
+                retained_bytes,
+            },
+        );
+    }
+
+    pub(crate) fn received_input(&self, run: &str, now: i64) -> Option<&ReceivedProof> {
+        self.received_inputs
+            .get(run)
+            .filter(|entry| entry.expires_at > now)
+            .map(|entry| &entry.proof)
+    }
+
     pub(crate) fn insert(
         &mut self,
         run: String,
-        window: Window,
+        mut window: Window,
         expires_at: i64,
         principal: impl Into<String>,
         interaction_id: impl Into<String>,
     ) {
-        if self.windows.contains_key(&run) || self.bytes + window.retained_bytes() > MAX_INDEX_BYTES
-        {
+        if self.windows.contains_key(&run) {
             return;
         }
-        self.bytes += window.retained_bytes();
-        self.cache_order.push_back((false, run.clone()));
-        if let Some(hash) = window.last_hash_hex() {
+        window.compact_for_index();
+        let principal = principal.into();
+        let interaction_id = interaction_id.into();
+        let last_hash = window.last_hash();
+        let pending_tools = window.pending_tool_ids().unwrap_or_default();
+        let retained_bytes = window.retained_bytes()
+            + run.len()
+            + principal.len()
+            + interaction_id.len()
+            + pending_tools
+                .iter()
+                .map(|id| std::mem::size_of::<String>() + id.capacity())
+                .sum::<usize>();
+        if !self.evict_for_capacity(retained_bytes) {
+            return;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.bytes += retained_bytes;
+        self.expiry_order
+            .insert((expires_at, seq, false, run.clone()));
+        if let Some(hash) = last_hash {
             let runs = self.last_hashes.entry(hash).or_default();
             if !runs.iter().any(|id| id == &run) {
                 runs.push(run.clone());
             }
         }
-        if let Some(ids) = window.pending_tool_ids() {
-            for id in ids {
-                let runs = self.pending_tools.entry(id).or_default();
-                if !runs.iter().any(|existing| existing == &run) {
-                    runs.push(run.clone());
-                }
+        for id in &pending_tools {
+            let runs = self.pending_tools.entry(id.clone()).or_default();
+            if !runs.iter().any(|existing| existing == &run) {
+                runs.push(run.clone());
             }
         }
         for reference in window.delivered_markers() {
@@ -883,22 +1106,33 @@ impl TailIndex {
                 runs.push(run.clone());
             }
         }
-        self.expiries.insert(run.clone(), expires_at);
-        self.principals.insert(run.clone(), principal.into());
-        self.interactions.insert(run.clone(), interaction_id.into());
-        self.windows.insert(run, window);
+        self.windows.insert(
+            run,
+            IndexedTail {
+                window,
+                expires_at,
+                principal,
+                interaction_id,
+                last_hash,
+                pending_tools,
+                retained_bytes,
+            },
+        );
     }
 
     pub(crate) fn window(&self, run: &str) -> Option<&Window> {
-        self.windows.get(run)
+        self.windows.get(run).map(|entry| &entry.window)
     }
 
     pub(crate) fn fingerprint_runs(&self, input: &Window, principal: &str) -> Vec<String> {
         let mut runs = Vec::new();
         let mut seen = HashSet::new();
-        for hash in input.unit_hash_hexes() {
-            for run in self.last_hashes.get(&hash).into_iter().flatten() {
-                if self.principals.get(run).map(String::as_str) == Some(principal)
+        for unit in &input.units {
+            for run in self.last_hashes.get(&unit.hash).into_iter().flatten() {
+                if self
+                    .windows
+                    .get(run)
+                    .is_some_and(|entry| entry.principal == principal)
                     && seen.insert(run.clone())
                 {
                     runs.push(run.clone());
@@ -909,7 +1143,9 @@ impl TailIndex {
     }
 
     pub(crate) fn interaction(&self, run: &str) -> Option<&str> {
-        self.interactions.get(run).map(String::as_str)
+        self.windows
+            .get(run)
+            .map(|entry| entry.interaction_id.as_str())
     }
 
     pub(crate) fn pending_runs(
@@ -922,12 +1158,10 @@ impl TailIndex {
             .get(tool_id)
             .into_iter()
             .flatten()
-            .filter(|run| self.expiries.get(*run).is_some_and(|expiry| *expiry > now))
-            .filter(|run| self.principals.get(*run).map(String::as_str) == Some(principal))
             .filter_map(|run| {
-                self.interactions
-                    .get(run)
-                    .map(|interaction| (run.clone(), interaction.clone()))
+                let entry = self.windows.get(run)?;
+                (entry.expires_at > now && entry.principal == principal)
+                    .then(|| (run.clone(), entry.interaction_id.clone()))
             })
             .collect()
     }
@@ -942,12 +1176,10 @@ impl TailIndex {
             .get(reference)
             .into_iter()
             .flatten()
-            .filter(|run| self.expiries.get(*run).is_some_and(|expiry| *expiry > now))
-            .filter(|run| self.principals.get(*run).map(String::as_str) == Some(principal))
             .filter_map(|run| {
-                self.interactions
-                    .get(run)
-                    .map(|interaction| (run.clone(), interaction.clone()))
+                let entry = self.windows.get(run)?;
+                (entry.expires_at > now && entry.principal == principal)
+                    .then(|| (run.clone(), entry.interaction_id.clone()))
             })
             .collect()
     }
@@ -1022,13 +1254,10 @@ impl TailIndex {
                         if verified_bytes > MAX_VERIFIED_BYTES {
                             return result("resource_limit", None, 0, 0, 0, None);
                         }
-                        if left.value == right.value {
-                            left_idx -= 1;
-                            right_idx -= 1;
-                            matched_input_len += 1;
-                            continue;
-                        }
-                        break;
+                        left_idx -= 1;
+                        right_idx -= 1;
+                        matched_input_len += 1;
+                        continue;
                     }
                     // Chat 客户端常省略 `reasoning_content`：仅当来源侧是思考投影单元且
                     // 输入对应位置未携带思考单元时跳过；输入携带了思考但被改写仍中断匹配。
@@ -1243,24 +1472,11 @@ fn private_unit(value: &Value) -> Value {
 
 /// 私有摘要只证明连续，不计入匹配强度、语义单元数或字节数。
 fn evidence(unit: &Unit) -> bool {
-    unit.value.get(PRIVATE_DIGEST).is_none()
+    !unit.is_private_digest
 }
 
 fn has_long_assistant_answer(units: &[Unit]) -> bool {
-    units.iter().any(|unit| {
-        unit.value.get("role").and_then(Value::as_str) == Some("assistant")
-            && unit.value.pointer("/content/type").and_then(Value::as_str) == Some("text")
-            && unit
-                .value
-                .pointer("/content/text")
-                .and_then(Value::as_str)
-                .is_some_and(|text| {
-                    crate::history_marker::strip_markers_text(text)
-                        .trim_end()
-                        .len()
-                        >= MIN_MATCH_BYTES
-                })
-    })
+    units.iter().any(|unit| unit.is_long_assistant_text)
 }
 
 fn plain_user_text(value: &Value) -> Option<&str> {
@@ -1284,8 +1500,8 @@ fn plain_user_text(value: &Value) -> Option<&str> {
 
 fn user_stripped_appended_context(old_unit: &Unit, input_unit: &Unit) -> bool {
     let (Some(old_text), Some(input_text)) = (
-        plain_user_text(&old_unit.value),
-        plain_user_text(&input_unit.value),
+        old_unit.plain_user_text.as_deref(),
+        input_unit.plain_user_text.as_deref(),
     ) else {
         return false;
     };
@@ -1303,29 +1519,22 @@ fn strong(units: &[Unit], bytes: usize) -> bool {
     let mut calls = HashSet::new();
     let mut resolved = HashSet::new();
     for unit in units.iter().filter(|unit| evidence(unit)) {
-        match unit.value.get("role").and_then(Value::as_str) {
-            Some("user") => user = true,
-            Some("assistant") => {
-                if let Some(call) = unit.value.get("tool_call") {
-                    let Some(id) = call.get("id").and_then(Value::as_str) else {
+        match unit.role {
+            UnitRole::User => user = true,
+            UnitRole::Assistant => {
+                if unit.has_tool_call {
+                    let Some(id) = unit.tool_call_id.as_deref() else {
                         return false;
                     };
                     if !calls.insert(id) {
                         return false;
                     }
-                } else if unit.value.pointer("/content/type").and_then(Value::as_str)
-                    == Some("text")
-                {
-                    answer |= (user || !resolved.is_empty())
-                        && unit
-                            .value
-                            .pointer("/content/text")
-                            .and_then(Value::as_str)
-                            .is_some_and(|text| text.len() >= MIN_ANSWER_BYTES);
+                } else if unit.is_min_answer_text {
+                    answer |= user || !resolved.is_empty();
                 }
             }
-            Some("tool") => {
-                let Some(id) = unit.value.get("tool_call_id").and_then(Value::as_str) else {
+            UnitRole::Tool => {
+                let Some(id) = unit.tool_result_id.as_deref() else {
                     return false;
                 };
                 if !calls.contains(id) || !resolved.insert(id) {
@@ -1333,8 +1542,7 @@ fn strong(units: &[Unit], bytes: usize) -> bool {
                 }
             }
             // Leading instructions may differ, but never erase internal control units.
-            Some("system" | "developer") => return false,
-            _ => return false,
+            UnitRole::SystemOrDeveloper | UnitRole::Other => return false,
         }
     }
     calls == resolved && ((user && answer) || (!calls.is_empty() && answer))
@@ -1500,7 +1708,7 @@ mod tests {
     #[test]
     fn received_inputs_share_tail_budget_and_expire_without_indexing_tool_sources() {
         let window = Window::capture_received_input(&[
-            user("task"),
+            user(&"x".repeat(400 * 1024)),
             AiItem::function_call_output("call", serde_json::json!("result")),
         ])
         .unwrap();
@@ -1509,7 +1717,7 @@ mod tests {
         assert!(index.received_input("received", 9).is_some());
         assert!(index.received_input("received", 10).is_none());
         assert!(index.fingerprint_runs(&window, "owner").is_empty());
-        assert_eq!(index.bytes, window.retained_bytes());
+        assert!(index.bytes > 0 && index.bytes < 1024);
         index.sweep(10);
         assert_eq!(index.bytes, 0);
     }
@@ -1517,13 +1725,18 @@ mod tests {
     #[test]
     fn new_received_input_evicts_oldest_equal_expiry_tail_under_shared_budget() {
         let window = Window::capture_received_input(&[
-            user(&"x".repeat(400 * 1024)),
+            user("task"),
             AiItem::function_call_output("call", serde_json::json!("result")),
         ])
         .unwrap();
-        let mut index = TailIndex::default();
-        let count = MAX_INDEX_BYTES / window.retained_bytes();
-        for entry in 0..count {
+        let mut probe = TailIndex::default();
+        probe.insert("tail-0".into(), window.clone(), 20, "owner", "interaction");
+        let per_tail_bytes = probe.bytes;
+        assert!(per_tail_bytes > 0);
+
+        let capacity = 4;
+        let mut index = TailIndex::with_max_bytes(per_tail_bytes * capacity);
+        for entry in 0..capacity {
             index.insert(
                 format!("tail-{entry}"),
                 window.clone(),
@@ -1542,7 +1755,140 @@ mod tests {
                 .fingerprint_runs(&window, "owner")
                 .contains(&"tail-0".into())
         );
-        assert!(index.bytes <= MAX_INDEX_BYTES);
+        assert!(index.bytes <= index.max_bytes);
+    }
+
+    #[test]
+    fn new_tail_insert_evicts_oldest_and_cleans_secondary_indexes_under_budget() {
+        let pad = "x".repeat(400 * 1024);
+        let make_window = |marker_ref: &str, tool_id: &str| {
+            let output = vec![
+                AiItem::output_text(format!(
+                    "reply payload {}",
+                    crate::history_marker::render_history_marker_reference(marker_ref)
+                )),
+                AiItem {
+                    role: stravia_runtime_contract::protocol::ir::Role::Assistant,
+                    content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+                        id: tool_id.into(),
+                        name: "read_file".into(),
+                        input: serde_json::json!({"path": "Cargo.toml"}),
+                        cache_control: None,
+                    }]),
+                    tool_calls: Some(vec![stravia_runtime_contract::protocol::ir::ToolCall {
+                        id: tool_id.into(),
+                        name: "read_file".into(),
+                        arguments: "{\"path\":\"Cargo.toml\"}".into(),
+                    }]),
+                    tool_call_id: None,
+                    meta: None,
+                },
+            ];
+            Window::capture_delivered(&[user(&pad)], &output).unwrap()
+        };
+
+        let ref_oldest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let ref_soonest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let ref_new = "cccccccccccccccccccccccccccc";
+        let w_oldest = make_window(ref_oldest, "call-oldest");
+        let w_soonest = make_window(ref_soonest, "call-soonest");
+        let w_new = make_window(ref_new, "call-new");
+
+        let mut probe = TailIndex::default();
+        probe.insert("tail-0".into(), w_oldest.clone(), 200, "owner", "int-0");
+        let per_entry = probe.bytes;
+        // 400 KiB 逻辑正文压缩后单条仅占不到 2 KiB 实际内存。
+        assert!(per_entry < 2048);
+
+        let count = 5;
+        let mut index = TailIndex::with_max_bytes(per_entry * count + 16);
+
+        // tail-0 has expiry 200; tail-1 has earliest expiry 100; remaining entries have expiry 200.
+        index.insert("tail-0".into(), w_oldest.clone(), 200, "owner", "int-0");
+        index.insert("tail-1".into(), w_soonest.clone(), 100, "owner", "int-1");
+        for entry in 2..count {
+            index.insert(
+                format!("tail-{entry}"),
+                w_oldest.clone(),
+                200,
+                "owner",
+                format!("int-{entry}"),
+            );
+        }
+        assert!(index.has_run("tail-0"));
+        assert!(index.has_run("tail-1"));
+
+        // Duplicate run insertion must be a no-op and must not evict existing entries.
+        index.insert("tail-0".into(), w_new.clone(), 300, "owner", "int-dup");
+        assert!(index.has_run("tail-1"));
+
+        // Inserting a new tail evicts the soonest-expiring entry (tail-1) first.
+        index.insert(
+            "tail-new-1".into(),
+            w_new.clone(),
+            300,
+            "owner",
+            "int-new-1",
+        );
+        assert!(index.has_run("tail-new-1"));
+        assert!(!index.has_run("tail-1"));
+        assert!(index.window("tail-1").is_none());
+        assert!(index.interaction("tail-1").is_none());
+        assert!(index.pending_runs("call-soonest", "owner", 0).is_empty());
+        assert!(index.marker_runs(ref_soonest, "owner", 0).is_empty());
+        assert!(
+            !index
+                .fingerprint_runs(&w_soonest, "owner")
+                .contains(&"tail-1".into())
+        );
+        assert!(index.has_run("tail-0"));
+        assert!(index.bytes <= index.max_bytes);
+
+        // Next insertion breaks equal-expiry (200) ties by FIFO order, evicting tail-0.
+        index.insert(
+            "tail-new-2".into(),
+            w_new.clone(),
+            300,
+            "owner",
+            "int-new-2",
+        );
+        assert!(index.has_run("tail-new-2"));
+        assert!(!index.has_run("tail-0"));
+        assert!(index.has_run("tail-2"));
+        assert_eq!(index.marker_runs(ref_new, "owner", 0).len(), 2);
+        assert_eq!(index.pending_runs("call-new", "owner", 0).len(), 2);
+        assert!(index.bytes <= index.max_bytes);
+    }
+
+    #[test]
+    fn compact_tail_index_holds_hundreds_of_heavy_tool_windows_within_16mib() {
+        let mut index = TailIndex::default();
+        let tool_blob = serde_json::json!({ "content": "t".repeat(120 * 1024) });
+        let sample_in = vec![
+            user(&"u".repeat(120 * 1024)),
+            AiItem::function_call(stravia_runtime_contract::protocol::ir::ToolCall {
+                id: "call-1".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"huge.rs"}"#.into(),
+            }),
+            AiItem::function_call_output("call-1", tool_blob),
+        ];
+        let sample_out = vec![AiItem::output_text("a".repeat(120 * 1024))];
+        let template = Window::capture_delivered(&sample_in, &sample_out).unwrap();
+        assert!(template.logical_bytes() > 350 * 1024);
+
+        for i in 0..500usize {
+            index.insert(
+                format!("heavy-{i}"),
+                template.clone(),
+                10_000 + i as i64,
+                "owner",
+                format!("int-{i}"),
+            );
+        }
+        assert!(index.has_run("heavy-0"));
+        assert!(index.has_run("heavy-499"));
+        assert!(index.bytes < MAX_INDEX_BYTES / 10);
     }
 
     /// Loads candidate windows through the index exactly as Run Attribution's
@@ -1804,8 +2150,9 @@ mod tests {
             } if status == "inferred" && source == "final-turn"
         ));
         assert!(old.units.iter().all(|unit| {
-            let text = unit.value.to_string();
-            !text.contains("opaque-state-a") && !text.contains("隐藏思考")
+            unit.plain_user_text
+                .as_deref()
+                .is_none_or(|text| !text.contains("opaque-state-a") && !text.contains("隐藏思考"))
         }));
     }
 
@@ -1939,12 +2286,11 @@ mod tests {
         let mixed_boundary = Window::capture(&[mixed]).unwrap();
         assert!(!mixed_boundary.complete);
         assert!(mixed_boundary.retained_bytes() <= MAX_WINDOW_BYTES);
-        assert!(
-            mixed_boundary
-                .units
-                .iter()
-                .all(|unit| !unit.value.to_string().contains("private reasoning"))
-        );
+        assert!(mixed_boundary.units.iter().all(|unit| {
+            unit.plain_user_text
+                .as_deref()
+                .is_none_or(|text| !text.contains("private reasoning"))
+        }));
     }
 
     #[test]

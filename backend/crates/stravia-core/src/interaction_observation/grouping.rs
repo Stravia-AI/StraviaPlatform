@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const RETRY_WINDOW_MS: i64 = 120_000;
 pub(super) const TAIL_MERGE_WINDOW_MS: i64 = 300_000;
@@ -6,6 +6,8 @@ pub(super) const TAIL_MERGE_WINDOW_MS: i64 = 300_000;
 /// window (2 s) are no longer referenced in memory; sweeping them bounds
 /// `GroupingIndex.runs` across long-running server uptimes.
 const FINISHED_RUN_RETENTION_MS: i64 = TAIL_MERGE_WINDOW_MS;
+/// 已完成（非 active / 非 waiting_client）Run 的内存保留上限，防止突发流量在 TTL 窗口内无界增长。
+const MAX_TERMINAL_RUNS: usize = 16_384;
 
 /// Kernel input: caller-confirmed facts plus evidence Run Attribution computed.
 /// The decision table never reads request or store types directly.
@@ -72,6 +74,7 @@ struct RetryCandidate {
     fingerprint: String,
     failed_at: Option<i64>,
     finished_at: Option<i64>,
+    terminal_key: Option<(i64, u64)>,
     client_output_committed: bool,
     active: bool,
     waiting_client: bool,
@@ -79,55 +82,121 @@ struct RetryCandidate {
     generation_parent_id: Option<String>,
 }
 
-#[derive(Default)]
+fn remove_from_bucket(map: &mut HashMap<String, Vec<String>>, key: &str, run_id: &str) {
+    if let Some(runs) = map.get_mut(key) {
+        if let Some(pos) = runs.iter().position(|id| id == run_id) {
+            runs.swap_remove(pos);
+        }
+        if runs.is_empty() {
+            map.remove(key);
+        }
+    }
+}
+
 pub(super) struct GroupingIndex {
     runs: HashMap<String, RetryCandidate>,
+    by_fingerprint: HashMap<String, Vec<String>>,
+    by_parent_node: HashMap<String, Vec<String>>,
+    by_interaction: HashMap<String, Vec<String>>,
+    /// 仅追踪非 `active` 且非 `waiting_client` 的终态 run：`(finished_at, seq, run_id)`。
+    /// 支持无过期时 O(1) `sweep` 以及按最早完成顺序淘汰超限终态 run。
+    terminal_order: BTreeSet<(i64, u64, String)>,
+    next_seq: u64,
+    max_terminal_runs: usize,
+}
+
+impl Default for GroupingIndex {
+    fn default() -> Self {
+        Self {
+            runs: HashMap::new(),
+            by_fingerprint: HashMap::new(),
+            by_parent_node: HashMap::new(),
+            by_interaction: HashMap::new(),
+            terminal_order: BTreeSet::new(),
+            next_seq: 0,
+            max_terminal_runs: MAX_TERMINAL_RUNS,
+        }
+    }
 }
 
 impl GroupingIndex {
+    #[cfg(test)]
+    fn with_max_terminal_runs(max_terminal_runs: usize) -> Self {
+        Self {
+            max_terminal_runs,
+            ..Self::default()
+        }
+    }
+
+    fn remove_run(&mut self, run_id: &str) {
+        let Some(run) = self.runs.remove(run_id) else {
+            return;
+        };
+        if let Some((finished_at, seq)) = run.terminal_key {
+            self.terminal_order
+                .remove(&(finished_at, seq, run.run_id.clone()));
+        }
+        remove_from_bucket(&mut self.by_fingerprint, &run.fingerprint, run_id);
+        remove_from_bucket(&mut self.by_interaction, &run.interaction_id, run_id);
+        if let Some(parent) = run.generation_parent_id.as_deref() {
+            remove_from_bucket(&mut self.by_parent_node, parent, run_id);
+        }
+    }
+
     pub(super) fn forget_run(&mut self, run_id: &str) {
-        self.runs.remove(run_id);
+        self.remove_run(run_id);
     }
 
     pub fn forget_interactions(&mut self, interactions: &[String]) {
-        let removed: std::collections::HashSet<_> =
-            interactions.iter().map(String::as_str).collect();
-        self.runs
-            .retain(|_, run| !removed.contains(run.interaction_id.as_str()));
+        for interaction_id in interactions {
+            if let Some(run_ids) = self.by_interaction.remove(interaction_id) {
+                for run_id in run_ids {
+                    self.remove_run(&run_id);
+                }
+            }
+        }
     }
 
     /// 快速续接只描述父响应的第一个后继；该 node 已被其他 Run 续接时，
     /// 后到的带 User 请求是并行分支。失败且未向客户端输出的尝试不算续接，
     /// 否则同一请求的重试会被误判成分支。窗口仅 2 秒，内存证据足够，无需持久化查询。
     fn node_has_continuation(&self, generation_parent_id: Option<&str>) -> bool {
-        generation_parent_id.is_some_and(|node| {
-            self.runs.values().any(|run| {
-                run.generation_parent_id.as_deref() == Some(node)
-                    && !(run.failed_at.is_some() && !run.client_output_committed)
-            })
+        let Some(node) = generation_parent_id else {
+            return false;
+        };
+        let Some(run_ids) = self.by_parent_node.get(node) else {
+            return false;
+        };
+        run_ids.iter().any(|run_id| {
+            self.runs
+                .get(run_id)
+                .is_some_and(|run| !(run.failed_at.is_some() && !run.client_output_committed))
         })
     }
 
     fn retry_candidate(&self, input: &AssignInput<'_>, now: i64) -> Option<&RetryCandidate> {
-        if self.runs.values().any(|candidate| {
-            candidate.principal == input.principal
-                && candidate.fingerprint == input.canonical_fingerprint
-                && candidate.active
-        }) {
-            return None;
+        let run_ids = self.by_fingerprint.get(input.canonical_fingerprint)?;
+        let mut best: Option<&RetryCandidate> = None;
+        for run_id in run_ids {
+            let Some(candidate) = self.runs.get(run_id) else {
+                continue;
+            };
+            if candidate.principal != input.principal {
+                continue;
+            }
+            if candidate.active {
+                return None;
+            }
+            if !candidate.client_output_committed
+                && candidate.failed_at.is_some_and(|failed_at| {
+                    now >= failed_at && now.saturating_sub(failed_at) < RETRY_WINDOW_MS
+                })
+                && best.is_none_or(|current| candidate.failed_at > current.failed_at)
+            {
+                best = Some(candidate);
+            }
         }
-        self.runs
-            .values()
-            .filter(|candidate| {
-                candidate.principal == input.principal
-                    && candidate.fingerprint == input.canonical_fingerprint
-                    && !candidate.active
-                    && !candidate.client_output_committed
-                    && candidate.failed_at.is_some_and(|failed_at| {
-                        now >= failed_at && now.saturating_sub(failed_at) < RETRY_WINDOW_MS
-                    })
-            })
-            .max_by_key(|candidate| candidate.failed_at)
+        best
     }
 
     pub fn assign(
@@ -233,20 +302,41 @@ impl GroupingIndex {
         // 工具续接等归属证据优先，但不应把同一交互内的完整请求重试再当作新输入。
         let inferred_retry = inferred_retry
             || retry_candidate.is_some_and(|candidate| candidate.interaction_id == interaction_id);
+        if self.runs.contains_key(input.run_id) {
+            self.remove_run(input.run_id);
+        }
+        let run_id = input.run_id.to_owned();
+        let fingerprint = input.canonical_fingerprint.to_owned();
+        let parent_node = input.generation_parent_id.map(str::to_owned);
+        self.by_fingerprint
+            .entry(fingerprint.clone())
+            .or_default()
+            .push(run_id.clone());
+        self.by_interaction
+            .entry(interaction_id.clone())
+            .or_default()
+            .push(run_id.clone());
+        if let Some(parent) = parent_node.clone() {
+            self.by_parent_node
+                .entry(parent)
+                .or_default()
+                .push(run_id.clone());
+        }
         self.runs.insert(
-            input.run_id.to_owned(),
+            run_id.clone(),
             RetryCandidate {
                 interaction_id: interaction_id.clone(),
-                run_id: input.run_id.to_owned(),
+                run_id,
                 principal: input.principal.to_owned(),
-                fingerprint: input.canonical_fingerprint.to_owned(),
+                fingerprint,
                 failed_at: None,
                 finished_at: None,
+                terminal_key: None,
                 client_output_committed: false,
                 active: true,
                 waiting_client: false,
                 has_new_user: input.has_new_user,
-                generation_parent_id: input.generation_parent_id.map(str::to_owned),
+                generation_parent_id: parent_node,
             },
         );
         GroupAssignment {
@@ -267,6 +357,8 @@ impl GroupingIndex {
     }
 
     pub fn finish(&mut self, run_id: &str, status: &str, now: i64) {
+        let mut old_key = None;
+        let mut new_key = None;
         if let Some(run) = self.runs.get_mut(run_id) {
             run.active = false;
             run.waiting_client = status == "waiting_client";
@@ -274,18 +366,40 @@ impl GroupingIndex {
             if status == "failed" || status == "delivery_failed" {
                 run.failed_at = Some(now);
             }
+            old_key = run.terminal_key.take();
+            if !run.waiting_client {
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                run.terminal_key = Some((now, seq));
+                new_key = Some((now, seq));
+            }
+        }
+        if let Some((finished_at, seq)) = old_key {
+            self.terminal_order
+                .remove(&(finished_at, seq, run_id.to_owned()));
+        }
+        if let Some((finished_at, seq)) = new_key {
+            self.terminal_order
+                .insert((finished_at, seq, run_id.to_owned()));
+            while self.terminal_order.len() > self.max_terminal_runs {
+                let Some((_, _, oldest_run_id)) = self.terminal_order.pop_first() else {
+                    break;
+                };
+                self.remove_run(&oldest_run_id);
+            }
         }
     }
 
     pub(super) fn sweep(&mut self, now: i64) {
-        self.runs.retain(|_, run| {
-            run.active
-                || run.waiting_client
-                || run.finished_at.is_none_or(|finished_at| {
-                    now < finished_at
-                        || now.saturating_sub(finished_at) <= FINISHED_RUN_RETENTION_MS
-                })
-        });
+        while let Some(&(finished_at, _, _)) = self.terminal_order.first() {
+            if now < finished_at || now.saturating_sub(finished_at) <= FINISHED_RUN_RETENTION_MS {
+                break;
+            }
+            let Some((_, _, run_id)) = self.terminal_order.pop_first() else {
+                break;
+            };
+            self.remove_run(&run_id);
+        }
     }
 
     pub fn interaction_for_run(&self, run_id: &str) -> Option<&str> {
@@ -685,5 +799,76 @@ mod tests {
         assert!(index.interaction_for_run("recent_done").is_some());
         assert!(index.interaction_for_run("old_done").is_none());
         assert!(index.interaction_for_run("old_failed").is_none());
+        assert!(
+            index
+                .by_fingerprint
+                .get("fp")
+                .is_some_and(|runs| runs.len() == 3)
+        );
+    }
+
+    #[test]
+    fn grouping_index_bounds_terminal_runs_without_evicting_active_or_waiting() {
+        let mut index = GroupingIndex::with_max_terminal_runs(2);
+        let make_input = |run_id, fp, parent| AssignInput {
+            run_id,
+            principal: "p",
+            canonical_fingerprint: fp,
+            has_new_user: true,
+            has_matching_pending_tool_result: false,
+            generation_parent_id: parent,
+            ingress_received_at: 1_000,
+        };
+        index.assign(
+            make_input("active", "fp-a", Some("node-a")),
+            1_000,
+            None,
+            None,
+        );
+        index.assign(
+            make_input("waiting", "fp-w", Some("node-w")),
+            1_000,
+            None,
+            None,
+        );
+        index.finish("waiting", "waiting_client", 1_500);
+
+        index.assign(
+            make_input("done-1", "fp-1", Some("node-1")),
+            1_000,
+            None,
+            None,
+        );
+        index.finish("done-1", "completed", 2_000);
+        index.assign(
+            make_input("done-2", "fp-2", Some("node-2")),
+            1_000,
+            None,
+            None,
+        );
+        index.finish("done-2", "failed", 3_000);
+        index.assign(
+            make_input("done-3", "fp-3", Some("node-3")),
+            1_000,
+            None,
+            None,
+        );
+        index.finish("done-3", "completed", 4_000);
+
+        // 最老终态 done-1 已被淘汰且二级索引同步清理；active/waiting 与较新终态全部保留。
+        assert!(index.interaction_for_run("done-1").is_none());
+        assert!(!index.by_fingerprint.contains_key("fp-1"));
+        assert!(!index.by_parent_node.contains_key("node-1"));
+        assert!(index.interaction_for_run("active").is_some());
+        assert!(index.interaction_for_run("waiting").is_some());
+        assert!(index.interaction_for_run("done-2").is_some());
+        assert!(index.interaction_for_run("done-3").is_some());
+
+        // forget_interactions 精准移除关联 run 及二级索引。
+        let done2_int = index.interaction_for_run("done-2").unwrap().to_owned();
+        index.forget_interactions(&[done2_int]);
+        assert!(index.interaction_for_run("done-2").is_none());
+        assert!(!index.by_fingerprint.contains_key("fp-2"));
+        assert!(!index.by_parent_node.contains_key("node-2"));
     }
 }
