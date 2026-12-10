@@ -934,6 +934,7 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
             // Use Core's principal and Generation Chain admission, rather than
             // synthesizing prompt/session provenance in the test client.
             let mut admitted_turn = None;
+            let mut capability_guard = None;
             if let VendorRequest::Infer(infer) = &mut request {
                 details.stage = "principal_create";
                 let key = gateway
@@ -1028,6 +1029,36 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
                     );
                 }
                 admitted_turn = Some(turn);
+            } else if matches!(
+                request,
+                VendorRequest::Search(_) | VendorRequest::MediaImage(_)
+            ) {
+                details.stage = "principal_create";
+                let key = gateway
+                    .admin()
+                    .create_api_key(crate::db::models::CreateApiKey {
+                        key: None,
+                        name: "alignment-capability".into(),
+                        rpm_limit: None,
+                        expires_at: None,
+                        mcp_access_enabled: false,
+                        transparent_injection_enabled: false,
+                        transparent_injections: Default::default(),
+                        allow_all_models: None,
+                        model_ids: Vec::new(),
+                        spend_limit: None,
+                    })
+                    .await?;
+                let principal = stravia_runtime_contract::Principal::new(key.id);
+                capability_guard = Some(
+                    crate::generation_chain::TurnLineage::bind_capability_context(
+                        gateway.storage.prompt_admissions().as_ref(),
+                        &gateway.vendor_plugins.store,
+                        &principal,
+                        &mut context,
+                    )
+                    .await?,
+                );
             }
             let (events, receiver) = mpsc::channel::<VendorEvent>(64);
             context.events = Some(events);
@@ -1099,7 +1130,7 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
                 },
                 started_at_micros: chrono::Utc::now().timestamp_micros(),
             };
-            Ok::<_, anyhow::Error>((prepared, context, receiver, admitted_turn))
+            Ok::<_, anyhow::Error>((prepared, context, receiver, admitted_turn, capability_guard))
         }
         .await
         .map_err(|error| {
@@ -1108,7 +1139,7 @@ async fn run(input: Input, details: &mut ReportDetails) -> Result<usize, &'stati
             }
             "setup_failed"
         })?;
-        let (mut prepared, context, mut receiver, _admitted_turn) = setup;
+        let (mut prepared, context, mut receiver, _admitted_turn, _capability_guard) = setup;
         details.stage = "execute";
         let event_failed = Arc::new(AtomicBool::new(false));
         let event_status = Arc::new(std::sync::atomic::AtomicU16::new(0));

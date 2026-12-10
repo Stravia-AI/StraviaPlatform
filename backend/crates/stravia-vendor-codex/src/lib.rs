@@ -487,14 +487,37 @@ fn discover(
         .or_else(|| value.get("models"))
         .and_then(Value::as_array)
         .ok_or_else(|| retryable("Codex model discovery response has no model list"))?;
-    let models = entries
+    let mut models = entries
         .iter()
         .filter_map(discovered_model)
         .collect::<Vec<_>>();
+    if auth::supports_builtin_image_model(&provider)
+        && !models
+            .iter()
+            .any(|model| model.id == media_generation::IMAGE_MODEL)
+    {
+        models.push(codex_image_model());
+    }
     Ok(OperationOutput::Discover(DiscoverResponse {
         models,
         next_cursor: None,
     }))
+}
+
+fn codex_image_model() -> DiscoveredModel {
+    let mut metadata = BTreeMap::new();
+    metadata.insert(
+        "modalities".into(),
+        serde_json::json!({"input": ["text", "image"], "output": ["image"]}),
+    );
+    DiscoveredModel {
+        id: media_generation::IMAGE_MODEL.into(),
+        display_name: "GPT Image 2".into(),
+        family: Some("gpt-image".into()),
+        selector: None,
+        capabilities: vec![Capability::MediaImage.as_str().into()],
+        metadata,
+    }
 }
 
 fn explicit_discovery(
@@ -651,6 +674,16 @@ fn decorate_discovered_model(model: &mut DiscoveredModel) {
         .capabilities
         .iter()
         .any(|capability| !capability.trim().is_empty());
+    let is_codex_image_model = model.id == media_generation::IMAGE_MODEL;
+    if is_codex_image_model
+        && !has_supplier_capabilities
+        && !model.metadata.contains_key("modalities")
+    {
+        model.metadata.insert(
+            "modalities".into(),
+            serde_json::json!({"input": ["text", "image"], "output": ["image"]}),
+        );
+    }
     thinking::decorate_discovered_model(CATALOG_ID, model);
     let output = model
         .metadata
@@ -662,13 +695,6 @@ fn decorate_discovered_model(model: &mut DiscoveredModel) {
     let has_text_output = output
         .and_then(Value::as_array)
         .is_none_or(|output| output.iter().any(|modality| modality == "text"));
-    // Codex ModelInfo 的 input_modalities / supports_image_detail_original
-    // 只声明输入；只有明确列出的 image_generation 工具能证明托管图片支持。
-    let has_image_tool = model
-        .metadata
-        .get("experimental_supported_tools")
-        .and_then(Value::as_array)
-        .is_some_and(|tools| tools.iter().any(|tool| tool == "image_generation"));
     let has_image_capability = model
         .capabilities
         .iter()
@@ -677,11 +703,10 @@ fn decorate_discovered_model(model: &mut DiscoveredModel) {
         model.capabilities.push(Capability::Infer.as_str().into());
         model.capabilities.push(Capability::Search.as_str().into());
     }
-    if !(has_image_output || has_image_tool || has_image_capability) {
+    if !(has_image_output || has_image_capability || is_codex_image_model) {
         return;
     }
 
-    // 仅使用上游明确的图片输出或工具能力，不从型号或视觉输入推断。
     if !model
         .capabilities
         .iter()
@@ -694,7 +719,13 @@ fn decorate_discovered_model(model: &mut DiscoveredModel) {
     let modalities = model
         .metadata
         .entry("modalities".into())
-        .or_insert_with(|| serde_json::json!({"input": ["text"], "output": ["text"]}));
+        .or_insert_with(|| {
+            if is_codex_image_model && !has_text_output {
+                serde_json::json!({"input": ["text", "image"], "output": ["image"]})
+            } else {
+                serde_json::json!({"input": ["text"], "output": ["text"]})
+            }
+        });
     if !modalities.is_object() {
         *modalities = serde_json::json!({"input": ["text"], "output": ["text"]});
     }
@@ -1233,7 +1264,6 @@ mod tests {
     fn discovered_model_registers_hosted_image_output() {
         for entry in [
             json!({"slug": "future-capability", "capabilities": ["media_image"]}),
-            json!({"slug": "future-tool", "experimental_supported_tools": ["image_generation"]}),
             json!({"slug": "future-output", "output_modalities": ["text", "image"]}),
             json!({"slug": "future-mixed", "capabilities": ["infer", "media_image"],
                 "modalities": {"input": ["text"], "output": ["text", "audio"]}}),
@@ -1260,6 +1290,25 @@ mod tests {
                 assert!(output.contains(&json!("audio")));
             }
         }
+    }
+
+    #[test]
+    fn codex_builtin_image_model_is_image_only_with_edit_input() {
+        let builtin = codex_image_model();
+        assert_eq!(builtin.id, media_generation::IMAGE_MODEL);
+        assert_eq!(builtin.capabilities, vec!["media_image"]);
+        assert_eq!(
+            builtin.metadata["modalities"],
+            json!({"input": ["text", "image"], "output": ["image"]})
+        );
+
+        let decorated = discovered_model(&json!({"slug": media_generation::IMAGE_MODEL}))
+            .expect("gpt-image-2 decorated");
+        assert_eq!(decorated.capabilities, vec!["media_image"]);
+        assert_eq!(
+            decorated.metadata["modalities"],
+            json!({"input": ["text", "image"], "output": ["image"]})
+        );
     }
 
     #[test]

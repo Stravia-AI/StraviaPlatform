@@ -82,12 +82,14 @@ Route 的 `purpose` 是单一用途，不和 `inference`（对话推理）或 `w
 
 ### Codex OAuth
 
-复用 Route 所选 Codex Provider 账号和连接，以 Responses 的 `tool_choice` 强制 `image_generation`，从完成的流式结果提取单图；
-不调用 Codex CLI，也不切换到独立 Images API 或其他 API Key。
+复用 Route 所选 Codex Provider 账号和连接，对齐官方 Codex CLI 0.172.0 的 `ImagesClient` 契约：
+按参考图有无分别调用 `POST {base_url}/images/generations` 与 `POST {base_url}/images/edits`（非流式 JSON，单图 `b64_json` 返回，不走 `/responses` 托管工具）；
+参考图上限 5 张，以有序 `images: [{"image_url": "data:..."}]` 发送，`aspect_ratio` 映射到 `size`（缺省 `auto`），`resolution` 映射到 `quality`（缺省 `auto`），`background` 固定为 `opaque`。
+携带与 CLI 一致的请求头（`version`、`x-codex-image-turn-id`、`x-codex-turn-metadata`、Bearer OAuth 与 `chatgpt-account-id`），响应支持 PNG / WebP / JPEG 校验与 32 MiB 上限，并提取 `generation_id`（回退 `x-codex-imagegen-request-id`）与 `usage`。
 
-同步只用明确的 `media_image`、图片输出声明或 `experimental_supported_tools` 中的 `image_generation` 判断能力，不猜型号前缀和版本。
-`input_modalities` 与 `supports_image_detail_original` 只说明输入。保留真实文字输出；
-不会把图片专用或显式空输出的条目补成聊天模型。
+同步 `/models` 时，聊天模型保留真实文字能力（不从视觉输入或型号名推断图片能力）；
+仅当 OAuth JWT 声明明确为非 `free` 订阅计划时，补充注册 Codex CLI 内置专用图片模型 `gpt-image-2`（仅 `media_image`，输入 `text` + `image`，输出 `image`）；
+`free` 计划不注册该模型，且执行期直接返回 `unsupported`（避免触发上游 403 误伤有效凭据）。
 
 ### Antigravity
 

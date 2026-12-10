@@ -322,14 +322,46 @@ fn generate_verifier() -> String {
 }
 
 pub(crate) fn account_id_from_jwt(token: &str) -> Option<String> {
+    jwt_auth_claim(token, "chatgpt_account_id")
+}
+
+pub(crate) fn plan_type_from_jwt(token: &str) -> Option<String> {
+    jwt_auth_claim(token, "chatgpt_plan_type").map(|plan| plan.to_ascii_lowercase())
+}
+
+/// Resolves the normalized ChatGPT plan from OAuth JWT claims (`access_token`
+/// first so a fresh access token overrides a stale `id_token`, then `id_token`).
+pub(crate) fn provider_plan_type(provider: &ProviderSnapshot) -> Option<String> {
+    ["access_token", "id_token"].into_iter().find_map(|key| {
+        provider
+            .credentials
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(plan_type_from_jwt)
+    })
+}
+
+pub(crate) fn is_free_plan(provider: &ProviderSnapshot) -> bool {
+    provider_plan_type(provider).as_deref() == Some("free")
+}
+
+/// Codex CLI gates built-in `gpt-image-2` behind a non-Free ChatGPT plan;
+/// require an explicit non-`free` plan claim before advertising the model.
+pub(crate) fn supports_builtin_image_model(provider: &ProviderSnapshot) -> bool {
+    provider_plan_type(provider).is_some_and(|plan| plan != "free")
+}
+
+fn jwt_auth_claim(token: &str, claim: &str) -> Option<String> {
     let payload = token.split('.').nth(1)?;
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
         .ok()?;
     let claims: Value = serde_json::from_slice(&decoded).ok()?;
+    let nested_pointer = format!("/https:~1~1api.openai.com~1auth/{claim}");
+    let flat_key = format!("https://api.openai.com/auth.{claim}");
     claims
-        .pointer("/https:~1~1api.openai.com~1auth/chatgpt_account_id")
-        .or_else(|| claims.get("https://api.openai.com/auth.chatgpt_account_id"))
+        .pointer(&nested_pointer)
+        .or_else(|| claims.get(&flat_key))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -480,5 +512,83 @@ mod tests {
             credentials_response(token, Some("old")).unwrap_err().kind,
             ErrorKind::Auth
         ));
+    }
+
+    fn jwt_with_plan(plan: Option<&str>) -> String {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
+        let auth = match plan {
+            Some(plan) => json!({
+                "chatgpt_account_id": "acc-1",
+                "chatgpt_plan_type": plan,
+            }),
+            None => json!({"chatgpt_account_id": "acc-1"}),
+        };
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&json!({"https://api.openai.com/auth": auth})).unwrap());
+        format!("{header}.{payload}.sig")
+    }
+
+    fn snapshot_with_tokens(access: &str, id: Option<&str>) -> ProviderSnapshot {
+        let mut credentials = BTreeMap::from([("access_token".to_owned(), json!(access))]);
+        if let Some(id) = id {
+            credentials.insert("id_token".to_owned(), json!(id));
+        }
+        ProviderSnapshot {
+            provider_id: "openai-codex".into(),
+            channel: "codex".into(),
+            protocol: "open-responses/2026-04-24".into(),
+            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            model: None,
+            model_metadata: None,
+            credentials,
+            options: BTreeMap::new(),
+            client_headers: Vec::new(),
+            operation_metadata: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn plan_type_gates_builtin_image_model_for_free_and_unknown_accounts() {
+        let free = snapshot_with_tokens(&jwt_with_plan(Some("free")), None);
+        assert!(is_free_plan(&free));
+        assert!(!supports_builtin_image_model(&free));
+
+        for paid in [
+            "go",
+            "plus",
+            "pro",
+            "team",
+            "business",
+            "enterprise",
+            "edu",
+            "Pro",
+        ] {
+            let provider = snapshot_with_tokens(&jwt_with_plan(Some(paid)), None);
+            assert!(!is_free_plan(&provider), "{paid}");
+            assert!(supports_builtin_image_model(&provider), "{paid}");
+        }
+
+        // Fresh access_token overrides a stale free id_token.
+        let upgraded = snapshot_with_tokens(
+            &jwt_with_plan(Some("pro")),
+            Some(&jwt_with_plan(Some("free"))),
+        );
+        assert!(!is_free_plan(&upgraded));
+        assert!(supports_builtin_image_model(&upgraded));
+
+        // Falls back to id_token when access_token lacks chatgpt_plan_type.
+        let id_only =
+            snapshot_with_tokens(&jwt_with_plan(None), Some(&jwt_with_plan(Some("free"))));
+        assert!(is_free_plan(&id_only));
+        assert!(!supports_builtin_image_model(&id_only));
+
+        // Missing or opaque plan claim fails closed for built-in image advertisement.
+        for opaque in [
+            snapshot_with_tokens("opaque-token", None),
+            snapshot_with_tokens(&jwt_with_plan(None), None),
+        ] {
+            assert!(!is_free_plan(&opaque));
+            assert!(!supports_builtin_image_model(&opaque));
+        }
     }
 }

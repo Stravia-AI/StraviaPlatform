@@ -448,6 +448,41 @@ impl NativeSession {
             .then_some(self.turn_id.as_str())
     }
 
+    pub(super) fn images_turn_metadata(
+        &self,
+        model: &str,
+    ) -> Result<String, stravia_vendor_sdk::PluginError> {
+        let payload = TurnMetadataPayload {
+            installation_id: self.installation_id.as_deref(),
+            session_id: &self.thread_id,
+            thread_id: &self.thread_id,
+            agent_name: None,
+            turn_id: &self.turn_id,
+            window_id: &self.window_id,
+            window_number: self.window_number,
+            context_window_id: &self.context_window_id,
+            request_kind: "turn",
+            history_initialization: None,
+            forked_from_thread_id: self.forked_from_thread_id.as_deref(),
+            parent_thread_id: self.parent_thread_id.as_deref(),
+            root_turn_id: self.root_turn_id(),
+            thread_source: None,
+            turn_trigger: None,
+            sandbox: None,
+            sandbox_mode: None,
+            auto_review_enabled: false,
+            node_repl_auto_review_required: self.model.node_repl_auto_review_required,
+            node_repl_disabled: self.model.node_repl_disabled,
+            turn_started_at_unix_ms: self.turn_started_at_unix_ms,
+            analytics_enabled: false,
+            compaction: None,
+            model: Some(model),
+            reasoning_effort: None,
+        };
+        serde_json::to_string(&payload)
+            .map_err(|_| invalid("Codex native turn metadata could not be encoded"))
+    }
+
     fn turn_metadata(&self, body: &Value) -> Result<String, stravia_vendor_sdk::PluginError> {
         let turn = self.operation != BodyOperation::Compaction;
         let payload = TurnMetadataPayload {
@@ -721,7 +756,6 @@ pub(super) enum BodyOperation {
     /// Standalone remote compaction over the HTTP Responses wire.
     Compaction,
     Search,
-    Image,
 }
 
 impl BodyOperation {
@@ -753,9 +787,10 @@ pub(super) fn encode_tools(
         tools.push(encoded);
     }
     for tool in &request.parameters.native_tools {
-        if matches!(tool, NativeTool::CodeExecution(_))
-            || (matches!(tool, NativeTool::ImageGeneration(_)) && operation != BodyOperation::Image)
-        {
+        if matches!(
+            tool,
+            NativeTool::CodeExecution(_) | NativeTool::ImageGeneration(_)
+        ) {
             continue;
         }
         if let Some(mut encoded) = native_tool_to_responses(tool)
@@ -893,11 +928,7 @@ pub(super) fn prepare_operation_body(
             Value::String(choice) => matches!(choice.as_str(), "auto" | "none" | "required"),
             Value::Object(choice) => {
                 let tool_type = choice.get("type").and_then(Value::as_str);
-                let supported = matches!(
-                    (operation, tool_type),
-                    (_, Some("web_search" | "tool_search"))
-                        | (BodyOperation::Image, Some("image_generation"))
-                );
+                let supported = matches!(tool_type, Some("web_search" | "tool_search"));
                 if supported {
                     choice.retain(|key, _| key == "type");
                 }
@@ -916,9 +947,9 @@ pub(super) fn prepare_operation_body(
 }
 
 // https://github.com/openai/codex/blob/main/codex-rs/tools/src/tool_spec.rs
-// Official codex-tools ToolSpec/ResponsesApiNamespaceTool. Auxiliary hosted
-// image generation has its own fixed constructor, not client inference access.
+// Official codex-tools ToolSpec/ResponsesApiNamespaceTool.
 fn restrict_native_tool(tool: &mut Value, operation: BodyOperation, namespaced: bool) -> bool {
+    let _ = operation;
     let Some(tool) = tool.as_object_mut() else {
         return false;
     };
@@ -943,9 +974,6 @@ fn restrict_native_tool(tool: &mut Value, operation: BodyOperation, namespaced: 
             "search_context_size",
             "search_content_types",
         ],
-        Some("image_generation") if !namespaced && operation == BodyOperation::Image => {
-            &["type", "action", "output_format", "size", "quality"]
-        }
         _ => return false,
     };
     tool.retain(|key, _| fields.contains(&key.as_str()));
@@ -1009,6 +1037,44 @@ pub(super) fn append_runtime_headers(
 fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
     headers.retain(|(candidate, _)| !candidate.eq_ignore_ascii_case(name));
     headers.push((name.into(), value));
+}
+
+/// Header order follows the official 0.172.0 Images API capture
+/// (`POST /backend-api/codex/images/{generations,edits}`).
+pub(super) fn images_request_fields(
+    provider: &ProviderSnapshot,
+    session: &NativeSession,
+    model: &str,
+) -> Result<stravia_vendor_sdk::net::Fields, stravia_vendor_sdk::PluginError> {
+    let access_token = secret(provider, "access_token")?;
+    let mut headers = vec![
+        ("version".into(), CLIENT_VERSION.into()),
+        ("x-codex-image-turn-id".into(), session.turn_id.clone()),
+        (
+            TURN_METADATA_KEY.into(),
+            session.images_turn_metadata(model)?,
+        ),
+        ("authorization".into(), format!("Bearer {access_token}")),
+    ];
+    if let Some(account_id) = provider
+        .credentials
+        .get("account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| account_id_from_jwt(access_token))
+    {
+        headers.push(("chatgpt-account-id".into(), account_id));
+    }
+    headers.push(("content-type".into(), "application/json".into()));
+    headers.push(("originator".into(), ORIGINATOR.into()));
+    headers.push(("user-agent".into(), user_agent()));
+    headers.push(("accept".into(), "*/*".into()));
+    let mut fields = http_fields(headers);
+    fields.slot("host");
+    fields.slot("content-length");
+    Ok(fields)
 }
 
 /// codex-api bearer auth plus the default client's originator and user agent.
@@ -2010,7 +2076,6 @@ mod tests {
             BodyOperation::WebSocket,
             BodyOperation::Compaction,
             BodyOperation::Search,
-            BodyOperation::Image,
         ] {
             let mut body = original.clone();
             prepare_operation_body(&mut body, operation).unwrap();
@@ -2568,17 +2633,51 @@ mod tests {
         assert!(body.get("text").is_none());
 
         // Auxiliary constructors own their controls and keep the public wire.
-        let session = NativeSession::new(&provider, BodyOperation::Image);
+        let session = NativeSession::new(&provider, BodyOperation::Search);
         let body = project(
             &session,
-            json!({"model":"gpt-6-astra", "input":[], "tools":[{"type":"image_generation"}],
+            json!({"model":"gpt-6-astra", "input":[], "tools":[{"type":"web_search"}],
                 "include":[]}),
         );
         assert!(body.get("reasoning").is_none());
         assert!(body.get("text").is_none());
         assert!(body.get("access_programs").is_none());
         assert_eq!(body["include"], json!([]));
-        assert_eq!(body["tools"][0]["type"], "image_generation");
+        assert_eq!(body["tools"][0]["type"], "web_search");
+    }
+
+    #[test]
+    fn images_request_headers_match_official_0_172_order() {
+        let mut provider = lite_provider();
+        provider
+            .credentials
+            .insert("account_id".into(), json!("acc-team-1"));
+        let session = NativeSession::new(&provider, BodyOperation::Http);
+        let fields =
+            images_request_fields(&provider, &session, "gpt-image-2").expect("images headers");
+        let names = fields
+            .into_vec()
+            .into_iter()
+            .map(|field| field.name)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec![
+                "version",
+                "x-codex-image-turn-id",
+                "x-codex-turn-metadata",
+                "authorization",
+                "chatgpt-account-id",
+                "content-type",
+                "originator",
+                "user-agent",
+                "accept",
+                "accept-encoding",
+                "cookie",
+                "host",
+                "content-length",
+            ]
+        );
     }
 
     #[test]
@@ -2816,7 +2915,6 @@ mod tests {
             BodyOperation::WebSocket,
             BodyOperation::Compaction,
             BodyOperation::Search,
-            BodyOperation::Image,
         ] {
             let session = NativeSession::new(&provider, operation);
             let body = project(&session, json!({"model":"gpt-6-astra", "input":[]}));
