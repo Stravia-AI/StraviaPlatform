@@ -58,89 +58,36 @@ enum ImageUsage {
     Complete,
 }
 
-fn image_generation_sse(image_usage: ImageUsage) -> String {
-    let image = json!({
-        "type": "image_generation_call",
-        "id": "ig_local",
-        "status": "completed",
-        "result": PNG,
-        "output_format": "png"
+fn image_generation_json(image_usage: ImageUsage) -> Value {
+    let mut response = json!({
+        "created": 1796832188,
+        "background": "opaque",
+        "data": [{
+            "b64_json": PNG,
+            "generation_id": "ig_local"
+        }],
+        "model": "gpt-5.4",
+        "output_format": "png",
+        "quality": "high",
+        "size": "1536x1024"
     });
-    let in_progress =
-        stravia_protocol_codec::codec::open_responses::formatter::response_resource_snapshot(
-            "resp_image",
-            "gpt-5.4",
-            "in_progress",
-            Vec::new(),
-            Value::Null,
-            Value::Null,
-            Value::Null,
-        );
-    let completed =
-        stravia_protocol_codec::codec::open_responses::formatter::response_resource_snapshot(
-            "resp_image",
-            "gpt-5.4",
-            "completed",
-            vec![image.clone()],
-            Value::Null,
-            Value::Null,
-            if !matches!(image_usage, ImageUsage::Unknown) {
-                let mut usage = json!({
-                    "input_tokens": 109,
-                    "output_tokens": 2061,
-                    "total_tokens": 2170,
-                    "input_tokens_details": {"cached_tokens": 0},
-                    "output_tokens_details": {"reasoning_tokens": 0}
-                });
-                if matches!(image_usage, ImageUsage::Complete) {
-                    usage["input_tokens_details"]["cache_write_tokens"] = json!(0);
-                } else if matches!(image_usage, ImageUsage::RequiredOnly) {
-                    usage["input_tokens_details"] = json!({});
-                    usage["output_tokens_details"] = json!({});
-                }
-                usage
-            } else {
-                Value::Null
-            },
-        );
-    let events = [
-        json!({
-            "type": "response.created",
-            "sequence_number": 0,
-            "response": in_progress
-        }),
-        json!({
-            "type": "response.output_item.added",
-            "sequence_number": 1,
-            "output_index": 0,
-            "item": {
-                "type": "image_generation_call",
-                "id": "ig_local",
-                "status": "in_progress",
-                "result": null
-            }
-        }),
-        json!({
-            "type": "response.output_item.done",
-            "sequence_number": 2,
-            "output_index": 0,
-            "item": image
-        }),
-        json!({
-            "type": "response.completed",
-            "sequence_number": 3,
-            "response": completed
-        }),
-    ];
-    let mut stream = events
-        .into_iter()
-        .map(|event| {
-            let event_type = event["type"].as_str().expect("event type");
-            format!("event: {event_type}\ndata: {event}\n\n")
-        })
-        .collect::<String>();
-    stream.push_str("data: [DONE]\n\n");
-    stream
+    if !matches!(image_usage, ImageUsage::Unknown) {
+        let mut usage = json!({
+            "input_tokens": 109,
+            "output_tokens": 2061,
+            "total_tokens": 2170,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0}
+        });
+        if matches!(image_usage, ImageUsage::Complete) {
+            usage["input_tokens_details"]["cache_write_tokens"] = json!(0);
+        } else if matches!(image_usage, ImageUsage::RequiredOnly) {
+            usage["input_tokens_details"] = json!({});
+            usage["output_tokens_details"] = json!({});
+        }
+        response["usage"] = usage;
+    }
+    response
 }
 
 async fn generation_http_fixture(
@@ -252,18 +199,13 @@ async fn generation_http_fixture_with_usage(
                     axum::Json(json!({"error":{"message":"local retry fixture","type":"rate_limit_error"}})),
                 ).into_response();
             }
-            let stream = image_generation_sse(image_usage);
-            (
-                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
-                stream,
-            )
-                .into_response()
+            axum::Json(image_generation_json(image_usage)).into_response()
         }
     };
 
     let app = axum::Router::new()
         .route("/v1/responses", axum::routing::post(parent))
-        .route("/responses", axum::routing::post(generation));
+        .route("/images/generations", axum::routing::post(generation));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind local media generation upstream");
@@ -741,12 +683,11 @@ async fn explicit_generate_executes_without_injection_permission_and_stays_platf
 
     let generation_requests = fixture.generation_requests.lock();
     assert_eq!(generation_requests.len(), 1);
-    assert_eq!(
-        generation_requests[0]["tool_choice"],
-        json!({"type": "image_generation"})
-    );
-    assert_eq!(generation_requests[0]["tools"][0]["action"], "generate");
-    assert_eq!(generation_requests[0]["tools"][0]["size"], "1536x1024");
+    assert_eq!(generation_requests[0]["model"], "gpt-5.4");
+    assert_eq!(generation_requests[0]["prompt"], "A blue square");
+    assert_eq!(generation_requests[0]["size"], "1536x1024");
+    assert_eq!(generation_requests[0]["quality"], "high");
+    assert_eq!(generation_requests[0]["background"], "opaque");
 }
 
 #[tokio::test]

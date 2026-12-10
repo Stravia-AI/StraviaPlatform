@@ -1924,7 +1924,10 @@ async fn antigravity_foreign_thought_signature_rejection_strips_only_foreign_and
             transparent_injection_enabled: false,
             transparent_injections: Default::default(),
             allow_all_models: None,
-            model_ids: vec![foreign_route.id.clone().into(), target_route.id.clone().into()],
+            model_ids: vec![
+                foreign_route.id.clone().into(),
+                target_route.id.clone().into(),
+            ],
             spend_limit: None,
         })
         .await?;

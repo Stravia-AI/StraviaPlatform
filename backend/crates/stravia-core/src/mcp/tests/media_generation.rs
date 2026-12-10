@@ -8,23 +8,10 @@ use std::time::Duration;
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
-fn response_resource(status: &str, output: Value) -> Value {
-    json!({
-        "id":"resp_generation","object":"response","created_at":1789862400,
-        "completed_at":null,"status":status,"incomplete_details":null,"model":"gpt-5.4",
-        "previous_response_id":null,"instructions":null,"output":output,"error":null,
-        "tools":[],"tool_choice":"auto","truncation":"disabled","parallel_tool_calls":true,
-        "text":{"format":{"type":"text"}},"top_p":1.0,"presence_penalty":0.0,"frequency_penalty":0.0,
-        "top_logprobs":0,"temperature":1.0,"reasoning":null,
-        "usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}},
-        "max_output_tokens":null,"max_tool_calls":null,"store":false,"background":false,
-        "service_tier":"default","metadata":{},"safety_identifier":null,"prompt_cache_key":null
-    })
-}
-
 struct GenerationApp {
     app: TestApp,
     requests: Arc<parking_lot::Mutex<Vec<Value>>>,
+    paths: Arc<parking_lot::Mutex<Vec<String>>>,
     upstream: tokio::task::JoinHandle<()>,
     route_id: String,
     replies: Arc<parking_lot::Mutex<VecDeque<GenerationReply>>>,
@@ -41,42 +28,29 @@ enum GenerationReply {
 }
 
 fn generated_item(encoded: &str) -> Value {
-    json!({"type":"image_generation_call","id":"ig_1","status":"completed","result":encoded,"output_format":"png"})
+    json!({"b64_json":encoded,"generation_id":"ig_1"})
 }
 
 fn generation_response(images: Vec<Value>, without_usage: bool) -> axum::response::Response {
-    let mut created = response_resource("in_progress", json!([]));
-    let mut completed = response_resource("completed", json!(images));
-    if without_usage {
-        created["usage"] = Value::Null;
-        completed["usage"] = Value::Null;
+    let mut body = json!({
+        "created": 1796832188,
+        "background": "opaque",
+        "data": images,
+        "model": "gpt-5.4",
+        "output_format": "png",
+        "quality": "auto",
+        "size": "auto"
+    });
+    if !without_usage {
+        body["usage"] = json!({
+            "input_tokens": 10,
+            "output_tokens": 20,
+            "total_tokens": 30,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0}
+        });
     }
-    let mut events =
-        vec![json!({"type":"response.created","sequence_number":0,"response":created})];
-    for (index, image) in images.into_iter().enumerate() {
-        events.push(json!({"type":"response.output_item.added","sequence_number":events.len(),"output_index":index,"item":{"type":"image_generation_call","id":image["id"],"status":"in_progress","result":null}}));
-        for phase in ["in_progress", "generating", "completed"] {
-            events.push(json!({"type":format!("response.image_generation_call.{phase}"),"sequence_number":events.len(),"output_index":index,"item_id":image["id"]}));
-        }
-        events.push(json!({"type":"response.output_item.done","sequence_number":events.len(),"output_index":index,"item":image}));
-    }
-    events.push(
-        json!({"type":"response.completed","sequence_number":events.len(),"response":completed}),
-    );
-    let body: String = events
-        .iter()
-        .map(|event| {
-            format!(
-                "event: {}\ndata: {event}\n\n",
-                event["type"].as_str().unwrap()
-            )
-        })
-        .collect();
-    (
-        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
-        body,
-    )
-        .into_response()
+    axum::Json(body).into_response()
 }
 
 impl Drop for GenerationApp {
@@ -92,51 +66,55 @@ async fn generation_app() -> GenerationApp {
         .expect("Codex vendor plugin");
     let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let observed = requests.clone();
+    let paths = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let observed_paths = paths.clone();
     let replies = Arc::new(parking_lot::Mutex::new(VecDeque::new()));
     let queued = replies.clone();
     let entered = Arc::new(tokio::sync::Notify::new());
     let notified = entered.clone();
-    let upstream = axum::Router::new().route(
-        "/responses",
-        axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
-            let observed = observed.clone();
-            let queued = queued.clone();
-            let notified = notified.clone();
-            async move {
-                observed.lock().push(request);
-                notified.notify_one();
-                let reply = queued.lock().pop_front();
-                match reply {
-                    Some(GenerationReply::Images(images)) => generation_response(images, false),
-                    Some(GenerationReply::Status(status, message)) => (
-                        status,
-                        axum::Json(json!({"error":{"message":message,"type":"server_error"}})),
-                    )
-                        .into_response(),
-                    Some(GenerationReply::Disconnect) => axum::response::Response::builder()
-                        .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
-                        .body(axum::body::Body::from_stream(futures::stream::once(
-                            async {
-                                Err::<Bytes, _>(std::io::Error::new(
-                                    std::io::ErrorKind::ConnectionReset,
-                                    "accepted request lost before output",
-                                ))
-                            },
-                        )))
-                        .unwrap(),
-                    Some(GenerationReply::Hold) => futures::future::pending().await,
-                    Some(GenerationReply::CompleteAfter(release)) => {
-                        release.await.expect("release controlled generation");
-                        generation_response(vec![generated_item(PNG)], false)
-                    }
-                    Some(GenerationReply::WithoutUsage) => {
-                        generation_response(vec![generated_item(PNG)], true)
-                    }
-                    None => generation_response(vec![generated_item(PNG)], false),
+    let handler = move |uri: axum::http::Uri, axum::Json(request): axum::Json<Value>| {
+        let observed = observed.clone();
+        let observed_paths = observed_paths.clone();
+        let queued = queued.clone();
+        let notified = notified.clone();
+        async move {
+            observed.lock().push(request);
+            observed_paths.lock().push(uri.path().to_owned());
+            notified.notify_one();
+            let reply = queued.lock().pop_front();
+            match reply {
+                Some(GenerationReply::Images(images)) => generation_response(images, false),
+                Some(GenerationReply::Status(status, message)) => (
+                    status,
+                    axum::Json(json!({"error":{"message":message,"type":"server_error"}})),
+                )
+                    .into_response(),
+                Some(GenerationReply::Disconnect) => axum::response::Response::builder()
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from_stream(futures::stream::once(
+                        async {
+                            Err::<Bytes, _>(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionReset,
+                                "accepted request lost before output",
+                            ))
+                        },
+                    )))
+                    .unwrap(),
+                Some(GenerationReply::Hold) => futures::future::pending().await,
+                Some(GenerationReply::CompleteAfter(release)) => {
+                    release.await.expect("release controlled generation");
+                    generation_response(vec![generated_item(PNG)], false)
                 }
+                Some(GenerationReply::WithoutUsage) => {
+                    generation_response(vec![generated_item(PNG)], true)
+                }
+                None => generation_response(vec![generated_item(PNG)], false),
             }
-        }),
-    );
+        }
+    };
+    let upstream = axum::Router::new()
+        .route("/images/generations", axum::routing::post(handler.clone()))
+        .route("/images/edits", axum::routing::post(handler));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
@@ -243,6 +221,7 @@ async fn generation_app() -> GenerationApp {
     GenerationApp {
         app,
         requests,
+        paths,
         upstream,
         route_id: route.model_id.into(),
         replies,
@@ -1051,12 +1030,13 @@ async fn uploaded_references_keep_order_and_do_not_forward_source_identities() {
     let result = call_generate(&client, json!({"type":"image","input":{"prompt":"Use image 1 layout and image 2 colors","reference_images":[first_ref,second_ref]}})).await;
     assert_ne!(result.is_error, Some(true), "{result:?}");
     let requests = fixture.requests.lock();
-    let images: Vec<&str> = requests[0]["input"]
+    let paths = fixture.paths.lock();
+    assert_eq!(paths.as_slice(), ["/images/edits"]);
+    let images: Vec<&str> = requests[0]["images"]
         .as_array()
         .unwrap()
         .iter()
-        .flat_map(|item| item["content"].as_array().into_iter().flatten())
-        .filter_map(|content| content["image_url"].as_str())
+        .filter_map(|item| item["image_url"].as_str())
         .collect();
     let expected: Vec<String> = [first, second]
         .iter()
@@ -1068,10 +1048,8 @@ async fn uploaded_references_keep_order_and_do_not_forward_source_identities() {
         })
         .collect();
     assert_eq!(images, expected);
-    assert!(
-        requests[0]["tools"][0].get("size").is_none(),
-        "omitted preferences must stay omitted"
-    );
+    assert_eq!(requests[0]["size"], "auto");
+    assert_eq!(requests[0]["quality"], "auto");
 }
 
 #[tokio::test]
@@ -1167,7 +1145,7 @@ async fn unusable_completed_outputs_are_errors_not_regeneration_requests() {
     let fixture = generation_app().await;
     let client = connect(&fixture.app).await;
     let mut extra = generated_item(PNG);
-    extra["id"] = json!("ig_2");
+    extra["generation_id"] = json!("ig_2");
     for images in [
         vec![],
         vec![generated_item("bm90LWFuLWltYWdl")],
@@ -1453,19 +1431,17 @@ async fn generated_image_downloads_real_bytes_and_can_be_edited() {
     .await;
     assert_ne!(edited.is_error, Some(true), "{edited:?}");
     let requests = fixture.requests.lock();
+    let paths = fixture.paths.lock();
     assert_eq!(requests.len(), 2);
+    assert_eq!(paths.as_slice(), ["/images/generations", "/images/edits"]);
+    assert_eq!(requests[0]["model"], "gpt-5.4");
+    assert_eq!(requests[0]["size"], "1536x1024");
+    assert_eq!(requests[0]["quality"], "high");
+    assert_eq!(requests[0]["background"], "opaque");
+    assert!(requests[0].get("images").is_none());
     assert_eq!(
-        requests[0]["tool_choice"],
-        json!({"type":"image_generation"})
-    );
-    assert_eq!(requests[0]["tools"][0]["action"], "generate");
-    assert_eq!(requests[0]["tools"][0]["size"], "1536x1024");
-    assert_eq!(requests[0]["tools"][0]["quality"], "high");
-    assert_eq!(requests[1]["tools"][0]["action"], "edit");
-    assert!(
-        requests[1]
-            .to_string()
-            .contains(&format!("data:image/png;base64,{PNG}"))
+        requests[1]["images"],
+        json!([{"image_url": format!("data:image/png;base64,{PNG}")}])
     );
     assert!(!requests[1].to_string().contains("sa:"));
     assert!(!requests[1].to_string().contains("stravia://artifacts/"));

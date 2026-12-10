@@ -639,9 +639,12 @@ fn decode_event(
     }
     let mut value: Value = serde_json::from_slice(payload)
         .map_err(|_| invalid_upstream("Antigravity stream contained invalid JSON"))?;
-    if let Some(error) =
-        inference_response_error(&value, headers, *emitted_output, protected_reasoning_untrusted)
-    {
+    if let Some(error) = inference_response_error(
+        &value,
+        headers,
+        *emitted_output,
+        protected_reasoning_untrusted,
+    ) {
         return Err(error);
     }
     let mut inner = value.get_mut("response").map(Value::take).unwrap_or(value);

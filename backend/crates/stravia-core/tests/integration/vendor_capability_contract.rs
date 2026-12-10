@@ -5013,18 +5013,23 @@ async fn manually_installed_codex_component_reuses_one_connection_for_search_and
     assert_eq!(searched.report.sources[0].url, SOURCE_URL);
 
     upstream
-        .push_responses_stream(json!({
-            "id":"resp_image_fixture",
-            "status":"completed",
-            "output":[{
-                "type":"image_generation_call",
-                "id":"image_fixture",
-                "status":"completed",
-                "result":PNG_BASE64,
-                "output_format":"png"
-            }],
-            "usage":{"input_tokens":4,"output_tokens":6,"total_tokens":10}
-        }))
+        .push_json(
+            "/images/generations",
+            StatusCode::OK,
+            json!({
+                "created": 1796832188,
+                "background": "opaque",
+                "data": [{
+                    "b64_json": PNG_BASE64,
+                    "generation_id": "image_fixture"
+                }],
+                "model": "gpt-5.4",
+                "output_format": "png",
+                "quality": "auto",
+                "size": "auto",
+                "usage": {"input_tokens": 4, "output_tokens": 6, "total_tokens": 10}
+            }),
+        )
         .await;
     let client = harness.connect().await;
     let generated = call_generate(
@@ -5042,18 +5047,23 @@ async fn manually_installed_codex_component_reuses_one_connection_for_search_and
         .to_owned();
 
     upstream
-        .push_responses_stream(json!({
-            "id":"resp_edit_fixture",
-            "status":"completed",
-            "output":[{
-                "type":"image_generation_call",
-                "id":"image_edit_fixture",
-                "status":"completed",
-                "result":PNG_BASE64,
-                "output_format":"png"
-            }],
-            "usage":{"input_tokens":7,"output_tokens":6,"total_tokens":13}
-        }))
+        .push_json(
+            "/images/edits",
+            StatusCode::OK,
+            json!({
+                "created": 1796832189,
+                "background": "opaque",
+                "data": [{
+                    "b64_json": PNG_BASE64,
+                    "generation_id": "image_edit_fixture"
+                }],
+                "model": "gpt-5.4",
+                "output_format": "png",
+                "quality": "auto",
+                "size": "auto",
+                "usage": {"input_tokens": 7, "output_tokens": 6, "total_tokens": 13}
+            }),
+        )
         .await;
     let edited = call_generate(
         &client,
@@ -5112,43 +5122,70 @@ async fn manually_installed_codex_component_reuses_one_connection_for_search_and
 
     let requests = upstream.requests().await;
     assert_eq!(requests.len(), 6);
-    assert!(requests.iter().all(|request| request.path == "/responses"));
+    let paths: Vec<&str> = requests
+        .iter()
+        .map(|request| request.path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "/responses",
+            "/responses",
+            "/responses",
+            "/images/generations",
+            "/images/edits",
+            "/responses",
+        ]
+    );
+    let spoofed = [
+        "shared-client-session",
+        "lower-priority-client-session",
+        "spoofed-session",
+        "spoofed-thread",
+        "raw-window",
+        "spoofed-window",
+    ];
+    let mut turn_ids = Vec::with_capacity(requests.len());
     for request in &requests {
-        for (header, key) in [
-            ("session-id", "session_id"),
-            ("thread-id", "thread_id"),
-            ("x-codex-window-id", "x-codex-window-id"),
-            ("x-codex-turn-metadata", "x-codex-turn-metadata"),
-        ] {
-            let identity = request.headers[header].to_str()?;
-            assert_eq!(request.body["client_metadata"][key], identity);
-            assert!(
-                ![
-                    "shared-client-session",
-                    "lower-priority-client-session",
-                    "spoofed-session",
-                    "spoofed-thread",
-                    "raw-window",
-                    "spoofed-window"
-                ]
-                .contains(&identity)
+        let turn: Value = serde_json::from_str(request.headers["x-codex-turn-metadata"].to_str()?)?;
+        for field in ["session_id", "thread_id", "window_id"] {
+            let identity = turn[field].as_str().expect("turn metadata identity");
+            assert!(!spoofed.contains(&identity));
+        }
+        let turn_id = turn["turn_id"].as_str().expect("turn_id").to_owned();
+        assert_ne!(turn_id, "spoofed-turn");
+        assert!(turn.get("custom_hint").is_none());
+        if request.path == "/responses" {
+            for (header, key) in [
+                ("session-id", "session_id"),
+                ("thread-id", "thread_id"),
+                ("x-codex-window-id", "x-codex-window-id"),
+                ("x-codex-turn-metadata", "x-codex-turn-metadata"),
+            ] {
+                let identity = request.headers[header].to_str()?;
+                assert_eq!(request.body["client_metadata"][key], identity);
+                assert!(!spoofed.contains(&identity));
+            }
+            assert_eq!(
+                turn["session_id"],
+                request.body["client_metadata"]["session_id"]
+            );
+            assert_eq!(
+                turn["thread_id"],
+                request.body["client_metadata"]["thread_id"]
+            );
+            assert_eq!(
+                turn["window_id"],
+                request.body["client_metadata"]["x-codex-window-id"]
+            );
+            assert_eq!(turn["turn_id"], request.body["client_metadata"]["turn_id"]);
+        } else {
+            assert_eq!(
+                request.headers["x-codex-image-turn-id"].to_str()?,
+                turn_id.as_str()
             );
         }
-        let turn: Value = serde_json::from_str(request.headers["x-codex-turn-metadata"].to_str()?)?;
-        assert_eq!(
-            turn["session_id"],
-            request.body["client_metadata"]["session_id"]
-        );
-        assert_eq!(
-            turn["thread_id"],
-            request.body["client_metadata"]["thread_id"]
-        );
-        assert_eq!(
-            turn["window_id"],
-            request.body["client_metadata"]["x-codex-window-id"]
-        );
-        assert_eq!(turn["turn_id"], request.body["client_metadata"]["turn_id"]);
-        assert_ne!(turn["turn_id"], "spoofed-turn");
+        turn_ids.push(turn_id);
         assert!(!request.headers.contains_key("session_id"));
         assert!(!request.headers.contains_key("x-session-id"));
         assert!(!request.headers.contains_key("idempotency-key"));
@@ -5165,26 +5202,30 @@ async fn manually_installed_codex_component_reuses_one_connection_for_search_and
     assert_eq!(infer_turn["installation_id"], installation_id);
     assert!(infer_turn.get("custom_hint").is_none());
     for request in &requests {
-        assert_eq!(
-            request.body["client_metadata"]["x-codex-installation-id"],
-            installation_id
-        );
+        let turn: Value = serde_json::from_str(request.headers["x-codex-turn-metadata"].to_str()?)?;
+        assert_eq!(turn["installation_id"], installation_id);
         assert!(!request.headers.contains_key("x-codex-installation-id"));
-        assert_eq!(
-            request
-                .headers
-                .get("x-codex-beta-features")
-                .and_then(|value| value.to_str().ok()),
-            Some("remote_compaction_v2"),
-            "client beta features never reach upstream"
-        );
-        assert_ne!(
-            request
-                .headers
-                .get("x-codex-turn-state")
-                .and_then(|value| value.to_str().ok()),
-            Some("native-turn-state")
-        );
+        if request.path == "/responses" {
+            assert_eq!(
+                request.body["client_metadata"]["x-codex-installation-id"],
+                installation_id
+            );
+            assert_eq!(
+                request
+                    .headers
+                    .get("x-codex-beta-features")
+                    .and_then(|value| value.to_str().ok()),
+                Some("remote_compaction_v2"),
+                "client beta features never reach upstream"
+            );
+            assert_ne!(
+                request
+                    .headers
+                    .get("x-codex-turn-state")
+                    .and_then(|value| value.to_str().ok()),
+                Some("native-turn-state")
+            );
+        }
     }
     for header in ["session-id", "thread-id", "x-codex-window-id"] {
         assert_eq!(
@@ -5193,12 +5234,9 @@ async fn manually_installed_codex_component_reuses_one_connection_for_search_and
         );
         assert_ne!(requests[0].headers[header], requests[5].headers[header]);
     }
-    for (index, request) in requests.iter().enumerate() {
-        for earlier in &requests[..index] {
-            assert_ne!(
-                request.body["client_metadata"]["turn_id"],
-                earlier.body["client_metadata"]["turn_id"]
-            );
+    for (index, turn_id) in turn_ids.iter().enumerate() {
+        for earlier in &turn_ids[..index] {
+            assert_ne!(turn_id, earlier);
         }
     }
     assert_eq!(
@@ -5255,25 +5293,18 @@ async fn manually_installed_codex_component_reuses_one_connection_for_search_and
             .is_some_and(|tools| { tools.iter().any(|tool| tool["type"] == "web_search") })
     );
     assert_eq!(requests[3].body["model"], "gpt-5.4");
-    assert!(requests[3].body["tools"].as_array().is_some_and(|tools| {
-        tools
-            .iter()
-            .any(|tool| tool["type"] == "image_generation" && tool["action"] == "generate")
-    }));
+    assert_eq!(requests[3].body["prompt"], "Codex hosted image");
+    assert_eq!(requests[3].body["background"], "opaque");
+    assert_eq!(requests[3].body["size"], "auto");
+    assert_eq!(requests[3].body["quality"], "auto");
+    assert!(requests[3].body.get("images").is_none());
     assert_eq!(requests[4].body["model"], "gpt-5.4");
-    assert!(requests[4].body["tools"].as_array().is_some_and(|tools| {
-        tools
-            .iter()
-            .any(|tool| tool["type"] == "image_generation" && tool["action"] == "edit")
-    }));
-    let edit_images: Vec<_> = requests[4].body["input"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|item| item["content"].as_array().into_iter().flatten())
-        .filter_map(|content| content["image_url"].as_str())
-        .collect();
-    assert_eq!(edit_images, [format!("data:image/png;base64,{PNG_BASE64}")]);
+    assert_eq!(requests[4].body["prompt"], "Edit the owned Codex image");
+    assert_eq!(requests[4].body["background"], "opaque");
+    assert_eq!(
+        requests[4].body["images"],
+        json!([{"image_url": format!("data:image/png;base64,{PNG_BASE64}")}])
+    );
     Ok(())
 }
 

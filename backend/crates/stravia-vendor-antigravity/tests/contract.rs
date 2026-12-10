@@ -5289,13 +5289,7 @@ async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
             axum::routing::post(move || {
                 let ct = content_type_owned.clone();
                 let b = body_owned.clone();
-                async move {
-                    (
-                        status,
-                        [(axum::http::header::CONTENT_TYPE, ct)],
-                        b,
-                    )
-                }
+                async move { (status, [(axum::http::header::CONTENT_TYPE, ct)], b) }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5388,51 +5382,49 @@ async fn aicode_classifies_protected_reasoning_rejection_and_hidden_summary_inje
     let captured_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
     let captured_srv = Arc::clone(&captured_body);
 
-    let app = Router::new().fallback(
-        move |headers: HeaderMap, uri: OriginalUri, body: Bytes| {
-            let captured_srv = Arc::clone(&captured_srv);
-            async move {
-                let host = headers
-                    .get("x-captured-host")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default();
-                match (host, uri.path()) {
-                    ("aicode.googleapis.com", "/v1alpha:fetchConfig") => axum::Json(json!({
-                        "availableExperiences": [{
-                            "name": "gemini-4-neon-high",
-                            "model": {
-                                "modelId": "gemini-4-neon-high",
-                                "displayName": "Gemini 4 Neon",
-                                "supportsThinking": true
+    let app = Router::new().fallback(move |headers: HeaderMap, uri: OriginalUri, body: Bytes| {
+        let captured_srv = Arc::clone(&captured_srv);
+        async move {
+            let host = headers
+                .get("x-captured-host")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            match (host, uri.path()) {
+                ("aicode.googleapis.com", "/v1alpha:fetchConfig") => axum::Json(json!({
+                    "availableExperiences": [{
+                        "name": "gemini-4-neon-high",
+                        "model": {
+                            "modelId": "gemini-4-neon-high",
+                            "displayName": "Gemini 4 Neon",
+                            "supportsThinking": true
+                        }
+                    }],
+                    "agySurfaceConfig": {"migrationEnabled": true}
+                }))
+                .into_response(),
+                ("aicode.googleapis.com", "/v1alpha:fetchLicenses") => axum::Json(json!({
+                    "licenses": [{"userTier": "g1-pro-tier", "tierDisplayName": "Google AI Pro"}]
+                }))
+                .into_response(),
+                ("aicode.googleapis.com", "/v1alpha:streamGenerateContent") => {
+                    let parsed: Value = serde_json::from_slice(&body).unwrap();
+                    *captured_srv.lock() = Some(parsed);
+                    (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(json!({
+                            "error": {
+                                "code": 400,
+                                "status": "INVALID_ARGUMENT",
+                                "message": "Invalid thought signature."
                             }
-                        }],
-                        "agySurfaceConfig": {"migrationEnabled": true}
-                    }))
-                    .into_response(),
-                    ("aicode.googleapis.com", "/v1alpha:fetchLicenses") => axum::Json(json!({
-                        "licenses": [{"userTier": "g1-pro-tier", "tierDisplayName": "Google AI Pro"}]
-                    }))
-                    .into_response(),
-                    ("aicode.googleapis.com", "/v1alpha:streamGenerateContent") => {
-                        let parsed: Value = serde_json::from_slice(&body).unwrap();
-                        *captured_srv.lock() = Some(parsed);
-                        (
-                            StatusCode::BAD_REQUEST,
-                            axum::Json(json!({
-                                "error": {
-                                    "code": 400,
-                                    "status": "INVALID_ARGUMENT",
-                                    "message": "Invalid thought signature."
-                                }
-                            })),
-                        )
-                            .into_response()
-                    }
-                    _ => StatusCode::NOT_FOUND.into_response(),
+                        })),
+                    )
+                        .into_response()
                 }
+                _ => StatusCode::NOT_FOUND.into_response(),
             }
-        },
-    );
+        }
+    });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let services = Arc::new(DualStackServices {
         root: format!("http://{}", listener.local_addr().unwrap()),
