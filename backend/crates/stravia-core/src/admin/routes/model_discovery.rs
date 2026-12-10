@@ -196,9 +196,13 @@ pub(super) async fn discover_provider_models(
                     provider_id: provider_id.to_owned(),
                 });
             }
+            let catalog_id = prepared
+                .descriptor()
+                .effective_catalog_id(Some(prepared.provider().channel.as_str()))
+                .map(str::to_owned);
             return Ok(DiscoveredModels {
                 models: models.into_values().collect(),
-                catalog_id: prepared.descriptor().catalog_id.clone(),
+                catalog_id,
                 publications,
             });
         };

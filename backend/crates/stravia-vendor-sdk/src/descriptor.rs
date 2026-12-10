@@ -239,6 +239,12 @@ pub enum StaticProtocol {
 pub struct ChannelDescriptor {
     /// Stable channel id within the vendor (e.g. `"default"`, `"oauth"`).
     pub id: String,
+    /// Optional Provider Catalog scope id for this channel (e.g. `"google"`
+    /// when a dedicated multi-channel vendor wants one channel's model
+    /// discovery to enrich from an upstream catalog scope without changing the
+    /// provider's directory identity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_id: Option<String>,
     /// Human-facing name.
     pub name: LocalizedText,
     pub description: Option<LocalizedText>,
@@ -665,6 +671,27 @@ pub struct VendorDescriptor {
 /// Maximum number of transport shapes declared by one component.
 pub const MAX_EGRESS_SHAPES: usize = 64;
 
+impl ProviderDescriptor {
+    /// Resolve the effective catalog provider scope id for a channel, falling
+    /// back from the selected channel's `catalog_id` to the provider-level
+    /// `catalog_id`. Blank values are treated as unset.
+    pub fn effective_catalog_id(&self, channel_id: Option<&str>) -> Option<&str> {
+        let channel_catalog_id = channel_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .and_then(|id| self.channels.iter().find(|declared| declared.id == id))
+            .and_then(|declared| declared.catalog_id.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        channel_catalog_id.or_else(|| {
+            self.catalog_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+    }
+}
+
 impl VendorDescriptor {
     /// Find the complete profile owned for `provider_id`.
     pub fn provider(&self, provider_id: &str) -> Option<&ProviderDescriptor> {
@@ -688,6 +715,7 @@ mod tests {
             description: None,
             channels: vec![ChannelDescriptor {
                 id: "default".into(),
+                catalog_id: None,
                 name: LocalizedText::english("Default"),
                 description: None,
                 auth: None,
@@ -886,5 +914,40 @@ mod tests {
             }
         });
         assert!(serde_json::from_value::<VendorDescriptor>(old).is_err());
+    }
+
+    #[test]
+    fn effective_catalog_id_prefers_channel_over_provider_and_ignores_blanks() {
+        let mut profile = provider("antigravity");
+        profile.catalog_id = Some("provider-scope".into());
+        let mut ultra = profile.channels[0].clone();
+        ultra.id = "google-ai-ultra".into();
+        ultra.catalog_id = Some("google".into());
+        let mut blank = profile.channels[0].clone();
+        blank.id = "blank".into();
+        blank.catalog_id = Some("   ".into());
+        profile.channels.push(ultra);
+        profile.channels.push(blank);
+
+        assert_eq!(
+            profile.effective_catalog_id(Some("google-ai-ultra")),
+            Some("google")
+        );
+        assert_eq!(
+            profile.effective_catalog_id(Some("default")),
+            Some("provider-scope")
+        );
+        assert_eq!(
+            profile.effective_catalog_id(Some("blank")),
+            Some("provider-scope")
+        );
+        assert_eq!(profile.effective_catalog_id(None), Some("provider-scope"));
+
+        profile.catalog_id = None;
+        assert_eq!(profile.effective_catalog_id(Some("default")), None);
+        assert_eq!(
+            profile.effective_catalog_id(Some("google-ai-ultra")),
+            Some("google")
+        );
     }
 }

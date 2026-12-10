@@ -692,6 +692,7 @@ fn channel(
 ) -> ChannelDescriptor {
     ChannelDescriptor {
         id: id.to_owned(),
+        catalog_id: None,
         name: crate::messages::default_channel(),
         description: None,
         auth: None,

@@ -40,6 +40,7 @@ fn openai_descriptor() -> ProviderDescriptor {
         description: Some("OpenAI API-key integration for ordinary API endpoints.".into()),
         channels: vec![ChannelDescriptor {
             id: DEFAULT_CHANNEL.into(),
+            catalog_id: None,
             name: crate::messages::openai_api_channel(),
             description: Some(crate::messages::openai_api_channel_description()),
             auth: None,

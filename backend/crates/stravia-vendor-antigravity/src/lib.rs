@@ -112,6 +112,7 @@ pub fn descriptor() -> VendorDescriptor {
             channels: vec![
                 ChannelDescriptor {
                     id: CHANNEL.into(),
+                    catalog_id: None,
                     name: messages::channel_oauth(),
                     description: Some(messages::channel_description()),
                     auth: Some(AuthDescriptor {
@@ -139,6 +140,7 @@ pub fn descriptor() -> VendorDescriptor {
                 },
                 ChannelDescriptor {
                     id: GOOGLE_AI_ULTRA_CHANNEL.into(),
+                    catalog_id: Some("google".into()),
                     name: messages::channel_google_ai_ultra(),
                     description: Some(messages::channel_google_ai_ultra_description()),
                     auth: Some(AuthDescriptor {
