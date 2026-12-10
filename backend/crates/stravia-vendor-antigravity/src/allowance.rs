@@ -382,7 +382,7 @@ fn merge<T>(
     Some(())
 }
 
-pub(crate) fn decimal(value: f64) -> String {
+fn decimal(value: f64) -> String {
     // 上游 proto float 的百分比保留六位小数，避免 30.000000000000004 一类展示噪声。
     let formatted = format!("{value:.6}");
     // 极小的真实剩余额度不能因展示舍入变成耗尽，极小使用量也不能变成零。

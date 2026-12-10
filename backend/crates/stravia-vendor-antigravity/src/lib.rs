@@ -14,7 +14,6 @@ mod opencode_prompt;
 mod prompt_filter;
 mod search;
 mod selector;
-mod ultra_allowance;
 mod ultra_auth;
 mod ultra_catalog;
 mod ultra_wire;
@@ -80,7 +79,6 @@ pub fn descriptor() -> VendorDescriptor {
         Capability::Infer,
         Capability::AuthOauth,
         Capability::ModelDiscovery,
-        Capability::Allowance,
         Capability::ConfigValidation,
     ]);
     let capabilities: BTreeSet<Capability> = oauth_capabilities
@@ -553,13 +551,6 @@ pub fn execute(
                 request: _,
             },
         ) => ultra_catalog::discover(host, &provider).map(OperationOutput::Discover),
-        (
-            Route::GoogleAiUltra,
-            OperationInput::Allowance {
-                provider,
-                request: _,
-            },
-        ) => ultra_allowance::execute(host, &provider).map(OperationOutput::Allowance),
         _ => Err(common::unsupported(operation.as_str(), VENDOR_ID, channel)),
     }
 }

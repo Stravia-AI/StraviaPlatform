@@ -1455,7 +1455,7 @@ fn process_sse_event(
 
 // ── Error classification (aligned with OpenCode `google-ai-plan.ts`) ─────────
 
-pub(crate) fn classify_http_error(status: u16, headers: &Fields, body: &[u8]) -> PluginError {
+fn classify_http_error(status: u16, headers: &Fields, body: &[u8]) -> PluginError {
     let retry_after = parse_retry_after_header(headers);
     let raw = String::from_utf8_lossy(body);
     let parsed = parse_google_error_body(&raw);
