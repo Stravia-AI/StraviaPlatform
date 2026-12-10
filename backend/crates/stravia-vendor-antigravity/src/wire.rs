@@ -349,13 +349,12 @@ pub(crate) fn infer(
     align_model_thought_signatures(&mut body, is_claude);
     strip_unsigned_thoughts(&mut body);
     validate_contents_ending(&body)?;
-    let include_thoughts = body
-        .pointer("/generationConfig/thinkingConfig/includeThoughts")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let thinking_enabled = body
+        .as_object()
+        .is_some_and(thinking_config_enables_thinking);
     if client::is_google_managed_root(&provider)
         && !is_claude
-        && include_thoughts
+        && thinking_enabled
         && (gemini::supports_imported_tool_history(&canonical_model)
             || gemini::supports_imported_tool_history(&model)
             || selector_supports_thinking == Some(true)
@@ -381,6 +380,11 @@ pub(crate) fn infer(
     let steps = lifecycle_labels.last_step_index.saturating_add(1);
     let labels = RequestLabels::new(lifecycle_labels, model_enum);
     let label_request_id = labels.request_id.clone();
+    let protected_reasoning_untrusted = provider
+        .operation_metadata
+        .get("protected_reasoning_untrusted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let result = (|| {
         match resolved_backend {
             crate::aicode::ResolvedBackend::Aicode { forced, mut state } => {
@@ -394,6 +398,7 @@ pub(crate) fn infer(
                     &labels_json,
                     forced,
                     tool_name_map.as_ref(),
+                    protected_reasoning_untrusted,
                     &mut state,
                 )? {
                     crate::aicode::InferOutcome::Completed(response, terminal_deltas) => {
@@ -442,7 +447,12 @@ pub(crate) fn infer(
                 body: bytes,
             },
         )?;
-        read_inference_response(host, response, tool_name_map.as_ref())
+        read_inference_response(
+            host,
+            response,
+            tool_name_map.as_ref(),
+            protected_reasoning_untrusted,
+        )
     })();
     reservation.finish(
         result
@@ -475,6 +485,7 @@ pub(crate) fn read_inference_response(
     host: &GuestHost,
     response: stravia_vendor_sdk::HttpResponse,
     tool_name_map: Option<&crate::acp::ToolNameMap>,
+    protected_reasoning_untrusted: bool,
 ) -> Result<
     (
         AiResponse,
@@ -487,7 +498,13 @@ pub(crate) fn read_inference_response(
     let headers = response.headers()?;
     if !(200..300).contains(&status) {
         let bytes = read_http_body(&response, MAX_EVENT)?;
-        return Err(client::upstream_error(status, &headers, &bytes));
+        return Err(client::inference_upstream_error(
+            status,
+            &headers,
+            &bytes,
+            false,
+            protected_reasoning_untrusted,
+        ));
     }
     let streaming = headers.iter().any(|field| {
         field.name.eq_ignore_ascii_case("content-type")
@@ -499,7 +516,9 @@ pub(crate) fn read_inference_response(
         let bytes = read_http_body(&response, MAX_BODY)?;
         let mut value: Value = serde_json::from_slice(&bytes)
             .map_err(|_| invalid_upstream("Antigravity returned invalid JSON"))?;
-        if let Some(error) = response_error(&value, &headers) {
+        if let Some(error) =
+            inference_response_error(&value, &headers, false, protected_reasoning_untrusted)
+        {
             return Err(error);
         }
         let mut inner = value.get_mut("response").map(Value::take).unwrap_or(value);
@@ -543,6 +562,7 @@ pub(crate) fn read_inference_response(
                 payload,
                 &headers,
                 tool_name_map,
+                protected_reasoning_untrusted,
             )
         })?;
     }
@@ -558,6 +578,7 @@ pub(crate) fn read_inference_response(
             payload,
             &headers,
             tool_name_map,
+            protected_reasoning_untrusted,
         )
     })?;
     let deltas = decoder
@@ -611,13 +632,16 @@ fn decode_event(
     payload: &[u8],
     headers: &stravia_vendor_sdk::net::Fields,
     tool_name_map: Option<&crate::acp::ToolNameMap>,
+    protected_reasoning_untrusted: bool,
 ) -> Result<(), PluginError> {
     if payload == b"[DONE]" {
         return Ok(());
     }
     let mut value: Value = serde_json::from_slice(payload)
         .map_err(|_| invalid_upstream("Antigravity stream contained invalid JSON"))?;
-    if let Some(error) = response_error(&value, headers) {
+    if let Some(error) =
+        inference_response_error(&value, headers, *emitted_output, protected_reasoning_untrusted)
+    {
         return Err(error);
     }
     let mut inner = value.get_mut("response").map(Value::take).unwrap_or(value);
@@ -790,6 +814,30 @@ pub(crate) fn response_error(
         status,
         headers,
         &serde_json::to_vec(&json!({"error": error})).expect("JSON value encodes"),
+    ))
+}
+
+fn inference_response_error(
+    value: &Value,
+    headers: &stravia_vendor_sdk::net::Fields,
+    emitted_output: bool,
+    protected_reasoning_untrusted: bool,
+) -> Option<PluginError> {
+    let error = value
+        .get("error")
+        .or_else(|| value.pointer("/response/error"))?;
+    let status = error
+        .get("code")
+        .and_then(Value::as_u64)
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|value| (400..600).contains(value))
+        .unwrap_or(502);
+    Some(client::inference_upstream_error(
+        status,
+        headers,
+        &serde_json::to_vec(&json!({"error": error})).expect("JSON value encodes"),
+        emitted_output,
+        protected_reasoning_untrusted,
     ))
 }
 

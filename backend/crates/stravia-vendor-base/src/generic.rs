@@ -421,39 +421,7 @@ pub(crate) fn classify_bedrock_error(
         .then(|| protected_reasoning_rejected("Bedrock"))
 }
 
-/// Gemini generateContent / Vertex：400 错误体
-/// `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":..}}`。
-/// 官方文档（ai.google.dev/gemini-api/docs/thought-signatures）与社区实录的
-/// 拒绝文案为 "Invalid thought signature" / "Corrupted thought signature" /
-/// "Thought signature is not valid"；大小写不敏感地匹配 thought signature
-/// （含 thought_signature）+ invalid/not valid/corrupt。缺失签名
-/// （missing_thought_signature）不是回放载荷被拒，不在此列。
-pub(crate) fn classify_gemini_error(
-    value: &Value,
-    saw_response_event: bool,
-) -> Option<PluginError> {
-    if saw_response_event {
-        return None;
-    }
-    let error = value.get("error")?;
-    let status = error.get("status").and_then(Value::as_str);
-    let code = error.get("code").and_then(Value::as_u64);
-    let invalid_argument =
-        status == Some("INVALID_ARGUMENT") || (status.is_none() && code == Some(400));
-    if !invalid_argument {
-        return None;
-    }
-    let message = error
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_lowercase();
-    let mentions_signature =
-        message.contains("thought signature") || message.contains("thought_signature");
-    let rejected =
-        message.contains("invalid") || message.contains("not valid") || message.contains("corrupt");
-    (mentions_signature && rejected).then(|| protected_reasoning_rejected("Gemini"))
-}
+pub(crate) use stravia_vendor_common::gemini::classify_gemini_error;
 
 fn protocol_for(vendor_id: &str, provider: &ProviderSnapshot) -> Result<String, PluginError> {
     let fixed = match vendor_id {

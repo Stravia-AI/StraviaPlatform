@@ -628,6 +628,7 @@ pub(crate) fn infer(
     labels: &Value,
     forced: bool,
     tool_name_map: Option<&crate::acp::ToolNameMap>,
+    protected_reasoning_untrusted: bool,
     state: &mut RouteState,
 ) -> Result<InferOutcome, PluginError> {
     let experience = resolve_experience(state, model).to_owned();
@@ -676,10 +677,20 @@ pub(crate) fn infer(
                 user_tier = Some(resolved_tier);
                 continue;
             }
-            return Err(client::upstream_error(status, &resp_headers, &err_bytes));
+            return Err(client::inference_upstream_error(
+                status,
+                &resp_headers,
+                &err_bytes,
+                false,
+                protected_reasoning_untrusted,
+            ));
         }
-        let (decoded, terminal_deltas) =
-            crate::wire::read_inference_response(host, response, tool_name_map)?;
+        let (decoded, terminal_deltas) = crate::wire::read_inference_response(
+            host,
+            response,
+            tool_name_map,
+            protected_reasoning_untrusted,
+        )?;
         return Ok(InferOutcome::Completed(Box::new(decoded), terminal_deltas));
     }
     unreachable!("bounded AICode inference loop always returns within two attempts")

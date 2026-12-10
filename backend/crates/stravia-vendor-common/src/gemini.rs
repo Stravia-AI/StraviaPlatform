@@ -1,6 +1,49 @@
-//! Request-only adaptation of imported Gemini tool history (guest-side).
+//! Request-only adaptation of imported Gemini tool history and shared Gemini
+//! error classification (guest-side).
 
 use serde_json::Value;
+use stravia_vendor_sdk::{ErrorKind, PluginError};
+
+/// Gemini generateContent / Vertex：400 错误体
+/// `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":..}}`。
+/// 官方文档（ai.google.dev/gemini-api/docs/thought-signatures）与社区实录的
+/// 拒绝文案为 "Invalid thought signature" / "Corrupted thought signature" /
+/// "Thought signature is not valid"；大小写不敏感地匹配 thought signature
+/// （含 thought_signature / thoughtSignature）+ invalid/not valid/corrupt/
+/// malformed/mismatch。缺失签名（missing_thought_signature / missing a
+/// thought_signature）不是回放载荷被拒，不在此列。
+pub fn classify_gemini_error(value: &Value, saw_response_event: bool) -> Option<PluginError> {
+    if saw_response_event {
+        return None;
+    }
+    let error = value.get("error")?;
+    let status = error.get("status").and_then(Value::as_str);
+    let code = error.get("code").and_then(Value::as_u64);
+    let invalid_argument =
+        status == Some("INVALID_ARGUMENT") || (status.is_none() && code == Some(400));
+    if !invalid_argument {
+        return None;
+    }
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mentions_signature = message.contains("thought signature")
+        || message.contains("thought_signature")
+        || message.contains("thoughtsignature");
+    let rejected = message.contains("invalid")
+        || message.contains("not valid")
+        || message.contains("corrupt")
+        || message.contains("malformed")
+        || message.contains("mismatch");
+    (mentions_signature && rejected).then(|| {
+        crate::common::plugin_error(
+            ErrorKind::ProtectedReasoningRejected,
+            "Gemini rejected protected reasoning replay",
+        )
+    })
+}
 
 /// Recognizes Gemini 3+ versioned model names (`gemini-<major>-<name>` and
 /// `gemini-<major>.<minor>-<name>` with `major >= 3`), excluding older

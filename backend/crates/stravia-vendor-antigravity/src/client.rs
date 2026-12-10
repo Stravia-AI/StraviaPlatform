@@ -724,6 +724,93 @@ pub(crate) fn detect_account_hold(
     ))
 }
 
+pub(crate) fn inference_upstream_error(
+    status: u16,
+    headers: &Fields,
+    body: &[u8],
+    emitted_output: bool,
+    protected_reasoning_untrusted: bool,
+) -> PluginError {
+    if let Some(signal) = detect_account_hold(status, body) {
+        let message = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                format!("Antigravity account requires intervention (HTTP {status})")
+            });
+        return stravia_vendor_common::account_hold::account_hold_error(signal, status, message);
+    }
+    if !emitted_output
+        && let Some(mut error) =
+            classify_protected_reasoning_error(status, body, protected_reasoning_untrusted)
+    {
+        error.upstream_status = Some(status);
+        return error;
+    }
+    upstream_error(status, headers, body)
+}
+
+fn classify_protected_reasoning_error(
+    status: u16,
+    body: &[u8],
+    protected_reasoning_untrusted: bool,
+) -> Option<PluginError> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    if let Some(error) = stravia_vendor_common::gemini::classify_gemini_error(&value, false) {
+        return Some(error);
+    }
+    if let Some(error) = common::classify_anthropic_error(&value, false) {
+        return Some(error);
+    }
+    let error = value.get("error")?;
+    let rpc_status = error.get("status").and_then(Value::as_str);
+    let rpc_code = error.get("code").and_then(Value::as_u64);
+    let invalid_argument = rpc_status == Some("INVALID_ARGUMENT")
+        || (rpc_status.is_none() && (rpc_code == Some(400) || status == 400));
+    if !invalid_argument {
+        return None;
+    }
+    let raw_message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if common::anthropic_protected_reasoning_message(raw_message) {
+        return Some(common::plugin_error(
+            ErrorKind::ProtectedReasoningRejected,
+            "Antigravity rejected protected reasoning replay",
+        ));
+    }
+    // Google CCPA / AICode 在校验外部或跨模型/跨账号 thoughtSignature 失败时，
+    // 有时只返回泛化 `INVALID_ARGUMENT`（"Request contains an invalid argument."）
+    // 且无具体字段 details。依 ADR-0080 第 4 条，仅当宿主显式声明请求携带非本上游
+    // 受保护推理载荷（protected_reasoning_untrusted）时才归类为推理拒绝。
+    let has_details = error
+        .get("details")
+        .and_then(Value::as_array)
+        .is_some_and(|details| !details.is_empty());
+    if protected_reasoning_untrusted && !has_details {
+        let normalized = raw_message.trim().to_ascii_lowercase();
+        if matches!(
+            normalized.as_str(),
+            "" | "request contains an invalid argument"
+                | "request contains an invalid argument."
+                | "invalid argument"
+                | "invalid argument."
+        ) {
+            return Some(common::plugin_error(
+                ErrorKind::ProtectedReasoningRejected,
+                "Antigravity rejected protected reasoning replay",
+            ));
+        }
+    }
+    None
+}
+
 pub(crate) fn upstream_error(status: u16, headers: &Fields, body: &[u8]) -> PluginError {
     if let Some(signal) = detect_account_hold(status, body) {
         let message = serde_json::from_slice::<Value>(body)
@@ -1293,5 +1380,128 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(detect_account_hold(403, &bare_403), None);
+    }
+
+    #[test]
+    fn inference_upstream_error_classifies_gemini_and_anthropic_signature_rejections() {
+        let headers = Fields::new();
+        for body in [
+            json!({
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": "Invalid thought signature."
+                }
+            }),
+            json!({
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": "Corrupted thought_signature in contents[1].parts[0]"
+                }
+            }),
+            json!({
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": "Unable to submit request because thoughtSignature is malformed"
+                }
+            }),
+            json!({
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block"}}"#
+                }
+            }),
+            json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Invalid `signature` in `thinking` block"
+                }
+            }),
+        ] {
+            let bytes = serde_json::to_vec(&body).unwrap();
+            let err = inference_upstream_error(400, &headers, &bytes, false, false);
+            assert!(
+                matches!(err.kind, ErrorKind::ProtectedReasoningRejected),
+                "expected ProtectedReasoningRejected for {body}, got {err:?}"
+            );
+            assert_eq!(err.upstream_status, Some(400));
+
+            // After output has already been emitted, never trigger replay recovery.
+            let after_output = inference_upstream_error(400, &headers, &bytes, true, true);
+            assert!(
+                !matches!(after_output.kind, ErrorKind::ProtectedReasoningRejected),
+                "must not classify after emitted_output for {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn inference_upstream_error_gates_opaque_invalid_argument_on_untrusted_flag() {
+        let headers = Fields::new();
+        let opaque = serde_json::to_vec(&json!({
+            "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "Request contains an invalid argument."
+            }
+        }))
+        .unwrap();
+
+        let untrusted = inference_upstream_error(400, &headers, &opaque, false, true);
+        assert!(matches!(
+            untrusted.kind,
+            ErrorKind::ProtectedReasoningRejected
+        ));
+        assert_eq!(untrusted.upstream_status, Some(400));
+
+        let trusted = inference_upstream_error(400, &headers, &opaque, false, false);
+        assert_eq!(
+            trusted.kind.model_error_kind(),
+            Some(AiErrorKind::InvalidRequest)
+        );
+
+        // Specific non-signature 400 errors must never be misclassified even when untrusted.
+        for specific in [
+            json!({
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": "Function call is missing a thought_signature"
+                }
+            }),
+            json!({
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": "Request is missing required field"
+                }
+            }),
+            json!({
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": "Request contains an invalid argument.",
+                    "details": [{"@type": "type.googleapis.com/google.rpc.BadRequest"}]
+                }
+            }),
+            json!({
+                "error": {
+                    "code": 500,
+                    "status": "INTERNAL",
+                    "message": "Invalid thought signature"
+                }
+            }),
+        ] {
+            let status = specific["error"]["code"].as_u64().unwrap() as u16;
+            let bytes = serde_json::to_vec(&specific).unwrap();
+            let err = inference_upstream_error(status, &headers, &bytes, false, true);
+            assert!(
+                !matches!(err.kind, ErrorKind::ProtectedReasoningRejected),
+                "must not misclassify {specific}: got {err:?}"
+            );
+        }
     }
 }

@@ -5154,3 +5154,379 @@ async fn claude_multi_thought_with_narration_collapses_to_single_signed_thinking
     );
     server.abort();
 }
+
+#[tokio::test]
+#[ignore = "requires `task build:vendors:all`"]
+async fn classifies_protected_reasoning_rejections_across_ccpa_http_and_sse() {
+    use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest, MessageContent, Role};
+
+    let cases: Vec<(&str, StatusCode, &str, String, bool, bool)> = vec![
+        (
+            "gemini explicit HTTP 400",
+            StatusCode::BAD_REQUEST,
+            "application/json",
+            json!({
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": "Invalid thought signature."
+                }
+            })
+            .to_string(),
+            false,
+            true,
+        ),
+        (
+            "anthropic vertex wrapped HTTP 400",
+            StatusCode::BAD_REQUEST,
+            "application/json",
+            json!({
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block"}}"#
+                }
+            })
+            .to_string(),
+            false,
+            true,
+        ),
+        (
+            "opaque INVALID_ARGUMENT with untrusted reasoning",
+            StatusCode::BAD_REQUEST,
+            "application/json",
+            json!({
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": "Request contains an invalid argument."
+                }
+            })
+            .to_string(),
+            true,
+            true,
+        ),
+        (
+            "opaque INVALID_ARGUMENT without untrusted reasoning",
+            StatusCode::BAD_REQUEST,
+            "application/json",
+            json!({
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": "Request contains an invalid argument."
+                }
+            })
+            .to_string(),
+            false,
+            false,
+        ),
+        (
+            "missing thought_signature stays invalid_request even when untrusted",
+            StatusCode::BAD_REQUEST,
+            "application/json",
+            json!({
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": "Function call is missing a thought_signature"
+                }
+            })
+            .to_string(),
+            true,
+            false,
+        ),
+        (
+            "sse inline error before output",
+            StatusCode::OK,
+            "text/event-stream",
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "error": {
+                        "code": 400,
+                        "status": "INVALID_ARGUMENT",
+                        "message": "Corrupted thought signature."
+                    }
+                })
+            ),
+            false,
+            true,
+        ),
+        (
+            "sse inline error after output does not classify as protected reasoning rejection",
+            StatusCode::OK,
+            "text/event-stream",
+            format!(
+                "data: {}\n\ndata: {}\n\n",
+                json!({
+                    "response": {
+                        "candidates": [{
+                            "index": 0,
+                            "content": {"role": "model", "parts": [{"text": "partial"}]}
+                        }]
+                    }
+                }),
+                json!({
+                    "error": {
+                        "code": 400,
+                        "status": "INVALID_ARGUMENT",
+                        "message": "Invalid thought signature."
+                    }
+                })
+            ),
+            true,
+            false,
+        ),
+    ];
+
+    let (runtime, plugin) = load_plugin().await;
+    for (label, status, content_type, resp_body, untrusted, expect_protected_rejection) in cases {
+        let content_type_owned = content_type.to_owned();
+        let body_owned = resp_body.clone();
+        let app = Router::new().route(
+            "/v1internal:streamGenerateContent",
+            axum::routing::post(move || {
+                let ct = content_type_owned.clone();
+                let b = body_owned.clone();
+                async move {
+                    (
+                        status,
+                        [(axum::http::header::CONTENT_TYPE, ct)],
+                        b,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let services = Arc::new(Services {
+            client: reqwest::Client::new(),
+            root: format!("http://{addr}"),
+            state: Mutex::new(None),
+            conversation: Arc::new(FixtureCell(Mutex::new(StateSnapshot {
+                revision: 0,
+                payload: None,
+            }))),
+            fail_conversation: AtomicBool::new(false),
+            deltas: Mutex::new(Vec::new()),
+        });
+
+        let mut provider = provider();
+        provider.model = Some("gemini-4-neon".into());
+        provider.credentials = BTreeMap::from([
+            ("access_token".into(), json!("test-token")),
+            ("project_id".into(), json!("test-project")),
+        ]);
+        provider
+            .options
+            .insert("system_prompt_prefix".into(), json!(false));
+        if untrusted {
+            provider
+                .operation_metadata
+                .insert("protected_reasoning_untrusted".into(), json!(true));
+        }
+
+        let request = AiRequest::new(
+            "gemini-4-neon",
+            vec![AiItem {
+                role: Role::User,
+                content: MessageContent::Text("hello".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            }],
+        );
+        let err = run(
+            runtime,
+            plugin,
+            &services,
+            OperationInput::Infer { provider, request },
+        )
+        .await
+        .expect_err(&format!("{label}: expected error"));
+
+        let stravia_vendor_runtime::RuntimeError::Plugin {
+            kind,
+            upstream_status,
+            ..
+        } = &err
+        else {
+            panic!("{label}: expected RuntimeError::Plugin, got {err:?}");
+        };
+        if expect_protected_rejection {
+            assert!(
+                matches!(kind, ErrorKind::ProtectedReasoningRejected),
+                "{label}: expected ProtectedReasoningRejected, got {err:?}"
+            );
+            assert_eq!(*upstream_status, Some(400), "{label}: status");
+        } else {
+            assert_eq!(
+                kind.model_error_kind(),
+                Some(AiErrorKind::InvalidRequest),
+                "{label}: expected InvalidRequest, got {err:?}"
+            );
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires `task build:vendors:all`"]
+async fn aicode_classifies_protected_reasoning_rejection_and_hidden_summary_injects_skip_sentinel()
+{
+    use stravia_runtime_contract::protocol::ir::{
+        AiItem, AiRequest, MessageContent, ReasoningSummary, Role, ToolCall,
+    };
+    use stravia_runtime_contract::thinking::ThinkingLevel;
+
+    const SKIP_SENTINEL_B64: &str = "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=";
+    let captured_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let captured_srv = Arc::clone(&captured_body);
+
+    let app = Router::new().fallback(
+        move |headers: HeaderMap, uri: OriginalUri, body: Bytes| {
+            let captured_srv = Arc::clone(&captured_srv);
+            async move {
+                let host = headers
+                    .get("x-captured-host")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                match (host, uri.path()) {
+                    ("aicode.googleapis.com", "/v1alpha:fetchConfig") => axum::Json(json!({
+                        "availableExperiences": [{
+                            "name": "gemini-4-neon-high",
+                            "model": {
+                                "modelId": "gemini-4-neon-high",
+                                "displayName": "Gemini 4 Neon",
+                                "supportsThinking": true
+                            }
+                        }],
+                        "agySurfaceConfig": {"migrationEnabled": true}
+                    }))
+                    .into_response(),
+                    ("aicode.googleapis.com", "/v1alpha:fetchLicenses") => axum::Json(json!({
+                        "licenses": [{"userTier": "g1-pro-tier", "tierDisplayName": "Google AI Pro"}]
+                    }))
+                    .into_response(),
+                    ("aicode.googleapis.com", "/v1alpha:streamGenerateContent") => {
+                        let parsed: Value = serde_json::from_slice(&body).unwrap();
+                        *captured_srv.lock() = Some(parsed);
+                        (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(json!({
+                                "error": {
+                                    "code": 400,
+                                    "status": "INVALID_ARGUMENT",
+                                    "message": "Invalid thought signature."
+                                }
+                            })),
+                        )
+                            .into_response()
+                    }
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let services = Arc::new(DualStackServices {
+        root: format!("http://{}", listener.local_addr().unwrap()),
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        state: Mutex::new(None),
+        conversation: Arc::new(FixtureCell(Mutex::new(StateSnapshot {
+            revision: 0,
+            payload: None,
+        }))),
+        provider_state: Mutex::new(BTreeMap::new()),
+        deltas: Mutex::new(Vec::new()),
+        hosts_seen: Mutex::new(Vec::new()),
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (runtime, plugin) = load_plugin().await;
+
+    let mut aicode_provider = provider();
+    aicode_provider
+        .options
+        .insert("api_backend".into(), json!("aicode"));
+    aicode_provider
+        .options
+        .insert("system_prompt_prefix".into(), json!(false));
+    aicode_provider.credentials = BTreeMap::from([("access_token".into(), json!("test-token"))]);
+    aicode_provider.model = Some("gemini-4-neon-high".into());
+
+    let mut request = AiRequest::new(
+        "gemini-4-neon-high",
+        vec![
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text("Run tool".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            AiItem::function_call(ToolCall {
+                id: "0_tool_unsigned".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"x.rs"}"#.into(),
+            }),
+            AiItem {
+                role: Role::Tool,
+                content: MessageContent::Text("ok".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: Some("0_tool_unsigned".into()),
+                meta: None,
+            },
+        ],
+    );
+    // Thinking enabled (High) with hidden summary (includeThoughts: false) must still inject sentinel.
+    request.reasoning.level = Some(ThinkingLevel::High);
+    request.reasoning.summary = Some(ReasoningSummary::None);
+
+    let err = run_dual(
+        runtime,
+        plugin,
+        &services,
+        OperationInput::Infer {
+            provider: aicode_provider,
+            request,
+        },
+    )
+    .await
+    .expect_err("expected AICode protected reasoning rejection");
+
+    let stravia_vendor_runtime::RuntimeError::Plugin {
+        kind,
+        upstream_status,
+        ..
+    } = &err
+    else {
+        panic!("expected RuntimeError::Plugin, got {err:?}");
+    };
+    assert!(
+        matches!(kind, ErrorKind::ProtectedReasoningRejected),
+        "AICode should classify signature rejection as ProtectedReasoningRejected, got {err:?}"
+    );
+    assert_eq!(*upstream_status, Some(400));
+
+    let sent = captured_body
+        .lock()
+        .clone()
+        .expect("AICode request captured");
+    assert_eq!(
+        sent.pointer("/generationConfig/thinkingConfig/includeThoughts"),
+        Some(&json!(false))
+    );
+    assert_eq!(
+        sent.pointer("/contents/1/parts/0/thoughtSignature"),
+        Some(&json!(SKIP_SENTINEL_B64)),
+        "active thinkingLevel with includeThoughts=false must still inject skip sentinel: {sent}"
+    );
+    server.abort();
+}

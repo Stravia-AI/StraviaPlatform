@@ -1686,3 +1686,408 @@ async fn antigravity_prohibited_content_skips_same_vendor_without_cooldown_and_c
     )
     .await
 }
+
+#[tokio::test]
+async fn antigravity_foreign_thought_signature_rejection_strips_only_foreign_and_recovers()
+-> anyhow::Result<()> {
+    use base64::Engine as _;
+
+    // Realistic single-layer binary-protobuf Base64 Gemini thought signatures (distinct foreign vs own).
+    let foreign_sig_1 = base64::engine::general_purpose::STANDARD
+        .encode([0x12u8, 0x90, 0x02, 0x0a, 0x11, 0x22, 0x33, 0xff, 0xfe, 0x80].repeat(6));
+    let foreign_sig_2 = base64::engine::general_purpose::STANDARD
+        .encode([0x12u8, 0x91, 0x02, 0x0a, 0x44, 0x55, 0x66, 0xff, 0xfd, 0x81].repeat(6));
+    let own_sig = base64::engine::general_purpose::STANDARD
+        .encode([0x12u8, 0x92, 0x02, 0x0a, 0x77, 0x88, 0x99, 0xff, 0xfc, 0x82].repeat(6));
+    const SKIP_SENTINEL_B64: &str = "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=";
+
+    let foreign_sig_1_srv = foreign_sig_1.clone();
+    let foreign_sig_2_srv = foreign_sig_2.clone();
+    let own_sig_srv = own_sig.clone();
+    let recorded_requests: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_srv = Arc::clone(&recorded_requests);
+
+    // Expected 5 upstream calls:
+    // 1. Turn 1 on ag-1 (mints foreign_sig_1 + foreign_sig_2 + functionCall)
+    // 2. Turn 2 on ag-2 (mints own_sig + functionCall)
+    // 3. Turn 3 attempt 1 on ag-2 (optimistic replay with foreign sigs -> 400 INVALID_ARGUMENT)
+    // 4. Turn 3 attempt 2 on ag-2 (stripped foreign sigs + skip sentinel, own_sig kept -> 200 OK)
+    // 5. Turn 4 on ag-2 (remembered rejection -> proactively stripped on first try -> 200 OK)
+    let server = local_tls_server(5, move |request| {
+        let body: Value = serde_json::from_slice(&request.body).expect("JSON request body");
+        let idx = {
+            let mut guard = recorded_srv.lock().expect("lock recorded");
+            guard.push(body.clone());
+            guard.len()
+        };
+        if idx == 1 {
+            // Turn 1 (ag-1): two signed parts matching session log Turn 1 shape
+            let sse = format!(
+                "data: {}\n\n",
+                json!({
+                    "response": {
+                        "candidates": [{
+                            "index": 0,
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    {"text": "Foreign planning thought.", "thought": true, "thoughtSignature": foreign_sig_1_srv},
+                                    {"functionCall": {"id": "call_foreign_1", "name": "mcp_client_read_file", "args": {"path": "a.rs"}}, "thoughtSignature": foreign_sig_2_srv}
+                                ]
+                            },
+                            "finishReason": "STOP"
+                        }],
+                        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 12, "totalTokenCount": 22}
+                    }
+                })
+            );
+            return LocalResponse {
+                status: "200 OK",
+                content_type: "text/event-stream",
+                body: sse.into_bytes(),
+                release: None,
+            };
+        }
+        if idx == 2 {
+            // Turn 2 (ag-2): own signed thought + functionCall
+            let sse = format!(
+                "data: {}\n\n",
+                json!({
+                    "response": {
+                        "candidates": [{
+                            "index": 0,
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    {"text": "Own planning thought.", "thought": true, "thoughtSignature": own_sig_srv},
+                                    {"functionCall": {"id": "0_tool_own_1", "name": "mcp_client_read_file", "args": {"path": "b.rs"}}}
+                                ]
+                            },
+                            "finishReason": "STOP"
+                        }],
+                        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 12, "totalTokenCount": 22}
+                    }
+                })
+            );
+            return LocalResponse {
+                status: "200 OK",
+                content_type: "text/event-stream",
+                body: sse.into_bytes(),
+                release: None,
+            };
+        }
+
+        // Turn 3+ on ag-2: strictly validate Gemini 4 Neon thoughtSignature rules.
+        let body_text = serde_json::to_string(&body).unwrap_or_default();
+        if body_text.contains(&foreign_sig_1_srv) || body_text.contains(&foreign_sig_2_srv) {
+            return LocalResponse {
+                status: "400 Bad Request",
+                content_type: "application/json",
+                body: serde_json::to_vec(&json!({
+                    "error": {
+                        "code": 400,
+                        "status": "INVALID_ARGUMENT",
+                        "message": "Invalid thought signature."
+                    }
+                }))
+                .expect("400 JSON"),
+                release: None,
+            };
+        }
+        let contents = body
+            .pointer("/request/contents")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for content in &contents {
+            if content.get("role").and_then(Value::as_str) != Some("model") {
+                continue;
+            }
+            let parts = content
+                .get("parts")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(first_call) = parts.iter().find(|p| p.get("functionCall").is_some()) {
+                let sig = first_call.get("thoughtSignature").and_then(Value::as_str);
+                if sig.is_none_or(str::is_empty) {
+                    return LocalResponse {
+                        status: "400 Bad Request",
+                        content_type: "application/json",
+                        body: serde_json::to_vec(&json!({
+                            "error": {
+                                "code": 400,
+                                "status": "INVALID_ARGUMENT",
+                                "message": "Function call is missing a thought_signature"
+                            }
+                        }))
+                        .expect("400 missing sig JSON"),
+                        release: None,
+                    };
+                }
+            }
+        }
+        let sse = format!(
+            "data: {}\n\n",
+            json!({
+                "response": {
+                    "candidates": [{
+                        "index": 0,
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": format!("recovered-turn-{idx}")}]
+                        },
+                        "finishReason": "STOP"
+                    }],
+                    "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 6, "totalTokenCount": 26}
+                }
+            })
+        );
+        LocalResponse {
+            status: "200 OK",
+            content_type: "text/event-stream",
+            body: sse.into_bytes(),
+            release: None,
+        }
+    })
+    .await?;
+
+    let _sqlite_dir = tempfile::tempdir()?;
+    let pool = crate::test_support::migrated_sqlite_file_pool(_sqlite_dir.path()).await?;
+    let (_directory, gateway) = gateway_for_storage(
+        &server,
+        &["antigravity"],
+        Arc::new(crate::storage::SqliteStorage::from_pool(pool)),
+    )
+    .await?;
+    let ag1 = synthetic_oauth_provider_named(&gateway, "antigravity", "ag-foreign", false).await?;
+    let ag2 = synthetic_oauth_provider_named(&gateway, "antigravity", "ag-target", false).await?;
+
+    let ag_model = "gemini-4-neon";
+    for provider in [&ag1, &ag2] {
+        gateway
+            .admin()
+            .create_manual_provider_model(
+                &provider.id,
+                ag_model,
+                CreateManualProviderModel {
+                    metadata: json!({
+                        "id": ag_model,
+                        "name": ag_model,
+                        "modalities": {"input": ["text"], "output": ["text"]}
+                    }),
+                    template_id: None,
+                },
+            )
+            .await?;
+    }
+
+    let make_route = |route_id: &str, provider_id: &str| CreateRoute {
+        model_id: route_id.into(),
+        display_name: None,
+        purpose: RoutePurpose::Inference,
+        balance: None,
+        targets: vec![CreateTarget {
+            provider_id: provider_id.into(),
+            worker_id: None,
+            worker_engine_id: None,
+            model: ag_model.into(),
+            enabled: true,
+            priority: Some(0),
+            first_token_timeout_ms: None,
+            target_retry_budget: Some(0),
+            target_cooldown_ms: Some(0),
+            max_queue_wait_ms: None,
+            config_mode: None,
+            thinking_level_map: Vec::new(),
+        }],
+        default_thinking_level: None,
+        billing: None,
+    };
+    let foreign_route = gateway
+        .admin()
+        .create_model(make_route("ag-foreign-route", &ag1.id))
+        .await?;
+    let target_route = gateway
+        .admin()
+        .create_model(make_route("ag-target-route", &ag2.id))
+        .await?;
+    let key = gateway
+        .admin()
+        .create_api_key(CreateApiKey {
+            key: None,
+            name: "antigravity-thought-sig-recovery".into(),
+            rpm_limit: None,
+            expires_at: None,
+            mcp_access_enabled: false,
+            transparent_injection_enabled: false,
+            transparent_injections: Default::default(),
+            allow_all_models: None,
+            model_ids: vec![foreign_route.id.clone().into(), target_route.id.clone().into()],
+            spend_limit: None,
+        })
+        .await?;
+
+    let tools = json!([{
+        "type": "function",
+        "name": "read_file",
+        "description": "Read a file",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+    }]);
+    let app = crate::proxy::server::create_router(gateway.clone());
+    let send_responses = |payload: Value| {
+        let app = app.clone();
+        let token = key.token.clone();
+        async move {
+            let response = with_real_time_limit(
+                app.oneshot(
+                    Request::post("/v1/responses")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))?,
+                ),
+            )
+            .await??;
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 2 * 1024 * 1024).await?;
+            Ok::<_, anyhow::Error>((status, String::from_utf8_lossy(&body).into_owned()))
+        }
+    };
+
+    // Turn 1: mint foreign reasoning markers via ag-foreign
+    let (status1, body1) = send_responses(json!({
+        "model": "ag-foreign-route",
+        "reasoning": {"effort": "high"},
+        "tools": tools,
+        "input": [{"role": "user", "content": "Inspect a.rs"}]
+    }))
+    .await?;
+    assert!(status1.is_success(), "Turn 1 failed: {status1}: {body1}");
+    let resp1: Value = serde_json::from_str(&body1)?;
+    let out1 = resp1["output"].as_array().context("Turn 1 output")?.clone();
+    assert!(
+        out1.iter()
+            .any(|item| item.get("type").and_then(Value::as_str) == Some("reasoning")),
+        "Turn 1 should emit reasoning items with history markers: {body1}"
+    );
+
+    // Turn 2: mint own reasoning markers via ag-target
+    let (status2, body2) = send_responses(json!({
+        "model": "ag-target-route",
+        "reasoning": {"effort": "high"},
+        "tools": tools,
+        "input": [{"role": "user", "content": "Inspect b.rs"}]
+    }))
+    .await?;
+    assert!(status2.is_success(), "Turn 2 failed: {status2}: {body2}");
+    let resp2: Value = serde_json::from_str(&body2)?;
+    let out2 = resp2["output"].as_array().context("Turn 2 output")?.clone();
+
+    // Build Turn 3 replay history combining:
+    // - Turn 1 foreign reasoning markers + tool call + result
+    // - An unsigned tool call turn (like Turn 2..9's 163 unsigned steps) + result
+    // - Turn 2 own reasoning markers + tool call + result
+    // - New user prompt (Turn 10 equivalent)
+    let mut history_input: Vec<Value> = vec![json!({"role": "user", "content": "Inspect a.rs"})];
+    history_input.extend(out1.clone());
+    history_input.push(json!({
+        "type": "function_call_output",
+        "call_id": "call_foreign_1",
+        "output": "contents of a.rs"
+    }));
+    history_input.push(json!({
+        "type": "function_call",
+        "call_id": "0_tool_unsigned_1",
+        "name": "read_file",
+        "arguments": "{\"path\":\"mid.rs\"}"
+    }));
+    history_input.push(json!({
+        "type": "function_call_output",
+        "call_id": "0_tool_unsigned_1",
+        "output": "contents of mid.rs"
+    }));
+    history_input.extend(out2.clone());
+    history_input.push(json!({
+        "type": "function_call_output",
+        "call_id": "0_tool_own_1",
+        "output": "contents of b.rs"
+    }));
+    history_input.push(json!({"role": "user", "content": "Summarize all three files."}));
+
+    // Turn 3: optimistic send hits 400 Invalid thought signature -> auto-strip foreign -> retry -> 200 OK
+    let (status3, body3) = send_responses(json!({
+        "model": "ag-target-route",
+        "reasoning": {"effort": "high"},
+        "tools": tools,
+        "input": history_input
+    }))
+    .await?;
+    assert!(
+        status3.is_success(),
+        "Turn 3 should recover from foreign thought signature rejection, got {status3}: {body3}"
+    );
+    assert!(body3.contains("recovered-turn-4"), "{body3}");
+
+    // Turn 4: remembered foreign rejection strips foreign signatures proactively (1 upstream call, no 400)
+    let mut turn4_input = history_input;
+    turn4_input.push(json!({"role": "assistant", "content": "recovered-turn-4"}));
+    turn4_input.push(json!({"role": "user", "content": "Any follow-up?"}));
+    let (status4, body4) = send_responses(json!({
+        "model": "ag-target-route",
+        "reasoning": {"effort": "high"},
+        "tools": tools,
+        "input": turn4_input
+    }))
+    .await?;
+    assert!(
+        status4.is_success(),
+        "Turn 4 should succeed on first upstream attempt, got {status4}: {body4}"
+    );
+    assert!(body4.contains("recovered-turn-5"), "{body4}");
+
+    let observed = with_real_time_limit(server.task).await???;
+    assert_eq!(observed.len(), 5);
+    let recorded = recorded_requests.lock().expect("lock recorded").clone();
+    assert_eq!(recorded.len(), 5);
+
+    // Attempt 1 of Turn 3 (index 2): optimistic replay sent foreign_sig + own_sig.
+    let attempt1_str = serde_json::to_string(&recorded[2])?;
+    assert!(
+        attempt1_str.contains(&foreign_sig_1) || attempt1_str.contains(&foreign_sig_2),
+        "Turn 3 attempt 1 should optimistically send foreign signatures"
+    );
+    assert!(
+        attempt1_str.contains(&own_sig),
+        "Turn 3 attempt 1 should keep own signature"
+    );
+
+    // Attempt 2 of Turn 3 (index 3): foreign signatures stripped, skip sentinel injected, own_sig preserved!
+    let attempt2_str = serde_json::to_string(&recorded[3])?;
+    assert!(
+        !attempt2_str.contains(&foreign_sig_1) && !attempt2_str.contains(&foreign_sig_2),
+        "Turn 3 retry must strip foreign thought signatures: {attempt2_str}"
+    );
+    assert!(
+        attempt2_str.contains(&own_sig),
+        "Turn 3 retry must preserve own thought signature: {attempt2_str}"
+    );
+    assert!(
+        attempt2_str.contains(SKIP_SENTINEL_B64),
+        "Turn 3 retry must inject Base64 skip_thought_signature_validator sentinel for stripped/unsigned function calls: {attempt2_str}"
+    );
+
+    // Turn 4 (index 4): proactively stripped foreign signatures on first attempt, own_sig still preserved!
+    let turn4_str = serde_json::to_string(&recorded[4])?;
+    assert!(
+        !turn4_str.contains(&foreign_sig_1) && !turn4_str.contains(&foreign_sig_2),
+        "Turn 4 must proactively strip remembered foreign signatures"
+    );
+    assert!(
+        turn4_str.contains(&own_sig),
+        "Turn 4 must keep own signature"
+    );
+
+    gateway.shutdown().await;
+    Ok(())
+}
